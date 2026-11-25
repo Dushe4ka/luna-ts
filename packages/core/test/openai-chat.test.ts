@@ -58,6 +58,54 @@ describe("parseSse", () => {
   });
 });
 
+function trackedStream(pieces: string[]): {
+  body: ReadableStream<Uint8Array>;
+  cancelled: () => boolean;
+} {
+  const enc = new TextEncoder();
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const p of pieces) controller.enqueue(enc.encode(p));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { body, cancelled: () => cancelled };
+}
+
+describe("stream cancellation", () => {
+  test("consumer breaking early cancels the body", async () => {
+    const t = trackedStream(["data: a\n\n", "data: b\n\n"]);
+    for await (const _ of parseSse(t.body)) break;
+    expect(t.cancelled()).toBe(true);
+  });
+
+  test("[DONE] before the body ends cancels the body", async () => {
+    const t = trackedStream([
+      sse([{ choices: [{ delta: { content: "x" }, finish_reason: "stop" }] }]),
+    ]);
+    const p = new OpenAIChat({
+      apiKey: "k",
+      fetch: async () => new Response(t.body, { status: 200 }),
+    });
+    await collect(p.stream(req()));
+    expect(t.cancelled()).toBe(true);
+  });
+
+  test("a malformed chunk cancels the body", async () => {
+    const t = trackedStream(["data: {not json\n\n"]);
+    const p = new OpenAIChat({
+      apiKey: "k",
+      retry: { attempts: 1, baseDelayMs: 1, maxDelayMs: 1, rateLimit: true },
+      fetch: async () => new Response(t.body, { status: 200 }),
+    });
+    await expect(collect(p.stream(req()))).rejects.toBeInstanceOf(ProviderError);
+    expect(t.cancelled()).toBe(true);
+  });
+});
+
 describe("OpenAIChat", () => {
   test("text, usage incl. DeepSeek cache field, stop", async () => {
     const body = sse([

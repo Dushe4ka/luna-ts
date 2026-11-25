@@ -51,6 +51,8 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
       }
     }
   } finally {
+    // cancel (not just unlock) so the connection closes on [DONE], early return or a thrown error
+    await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
