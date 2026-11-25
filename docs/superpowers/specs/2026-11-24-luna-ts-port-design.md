@@ -156,6 +156,10 @@ Hono-сервер протокола v1 (все эндпоинты из `docs/pr
 `ensure_running` с отпечатком, `@luna/client`, команды (`luna/commands` —
 одна реализация для REPL и сервера), CLI-подкоманды (`setup`, `config`, `mcp`,
 `skills`, `agents`, `init`, `serve`, `run`, `sessions`, `doctor`, `update`).
+Цены моделей: `luna models update` — один GET каталога OpenRouter
+(`/api/v1/models`, без ключа) в кэш `~/.config/luna/models-cache.json` с датой;
+приоритет `[model.pricing]` → кэш → встроенный `models.toml`; при кэше старше
+месяца строка стоимости помечается как возможно устаревшая. Не при каждом запуске.
 
 Приёмка: контрактные тесты `@luna/client` против TS-сервера — сценарии
 перенесены из Python-тестов клиента и сервера (ход, отмена, подтверждение,
