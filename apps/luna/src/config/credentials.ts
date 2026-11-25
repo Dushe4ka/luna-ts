@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LunaError, userConfigDir } from "@luna/core";
 import { parse, stringify, TomlError } from "smol-toml";
@@ -17,6 +17,14 @@ export class BadApiKeyError extends LunaConfigError {
 type Env = Record<string, string | undefined>;
 type Table = Record<string, unknown>;
 const PROVIDER_NAME = /^[A-Za-z0-9_.-]+$/;
+const RESERVED_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
+const lockOpts = {
+  onTimeout: (lockPath: string) =>
+    new LunaConfigError(
+      `Timed out waiting for the credentials lock ${lockPath}; remove it if no other luna process is running.`,
+    ),
+};
 
 export const credentialsPath = (env: Env) => join(userConfigDir(env), "credentials.toml");
 
@@ -48,7 +56,7 @@ export function loadCredentials(env: Env): Record<string, Table> {
     const line = err instanceof TomlError ? ` at line ${err.line}` : "";
     throw new LunaConfigError(`invalid TOML in ${path}${line}`);
   }
-  const out: Record<string, Table> = {};
+  const out: Record<string, Table> = Object.create(null) as Record<string, Table>;
   for (const [k, v] of Object.entries(data))
     if (typeof v === "object" && v !== null && !Array.isArray(v)) out[k] = v as Table;
   return out;
@@ -76,34 +84,43 @@ export function setApiKey(
       `Unknown provider '${provider}'. Choose one of: ${Object.keys(opts.registry).sort().join(", ")}.`,
     );
   }
-  if (!PROVIDER_NAME.test(provider)) {
+  if (!PROVIDER_NAME.test(provider) || RESERVED_NAMES.has(provider)) {
     throw new LunaConfigError(
-      `Provider name '${provider}' may contain only letters, digits, '_', '.' and '-'.`,
+      `Provider name '${provider}' may contain only letters, digits, '_', '.' and '-' (and must not be a reserved name).`,
     );
   }
   const key = checkApiKey(apiKey);
   const path = credentialsPath(opts.env);
   const spec = opts.registry[provider];
-  withFileLock(`${path}.lock`, () => {
-    const data = loadCredentials(opts.env);
-    const section: Table = { ...(data[provider] ?? {}), api_key: key };
-    if (spec?.project) section.base_url = normalizeBaseUrl(spec.baseUrl);
-    else delete section.base_url;
-    data[provider] = section;
-    writePrivate(path, `${stringify(data).trimEnd()}\n`);
-  });
+  withFileLock(
+    `${path}.lock`,
+    () => {
+      const data = loadCredentials(opts.env);
+      const section: Table = { ...(data[provider] ?? {}), api_key: key };
+      if (spec?.project) section.base_url = normalizeBaseUrl(spec.baseUrl);
+      else delete section.base_url;
+      data[provider] = section;
+      writePrivate(path, `${stringify(data).trimEnd()}\n`);
+    },
+    lockOpts,
+  );
   return path;
 }
 
 export function unsetApiKey(provider: string, opts: { env: Env }): boolean {
   const path = credentialsPath(opts.env);
-  return withFileLock(`${path}.lock`, () => {
-    const data = loadCredentials(opts.env);
-    if (!Object.hasOwn(data, provider)) return false;
-    delete data[provider];
-    writePrivate(path, `${stringify(data).trimEnd()}\n`);
-    return true;
-  });
+  if (!existsSync(path)) return false;
+  return withFileLock(
+    `${path}.lock`,
+    () => {
+      const data = loadCredentials(opts.env);
+      if (!Object.hasOwn(data, provider)) return false;
+      delete data[provider];
+      writePrivate(path, `${stringify(data).trimEnd()}\n`);
+      return true;
+    },
+    lockOpts,
+  );
 }
 
 export function maskKey(apiKey: string): string {

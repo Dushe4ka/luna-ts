@@ -1,13 +1,14 @@
 import {
   closeSync,
+  existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -45,34 +46,96 @@ export function writePrivate(path: string, text: string): void {
 
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-/** Межпроцессная блокировка на файле-маркере (в Bun нет flock). */
+/** Жив ли процесс-владелец; при неопределённости считаем живым. */
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function readLock(lockPath: string): string | null {
+  try {
+    return readFileSync(lockPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Забирает брошенный lock: переименование в уникальное имя выигрывает ровно один процесс,
+ * затем файл удаляется. Если под именем оказался уже чужой (свежий) lock — возвращаем его.
+ */
+function takeOver(lockPath: string, observed: string): void {
+  const grave = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    renameSync(lockPath, grave);
+  } catch {
+    return; // другой процесс успел раньше
+  }
+  if (readLock(grave) !== observed && !existsSync(lockPath)) {
+    try {
+      renameSync(grave, lockPath);
+      return;
+    } catch {
+      // уже занят — просто удаляем
+    }
+  }
+  rmSync(grave, { force: true });
+}
+
+/**
+ * Межпроцессная блокировка на файле-маркере (в Bun нет flock). В файле — pid и токен
+ * владельца: чужой lock забирается, только если владелец мёртв или lock старше `staleMs`;
+ * снимается lock только со своим токеном.
+ */
 export function withFileLock<T>(
   lockPath: string,
   fn: () => T,
-  opts: { timeoutMs?: number; staleMs?: number } = {},
+  opts: { timeoutMs?: number; staleMs?: number; onTimeout?: (lockPath: string) => Error } = {},
 ): T {
   const timeout = opts.timeoutMs ?? 10_000;
   const stale = opts.staleMs ?? 30_000;
   const deadline = Date.now() + timeout;
+  const token = `${process.pid}\n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
   mkdirSync(dirname(lockPath), { recursive: true });
   for (;;) {
     try {
-      closeSync(openSync(lockPath, "wx", 0o600));
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > stale) unlinkSync(lockPath);
-      } catch {
-        // lock уже сняли
+      const content = readLock(lockPath);
+      if (content !== null) {
+        const pid = Number.parseInt(content.split("\n")[0] ?? "", 10);
+        let old = false;
+        try {
+          old = Date.now() - statSync(lockPath).mtimeMs > stale;
+        } catch {
+          // lock уже сняли
+        }
+        const dead = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
+        if (old || dead) {
+          takeOver(lockPath, content);
+          continue;
+        }
       }
-      if (Date.now() > deadline) throw new Error(`timed out waiting for ${lockPath}`);
+      if (Date.now() > deadline) {
+        throw opts.onTimeout?.(lockPath) ?? new Error(`timed out waiting for ${lockPath}`);
+      }
       sleepSync(25);
     }
   }
   try {
     return fn();
   } finally {
-    rmSync(lockPath, { force: true });
+    if (readLock(lockPath) === token) rmSync(lockPath, { force: true });
   }
 }

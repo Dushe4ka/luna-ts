@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -22,6 +23,7 @@ import {
   setApiKey,
   unsetApiKey,
 } from "../src/config/credentials.ts";
+import { writePrivate } from "../src/config/files.ts";
 import { PROVIDERS, type ProviderSpec } from "../src/config/providers.ts";
 
 let dir: string;
@@ -139,11 +141,32 @@ describe("credentials", () => {
     },
   );
 
-  test("a failure mid-write leaves the old file intact", () => {
+  test("a failed atomic write leaves the old file intact and no temp files", () => {
     setApiKey("anthropic", "old", { env, registry: reg });
-    // каталог вместо временного файла не мешает: проверяем, что при ошибке старый файл цел
+    // rename поверх непустого каталога падает уже после записи временного файла
+    const blocked = join(dir, "blocked");
+    mkdirSync(join(blocked, "inner"), { recursive: true });
+    expect(() => writePrivate(blocked, "x")).toThrow();
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    expect(existsSync(join(blocked, "inner"))).toBe(true);
     expect(() => setApiKey("anthropic", "bad key", { env, registry: reg })).toThrow();
     expect(getApiKey("anthropic", env)).toBe("old");
+    expect(readdirSync(join(dir, "luna")).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("unset without a file creates nothing", () => {
+    expect(unsetApiKey("anthropic", { env })).toBe(false);
+    expect(existsSync(join(dir, "luna"))).toBe(false);
+  });
+
+  test("prototype-polluting provider names are refused", () => {
+    const custom: Record<string, ProviderSpec> = {};
+    for (const name of ["__proto__", "constructor", "prototype"]) {
+      const spec = { ...reg.anthropic, key: name } as ProviderSpec;
+      Object.defineProperty(custom, name, { value: spec, enumerable: true });
+      expect(() => setApiKey(name, "k", { env, registry: custom })).toThrow(LunaConfigError);
+    }
+    expect(existsSync(path())).toBe(false);
   });
 
   test("mask", () => {
