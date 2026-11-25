@@ -12,6 +12,7 @@ export * from "./providers/guard.ts";
 export * from "./providers/json.ts";
 export * from "./providers/openai-chat.ts";
 export * from "./providers/openai-responses.ts";
+export * from "./providers/rategate.ts";
 export * from "./providers/retry.ts";
 export * from "./providers/sse.ts";
 export * from "./providers/types.ts";
