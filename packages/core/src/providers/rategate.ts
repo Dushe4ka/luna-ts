@@ -14,13 +14,30 @@ const positive = (rpm: number) => {
   return rpm;
 };
 
+/** Ждёт `wait`, но сразу отклоняется, если `signal` отменён (слушатель снимается). */
+function waitOrAbort(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return wait;
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    wait.then(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
 /**
  * Токен-бакет на все запросы к моделям процесса. 429 ставит всех на паузу по Retry-After
  * и вдвое снижает темп; после 10 спокойных минут темп растёт на 10% цели в минуту.
  * Один экземпляр на процесс создаёт приложение и передаёт явно.
  */
 export class RateGate {
-  target: number;
+  private targetRpm: number;
   private rate: number;
   private stamp: number;
   private tokens: number;
@@ -32,7 +49,7 @@ export class RateGate {
   private readonly sleep: Sleep;
 
   constructor(rpm: number = DEFAULT_RPM, deps: { clock?: () => number; sleep?: Sleep } = {}) {
-    this.target = positive(rpm);
+    this.targetRpm = positive(rpm);
     this.rate = rpm;
     this.clock = deps.clock ?? (() => performance.now() / 1000);
     this.sleep = deps.sleep ?? defaultSleep;
@@ -44,14 +61,19 @@ export class RateGate {
     return this.rate;
   }
 
+  /** Целевой темп; меняется только через `setTarget` (с проверкой). */
+  get target(): number {
+    return this.targetRpm;
+  }
+
   onRate(listener: (rpm: number) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
   setTarget(rpm: number): void {
-    this.target = positive(rpm);
-    if (this.recoverFrom === null || this.rate > this.target) this.setRate(this.target);
+    this.targetRpm = positive(rpm);
+    if (this.recoverFrom === null || this.rate > this.targetRpm) this.setRate(this.targetRpm);
   }
 
   private capacity(): number {
@@ -75,8 +97,8 @@ export class RateGate {
     if (this.recoverFrom === null || now < this.recoverFrom) return;
     const minutes = (now - this.recoverFrom) / 60;
     this.recoverFrom = now;
-    const rate = Math.min(this.target, this.rate + this.target * RECOVER_STEP * minutes);
-    if (rate >= this.target) this.recoverFrom = null;
+    const rate = Math.min(this.targetRpm, this.rate + this.targetRpm * RECOVER_STEP * minutes);
+    if (rate >= this.targetRpm) this.recoverFrom = null;
     this.setRate(rate);
   }
 
@@ -89,8 +111,11 @@ export class RateGate {
 
   /** Ждёт, пока можно отправить ещё один запрос (по очереди, честно). */
   acquire(signal?: AbortSignal): Promise<void> {
-    const turn = this.queue.then(() => this.take(signal));
-    this.queue = turn.catch(() => {});
+    const prev = this.queue;
+    const turn = waitOrAbort(prev, signal).then(() => this.take(signal));
+    // следующий ждёт и предыдущих, и этот ход (даже отменённый заранее),
+    // иначе отмена в очереди пустила бы запросы вне очереди
+    this.queue = Promise.all([prev, turn.catch(() => {})]).then(() => {});
     return turn;
   }
 
@@ -126,10 +151,12 @@ export class RateGate {
 }
 
 /**
- * Каждый запрос сначала проходит gate. 429 до вывода штрафует gate и повторяется
+ * Каждая попытка сначала берёт токен gate. Внутренний адаптер при этом по-прежнему сам
+ * повторяет 5xx и сетевые ошибки (до DEFAULT_RETRY.attempts) в пределах одного токена;
+ * только 429 возвращаются сюда. 429 до вывода штрафует gate и повторяется
  * (всего до `attempts` запросов); 429 после начала вывода или последний — пробрасывается.
- * Внутренний провайдер сам 429 не повторяет (`withRetry` с rateLimit: false), иначе
- * одна логическая попытка отправила бы несколько HTTP-запросов мимо gate.
+ * Внутренний провайдер 429 не повторяет (`withRetry` с rateLimit: false), иначе
+ * один токен превратился бы в несколько запросов, а gate не увидел бы штрафов.
  */
 export class GatedProvider implements Provider {
   readonly name: string;

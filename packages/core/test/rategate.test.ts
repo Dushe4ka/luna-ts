@@ -116,6 +116,66 @@ describe("RateGate", () => {
     expect(gate.rpm).toBe(30);
   });
 
+  test("concurrent acquires resolve in call order, spaced at the rate", async () => {
+    const t = virtualTime();
+    const gate = new RateGate(60, t);
+    const order: number[] = [];
+    await Promise.all(
+      Array.from({ length: 9 }, (_, i) => gate.acquire().then(() => order.push(i))),
+    );
+    expect(order).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    // 6 сразу (ёмкость), остальные по одному в секунду
+    expect(t.sleeps.length).toBe(3);
+    expect(t.clock()).toBeCloseTo(3, 5);
+  });
+
+  test("aborting a queued acquire rejects at once and does not stall the others", async () => {
+    let now = 0;
+    const release: Array<() => void> = [];
+    const gate = new RateGate(60, {
+      clock: () => now,
+      sleep: (ms) =>
+        new Promise<void>((resolve) => {
+          release.push(() => {
+            now += ms / 1000;
+            resolve();
+          });
+        }),
+    });
+    gate.penalize(3);
+    const order: string[] = [];
+    const a = gate.acquire().then(() => order.push("a"));
+    const ctl = new AbortController();
+    const b = gate.acquire(ctl.signal).then(
+      () => order.push("b"),
+      () => order.push("b-aborted"),
+    );
+    const c = gate.acquire().then(() => order.push("c"));
+    await Promise.resolve();
+    ctl.abort(new Error("stop"));
+    await b;
+    // голова ещё спит на блокировке, а отменённый уже отклонён
+    expect(order).toEqual(["b-aborted"]);
+    expect(release.length).toBe(1);
+    release.shift()?.();
+    await Promise.all([a, c]);
+    expect(order).toEqual(["b-aborted", "a", "c"]);
+  });
+
+  test("an already aborted signal rejects without waiting", async () => {
+    const gate = new RateGate(60, virtualTime());
+    const ctl = new AbortController();
+    ctl.abort(new Error("gone"));
+    await expect(gate.acquire(ctl.signal)).rejects.toThrow("gone");
+  });
+
+  test("target is read-only outside setTarget", () => {
+    const gate = new RateGate(60, virtualTime());
+    expect(gate.target).toBe(60);
+    gate.setTarget(20);
+    expect(gate.target).toBe(20);
+  });
+
   test("rpm must be positive", () => {
     expect(() => new RateGate(0)).toThrow("rpm must be > 0");
     expect(() => new RateGate(5).setTarget(-1)).toThrow("rpm must be > 0");
