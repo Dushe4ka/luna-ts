@@ -12,13 +12,15 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 
 ## Структура
 
-- `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1), JSON Schema
+- `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1); JSON Schema — `schema/`, генерация `bun run gen:schema`
 - `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `providers/`, `loop.ts`
-- `apps/luna` — CLI
+- `apps/luna` — CLI (`luna run`), пресеты провайдеров `presets.ts`, ключи `credentials.ts`
+- `scripts/` — `gen-schema.ts`, `python/` (экспорт эталонных данных из Python-версии)
 
 ## Соглашения
 
 - Дочерние процессы только через `packages/core/src/platform/process.ts`.
 - Тесты не ходят в сеть: `FakeProvider` и подменённый `fetch`.
 - Каждый `switch` по событиям заканчивается `assertNever`.
-- Пути агента — только через `Workspace` (типы `AbsPath`/`RelPath`).
+- Пути агента — только через `Workspace` (типы `AbsPath`/`RelPath`); `\` в них — разделитель на любой ОС.
+- `packages/protocol/test/fixtures/python-wire.json` генерируется Python-экспортёром и исключён из biome.
