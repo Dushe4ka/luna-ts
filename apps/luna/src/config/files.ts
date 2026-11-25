@@ -50,9 +50,18 @@ export function writePrivate(path: string, text: string): void {
   replaceFile(path, text, 0o600);
 }
 
-/** Обычный файл настроек (config.toml): права по умолчанию 0644 с учётом umask. */
+/**
+ * Обычный файл настроек (config.toml): права существующего файла сохраняются, у нового —
+ * 0644 с учётом umask.
+ */
 export function writeAtomic(path: string, text: string): void {
-  replaceFile(path, text, 0o644);
+  let mode = 0o644;
+  try {
+    mode = statSync(realpathSync(path)).mode & 0o777;
+  } catch {
+    // файла ещё нет
+  }
+  replaceFile(path, text, mode);
 }
 
 /** Сколько пустой lock считается «ещё пишется», прежде чем его заберут. */

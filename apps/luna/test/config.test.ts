@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -290,6 +291,18 @@ describe("ported from test_config.py", () => {
       expect(() => load()).toThrow(LunaConfigError);
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "an existing config.toml keeps its mode after a write",
+    () => {
+      const path = configPath(env);
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, "# mine\n", { mode: 0o600 });
+      chmodSync(path, 0o600);
+      setConfigValues({ "agent.verify_command": "pytest -q" }, env);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    },
+  );
 
   test("verify_command, model.fast and format_command are settable", () => {
     setConfigValues({ "agent.verify_command": "pytest -q" }, env);
