@@ -55,6 +55,9 @@ export function writeAtomic(path: string, text: string): void {
   replaceFile(path, text, 0o644);
 }
 
+/** Сколько пустой lock считается «ещё пишется», прежде чем его заберут. */
+const FOREIGN_GRACE_MS = 300;
+
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /** Жив ли процесс-владелец; при неопределённости считаем живым. */
@@ -125,15 +128,20 @@ export function withFileLock<T>(
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       const content = readLock(lockPath);
       if (content !== null) {
-        const pid = Number.parseInt(content.split("\n")[0] ?? "", 10);
-        let old = false;
+        const [first = "", token = ""] = content.split("\n");
+        const pid = Number.parseInt(first, 10);
+        let age = 0;
         try {
-          old = Date.now() - statSync(lockPath).mtimeMs > stale;
+          age = Date.now() - statSync(lockPath).mtimeMs;
         } catch {
           // lock уже сняли
         }
+        const old = age > stale;
         const dead = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
-        if (old || dead) {
+        // Пустой или чужого формата lock (например, оставленный flock-версией на Python) —
+        // брошенный. Короткая отсрочка: наш же lock между открытием и записью токена пуст.
+        const foreign = !(Number.isInteger(pid) && pid > 0 && token) && age > FOREIGN_GRACE_MS;
+        if (old || dead || foreign) {
           takeOver(lockPath, content);
           continue;
         }

@@ -21,6 +21,19 @@ describe("withFileLock", () => {
     expect(existsSync(lock)).toBe(false);
   });
 
+  test("an empty lock left by the Python flock version does not block", () => {
+    writeFileSync(lock, "");
+    const started = Date.now();
+    expect(withFileLock(lock, () => "ok", { timeoutMs: 5_000, staleMs: 60_000 })).toBe("ok");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("a lock of a foreign format is treated as abandoned", () => {
+    writeFileSync(lock, "not-a-pid");
+    expect(withFileLock(lock, () => "ok", { timeoutMs: 5_000, staleMs: 60_000 })).toBe("ok");
+  });
+
   test("the lock is released after fn throws", () => {
     expect(() =>
       withFileLock(lock, () => {
