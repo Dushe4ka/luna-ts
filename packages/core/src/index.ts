@@ -3,6 +3,7 @@ export * from "./loop.ts";
 export * from "./platform/paths.ts";
 export * from "./platform/process.ts";
 export * from "./providers/accumulator.ts";
+export * from "./providers/anthropic.ts";
 export * from "./providers/fake.ts";
 export * from "./providers/guard.ts";
 export * from "./providers/json.ts";
