@@ -1,0 +1,101 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { ToolError } from "./errors.ts";
+import { type AbsPath, type RelPath, realpathLoose } from "./platform/paths.ts";
+
+const IS_WIN = process.platform === "win32";
+const DRIVE_LETTER = /^[A-Za-z]:[\\/]/;
+const UNC = /^\\\\/;
+/** Корневая форма без диска — «виртуальный корень» агента; `\` — разделитель только на Windows. */
+const ROOTED: readonly string[] = IS_WIN ? ["/", "\\"] : ["/"];
+const ROOT_FORMS: ReadonlySet<string> = new Set(["", ".", ...ROOTED]);
+
+export const IGNORED_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".luna",
+  "dist",
+  "build",
+  ".tox",
+]);
+
+/** Корень проекта и правила, по которым пути агента разрешаются внутрь него. */
+export class Workspace {
+  readonly root: AbsPath;
+
+  constructor(root: string) {
+    this.root = realpathLoose(root) as AbsPath;
+  }
+
+  /** Абсолютный путь для пути агента или `ToolError` (`outside_workspace` / `invalid_path`). */
+  resolve(path: string): AbsPath {
+    const raw = String(path ?? "").trim();
+    if (raw.includes("\0")) {
+      throw new ToolError(
+        `invalid path: ${JSON.stringify(raw)} (embedded null byte)`,
+        "invalid_path",
+      );
+    }
+    const foreign = DRIVE_LETTER.test(raw) || UNC.test(raw);
+    if (foreign && !IS_WIN) throw this.outside(raw);
+    if (ROOT_FORMS.has(raw)) return this.root;
+
+    let candidate = expandHome(raw);
+    if (foreign) {
+      // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
+    } else if (isAbsolute(candidate) || ROOTED.some((r) => raw.startsWith(r))) {
+      if (!this.under(realpathLoose(candidate))) {
+        const parts = raw.replaceAll("\\", "/").split("/").filter(Boolean);
+        const first = parts[0] ?? "";
+        const onHost = first !== "" && existsSync(join("/", first));
+        const inProject = first !== "" && existsSync(join(this.root, first));
+        if (onHost && !inProject) throw this.outside(raw);
+        candidate = join(this.root, ...parts);
+      }
+    } else {
+      candidate = join(this.root, candidate);
+    }
+    const resolved = realpathLoose(candidate);
+    if (!this.under(resolved)) throw this.outside(raw);
+    return resolved as AbsPath;
+  }
+
+  /** Путь относительно корня, с `/`. */
+  rel(path: string): RelPath {
+    const absolute = isAbsolute(path) ? realpathLoose(path) : this.resolve(path);
+    if (!this.under(absolute)) throw this.outside(path);
+    const rel = relative(this.root, absolute).split(sep).join("/");
+    return (rel || ".") as RelPath;
+  }
+
+  static ignored(rel: string): boolean {
+    return rel.split("/").some((part) => IGNORED_DIRS.has(part));
+  }
+
+  private under(path: string): boolean {
+    const rel = relative(this.root, path);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  }
+
+  private outside(raw: string): ToolError {
+    return new ToolError(
+      `outside the project: ${raw} (project root is ${this.root})`,
+      "outside_workspace",
+    );
+  }
+}
+
+function expandHome(raw: string): string {
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(homedir(), raw.slice(2));
+  return raw;
+}
