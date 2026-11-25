@@ -26,6 +26,10 @@ function problem(event: ModelEvent, opened: Set<number>): string | null {
     case "usage":
     case "stop":
       return null;
+    default: {
+      const unknown: never = event;
+      return `unknown event type ${String((unknown as { type?: unknown }).type)}`;
+    }
   }
 }
 

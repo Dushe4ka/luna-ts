@@ -87,6 +87,9 @@ export async function* postSse(
     yield* parseSse(response.body);
   } catch (err) {
     if (init.signal.aborted || err instanceof ProviderError) throw err;
-    throw new ProviderError(`network error: ${(err as Error).message}`, "network");
+    throw new ProviderError(
+      `network error: ${err instanceof Error ? err.message : String(err)}`,
+      "network",
+    );
   }
 }

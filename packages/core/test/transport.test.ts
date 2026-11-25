@@ -22,6 +22,8 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("")).toBeNull();
     expect(parseRetryAfter("-3")).toBeNull();
     expect(parseRetryAfter("soon")).toBeNull();
+    expect(parseRetryAfter("1.")).toBeNull();
+    expect(parseRetryAfter("+5")).toBeNull();
     expect(parseRetryAfter(null)).toBeNull();
   });
 });
@@ -58,6 +60,21 @@ describe("withRetries", () => {
       ),
     );
     expect(delays).toEqual([1000, 1500, 300_000]);
+  });
+
+  test("a zero Retry-After falls back to exponential backoff", async () => {
+    const delays: number[] = [];
+    const src = failing([new ProviderError("slow", "rate_limit", 429, 0)]);
+    await collect(
+      withRetries(
+        src.open,
+        { attempts: 2, baseDelayMs: 700, maxDelayMs: 1500, rateLimit: true },
+        async (ms) => {
+          delays.push(ms);
+        },
+      ),
+    );
+    expect(delays).toEqual([700]);
   });
 
   test("gives up after the attempts and rethrows the last error", async () => {
@@ -102,6 +119,13 @@ describe("guardStream", () => {
       yield { type: "tool_call_delta", index: 3, argsJson: "{}" };
     }
     await expect(collect(guardStream(bad(), never))).rejects.toThrow("which never started");
+  });
+
+  test("an event of unknown type is a descriptive error", async () => {
+    async function* odd(): AsyncGenerator<ModelEvent> {
+      yield { type: "mystery" } as unknown as ModelEvent;
+    }
+    await expect(collect(guardStream(odd(), never))).rejects.toThrow("unknown event type mystery");
   });
 
   test("an abort passes through untouched", async () => {
