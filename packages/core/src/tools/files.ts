@@ -1,5 +1,5 @@
 import { readFile as readBytes, readdir, stat } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { z } from "zod";
 import { Workspace } from "../workspace.ts";
 import { defineTool, fail, ok } from "./base.ts";
@@ -8,6 +8,8 @@ export const READ_LIMIT = 100;
 export const READ_BUDGET = 40_000;
 export const LINE_CLIP = 2_000;
 export const MAX_RESULTS = 200;
+export const GREP_MAX_FILE = 2_000_000;
+export const IMAGE_MAX = 5_000_000;
 export const IMAGE_TYPES: Readonly<Record<string, string>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -29,6 +31,19 @@ const extension = (path: string) => {
   const dot = path.lastIndexOf(".");
   return dot < 0 ? "" : path.slice(dot).toLowerCase();
 };
+/**
+ * Имя для показа: лексическое, от корня проекта, без раскрытия ссылок.
+ * `null` — запись ведёт за пределы проекта (или не разрешается): такие пропускаем.
+ */
+function shown(workspace: Workspace, abs: string): string | null {
+  try {
+    workspace.rel(abs);
+  } catch {
+    return null;
+  }
+  return relative(workspace.root, abs).split(sep).join("/") || ".";
+}
+const cancelled = (name: string) => fail(`${name} cancelled by the user`);
 const moreLine = (total: number) => (total > MAX_RESULTS ? `\n… ${total - MAX_RESULTS} more` : "");
 
 export const ls = defineTool({
@@ -47,10 +62,14 @@ export const ls = defineTool({
         Number(b.isDirectory()) - Number(a.isDirectory()) ||
         a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
     );
-    const rows = entries.map((e) => {
-      const rel = workspace.rel(join(target, e.name));
-      return e.isDirectory() ? `${rel}/` : rel;
-    });
+    const rows: string[] = [];
+    for (const e of entries) {
+      const rel = shown(workspace, join(target, e.name));
+      if (rel === null) continue;
+      const isDir =
+        e.isDirectory() || (e.isSymbolicLink() && (await isDirLink(join(target, e.name))));
+      rows.push(isDir ? `${rel}/` : rel);
+    }
     return ok(rows.join("\n") || "(empty directory)", `${rows.length} entries`);
   },
 });
@@ -68,8 +87,13 @@ export const readFile = defineTool({
     const rel = workspace.rel(target);
     const info = await stat(target).catch(() => null);
     if (!info?.isFile()) return fail(`file not found: ${rel}`);
-    const data = await readBytes(target);
     const media = IMAGE_TYPES[extension(target)];
+    if (media && info.size > IMAGE_MAX) {
+      return fail(
+        `${rel} is too large to attach as an image (${info.size} bytes, limit ${IMAGE_MAX})`,
+      );
+    }
+    const data = await readBytes(target);
     if (media) {
       state.seen.add(rel);
       return {
@@ -114,7 +138,7 @@ export const glob = defineTool({
     pattern: z.string().describe('Glob such as "**/*.ts".'),
     path: z.string().default(".").describe("Directory to search from."),
   }),
-  async run({ pattern, path }, { workspace }) {
+  async run({ pattern, path }, { workspace, signal }) {
     const base = workspace.resolve(path);
     const hits: Array<{ mtime: number; rel: string }> = [];
     for await (const found of new Bun.Glob(pattern).scan({
@@ -122,12 +146,9 @@ export const glob = defineTool({
       onlyFiles: true,
       dot: true,
     })) {
-      let rel: string;
-      try {
-        rel = workspace.rel(join(base, found));
-      } catch {
-        continue; // шаблон с ".." увёл наружу — молча пропускаем
-      }
+      if (signal.aborted) return cancelled("glob");
+      const rel = shown(workspace, join(base, found));
+      if (rel === null) continue; // ссылка или шаблон с ".." увёл наружу
       if (Workspace.ignored(rel)) continue;
       const info = await stat(join(base, found));
       hits.push({ mtime: info.mtimeMs, rel });
@@ -154,7 +175,7 @@ export const grep = defineTool({
       .describe("files_with_matches, content (path:line:text) or count."),
     max_count: z.number().int().positive().optional().describe("Maximum matches per file."),
   }),
-  async run(args, { workspace }) {
+  async run(args, { workspace, signal }) {
     let regex: RegExp;
     try {
       regex = new RegExp(args.pattern);
@@ -165,13 +186,19 @@ export const grep = defineTool({
     const info = await stat(base).catch(() => null);
     if (!info) return fail(`not found: ${args.path}`);
     const nameFilter = args.glob ? new Bun.Glob(args.glob) : null;
-    const files = info.isFile() ? [base as string] : await walk(base);
+    const files = info.isFile()
+      ? [lexicalFile(workspace, args.path, base)]
+      : await walk(base, signal);
     const rows: Array<{ rel: string; line: number; text: string }> = [];
     for (const file of files) {
+      if (signal.aborted) return cancelled("grep");
       if (nameFilter && !nameFilter.match(basename(file))) continue;
+      const rel = shown(workspace, file);
+      if (rel === null) continue;
+      const size = await stat(file).catch(() => null);
+      if (!size?.isFile() || size.size > GREP_MAX_FILE) continue;
       const data = await readBytes(file).catch(() => null);
       if (!data || isBinary(data)) continue;
-      const rel = workspace.rel(file);
       let hits = 0;
       const lines = splitLines(new TextDecoder().decode(data));
       for (let n = 0; n < lines.length; n++) {
@@ -194,11 +221,14 @@ export const grep = defineTool({
           ? `${r.rel}:${r.text}`
           : r.rel,
     );
-    const shown = lines.slice(0, MAX_RESULTS);
-    return ok(
-      shown.length ? shown.join("\n") + moreLine(lines.length) : "no matches",
-      `${lines.length} results`,
-    );
+    const head = lines.slice(0, MAX_RESULTS);
+    let body = head.join("\n");
+    let note = moreLine(lines.length);
+    if (args.output_mode === "content" && body.length > READ_BUDGET) {
+      body = body.slice(0, READ_BUDGET);
+      note = `\n… truncated (output limited to ${READ_BUDGET} characters)`;
+    }
+    return ok(head.length ? body + note : "no matches", `${lines.length} results`);
   },
 });
 
@@ -206,12 +236,25 @@ export const grep = defineTool({
  * Все файлы под `base`. Явно названный каталог ищется всегда; IGNORED_DIRS
  * отсекают только то, что найдено ниже него.
  */
-async function walk(base: string): Promise<string[]> {
+async function walk(base: string, signal: AbortSignal): Promise<string[]> {
   const out: string[] = [];
   for await (const found of new Bun.Glob("**/*").scan({ cwd: base, onlyFiles: true, dot: true })) {
+    if (signal.aborted) break;
     const below = relative(base, join(base, found)).split(sep).join("/");
     if (Workspace.ignored(below)) continue;
     out.push(join(base, found));
   }
   return out.sort();
+}
+
+async function isDirLink(path: string): Promise<boolean> {
+  return (await stat(path).catch(() => null))?.isDirectory() ?? false;
+}
+
+/** Явно названный файл показываем под тем именем, что дал агент (ссылка не раскрывается). */
+function lexicalFile(workspace: Workspace, path: string, resolved: string): string {
+  const raw = path.trim();
+  if (isAbsolute(raw) || raw.startsWith("~")) return resolved;
+  const lexical = normalize(join(workspace.root, raw));
+  return relative(workspace.root, lexical).startsWith("..") ? resolved : lexical;
 }

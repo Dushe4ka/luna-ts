@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolContext } from "@luna/core";
@@ -110,5 +110,87 @@ describe("grep", () => {
 
   test("invalid regex", async () => {
     expect((await textOf(grep, { pattern: "(" })).text).toContain("invalid regex");
+  });
+});
+
+const posix = process.platform === "win32" ? describe.skip : describe;
+
+posix("symlinks", () => {
+  let outside: string;
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "снаружи-"));
+    writeFileSync(join(outside, "secret.txt"), "main secret\n");
+    symlinkSync(outside, join(dir, "out-link"));
+    symlinkSync(join(dir, "src", "a.py"), join(dir, "in-link.py"));
+    symlinkSync(join(dir, "src"), join(dir, "src-link"));
+  });
+  afterEach(() => rmSync(outside, { recursive: true, force: true }));
+
+  test("ls skips outside links and shows lexical names", async () => {
+    const out = await textOf(ls, {});
+    expect(out.isError).toBe(false);
+    const rows = out.text.split("\n");
+    expect(rows).not.toContain("out-link");
+    expect(rows).not.toContain("out-link/");
+    expect(rows).toContain("in-link.py");
+    expect(rows).toContain("src-link/");
+  });
+
+  test("grep skips outside links and reports lexical names", async () => {
+    const out = await textOf(grep, { pattern: "main", output_mode: "content" });
+    expect(out.isError).toBe(false);
+    expect(out.text).not.toContain("secret");
+    const named = await textOf(grep, {
+      pattern: "main",
+      path: "in-link.py",
+      output_mode: "content",
+    });
+    expect(named.text).toBe("in-link.py:1:def main():");
+  });
+
+  test("glob shows lexical names", async () => {
+    expect((await textOf(glob, { pattern: "in-link.py" })).text).toBe("in-link.py");
+  });
+});
+
+describe("abort", () => {
+  test("pre-aborted grep returns cancel", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const out = await grep.invoke({ ...ctx, signal: ac.signal }, { pattern: "main" });
+    expect(out.isError).toBe(true);
+    expect(JSON.stringify(out.content)).toContain("cancelled");
+  });
+
+  test("grep aborted mid-walk stops quickly", async () => {
+    for (let i = 0; i < 300; i++) writeFileSync(join(dir, "src", `f${i}.txt`), "main\n");
+    const ac = new AbortController();
+    const run = grep.invoke({ ...ctx, signal: ac.signal }, { pattern: "main" });
+    ac.abort();
+    const out = await run;
+    expect(out.isError).toBe(true);
+    expect(JSON.stringify(out.content)).toContain("cancelled");
+  });
+});
+
+describe("budgets", () => {
+  test("grep skips files over 2 MB", async () => {
+    writeFileSync(join(dir, "huge.txt"), `main\n${"x".repeat(2_000_001)}`);
+    expect((await textOf(grep, { pattern: "main" })).text).toBe("src/a.py\nsrc/b.py");
+  });
+
+  test("content output is capped", async () => {
+    const line = `main ${"y".repeat(500)}\n`;
+    writeFileSync(join(dir, "wide.txt"), line.repeat(150));
+    const out = await textOf(grep, { pattern: "main", output_mode: "content" });
+    expect(out.text.length).toBeLessThan(40_300);
+    expect(out.text).toContain("… truncated");
+  });
+
+  test("oversized image refused", async () => {
+    writeFileSync(join(dir, "big.png"), Buffer.alloc(5_000_001, 1));
+    const out = await textOf(readFile, { file_path: "big.png" });
+    expect(out.isError).toBe(true);
+    expect(out.text).toContain("too large");
   });
 });
