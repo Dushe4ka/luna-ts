@@ -70,11 +70,24 @@ function info(key: string, e: Entry): ModelInfo {
   };
 }
 
+function stripUndefined(e: Entry): Entry {
+  return Object.fromEntries(Object.entries(e).filter(([, v]) => v !== undefined)) as Entry;
+}
+
 /** Лучшая запись каталога для модели: сначала overrides, потом встроенная таблица. */
 export function lookup(model: string, overrides: CatalogEntries = {}): ModelInfo {
   const own = best(overrides, model);
-  if (own) return info(own[0], looseEntry(own[1]));
   const hit = best(PACKAGED, model);
+  if (own) {
+    const mine = looseEntry(own[1]);
+    // Окно и возможности подставляются из встроенной записи, цены — только из своей.
+    const base: Entry = {};
+    if (hit) {
+      const { window, max_output, vision, reasoning } = hit[1];
+      Object.assign(base, { window, max_output, vision, reasoning });
+    }
+    return info(own[0], { ...stripUndefined(base), ...mine });
+  }
   if (hit) return info(hit[0], hit[1]);
   return info(model, {});
 }

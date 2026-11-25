@@ -29,6 +29,32 @@ describe("catalog", () => {
     ]);
   });
 
+  test("an override with only prices keeps window and capabilities of the packaged entry", () => {
+    const info = lookup("claude-sonnet-4-5", {
+      "claude-sonnet-4": { input: 1, output: 2 },
+    });
+    expect(info.contextWindow).toBe(200_000);
+    expect(info.maxOutput).toBe(64_000);
+    expect(info.vision).toBe(true);
+    expect(info.reasoning).toBe(true);
+    expect([info.inputPrice, info.outputPrice]).toEqual([1, 2]);
+    expect(info.cacheReadPrice).toBeNull();
+    expect(info.cacheWritePrice).toBeNull();
+  });
+
+  test("an override without prices does not inherit packaged prices", () => {
+    const info = lookup("claude-sonnet-4-5", { "claude-sonnet-4": { window: 300_000 } });
+    expect(info.contextWindow).toBe(300_000);
+    expect(info.inputPrice).toBeNull();
+    expect(info.outputPrice).toBeNull();
+  });
+
+  test("an override's own capability fields win over the packaged ones", () => {
+    const info = lookup("claude-sonnet-4-5", { "claude-sonnet-4": { vision: false } });
+    expect(info.vision).toBe(false);
+    expect(info.contextWindow).toBe(200_000);
+  });
+
   test("a malformed override value falls back instead of throwing", () => {
     const info = lookup("x-model", { "x-model": { window: "big", input: "cheap" } });
     expect(info.contextWindow).toBe(DEFAULT_WINDOW);
