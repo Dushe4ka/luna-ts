@@ -31,6 +31,19 @@ export interface CliDeps {
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] "prompt"
        luna --version`;
 
+function parseCliArgs(args: string[]) {
+  return parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      json: { type: "boolean", default: false },
+      provider: { type: "string", default: "deepseek" },
+      model: { type: "string" },
+      yes: { type: "boolean", default: false },
+    },
+  });
+}
+
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
     deps.out(`luna ${VERSION}\n`);
@@ -40,16 +53,15 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`${USAGE}\n`);
     return 2;
   }
-  const { values, positionals } = parseArgs({
-    args: argv.slice(1),
-    allowPositionals: true,
-    options: {
-      json: { type: "boolean", default: false },
-      provider: { type: "string", default: "deepseek" },
-      model: { type: "string" },
-      yes: { type: "boolean", default: false },
-    },
-  });
+  let parsed: ReturnType<typeof parseCliArgs>;
+  try {
+    parsed = parseCliArgs(argv.slice(1));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    deps.err(`${USAGE}\n${reason}\n`);
+    return 2;
+  }
+  const { values, positionals } = parsed;
   const prompt = positionals.join(" ").trim();
   if (!prompt || !isPresetName(values.provider)) {
     deps.err(`${USAGE}\nproviders: ${Object.keys(PRESETS).join(", ")}\n`);
@@ -57,7 +69,19 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const preset: Preset = PRESETS[values.provider];
   const configDir = userConfigDir(deps.env);
-  const apiKey = loadApiKey(values.provider, deps.env, configDir);
+  let apiKey: string | null;
+  try {
+    apiKey = loadApiKey(values.provider, deps.env, configDir);
+  } catch (err) {
+    deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+  if (apiKey === null && preset.envVar !== null) {
+    deps.err(
+      `error: no API key for ${values.provider}: set ${preset.envVar} or add [${values.provider}] api_key to ${join(configDir, "credentials.toml")}\n`,
+    );
+    return 1;
+  }
   const provider =
     deps.makeProvider?.(values.provider, apiKey) ??
     new OpenAIChat({
