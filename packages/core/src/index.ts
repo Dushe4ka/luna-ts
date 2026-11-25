@@ -5,6 +5,7 @@ export * from "./platform/process.ts";
 export * from "./providers/accumulator.ts";
 export * from "./providers/anthropic.ts";
 export * from "./providers/fake.ts";
+export * from "./providers/gigachat.ts";
 export * from "./providers/google.ts";
 export * from "./providers/guard.ts";
 export * from "./providers/json.ts";
