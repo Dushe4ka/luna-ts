@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { ToolError } from "./errors.ts";
+import { LunaError, ToolError } from "./errors.ts";
 import { type AbsPath, type RelPath, realpathLoose } from "./platform/paths.ts";
 
 const IS_WIN = process.platform === "win32";
@@ -53,7 +53,7 @@ export class Workspace {
     if (foreign) {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
     } else if (isAbsolute(candidate) || ROOTED.some((r) => raw.startsWith(r))) {
-      if (!this.under(realpathLoose(candidate))) {
+      if (!this.under(this.real(candidate))) {
         const parts = raw.replaceAll("\\", "/").split("/").filter(Boolean);
         const first = parts[0] ?? "";
         const onHost = first !== "" && existsSync(join("/", first));
@@ -64,14 +64,14 @@ export class Workspace {
     } else {
       candidate = join(this.root, candidate);
     }
-    const resolved = realpathLoose(candidate);
+    const resolved = this.real(candidate);
     if (!this.under(resolved)) throw this.outside(raw);
     return resolved as AbsPath;
   }
 
   /** Путь относительно корня, с `/`. */
   rel(path: string): RelPath {
-    const absolute = isAbsolute(path) ? realpathLoose(path) : this.resolve(path);
+    const absolute = isAbsolute(path) ? this.real(path) : this.resolve(path);
     if (!this.under(absolute)) throw this.outside(path);
     const rel = relative(this.root, absolute).split(sep).join("/");
     return (rel || ".") as RelPath;
@@ -79,6 +79,15 @@ export class Workspace {
 
   static ignored(rel: string): boolean {
     return rel.split("/").some((part) => IGNORED_DIRS.has(part));
+  }
+
+  private real(path: string): string {
+    try {
+      return realpathLoose(path);
+    } catch (err) {
+      if (err instanceof LunaError) throw new ToolError(err.message, "invalid_path");
+      throw err;
+    }
   }
 
   private under(path: string): boolean {

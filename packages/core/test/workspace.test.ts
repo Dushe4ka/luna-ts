@@ -64,6 +64,24 @@ describe("Workspace.resolve", () => {
     rmSync(outside, { recursive: true, force: true });
   });
 
+  test.if(posix)("dangling symlink pointing outside is refused", () => {
+    const outside = mkdtempSync(join(tmpdir(), "out-"));
+    symlinkSync(join(outside, "nope.txt"), join(dir, "dang"));
+    expect(kindOf(() => ws.resolve("dang"))).toBe("outside_workspace");
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  test.if(posix)("dangling symlink pointing inside resolves to the target", () => {
+    symlinkSync(join(dir, "src", "later.txt"), join(dir, "dang"));
+    expect<string>(ws.rel(ws.resolve("dang"))).toBe("src/later.txt");
+  });
+
+  test.if(posix)("symlink loop does not hang", () => {
+    symlinkSync(join(dir, "l2"), join(dir, "l1"));
+    symlinkSync(join(dir, "l1"), join(dir, "l2"));
+    expect(kindOf(() => ws.resolve("l1"))).toBe("invalid_path");
+  });
+
   test("not-yet-existing file resolves inside", () => {
     expect<string>(ws.rel(ws.resolve("new/dir/file.ts"))).toBe("new/dir/file.ts");
   });

@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { LunaError } from "../errors.ts";
 
@@ -15,11 +15,15 @@ export function toAbsPath(path: string): AbsPath {
   return realpathLoose(path) as AbsPath;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
 /**
  * Как Python `Path.resolve()`: раскрывает симлинки существующей части пути,
  * а несуществующий хвост просто дописывает (realpath требует существования).
+ * Битая ссылка (цель не существует) раскрывается по `readlink`, иначе через неё
+ * можно выйти за корень проекта. Цикл ссылок — `LunaError`.
  */
-export function realpathLoose(path: string): string {
+export function realpathLoose(path: string, hops = 0): string {
   const absolute = resolve(path);
   const tail: string[] = [];
   let current = absolute;
@@ -28,10 +32,24 @@ export function realpathLoose(path: string): string {
       const real = realpathSync.native(current);
       return tail.length ? join(real, ...tail.reverse()) : real;
     } catch {
+      if (isSymlink(current)) {
+        if (hops >= MAX_SYMLINK_HOPS) throw new LunaError(`too many symlinks: ${path}`);
+        const target = resolve(dirname(current), readlinkSync(current));
+        const real = realpathLoose(target, hops + 1);
+        return tail.length ? join(real, ...tail.reverse()) : real;
+      }
       const parent = dirname(current);
       if (parent === current) return absolute;
       tail.push(basename(current));
       current = parent;
     }
+  }
+}
+
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
   }
 }
