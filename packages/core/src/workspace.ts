@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { LunaError, ToolError } from "./errors.ts";
 import { type AbsPath, type RelPath, realpathLoose } from "./platform/paths.ts";
 
@@ -67,6 +67,16 @@ export class Workspace {
     const resolved = this.real(candidate);
     if (!this.under(resolved)) throw this.outside(raw);
     return resolved as AbsPath;
+  }
+
+  /** Как resolve, но последний компонент пути не раскрывается (для delete симлинка). */
+  resolveEntry(path: string): AbsPath {
+    const name = basename(path.replaceAll("\\", "/").replace(/\/+$/, ""));
+    if (name === "" || name === "." || name === "..") return this.resolve(path);
+    const parent = this.resolve(join(path, ".."));
+    const entry = join(parent, name);
+    if (!this.under(entry)) throw this.outside(path);
+    return entry as AbsPath;
   }
 
   /** Путь относительно корня, с `/`. */

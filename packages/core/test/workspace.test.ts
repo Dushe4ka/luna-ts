@@ -97,4 +97,8 @@ describe("Workspace helpers", () => {
     expect(Workspace.ignored("src/.luna/x")).toBe(true);
     expect(Workspace.ignored("src/a.py")).toBe(false);
   });
+  test.if(posix)("resolveEntry keeps a symlink unresolved", () => {
+    symlinkSync(join(dir, "src"), join(dir, "lnk"));
+    expect(ws.resolveEntry("lnk")).toBe(join(ws.root, "lnk") as never);
+  });
 });

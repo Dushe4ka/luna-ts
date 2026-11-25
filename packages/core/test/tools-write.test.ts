@@ -1,0 +1,188 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  deleteTool,
+  editFile,
+  execute,
+  newToolState,
+  readFile,
+  type Tool,
+  type ToolContext,
+  Workspace,
+  writeFile,
+} from "@luna/core";
+
+let dir: string;
+let ctx: ToolContext;
+const run = async (tool: Tool, args: Record<string, unknown>) => {
+  const out = await tool.invoke(ctx, args);
+  return { ...out, text: out.content.map((p) => (p.type === "text" ? p.text : "")).join("") };
+};
+const read = (p: string) => readFileSync(join(dir, p), "utf8");
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "правки-"));
+  ctx = {
+    workspace: new Workspace(dir),
+    signal: new AbortController().signal,
+    sessionId: "s",
+    callId: "c",
+    state: newToolState(),
+  };
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("write_file", () => {
+  test("creates a new file with parent dirs", async () => {
+    expect((await run(writeFile, { file_path: "a/b/c.txt", content: "hi\n" })).isError).toBe(false);
+    expect(read("a/b/c.txt")).toBe("hi\n");
+  });
+
+  test("refuses to overwrite a file it has not read", async () => {
+    writeFileSync(join(dir, "x.txt"), "old");
+    expect((await run(writeFile, { file_path: "x.txt", content: "new" })).text).toContain(
+      "read it first",
+    );
+    await run(readFile, { file_path: "x.txt" });
+    expect((await run(writeFile, { file_path: "x.txt", content: "new" })).isError).toBe(false);
+  });
+
+  test("keeps CRLF of an existing file", async () => {
+    writeFileSync(join(dir, "w.txt"), "a\r\nb\r\n");
+    await run(readFile, { file_path: "w.txt" });
+    await run(writeFile, { file_path: "w.txt", content: "x\ny\n" });
+    expect(read("w.txt")).toBe("x\r\ny\r\n");
+  });
+
+  test("describe names the file and line count", () => {
+    expect(writeFile.describe({ file_path: "a.ts", content: "1\n2\n" })).toBe(
+      "write a.ts (2 lines)",
+    );
+  });
+});
+
+describe("edit_file", () => {
+  beforeEach(() => writeFileSync(join(dir, "e.py"), "a = 1\nb = 1\n"));
+
+  test("unique replacement", async () => {
+    expect(
+      (await run(editFile, { file_path: "e.py", old_string: "a = 1", new_string: "a = 2" })).text,
+    ).toBe("edited e.py (1 replacement)");
+    expect(read("e.py")).toBe("a = 2\nb = 1\n");
+  });
+
+  test("ambiguous without replace_all, all with it", async () => {
+    expect(
+      (await run(editFile, { file_path: "e.py", old_string: "= 1", new_string: "= 3" })).text,
+    ).toContain("occurs 2 times");
+    await run(editFile, {
+      file_path: "e.py",
+      old_string: "= 1",
+      new_string: "= 3",
+      replace_all: true,
+    });
+    expect(read("e.py")).toBe("a = 3\nb = 3\n");
+  });
+
+  test("not found and identical strings", async () => {
+    expect(
+      (await run(editFile, { file_path: "e.py", old_string: "zzz", new_string: "y" })).text,
+    ).toContain("not found");
+    expect(
+      (await run(editFile, { file_path: "e.py", old_string: "a", new_string: "a" })).text,
+    ).toContain("identical");
+  });
+
+  test("dollar patterns in new_string are inserted literally", async () => {
+    await run(editFile, { file_path: "e.py", old_string: "a = 1", new_string: "a = '$&$1$$'" });
+    await run(editFile, {
+      file_path: "e.py",
+      old_string: "b = 1",
+      new_string: "b = '$&'",
+      replace_all: true,
+    });
+    expect(read("e.py")).toBe("a = '$&$1$$'\nb = '$&'\n");
+  });
+
+  test("multi-line edit in a CRLF file keeps CRLF", async () => {
+    writeFileSync(join(dir, "c.txt"), "one\r\ntwo\r\nthree\r\n");
+    await run(editFile, { file_path: "c.txt", old_string: "one\ntwo", new_string: "1\n2\n2.5" });
+    expect(read("c.txt")).toBe("1\r\n2\r\n2.5\r\nthree\r\n");
+  });
+
+  test("BOM is preserved", async () => {
+    writeFileSync(join(dir, "bom.txt"), "\uFEFFhello\n");
+    await run(editFile, { file_path: "bom.txt", old_string: "hello", new_string: "привет" });
+    expect(readFileSync(join(dir, "bom.txt"))[0]).toBe(0xef);
+    expect(read("bom.txt")).toBe("\uFEFFпривет\n");
+  });
+
+  test("non-UTF-8 file is refused", async () => {
+    writeFileSync(join(dir, "cp.txt"), Buffer.from([0xcf, 0xf0, 0xe8]));
+    expect(
+      (await run(editFile, { file_path: "cp.txt", old_string: "x", new_string: "y" })).text,
+    ).toContain("not UTF-8");
+  });
+});
+
+describe("delete", () => {
+  test("file, directory, root refused, missing", async () => {
+    writeFileSync(join(dir, "f.txt"), "x");
+    mkdirSync(join(dir, "d"));
+    writeFileSync(join(dir, "d", "g.txt"), "x");
+    expect((await run(deleteTool, { file_path: "f.txt" })).isError).toBe(false);
+    expect((await run(deleteTool, { file_path: "d" })).isError).toBe(false);
+    expect(existsSync(join(dir, "d"))).toBe(false);
+    expect((await run(deleteTool, { file_path: "." })).text).toContain("refusing");
+    expect((await run(deleteTool, { file_path: "nope" })).text).toContain("not found");
+  });
+
+  test.if(process.platform !== "win32")(
+    "a symlink to a directory removes only the link",
+    async () => {
+      mkdirSync(join(dir, "real"));
+      writeFileSync(join(dir, "real", "k.txt"), "keep");
+      symlinkSync(join(dir, "real"), join(dir, "link"));
+      await run(deleteTool, { file_path: "link" });
+      expect(existsSync(join(dir, "link"))).toBe(false);
+      expect(existsSync(join(dir, "real", "k.txt"))).toBe(true);
+    },
+  );
+});
+
+describe("execute", () => {
+  test("output with exit code, cwd is the project root", async () => {
+    writeFileSync(join(dir, "marker.txt"), "");
+    const out = await run(execute, { command: "ls" });
+    expect(out.text).toContain("marker.txt");
+    expect(out.text).toEndWith("[exit code 0]");
+    expect(out.detail).toBe("ran ls");
+  });
+
+  test("non-zero exit is an error result", async () => {
+    const out = await run(execute, { command: "echo bad; exit 2" });
+    expect(out).toMatchObject({ isError: true, detail: "exit 2: echo bad; exit 2" });
+  });
+
+  test("timeout must be positive; timed out command reported", async () => {
+    expect((await run(execute, { command: "true", timeout: 0 })).text).toContain(
+      "invalid arguments",
+    );
+    const out = await run(execute, { command: "sleep 10", timeout: 1 });
+    expect(out.text).toContain("timed out after 1s");
+  });
+
+  test("describe shows the command", () => {
+    expect(execute.describe({ command: "rm -rf build" })).toBe("$ rm -rf build");
+  });
+});
