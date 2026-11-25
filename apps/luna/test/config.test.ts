@@ -708,7 +708,10 @@ base_url = "https://mine.example"
     const path = setConfigValues({ "model.provider": "deepseek" }, env);
     expect(path).toBe(configPath(env));
     expect(readFileSync(path, "utf8")).toBe('[model]\nprovider = "deepseek"\n');
-    expect(statSync(path).mode & 0o777).toBe(0o644 & ~process.umask());
+    // Windows has no POSIX modes (always 0o666), so the mode is checked on POSIX only.
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o644 & ~process.umask());
+    }
   });
 
   test("rememberModel with null removes model.name", () => {
@@ -750,7 +753,10 @@ describe("writeAtomic", () => {
     writeAtomic(path, "a = 1\n");
     writeAtomic(path, "a = 2\n");
     expect(readFileSync(path, "utf8")).toBe("a = 2\n");
-    expect(statSync(path).mode & 0o777).toBe(0o644 & ~process.umask());
+    // Windows has no POSIX modes (always 0o666), so the mode is checked on POSIX only.
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o644 & ~process.umask());
+    }
     expect(readdirSync(join(home, "x"))).toEqual(["config.toml"]);
   });
 });
