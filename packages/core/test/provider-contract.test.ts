@@ -248,15 +248,35 @@ for (const c of CASES) {
                 provider: "someone_else",
               },
               { type: "text", text: "answer" },
+              { type: "tool_call", id: "call_pair_1", name: "ls", args: { path: "." }, extra: {} },
+            ]),
+            toolResultsMessage([
+              {
+                type: "tool_result",
+                call_id: "call_pair_1",
+                name: "ls",
+                is_error: false,
+                content: [{ type: "text", text: "TOOL-RESULT-TEXT" }],
+              },
             ]),
             userMessage("again"),
           ],
+          tools: [LS_TOOL],
         }),
       );
       const json = JSON.stringify(body);
       expect(json).not.toContain("SECRET-REASONING");
       expect(json).not.toContain("SIG-FOREIGN");
       expect(json).toContain("answer");
+      // вызов не пропал вместе с чужим reasoning: пара вызов/результат сохранена
+      expect(json).toContain("TOOL-RESULT-TEXT");
+      expect(json).toContain('"ls"');
+      // Google и GigaChat связывают вызов и результат по имени и порядку, id в проводе нет
+      if (c.name === "google") {
+        expect(json).toContain('"functionCall":{"name":"ls"');
+        expect(json).toContain('"functionResponse":{"name":"ls"');
+      } else if (c.name === "gigachat") expect(json).toContain('"function_call":{"name":"ls"');
+      else expect(json).toContain("call_pair_1");
     });
 
     test("a truncated stream is retried before output", async () => {
