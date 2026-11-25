@@ -1,0 +1,126 @@
+import type { ResultPart } from "@luna/protocol";
+import { z } from "zod";
+import { ToolError } from "../errors.ts";
+import type { RelPath } from "../platform/paths.ts";
+import type { Workspace } from "../workspace.ts";
+
+export interface ToolOutput {
+  content: ResultPart[];
+  isError: boolean;
+  /** Короткая строка для интерфейса. */
+  detail: string;
+}
+
+export const ok = (text: string, detail = ""): ToolOutput => ({
+  content: [{ type: "text", text }],
+  isError: false,
+  detail,
+});
+
+export const fail = (text: string): ToolOutput => ({
+  content: [{ type: "text", text }],
+  isError: true,
+  detail: (text.split("\n")[0] ?? "").slice(0, 120),
+});
+
+/** Состояние инструментов одной сессии. */
+export interface ToolState {
+  /** Файлы, которые агент прочитал или записал: перезаписывать можно только их. */
+  seen: Set<RelPath>;
+}
+
+export const newToolState = (): ToolState => ({ seen: new Set() });
+
+export interface ToolContext {
+  workspace: Workspace;
+  signal: AbortSignal;
+  sessionId: string;
+  callId: string;
+  state: ToolState;
+}
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+interface CommonDef<S extends z.ZodObject> {
+  name: string;
+  description: string;
+  params: S;
+  timeoutMs?: number;
+  run(args: z.output<S>, ctx: ToolContext): Promise<ToolOutput>;
+}
+
+/** Мутирующий инструмент обязан описать действие для диалога подтверждения. */
+export type ToolDef<S extends z.ZodObject> = CommonDef<S> &
+  (
+    | { mutating?: false; describe?: (args: z.output<S>) => string }
+    | { mutating: true; describe: (args: z.output<S>) => string }
+  );
+
+export interface Tool {
+  readonly name: string;
+  readonly description: string;
+  readonly mutating: boolean;
+  readonly spec: ToolSpec;
+  describe(args: Record<string, unknown>): string;
+  /** Никогда не бросает: любая ошибка — результат с `isError`. */
+  invoke(ctx: ToolContext, args: Record<string, unknown>): Promise<ToolOutput>;
+}
+
+export function defineTool<S extends z.ZodObject>(def: ToolDef<S>): Tool {
+  const { $schema: _drop, ...parameters } = z.toJSONSchema(def.params, {
+    io: "input",
+    unrepresentable: "any",
+  }) as Record<string, unknown>;
+  return {
+    name: def.name,
+    description: def.description,
+    mutating: def.mutating === true,
+    spec: { name: def.name, description: def.description, parameters },
+    describe(args) {
+      const parsed = def.params.safeParse(args);
+      return parsed.success && def.describe ? def.describe(parsed.data) : argsPreview(args);
+    },
+    async invoke(ctx, args) {
+      const parsed = def.params.safeParse(args);
+      if (!parsed.success) {
+        return fail(`invalid arguments for ${def.name}: ${z.prettifyError(parsed.error)}`);
+      }
+      const signals = [ctx.signal];
+      if (def.timeoutMs) signals.push(AbortSignal.timeout(def.timeoutMs));
+      const signal = AbortSignal.any(signals);
+      try {
+        return await untilAborted(def.run(parsed.data, { ...ctx, signal }), signal);
+      } catch (err) {
+        if (ctx.signal.aborted) return fail(`${def.name} cancelled by the user`);
+        if (signal.aborted && def.timeoutMs) {
+          return fail(`${def.name} timed out after ${def.timeoutMs / 1000}s`);
+        }
+        if (err instanceof ToolError) return fail(`${def.name}: ${err.message}`);
+        const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        return fail(`${def.name} failed: ${text}`);
+      }
+    },
+  };
+}
+
+/** Инструмент мог проигнорировать signal — не ждём его дольше отмены. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** Короткое превью аргументов для строки инструмента в интерфейсе. */
+export function argsPreview(args: Record<string, unknown>, limit = 40): string {
+  const first = Object.values(args).find((v): v is string => typeof v === "string");
+  if (first === undefined) return "";
+  const line = first.split("\n")[0] ?? "";
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
+}
