@@ -5,17 +5,18 @@ import {
   Agent,
   approveAll,
   builtinTools,
+  cost,
   EventLog,
-  OpenAIChat,
+  lookup,
   type Provider,
   readOnlyOnly,
   userConfigDir,
   Workspace,
 } from "@luna/core";
-import { assertNever, type TurnEvent } from "@luna/protocol";
+import { addUsage, assertNever, emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
 import pkg from "../package.json" with { type: "json" };
-import { loadApiKey } from "./credentials.ts";
-import { isPresetName, PRESETS, type Preset, type PresetName } from "./presets.ts";
+import { type LunaConfig, loadConfig } from "./config/config.ts";
+import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
 import { systemPrompt } from "./prompt.ts";
 
 export const VERSION: string = pkg.version;
@@ -25,7 +26,8 @@ export interface CliDeps {
   out: (text: string) => void;
   err: (text: string) => void;
   cwd: string;
-  makeProvider?: (name: PresetName, apiKey: string | null) => Provider;
+  /** Для тестов: подменяет адаптер после проверки конфига и ключа; `apiKey` всегда `null`. */
+  makeProvider?: (name: string, apiKey: string | null) => Provider;
 }
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] "prompt"
@@ -37,7 +39,7 @@ function parseCliArgs(args: string[]) {
     allowPositionals: true,
     options: {
       json: { type: "boolean", default: false },
-      provider: { type: "string", default: "deepseek" },
+      provider: { type: "string" },
       model: { type: "string" },
       yes: { type: "boolean", default: false },
     },
@@ -63,38 +65,50 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const { values, positionals } = parsed;
   const prompt = positionals.join(" ").trim();
-  if (!prompt || !isPresetName(values.provider)) {
-    deps.err(`${USAGE}\nproviders: ${Object.keys(PRESETS).join(", ")}\n`);
+  if (!prompt) {
+    deps.err(`${USAGE}\n`);
     return 2;
   }
-  const preset: Preset = PRESETS[values.provider];
-  const configDir = userConfigDir(deps.env);
-  let apiKey: string | null;
+  let config: LunaConfig;
   try {
-    apiKey = loadApiKey(values.provider, deps.env, configDir);
-  } catch (err) {
-    deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
-  }
-  if (apiKey === null && preset.envVar !== null) {
-    deps.err(
-      `error: no API key for ${values.provider}: set ${preset.envVar} or add [${values.provider}] api_key to ${join(configDir, "credentials.toml")}\n`,
-    );
-    return 1;
-  }
-  const provider =
-    deps.makeProvider?.(values.provider, apiKey) ??
-    new OpenAIChat({
-      apiKey,
-      baseUrl: preset.baseUrl,
-      name: values.provider,
-      sendReasoning: preset.sendReasoning ?? false,
+    config = loadConfig({
+      cli: { provider: values.provider, model: values.model },
+      env: deps.env,
+      cwd: deps.cwd,
     });
+    // --provider на другого провайдера без --model: модель из конфига принадлежит
+    // прежнему провайдеру, берём модель по умолчанию нового.
+    if (values.provider && !values.model) {
+      const base = loadConfig({ env: deps.env, cwd: deps.cwd });
+      if (base.provider !== config.provider) config = { ...config, model: null };
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    deps.err(`error: ${message}\n`);
+    return message.startsWith("Unknown provider") ? 2 : 1;
+  }
+  for (const warning of config.warnings) deps.err(`warning: ${warning}\n`);
+  const registry = mergeProviders(config.customProviders);
+  let provider: Provider;
+  let model: string;
+  try {
+    // Ключ проверяется всегда, даже с подменой адаптера: нет ключа — нет и запроса.
+    ({ provider, model } = buildProvider(config.provider, config.model, {
+      env: deps.env,
+      registry,
+    }));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    deps.err(`error: ${message}\n${keyHint(config.provider)}\n`);
+    return message.startsWith("Unknown provider") ? 2 : 1;
+  }
+  if (deps.makeProvider) provider = deps.makeProvider(config.provider, null);
+  const configDir = userConfigDir(deps.env);
   const workspace = new Workspace(deps.cwd);
   const log = new EventLog(deps.env.LUNA_DB ?? join(configDir, "luna.db"));
   const agent = new Agent({
     provider,
-    model: values.model ?? preset.defaultModel,
+    model,
     system: systemPrompt(workspace.root),
     tools: builtinTools(),
     workspace,
@@ -106,9 +120,13 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
   let failed = false;
+  let cancelled = false;
+  let total = emptyUsage();
   try {
     for await (const event of agent.run(sessionId, { text: prompt }, controller.signal)) {
       if (event.event === "error") failed = true;
+      if (event.event === "cancelled") cancelled = true;
+      if (event.event === "usage_delta") total = addUsage(total, event.usage);
       if (values.json) deps.out(`${JSON.stringify(event)}\n`);
       else render(event, deps);
     }
@@ -116,7 +134,17 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     process.off("SIGINT", onSigint);
     log.close();
   }
+  if (!values.json) deps.err(usageLine(model, total, config));
+  if (cancelled) return 130;
   return failed ? 1 : 0;
+}
+
+const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+function usageLine(model: string, total: Usage, config: LunaConfig): string {
+  const price = cost(total, lookup(model, config.pricing));
+  const money = price === null ? "" : ` · $${price.toFixed(4)}`;
+  return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
 }
 
 function render(event: TurnEvent, deps: CliDeps): void {

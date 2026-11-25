@@ -1,5 +1,7 @@
 import type { Message, Usage } from "@luna/protocol";
 import type { ToolSpec } from "../tools/base.ts";
+import type { RetryPolicy, Sleep } from "./retry.ts";
+import type { FetchLike } from "./sse.ts";
 
 export type StopReason = "end" | "tool_use" | "max_tokens" | "refusal";
 
@@ -34,4 +36,16 @@ export interface ModelRequest {
 export interface Provider {
   readonly name: string;
   stream(request: ModelRequest): AsyncIterable<ModelEvent>;
+  /** Та же конфигурация и общее состояние (OAuth-токен), но другая политика ретраев. */
+  withRetry?(policy: RetryPolicy): Provider;
+}
+
+/** Общие опции HTTP-адаптеров. */
+export interface AdapterOptions {
+  apiKey: string | null;
+  baseUrl?: string;
+  name?: string;
+  fetch?: FetchLike;
+  retry?: RetryPolicy;
+  sleep?: Sleep;
 }

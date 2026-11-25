@@ -56,7 +56,7 @@ export async function* withRetries(
       if (attempt + 1 >= policy.attempts) throw err;
       if (err.kind === "rate_limit" && !policy.rateLimit) throw err;
       const delay =
-        err.retryAfter !== null
+        err.retryAfter !== null && err.retryAfter > 0
           ? Math.min(err.retryAfter, MAX_RETRY_AFTER_S) * 1000
           : Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** attempt);
       await sleep(delay, signal);
@@ -93,12 +93,26 @@ function errorMessage(body: string): string {
   return String(data).slice(0, 500);
 }
 
+/** Retry-After: секунды (>= 0) или HTTP-дата; всё остальное — null. */
+export function parseRetryAfter(raw: string | null, now: number = Date.now()): number | null {
+  if (raw === null) return null;
+  const text = raw.trim();
+  if (text === "") return null;
+  if (/^\d+(\.\d+)?$/.test(text)) return Number(text);
+  if (!/^[A-Za-z]{3}/.test(text)) return null;
+  const at = Date.parse(text);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.round((at - now) / 1000));
+}
+
+/** Поток закончился без финального события провайдера: обрыв соединения или прокси. */
+export const truncated = () =>
+  new ProviderError("stream ended before the response finished", "server");
+
 export function errorFromResponse(status: number, body: string, headers: Headers): ProviderError {
   const message = errorMessage(body);
   const lowered = message.toLowerCase();
-  const rawRetry = headers.get("retry-after");
-  const retryAfter =
-    rawRetry !== null && Number.isFinite(Number(rawRetry)) ? Number(rawRetry) : null;
+  const retryAfter = parseRetryAfter(headers.get("retry-after"));
   let kind: ProviderErrorKind;
   if (status === 401 || status === 403) kind = "auth";
   else if (status === 429) kind = "rate_limit";
