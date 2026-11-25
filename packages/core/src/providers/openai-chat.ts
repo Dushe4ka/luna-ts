@@ -7,16 +7,18 @@ import {
   type Usage,
 } from "@luna/protocol";
 import { ProviderError } from "../errors.ts";
+import { guardStream } from "./guard.ts";
+import { arr, type Json, num, obj, str } from "./json.ts";
 import {
   DEFAULT_RETRY,
   defaultSleep,
   malformed,
   type RetryPolicy,
-  type Sleep,
+  truncated,
   withRetries,
 } from "./retry.ts";
 import { type FetchLike, postSse } from "./sse.ts";
-import type { ModelEvent, ModelRequest, Provider, StopReason } from "./types.ts";
+import type { AdapterOptions, ModelEvent, ModelRequest, Provider, StopReason } from "./types.ts";
 
 const FINISH: Readonly<Record<string, StopReason>> = {
   stop: "end",
@@ -26,14 +28,8 @@ const FINISH: Readonly<Record<string, StopReason>> = {
   content_filter: "refusal",
 };
 
-export interface OpenAIChatOptions {
-  apiKey: string | null;
-  baseUrl?: string;
-  name?: string;
-  fetch?: FetchLike;
+export interface OpenAIChatOptions extends AdapterOptions {
   headers?: Record<string, string>;
-  retry?: RetryPolicy;
-  sleep?: Sleep;
   /** Вернуть прошлый reasoning как `reasoning_content` (нужно DeepSeek в цикле инструментов). */
   sendReasoning?: boolean;
   /** Отправлять `reasoning_effort` моделям с reasoning. */
@@ -41,16 +37,14 @@ export interface OpenAIChatOptions {
   maxTokensField?: string;
 }
 
-type Json = Record<string, unknown>;
 const imagePart = (image: ImageBlock) => ({
   type: "image_url",
   image_url: { url: `data:${image.media_type};base64,${image.data}` },
 });
-const num = (value: unknown) => (typeof value === "number" ? value : 0);
 
 export function parseOpenAIUsage(raw: Json): Usage {
-  const prompt = (raw.prompt_tokens_details ?? {}) as Json;
-  const completion = (raw.completion_tokens_details ?? {}) as Json;
+  const prompt = obj(raw.prompt_tokens_details);
+  const completion = obj(raw.completion_tokens_details);
   return {
     input: num(raw.prompt_tokens),
     output: num(raw.completion_tokens),
@@ -148,11 +142,15 @@ export class OpenAIChat implements Provider {
 
   stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     return withRetries(
-      () => this.once(request),
+      () => guardStream(this.once(request), request.signal),
       this.opts.retry ?? DEFAULT_RETRY,
       this.opts.sleep ?? defaultSleep,
       request.signal,
     );
+  }
+
+  withRetry(policy: RetryPolicy): OpenAIChat {
+    return new OpenAIChat({ ...this.opts, retry: policy });
   }
 
   private async *once(request: ModelRequest): AsyncGenerator<ModelEvent> {
@@ -160,12 +158,16 @@ export class OpenAIChat implements Provider {
     if (this.opts.apiKey) headers.Authorization = `Bearer ${this.opts.apiKey}`;
     const started = new Set<number>();
     let stop: StopReason = "end";
+    let finished = false;
     for await (const { data } of postSse(this.fetchFn, `${this.baseUrl}/chat/completions`, {
       headers,
       body: this.buildPayload(request),
       signal: request.signal,
     })) {
-      if (data.trim() === "[DONE]") break;
+      if (data.trim() === "[DONE]") {
+        finished = true;
+        break;
+      }
       let chunk: Json;
       try {
         chunk = JSON.parse(data) as Json;
@@ -173,39 +175,43 @@ export class OpenAIChat implements Provider {
         throw malformed(`not JSON: ${data.slice(0, 80)}`);
       }
       if (chunk.error) {
-        const err = chunk.error as Json | string;
+        const err = chunk.error;
         throw new ProviderError(
-          `stream error: ${typeof err === "string" ? err : String(err.message)}`,
+          `stream error: ${typeof err === "string" ? err : str(obj(err).message, "unknown error")}`,
           "server",
         );
       }
-      if (chunk.usage) yield { type: "usage", usage: parseOpenAIUsage(chunk.usage as Json) };
-      for (const choice of (chunk.choices ?? []) as Json[]) {
-        const delta = (choice.delta ?? {}) as Json;
-        const reasoning = delta.reasoning_content ?? delta.reasoning;
-        if (typeof reasoning === "string" && reasoning)
-          yield { type: "thinking_delta", text: reasoning };
-        if (typeof delta.content === "string" && delta.content)
-          yield { type: "text_delta", text: delta.content };
-        for (const call of (delta.tool_calls ?? []) as Json[]) {
+      if (chunk.usage) yield { type: "usage", usage: parseOpenAIUsage(obj(chunk.usage)) };
+      for (const raw of arr(chunk.choices)) {
+        const choice = obj(raw);
+        const delta = obj(choice.delta);
+        const reasoning = str(delta.reasoning_content ?? delta.reasoning);
+        if (reasoning) yield { type: "thinking_delta", text: reasoning };
+        const content = str(delta.content);
+        if (content) yield { type: "text_delta", text: content };
+        for (const rawCall of arr(delta.tool_calls)) {
+          const call = obj(rawCall);
           const index = num(call.index);
-          const fn = (call.function ?? {}) as Json;
+          const fn = obj(call.function);
           if (!started.has(index)) {
             started.add(index);
             yield {
               type: "tool_call_start",
               index,
-              id: typeof call.id === "string" && call.id ? call.id : `call_${index}`,
-              name: typeof fn.name === "string" ? fn.name : "",
+              id: str(call.id) || `call_${index}`,
+              name: str(fn.name),
             };
           }
-          if (typeof fn.arguments === "string" && fn.arguments) {
-            yield { type: "tool_call_delta", index, argsJson: fn.arguments };
-          }
+          const args = str(fn.arguments);
+          if (args) yield { type: "tool_call_delta", index, argsJson: args };
         }
-        if (typeof choice.finish_reason === "string") stop = FINISH[choice.finish_reason] ?? "end";
+        if (typeof choice.finish_reason === "string") {
+          finished = true;
+          stop = FINISH[choice.finish_reason] ?? "end";
+        }
       }
     }
+    if (!finished) throw truncated();
     yield { type: "stop", reason: stop };
   }
 }

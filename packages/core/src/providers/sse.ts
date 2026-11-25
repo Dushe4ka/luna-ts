@@ -77,6 +77,16 @@ export async function* postSse(
   if (response.status >= 400) {
     throw errorFromResponse(response.status, await response.text(), response.headers);
   }
+  const type = response.headers.get("content-type") ?? "";
+  if (type.includes("application/json")) {
+    // Некоторые прокси и API отвечают 200 с JSON-ошибкой вместо потока.
+    throw errorFromResponse(502, await response.text(), response.headers);
+  }
   if (!response.body) throw new ProviderError("empty response body", "server");
-  yield* parseSse(response.body);
+  try {
+    yield* parseSse(response.body);
+  } catch (err) {
+    if (init.signal.aborted || err instanceof ProviderError) throw err;
+    throw new ProviderError(`network error: ${(err as Error).message}`, "network");
+  }
 }
