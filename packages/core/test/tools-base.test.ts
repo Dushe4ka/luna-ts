@@ -85,6 +85,40 @@ describe("defineTool", () => {
     expect((await slow.invoke(ctx(ac.signal), {})).detail).toBe("slow cancelled by the user");
   });
 
+  test("pre-aborted signal: run is never called", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    let called = false;
+    const t = defineTool({
+      name: "t",
+      description: "d",
+      params: z.object({}),
+      async run() {
+        called = true;
+        return ok("");
+      },
+    });
+    const out = await t.invoke(ctx(ac.signal), {});
+    expect(called).toBe(false);
+    expect(out).toMatchObject({ isError: true, detail: "t cancelled by the user" });
+  });
+
+  test("throwing refine becomes an error result", async () => {
+    const t = defineTool({
+      name: "r",
+      description: "d",
+      params: z.object({
+        a: z.string().refine(() => {
+          throw new Error("bad refine");
+        }),
+      }),
+      run: async () => ok(""),
+    });
+    const out = await t.invoke(ctx(), { a: "x" });
+    expect(out.isError).toBe(true);
+    expect(out.detail).toContain("bad refine");
+  });
+
   test("mutating tool must describe its action (compile-time)", () => {
     // @ts-expect-error — у мутирующего инструмента нет describe
     defineTool({

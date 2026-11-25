@@ -85,20 +85,25 @@ export function defineTool<S extends z.ZodObject>(def: ToolDef<S>): Tool {
       return parsed.success && def.describe ? def.describe(parsed.data) : argsPreview(args);
     },
     async invoke(ctx, args) {
-      const parsed = def.params.safeParse(args);
-      if (!parsed.success) {
-        return fail(`invalid arguments for ${def.name}: ${z.prettifyError(parsed.error)}`);
-      }
-      const signals = [ctx.signal];
-      if (def.timeoutMs) signals.push(AbortSignal.timeout(def.timeoutMs));
-      const signal = AbortSignal.any(signals);
       try {
-        return await untilAborted(def.run(parsed.data, { ...ctx, signal }), signal);
-      } catch (err) {
         if (ctx.signal.aborted) return fail(`${def.name} cancelled by the user`);
-        if (signal.aborted && def.timeoutMs) {
-          return fail(`${def.name} timed out after ${def.timeoutMs / 1000}s`);
+        const parsed = def.params.safeParse(args);
+        if (!parsed.success) {
+          return fail(`invalid arguments for ${def.name}: ${z.prettifyError(parsed.error)}`);
         }
+        const signals = [ctx.signal];
+        if (def.timeoutMs) signals.push(AbortSignal.timeout(def.timeoutMs));
+        const signal = AbortSignal.any(signals);
+        try {
+          return await untilAborted(def.run(parsed.data, { ...ctx, signal }), signal);
+        } catch (err) {
+          if (ctx.signal.aborted) return fail(`${def.name} cancelled by the user`);
+          if (signal.aborted && def.timeoutMs) {
+            return fail(`${def.name} timed out after ${def.timeoutMs / 1000}s`);
+          }
+          throw err;
+        }
+      } catch (err) {
         if (err instanceof ToolError) return fail(`${def.name}: ${err.message}`);
         const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
         return fail(`${def.name} failed: ${text}`);
