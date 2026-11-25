@@ -58,16 +58,12 @@ describe("runCommand", () => {
     expect(r.aborted).toBe(true);
   });
 
-  // TODO(task 14): Job Objects on Windows
-  test.skipIf(process.platform === "win32")(
-    "a background grandchild holding the pipe does not hang the call",
-    async () => {
-      const started = Date.now();
-      const r = await run("sleep 30 & echo hi");
-      expect(r.output).toContain("hi");
-      expect(Date.now() - started).toBeLessThan(5_000);
-    },
-  );
+  test("a background grandchild holding the pipe does not hang the call", async () => {
+    const started = Date.now();
+    const r = await run("sleep 30 & echo hi");
+    expect(r.output).toContain("hi");
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
 });
 
 describe("capOutput", () => {

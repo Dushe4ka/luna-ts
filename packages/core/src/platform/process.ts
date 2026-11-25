@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { win32 } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "./paths.ts";
+import { winJobs } from "./winjob.ts";
 
 const IS_WIN = process.platform === "win32";
 export const DEFAULT_MAX_OUTPUT = 64_000;
@@ -44,6 +45,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       detached: !IS_WIN,
       windowsHide: true,
     });
+    if (IS_WIN && child.pid !== undefined) winJobs()?.track(child.pid);
     const chunks: Buffer[] = [];
     child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -67,6 +69,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (IS_WIN && child.pid !== undefined) winJobs()?.forget(child.pid);
       opts.signal?.removeEventListener("abort", onAbort);
       const text = override ?? new TextDecoder().decode(Buffer.concat(chunks));
       resolve({
@@ -101,6 +104,7 @@ export function runCommand(command: string, opts: RunOptions): Promise<RunResult
 
 export function killTree(pid: number): void {
   if (IS_WIN) {
+    if (winJobs()?.kill(pid)) return;
     spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
