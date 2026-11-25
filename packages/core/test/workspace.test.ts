@@ -103,6 +103,18 @@ describe("Workspace helpers", () => {
   });
 });
 
+describe("Workspace backslash paths", () => {
+  test("are treated as separators by every method", () => {
+    expect(ws.resolve("src\\a.py")).toBe(join(ws.root, "src", "a.py") as never);
+    expect(ws.resolveEntry("src\\a.py")).toBe(join(ws.root, "src", "a.py") as never);
+    expect(ws.rel("src\\a.py")).toBe("src/a.py" as never);
+  });
+  test("escape via ..\\..\\x is refused", () => {
+    expect(kindOf(() => ws.resolve("..\\..\\x"))).toBe("outside_workspace");
+    expect(kindOf(() => ws.resolveEntry("..\\..\\x"))).toBe("outside_workspace");
+  });
+});
+
 describe("userConfigDir", () => {
   test("XDG first, then APPDATA on Windows, then ~/.config", () => {
     expect(userConfigDir({ XDG_CONFIG_HOME: "/x" }, "linux")).toBe(join("/x", "luna"));

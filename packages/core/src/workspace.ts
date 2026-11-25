@@ -7,9 +7,11 @@ import { type AbsPath, type RelPath, realpathLoose } from "./platform/paths.ts";
 const IS_WIN = process.platform === "win32";
 const DRIVE_LETTER = /^[A-Za-z]:[\\/]/;
 const UNC = /^\\\\/;
-/** Корневая форма без диска — «виртуальный корень» агента; `\` — разделитель только на Windows. */
-const ROOTED: readonly string[] = IS_WIN ? ["/", "\\"] : ["/"];
-const ROOT_FORMS: ReadonlySet<string> = new Set(["", ".", ...ROOTED]);
+/** Корневая форма без диска — «виртуальный корень» агента. */
+const ROOT_FORMS: ReadonlySet<string> = new Set(["", ".", "/"]);
+
+/** `\` — разделитель на любой ОС: все методы читают путь агента одинаково. */
+const slashes = (path: string) => path.replaceAll("\\", "/");
 
 export const IGNORED_DIRS: ReadonlySet<string> = new Set([
   ".git",
@@ -38,23 +40,24 @@ export class Workspace {
 
   /** Абсолютный путь для пути агента или `ToolError` (`outside_workspace` / `invalid_path`). */
   resolve(path: string): AbsPath {
-    const raw = String(path ?? "").trim();
+    const original = String(path ?? "").trim();
+    const raw = slashes(original);
     if (raw.includes("\0")) {
       throw new ToolError(
         `invalid path: ${JSON.stringify(raw)} (embedded null byte)`,
         "invalid_path",
       );
     }
-    const foreign = DRIVE_LETTER.test(raw) || UNC.test(raw);
+    const foreign = DRIVE_LETTER.test(original) || UNC.test(original);
     if (foreign && !IS_WIN) throw this.outside(raw);
     if (ROOT_FORMS.has(raw)) return this.root;
 
     let candidate = expandHome(raw);
     if (foreign) {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
-    } else if (isAbsolute(candidate) || ROOTED.some((r) => raw.startsWith(r))) {
+    } else if (isAbsolute(candidate) || raw.startsWith("/")) {
       if (!this.under(this.real(candidate))) {
-        const parts = raw.replaceAll("\\", "/").split("/").filter(Boolean);
+        const parts = raw.split("/").filter(Boolean);
         const first = parts[0] ?? "";
         const onHost = first !== "" && existsSync(join("/", first));
         const inProject = first !== "" && existsSync(join(this.root, first));
@@ -71,9 +74,10 @@ export class Workspace {
 
   /** Как resolve, но последний компонент пути не раскрывается (для delete симлинка). */
   resolveEntry(path: string): AbsPath {
-    const name = basename(path.replaceAll("\\", "/").replace(/\/+$/, ""));
-    if (name === "" || name === "." || name === "..") return this.resolve(path);
-    const parent = this.resolve(join(path, ".."));
+    const norm = slashes(path);
+    const name = basename(norm.replace(/\/+$/, ""));
+    if (name === "" || name === "." || name === "..") return this.resolve(norm);
+    const parent = this.resolve(join(norm, ".."));
     const entry = join(parent, name);
     if (!this.under(entry)) throw this.outside(path);
     return entry as AbsPath;
@@ -81,7 +85,8 @@ export class Workspace {
 
   /** Путь относительно корня, с `/`. */
   rel(path: string): RelPath {
-    const absolute = isAbsolute(path) ? this.real(path) : this.resolve(path);
+    const norm = slashes(path);
+    const absolute = isAbsolute(norm) ? this.real(norm) : this.resolve(norm);
     if (!this.under(absolute)) throw this.outside(path);
     const rel = relative(this.root, absolute).split(sep).join("/");
     return (rel || ".") as RelPath;
