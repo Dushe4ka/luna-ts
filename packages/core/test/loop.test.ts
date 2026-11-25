@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -187,9 +187,55 @@ describe("Agent.run", () => {
     const events = await turn(a, "slow", ac.signal);
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(events.at(-1)?.event).toBe("cancelled");
+    const types = log.records(sid).map((r) => r.type);
+    expect(types.slice(-2)).toEqual(["tool_results", "cancelled"]);
     const ctx = buildContext(log.records(sid));
     expect(ctx.at(-1)?.role).toBe("tool");
     expect((await turn(a, "next")).at(-1)?.event).toBe("turn_done");
+  });
+});
+
+describe("Agent.run: consumer closes the generator", () => {
+  test("break on tool_started: tools aborted, journal ends tool_results, cancelled", async () => {
+    const marker = join(dir, "z.txt");
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "sleep 2; echo done > z.txt" }),
+      FakeProvider.text("again"),
+    ]);
+    const a = agent(fake, { authorize: approveAll });
+    for await (const e of a.run(sid, { text: "slow" })) if (e.event === "tool_started") break;
+    const types = log.records(sid).map((r) => r.type);
+    expect(types.slice(-2)).toEqual(["tool_results", "cancelled"]);
+    expect(types.filter((t) => t === "cancelled")).toHaveLength(1);
+    await Bun.sleep(2_500);
+    expect(existsSync(marker)).toBe(false);
+    expect((await turn(a, "next")).at(-1)?.event).toBe("turn_done");
+  });
+
+  test("break mid-stream keeps the partial text and ends with cancelled", async () => {
+    const fake = new FakeProvider([
+      [
+        { type: "text_delta", text: "par" },
+        { type: "text_delta", text: "tial" },
+        { type: "stop", reason: "end" },
+      ],
+      FakeProvider.text("ok"),
+    ]);
+    const a = agent(fake);
+    for await (const e of a.run(sid, { text: "hi" })) if (e.event === "text_delta") break;
+    const records = log.records(sid);
+    expect(records.map((r) => r.type)).toEqual(["turn_started", "user", "assistant", "cancelled"]);
+    expect(JSON.stringify(records[2]?.payload)).toContain("par");
+    expect((await turn(a, "next")).at(-1)?.event).toBe("turn_done");
+  });
+
+  test("the outer signal listener does not leak", async () => {
+    const ac = new AbortController();
+    const a = agent(new FakeProvider([FakeProvider.text("a"), FakeProvider.text("b")]));
+    await turn(a, "1", ac.signal);
+    await turn(a, "2", ac.signal);
+    ac.abort();
+    expect(log.records(sid).filter((r) => r.type === "cancelled")).toHaveLength(0);
   });
 });
 

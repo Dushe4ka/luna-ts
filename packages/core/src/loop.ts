@@ -49,6 +49,25 @@ export interface TurnInput {
 const DEFAULT_MAX_STEPS = 50;
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
+interface Pending {
+  calls: ToolCallBlock[];
+  results: Map<string, ToolResultBlock>;
+  /** Завершение всех запущенных задач инструментов. */
+  done: Promise<void>;
+}
+
+interface TurnState {
+  turnId?: string;
+  terminated: boolean;
+  /** Ответ модели, который сейчас стримится. */
+  acc: StreamAccumulator | null;
+  /** Вызовы инструментов, у которых ещё нет записи tool_results. */
+  pending: Pending | null;
+}
+
+const collect = (p: Pending): ToolResultBlock[] =>
+  p.calls.map((c) => p.results.get(c.id) ?? cancelledResult(c));
+
 export class Agent {
   private readonly tools: ReadonlyMap<string, Tool>;
   private readonly states = new Map<string, ToolState>();
@@ -62,13 +81,49 @@ export class Agent {
     this.maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
   }
 
-  async *run(
+  /**
+   * Ход. Если потребитель закрыл генератор раньше времени (обрыв клиента), журнал
+   * всё равно доводится до согласованного состояния: частичный ответ, результаты
+   * инструментов и ровно одна запись `cancelled`.
+   */
+  async *run(sessionId: string, input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
+    const ac = new AbortController();
+    const onAbort = () => ac.abort(signal?.reason);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    const st: TurnState = { terminated: false, acc: null, pending: null };
+    try {
+      yield* this.turn(sessionId, input, ac.signal, st);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (!st.terminated) {
+        ac.abort();
+        await this.abandon(sessionId, st);
+      }
+    }
+  }
+
+  private async abandon(sessionId: string, st: TurnState): Promise<void> {
+    if (st.acc) this.recordPartial(sessionId, st.acc);
+    if (st.pending) {
+      await st.pending.done;
+      this.opts.log.append(sessionId, "tool_results", {
+        message: toolResultsMessage(collect(st.pending)),
+      });
+      st.pending = null;
+    }
+    this.cancelled(sessionId, st.turnId, st);
+  }
+
+  private async *turn(
     sessionId: string,
     input: TurnInput,
-    signal: AbortSignal = new AbortController().signal,
+    signal: AbortSignal,
+    st: TurnState,
   ): AsyncGenerator<TurnEvent> {
     const { log, provider } = this.opts;
     const turnId = newId();
+    st.turnId = turnId;
     log.append(sessionId, "turn_started", { turn_id: turnId });
     yield { event: "turn_started", turn_id: turnId };
     log.append(sessionId, "user", { message: userMessage(input.text, input.images ?? []) });
@@ -78,7 +133,7 @@ export class Agent {
     let stopReason: StopReason | "max_steps" = "end";
     for (;;) {
       if (signal.aborted) {
-        yield this.cancelled(sessionId, turnId);
+        yield this.cancelled(sessionId, turnId, st);
         return;
       }
       if (steps >= this.maxSteps) {
@@ -92,6 +147,7 @@ export class Agent {
       }
       steps++;
       const acc = new StreamAccumulator(provider.name);
+      st.acc = acc;
       try {
         for await (const event of provider.stream(this.request(sessionId, signal))) {
           acc.feed(event);
@@ -100,34 +156,39 @@ export class Agent {
             yield { event: "thinking_delta", text: event.text };
         }
       } catch (err) {
+        st.acc = null;
         this.recordPartial(sessionId, acc);
         if (signal.aborted) {
-          yield this.cancelled(sessionId, turnId);
+          yield this.cancelled(sessionId, turnId, st);
           return;
         }
         const error =
           err instanceof ProviderError ? err : new ProviderError(String(err), "unknown");
         const message = readableError(error, provider.name);
         log.append(sessionId, "turn_error", { turn_id: turnId, message, kind: error.kind });
+        st.terminated = true;
         yield { event: "error", message, kind: error.kind };
         return;
       }
+      st.acc = null;
       const message = acc.message();
       log.append(sessionId, "assistant", { message, usage: acc.usage });
+      const calls = toolCalls(message);
+      if (calls.length > 0) st.pending = { calls, results: new Map(), done: Promise.resolve() };
       total = addUsage(total, acc.usage);
       yield { event: "usage_delta", usage: acc.usage };
-      const calls = toolCalls(message);
       if (calls.length === 0) {
         stopReason = acc.stopReason;
         if (stopReason === "max_tokens")
           yield { event: "notice", level: "warn", text: "the answer was cut off at max_tokens" };
         break;
       }
-      const results: ToolResultBlock[] = [];
-      yield* this.runTools(sessionId, calls, signal, results);
-      log.append(sessionId, "tool_results", { message: toolResultsMessage(results) });
+      const pending = st.pending as Pending;
+      yield* this.runTools(sessionId, pending, signal);
+      log.append(sessionId, "tool_results", { message: toolResultsMessage(collect(pending)) });
+      st.pending = null;
       if (signal.aborted) {
-        yield this.cancelled(sessionId, turnId);
+        yield this.cancelled(sessionId, turnId, st);
         return;
       }
     }
@@ -137,6 +198,7 @@ export class Agent {
       cost: null,
       stop_reason: stopReason,
     });
+    st.terminated = true;
     yield { event: "turn_done", usage: total, cost: null, stop_reason: stopReason };
   }
 
@@ -153,11 +215,10 @@ export class Agent {
 
   private async *runTools(
     sessionId: string,
-    calls: ToolCallBlock[],
+    pending: Pending,
     signal: AbortSignal,
-    out: ToolResultBlock[],
   ): AsyncGenerator<TurnEvent> {
-    const results = new Map<string, ToolResultBlock>();
+    const { calls, results } = pending;
     const refuse = (call: ToolCallBlock, text: string): TurnEvent => {
       results.set(call.id, {
         type: "tool_result",
@@ -237,11 +298,8 @@ export class Agent {
         });
       }),
     );
-    void Promise.allSettled(tasks).then(() => channel.close());
+    pending.done = Promise.allSettled(tasks).then(() => channel.close());
     yield* channel;
-
-    out.length = 0;
-    for (const call of calls) out.push(results.get(call.id) ?? cancelledResult(call));
   }
 
   private lockKeys(tool: Tool, args: Record<string, unknown>): string[] {
@@ -278,8 +336,9 @@ export class Agent {
     }
   }
 
-  private cancelled(sessionId: string, turnId: string): TurnEvent {
+  private cancelled(sessionId: string, turnId: string | undefined, st: TurnState): TurnEvent {
     this.opts.log.append(sessionId, "cancelled", { turn_id: turnId });
+    st.terminated = true;
     return { event: "cancelled" };
   }
 }
