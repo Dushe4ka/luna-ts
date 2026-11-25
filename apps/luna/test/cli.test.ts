@@ -83,6 +83,10 @@ describe("luna CLI", () => {
     expect(stderr.join("")).toContain("DEEPSEEK_API_KEY");
   });
 
+  test("inherited Object property is not a provider", async () => {
+    expect(await main(["run", "--provider", "constructor", "x"], deps)).toBe(2);
+  });
+
   test("keyless preset (ollama) needs no key", async () => {
     expect(await main(["run", "--provider", "ollama", "x"], deps)).toBe(0);
   });

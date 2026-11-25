@@ -117,9 +117,9 @@ export const malformed = (detail: string) =>
 export function readableError(err: ProviderError, providerName: string): string {
   switch (err.kind) {
     case "auth":
-      return `${providerName} rejected the API key (${err.message}). Set it with \`luna config set-key ${providerName}\` or the provider's env var.`;
+      return `${providerName} rejected the API key (${err.message}). Set the provider's API key env var (e.g. DEEPSEEK_API_KEY) or add [provider] api_key to credentials.toml.`;
     case "context_length":
-      return `the conversation no longer fits the model's context window (${err.message}). Run /compact or start a new session.`;
+      return `the conversation no longer fits the model's context window (${err.message}). Start a new session or shorten the request.`;
     case "rate_limit":
       return `${providerName} is rate limiting requests (${err.message}). Wait a moment and retry.`;
     case "network":

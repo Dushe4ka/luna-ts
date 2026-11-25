@@ -176,9 +176,15 @@ describe("errorFromResponse", () => {
 });
 
 test("readableError explains auth", () => {
-  expect(readableError(new ProviderError("x", "auth"), "deepseek")).toContain(
-    "luna config set-key deepseek",
-  );
+  const text = readableError(new ProviderError("x", "auth"), "deepseek");
+  expect(text).toContain("credentials.toml");
+  expect(text).not.toContain("set-key");
+});
+
+test("readableError for context length does not mention /compact", () => {
+  const text = readableError(new ProviderError("x", "context_length"), "deepseek");
+  expect(text).toContain("new session");
+  expect(text).not.toContain("/compact");
 });
 
 describe("FakeProvider", () => {

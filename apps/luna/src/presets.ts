@@ -31,4 +31,4 @@ export const PRESETS = {
 } as const satisfies Record<string, Preset>;
 
 export type PresetName = keyof typeof PRESETS;
-export const isPresetName = (name: string): name is PresetName => name in PRESETS;
+export const isPresetName = (name: string): name is PresetName => Object.hasOwn(PRESETS, name);
