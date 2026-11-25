@@ -1,0 +1,169 @@
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { win32 } from "node:path";
+import { LunaError } from "../errors.ts";
+import type { AbsPath } from "./paths.ts";
+
+const IS_WIN = process.platform === "win32";
+export const DEFAULT_MAX_OUTPUT = 64_000;
+/** Сколько ждать закрытия pipe после выхода процесса (внук мог унести pipe с собой). */
+const PIPE_GRACE_MS = 300;
+
+export interface RunOptions {
+  cwd: AbsPath;
+  timeoutMs: number;
+  signal?: AbortSignal | undefined;
+  env?: Record<string, string | undefined> | undefined;
+  maxOutput?: number | undefined;
+}
+
+export interface RunResult {
+  exitCode: number | null;
+  output: string;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+export class ShellNotFound extends LunaError {
+  override name = "ShellNotFound";
+}
+
+/**
+ * Единственное место, где запускаются дочерние процессы: stdin закрыт,
+ * stdout+stderr собираются вместе, вывод декодируется как UTF-8, окно скрыто,
+ * на POSIX процесс — лидер своей группы (убивается вместе с потомками).
+ */
+export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunResult> {
+  const [command, ...args] = argv;
+  if (command === undefined) throw new LunaError("empty argv");
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: !IS_WIN,
+      windowsHide: true,
+    });
+    const chunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
+
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    const kill = () => {
+      if (child.pid !== undefined) killTree(child.pid);
+    };
+    const onAbort = () => {
+      aborted = true;
+      kill();
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, opts.timeoutMs);
+
+    const finish = (exitCode: number | null, override?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      const text = override ?? new TextDecoder().decode(Buffer.concat(chunks));
+      resolve({
+        exitCode,
+        output: capOutput(text, opts.maxOutput ?? DEFAULT_MAX_OUTPUT),
+        timedOut,
+        aborted,
+      });
+    };
+
+    if (opts.signal?.aborted) onAbort();
+    else opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.on("error", (err) => finish(127, `failed to start ${command}: ${err.message}`));
+    child.on("close", (code) => finish(code));
+    child.on("exit", (code) => {
+      setTimeout(() => {
+        if (settled) return;
+        kill();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code);
+      }, PIPE_GRACE_MS);
+    });
+  });
+}
+
+/** Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout. */
+export function runCommand(command: string, opts: RunOptions): Promise<RunResult> {
+  return runArgv([...defaultShell(), `exec 2>&1\n${command}`], opts);
+}
+
+export function killTree(pid: number): void {
+  if (IS_WIN) {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // процесс уже завершился
+    }
+  }
+}
+
+export function capOutput(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const half = Math.floor(limit / 2);
+  return `${text.slice(0, half)}\n… [${text.length - limit} characters truncated] …\n${text.slice(-half)}`;
+}
+
+type Which = (bin: string) => string | null;
+
+export interface ShellLookup {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  which?: Which;
+  exists?: (path: string) => boolean;
+}
+
+export function gitBashCandidates(env: Record<string, string | undefined>, which: Which): string[] {
+  const out: string[] = [];
+  if (env.LUNA_GIT_BASH_PATH) out.push(env.LUNA_GIT_BASH_PATH);
+  if (env.LOCALAPPDATA) out.push(win32.join(env.LOCALAPPDATA, "luna", "git", "bin", "bash.exe"));
+  for (const base of [env.ProgramFiles, env["ProgramFiles(x86)"], env.ProgramW6432]) {
+    if (base) out.push(win32.join(base, "Git", "bin", "bash.exe"));
+  }
+  const git = which("git");
+  if (git) out.push(win32.join(win32.dirname(win32.dirname(git)), "bin", "bash.exe"));
+  return [...new Set(out)];
+}
+
+const WSL_LAUNCHER = /\\(System32|SysWOW64|Sysnative)\\bash\.exe$/i;
+
+/** Префикс argv оболочки: `["/bin/sh", "-c"]` или `[<Git Bash>, "-c"]`. */
+export function findShell(lookup: ShellLookup = {}): string[] {
+  const platform = lookup.platform ?? process.platform;
+  if (platform !== "win32") return ["/bin/sh", "-c"];
+  const env = lookup.env ?? process.env;
+  const which = lookup.which ?? ((bin: string) => Bun.which(bin));
+  const exists = lookup.exists ?? existsSync;
+  for (const candidate of gitBashCandidates(env, which)) {
+    if (!WSL_LAUNCHER.test(candidate) && exists(candidate)) return [candidate, "-c"];
+  }
+  throw new ShellNotFound(
+    "Git Bash not found. Install Git for Windows or set LUNA_GIT_BASH_PATH (luna doctor explains).",
+  );
+}
+
+let cachedShell: string[] | undefined;
+function defaultShell(): string[] {
+  cachedShell ??= findShell();
+  return cachedShell;
+}
