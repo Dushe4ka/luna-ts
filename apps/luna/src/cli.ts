@@ -76,6 +76,12 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       env: deps.env,
       cwd: deps.cwd,
     });
+    // --provider на другого провайдера без --model: модель из конфига принадлежит
+    // прежнему провайдеру, берём модель по умолчанию нового.
+    if (values.provider && !values.model) {
+      const base = loadConfig({ env: deps.env, cwd: deps.cwd });
+      if (base.provider !== config.provider) config = { ...config, model: null };
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     deps.err(`error: ${message}\n`);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { FakeProvider, type ModelEvent, type ModelRequest, type Provider } from "@luna/core";
 import { emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, VERSION } from "../src/cli.ts";
+import { PROVIDERS } from "../src/config/providers.ts";
 
 let dir: string;
 let stdout: string[];
@@ -106,6 +107,46 @@ describe("luna CLI", () => {
     expect(await main(["run", "x"], deps)).toBe(0);
     expect(name).toBe("deepseek");
     expect(fake.requests[0]?.model).toBe("m1");
+  });
+
+  test("--provider other than the configured one drops the configured model", async () => {
+    const cfg = join(dir, "cfg", "luna");
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(
+      join(cfg, "config.toml"),
+      '[model]\nprovider = "anthropic"\nname = "claude-sonnet-5"\n',
+    );
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.model).not.toBe("claude-sonnet-5");
+    expect(fake.requests[0]?.model).toBe(PROVIDERS.deepseek?.defaultModel);
+  });
+
+  test("--provider equal to the configured one keeps the configured model", async () => {
+    const cfg = join(dir, "cfg", "luna");
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(
+      join(cfg, "config.toml"),
+      '[model]\nprovider = "anthropic"\nname = "claude-sonnet-5"\n',
+    );
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "--provider", "anthropic", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.model).toBe("claude-sonnet-5");
+  });
+
+  test("--provider with --model uses the given model", async () => {
+    const cfg = join(dir, "cfg", "luna");
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(
+      join(cfg, "config.toml"),
+      '[model]\nprovider = "anthropic"\nname = "claude-sonnet-5"\n',
+    );
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "--provider", "deepseek", "--model", "m9", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.model).toBe("m9");
   });
 
   test("an unknown provider exits 2 and lists the 16 presets", async () => {
