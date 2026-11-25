@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  defaultSleep,
   errorFromResponse,
   FakeProvider,
   type ModelEvent,
@@ -92,7 +93,8 @@ describe("withRetries", () => {
     const sleep = async (ms: number) => {
       delays.push(ms);
     };
-    const failing = (): AsyncIterable<ModelEvent> => {
+    // biome-ignore lint/correctness/useYield: fails on the first next(), like a failed fetch
+    const failing = async function* (): AsyncGenerator<ModelEvent> {
       throw new ProviderError("slow down", "rate_limit", 429, 7);
     };
     await expect(
@@ -117,9 +119,31 @@ describe("withRetries", () => {
     expect(delays).toEqual([7000]);
   });
 
+  test("an already-aborted signal cuts the real backoff sleep short", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("cancelled"));
+    // biome-ignore lint/correctness/useYield: fails on the first next(), like a failed fetch
+    const failing = async function* (): AsyncGenerator<ModelEvent> {
+      throw new ProviderError("slow down", "rate_limit", 429, 300);
+    };
+    const started = Date.now();
+    await expect(
+      collect(
+        withRetries(
+          failing,
+          { attempts: 3, baseDelayMs: 1, maxDelayMs: 1, rateLimit: true },
+          defaultSleep,
+          controller.signal,
+        ),
+      ),
+    ).rejects.toThrow("cancelled");
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   test("auth errors are not retried", async () => {
     let calls = 0;
-    const open = (): AsyncIterable<ModelEvent> => {
+    // biome-ignore lint/correctness/useYield: fails on the first next(), like a failed fetch
+    const open = async function* (): AsyncGenerator<ModelEvent> {
       calls++;
       throw new ProviderError("bad key", "auth", 401);
     };
