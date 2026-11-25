@@ -1,0 +1,14 @@
+{
+  "name": "luna",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "luna": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@luna/core": "workspace:*",
+    "@luna/protocol": "workspace:*",
+    "smol-toml": "1.9.1"
+  }
+}

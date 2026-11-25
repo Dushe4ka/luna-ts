@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ToolError, Workspace } from "@luna/core";
+import { ToolError, userConfigDir, Workspace } from "@luna/core";
 
 const posix = process.platform !== "win32";
 let dir: string;
@@ -100,5 +100,15 @@ describe("Workspace helpers", () => {
   test.if(posix)("resolveEntry keeps a symlink unresolved", () => {
     symlinkSync(join(dir, "src"), join(dir, "lnk"));
     expect(ws.resolveEntry("lnk")).toBe(join(ws.root, "lnk") as never);
+  });
+});
+
+describe("userConfigDir", () => {
+  test("XDG first, then APPDATA on Windows, then ~/.config", () => {
+    expect(userConfigDir({ XDG_CONFIG_HOME: "/x" }, "linux")).toBe(join("/x", "luna"));
+    expect(userConfigDir({ APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, "win32")).toBe(
+      "C:\\Users\\u\\AppData\\Roaming\\luna",
+    );
+    expect(userConfigDir({}, "darwin")).toMatch(/\.config[\\/]luna$/);
   });
 });

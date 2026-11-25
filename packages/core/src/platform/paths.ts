@@ -1,5 +1,6 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { LunaError } from "../errors.ts";
 
 declare const brand: unique symbol;
@@ -52,4 +53,14 @@ function isSymlink(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Каталог настроек Luna (тот же, что у Python-версии). */
+export function userConfigDir(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (env.XDG_CONFIG_HOME) return join(env.XDG_CONFIG_HOME, "luna");
+  if (platform === "win32" && env.APPDATA) return win32.join(env.APPDATA, "luna");
+  return join(homedir(), ".config", "luna");
 }
