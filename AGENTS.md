@@ -12,13 +12,18 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 
 ## Структура
 
-- `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1); JSON Schema — `schema/`, генерация `bun run gen:schema`
-- `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `providers/`, `loop.ts`
-- `apps/luna` — CLI (`luna run`), пресеты провайдеров `presets.ts`, ключи `credentials.ts`
+- `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1); JSON Schema — `schema/` в корне репозитория (не в `packages/protocol`), генерация `bun run gen:schema`
+- `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `loop.ts`
+  - `providers/` — адаптеры (`anthropic`, `openai-chat`, `openai-responses`, `google`, `gigachat`), реестр пресетов `registry.ts`, `rategate.ts`, общий транспорт (`sse`, `retry`, `guard`)
+  - `models/` — каталог моделей `catalog.ts` + `models.toml` (окна, цены; `lookup`, `cost`)
+  - `roles.ts` — модели по ролям (`ModelRoles`)
+- `apps/luna` — CLI (`luna run`); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
 - `scripts/` — `gen-schema.ts`, `python/` (экспорт эталонных данных из Python-версии)
 
 ## Соглашения
 
+- Модели и пресеты провайдеров — только в `registry.ts` / `models.toml`, никогда в логике агента.
+- Ключ API не попадает в ошибки, логи и `process.env` дочерних процессов; реальные `~/.config/luna/*` тесты не читают (`XDG_CONFIG_HOME` во временный каталог).
 - Дочерние процессы только через `packages/core/src/platform/process.ts`.
 - Тесты не ходят в сеть: `FakeProvider` и подменённый `fetch`.
 - Каждый `switch` по событиям заканчивается `assertNever`.
