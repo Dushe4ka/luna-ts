@@ -55,7 +55,10 @@ describe("write_file", () => {
   test("backslash path creates the file in the subdirectory", async () => {
     await run(writeFile, { file_path: "src\\new.ts", content: "x" });
     expect(existsSync(join(dir, "src", "new.ts"))).toBe(true);
-    expect(existsSync(join(dir, "src\\new.ts"))).toBe(false);
+    // On Windows `src\\new.ts` is the same file, so only POSIX can tell them apart.
+    if (process.platform !== "win32") {
+      expect(existsSync(join(dir, "src\\new.ts"))).toBe(false);
+    }
   });
 
   test("creates a new file with parent dirs", async () => {
