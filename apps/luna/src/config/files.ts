@@ -15,9 +15,10 @@ import { basename, dirname, join } from "node:path";
 
 /**
  * Атомарно заменяет файл: текст кодируется до записи, пишется во временный файл рядом
- * (0600 с рождения, O_EXCL), fsync, rename. Symlink (stow) сохраняется: заменяется его цель.
+ * (права `mode` с рождения, O_EXCL), fsync, rename. Symlink (stow) сохраняется: заменяется
+ * его цель.
  */
-export function writePrivate(path: string, text: string): void {
+function replaceFile(path: string, text: string, mode: number): void {
   const data = new TextEncoder().encode(text);
   let target = path;
   try {
@@ -28,7 +29,7 @@ export function writePrivate(path: string, text: string): void {
   mkdirSync(dirname(target), { recursive: true });
   const suffix = Math.random().toString(36).slice(2, 10);
   const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${suffix}.tmp`);
-  const fd = openSync(tmp, "wx", 0o600);
+  const fd = openSync(tmp, "wx", mode);
   try {
     try {
       let offset = 0;
@@ -42,6 +43,16 @@ export function writePrivate(path: string, text: string): void {
     rmSync(tmp, { force: true });
     throw err;
   }
+}
+
+/** Файл с секретами: 0600 с рождения временного файла. */
+export function writePrivate(path: string, text: string): void {
+  replaceFile(path, text, 0o600);
+}
+
+/** Обычный файл настроек (config.toml): права по умолчанию 0644 с учётом umask. */
+export function writeAtomic(path: string, text: string): void {
+  replaceFile(path, text, 0o644);
 }
 
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
