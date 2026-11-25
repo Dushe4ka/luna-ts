@@ -1,5 +1,6 @@
 export * from "./errors.ts";
 export * from "./loop.ts";
+export * from "./models/catalog.ts";
 export * from "./platform/paths.ts";
 export * from "./platform/process.ts";
 export * from "./providers/accumulator.ts";
