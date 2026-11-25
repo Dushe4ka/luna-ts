@@ -46,11 +46,15 @@ export const writeFile = defineTool({
       return fail(`${rel} already exists — read it first, then edit_file or write_file`);
     }
     let body = content;
-    if (info?.isFile() && usesCrlf(new TextDecoder().decode(await readBytes(target)))) {
-      body = toCrlf(content);
+    let bom = false;
+    if (info?.isFile()) {
+      const old = await readBytes(target);
+      // read_file отдаёт модели текст без BOM, поэтому он сохраняется здесь.
+      bom = old[0] === 0xef && old[1] === 0xbb && old[2] === 0xbf && !content.startsWith("\uFEFF");
+      if (usesCrlf(new TextDecoder().decode(old))) body = toCrlf(content);
     }
     await mkdir(dirname(target), { recursive: true });
-    await writeBytes(target, encode(body));
+    await writeBytes(target, encode(bom ? `\uFEFF${body}` : body));
     state.seen.add(rel);
     return ok(`wrote ${rel} (${splitLines(content).length} lines)`, `wrote ${rel}`);
   },

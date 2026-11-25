@@ -43,6 +43,21 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("write_file", () => {
+  test("keeps the UTF-8 BOM of an existing file", async () => {
+    writeFileSync(join(dir, "b.txt"), Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("hello")]));
+    await run(readFile, { file_path: "b.txt" });
+    expect((await run(writeFile, { file_path: "b.txt", content: "bye" })).isError).toBe(false);
+    const bytes = readFileSync(join(dir, "b.txt"));
+    expect([...bytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    expect(bytes.subarray(3).toString()).toBe("bye");
+  });
+
+  test("backslash path creates the file in the subdirectory", async () => {
+    await run(writeFile, { file_path: "src\\new.ts", content: "x" });
+    expect(existsSync(join(dir, "src", "new.ts"))).toBe(true);
+    expect(existsSync(join(dir, "src\\new.ts"))).toBe(false);
+  });
+
   test("creates a new file with parent dirs", async () => {
     expect((await run(writeFile, { file_path: "a/b/c.txt", content: "hi\n" })).isError).toBe(false);
     expect(read("a/b/c.txt")).toBe("hi\n");
@@ -136,6 +151,16 @@ describe("edit_file", () => {
 });
 
 describe("delete", () => {
+  test("backslash path deletes src/keep.ts, not the root keep.ts", async () => {
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "keep.ts"), "a");
+    writeFileSync(join(dir, "keep.ts"), "b");
+    const out = await run(deleteTool, { file_path: "src\\keep.ts" });
+    expect(out.isError).toBe(false);
+    expect(existsSync(join(dir, "src", "keep.ts"))).toBe(false);
+    expect(existsSync(join(dir, "keep.ts"))).toBe(true);
+  });
+
   test("file, directory, root refused, missing", async () => {
     writeFileSync(join(dir, "f.txt"), "x");
     mkdirSync(join(dir, "d"));
