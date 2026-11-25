@@ -174,6 +174,12 @@ export class GoogleGenAI implements Provider {
           reasoning: thoughts,
         };
       }
+      // Запрос заблокирован фильтром: кандидатов нет, ответ завершён отказом, а не обрывом.
+      const blockReason = obj(chunk.promptFeedback).blockReason;
+      if (typeof blockReason === "string" && blockReason) {
+        finished = true;
+        stop = "refusal";
+      }
       for (const c of arr(chunk.candidates)) {
         const candidate = obj(c);
         for (const raw of arr(obj(candidate.content).parts)) {

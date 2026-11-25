@@ -154,4 +154,14 @@ describe("GoogleGenAI", () => {
       "stream ended before the response finished",
     );
   });
+
+  test("a prompt blocked by promptFeedback ends as a refusal, not as truncation", async () => {
+    const { fetch, requests } = scriptedFetch([
+      sseResponse([{ promptFeedback: { blockReason: "SAFETY" } }]),
+    ]);
+    const p = new GoogleGenAI({ apiKey: "k", fetch });
+    const events = await collect(p.stream(req()));
+    expect(requests).toHaveLength(1);
+    expect(events.at(-1)).toEqual({ type: "stop", reason: "refusal" });
+  });
 });
