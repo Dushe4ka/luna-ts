@@ -32,6 +32,7 @@ export * from "./tools/builtin.ts";
 export * from "./tools/files.ts";
 export * from "./tools/shell.ts";
 export * from "./tools/write.ts";
+export * from "./undo.ts";
 export * from "./util/channel.ts";
 export * from "./util/pathlocks.ts";
 export * from "./workspace.ts";
