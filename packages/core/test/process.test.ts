@@ -6,6 +6,7 @@ import {
   capOutput,
   findShell,
   gitBashCandidates,
+  runArgv,
   runCommand,
   ShellNotFound,
   toAbsPath,
@@ -63,6 +64,20 @@ describe("runCommand", () => {
     const r = await run("sleep 30 & echo hi");
     expect(r.output).toContain("hi");
     expect(Date.now() - started).toBeLessThan(5_000);
+  });
+});
+
+describe("runArgv stderr", () => {
+  const argv = ["/bin/sh", "-c", "echo out; echo err 1>&2"];
+  test.skipIf(process.platform === "win32")("merged by default", async () => {
+    expect((await runArgv(argv, { cwd, timeoutMs: 10_000 })).output).toBe("out\nerr\n");
+    const merged = await runArgv(argv, { cwd, timeoutMs: 10_000, stderr: "merge" });
+    expect(merged.output).toBe("out\nerr\n");
+  });
+
+  test.skipIf(process.platform === "win32")("discarded on request", async () => {
+    const r = await runArgv(argv, { cwd, timeoutMs: 10_000, stderr: "discard" });
+    expect(r).toEqual({ exitCode: 0, output: "out\n", timedOut: false, aborted: false });
   });
 });
 

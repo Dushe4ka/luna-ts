@@ -16,6 +16,8 @@ export interface RunOptions {
   signal?: AbortSignal | undefined;
   env?: Record<string, string | undefined> | undefined;
   maxOutput?: number | undefined;
+  /** `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен. */
+  stderr?: "merge" | "discard" | undefined;
 }
 
 export interface RunResult {
@@ -31,7 +33,7 @@ export class ShellNotFound extends LunaError {
 
 /**
  * Единственное место, где запускаются дочерние процессы: stdin закрыт,
- * stdout+stderr собираются вместе, вывод декодируется как UTF-8, окно скрыто,
+ * stdout+stderr собираются вместе (или stderr отбрасывается), вывод декодируется как UTF-8, окно скрыто,
  * на POSIX процесс — лидер своей группы (убивается вместе с потомками).
  */
 export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunResult> {
@@ -41,7 +43,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
     const child = spawn(command, args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", opts.stderr === "discard" ? "ignore" : "pipe"],
       detached: !IS_WIN,
       windowsHide: true,
     });

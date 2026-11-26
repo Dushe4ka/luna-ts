@@ -1,0 +1,124 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runArgv, toAbsPath, tryFileLock, withFileLock, withFileLockAsync } from "@luna/core";
+
+let dir: string;
+let lock: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "luna-flock-"));
+  lock = join(dir, "x.lock");
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("withFileLock (core)", () => {
+  test("runs fn and removes its lock file", () => {
+    expect(withFileLock(lock, () => existsSync(lock))).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+  });
+});
+
+describe("withFileLockAsync", () => {
+  test("two parallel holders in one process run one after another", async () => {
+    let inside = 0;
+    let overlap = false;
+    const order: string[] = [];
+    const hold = (name: string) =>
+      withFileLockAsync(lock, async () => {
+        inside += 1;
+        if (inside > 1) overlap = true;
+        order.push(`${name}+`);
+        await Bun.sleep(30);
+        order.push(`${name}-`);
+        inside -= 1;
+        return name;
+      });
+    expect(await Promise.all([hold("a"), hold("b"), hold("c")])).toEqual(["a", "b", "c"]);
+    expect(overlap).toBe(false);
+    expect(order).toEqual(["a+", "a-", "b+", "b-", "c+", "c-"]);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("the lock is released after fn throws", async () => {
+    await expect(
+      withFileLockAsync(lock, async () => {
+        expect(readFileSync(lock, "utf8")).toContain(String(process.pid));
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(existsSync(lock)).toBe(false);
+    expect(await withFileLockAsync(lock, async () => "again")).toBe("again");
+  });
+
+  test("a waiter does not block the event loop", async () => {
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 5);
+    await Promise.all([
+      withFileLockAsync(lock, () => Bun.sleep(60)),
+      withFileLockAsync(lock, async () => 1),
+    ]);
+    clearInterval(timer);
+    expect(ticks).toBeGreaterThan(3);
+  });
+
+  test("a lock left by a dead pid is taken over", async () => {
+    writeFileSync(lock, "99999999\nghost");
+    expect(await withFileLockAsync(lock, async () => "ok", { staleMs: 60_000 })).toBe("ok");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("a live foreign lock times out with the supplied error", async () => {
+    writeFileSync(lock, `${process.pid}\nlive`);
+    await expect(
+      withFileLockAsync(lock, async () => 1, {
+        timeoutMs: 100,
+        onTimeout: () => new RangeError("custom"),
+      }),
+    ).rejects.toThrow("custom");
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  test("two processes never lose an update", async () => {
+    const counter = join(dir, "counter");
+    writeFileSync(counter, "0");
+    const worker = join(import.meta.dir, "fixtures", "lock-counter.ts");
+    const runs = [1, 2].map(() =>
+      runArgv([process.execPath, worker, lock, counter, "30"], {
+        cwd: toAbsPath(dir),
+        timeoutMs: 60_000,
+      }),
+    );
+    for (const r of await Promise.all(runs)) expect(r).toMatchObject({ exitCode: 0, output: "" });
+    expect(readFileSync(counter, "utf8")).toBe("60");
+    expect(existsSync(lock)).toBe(false);
+  });
+});
+
+describe("tryFileLock", () => {
+  test("takes a free lock and releases it", () => {
+    const release = tryFileLock(lock);
+    expect(release).not.toBeNull();
+    expect(readFileSync(lock, "utf8")).toContain(String(process.pid));
+    release?.();
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("returns null while the lock is held, in this process too", async () => {
+    await withFileLockAsync(lock, async () => {
+      expect(tryFileLock(lock)).toBeNull();
+    });
+    const release = tryFileLock(lock);
+    expect(release).not.toBeNull();
+    expect(tryFileLock(lock)).toBeNull();
+    release?.();
+  });
+
+  test("an abandoned lock is taken over", () => {
+    writeFileSync(lock, "99999999\nghost");
+    const release = tryFileLock(lock);
+    expect(release).not.toBeNull();
+    release?.();
+    expect(existsSync(lock)).toBe(false);
+  });
+});
