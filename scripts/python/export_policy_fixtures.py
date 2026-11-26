@@ -114,9 +114,14 @@ def main() -> None:
             shlex_rows.append({"input": text, "out": None, "error": str(exc)})
     dump("shlex", shlex_rows)
 
-    names = ["a.py", "src/x.ts", ".env", ".ENV", "secrets/a.key", "a/[b].txt", "*", "x?y", "", "é", "rm", "RM.EXE"]
+    names = ["a.py", "src/x.ts", ".env", ".ENV", "secrets/a.key", "a/[b].txt", "*", "x?y", "", "é", "rm", "RM.EXE",
+             "secret😀.txt", "a😀b", "a😀😀b", "secret𠀀.txt", "a𠀀b", "a]b", "axb", "a&b", "a~b", "a|b", "a-b",
+             "a#b", "a b", "a{b", "a.b", "a/b", "a[b", "ab", "a-", "b", "]", "^", "a^b"]
     patterns = ["*", "*.py", "src/*", "src/**", "[ab]*", "[!a]*", "[]]", "[!]]x", "x[", "?", "a/[b].txt",
-                "a/[[]b].txt", "**/*", "rm *", ".env", "secrets/*", "[a-c]", "[c-a]", "[--0]", "\\*"]
+                "a/[[]b].txt", "**/*", "rm *", ".env", "secrets/*", "[a-c]", "[c-a]", "[--0]", "\\*",
+                "secret?.txt", "a??b", "a?b", "a[😀]b", "a[!x]b", "a[𠀀]b", "a[]]b", "a[!]]b", "[]a]", "[!]a]",
+                "a[&]b", "a[~x]b", "a[|]b", "a[a-c-]b", "a[[]b", "a[^]b", "a[^x]b", "a-b", "a#b", "a b", "a&b",
+                "a~b", "a{b", "a.b", "a/b", "a|b", "a[-]b", "a[a-]b", "a[b-a]b", "a[!-]b", "a[😀-😁]b"]
     fn_rows = []
     for flag in (False, True):
         for name in names:

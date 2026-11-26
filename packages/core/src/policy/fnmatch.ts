@@ -1,6 +1,7 @@
 import { DEFAULT_PLATFORM, globIgnoresCase, type PolicyPlatform } from "./platform.ts";
 
 const cache = new Map<string, RegExp>();
+// только синтаксические символы: любой другой экранированный в режиме `u` — SyntaxError
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
 /** Python `fnmatch.translate` (3.12): `*`, `?`, `[seq]`, `[!seq]`, незакрытая `[` — литерал. */
@@ -52,7 +53,9 @@ function translate(pat: string): string {
         }
         stuff = chunks.map((s) => s.replaceAll("\\", "\\\\").replaceAll("-", "\\-")).join("-");
       }
-      stuff = stuff.replace(/([&~|])/g, "\\$1");
+      // ведущий `]` в классе — литерал (в JS `[]` пуст); после `!`/`^`-обработки ниже
+      if (stuff.startsWith("]")) stuff = `\\${stuff}`;
+      else if (stuff.startsWith("!]")) stuff = `!\\${stuff.slice(1)}`;
       if (!stuff) res += "(?!)";
       else if (stuff === "!") res += ".";
       else {
@@ -70,8 +73,8 @@ function translate(pat: string): string {
 export function fnmatchcase(name: string, pattern: string): boolean {
   let re = cache.get(pattern);
   if (!re) {
-    // без флага `u`: экранирование `\&`/`\~` внутри класса в u-режиме — синтаксическая ошибка
-    re = new RegExp(translate(pattern), "s");
+    // `u`: `.` и классы работают по кодовым точкам, как в Python
+    re = new RegExp(translate(pattern), "su");
     if (cache.size > 1024) cache.clear();
     cache.set(pattern, re);
   }
@@ -85,6 +88,7 @@ export function fnmatch(
   platform: PolicyPlatform = DEFAULT_PLATFORM,
 ): boolean {
   if (!globIgnoresCase(platform)) return fnmatchcase(name, pattern);
+  // `toLowerCase()` лишь приближает `str.lower()` (редкие отличия, напр. `İ`)
   const norm = (s: string) => s.toLowerCase().replaceAll("/", "\\");
   return fnmatchcase(norm(name), norm(pattern));
 }

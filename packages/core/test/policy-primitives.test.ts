@@ -51,3 +51,18 @@ describe("fnmatch matches Python", () => {
     expect(bad.slice(0, 10)).toEqual([]);
   });
 });
+
+describe("fnmatchcase edge cases (verified against Python)", () => {
+  test("`?` and classes match one code point, not one UTF-16 unit", () => {
+    expect(fnmatchcase("secret😀.txt", "secret?.txt")).toBe(true);
+    expect(fnmatchcase("a😀b", "a??b")).toBe(false);
+    expect(fnmatchcase("a😀b", "a[😀]b")).toBe(true);
+    expect(fnmatchcase("a😀b", "a[!x]b")).toBe(true);
+  });
+
+  test("a leading `]` in a class is a literal", () => {
+    expect(fnmatchcase("a]b", "a[]]b")).toBe(true);
+    expect(fnmatchcase("axb", "a[!]]b")).toBe(true);
+    expect(fnmatchcase("a]b", "a[!]]b")).toBe(false);
+  });
+});
