@@ -20,7 +20,13 @@ const run = (command: string, timeoutMs = 10_000, signal?: AbortSignal) =>
 describe("runCommand", () => {
   test("stdout and exit code", async () => {
     const r = await run("echo hello");
-    expect(r).toEqual({ exitCode: 0, output: "hello\n", timedOut: false, aborted: false });
+    expect(r).toEqual({
+      exitCode: 0,
+      output: "hello\n",
+      timedOut: false,
+      aborted: false,
+      truncated: false,
+    });
   });
 
   test("stderr is merged in order", async () => {
@@ -77,7 +83,24 @@ describe("runArgv stderr", () => {
 
   test.skipIf(process.platform === "win32")("discarded on request", async () => {
     const r = await runArgv(argv, { cwd, timeoutMs: 10_000, stderr: "discard" });
-    expect(r).toEqual({ exitCode: 0, output: "out\n", timedOut: false, aborted: false });
+    expect(r).toEqual({
+      exitCode: 0,
+      output: "out\n",
+      timedOut: false,
+      aborted: false,
+      truncated: false,
+    });
+  });
+});
+
+describe("runArgv truncation", () => {
+  test.skipIf(process.platform === "win32")("a capped output is flagged", async () => {
+    const argv = ["/bin/sh", "-c", "printf '%0100d' 0"];
+    const capped = await runArgv(argv, { cwd, timeoutMs: 10_000, maxOutput: 10 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.output).toContain("characters truncated");
+    const whole = await runArgv(argv, { cwd, timeoutMs: 10_000, maxOutput: 100 });
+    expect(whole.truncated).toBe(false);
   });
 });
 

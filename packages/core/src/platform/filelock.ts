@@ -77,6 +77,8 @@ function newToken(): string {
  * сразу пробовать снова; `"busy"` — lock держит живой владелец.
  */
 function attempt(lockPath: string, token: string, stale: number): "acquired" | "retry" | "busy" {
+  // Каталог lock'а мог исчезнуть, пока мы ждали (gc удаляет журнал целиком).
+  mkdirSync(dirname(lockPath), { recursive: true });
   try {
     const fd = openSync(lockPath, "wx", 0o600);
     try {
@@ -123,12 +125,15 @@ function timeoutError(lockPath: string, opts: FileLockOptions): Error {
  * Межпроцессная блокировка на файле-маркере (в Bun нет flock). В файле — pid и токен
  * владельца: чужой lock забирается, только если владелец мёртв или lock старше `staleMs`;
  * снимается lock только со своим токеном. Ожидание блокирует поток (`Atomics.wait`).
+ *
+ * Не реентерабелен. Не смешивайте с `withFileLockAsync` на одном пути в одном процессе:
+ * синхронное ожидание блокирует event loop, async-держатель не может отпустить lock, и оба
+ * стоят до `timeoutMs`.
  */
 export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOptions = {}): T {
   const stale = opts.staleMs ?? DEFAULT_STALE_MS;
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const token = newToken();
-  mkdirSync(dirname(lockPath), { recursive: true });
   for (;;) {
     const state = attempt(lockPath, token, stale);
     if (state === "acquired") break;
@@ -151,6 +156,9 @@ const queues = new Map<string, Promise<void>>();
  * очередь промисов (ждут друг друга, не блокируя event loop), между процессами — тот же
  * lock-файл с pid и токеном; ожидание чужого владельца — `await sleep`. `timeoutMs`
  * отсчитывается от начала ожидания lock-файла, очередь своего процесса ждётся без срока.
+ *
+ * Не реентерабелен: вложенный вызов на тот же путь из `fn` ждёт сам себя вечно. Смешивать
+ * с синхронным `withFileLock` на одном пути в одном процессе нельзя (взаимная блокировка).
  */
 export async function withFileLockAsync<T>(
   lockPath: string,
@@ -170,7 +178,6 @@ export async function withFileLockAsync<T>(
     const stale = opts.staleMs ?? DEFAULT_STALE_MS;
     const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     const token = newToken();
-    mkdirSync(dirname(lockPath), { recursive: true });
     for (;;) {
       const state = attempt(lockPath, token, stale);
       if (state === "acquired") break;
@@ -202,7 +209,6 @@ export function tryFileLock(
 ): (() => void) | null {
   const stale = opts.staleMs ?? DEFAULT_STALE_MS;
   const token = newToken();
-  mkdirSync(dirname(lockPath), { recursive: true });
   for (let round = 0; round < TRY_ROUNDS; round++) {
     const state = attempt(lockPath, token, stale);
     if (state === "busy") return null;

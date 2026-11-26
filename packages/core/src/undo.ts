@@ -124,7 +124,8 @@ async function git(
       stderr: "discard",
       maxOutput: GIT_MAX_OUTPUT,
     });
-    if (r.exitCode !== 0) return null;
+    // Обрезанный вывод (середина вырезана) сдвинул бы пары `-z` — считаем сбоем git.
+    if (r.exitCode !== 0 || r.truncated) return null;
     return opts.raw ? r.output : r.output.trim();
   } catch {
     return null;
@@ -239,6 +240,24 @@ const LINE_BREAKS = new Set([
   "\u2028",
   "\u2029",
 ]);
+
+/**
+ * Запись по имени файла как собственного ключа: `obj[rel] = …` для `__proto__` сменило бы
+ * прототип вместо записи (JSON.parse такие ключи создаёт собственными).
+ */
+function put<V>(record: Record<string, V>, key: string, value: V): void {
+  Object.defineProperty(record, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/** Значение собственного ключа (не унаследованного: `constructor`, `toString`, …). */
+function own<V>(record: Record<string, V>, key: string): V | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
 
 /** Python `str.splitlines()` (без концов строк). */
 function splitlines(text: string): string[] {
@@ -468,6 +487,10 @@ export class UndoJournal {
     renameSync(tmp, this.journalPath);
   }
 
+  /**
+   * Выполняет `fn` под lock'ом журнала. Не реентерабелен: вложенный `locked()` того же
+   * журнала (в том числе через другой `UndoJournal` той же сессии) зависнет навсегда.
+   */
   private locked<T>(fn: () => Promise<T>): Promise<T> {
     return withFileLockAsync(join(this.dir, "journal.lock"), fn, JOURNAL_LOCK);
   }
@@ -560,7 +583,7 @@ export class UndoJournal {
       } else {
         const end: Record<string, string> = {};
         for (const rel of Object.keys(turn.files ?? {}))
-          end[rel] = fingerprint(this.readImage(rel));
+          put(end, rel, fingerprint(this.readImage(rel)));
         turn.end = end;
       }
       this.save(data);
@@ -584,7 +607,7 @@ export class UndoJournal {
       } else {
         turn.files ??= {};
         if (Object.hasOwn(turn.files, rel)) return;
-        turn.files[rel] = this.readImage(rel);
+        put(turn.files, rel, this.readImage(rel));
       }
       this.save(data);
     });
@@ -744,7 +767,7 @@ export class UndoJournal {
     const failed: string[] = [];
     for (const [rel, image] of Object.entries(files)) {
       const now = this.readImage(rel);
-      if (end !== undefined && fingerprint(now) !== end[rel]) {
+      if (end !== undefined && fingerprint(now) !== own(end, rel)) {
         if (fingerprint(now) !== fingerprint(image)) skipped.push(rel);
         continue;
       }
@@ -755,7 +778,7 @@ export class UndoJournal {
         if (!isErrno(err)) throw err;
         ok = false;
       }
-      if (ok) post[rel] = now;
+      if (ok) put(post, rel, now);
       else failed.push(rel);
     }
     const record: RedoRecord = {
@@ -813,13 +836,13 @@ export class UndoJournal {
     const files = record.files ?? {};
     // Не возвращённые пути остаются в пре-образе: следующий undo их не тронет.
     const end: Record<string, string> = {};
-    for (const [rel, image] of Object.entries(files)) end[rel] = fingerprint(image);
+    for (const [rel, image] of Object.entries(files)) put(end, rel, fingerprint(image));
     const skipped: string[] = [];
     const failed: string[] = [];
     let applied = 0;
     for (const [rel, image] of Object.entries(record.post ?? {})) {
       const now = this.readImage(rel);
-      if (fingerprint(now) !== fingerprint(files[rel] ?? {})) {
+      if (fingerprint(now) !== fingerprint(own(files, rel) ?? {})) {
         if (fingerprint(now) !== fingerprint(image)) skipped.push(rel);
         continue;
       }
@@ -832,7 +855,7 @@ export class UndoJournal {
       }
       if (ok) {
         applied += 1;
-        end[rel] = fingerprint(image);
+        put(end, rel, fingerprint(image));
       } else {
         failed.push(rel);
       }

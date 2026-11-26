@@ -25,6 +25,8 @@ export interface RunResult {
   output: string;
   timedOut: boolean;
   aborted: boolean;
+  /** Вывод длиннее `maxOutput`: середина вырезана `capOutput`. */
+  truncated: boolean;
 }
 
 export class ShellNotFound extends LunaError {
@@ -74,11 +76,13 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       if (IS_WIN && child.pid !== undefined) winJobs()?.forget(child.pid);
       opts.signal?.removeEventListener("abort", onAbort);
       const text = override ?? new TextDecoder().decode(Buffer.concat(chunks));
+      const limit = opts.maxOutput ?? DEFAULT_MAX_OUTPUT;
       resolve({
         exitCode,
-        output: capOutput(text, opts.maxOutput ?? DEFAULT_MAX_OUTPUT),
+        output: capOutput(text, limit),
         timedOut,
         aborted,
+        truncated: text.length > limit,
       });
     };
 

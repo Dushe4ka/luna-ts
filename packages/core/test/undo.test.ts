@@ -463,6 +463,38 @@ describe("UndoJournal", () => {
     expect(res.note).not.toContain("also restored");
   });
 
+  test("journal mode keeps pre-images of files named like Object.prototype keys", async () => {
+    const names = ["__proto__", "constructor", "toString"];
+    for (const name of names) write(name, `old ${name}\n`);
+    const j = await open();
+    await j.beginTurn("t1");
+    for (const name of names) {
+      await j.beforeWrite("t1", name);
+      write(name, "new\n");
+    }
+    await j.endTurn("t1");
+    expect(must(await j.undo()).note).toBe("files restored");
+    for (const name of names) expect(read(name)).toBe(`old ${name}\n`);
+    expect(must(await j.redo()).note).toBe("files re-applied");
+    for (const name of names) expect(read(name)).toBe("new\n");
+    expect(must(await j.undo()).note).toBe("files restored");
+    for (const name of names) expect(read(name)).toBe(`old ${name}\n`);
+  });
+
+  gitTest("git-mode gc deletes the shadow refs of removed sessions", async () => {
+    await repo();
+    for (const sid of ["a", "b"]) await (await UndoJournal.open(tmp, sid)).beginTurn("t");
+    const refs = async () =>
+      (await git("for-each-ref", "--format=%(refname)", "refs/luna/undo"))
+        .split("\n")
+        .filter(Boolean)
+        .sort();
+    expect(await refs()).toEqual(["refs/luna/undo/a", "refs/luna/undo/b"]);
+    await gcUndo(tmp, { keepMax: 0, keep: "a" });
+    expect(await refs()).toEqual(["refs/luna/undo/a"]);
+    expect(readdirSync(p(".luna/undo"))).toEqual(["a"]);
+  });
+
   test("two processes share one journal without losing updates", async () => {
     const j = await UndoJournal.open(tmp, "s");
     expect(j.isGit).toBe(false);

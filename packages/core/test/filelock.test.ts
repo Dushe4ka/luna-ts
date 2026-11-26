@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runArgv, toAbsPath, tryFileLock, withFileLock, withFileLockAsync } from "@luna/core";
@@ -77,6 +77,17 @@ describe("withFileLockAsync", () => {
       }),
     ).rejects.toThrow("custom");
     expect(existsSync(lock)).toBe(true);
+  });
+
+  test("a waiter survives its lock directory being removed (gc)", async () => {
+    const nested = join(dir, "journal", "x.lock");
+    mkdirSync(join(dir, "journal"));
+    writeFileSync(nested, `${process.pid}\nsomeone-else`);
+    const waiting = withFileLockAsync(nested, async () => "got it", { timeoutMs: 5_000 });
+    await Bun.sleep(60);
+    rmSync(join(dir, "journal"), { recursive: true, force: true });
+    expect(await waiting).toBe("got it");
+    expect(existsSync(nested)).toBe(false);
   });
 
   test("two processes never lose an update", async () => {
