@@ -7,6 +7,7 @@ import {
   appendRule,
   caseInsensitiveFs,
   checkRuleSafe,
+  fnmatchcase,
   isShellSyntax,
   LunaError,
   type PolicyPlatform,
@@ -20,7 +21,7 @@ import {
   UnsafeRule,
 } from "@luna/core";
 import { parse } from "smol-toml";
-import { pyCasefold, pyRepr } from "../src/policy/pystr.ts";
+import { pyCasefold, pyRepr, pyStr } from "../src/policy/pystr.ts";
 import { loadFixture } from "./fixtures/policy/load.ts";
 
 const POSIX: PolicyPlatform = { windows: false, globIgnoresCase: false };
@@ -113,6 +114,102 @@ describe("Python string helpers", () => {
     );
     expect(pyRepr("\udc80")).toBe("'\\udc80'");
     expect(pyRepr("a\nb\tc")).toBe("'a\\nb\\tc'");
+  });
+});
+
+describe("non-string arguments", () => {
+  // ожидания — из Python: `json.loads(case)`, затем `policy._subject(...)` / `suggest_rule(...)`
+  // (uv run --project Luna_pi python, luna_core.policy, 2026-11-26)
+  const P: PolicyPlatform = { windows: false, globIgnoresCase: false };
+  test.each([
+    ['{"file_path": [".env"]}', "['.env']"],
+    ['{"file_path": []}', ""],
+    ['{"file_path": {}}', ""],
+    ['{"file_path": {"a": [1, 2.5, null, true]}}', "{'a': [1, 2.5, None, True]}"],
+    ['{"file_path": 0}', ""],
+    ['{"file_path": 0.0}', ""],
+    ['{"file_path": 12}', "12"],
+    ['{"file_path": 1e21}', "1e+21"],
+    ['{"file_path": 1.5e-7}', "1.5e-07"],
+    ['{"file_path": false}', ""],
+    ['{"file_path": true}', "True"],
+    ['{"file_path": null, "path": "x"}', ""],
+    ['{"file_path": "it\'s"}', "it's"],
+  ])("file subject of %s", (json, subject) => {
+    const args = JSON.parse(json) as Record<string, unknown>;
+    const escaped = subject.replace(/[*?[]/g, (ch) => `[${ch}]`);
+    expect(suggestRule("read_file", args, P)).toBe(`read_file:${escaped}`);
+  });
+
+  test.each([
+    ['{"command": ["rm", "-rf"]}', "execute:[rm, *"],
+    ['{"command": null}', "execute:None *"],
+    ['{"command": {"a": "b"}}', "execute:{a: *"],
+    ['{"command": false}', "execute:False *"],
+  ])("command of %s", (json, rule) => {
+    expect(suggestRule("execute", JSON.parse(json) as Record<string, unknown>, P)).toBe(rule);
+  });
+
+  test("a list path still hits a deny rule written for its repr", () => {
+    const rules = new Rules({ deny: ["read_file:[[]'.env']"] }, P);
+    expect(rules.match("read_file", { file_path: [".env"] })).toBe("deny");
+    expect(pyStr(1.25)).toBe("1.25");
+    expect(pyStr(1e16)).toBe("1e+16");
+    expect(pyStr(1.5e-5)).toBe("1.5e-05");
+    expect(pyStr(0.0001)).toBe("0.0001");
+  });
+});
+
+describe("fnmatch stays linear (Python 3.12 atomic star groups)", () => {
+  const P: PolicyPlatform = { windows: false, globIgnoresCase: false };
+  const timed = (f: () => unknown): number => {
+    const started = performance.now();
+    f();
+    return performance.now() - started;
+  };
+
+  test("reviewer cases", () => {
+    // до исправления: 881 ms, 191 ms, 276 ms (а `*a*a*a*b` на 2000 символов — минуты)
+    expect(
+      timed(() =>
+        new Rules({ deny: ["write_file:*a*a*a*b"] }, P).match("write_file", {
+          file_path: "a".repeat(2000),
+        }),
+      ),
+    ).toBeLessThan(1500);
+    expect(
+      timed(() =>
+        new Rules({ deny: ["execute:git *x*x*y"] }, P).match("execute", {
+          command: `git ${"x".repeat(800)}`,
+        }),
+      ),
+    ).toBeLessThan(1500);
+    expect(
+      timed(() =>
+        new Rules({ deny: ["read_file:**/*.key"] }, P).match("read_file", {
+          file_path: `${"a/".repeat(20000)}a`,
+        }),
+      ),
+    ).toBeLessThan(1500);
+  });
+
+  test("multi-star patterns against 100k-character subjects", () => {
+    const long = "a".repeat(100_000);
+    const elapsed = timed(() => {
+      expect(fnmatchcase(long, "*a*a*a*a*a*b")).toBe(false);
+      expect(fnmatchcase(`${long}b`, "*a*a*a*a*a*b")).toBe(true);
+      expect(fnmatchcase(`${"a/".repeat(50_000)}x`, "**/*/*.key")).toBe(false);
+      expect(fnmatchcase(`${"ab".repeat(50_000)}c`, "*a?*b*[ab]*c*d")).toBe(false);
+    });
+    expect(elapsed).toBeLessThan(1500);
+  });
+
+  test("star groups keep their meaning", () => {
+    expect(fnmatchcase("xaybzc", "*a*b*c")).toBe(true);
+    expect(fnmatchcase("abab", "*ab*ab")).toBe(true);
+    expect(fnmatchcase("ab", "*ab*ab")).toBe(false);
+    expect(fnmatchcase("a\nb", "a*b")).toBe(true);
+    expect(fnmatchcase("a1b2", "a*[0-9]*[0-9]")).toBe(true);
   });
 });
 
@@ -252,6 +349,14 @@ describe("Rules (test_policy.py)", () => {
       '[permissions]\ndeny = [\n    "write_file:a\\u0001\\\\b\\r",\n]\n',
     );
     expect(Rules.load([odd], POSIX).deny).toEqual(["write_file:a\u0001\\b\r"]);
+  });
+
+  test("appendRule fails closed on a file that is not UTF-8", () => {
+    const bad = join(dir, "binary.toml");
+    const bytes = Buffer.from([0x61, 0x3d, 0x22, 0xff, 0x22, 0x0a]);
+    writeFileSync(bad, bytes);
+    expect(() => appendRule(bad, "execute:ls *")).toThrow(RulesFileError);
+    expect(readFileSync(bad).equals(bytes)).toBe(true);
   });
 
   test("appendRule raises on an unparsable file", () => {

@@ -110,3 +110,55 @@ export function pyRepr(s: string): string {
   }
   return out + quote;
 }
+
+/**
+ * Python `repr(float)`: кратчайшие цифры (как в JS), но экспонента при порядке `< -4` или
+ * `>= 16`, со знаком и минимум двумя цифрами (`1e+21`, `1.5e-07`), а целое — с `.0`.
+ */
+function floatRepr(n: number): string {
+  if (!Number.isFinite(n)) return Number.isNaN(n) ? "nan" : n > 0 ? "inf" : "-inf";
+  const [mantissa, exp] = n.toExponential().split("e") as [string, string];
+  const power = Number(exp);
+  if (power < -4 || power >= 16) {
+    const sign = power < 0 ? "-" : "+";
+    return `${mantissa}e${sign}${String(Math.abs(power)).padStart(2, "0")}`;
+  }
+  const fixed = String(n);
+  return fixed.includes(".") ? fixed : `${fixed}.0`;
+}
+
+/**
+ * Python `str()` для значения из JSON-аргументов (`json.loads`): `None`, `True`, списки и
+ * словари — как их `repr`. JSON-числа JS не различает (`1` и `1.0`): безопасное целое
+ * печатается как Python `int`, остальное — как `float`.
+ */
+export function pyStr(value: unknown): string {
+  return typeof value === "string" ? value : pyValueRepr(value);
+}
+
+function pyValueRepr(value: unknown): string {
+  if (typeof value === "string") return pyRepr(value);
+  if (value === null || value === undefined) return "None";
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) ? String(value) : floatRepr(value);
+  }
+  if (typeof value === "bigint") return String(value);
+  if (Array.isArray(value)) return `[${value.map(pyValueRepr).join(", ")}]`;
+  if (typeof value === "object") {
+    const items = Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${pyValueRepr(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return String(value);
+}
+
+/** Python `bool(value)` для JSON-значений: ложны `None`, `False`, `0`, `""`, `[]`, `{}`. */
+export function pyTruthy(value: unknown): boolean {
+  if (value === null || value === undefined || value === false || value === 0 || value === "") {
+    return false;
+  }
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true;
+}

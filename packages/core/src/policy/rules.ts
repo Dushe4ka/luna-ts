@@ -21,7 +21,7 @@ import { parse, TomlDate } from "smol-toml";
 import { LunaError } from "../errors.ts";
 import { fnmatch, fnmatchcase } from "./fnmatch.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
-import { isSpace, pyCasefold, pyRepr, splitWords, strip } from "./pystr.ts";
+import { isSpace, pyCasefold, pyRepr, pyStr, pyTruthy, splitWords, strip } from "./pystr.ts";
 import { type CommandParts, programName, roughSplit, splitCommand } from "./shellsplit.ts";
 import { PY_SPACE, PY_WORD } from "./unicode-py.ts";
 
@@ -48,15 +48,6 @@ const KINDS: readonly RuleKind[] = ["allow", "deny", "ask"];
 function partition(s: string, sep: string): [string, string, string] {
   const at = s.indexOf(sep);
   return at < 0 ? [s, "", ""] : [s.slice(0, at), sep, s.slice(at + sep.length)];
-}
-
-/** Python `str(value)` для значений аргументов инструмента (JSON-типы). */
-function pyStr(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value === null) return "None";
-  if (value === true) return "True";
-  if (value === false) return "False";
-  return String(value);
 }
 
 /** CPython `posixpath.normpath`. */
@@ -102,7 +93,7 @@ function subjectOf(tool: string, args: Record<string, unknown>, platform: Policy
   if (tool === "execute") return strip(pyStr(argOr(args, "command", "")));
   const raw = argOr(args, "file_path", argOr(args, "path", ""));
   // Python: `if not raw: return ""`, затем `str(raw)`
-  if (raw === null || raw === false || raw === 0 || raw === "") return "";
+  if (!pyTruthy(raw)) return "";
   return relPath(pyStr(raw), platform);
 }
 
@@ -320,7 +311,14 @@ export class Rules {
   }
 }
 
-/** Python `tomllib`: BOM в начале — ошибка (smol-toml его пропускает). */
+/**
+ * Разбор TOML вместо Python `tomllib`: BOM в начале — ошибка (smol-toml его пропускает).
+ *
+ * Принятое расхождение: smol-toml понимает формы TOML 1.1, которые `tomllib` (TOML 1.0)
+ * отвергает: `\xHH` и `\e` в строках, время без секунд, невозможные даты, висячая запятая
+ * и перевод строки в inline-таблице. Это не fail-open: такой файл читается так, как написан,
+ * его deny-правила не теряются.
+ */
 function parseToml(text: string): Table {
   if (text.startsWith("﻿")) throw new Error("Invalid statement (at line 1, column 1)");
   return parse(text) as Table;
@@ -387,7 +385,13 @@ export function appendRule(
   let raw = "";
   let data: Table = {};
   if (existsSync(path)) {
-    raw = readText(path);
+    try {
+      raw = readText(path);
+    } catch (err) {
+      // битый UTF-8 (TypeError из TextDecoder): файл не трогаем
+      if (err instanceof TypeError) throw rulesFileError(path, err);
+      throw err;
+    }
     try {
       data = strip(raw) ? parseToml(raw) : {};
     } catch (err) {

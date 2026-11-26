@@ -6,13 +6,20 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
 /** Python `fnmatch.translate` (3.12): `*`, `?`, `[seq]`, `[!seq]`, незакрытая `[` — литерал. */
 function translate(pat: string): string {
+  // `res` копит куски; STAR — маркер `*` (подряд идущие `*` сжимаются в один)
+  const parts: (string | typeof STAR)[] = [];
   let res = "";
+  const flush = () => {
+    if (res) parts.push(res);
+    res = "";
+  };
   let i = 0;
   const n = pat.length;
   while (i < n) {
     const c = pat[i++] as string;
     if (c === "*") {
-      if (!res.endsWith(".*")) res += ".*";
+      flush();
+      if (parts.at(-1) !== STAR) parts.push(STAR);
     } else if (c === "?") {
       res += ".";
     } else if (c === "[") {
@@ -72,7 +79,36 @@ function translate(pat: string): string {
       res += escapeRe(c);
     }
   }
-  return `^(?:${res})$`;
+  flush();
+  return `^(?:${joinStars(parts)})$`;
+}
+
+const STAR: unique symbol = Symbol("star");
+
+/**
+ * Python 3.12: внутренняя пара `STAR fixed` становится атомарной группой `(?>.*?fixed)` —
+ * минимальный захват без отката, поэтому сопоставление линейно (простой `.*` на каждую
+ * звёздочку даёт экспоненциальный откат: `*a*a*a*b` против `"a" * 400`). В JS нет `(?>...)`,
+ * поэтому, как CPython до 3.11, — опережающая проверка и обратная ссылка:
+ * `(?=(.*?fixed))\N`. Других захватывающих групп перевод не порождает, номера идут подряд.
+ */
+function joinStars(parts: readonly (string | typeof STAR)[]): string {
+  let out = "";
+  let k = 0;
+  while (k < parts.length && parts[k] !== STAR) out += parts[k++] as string;
+  let group = 0;
+  while (k < parts.length) {
+    k++; // STAR
+    let fixed = "";
+    while (k < parts.length && parts[k] !== STAR) fixed += parts[k++] as string;
+    if (k === parts.length) {
+      out += `.*${fixed}`;
+    } else {
+      group++;
+      out += `(?=(.*?${fixed}))\\${group}`;
+    }
+  }
+  return out;
 }
 
 export function fnmatchcase(name: string, pattern: string): boolean {
