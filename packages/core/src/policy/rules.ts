@@ -51,7 +51,7 @@ function partition(s: string, sep: string): [string, string, string] {
 }
 
 /** CPython `posixpath.normpath`. */
-function normpath(path: string): string {
+export function posixNormpath(path: string): string {
   if (!path) return ".";
   let initial = path.startsWith("/") ? 1 : 0;
   if (initial && path.startsWith("//") && !path.startsWith("///")) initial = 2;
@@ -79,7 +79,7 @@ export function relPath(raw: string, platform: PolicyPlatform = DEFAULT_PLATFORM
   const text = platform.windows ? raw.replaceAll("\\", "/") : raw;
   // `PurePosixPath(...).as_posix()` перед `normpath` ничего не меняет в результате
   let lo = 0;
-  const norm = normpath(text);
+  const norm = posixNormpath(text);
   while (lo < norm.length && norm[lo] === "/") lo++;
   return norm.slice(lo);
 }
