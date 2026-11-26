@@ -1,5 +1,14 @@
 """Выгружает ответы Python-версии Luna для дифференциальных тестов luna-ts.
 
+Формат (файлы packages/core/test/fixtures/policy/<name>.json.gz, gzip(JSON)):
+  shlex:   [{input, out: [str]|null, error: str|null}]
+  fnmatch: [{name, pattern, windows: bool|null, out: bool}]  (null = чистый fnmatchcase без normcase)
+  split:   {rows: [{command, windows, ansi_c, parts: {commands, subjects, elevated}|null,
+                    rough: [str], rough_complete: bool}],
+            words: [{word, windows, program_name, allow_form}]}
+  rules:   [{rules: {allow?, deny?, ask?, fold_case}, windows, tool, args, match,
+             suggest_rule, suggest_rules, is_shell_syntax?}]
+
 Запуск (из luna-ts):
     uv run --project ~/Desktop/MyProjects/Обучение/Luna_pi \
         python scripts/python/export_policy_fixtures.py ~/Desktop/MyProjects/Обучение/Luna_pi
@@ -10,13 +19,20 @@ from __future__ import annotations
 import ast
 import contextlib
 import fnmatch
+import gzip
 import itertools
+import os
 import json
 import random
 import shlex
 import sys
 import unicodedata
 from pathlib import Path
+
+if os.environ.get("PYTHONHASHSEED") != "0":
+    # порядок обхода set в luna_core зависит от хеш-сида: фиксируем для стабильных байтов
+    os.environ["PYTHONHASHSEED"] = "0"
+    os.execv(sys.executable, [sys.executable, *sys.argv])
 
 PY = Path(sys.argv[1]).expanduser()
 OUT = Path(__file__).resolve().parents[2] / "packages/core/test/fixtures/policy"
@@ -30,6 +46,14 @@ TOKS = ["$'", "'", "\\", '"', "\\'", "#", "`", "a", "$(", ")", "${", "}", "\n"]
 TAILS = ["", "'", "$'", '"', "\\'", "#'", "`"]
 EXTRA = ["a", " ", ";", "&&", "|", "&", "(", "<<E\n", "\nE\n", "2>&1", ">f", "sudo ",
          "env X=1 ", "bash -c ", "eval ", "$(touch PWNED)", "rm -rf x"]
+
+
+def dump(name: str, data) -> None:
+    """Пишет <name>.json.gz: компактный JSON, детерминированный заголовок gzip (mtime=0)."""
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with open(OUT / f"{name}.json.gz", "wb") as fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=fh, mtime=0, compresslevel=9) as gz:
+            gz.write(raw)
 
 
 @contextlib.contextmanager
@@ -66,7 +90,7 @@ def seeded() -> list[str]:
     out = []
     for seed in range(1, 16):
         rnd = random.Random(seed)
-        for _ in range(100):
+        for _ in range(200):
             parts = [rnd.choice(TOKS + EXTRA) for _ in range(rnd.randint(3, 8))]
             out.append("echo " + "".join(parts) + " ; touch PWNED ; echo " + rnd.choice(TAILS))
     return out
@@ -88,7 +112,7 @@ def main() -> None:
             shlex_rows.append({"input": text, "out": shlex.split(text, comments=False, posix=True), "error": None})
         except ValueError as exc:
             shlex_rows.append({"input": text, "out": None, "error": str(exc)})
-    (OUT / "shlex.json").write_text(json.dumps(shlex_rows, ensure_ascii=False, indent=0))
+    dump("shlex", shlex_rows)
 
     names = ["a.py", "src/x.ts", ".env", ".ENV", "secrets/a.key", "a/[b].txt", "*", "x?y", "", "é", "rm", "RM.EXE"]
     patterns = ["*", "*.py", "src/*", "src/**", "[ab]*", "[!a]*", "[]]", "[!]]x", "x[", "?", "a/[b].txt",
@@ -107,7 +131,7 @@ def main() -> None:
     for name in names:
         for pattern in patterns:
             fn_rows.append({"name": name, "pattern": pattern, "windows": None, "out": fnmatch.fnmatchcase(name, pattern)})
-    (OUT / "fnmatch.json").write_text(json.dumps(fn_rows, ensure_ascii=False, indent=0))
+    dump("fnmatch", fn_rows)
 
     split_rows, words = [], []
     for flag in (False, True):
@@ -124,7 +148,7 @@ def main() -> None:
                          "./run.sh", "tool.bat", "a.b.exe", ".exe", "python3"]:
                 words.append({"word": word, "windows": flag,
                               "program_name": SS.program_name(word), "allow_form": SS.allow_form(word)})
-    (OUT / "split.json").write_text(json.dumps({"rows": split_rows, "words": words}, ensure_ascii=False, indent=0))
+    dump("split", {"rows": split_rows, "words": words})
 
     rule_sets = [
         {"allow": ["execute:echo *"]},
@@ -161,7 +185,7 @@ def main() -> None:
                                 "suggest_rule": P.suggest_rule(tool, args),
                                 "suggest_rules": list(P.suggest_rules(tool, args, rules)),
                             })
-    (OUT / "rules.json").write_text(json.dumps(rule_rows, ensure_ascii=False, indent=0))
+    dump("rules", rule_rows)
     print(f"commands={len(commands)} shlex={len(shlex_rows)} split={len(split_rows)} rules={len(rule_rows)}")
 
 
