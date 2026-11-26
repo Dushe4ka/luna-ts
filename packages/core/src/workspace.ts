@@ -57,7 +57,9 @@ export class Workspace {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
     } else if (isAbsolute(candidate) || raw.startsWith("/")) {
       if (!this.under(this.real(candidate))) {
-        const parts = raw.split("/").filter(Boolean);
+        // Python: `PurePosixPath(raw).parts[1:]` — первая часть (корень `/` или `~`)
+        // отбрасывается, так что `~/.env` — это `<root>/.env`
+        const parts = posixParts(raw).slice(1);
         const first = parts[0] ?? "";
         const onHost = first !== "" && existsSync(join("/", first));
         const inProject = first !== "" && existsSync(join(this.root, first));
@@ -116,6 +118,14 @@ export class Workspace {
       "outside_workspace",
     );
   }
+}
+
+/** Python `PurePosixPath(raw).parts`: корень (`/`, ровно `//`) и непустые части без `.`. */
+function posixParts(raw: string): string[] {
+  const parts: string[] = [];
+  if (raw.startsWith("/")) parts.push(raw.startsWith("//") && !raw.startsWith("///") ? "//" : "/");
+  for (const part of raw.split("/")) if (part !== "" && part !== ".") parts.push(part);
+  return parts;
 }
 
 function expandHome(raw: string): string {

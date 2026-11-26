@@ -82,6 +82,24 @@ describe("Workspace.resolve", () => {
     expect(kindOf(() => ws.resolve("l1"))).toBe("invalid_path");
   });
 
+  test("rooted and home forms map like Python PurePosixPath(raw).parts[1:]", () => {
+    for (const [raw, rel] of [
+      ["~/.env", ".env"],
+      ["~", "."],
+      ["~/src/a.py", "src/a.py"],
+      ["~/./.env", ".env"],
+      ["//src/a.py", "src/a.py"],
+      ["///src/a.py", "src/a.py"],
+      ["/./src/a.py", "src/a.py"],
+      ["/nosuchdir/x", "nosuchdir/x"],
+    ] as const) {
+      expect<string>(ws.rel(ws.resolve(raw))).toBe(rel);
+    }
+    for (const raw of ["~/../x", "/usr/x", "~/usr/x"]) {
+      expect(kindOf(() => ws.resolve(raw))).toBe("outside_workspace");
+    }
+  });
+
   test("not-yet-existing file resolves inside", () => {
     expect<string>(ws.rel(ws.resolve("new/dir/file.ts"))).toBe("new/dir/file.ts");
   });

@@ -141,8 +141,13 @@ describe("defineTool", () => {
   });
 });
 
-test("argsPreview takes the first string value, first line, clipped", () => {
-  expect(argsPreview({ command: "ls -la\necho 2" })).toBe("ls -la");
+test("argsPreview is Python args_preview: whole value, whitespace collapsed, clipped", () => {
+  expect(argsPreview({ command: "ls -la\necho 2" })).toBe("ls -la echo 2");
+  expect(argsPreview({ command: "echo hi\nrm -rf ~" })).toBe("echo hi rm -rf ~");
+  expect(argsPreview({ a: " \t\n\u3000", b: "  x\u00a0 y  " })).toBe("x y");
+  expect(argsPreview({ a: "   " })).toBe("");
+  expect(argsPreview({ s: "😀".repeat(40) })).toBe("😀".repeat(40));
+  expect(argsPreview({ s: "😀".repeat(41) })).toBe(`${"😀".repeat(39)}…`);
   expect(argsPreview({ n: 1, file_path: "x".repeat(60) })).toBe(`${"x".repeat(39)}…`);
   expect(argsPreview({})).toBe("");
 });

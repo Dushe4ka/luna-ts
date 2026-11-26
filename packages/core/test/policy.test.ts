@@ -79,6 +79,16 @@ describe("decisions", () => {
     expect(decisionFromWire({ type: "approve", always: null })).toEqual({ type: "approve" });
   });
 
+  test("reject with always saves nothing (Python would save the allow rule)", () => {
+    expect(decisionFromWire({ type: "reject", message: "no", always: "execute:ls *" })).toEqual({
+      type: "reject",
+      message: "no",
+    });
+    expect(decisionToWire({ type: "reject", always: "execute:ls *" } as never)).toEqual({
+      type: "reject",
+    });
+  });
+
   test("unknown decision type is a LunaError with the Python text", () => {
     expect(() => decisionFromWire({ type: "maybe" })).toThrow(
       new LunaError("unknown decision type 'maybe'"),
@@ -266,7 +276,7 @@ describe("Policy verdicts", () => {
       workspace: new Workspace(dir),
       yolo: true,
     });
-    for (const raw of ["src/../.env", "./.env", "/.env", ".env"]) {
+    for (const raw of ["src/../.env", "./.env", "/.env", ".env", "~/.env", "//.env"]) {
       expect(p.check(writeFile, { file_path: raw, content: "" }).action).toBe("deny");
     }
   });

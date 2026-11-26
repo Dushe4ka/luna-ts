@@ -2,6 +2,7 @@ import type { ResultPart } from "@luna/protocol";
 import { z } from "zod";
 import { ToolError } from "../errors.ts";
 import type { RelPath } from "../platform/paths.ts";
+import { splitWords } from "../policy/pystr.ts";
 import type { Workspace } from "../workspace.ts";
 
 export interface ToolOutput {
@@ -122,10 +123,20 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Короткое превью аргументов для строки инструмента в интерфейсе. */
+/**
+ * Короткое превью аргументов (Python `args_preview`): первая строка-аргумент не из одних
+ * пробелов, пробелы (по правилам Python `str.split()`) схлопнуты, длина — в кодовых точках.
+ *
+ * Всё значение, а не первая строка: `"echo hi\nrm -rf ~"` в окне подтверждения должно
+ * показать обе команды.
+ */
 export function argsPreview(args: Record<string, unknown>, limit = 40): string {
-  const first = Object.values(args).find((v): v is string => typeof v === "string");
-  if (first === undefined) return "";
-  const line = first.split("\n")[0] ?? "";
-  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
+  for (const value of Object.values(args)) {
+    if (typeof value !== "string") continue;
+    const words = splitWords(value);
+    if (!words.length) continue;
+    const text = Array.from(words.join(" "));
+    return text.length <= limit ? text.join("") : `${text.slice(0, limit - 1).join("")}…`;
+  }
+  return "";
 }

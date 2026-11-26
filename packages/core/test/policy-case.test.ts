@@ -28,6 +28,20 @@ const NFC_CAFE = "café".normalize("NFC");
 const NFD_CAFE = "café".normalize("NFD");
 const NFD_CAFE_UPPER = "CAFÉ".normalize("NFD");
 
+// Свойства ФС временного каталога — до регистрации тестов, чтобы пропуск был виден
+// (Python: `pytest.skip`).
+function probeFs(): { foldsCase: boolean; unifiesNfd: boolean } {
+  const probe = mkdtempSync(join(tmpdir(), "luna-policy-probe-"));
+  try {
+    writeFileSync(join(probe, NFC_CAFE), "x");
+    const foldsCase = caseInsensitiveFs(probe);
+    return { foldsCase, unifiesNfd: foldsCase && existsSync(join(probe, NFD_CAFE)) };
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+const { foldsCase: FS_FOLDS_CASE, unifiesNfd: FS_UNIFIES_NFD } = probeFs();
+
 let dir: string;
 
 beforeEach(() => {
@@ -64,21 +78,24 @@ describe("path rules and letter case", () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
-  test.skipIf(process.platform === "win32")("unwritable root fails closed", () => {
-    chmodSync(dir, 0o500);
-    try {
-      let writable = true;
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "unwritable root fails closed",
+    () => {
+      chmodSync(dir, 0o500);
       try {
-        accessSync(dir, constants.W_OK);
-      } catch {
-        writable = false;
+        let writable = true;
+        try {
+          accessSync(dir, constants.W_OK);
+        } catch {
+          writable = false;
+        }
+        if (writable) return; // пользователь, которому права каталога не помеха (root)
+        expect(caseInsensitiveFs(dir)).toBe(true);
+      } finally {
+        chmodSync(dir, 0o700);
       }
-      if (writable) return; // пользователь, которому права каталога не помеха (root)
-      expect(caseInsensitiveFs(dir)).toBe(true);
-    } finally {
-      chmodSync(dir, 0o700);
-    }
-  });
+    },
+  );
 
   // Python пробует ФС временного каталога и пропускает тест на чувствительной к регистру;
   // здесь свёртка регистра задаётся явно, а реальная ФС проверяется отдельным вариантом.
@@ -89,14 +106,16 @@ describe("path rules and letter case", () => {
     expect(policy.check(readFile, { file_path: ".ENV" }).action).toBe("deny");
   });
 
-  test("deny on .env holds on a case-insensitive project (real filesystem)", () => {
-    if (!caseInsensitiveFs(dir)) return; // эта ФС различает .ENV и .env
-    writeFileSync(join(dir, ".env"), "SECRET=1");
-    const rules = new Rules({ deny: ["read_file:.env"] }, POSIX);
-    const policy = new Policy({ rules, workspace: new Workspace(dir) });
-    expect(rules.foldCase).toBe(true);
-    expect(policy.check(readFile, { file_path: ".ENV" }).action).toBe("deny");
-  });
+  test.skipIf(!FS_FOLDS_CASE)(
+    "deny on .env holds on a case-insensitive project (real filesystem)",
+    () => {
+      writeFileSync(join(dir, ".env"), "SECRET=1");
+      const rules = new Rules({ deny: ["read_file:.env"] }, POSIX);
+      const policy = new Policy({ rules, workspace: new Workspace(dir) });
+      expect(rules.foldCase).toBe(true);
+      expect(policy.check(readFile, { file_path: ".ENV" }).action).toBe("deny");
+    },
+  );
 
   test("a case-sensitive project keeps the case of path rules", () => {
     const rules = new Rules({ deny: ["read_file:.env"], foldCase: false }, POSIX);
@@ -112,8 +131,7 @@ describe("path rules and letter case", () => {
     expect(policy.child().check(readFile, { file_path: ".ENV" }).action).toBe("deny");
   });
 
-  test("child policy keeps folding (real filesystem)", () => {
-    if (!caseInsensitiveFs(dir)) return; // эта ФС различает .ENV и .env
+  test.skipIf(!FS_FOLDS_CASE)("child policy keeps folding (real filesystem)", () => {
     const policy = new Policy({
       rules: new Rules({ deny: ["read_file:.env"] }, POSIX),
       workspace: new Workspace(dir),
@@ -132,9 +150,8 @@ describe("path rules and letter case", () => {
     expect(rules.match("read_file", { file_path: NFD_CAFE })).toBeNull();
   });
 
-  test("deny holds for NFD name on real filesystem", () => {
+  test.skipIf(!FS_UNIFIES_NFD)("deny holds for NFD name on real filesystem", () => {
     writeFileSync(join(dir, NFC_CAFE), "x");
-    if (!caseInsensitiveFs(dir) || !existsSync(join(dir, NFD_CAFE))) return;
     const policy = new Policy({
       rules: new Rules({ deny: [`read_file:${NFC_CAFE}`] }, POSIX),
       workspace: new Workspace(dir),

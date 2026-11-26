@@ -12,10 +12,10 @@ import { join } from "node:path";
 import { type ApprovalRequest, assertNever } from "@luna/protocol";
 import { z } from "zod";
 import { LunaError, ToolError } from "../errors.ts";
-import type { Tool } from "../tools/base.ts";
+import { argsPreview, type Tool } from "../tools/base.ts";
 import type { Workspace } from "../workspace.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
-import { pyRepr, pyStr, pyTruthy, splitWords } from "./pystr.ts";
+import { pyRepr, pyStr, pyTruthy } from "./pystr.ts";
 import {
   caseInsensitiveFs,
   checkRuleSafe,
@@ -176,18 +176,6 @@ function rawPath(args: Record<string, unknown>): unknown {
   return pyTruthy(path) ? path : "";
 }
 
-/** Python `args_preview(args, limit)`: первая непустая строка, пробелы схлопнуты, обрезка. */
-function argsPreviewPy(args: Record<string, unknown>, limit: number): string {
-  for (const value of Object.values(args)) {
-    if (typeof value !== "string") continue;
-    const words = splitWords(value);
-    if (!words.length) continue;
-    const text = Array.from(words.join(" "));
-    return text.length <= limit ? text.join("") : `${text.slice(0, limit - 1).join("")}…`;
-  }
-  return "";
-}
-
 /** Решает на каждый вызов инструмента: выполнить, отказать или спросить человека. */
 export class Policy {
   readonly rules: Rules;
@@ -225,13 +213,20 @@ export class Policy {
     if (!pyTruthy(raw)) return "";
     const text = pyStr(raw);
     if (this.workspace === null) return relPath(text, this.platform);
+    let resolved: string;
     try {
-      return this.workspace.rel(this.workspace.resolve(text));
+      resolved = this.workspace.resolve(text);
     } catch (err) {
       if (err instanceof ToolError && err.kind === "outside_workspace") {
         return relPath(text, this.platform);
       }
       // неверный путь, NUL-байт, отказ ОС — и любая другая ошибка: fail closed
+      return null;
+    }
+    try {
+      return this.workspace.rel(resolved);
+    } catch {
+      // Python: `relative_to` после `resolve` — `ValueError` → None (а не сырой путь)
       return null;
     }
   }
@@ -272,7 +267,7 @@ export class Policy {
         call_id: "",
         name,
         args: { ...args } as ApprovalRequest["args"],
-        description: argsPreviewPy(args, 80),
+        description: argsPreview(args, 80),
         suggested_rule: suggestRule(name, args, this.platform),
         suggested_rules: suggestRules(name, args, this.rules, this.platform),
       };
