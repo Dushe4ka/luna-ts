@@ -18,8 +18,9 @@
  */
 
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
+import { isSpace, pyLower, splitWords, strip } from "./pystr.ts";
 import { ShlexError, shlexSplit } from "./shlex.ts";
-import { PY_DIGIT, PY_SPACE, PY_UNASSIGNED } from "./unicode-py.ts";
+import { PY_DIGIT, PY_SPACE } from "./unicode-py.ts";
 
 // Классы символов Python `re` (Unicode-режим) и `str.isspace()` берутся из сгенерированного
 // `unicode-py.ts`: `\s` JS не совпадает с Python (`\x1c`–`\x1f`, `\x85` есть только в Python,
@@ -28,15 +29,6 @@ import { PY_DIGIT, PY_SPACE, PY_UNASSIGNED } from "./unicode-py.ts";
 // Ни одно выражение здесь не должно быть сверхлинейным на строке, которую пишет модель:
 // без якоря `$` у повторов, без вложенных квантификаторов, без повторного сканирования хвоста.
 
-// таблица по кодовым единицам: все пробельные Python — в BMP, суррогаты пробелами не бывают
-const SPACE_CODE = (() => {
-  const re = new RegExp(`^[${PY_SPACE}]$`, "u");
-  const table = new Uint8Array(0x10000);
-  for (let c = 0; c < 0x10000; c++) {
-    if (c < 0xd800 || c > 0xdfff) table[c] = re.test(String.fromCharCode(c)) ? 1 : 0;
-  }
-  return table;
-})();
 // глобальное: `matchAll` работает с копией, поэтому общая константа безопасна
 const GAPS = new RegExp(`[${PY_SPACE}]+`, "gu");
 const DIGIT_CHAR = new RegExp(`^[${PY_DIGIT}]$`, "u");
@@ -112,38 +104,6 @@ const INJECTING_VAR = new RegExp(
 /** Строку нельзя безопасно прочитать. */
 class Unparseable extends Error {
   override name = "Unparseable";
-}
-
-/** Python `str.isspace()` для одного символа (все пробельные Python — в BMP). */
-const isSpace = (ch: string): boolean => SPACE_CODE[ch.charCodeAt(0)] === 1;
-
-/**
- * Python `str.strip()` без аргументов. Двумя индексами, а не `^\s+|\s+$`: такое выражение
- * пробует `\s+$` с каждой позиции серии пробелов — квадратично. Суррогаты пробелами не
- * бывают, поэтому проход по кодовым единицам совпадает с проходом по кодовым точкам.
- */
-function strip(s: string): string {
-  let lo = 0;
-  let hi = s.length;
-  while (lo < hi && isSpace(s[lo] as string)) lo++;
-  while (hi > lo && isSpace(s[hi - 1] as string)) hi--;
-  return lo === 0 && hi === s.length ? s : s.slice(lo, hi);
-}
-
-/** Python `str.split()` без аргументов (одним проходом: регулярка на длинной строке медленна). */
-function splitWords(s: string): string[] {
-  const out: string[] = [];
-  let start = -1;
-  for (let k = 0; k < s.length; k++) {
-    if (SPACE_CODE[s.charCodeAt(k)]) {
-      if (start >= 0) out.push(s.slice(start, k));
-      start = -1;
-    } else if (start < 0) {
-      start = k;
-    }
-  }
-  if (start >= 0) out.push(s.slice(start));
-  return out;
 }
 
 /** Убирает кавычки и `\\` (Python `str.translate({ord(c): None for c in "'\"\\\\"})`). */
@@ -230,7 +190,10 @@ export function roughSubjects(
 export function roughSplit(
   command: string,
   platform: PolicyPlatform = DEFAULT_PLATFORM,
+  /** Только для тестов: меньший бюджет срезов (Python подменяет `_MAX_ROUGH_CUTS`). */
+  limits: { readonly maxCuts?: number } = {},
 ): { pieces: string[]; complete: boolean } {
+  const maxCuts = limits.maxCuts ?? MAX_ROUGH_CUTS;
   let complete = true;
   // длина в кодовых точках, как Python `len`
   if (
@@ -246,7 +209,7 @@ export function roughSplit(
   const texts = [...new Set([command, command.replaceAll("\\\n", "")])];
   const pieces = texts.flatMap((text) => ROUGH_SPLITS.flatMap((split) => text.split(split)));
   for (const piece of pieces) {
-    const [cuts, whole] = redirectCuts(strip(piece));
+    const [cuts, whole] = redirectCuts(strip(piece), maxCuts);
     complete = complete && whole;
     for (const cut of cuts) {
       const bare = strip(dropQuotes(cut));
@@ -269,7 +232,7 @@ export function roughSplit(
  * ограничителе here-doc), поэтому пробуется каждый пробельный промежуток после оператора.
  * Флаг `false`, когда кончился бюджет срезов.
  */
-function redirectCuts(piece: string): [string[], boolean] {
+function redirectCuts(piece: string, maxCuts: number): [string[], boolean] {
   const cuts = piece ? [piece] : [];
   const seen = new Set(cuts);
   const rest = piece.replace(SIMPLE_LEADING_REDIRECTS, "");
@@ -284,7 +247,7 @@ function redirectCuts(piece: string): [string[], boolean] {
   for (const [opStart, opEnd] of redirectOps(rest)) {
     while (first < gaps.length && (gaps[first] as readonly [number, number])[0] < opEnd) first++;
     for (let g = first; g < gaps.length; g++) {
-      if (cuts.length >= MAX_ROUGH_CUTS) return [cuts, false];
+      if (cuts.length >= maxCuts) return [cuts, false];
       const gapEnd = (gaps[g] as readonly [number, number])[1];
       const cut = strip(rest.slice(0, opStart) + rest.slice(gapEnd));
       if (cut && !seen.has(cut)) {
@@ -327,20 +290,6 @@ const WIN_EXTENSIONS: ReadonlySet<string> = new Set(["exe", "cmd", "bat", "com"]
 function rpartition(s: string, sep: string): [string, string, string] {
   const at = s.lastIndexOf(sep);
   return at < 0 ? ["", "", s] : [s.slice(0, at), sep, s.slice(at + sep.length)];
-}
-
-const UNASSIGNED_RUNS = new RegExp(`([${PY_UNASSIGNED}]+)`, "u");
-
-/**
- * Python `str.lower()`. Отличие от `toLowerCase()` — только символы, которых нет в Unicode
- * Python (15.0), но у которых в Unicode движка есть строчная пара (55 кодовых точек в
- * Unicode 16): Python их не меняет. Отрезки между ними переводятся по отдельности.
- */
-function pyLower(s: string): string {
-  return s
-    .split(UNASSIGNED_RUNS)
-    .map((part, k) => (k % 2 ? part : part.toLowerCase()))
-    .join("");
 }
 
 /** Имя программы Windows в нижнем регистре и без хвостового `.exe` и подобных. */

@@ -5,6 +5,7 @@ export * from "./platform/paths.ts";
 export * from "./platform/process.ts";
 export * from "./policy/fnmatch.ts";
 export * from "./policy/platform.ts";
+export * from "./policy/rules.ts";
 export * from "./policy/shellsplit.ts";
 export * from "./policy/shlex.ts";
 export * from "./providers/accumulator.ts";
