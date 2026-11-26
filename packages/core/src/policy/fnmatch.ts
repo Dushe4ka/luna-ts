@@ -1,0 +1,90 @@
+import { DEFAULT_PLATFORM, globIgnoresCase, type PolicyPlatform } from "./platform.ts";
+
+const cache = new Map<string, RegExp>();
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+/** Python `fnmatch.translate` (3.12): `*`, `?`, `[seq]`, `[!seq]`, незакрытая `[` — литерал. */
+function translate(pat: string): string {
+  let res = "";
+  let i = 0;
+  const n = pat.length;
+  while (i < n) {
+    const c = pat[i++] as string;
+    if (c === "*") {
+      if (!res.endsWith(".*")) res += ".*";
+    } else if (c === "?") {
+      res += ".";
+    } else if (c === "[") {
+      let j = i;
+      if (j < n && pat[j] === "!") j++;
+      if (j < n && pat[j] === "]") j++;
+      while (j < n && pat[j] !== "]") j++;
+      if (j >= n) {
+        res += "\\[";
+        continue;
+      }
+      let stuff = pat.slice(i, j);
+      i = j + 1;
+      if (!stuff.includes("-")) {
+        stuff = stuff.replaceAll("\\", "\\\\");
+      } else {
+        // диапазоны: пустые (`c-a`) выбрасываются, как в Python 3.12
+        const chunks: string[] = [];
+        let start = 0;
+        let k = stuff.startsWith("!") ? 2 : 1;
+        for (;;) {
+          const idx = stuff.indexOf("-", k);
+          if (idx < 0) break;
+          chunks.push(stuff.slice(start, idx));
+          start = idx + 1;
+          k = idx + 3;
+        }
+        const last = stuff.slice(start);
+        if (last) chunks.push(last);
+        else chunks[chunks.length - 1] = `${chunks.at(-1) ?? ""}-`;
+        for (let m = chunks.length - 1; m > 0; m--) {
+          const a = chunks[m - 1] as string;
+          const b = chunks[m] as string;
+          if ((a.at(-1) ?? "") > (b[0] ?? "")) {
+            chunks[m - 1] = a.slice(0, -1) + b.slice(1);
+            chunks.splice(m, 1);
+          }
+        }
+        stuff = chunks.map((s) => s.replaceAll("\\", "\\\\").replaceAll("-", "\\-")).join("-");
+      }
+      stuff = stuff.replace(/([&~|])/g, "\\$1");
+      if (!stuff) res += "(?!)";
+      else if (stuff === "!") res += ".";
+      else {
+        if (stuff[0] === "!") stuff = `^${stuff.slice(1)}`;
+        else if (stuff[0] === "^" || stuff[0] === "[") stuff = `\\${stuff}`;
+        res += `[${stuff}]`;
+      }
+    } else {
+      res += escapeRe(c);
+    }
+  }
+  return `^(?:${res})$`;
+}
+
+export function fnmatchcase(name: string, pattern: string): boolean {
+  let re = cache.get(pattern);
+  if (!re) {
+    // без флага `u`: экранирование `\&`/`\~` внутри класса в u-режиме — синтаксическая ошибка
+    re = new RegExp(translate(pattern), "s");
+    if (cache.size > 1024) cache.clear();
+    cache.set(pattern, re);
+  }
+  return re.test(name);
+}
+
+/** Python `fnmatch.fnmatch`: при `globIgnoresCase` обе стороны через `ntpath.normcase`. */
+export function fnmatch(
+  name: string,
+  pattern: string,
+  platform: PolicyPlatform = DEFAULT_PLATFORM,
+): boolean {
+  if (!globIgnoresCase(platform)) return fnmatchcase(name, pattern);
+  const norm = (s: string) => s.toLowerCase().replaceAll("/", "\\");
+  return fnmatchcase(norm(name), norm(pattern));
+}
