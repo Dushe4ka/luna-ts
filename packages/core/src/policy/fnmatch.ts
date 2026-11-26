@@ -30,28 +30,33 @@ function translate(pat: string): string {
         stuff = stuff.replaceAll("\\", "\\\\");
       } else {
         // диапазоны: пустые (`c-a`) выбрасываются, как в Python 3.12
-        const chunks: string[] = [];
+        // индексы по кодовым точкам, как в Python (`k = idx + 3`)
+        const cps = Array.from(stuff);
+        const chunks: string[][] = [];
         let start = 0;
-        let k = stuff.startsWith("!") ? 2 : 1;
+        let k = cps[0] === "!" ? 2 : 1;
         for (;;) {
-          const idx = stuff.indexOf("-", k);
+          const idx = cps.indexOf("-", k);
           if (idx < 0) break;
-          chunks.push(stuff.slice(start, idx));
+          chunks.push(cps.slice(start, idx));
           start = idx + 1;
           k = idx + 3;
         }
-        const last = stuff.slice(start);
-        if (last) chunks.push(last);
-        else chunks[chunks.length - 1] = `${chunks.at(-1) ?? ""}-`;
+        const last = cps.slice(start);
+        if (last.length) chunks.push(last);
+        else (chunks[chunks.length - 1] as string[]).push("-");
         for (let m = chunks.length - 1; m > 0; m--) {
-          const a = chunks[m - 1] as string;
-          const b = chunks[m] as string;
-          if ((a.at(-1) ?? "") > (b[0] ?? "")) {
-            chunks[m - 1] = a.slice(0, -1) + b.slice(1);
+          const prev = chunks[m - 1] as string[];
+          const cur = chunks[m] as string[];
+          // сравнение по кодовым точкам (не по UTF-16 единицам), как `str >` в Python
+          if ((prev.at(-1)?.codePointAt(0) ?? -1) > (cur[0]?.codePointAt(0) ?? -1)) {
+            chunks[m - 1] = [...prev.slice(0, -1), ...cur.slice(1)];
             chunks.splice(m, 1);
           }
         }
-        stuff = chunks.map((s) => s.replaceAll("\\", "\\\\").replaceAll("-", "\\-")).join("-");
+        stuff = chunks
+          .map((c) => c.join("").replaceAll("\\", "\\\\").replaceAll("-", "\\-"))
+          .join("-");
       }
       // ведущий `]` в классе — литерал (в JS `[]` пуст); после `!`/`^`-обработки ниже
       if (stuff.startsWith("]")) stuff = `\\${stuff}`;
