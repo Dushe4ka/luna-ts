@@ -60,10 +60,16 @@ function seeded(seed: number, count: number): string[] {
   });
 }
 
+interface FuzzResult {
+  hits: string[];
+  failures: string[];
+}
+
 /** Запускает строки в `/bin/sh` параллельно (по своему каталогу на строку). */
-async function runsTouch(commands: string[]): Promise<Set<string>> {
+async function runsTouch(commands: string[]): Promise<FuzzResult> {
   const root = mkdtempSync(join(tmpdir(), "luna-fuzz-"));
   const hits = new Set<string>();
+  const failures: string[] = [];
   try {
     let next = 0;
     const worker = async () => {
@@ -72,10 +78,19 @@ async function runsTouch(commands: string[]): Promise<Set<string>> {
         if (i >= commands.length) return;
         const dir = join(root, String(i));
         await Bun.write(join(dir, ".keep"), "");
-        await runArgv(["/bin/sh", "-c", commands[i] as string], {
+        const res = await runArgv(["/bin/sh", "-c", commands[i] as string], {
           cwd: toAbsPath(dir),
           timeoutMs: 5000,
         });
+        // Harness-level failures (not sh's own exit codes, e.g. 127 for "not found").
+        const reason = res.timedOut
+          ? "timeout"
+          : res.aborted
+            ? "aborted"
+            : res.output.startsWith("failed to start")
+              ? "spawn error"
+              : null;
+        if (reason) failures.push(`${reason}: ${JSON.stringify(commands[i])}`);
         if (existsSync(join(dir, "PWNED"))) hits.add(commands[i] as string);
       }
     };
@@ -83,7 +98,7 @@ async function runsTouch(commands: string[]): Promise<Set<string>> {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-  return hits;
+  return { hits: [...hits], failures };
 }
 
 const ALLOW_ECHO = new Rules({ allow: ["execute:echo *", "execute:ls *"] });
@@ -95,14 +110,22 @@ describe.skipIf(!HAS_SH)("fuzz against /bin/sh", () => {
     const lines = [...corpus(3), ...seededAll].filter(
       (c) => ALLOW_ECHO.match("execute", { command: c }) === "allow",
     );
-    expect([...(await runsTouch(lines))]).toEqual([]);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(await runsTouch(lines)).toEqual({ hits: [], failures: [] });
+  }, 600_000);
+
+  test("harness canaries: sh really runs touch, and the corpus contains such lines", async () => {
+    expect(await runsTouch(["touch PWNED"])).toEqual({ hits: ["touch PWNED"], failures: [] });
+    const all = await runsTouch([...corpus(2), ...seededAll]);
+    expect(all.failures).toEqual([]);
+    expect(all.hits.length).toBeGreaterThan(0);
   }, 600_000);
 
   test("deny catches every line that runs touch", async () => {
     const lines = [...corpus(2), ...seededAll].filter(
       (c) => DENY_TOUCH.match("execute", { command: c }) !== "deny",
     );
-    expect([...(await runsTouch(lines))]).toEqual([]);
+    expect(await runsTouch(lines)).toEqual({ hits: [], failures: [] });
   }, 600_000);
 
   test("the parser alone sees every command sh runs (or gives up)", async () => {
@@ -111,6 +134,6 @@ describe.skipIf(!HAS_SH)("fuzz against /bin/sh", () => {
         (p) => p === null || p.commands.includes("touch PWNED"),
       );
     const lines = [...corpus(2), ...seededAll].filter((c) => !sees(c));
-    expect([...(await runsTouch(lines))]).toEqual([]);
+    expect(await runsTouch(lines)).toEqual({ hits: [], failures: [] });
   }, 600_000);
 });
