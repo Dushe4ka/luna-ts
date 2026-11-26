@@ -169,3 +169,67 @@ describe("shellsplit regressions (Python test_policy*.py)", () => {
     expect(splitCommand("  ", { platform: POSIX })?.firstProgram).toBeNull();
   });
 });
+
+describe("Unicode classes follow Python 3.12 (Unicode 15), not the JS engine", () => {
+  test("a Unicode 16 digit is not a redirection fd (Python \\d)", () => {
+    // U+16D70 — цифра Kirat Rai (Unicode 16): для Python `\d` это не цифра
+    expect(splitCommand("\u{16D70}>f rm x", { platform: POSIX })?.commands).toEqual([
+      "\u{16D70}>f rm x",
+    ]);
+    // а Unicode 15 цифры (`𝟎𝟏`, U+1D7CE) — да
+    expect(splitCommand("\u{1D7CE}\u{1D7CF}>f rm x", { platform: POSIX })?.commands).toEqual([
+      "rm x",
+    ]);
+  });
+
+  test("Windows program names lower-case like Python str.lower()", () => {
+    // U+1C89 получила строчную пару в Unicode 16; Python 3.12 её не меняет
+    expect(programName("AᲉ.EXE", WINDOWS)).toBe("aᲉ");
+    expect(programName("ΑΣᲉ.exe", WINDOWS)).toBe("αςᲉ");
+    expect(programName("ΑΣ.EXE", WINDOWS)).toBe("ασ");
+  });
+});
+
+describe("the splitter stays linear on long model-written lines", () => {
+  const N = 100_000;
+  const shapes: Record<string, string> = {
+    spaces: `echo a${" ".repeat(N)}b`,
+    tabs: `echo a${"\t".repeat(N)}b`,
+    nbsp: `echo a${" ".repeat(N)}b`,
+    semicolons: `echo a${";".repeat(N)}b`,
+    pipes: `echo a${"|".repeat(N)}b`,
+    continuations: `echo a${"\\\n".repeat(N / 2)}b`,
+    quotes: `echo ${"'a'".repeat(N / 3)}`,
+    openQuote: `echo "${"a".repeat(N)}`,
+    substitutions: `echo ${"$(".repeat(N / 2)}`,
+    braces: `echo ${"${".repeat(N / 2)}`,
+    backticks: `echo ${"`".repeat(N)}`,
+    redirections: `echo ${">".repeat(N)} x`,
+    spacedRedirections: `echo ${"> ".repeat(N / 2)}x`,
+    redirectionTargets: `echo ${Array.from({ length: N / 8 }, (_, i) => `>a${i} `).join("")}x`,
+    leadingRedirections: `${Array.from({ length: N / 8 }, (_, i) => `>a${i} `).join("")}x`,
+    digits: `echo ${"1".repeat(N)} x`,
+    word: `echo ${"a".repeat(N)}`,
+    assignments: `${"X=1 ".repeat(N / 4)}ls`,
+    distinctCommands: Array.from({ length: N / 7 }, (_, i) => `a${i}`).join(";"),
+    hereDocDelimiter: `cat <<${"a".repeat(N)}$\n`,
+    hereDocDelimiterShort: `cat <<${"a".repeat(45)}$\n`,
+  };
+  // Порог с запасом для CI: худшая форма (512 срезов по ~100k символов) занимает ~0.5 с
+  // (Python — ~0.9 с); прежние квадратичные/экспоненциальные места — десятки секунд и больше.
+  const BOUND_MS = 3000;
+  for (const [name, line] of Object.entries(shapes)) {
+    test(
+      name,
+      () => {
+        let start = performance.now();
+        splitCommand(line, { platform: POSIX });
+        expect(performance.now() - start).toBeLessThan(BOUND_MS);
+        start = performance.now();
+        roughSplit(line, POSIX);
+        expect(performance.now() - start).toBeLessThan(BOUND_MS);
+      },
+      { timeout: 4 * BOUND_MS },
+    );
+  }
+});

@@ -19,17 +19,27 @@
 
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
 import { ShlexError, shlexSplit } from "./shlex.ts";
+import { PY_DIGIT, PY_SPACE, PY_UNASSIGNED } from "./unicode-py.ts";
 
-// Классы символов Python `re` (Unicode-режим) и `str.isspace()`: `\s` JS не совпадает с
-// Python (`\x1c`–`\x1f`, `\x85` есть только в Python, `\ufeff` — только в JS), а `\w` / `\d`
-// в JS — только ASCII.
-const WS =
-  "\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
-const WORD = "\\p{L}\\p{N}_";
-const DIGIT = "\\p{Nd}";
-const IS_SPACE = new RegExp(`^[${WS}]$`, "u");
-const STRIP = new RegExp(`^[${WS}]+|[${WS}]+$`, "gu");
-const SPLIT_WS = new RegExp(`[${WS}]+`, "u");
+// Классы символов Python `re` (Unicode-режим) и `str.isspace()` берутся из сгенерированного
+// `unicode-py.ts`: `\s` JS не совпадает с Python (`\x1c`–`\x1f`, `\x85` есть только в Python,
+// `\ufeff` — только в JS), `\d` в JS — только ASCII, а `\p{Nd}` зависит от версии Unicode движка.
+//
+// Ни одно выражение здесь не должно быть сверхлинейным на строке, которую пишет модель:
+// без якоря `$` у повторов, без вложенных квантификаторов, без повторного сканирования хвоста.
+
+// таблица по кодовым единицам: все пробельные Python — в BMP, суррогаты пробелами не бывают
+const SPACE_CODE = (() => {
+  const re = new RegExp(`^[${PY_SPACE}]$`, "u");
+  const table = new Uint8Array(0x10000);
+  for (let c = 0; c < 0x10000; c++) {
+    if (c < 0xd800 || c > 0xdfff) table[c] = re.test(String.fromCharCode(c)) ? 1 : 0;
+  }
+  return table;
+})();
+// глобальное: `matchAll` работает с копией, поэтому общая константа безопасна
+const GAPS = new RegExp(`[${PY_SPACE}]+`, "gu");
+const DIGIT_CHAR = new RegExp(`^[${PY_DIGIT}]$`, "u");
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
@@ -61,18 +71,25 @@ const PREFIXES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 // Позиционные слова префикса перед командой (`timeout 5 cmd`).
 const PREFIX_POSITIONAL: ReadonlyMap<string, number> = new Map([["timeout", 1]]);
 // Оператор перенаправления в начале слова: `>f`, `2>&1`, `<<'E'` ...
-const REDIRECT = new RegExp(`^[${DIGIT}]*(?:<<-|<<<|<<|>>|>\\||<>|>&|<&|&>>|&>|[<>])(.*)$`, "su");
-// Слово-ограничитель here-doc, которое разбор декодирует так же, как shell.
-const DELIMITER = /^(?:[A-Za-z0-9_.+-]+|'[^']*'|"[^"$`\\]*")+$/;
+const REDIRECT = new RegExp(
+  `^[${PY_DIGIT}]*(?:<<-|<<<|<<|>>|>\\||<>|>&|<&|&>>|&>|[<>])(.*)$`,
+  "su",
+);
+// Слово-ограничитель here-doc, которое разбор декодирует так же, как shell. Python пишет
+// `(?:[...]+|'...'|"...")+` — вложенный повтор, экспоненциальный на `aaaa…a$`; здесь тот же
+// язык с одним символом в первой ветке, ветки различаются первым символом — линейно.
+const DELIMITER = /^(?:[A-Za-z0-9_.+-]|'[^']*'|"[^"$`\\]*")+$/;
 // Два слепых к кавычкам разреза: с фигурными скобками как границами и без (скобка может
 // быть группой, `{ rm x; }`, или частью слова, например ограничителя here-doc).
 const ROUGH_SPLITS: readonly RegExp[] = [/[;&|\n`]/, /\$\(|[;&|\n()`]/, /\$\(|[;&|\n(){}`]/];
-// Оператор перенаправления в любом месте грубого куска.
-const REDIRECT_OP = new RegExp(`[${DIGIT}]*(?:<<-|<<<|<<|>>|>\\||<>|>&|<&|&>>|&>|[<>])`, "gu");
+// Оператор перенаправления в любом месте грубого куска (Python `\d*` + оператор). Ведущие
+// цифры дописываются назад вручную в `redirectOps`: `\d*` в начале выражения повторяется с
+// каждой позиции длинной серии цифр — квадратично.
+const REDIRECT_OP = /<<-|<<<|<<|>>|>\||<>|>&|<&|&>>|&>|[<>]/g;
 // Ведущие перенаправления с простой целью (`>/dev/null 2>&1 cmd`): снимаются до перебора
 // срезов, чтобы их серия не исчерпала бюджет срезов.
 const SIMPLE_LEADING_REDIRECTS = new RegExp(
-  `^(?:[${DIGIT}]*(?:>>|>\\||>&|<&|&>>|&>|<>|>|<)[^${WS}'"\\\\$\`<>|&;(){}]+[${WS}]+)+`,
+  `^(?:[${PY_DIGIT}]*(?:>>|>\\||>&|<&|&>>|&>|<>|>|<)[^${PY_SPACE}'"\\\\$\`<>|&;(){}]+[${PY_SPACE}]+)+`,
   "u",
 );
 const MAX_ROUGH_CUTS = 512;
@@ -82,13 +99,14 @@ const MAX_DEPTH = 8;
 // Префиксы, меняющие, кто запускает команду или как она ищется.
 const ELEVATING_PREFIXES: ReadonlySet<string> = new Set(["sudo", "doas", "env", "exec", "command"]);
 // Переменные, присваивание которых позволяет разрешённой программе запустить чужой код.
+// В Python `\w` юникодный, здесь ASCII — результат тот же: выражение проверяется только на
+// словах, уже прошедших ASCII-шный `ASSIGNMENT`, а `\w*` не переходит через `=`.
 const INJECTING_VAR = new RegExp(
-  `^(?:LD_[${WORD}]*|DYLD_[${WORD}]*|PATH|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH` +
+  "^(?:LD_\\w*|DYLD_\\w*|PATH|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|NODE_OPTIONS|NODE_PATH" +
     "|BASH_ENV|ENV|IFS|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB" +
-    `|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_CONFIG[${WORD}]*|GIT_ASKPASS|GIT_EXTERNAL_DIFF` +
+    "|GIT_SSH|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_CONFIG\\w*|GIT_ASKPASS|GIT_EXTERNAL_DIFF" +
     "|GIT_PROXY_COMMAND|GIT_TEMPLATE_DIR|GIT_PAGER|GIT_EDITOR" +
     "|PAGER|MANPAGER|EDITOR|VISUAL|LESSOPEN|LESSCLOSE)=",
-  "u",
 );
 
 /** Строку нельзя безопасно прочитать. */
@@ -96,17 +114,37 @@ class Unparseable extends Error {
   override name = "Unparseable";
 }
 
-/** Python `str.strip()` без аргументов. */
-const strip = (s: string): string => s.replace(STRIP, "");
+/** Python `str.isspace()` для одного символа (все пробельные Python — в BMP). */
+const isSpace = (ch: string): boolean => SPACE_CODE[ch.charCodeAt(0)] === 1;
 
-/** Python `str.split()` без аргументов. */
-const splitWords = (s: string): string[] => {
-  const t = strip(s);
-  return t ? t.split(SPLIT_WS) : [];
-};
+/**
+ * Python `str.strip()` без аргументов. Двумя индексами, а не `^\s+|\s+$`: такое выражение
+ * пробует `\s+$` с каждой позиции серии пробелов — квадратично. Суррогаты пробелами не
+ * бывают, поэтому проход по кодовым единицам совпадает с проходом по кодовым точкам.
+ */
+function strip(s: string): string {
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi && isSpace(s[lo] as string)) lo++;
+  while (hi > lo && isSpace(s[hi - 1] as string)) hi--;
+  return lo === 0 && hi === s.length ? s : s.slice(lo, hi);
+}
 
-/** Python `str.isspace()` для одного символа. */
-const isSpace = (ch: string): boolean => IS_SPACE.test(ch);
+/** Python `str.split()` без аргументов (одним проходом: регулярка на длинной строке медленна). */
+function splitWords(s: string): string[] {
+  const out: string[] = [];
+  let start = -1;
+  for (let k = 0; k < s.length; k++) {
+    if (SPACE_CODE[s.charCodeAt(k)]) {
+      if (start >= 0) out.push(s.slice(start, k));
+      start = -1;
+    } else if (start < 0) {
+      start = k;
+    }
+  }
+  if (start >= 0) out.push(s.slice(start));
+  return out;
+}
 
 /** Убирает кавычки и `\\` (Python `str.translate({ord(c): None for c in "'\"\\\\"})`). */
 const dropQuotes = (s: string): string => s.replace(/['"\\]/g, "");
@@ -160,7 +198,8 @@ export interface SplitOptions {
 export function splitCommand(command: string, opts: SplitOptions = {}): CommandParts | null {
   const parts = new CommandParts();
   try {
-    collect(command, parts, 0, opts.ansiC ?? true, opts.platform ?? DEFAULT_PLATFORM);
+    const seen = new Set<string>();
+    collect(command, parts, seen, 0, opts.ansiC ?? true, opts.platform ?? DEFAULT_PLATFORM);
   } catch (err) {
     if (err instanceof Unparseable) return null;
     throw err;
@@ -201,6 +240,7 @@ export function roughSplit(
     complete = false;
   }
   const out: string[] = [];
+  const seen = new Set<string>(); // `variant not in out` без квадратичного поиска по списку
   // ещё и со склеенными продолжениями `\<перевод строки>`, как их читает shell;
   // в Python это set (порядок обхода зависит от хеша) — здесь порядок вставки
   const texts = [...new Set([command, command.replaceAll("\\\n", "")])];
@@ -212,7 +252,10 @@ export function roughSplit(
       const bare = strip(dropQuotes(cut));
       const words = normalise(splitWords(bare), platform);
       for (const variant of [cut, bare, ...variants(words, platform)]) {
-        if (variant && !out.includes(variant)) out.push(variant);
+        if (variant && !seen.has(variant)) {
+          seen.add(variant);
+          out.push(variant);
+        }
       }
     }
   }
@@ -228,19 +271,54 @@ export function roughSplit(
  */
 function redirectCuts(piece: string): [string[], boolean] {
   const cuts = piece ? [piece] : [];
+  const seen = new Set(cuts);
   const rest = piece.replace(SIMPLE_LEADING_REDIRECTS, "");
-  if (rest && !cuts.includes(rest)) cuts.push(rest);
-  const gaps = new RegExp(`[${WS}]+`, "gu");
-  for (const op of rest.matchAll(REDIRECT_OP)) {
-    const opEnd = op.index + op[0].length;
-    const tail = rest.slice(opEnd);
-    for (const gap of tail.matchAll(gaps)) {
+  if (rest && !seen.has(rest)) {
+    seen.add(rest);
+    cuts.push(rest);
+  }
+  // промежутки ищутся один раз: промежутки хвоста после оператора — это промежутки куска,
+  // начинающиеся не раньше конца оператора (оператор кончается не пробелом)
+  const gaps = Array.from(rest.matchAll(GAPS), (m) => [m.index, m.index + m[0].length] as const);
+  let first = 0;
+  for (const [opStart, opEnd] of redirectOps(rest)) {
+    while (first < gaps.length && (gaps[first] as readonly [number, number])[0] < opEnd) first++;
+    for (let g = first; g < gaps.length; g++) {
       if (cuts.length >= MAX_ROUGH_CUTS) return [cuts, false];
-      const cut = strip(rest.slice(0, op.index) + rest.slice(opEnd + gap.index + gap[0].length));
-      if (cut && !cuts.includes(cut)) cuts.push(cut);
+      const gapEnd = (gaps[g] as readonly [number, number])[1];
+      const cut = strip(rest.slice(0, opStart) + rest.slice(gapEnd));
+      if (cut && !seen.has(cut)) {
+        seen.add(cut);
+        cuts.push(cut);
+      }
     }
   }
   return [cuts, true];
+}
+
+/**
+ * Совпадения Python `re.finditer(r"\d*(?:<<-|...|[<>])", text)` как `[start, end]`.
+ *
+ * Самое левое совпадение после конца предыдущего начинается в серии цифр прямо перед
+ * первым оператором (оператор с цифры не начинается), поэтому цифры дописываются назад
+ * от найденного оператора, но не дальше конца предыдущего совпадения.
+ */
+function* redirectOps(text: string): Generator<readonly [number, number]> {
+  let from = 0;
+  for (const op of text.matchAll(REDIRECT_OP)) {
+    let start = op.index;
+    while (start > from) {
+      // кодовая точка перед `start` (суррогатная пара — одна точка, как в Python)
+      const low = text.charCodeAt(start - 1);
+      const high = start - 2 >= from ? text.charCodeAt(start - 2) : 0;
+      const astral = low >= 0xdc00 && low <= 0xdfff && high >= 0xd800 && high <= 0xdbff;
+      const point = text.slice(astral ? start - 2 : start - 1, start);
+      if (!DIGIT_CHAR.test(point)) break;
+      start -= point.length;
+    }
+    from = op.index + op[0].length;
+    yield [start, from];
+  }
 }
 
 const WIN_EXTENSIONS: ReadonlySet<string> = new Set(["exe", "cmd", "bat", "com"]);
@@ -251,9 +329,23 @@ function rpartition(s: string, sep: string): [string, string, string] {
   return at < 0 ? ["", "", s] : [s.slice(0, at), sep, s.slice(at + sep.length)];
 }
 
+const UNASSIGNED_RUNS = new RegExp(`([${PY_UNASSIGNED}]+)`, "u");
+
+/**
+ * Python `str.lower()`. Отличие от `toLowerCase()` — только символы, которых нет в Unicode
+ * Python (15.0), но у которых в Unicode движка есть строчная пара (55 кодовых точек в
+ * Unicode 16): Python их не меняет. Отрезки между ними переводятся по отдельности.
+ */
+function pyLower(s: string): string {
+  return s
+    .split(UNASSIGNED_RUNS)
+    .map((part, k) => (k % 2 ? part : part.toLowerCase()))
+    .join("");
+}
+
 /** Имя программы Windows в нижнем регистре и без хвостового `.exe` и подобных. */
 function stripWindows(name: string): string {
-  const lower = name.toLowerCase();
+  const lower = pyLower(name);
   const [stem, dot, ext] = rpartition(lower, ".");
   return dot && stem && WIN_EXTENSIONS.has(ext) ? stem : lower;
 }
@@ -291,6 +383,7 @@ function variants(words: string[], platform: PolicyPlatform): string[] {
 function collect(
   text: string,
   parts: CommandParts,
+  seen: Set<string>,
   depth: number,
   ansiC: boolean,
   platform: PolicyPlatform,
@@ -311,22 +404,28 @@ function collect(
     const flags: string[] = [];
     const words = normalise(split, platform, flags);
     const segmentElevated = elevated || flags.length > 0;
-    if (!parts.subjects.includes(raw)) parts.subjects.push(raw);
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      parts.subjects.push(raw);
+    }
     const first = words[0];
     if (first === undefined) continue;
     const payload = payloadOf(words, platform);
     const normalised = [allowForm(first, platform), ...words.slice(1)].join(" ");
     for (const variant of variants(words, platform)) {
-      if (!parts.subjects.includes(variant)) parts.subjects.push(variant);
+      if (!seen.has(variant)) {
+        seen.add(variant);
+        parts.subjects.push(variant);
+      }
     }
     if (payload === null) {
       parts.commands.push(normalised);
       if (segmentElevated) parts.elevated.push(normalised);
     } else {
-      collect(payload, parts, depth + 1, ansiC, platform, segmentElevated);
+      collect(payload, parts, seen, depth + 1, ansiC, platform, segmentElevated);
     }
   }
-  for (const body of substitutions) collect(body, parts, depth + 1, ansiC, platform);
+  for (const body of substitutions) collect(body, parts, seen, depth + 1, ansiC, platform);
 }
 
 /**
@@ -335,44 +434,44 @@ function collect(
  * Снятые префиксы привилегий/запуска и присваивания внедряющих переменных дописываются
  * в `flags`, если он передан.
  */
-function normalise(input: string[], platform: PolicyPlatform, flags: string[] = []): string[] {
-  const words = [...input];
+function normalise(words: string[], platform: PolicyPlatform, flags: string[] = []): string[] {
+  // окно [lo, hi) вместо `pop(0)`: `shift()` на длинном списке слов — квадратично
+  let lo = 0;
+  let hi = words.length;
+  const at = (k: number): string => words[k] as string;
   let changed = true;
-  while (words.length && changed) {
+  while (lo < hi && changed) {
     changed = false;
-    while (
-      words.length &&
-      (ASSIGNMENT.test(words[0] as string) || LEADING.has(words[0] as string))
-    ) {
-      if (INJECTING_VAR.test(words[0] as string)) flags.push(words[0] as string);
-      words.shift();
+    while (lo < hi && (ASSIGNMENT.test(at(lo)) || LEADING.has(at(lo)))) {
+      if (INJECTING_VAR.test(at(lo))) flags.push(at(lo));
+      lo++;
       changed = true;
     }
-    if (words.length && words.at(-1) === "}") {
-      words.pop();
+    if (lo < hi && at(hi - 1) === "}") {
+      hi--;
       changed = true;
     }
     for (;;) {
-      const redirect = words.length ? REDIRECT.exec(words[0] as string) : null;
+      const redirect = lo < hi ? REDIRECT.exec(at(lo)) : null;
       if (!redirect) break;
-      words.shift(); // ведущее перенаправление и его цель
-      if (!redirect[1] && words.length) words.shift();
+      lo++; // ведущее перенаправление и его цель
+      if (!redirect[1] && lo < hi) lo++;
       changed = true;
     }
-    if (words.length && PREFIXES.has(programName(words[0] as string, platform))) {
-      const prefix = programName(words.shift() as string, platform);
+    if (lo < hi && PREFIXES.has(programName(at(lo), platform))) {
+      const prefix = programName(at(lo++), platform);
       if (ELEVATING_PREFIXES.has(prefix)) flags.push(prefix);
       const takesValue = PREFIXES.get(prefix) as ReadonlySet<string>;
-      while (words.length && (words[0] as string).startsWith("-")) {
-        const option = words.shift() as string;
+      while (lo < hi && at(lo).startsWith("-")) {
+        const option = at(lo++);
         if (option === "--") break;
-        if (takesValue.has(option) && words.length) words.shift();
+        if (takesValue.has(option) && lo < hi) lo++;
       }
-      words.splice(0, PREFIX_POSITIONAL.get(prefix) ?? 0);
+      lo = Math.min(hi, lo + (PREFIX_POSITIONAL.get(prefix) ?? 0));
       changed = true;
     }
   }
-  return words;
+  return words.slice(lo, hi);
 }
 
 /** Строка команды, которую запускает `bash -c '...'` / `eval ...`, иначе `null`. */
@@ -418,6 +517,13 @@ function ansiCEnd(text: string, start: number): [number, string] {
   throw new Unparseable("unbalanced $'...' quoting");
 }
 
+/** Python `line.lstrip("\t")`. */
+function lstripTabs(line: string): string {
+  let k = 0;
+  while (line[k] === "\t") k++;
+  return line.slice(k);
+}
+
 type HereDocSpec = [delim: string, strip: boolean, quoted: boolean];
 
 /** Разбирает `<<[-]WORD` в `text[i:]`; возвращает индекс конца и (delim, strip, quoted). */
@@ -461,7 +567,7 @@ function hereDocBodies(text: string, start: number, pending: HereDocSpec[]): [nu
       end = end < 0 ? text.length : end;
       const line = text.slice(i, end);
       i = end + 1;
-      if ((stripTabs ? line.replace(/^\t+/, "") : line) === delim) break;
+      if ((stripTabs ? lstripTabs(line) : line) === delim) break;
       lines.push(line);
     }
     if (!quoted) expanded.push(lines.join("\n"));
