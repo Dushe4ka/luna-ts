@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AbsPath, EventLog, LunaError, ProjectIndex, toAbsPath } from "../src/index.ts";
 
+const posix = process.platform !== "win32";
 let dir: string;
 let db: string;
 let project: AbsPath;
@@ -54,7 +55,8 @@ describe("ProjectIndex", () => {
     expect(row?.last_opened).toBe(row?.trusted_at as number);
   });
 
-  test("the key is the realpath: a symlink to a trusted folder is trusted", () => {
+  // симлинк на Windows требует прав администратора или режима разработчика
+  test.if(posix)("the key is the realpath: a symlink to a trusted folder is trusted", () => {
     const link = join(dir, "link");
     symlinkSync(join(dir, "work"), link);
     const index = new ProjectIndex(db);
@@ -100,11 +102,15 @@ describe("ProjectIndex", () => {
     index.close();
   });
 
-  test("a database that cannot be created is not trusted", () => {
-    chmodSync(dir, 0o500);
-    const index = new ProjectIndex(join(dir, "nope", "luna.db"));
-    expect(index.isTrusted(project)).toBe(false);
-    expect(() => index.trust(project)).toThrow(/luna\.db/);
-    index.close();
-  });
+  // chmod не запрещает запись на Windows, а root пишет куда угодно
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "a database that cannot be created is not trusted",
+    () => {
+      chmodSync(dir, 0o500);
+      const index = new ProjectIndex(join(dir, "nope", "luna.db"));
+      expect(index.isTrusted(project)).toBe(false);
+      expect(() => index.trust(project)).toThrow(/luna\.db/);
+      index.close();
+    },
+  );
 });

@@ -305,6 +305,7 @@ describe("Agent.run: consumer closes the generator", () => {
 });
 
 const HAS_GIT = Bun.which("git") !== null;
+const posix = process.platform !== "win32";
 const gitTest = test.skipIf(!HAS_GIT);
 // Тестовые репозитории не зависят от глобального git-конфига пользователя.
 let gitHome: string;
@@ -786,7 +787,8 @@ describe("Agent.run: undo journal", () => {
     expect(calls.filter((c) => c.startsWith("end"))).toHaveLength(1);
   });
 
-  test("the journal records a deleted symlink itself, not its target", async () => {
+  // симлинк на Windows требует прав администратора или режима разработчика
+  test.if(posix)("the journal records a deleted symlink itself, not its target", async () => {
     const { undo, calls } = fakeUndo(false);
     symlinkSync("a.txt", join(dir, "link"));
     const fake = new FakeProvider([
@@ -798,7 +800,8 @@ describe("Agent.run: undo journal", () => {
     expect(calls).toContain(`write ${turnId} link`);
   });
 
-  gitTest("git undo of a deleted symlink restores the link", async () => {
+  // и git for Windows восстанавливает ссылку только с core.symlinks=true
+  test.if(posix && HAS_GIT)("git undo of a deleted symlink restores the link", async () => {
     await gitProject();
     symlinkSync("c.txt", join(dir, "link"));
     const undo = await UndoJournal.open(ws.root, sid);

@@ -26,6 +26,9 @@ import { loadFixture } from "./fixtures/policy/load.ts";
 
 const POSIX: PolicyPlatform = { windows: false, globIgnoresCase: false };
 const WINDOWS: PolicyPlatform = { windows: true, globIgnoresCase: false };
+/** `appendRule` пишет как Python `write_text`: на Windows `\n` становится `\r\n`. */
+const osText = (text: string) =>
+  process.platform === "win32" ? text.replaceAll("\n", "\r\n") : text;
 
 interface Row {
   rules: { allow?: string[]; deny?: string[]; ask?: string[]; fold_case: boolean };
@@ -276,13 +279,19 @@ describe("Rules (test_policy.py)", () => {
     writeFileSync(proj, 'deny = ["execute:rm *"]\n');
     appendRule(proj, "execute:pytest *");
     expect(readFileSync(proj, "utf8")).toBe(
-      '[permissions]\nallow = [\n    "execute:pytest *",\n]\ndeny = [\n    "execute:rm *",\n]\n',
+      osText(
+        '[permissions]\nallow = [\n    "execute:pytest *",\n]\ndeny = [\n    "execute:rm *",\n]\n',
+      ),
     );
     const fresh = join(dir, "sub", "new.toml");
     expect(appendRule(fresh, "execute:rm *", "deny")).toBe(fresh);
-    expect(readFileSync(fresh, "utf8")).toBe('[permissions]\ndeny = [\n    "execute:rm *",\n]\n');
+    expect(readFileSync(fresh, "utf8")).toBe(
+      osText('[permissions]\ndeny = [\n    "execute:rm *",\n]\n'),
+    );
     appendRule(fresh, "execute:rm *", "deny"); // already there: unchanged
-    expect(readFileSync(fresh, "utf8")).toBe('[permissions]\ndeny = [\n    "execute:rm *",\n]\n');
+    expect(readFileSync(fresh, "utf8")).toBe(
+      osText('[permissions]\ndeny = [\n    "execute:rm *",\n]\n'),
+    );
   });
 
   test("appendRule splices into a shared file and keeps other lines byte-for-byte", () => {
@@ -293,13 +302,15 @@ describe("Rules (test_policy.py)", () => {
     );
     appendRule(cfg, "write_file:src/*");
     expect(readFileSync(cfg, "utf8")).toBe(
-      '# top\n[model]\nname = "x"\n\n[permissions]\nallow = [\n    "a:b",\n    "write_file:src/*",\n]\n[ui]\nx = 1\n',
+      osText(
+        '# top\n[model]\nname = "x"\n\n[permissions]\nallow = [\n    "a:b",\n    "write_file:src/*",\n]\n[ui]\nx = 1\n',
+      ),
     );
     const other = join(dir, "other.toml");
     writeFileSync(other, '[model]\nname = "x"');
     appendRule(other, "execute:ls *");
     expect(readFileSync(other, "utf8")).toBe(
-      '[model]\nname = "x"\n\n[permissions]\nallow = [\n    "execute:ls *",\n]\n',
+      osText('[model]\nname = "x"\n\n[permissions]\nallow = [\n    "execute:ls *",\n]\n'),
     );
   });
 
@@ -308,9 +319,7 @@ describe("Rules (test_policy.py)", () => {
     writeFileSync(cfg, '[model]\r\nname = "x"\r\n');
     appendRule(cfg, "execute:ls *");
     const want = '[model]\nname = "x"\n\n[permissions]\nallow = [\n    "execute:ls *",\n]\n';
-    expect(readFileSync(cfg, "utf8")).toBe(
-      process.platform === "win32" ? want.replaceAll("\n", "\r\n") : want,
-    );
+    expect(readFileSync(cfg, "utf8")).toBe(osText(want));
   });
 
   test("deny rule matches a normalised path", () => {
@@ -346,7 +355,7 @@ describe("Rules (test_policy.py)", () => {
     const odd = join(dir, "odd.toml");
     appendRule(odd, "write_file:a\u0001\\b\r", "deny");
     expect(readFileSync(odd, "utf8")).toBe(
-      '[permissions]\ndeny = [\n    "write_file:a\\u0001\\\\b\\r",\n]\n',
+      osText('[permissions]\ndeny = [\n    "write_file:a\\u0001\\\\b\\r",\n]\n'),
     );
     expect(Rules.load([odd], POSIX).deny).toEqual(["write_file:a\u0001\\b\r"]);
   });
