@@ -162,3 +162,32 @@ export function pyTruthy(value: unknown): boolean {
   if (typeof value === "object") return Object.keys(value).length > 0;
   return true;
 }
+
+/** Разделители строк Python `str.splitlines()` (кроме пары `\r\n`). */
+const LINE_BREAKS = new Set([
+  "\n",
+  "\r",
+  "\v",
+  "\f",
+  "\x1c",
+  "\x1d",
+  "\x1e",
+  "\x85",
+  "\u2028",
+  "\u2029",
+]);
+
+/** Python `str.splitlines()` (без концов строк). */
+export function splitlines(text: string): string[] {
+  const lines: string[] = [];
+  let start = 0;
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k] ?? "";
+    if (!LINE_BREAKS.has(ch)) continue;
+    lines.push(text.slice(start, k));
+    if (ch === "\r" && text[k + 1] === "\n") k++;
+    start = k + 1;
+  }
+  if (start < text.length) lines.push(text.slice(start));
+  return lines;
+}

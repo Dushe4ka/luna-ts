@@ -1,3 +1,4 @@
+import { relative, sep } from "node:path";
 import {
   type ApprovalRequest,
   addUsage,
@@ -17,7 +18,7 @@ import {
   decisionToWire,
   type Policy,
 } from "./policy/policy.ts";
-import { pyRepr, pyStr } from "./policy/pystr.ts";
+import { pyRepr, pyStr, splitlines } from "./policy/pystr.ts";
 import { MUTATING_FILE_TOOLS, UnsafeRule } from "./policy/rules.ts";
 import { splitCommand } from "./policy/shellsplit.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
@@ -25,7 +26,14 @@ import { readableError } from "./providers/retry.ts";
 import type { ModelRequest, Provider, StopReason } from "./providers/types.ts";
 import { buildContext, cancelledResult } from "./store/context.ts";
 import type { EventLog } from "./store/eventlog.ts";
-import { argsPreview, newToolState, type Tool, type ToolState } from "./tools/base.ts";
+import {
+  argsPreview,
+  fail,
+  newToolState,
+  type Tool,
+  type ToolOutput,
+  type ToolState,
+} from "./tools/base.ts";
 import type { UndoJournal } from "./undo.ts";
 import { Channel } from "./util/channel.ts";
 import { PathLocks } from "./util/pathlocks.ts";
@@ -103,6 +111,23 @@ const collect = (p: Pending): ToolResultBlock[] =>
   p.calls.map((c) => p.results.get(c.id) ?? cancelledResult(c));
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Python `type(exc).__name__`. */
+const errorName = (err: unknown): string =>
+  err instanceof Error ? err.name || "Error" : typeof err === "object" ? "object" : typeof err;
+
+/** Python `text.splitlines()[0][:120]` (пустой текст — пустая строка). */
+const firstLine = (output: { content: ToolOutput["content"] }): string => {
+  const head = output.content[0];
+  const text = head?.type === "text" ? head.text : "";
+  return (splitlines(text)[0] ?? "").slice(0, 120);
+};
+
+/** Python `args.get("file_path") or args.get("path")`, только если это непустая строка. */
+function pathArg(args: Record<string, unknown>): string | null {
+  const raw = args.file_path || args.path;
+  return typeof raw === "string" && raw !== "" ? raw : null;
+}
 
 const warn = (text: string): TurnEvent => ({ event: "notice", level: "warn", text });
 
@@ -300,7 +325,7 @@ export class Agent {
         call_id: call.id,
         name: call.name,
         ok: false,
-        detail: (text.split(/\r?\n/, 1)[0] ?? "").slice(0, 120),
+        detail: (splitlines(text)[0] ?? "").slice(0, 120),
         duration: 0,
       };
     };
@@ -343,7 +368,6 @@ export class Agent {
     const tasks = approved.map(({ call, tool, args }) =>
       this.locks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
-        await this.noteJournal(turnId, tool, args, channel);
         channel.push({
           event: "tool_started",
           call_id: call.id,
@@ -352,10 +376,18 @@ export class Agent {
           args_preview: argsPreview(args),
         });
         const started = performance.now();
-        const output = await tool.invoke(
-          { workspace: this.opts.workspace, signal, sessionId, callId: call.id, state },
-          args,
-        );
+        let output: ToolOutput;
+        try {
+          // как Python `_invoke`: сбой журнала /undo — ошибка этого вызова, инструмент не идёт
+          await this.noteJournal(turnId, tool, args);
+          output = await tool.invoke(
+            { workspace: this.opts.workspace, signal, sessionId, callId: call.id, state },
+            args,
+          );
+        } catch (err) {
+          // сломанный журнал или инструмент, нарушивший контракт «не бросает» (MCP и т. п.)
+          output = fail(`${tool.name} failed: ${errorName(err)}: ${errorText(err)}`);
+        }
         results.set(call.id, {
           type: "tool_result",
           call_id: call.id,
@@ -373,7 +405,7 @@ export class Agent {
           call_id: call.id,
           name: call.name,
           ok: !output.isError,
-          detail: output.detail,
+          detail: output.detail || firstLine(output),
           duration: (performance.now() - started) / 1000,
         });
       }),
@@ -480,42 +512,50 @@ export class Agent {
     }
   }
 
-  /** Отметка в журнале /undo перед вызовом; сбой журнала — заметка, вызов всё равно идёт. */
+  /** Отметка в журнале /undo перед вызовом; ошибку журнала бросает вызывающему. */
   private async noteJournal(
     turnId: string,
     tool: Tool,
     args: Record<string, unknown>,
-    channel: Channel<TurnEvent>,
   ): Promise<void> {
-    const { undo, workspace } = this.opts;
+    const { undo } = this.opts;
     if (undo === undefined) return;
-    try {
-      if (MUTATING_FILE_TOOLS.has(tool.name)) {
-        const raw = args.file_path || args.path || "";
-        let rel: string | null = null;
-        try {
-          rel = workspace.rel(workspace.resolve(String(raw)));
-        } catch {
-          rel = null; // путь вне проекта или неверный: инструмент сам вернёт ошибку
-        }
-        if (rel !== null) await undo.beforeWrite(turnId, rel);
-      } else if (tool.name === "execute" || tool.mutating) {
-        // команда (или мутирующий инструмент расширения) может изменить любой файл
-        await undo.noteCommand(turnId);
+    if (MUTATING_FILE_TOOLS.has(tool.name)) {
+      const raw = pathArg(args);
+      if (raw === null) return; // без строкового пути инструмент сам вернёт ошибку
+      let rel: string | null;
+      try {
+        rel = this.targetRel(tool, raw);
+      } catch {
+        rel = null; // путь вне проекта или неверный: инструмент сам вернёт ошибку
       }
-    } catch (err) {
-      channel.push(journalWarning(`recording ${tool.name}`, err));
+      if (rel !== null) await undo.beforeWrite(turnId, rel);
+    } else if (tool.name === "execute" || tool.mutating) {
+      // команда (или мутирующий инструмент расширения) может изменить любой файл
+      await undo.noteCommand(turnId);
     }
+  }
+
+  /**
+   * Путь относительно проекта, который тронет инструмент. `delete` удаляет сам симлинк, а не
+   * его цель (`resolveEntry`, как инструмент delete), поэтому последний компонент не
+   * раскрывается: `Workspace.rel` раскрыл бы ссылку.
+   */
+  private targetRel(tool: Tool, raw: string): string {
+    const { workspace } = this.opts;
+    if (tool.name !== "delete") return workspace.rel(workspace.resolve(raw));
+    const entry = workspace.resolveEntry(raw);
+    return relative(workspace.root, entry).split(sep).join("/") || ".";
   }
 
   private lockKeys(tool: Tool, args: Record<string, unknown>): string[] {
     const root = this.opts.workspace.root;
     if (tool.name === "execute") return [`${root}:shell`];
     if (!tool.mutating) return [];
-    const raw = args.file_path ?? args.path;
-    if (typeof raw !== "string" || raw === "") return [`${root}:*`];
+    const raw = pathArg(args);
+    if (raw === null) return [`${root}:*`];
     try {
-      return [`${root}:${this.opts.workspace.rel(this.opts.workspace.resolve(raw))}`];
+      return [`${root}:${this.targetRel(tool, raw)}`];
     } catch (err) {
       if (err instanceof ToolError) return [`${root}:${raw}`];
       return [`${root}:*`];

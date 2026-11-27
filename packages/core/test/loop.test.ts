@@ -1,5 +1,15 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -20,6 +30,7 @@ import {
   Rules,
   rejectAll,
   runArgv,
+  type Tool,
   toAbsPath,
   UndoJournal,
   Workspace,
@@ -586,6 +597,36 @@ describe("Agent.run: policy and approvals", () => {
     ]);
   });
 
+  test("a tool whose invoke throws still gets a result, tool_finished and policy.after", async () => {
+    const policy = new Policy({ workspace: ws, yolo: true });
+    const after: Array<[string, boolean]> = [];
+    const original = policy.after.bind(policy);
+    policy.after = (name, args, okay) => {
+      after.push([name, okay]);
+      original(name, args, okay);
+    };
+    const raw: Tool = {
+      name: "rogue",
+      description: "breaks the never-throws contract",
+      mutating: false,
+      spec: { name: "rogue", description: "rogue", parameters: { type: "object" } },
+      describe: () => "rogue",
+      invoke: async () => {
+        throw new TypeError("kaput");
+      },
+    };
+    const fake = new FakeProvider([FakeProvider.call("rogue", {}, "c1"), FakeProvider.text("ok")]);
+    const events = await turn(agent(fake, { tools: [...builtinTools(), raw], policy }), "go");
+    expect(resultText("c1")).toEqual({ text: "rogue failed: TypeError: kaput", isError: true });
+    expect(events.find((e) => e.event === "tool_finished")).toMatchObject({
+      call_id: "c1",
+      ok: false,
+      detail: "rogue failed: TypeError: kaput",
+    });
+    expect(after).toEqual([["rogue", false]]);
+    expect(events.at(-1)?.event).toBe("turn_done");
+  });
+
   test("anchors are updated after a tool: a file changed since the read is refused", async () => {
     const fake = new FakeProvider([
       FakeProvider.call("read_file", { file_path: "a.txt" }, "c1"),
@@ -702,7 +743,7 @@ describe("Agent.run: undo journal", () => {
     ]);
   });
 
-  test("a failing journal warns and never fails the turn", async () => {
+  test("a failing journal warns at turn edges and fails the call it could not record", async () => {
     const { undo, calls } = fakeUndo(true);
     const fake = new FakeProvider([
       assistantMessage([
@@ -719,16 +760,69 @@ describe("Agent.run: undo journal", () => {
     ]);
     const events = await turn(agent(fake, { approver: approveAll, undo }), "go");
     expect(events.at(-1)?.event).toBe("turn_done");
-    expect(readFileSync(join(dir, "n.txt"), "utf8")).toBe("x");
-    expect(resultText("c2").isError).toBe(false);
+    // как Python `_invoke`: вызов, который журнал не смог записать, не выполняется
+    expect(existsSync(join(dir, "n.txt"))).toBe(false);
+    expect(resultText("c1")).toEqual({
+      text: "write_file failed: Error: write broke",
+      isError: true,
+    });
+    expect(resultText("c2")).toEqual({
+      text: "execute failed: Error: command broke",
+      isError: true,
+    });
+    const finished = events.filter((e) => e.event === "tool_finished");
+    expect(finished.map((e) => [e.call_id, e.ok, e.detail])).toEqual([
+      ["c1", false, "write_file failed: Error: write broke"],
+      ["c2", false, "execute failed: Error: command broke"],
+    ]);
+    // tool_started — до журнала, как в Python
+    expect(events.filter((e) => e.event === "tool_started")).toHaveLength(2);
     const warns = notices(events, "warn");
-    expect(warns).toHaveLength(4);
-    for (const what of ["begin", "write", "command", "end"]) {
-      expect(warns.some((w) => w.includes(`(${what} broke)`))).toBe(true);
-    }
+    expect(warns).toHaveLength(2);
+    expect(warns[0]).toContain("(begin broke)");
+    expect(warns[1]).toContain("(end broke)");
     // заметка о конце хода приходит до последнего события
     expect(events.at(-2)).toMatchObject({ event: "notice", level: "warn" });
     expect(calls.filter((c) => c.startsWith("end"))).toHaveLength(1);
+  });
+
+  test("the journal records a deleted symlink itself, not its target", async () => {
+    const { undo, calls } = fakeUndo(false);
+    symlinkSync("a.txt", join(dir, "link"));
+    const fake = new FakeProvider([
+      FakeProvider.call("delete", { file_path: "link" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const events = await turn(agent(fake, { approver: approveAll, undo }), "go");
+    const turnId = (events[0] as { turn_id: string }).turn_id;
+    expect(calls).toContain(`write ${turnId} link`);
+  });
+
+  gitTest("git undo of a deleted symlink restores the link", async () => {
+    await gitProject();
+    symlinkSync("c.txt", join(dir, "link"));
+    const undo = await UndoJournal.open(ws.root, sid);
+    const fake = new FakeProvider([
+      FakeProvider.call("delete", { file_path: "link" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    await turn(agent(fake, { approver: approveAll, undo }), "go");
+    expect(existsSync(join(dir, "link"))).toBe(false);
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("user file\n");
+    await undo.undo();
+    expect(lstatSync(join(dir, "link")).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(dir, "link"))).toBe("c.txt");
+  });
+
+  test("a non-string path is not journaled", async () => {
+    const { undo, calls } = fakeUndo(false);
+    const fake = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: { x: 1 }, content: "x" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const events = await turn(agent(fake, { approver: approveAll, undo }), "go");
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(calls.map((c) => c.split(" ")[0])).toEqual(["begin", "end"]);
   });
 
   test("a closed generator still ends the journal turn, after the tools stop", async () => {

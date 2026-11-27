@@ -20,6 +20,7 @@ import { LunaError } from "./errors.ts";
 import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { runArgv } from "./platform/process.ts";
+import { splitlines } from "./policy/pystr.ts";
 
 /** Состояние Luna, которое никогда не входит в снимок (worktree субагентов — тоже в .luna). */
 const EXCLUDES = [":(exclude).luna/undo", ":(exclude).luna/worktrees"];
@@ -227,20 +228,6 @@ function isErrno(err: unknown): boolean {
   return err instanceof Error && typeof (err as NodeJS.ErrnoException).code === "string";
 }
 
-/** Разделители строк Python `str.splitlines()` (кроме пары `\r\n`). */
-const LINE_BREAKS = new Set([
-  "\n",
-  "\r",
-  "\v",
-  "\f",
-  "\x1c",
-  "\x1d",
-  "\x1e",
-  "\x85",
-  "\u2028",
-  "\u2029",
-]);
-
 /**
  * Запись по имени файла как собственного ключа: `obj[rel] = …` для `__proto__` сменило бы
  * прототип вместо записи (JSON.parse такие ключи создаёт собственными).
@@ -257,21 +244,6 @@ function put<V>(record: Record<string, V>, key: string, value: V): void {
 /** Значение собственного ключа (не унаследованного: `constructor`, `toString`, …). */
 function own<V>(record: Record<string, V>, key: string): V | undefined {
   return Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-/** Python `str.splitlines()` (без концов строк). */
-function splitlines(text: string): string[] {
-  const lines: string[] = [];
-  let start = 0;
-  for (let k = 0; k < text.length; k++) {
-    const ch = text[k] ?? "";
-    if (!LINE_BREAKS.has(ch)) continue;
-    lines.push(text.slice(start, k));
-    if (ch === "\r" && text[k + 1] === "\n") k++;
-    start = k + 1;
-  }
-  if (start < text.length) lines.push(text.slice(start));
-  return lines;
 }
 
 type Opcode = [
