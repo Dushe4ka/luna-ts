@@ -14,16 +14,21 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 
 - `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1); JSON Schema — `schema/` в корне репозитория (не в `packages/protocol`), генерация `bun run gen:schema`
 - `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `loop.ts`
+  - `policy/` — правила доступа (`rules.ts`: `Rules.load`, `appendRule`), вердикты `policy.ts` (`Policy`, yolo, план, якоря), разбор команд (`shellsplit.ts`, `shlex.ts`, `fnmatch.ts`) — перенос 1:1 с Python, сверка с фикстурами
+  - `undo.ts` — `UndoJournal`: снимки на каждый ход (теневое дерево git или журнал файлов в `.luna/undo/`)
+  - `store/projects.ts` — `ProjectIndex`: доверие к папкам в `luna.db` (ключ — realpath, ошибка базы — не доверена)
+  - `platform/filelock.ts` — межпроцессный lock-файл (sync и async)
   - `providers/` — адаптеры (`anthropic`, `openai-chat`, `openai-responses`, `google`, `gigachat`), реестр пресетов `registry.ts`, `rategate.ts`, общий транспорт (`sse`, `retry`, `guard`)
   - `models/` — каталог моделей `catalog.ts` + `models.toml` (окна, цены; `lookup`, `cost`)
   - `roles.ts` — модели по ролям (`ModelRoles`)
-- `apps/luna` — CLI (`luna run`); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
+- `apps/luna` — CLI (`luna run`: доверие к папке до чтения проектного конфига, правила, yolo, undo); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
 - `scripts/` — `gen-schema.ts`, `python/` (экспорт эталонных данных из Python-версии)
 
 ## Соглашения
 
 - Модели и пресеты провайдеров — только в `registry.ts` / `models.toml`, никогда в логике агента.
 - Ключ API не попадает в ошибки, логи и `process.env` дочерних процессов; реальные `~/.config/luna/*` тесты не читают (`XDG_CONFIG_HOME` во временный каталог).
+- Тесты CLI не спрашивают терминал: `CliDeps.isTty` / `CliDeps.ask`; папку заранее доверяют через `ProjectIndex` во временном `LUNA_DB`.
 - Дочерние процессы только через `packages/core/src/platform/process.ts`.
 - Тесты не ходят в сеть: `FakeProvider` и подменённый `fetch`.
 - Каждый `switch` по событиям заканчивается `assertNever`.

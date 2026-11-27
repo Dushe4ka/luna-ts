@@ -1,9 +1,25 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FakeProvider, type ModelEvent, type ModelRequest, type Provider } from "@luna/core";
-import { emptyUsage } from "@luna/protocol";
+import {
+  type AbsPath,
+  FakeProvider,
+  type ModelEvent,
+  type ModelRequest,
+  ProjectIndex,
+  type Provider,
+  toAbsPath,
+} from "@luna/core";
+import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
 
@@ -11,15 +27,26 @@ let dir: string;
 let stdout: string[];
 let stderr: string[];
 let deps: CliDeps;
+let db: string;
+
+const trustDir = (path: string) => {
+  const index = new ProjectIndex(db);
+  index.trust(path as AbsPath);
+  index.close();
+};
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "кли-"));
   writeFileSync(join(dir, "README.md"), "# Demo\n");
   stdout = [];
   stderr = [];
+  db = join(dir, "cfg", "luna", "luna.db");
+  trustDir(dir);
   deps = {
+    isTty: false,
+    ask: () => Promise.reject(new Error("a trusted folder must not be asked about")),
     env: {
-      LUNA_DB: ":memory:",
+      LUNA_DB: db,
       XDG_CONFIG_HOME: join(dir, "cfg"),
       DEEPSEEK_API_KEY: "test-key",
       ANTHROPIC_API_KEY: "test-key",
@@ -86,7 +113,7 @@ describe("luna CLI", () => {
     mkdirSync(cfg, { recursive: true });
     writeFileSync(join(cfg, "credentials.toml"), '[deepseek]\napi_key = "sk-SECRET123\n');
     const { makeProvider: _unused, ...real } = deps;
-    real.env = { LUNA_DB: ":memory:", XDG_CONFIG_HOME: join(dir, "cfg") };
+    real.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
     expect(await main(["run", "--provider", "deepseek", "x"], real)).toBe(1);
     const all = stderr.join("") + stdout.join("");
     expect(all).not.toContain("SECRET123");
@@ -165,7 +192,7 @@ describe("luna CLI", () => {
       return Promise.reject(new Error("no network in tests"));
     }) as unknown as typeof fetch;
     try {
-      deps.env = { LUNA_DB: ":memory:", XDG_CONFIG_HOME: join(dir, "cfg") };
+      deps.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
       deps.makeProvider = () => {
         made = true;
         return new FakeProvider([]);
@@ -231,5 +258,215 @@ describe("luna CLI", () => {
     deps.makeProvider = () => interrupting;
     expect(await main(["run", "x"], deps)).toBe(130);
     expect(stderr.join("")).toContain("cancelled");
+  });
+});
+
+const REFUSED = "Luna не запущена: папка не отмечена как доверенная.";
+const NO_TTY = "luna: this folder is not trusted yet; open it once with `luna` and confirm";
+
+describe("folder trust", () => {
+  let work: string;
+  let made: number;
+  let asked: string[];
+
+  beforeEach(() => {
+    work = join(dir, "чужой проект");
+    mkdirSync(work);
+    made = 0;
+    asked = [];
+    deps.cwd = work;
+    deps.makeProvider = () => {
+      made++;
+      return new FakeProvider([FakeProvider.text("ok")]);
+    };
+  });
+
+  const answer = (reply: string) => (question: string) => {
+    asked.push(question);
+    return Promise.resolve(reply);
+  };
+  const trusted = (path: string) => {
+    const index = new ProjectIndex(db);
+    try {
+      return index.isTrusted(path as AbsPath);
+    } finally {
+      index.close();
+    }
+  };
+
+  test("an untrusted folder without a TTY exits 1 and makes no provider call", async () => {
+    let fetched = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (() => {
+      fetched++;
+      return Promise.reject(new Error("no network in tests"));
+    }) as unknown as typeof fetch;
+    try {
+      expect(await main(["run", "hi"], deps)).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(stderr.join("")).toBe(`${NO_TTY}\n`);
+    expect(made).toBe(0);
+    expect(fetched).toBe(0);
+    expect(trusted(work)).toBe(false);
+  });
+
+  test("project files of an untrusted folder are never read", async () => {
+    writeFileSync(join(work, ".luna.toml"), "[model\nprovider = = 1\n");
+    mkdirSync(join(work, ".luna"));
+    writeFileSync(join(work, ".luna", "permissions.toml"), "[permissions\n");
+    expect(await main(["run", "hi"], deps)).toBe(1);
+    expect(stderr.join("")).toBe(`${NO_TTY}\n`);
+    deps.isTty = true;
+    deps.ask = answer("n");
+    stderr.length = 0;
+    expect(await main(["run", "hi"], deps)).toBe(1);
+    expect(stderr.join("")).toBe(`${REFUSED}\n`);
+    expect(made).toBe(0);
+  });
+
+  for (const reply of ["y", "Y", "yes", "д", "да", " Да "]) {
+    test(`answer ${JSON.stringify(reply)} trusts the folder and runs`, async () => {
+      deps.isTty = true;
+      deps.ask = answer(reply);
+      expect(await main(["run", "hi"], deps)).toBe(0);
+      expect(asked).toEqual([
+        `Доверять папке ${toAbsPath(work)}? Luna сможет читать и менять файлы в ней. [y/N] `,
+      ]);
+      expect(trusted(work)).toBe(true);
+      expect(made).toBe(1);
+      // второй запуск не спрашивает
+      deps.ask = () => Promise.reject(new Error("asked twice"));
+      expect(await main(["run", "hi"], deps)).toBe(0);
+    });
+  }
+
+  for (const reply of ["", "n", "нет", "maybe"]) {
+    test(`answer ${JSON.stringify(reply)} refuses and records nothing`, async () => {
+      deps.isTty = true;
+      deps.ask = answer(reply);
+      expect(await main(["run", "hi"], deps)).toBe(1);
+      expect(stderr.join("")).toContain(REFUSED);
+      expect(trusted(work)).toBe(false);
+      expect(made).toBe(0);
+    });
+  }
+
+  test("Ctrl+C or EOF at the question is a refusal", async () => {
+    deps.isTty = true;
+    deps.ask = () => Promise.reject(new Error("interrupted"));
+    expect(await main(["run", "hi"], deps)).toBe(1);
+    expect(stderr.join("")).toContain(REFUSED);
+    expect(trusted(work)).toBe(false);
+    expect(made).toBe(0);
+  });
+
+  test("a trust that cannot be saved is reported and refused", async () => {
+    const broken = join(dir, "broken.db");
+    writeFileSync(broken, "this is not sqlite ".repeat(100));
+    deps.env = { ...deps.env, LUNA_DB: broken };
+    deps.isTty = true;
+    deps.ask = answer("y");
+    expect(await main(["run", "hi"], deps)).toBe(1);
+    expect(stderr.join("")).toContain("Не удалось сохранить доверие");
+    expect(stderr.join("")).toContain(broken);
+    expect(made).toBe(0);
+  });
+
+  test("a usage error is reported before the trust question", async () => {
+    deps.isTty = true;
+    deps.ask = answer("y");
+    expect(await main(["run", "--bogus", "x"], deps)).toBe(2);
+    expect(asked).toEqual([]);
+  });
+});
+
+describe("permission rules and --yes", () => {
+  const call = (id: string, file_path: string, content: string) => ({
+    type: "tool_call" as const,
+    id,
+    name: "write_file",
+    args: { file_path, content },
+    extra: {},
+  });
+  const writeBoth = () =>
+    new FakeProvider([
+      assistantMessage([
+        call("c1", "ok.txt", "1"),
+        call("c2", "secret.txt", "2"),
+        call("c3", "ask.txt", "3"),
+      ]),
+      FakeProvider.text("done"),
+    ]);
+  const rules = (text: string) => {
+    mkdirSync(join(dir, ".luna"), { recursive: true });
+    writeFileSync(join(dir, ".luna", "permissions.toml"), text);
+  };
+  const finished = () =>
+    stdout
+      .join("")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.event === "tool_finished")
+      .sort((a, b) => a.call_id.localeCompare(b.call_id));
+
+  test("without --yes a write is rejected with the rerun hint", async () => {
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(false);
+    expect(finished()[0]?.detail).toContain(
+      "write_file needs approval; rerun with --yes to allow changes",
+    );
+  });
+
+  test("--yes skips approval but not deny or ask rules", async () => {
+    rules('[permissions]\ndeny = ["write_file:secret.txt"]\nask = ["write:ask.txt"]\n');
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+    expect(readFileSync(join(dir, "ok.txt"), "utf8")).toBe("1");
+    expect(existsSync(join(dir, "secret.txt"))).toBe(false);
+    expect(existsSync(join(dir, "ask.txt"))).toBe(false);
+    const [ok, secret, ask] = finished();
+    expect(ok?.ok).toBe(true);
+    expect(secret?.detail).toContain("blocked by a Luna permission rule");
+    expect(ask?.detail).toContain("needs approval; rerun with --yes");
+  });
+
+  test("user config rules apply and agent.yolo works like --yes", async () => {
+    const cfg = join(dir, "cfg", "luna");
+    mkdirSync(cfg, { recursive: true });
+    writeFileSync(
+      join(cfg, "config.toml"),
+      '[agent]\nyolo = true\n\n[permissions]\ndeny = ["write_file:secret.txt"]\n',
+    );
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(true);
+    expect(existsSync(join(dir, "secret.txt"))).toBe(false);
+    expect(existsSync(join(dir, "ask.txt"))).toBe(true);
+  });
+
+  test("a broken permissions.toml fails closed with exit 1", async () => {
+    rules("[permissions\n");
+    let made = false;
+    deps.makeProvider = () => {
+      made = true;
+      return new FakeProvider([]);
+    };
+    expect(await main(["run", "--yes", "x"], deps)).toBe(1);
+    expect(stderr.join("")).toContain("error: ");
+    expect(stderr.join("")).toContain("permissions.toml");
+    expect(made).toBe(false);
+  });
+
+  test("writes are journalled for /undo", async () => {
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+    const sessions = readdirSync(join(dir, ".luna", "undo"));
+    expect(sessions.length).toBe(1);
+    const journal = readFileSync(join(dir, ".luna", "undo", sessions[0] as string, "journal.json"));
+    expect(journal.toString()).toContain("ok.txt");
   });
 });

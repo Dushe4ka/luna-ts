@@ -27,6 +27,7 @@ export * from "./providers/types.ts";
 export * from "./roles.ts";
 export * from "./store/context.ts";
 export * from "./store/eventlog.ts";
+export * from "./store/projects.ts";
 export * from "./tools/base.ts";
 export * from "./tools/builtin.ts";
 export * from "./tools/files.ts";
