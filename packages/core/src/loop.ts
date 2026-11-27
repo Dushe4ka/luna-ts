@@ -1,4 +1,5 @@
 import {
+  type ApprovalRequest,
   addUsage,
   emptyUsage,
   type ImageBlock,
@@ -10,25 +11,40 @@ import {
   userMessage,
 } from "@luna/protocol";
 import { ProviderError, ToolError } from "./errors.ts";
+import {
+  type ApprovalDecision,
+  decisionFromWire,
+  decisionToWire,
+  type Policy,
+} from "./policy/policy.ts";
+import { pyRepr, pyStr } from "./policy/pystr.ts";
+import { MUTATING_FILE_TOOLS, UnsafeRule } from "./policy/rules.ts";
+import { splitCommand } from "./policy/shellsplit.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
 import { readableError } from "./providers/retry.ts";
 import type { ModelRequest, Provider, StopReason } from "./providers/types.ts";
 import { buildContext, cancelledResult } from "./store/context.ts";
 import type { EventLog } from "./store/eventlog.ts";
 import { argsPreview, newToolState, type Tool, type ToolState } from "./tools/base.ts";
+import type { UndoJournal } from "./undo.ts";
 import { Channel } from "./util/channel.ts";
 import { PathLocks } from "./util/pathlocks.ts";
 import type { Workspace } from "./workspace.ts";
 
-export type Decision = { type: "approve" } | { type: "reject"; message?: string };
-export type Authorize = (call: ToolCallBlock, tool: Tool) => Promise<Decision>;
+/**
+ * Спрашивает человека о вызове, которому политика ответила `ask`. `signal` отменяется вместе с
+ * ходом: ответ после отмены уже не нужен.
+ */
+export type Approver = (request: ApprovalRequest, signal: AbortSignal) => Promise<ApprovalDecision>;
 
-export const approveAll: Authorize = async () => ({ type: "approve" });
-/** По умолчанию до фазы 3: читать можно, менять — нет. */
-export const readOnlyOnly: Authorize = async (_call, tool) =>
-  tool.mutating
-    ? { type: "reject", message: `${tool.name} needs approval; rerun with --yes to allow changes` }
-    : { type: "approve" };
+/** Отклоняет любой запрос (`luna run` без `--yes`). */
+export const rejectAll: Approver = async (request) => ({
+  type: "reject",
+  message: `${request.name} needs approval; rerun with --yes to allow changes`,
+});
+
+/** Одобряет любой запрос (тесты). */
+export const approveAll: Approver = async () => ({ type: "approve" });
 
 export interface AgentOptions {
   provider: Provider;
@@ -37,7 +53,11 @@ export interface AgentOptions {
   tools: Tool[];
   workspace: Workspace;
   log: EventLog;
-  authorize?: Authorize;
+  policy: Policy;
+  /** Нет — любой `ask` отклоняется (`no approval handler`). */
+  approver?: Approver;
+  /** Журнал /undo: снимок на каждый ход. */
+  undo?: UndoJournal;
   maxSteps?: number;
 }
 
@@ -59,47 +79,87 @@ interface Pending {
 interface TurnState {
   turnId?: string;
   terminated: boolean;
+  /** `endTurn` журнала /undo уже вызван (или журнала нет). */
+  journalEnded: boolean;
   /** Ответ модели, который сейчас стримится. */
   acc: StreamAccumulator | null;
   /** Вызовы инструментов, у которых ещё нет записи tool_results. */
   pending: Pending | null;
 }
 
+/** Итог подготовки одного вызова (Python `_Outcome`). */
+type Outcome =
+  | { kind: "run"; args: Record<string, unknown> }
+  | { kind: "refuse"; text: string }
+  | { kind: "stop" };
+
+/** Ответ на запрос подтверждения; `null` — ход отменён во время ожидания. */
+type Answer = { decision: ApprovalDecision } | { failed: string } | null;
+
+const TERMINAL: ReadonlySet<string> = new Set(["turn_done", "error", "cancelled"]);
+const STOP = Symbol("stop");
+
 const collect = (p: Pending): ToolResultBlock[] =>
   p.calls.map((c) => p.results.get(c.id) ?? cancelledResult(c));
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+const warn = (text: string): TurnEvent => ({ event: "notice", level: "warn", text });
+
+const journalWarning = (what: string, err: unknown): TurnEvent =>
+  warn(`undo journal: ${what} failed (${errorText(err)}); /undo may not cover this turn`);
 
 export class Agent {
   private readonly tools: ReadonlyMap<string, Tool>;
   private readonly states = new Map<string, ToolState>();
   private readonly locks = new PathLocks();
-  private readonly authorize: Authorize;
   private readonly maxSteps: number;
 
   constructor(private readonly opts: AgentOptions) {
     this.tools = new Map(opts.tools.map((t) => [t.name, t]));
-    this.authorize = opts.authorize ?? readOnlyOnly;
     this.maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
   }
 
   /**
    * Ход. Если потребитель закрыл генератор раньше времени (обрыв клиента), журнал
    * всё равно доводится до согласованного состояния: частичный ответ, результаты
-   * инструментов и ровно одна запись `cancelled`.
+   * инструментов и ровно одна запись `cancelled`. Журнал /undo закрывается до последнего
+   * события хода (потребитель может сразу вызвать /undo) и в любом случае — в `finally`.
    */
   async *run(sessionId: string, input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
     const ac = new AbortController();
     const onAbort = () => ac.abort(signal?.reason);
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
-    const st: TurnState = { terminated: false, acc: null, pending: null };
+    const st: TurnState = { terminated: false, journalEnded: false, acc: null, pending: null };
     try {
-      yield* this.turn(sessionId, input, ac.signal, st);
+      for await (const event of this.turn(sessionId, input, ac.signal, st)) {
+        if (TERMINAL.has(event.event)) {
+          const failure = await this.endJournal(st);
+          if (failure !== null) yield journalWarning("recording the end of the turn", failure);
+        }
+        yield event;
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort);
       if (!st.terminated) {
         ac.abort();
         await this.abandon(sessionId, st);
       }
+      await this.endJournal(st); // закрытый генератор: заметку уже некому показать
+    }
+  }
+
+  /** `undo.endTurn` один раз за ход; ошибка возвращается, а не бросается. */
+  private async endJournal(st: TurnState): Promise<unknown> {
+    const { undo } = this.opts;
+    if (st.journalEnded || undo === undefined || st.turnId === undefined) return null;
+    st.journalEnded = true;
+    try {
+      await undo.endTurn(st.turnId);
+      return null;
+    } catch (err) {
+      return err ?? new Error("unknown error");
     }
   }
 
@@ -121,11 +181,18 @@ export class Agent {
     signal: AbortSignal,
     st: TurnState,
   ): AsyncGenerator<TurnEvent> {
-    const { log, provider } = this.opts;
+    const { log, provider, undo } = this.opts;
     const turnId = newId();
     st.turnId = turnId;
     log.append(sessionId, "turn_started", { turn_id: turnId });
     yield { event: "turn_started", turn_id: turnId };
+    if (undo !== undefined) {
+      try {
+        await undo.beginTurn(turnId);
+      } catch (err) {
+        yield journalWarning("starting the turn", err);
+      }
+    }
     log.append(sessionId, "user", { message: userMessage(input.text, input.images ?? []) });
 
     let total = emptyUsage();
@@ -184,7 +251,7 @@ export class Agent {
         break;
       }
       const pending = st.pending as Pending;
-      yield* this.runTools(sessionId, pending, signal);
+      yield* this.runTools(sessionId, turnId, pending, signal);
       log.append(sessionId, "tool_results", { message: toolResultsMessage(collect(pending)) });
       st.pending = null;
       if (signal.aborted) {
@@ -215,6 +282,7 @@ export class Agent {
 
   private async *runTools(
     sessionId: string,
+    turnId: string,
     pending: Pending,
     signal: AbortSignal,
   ): AsyncGenerator<TurnEvent> {
@@ -232,13 +300,15 @@ export class Agent {
         call_id: call.id,
         name: call.name,
         ok: false,
-        detail: text.slice(0, 120),
+        detail: (text.split(/\r?\n/, 1)[0] ?? "").slice(0, 120),
         duration: 0,
       };
     };
 
-    const approved: Array<{ call: ToolCallBlock; tool: Tool }> = [];
+    // решения по всей пачке собираются до запуска любого вызова
+    const approved: Array<{ call: ToolCallBlock; tool: Tool; args: Record<string, unknown> }> = [];
     for (const call of calls) {
+      if (signal.aborted) break;
       const tool = this.tools.get(call.name);
       if (!tool) {
         yield refuse(call, `unknown tool: ${call.name}`);
@@ -251,35 +321,40 @@ export class Agent {
         );
         continue;
       }
-      let decision: Decision;
+      let outcome: Outcome;
       try {
-        decision = await this.authorize(call, tool);
+        outcome = yield* this.prepare(sessionId, call, tool, signal);
       } catch (err) {
-        decision = { type: "reject", message: err instanceof Error ? err.message : String(err) };
+        const kind = err instanceof Error ? err.name : "Error";
+        outcome = { kind: "refuse", text: `${call.name} failed: ${kind}: ${errorText(err)}` };
       }
-      if (decision.type === "reject") {
-        yield refuse(call, `rejected${decision.message ? `: ${decision.message}` : ""}`);
+      if (outcome.kind === "stop") break;
+      if (outcome.kind === "refuse") {
+        yield refuse(call, outcome.text);
         continue;
       }
-      approved.push({ call, tool });
+      approved.push({ call, tool, args: outcome.args });
     }
+    // отмена во время подтверждения: из этой пачки не запускается ничего
+    if (signal.aborted) approved.length = 0;
 
     const state = this.stateFor(sessionId);
     const channel = new Channel<TurnEvent>();
-    const tasks = approved.map(({ call, tool }) =>
-      this.locks.hold(this.lockKeys(tool, call.args), async () => {
+    const tasks = approved.map(({ call, tool, args }) =>
+      this.locks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
+        await this.noteJournal(turnId, tool, args, channel);
         channel.push({
           event: "tool_started",
           call_id: call.id,
           name: call.name,
-          args: call.args,
-          args_preview: argsPreview(call.args),
+          args: args as Extract<TurnEvent, { event: "tool_started" }>["args"],
+          args_preview: argsPreview(args),
         });
         const started = performance.now();
         const output = await tool.invoke(
           { workspace: this.opts.workspace, signal, sessionId, callId: call.id, state },
-          call.args,
+          args,
         );
         results.set(call.id, {
           type: "tool_result",
@@ -288,6 +363,11 @@ export class Agent {
           is_error: output.isError,
           name: call.name,
         });
+        try {
+          this.opts.policy.after(call.name, args, !output.isError);
+        } catch (err) {
+          channel.push(warn(`bookkeeping after ${call.name} failed: ${errorText(err)}`));
+        }
         channel.push({
           event: "tool_finished",
           call_id: call.id,
@@ -300,6 +380,132 @@ export class Agent {
     );
     pending.done = Promise.allSettled(tasks).then(() => channel.close());
     yield* channel;
+  }
+
+  /**
+   * Политика и подтверждение для одного вызова (порт Python `_prepare`). Бросает только
+   * при сбое политики — вызывающий превращает это в результат-ошибку.
+   */
+  private async *prepare(
+    sessionId: string,
+    call: ToolCallBlock,
+    tool: Tool,
+    signal: AbortSignal,
+  ): AsyncGenerator<TurnEvent, Outcome> {
+    const { policy, log } = this.opts;
+    let args: Record<string, unknown> = { ...call.args };
+    const verdict = policy.check(tool, args);
+    if (verdict.action === "deny") return { kind: "refuse", text: verdict.message };
+    if (verdict.action === "allow") return { kind: "run", args };
+
+    const request: ApprovalRequest = { ...verdict.request, call_id: call.id };
+    yield { event: "approval_needed", value: { action_requests: [request] } };
+    const answer = await this.awaitDecision(request, signal);
+    if (answer === null) return { kind: "stop" };
+    if ("failed" in answer) {
+      const message = `approval failed: ${answer.failed}`;
+      log.append(sessionId, "approval", {
+        call_id: call.id,
+        decision: decisionToWire({ type: "reject", message }),
+      });
+      return { kind: "refuse", text: `${message}; the call was not run` };
+    }
+    const { decision } = answer;
+    log.append(sessionId, "approval", { call_id: call.id, decision: decisionToWire(decision) });
+
+    // отказ никогда не сохраняет правило (в Python reject+always молча сохранял allow-правило)
+    if (decision.type !== "reject" && decision.always) {
+      // эхо `suggested_rule` значит «всегда разрешать этот вызов»: сохранить каждое его
+      // правило (по одному на программу составной команды)
+      const toSave =
+        decision.always === request.suggested_rule && request.suggested_rules?.length
+          ? [...request.suggested_rules]
+          : [decision.always];
+      for (const rule of toSave) {
+        try {
+          policy.rememberAlways(rule);
+        } catch (err) {
+          yield err instanceof UnsafeRule
+            ? warn(`rule not saved: ${err.message}`)
+            : warn(
+                `could not save the rule ${pyRepr(rule)} (${errorText(err)}); ` +
+                  "it applies for this session only",
+              );
+        }
+      }
+      if (call.name === "execute") {
+        const command = Object.hasOwn(args, "command") ? args.command : "";
+        const parts = splitCommand(pyStr(command), { platform: policy.platform });
+        if (parts !== null && parts.elevated.length > 0) {
+          yield {
+            event: "notice",
+            level: "info",
+            text:
+              "команды с sudo/env-префиксом или такими переменными " +
+              "всегда спрашиваются, даже с правилом «всегда»",
+          };
+        }
+      }
+    }
+    if (decision.type === "reject") {
+      const suffix = decision.message ? `: ${decision.message}` : "";
+      return { kind: "refuse", text: `rejected by the user${suffix}` };
+    }
+    if (decision.type === "edit") args = { ...decision.args };
+    return { kind: "run", args };
+  }
+
+  /** Ждёт решения или отмены хода (Python `_await_decision`); решение проверяется. */
+  private async awaitDecision(request: ApprovalRequest, signal: AbortSignal): Promise<Answer> {
+    const { approver } = this.opts;
+    if (approver === undefined)
+      return { decision: { type: "reject", message: "no approval handler" } };
+    if (signal.aborted) return null;
+    let onAbort = () => {};
+    const aborted = new Promise<typeof STOP>((resolve) => {
+      onAbort = () => resolve(STOP);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const asked = Promise.resolve().then(() => approver(request, signal));
+    asked.catch(() => {}); // ответ после отмены никому не нужен
+    try {
+      const raw = await Promise.race([asked, aborted]);
+      if (raw === STOP || signal.aborted) return null;
+      return { decision: decisionFromWire(raw) };
+    } catch (err) {
+      if (signal.aborted) return null;
+      return { failed: errorText(err) };
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** Отметка в журнале /undo перед вызовом; сбой журнала — заметка, вызов всё равно идёт. */
+  private async noteJournal(
+    turnId: string,
+    tool: Tool,
+    args: Record<string, unknown>,
+    channel: Channel<TurnEvent>,
+  ): Promise<void> {
+    const { undo, workspace } = this.opts;
+    if (undo === undefined) return;
+    try {
+      if (MUTATING_FILE_TOOLS.has(tool.name)) {
+        const raw = args.file_path || args.path || "";
+        let rel: string | null = null;
+        try {
+          rel = workspace.rel(workspace.resolve(String(raw)));
+        } catch {
+          rel = null; // путь вне проекта или неверный: инструмент сам вернёт ошибку
+        }
+        if (rel !== null) await undo.beforeWrite(turnId, rel);
+      } else if (tool.name === "execute" || tool.mutating) {
+        // команда (или мутирующий инструмент расширения) может изменить любой файл
+        await undo.noteCommand(turnId);
+      }
+    } catch (err) {
+      channel.push(journalWarning(`recording ${tool.name}`, err));
+    }
   }
 
   private lockKeys(tool: Tool, args: Record<string, unknown>): string[] {

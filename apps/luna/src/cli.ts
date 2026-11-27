@@ -3,13 +3,14 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   Agent,
-  approveAll,
   builtinTools,
   cost,
   EventLog,
   lookup,
+  Policy,
   type Provider,
-  readOnlyOnly,
+  Rules,
+  rejectAll,
   userConfigDir,
   Workspace,
 } from "@luna/core";
@@ -113,7 +114,8 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     tools: builtinTools(),
     workspace,
     log,
-    authorize: values.yes ? approveAll : readOnlyOnly,
+    policy: new Policy({ rules: new Rules(), yolo: Boolean(values.yes), workspace }),
+    approver: rejectAll,
   });
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
   const controller = new AbortController();

@@ -1,20 +1,36 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   Agent,
   type AgentOptions,
+  type ApprovalDecision,
+  type Approver,
   approveAll,
   buildContext,
   builtinTools,
+  defineTool,
   EventLog,
   FakeProvider,
+  ok,
   PathLocks,
+  Policy,
   ProviderError,
+  Rules,
+  rejectAll,
+  runArgv,
+  toAbsPath,
+  UndoJournal,
   Workspace,
 } from "@luna/core";
-import { assistantMessage, type TurnEvent } from "@luna/protocol";
+import {
+  type ApprovalRequest,
+  assistantMessage,
+  type TurnEvent,
+  TurnEvent as TurnEventSchema,
+} from "@luna/protocol";
+import { z } from "zod";
 
 let dir: string;
 let log: EventLog;
@@ -39,14 +55,41 @@ function agent(provider: FakeProvider, extra: Partial<AgentOptions> = {}): Agent
     tools: builtinTools(),
     workspace: ws,
     log,
+    policy: new Policy({ workspace: ws }),
     ...extra,
   });
 }
+/** Ход целиком; каждое событие обязано проходить zod-схему протокола. */
 async function turn(a: Agent, text: string, signal?: AbortSignal): Promise<TurnEvent[]> {
   const out: TurnEvent[] = [];
-  for await (const e of a.run(sid, { text }, signal)) out.push(e);
+  for await (const e of a.run(sid, { text }, signal)) {
+    TurnEventSchema.parse(e);
+    out.push(e);
+  }
   return out;
 }
+/** Текст результата инструмента `callId` из журнала. */
+function resultText(callId: string): { text: string; isError: boolean } {
+  for (const r of [...log.records(sid)].reverse()) {
+    if (r.type !== "tool_results") continue;
+    const message = r.payload.message as {
+      content: Array<{ call_id: string; is_error: boolean; content: Array<{ text?: string }> }>;
+    };
+    const block = message.content.find((b) => b.call_id === callId);
+    if (block) {
+      return { text: block.content.map((c) => c.text ?? "").join(""), isError: block.is_error };
+    }
+  }
+  throw new Error(`no result for ${callId}`);
+}
+const notices = (events: TurnEvent[], level?: string) =>
+  events.flatMap((e) =>
+    e.event === "notice" && (level === undefined || e.level === level) ? [e.text] : [],
+  );
+const asked = (events: TurnEvent[]) =>
+  events.flatMap((e) =>
+    e.event === "approval_needed" ? e.value.action_requests.map((r) => r.call_id) : [],
+  );
 const names = (events: TurnEvent[]) => events.map((e) => e.event);
 
 describe("Agent.run", () => {
@@ -81,6 +124,7 @@ describe("Agent.run", () => {
     expect(second?.role).toBe("tool");
     expect(JSON.stringify(second)).toContain("alpha");
     expect(fake.requests[0]?.tools.map((t) => t.name)).toContain("edit_file");
+    expect(asked(events)).toEqual([]);
   });
 
   test("parallel calls run and results keep call order", async () => {
@@ -112,15 +156,18 @@ describe("Agent.run", () => {
     expect(events.at(-1)?.event).toBe("turn_done");
   });
 
-  test("mutating tools are rejected by default and run with approveAll", async () => {
+  test("mutating tools are rejected by rejectAll and run with approveAll", async () => {
     const script = () => [
       FakeProvider.call("write_file", { file_path: "n.txt", content: "x" }),
       FakeProvider.text("ok"),
     ];
-    const rejected = await turn(agent(new FakeProvider(script())), "write");
+    const rejected = await turn(agent(new FakeProvider(script()), { approver: rejectAll }), "w");
     expect(rejected.find((e) => e.event === "tool_finished")).toMatchObject({ ok: false });
+    expect(resultText("call_write_file").text).toBe(
+      "rejected by the user: write_file needs approval; rerun with --yes to allow changes",
+    );
     expect(() => readFileSync(join(dir, "n.txt"))).toThrow();
-    await turn(agent(new FakeProvider(script()), { authorize: approveAll }), "write");
+    await turn(agent(new FakeProvider(script()), { approver: approveAll }), "write");
     expect(readFileSync(join(dir, "n.txt"), "utf8")).toBe("x");
   });
 
@@ -161,17 +208,24 @@ describe("Agent.run", () => {
     expect((await turn(a, "y")).at(-1)?.event).toBe("turn_done");
   });
 
-  test("a throwing authorize rejects the call instead of crashing the turn", async () => {
-    const fake = new FakeProvider([FakeProvider.call("ls", {}), FakeProvider.text("ok")]);
+  test("a throwing approver rejects the call instead of crashing the turn", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
     const events = await turn(
       agent(fake, {
-        authorize: async () => {
+        approver: async () => {
           throw new Error("nope");
         },
       }),
       "go",
     );
     expect(events.find((e) => e.event === "tool_finished")).toMatchObject({ ok: false });
+    expect(resultText("c1")).toEqual({
+      text: "approval failed: nope; the call was not run",
+      isError: true,
+    });
     expect(events.at(-1)?.event).toBe("turn_done");
   });
 
@@ -180,7 +234,7 @@ describe("Agent.run", () => {
       FakeProvider.call("execute", { command: "sleep 20" }),
       FakeProvider.text("again"),
     ]);
-    const a = agent(fake, { authorize: approveAll });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 300);
     const started = Date.now();
@@ -202,7 +256,7 @@ describe("Agent.run: consumer closes the generator", () => {
       FakeProvider.call("execute", { command: "sleep 2; echo done > z.txt" }),
       FakeProvider.text("again"),
     ]);
-    const a = agent(fake, { authorize: approveAll });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
     for await (const e of a.run(sid, { text: "slow" })) if (e.event === "tool_started") break;
     const types = log.records(sid).map((r) => r.type);
     expect(types.slice(-2)).toEqual(["tool_results", "cancelled"]);
@@ -236,6 +290,471 @@ describe("Agent.run: consumer closes the generator", () => {
     await turn(a, "2", ac.signal);
     ac.abort();
     expect(log.records(sid).filter((r) => r.type === "cancelled")).toHaveLength(0);
+  });
+});
+
+const HAS_GIT = Bun.which("git") !== null;
+const gitTest = test.skipIf(!HAS_GIT);
+// Тестовые репозитории не зависят от глобального git-конфига пользователя.
+let gitHome: string;
+const savedEnv: Record<string, string | undefined> = {};
+beforeAll(() => {
+  gitHome = mkdtempSync(join(tmpdir(), "luna-loop-home-"));
+  writeFileSync(join(gitHome, "gitconfig"), "");
+  const env: Record<string, string> = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(gitHome, "gitconfig"),
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@t",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@t",
+    XDG_CONFIG_HOME: gitHome,
+  };
+  for (const [k, v] of Object.entries(env)) {
+    savedEnv[k] = process.env[k];
+    process.env[k] = v;
+  }
+});
+afterAll(() => {
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  rmSync(gitHome, { recursive: true, force: true });
+});
+
+/** Git-проект с закоммиченным `c.txt` в каталоге теста. */
+async function gitProject(): Promise<void> {
+  const git = async (...args: string[]) => {
+    const r = await runArgv(["git", ...args], { cwd: toAbsPath(dir), timeoutMs: 30_000 });
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
+  };
+  await git("init", "-q");
+  writeFileSync(join(dir, "c.txt"), "user file\n");
+  await git("add", "c.txt");
+  await git("commit", "-qm", "init");
+}
+
+const answerBy =
+  (answers: Record<string, ApprovalDecision>): Approver =>
+  async (request) => {
+    const answer = answers[request.call_id];
+    if (!answer) throw new Error(`unexpected request ${request.call_id}`);
+    return answer;
+  };
+
+/** Подставной журнал /undo: записывает вызовы, по желанию падает. */
+function fakeUndo(fail: boolean) {
+  const calls: string[] = [];
+  const step =
+    (name: string) =>
+    async (...args: string[]) => {
+      calls.push([name, ...args].join(" "));
+      if (fail) throw new Error(`${name} broke`);
+    };
+  const undo = {
+    beginTurn: step("begin"),
+    beforeWrite: step("write"),
+    noteCommand: step("command"),
+    endTurn: step("end"),
+  } as unknown as UndoJournal;
+  return { undo, calls };
+}
+
+describe("Agent.run: policy and approvals", () => {
+  test("approve with always, edit and reject in one batch", async () => {
+    const fake = new FakeProvider([
+      assistantMessage([
+        { type: "tool_call", id: "c1", name: "execute", args: { command: "echo one" }, extra: {} },
+        { type: "tool_call", id: "c2", name: "execute", args: { command: "echo two" }, extra: {} },
+        {
+          type: "tool_call",
+          id: "c3",
+          name: "execute",
+          args: { command: "echo three" },
+          extra: {},
+        },
+      ]),
+      FakeProvider.text("done"),
+    ]);
+    const policy = new Policy({ workspace: ws });
+    const requests: ApprovalRequest[] = [];
+    const answers = answerBy({
+      c1: { type: "approve", always: "execute:echo one" },
+      c2: { type: "edit", args: { command: "echo edited" } },
+      c3: { type: "reject", message: "not now" },
+    });
+    const events = await turn(
+      agent(fake, {
+        policy,
+        approver: async (request, signal) => {
+          requests.push(request);
+          return answers(request, signal);
+        },
+      }),
+      "go",
+    );
+    expect(asked(events)).toEqual(["c1", "c2", "c3"]);
+    // все решения собраны до запуска любого вызова
+    const firstStart = events.findIndex((e) => e.event === "tool_started");
+    const lastAsk = events.findLastIndex((e) => e.event === "approval_needed");
+    expect(lastAsk).toBeLessThan(firstStart);
+    expect(requests[0]).toMatchObject({
+      call_id: "c1",
+      name: "execute",
+      args: { command: "echo one" },
+    });
+    expect(resultText("c1").text).toContain("one");
+    expect(resultText("c2").text).toContain("edited");
+    expect(events.find((e) => e.event === "tool_started" && e.call_id === "c2")).toMatchObject({
+      args: { command: "echo edited" },
+    });
+    expect(resultText("c3")).toEqual({ text: "rejected by the user: not now", isError: true });
+    expect(policy.rules.allow).toContain("execute:echo one");
+    const approvals = log.records(sid).filter((r) => r.type === "approval");
+    expect(approvals.map((r) => r.payload)).toEqual([
+      { call_id: "c1", decision: { type: "approve", always: "execute:echo one" } },
+      { call_id: "c2", decision: { type: "edit", args: { command: "echo edited" } } },
+      { call_id: "c3", decision: { type: "reject", message: "not now" } },
+    ]);
+    expect(buildContext(log.records(sid)).at(-1)?.role).toBe("assistant");
+  });
+
+  test("a deny rule is an error result without asking", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "rm -rf ." }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
+    const policy = new Policy({ rules: new Rules({ deny: ["execute:rm *"] }), workspace: ws });
+    const events = await turn(agent(fake, { policy, approver: approveAll }), "go");
+    expect(asked(events)).toEqual([]);
+    expect(resultText("c1").text).toContain("permission rule");
+  });
+
+  test("without an approver every ask is rejected", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
+    const events = await turn(agent(fake), "go");
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(resultText("c1").text).toContain("no approval handler");
+  });
+
+  test("cancel during an approval runs nothing from the batch", async () => {
+    const fake = new FakeProvider([
+      assistantMessage([
+        {
+          type: "tool_call",
+          id: "c1",
+          name: "write_file",
+          args: { file_path: "n.txt", content: "x" },
+          extra: {},
+        },
+        { type: "tool_call", id: "c2", name: "execute", args: { command: "echo two" }, extra: {} },
+      ]),
+    ]);
+    const ac = new AbortController();
+    const approver: Approver = async (request, signal) => {
+      if (request.call_id === "c1") return { type: "approve" };
+      ac.abort();
+      // ответ, который никогда не приходит: ход ждёт только отмены
+      return new Promise<ApprovalDecision>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("gone")), { once: true }),
+      );
+    };
+    const events = await turn(agent(fake, { approver }), "go", ac.signal);
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(existsSync(join(dir, "n.txt"))).toBe(false);
+    expect(events.some((e) => e.event === "tool_started")).toBe(false);
+    expect(resultText("c1")).toEqual({ text: "cancelled by the user", isError: true });
+    expect(resultText("c2")).toEqual({ text: "cancelled by the user", isError: true });
+    expect(
+      log
+        .records(sid)
+        .map((r) => r.type)
+        .slice(-2),
+    ).toEqual(["tool_results", "cancelled"]);
+  });
+
+  test("an invalid decision from the approver is a rejection, not a crash", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
+    const approver = (async () => ({ type: "maybe" })) as unknown as Approver;
+    const events = await turn(agent(fake, { approver }), "go");
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(resultText("c1").text).toBe(
+      "approval failed: unknown decision type 'maybe'; the call was not run",
+    );
+  });
+
+  test("reject with always never saves a rule", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "echo one" }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
+    const policy = new Policy({ workspace: ws });
+    const approver = (async () => ({
+      type: "reject",
+      always: "execute:echo one",
+    })) as unknown as Approver;
+    const events = await turn(agent(fake, { policy, approver }), "go");
+    expect(policy.rules.allow).toEqual([]);
+    expect(notices(events)).toEqual([]);
+    expect(resultText("c1")).toEqual({ text: "rejected by the user", isError: true });
+    const approval = log.records(sid).find((r) => r.type === "approval");
+    expect(approval?.payload).toEqual({ call_id: "c1", decision: { type: "reject" } });
+  });
+
+  test("always that cannot be saved still runs the approved call", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "n.txt", content: "x" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const policy = new Policy({
+      workspace: ws,
+      persistRule: () => {
+        throw new Error("permissions.toml would break");
+      },
+    });
+    const events = await turn(
+      agent(fake, {
+        policy,
+        approver: async () => ({ type: "approve", always: "write_file:n.txt" }),
+      }),
+      "go",
+    );
+    expect(readFileSync(join(dir, "n.txt"), "utf8")).toBe("x");
+    expect(notices(events, "warn")).toEqual([
+      "could not save the rule 'write_file:n.txt' (permissions.toml would break); " +
+        "it applies for this session only",
+    ]);
+    expect(events.at(-1)?.event).toBe("turn_done");
+  });
+
+  test("always on a compound command saves every rule", async () => {
+    mkdirSync(join(dir, "src"));
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "cd src && ls" }, "c1"),
+      FakeProvider.call("execute", { command: "cd src && ls" }, "c2"),
+      FakeProvider.text("done"),
+    ]);
+    const policy = new Policy({ workspace: ws });
+    const seen: string[] = [];
+    const approver: Approver = async (request) => {
+      seen.push(request.call_id);
+      return { type: "approve", always: request.suggested_rule }; // что клиенты шлют обратно
+    };
+    await turn(agent(fake, { policy, approver }), "go");
+    expect(seen).toEqual(["c1"]); // второй такой же вызов прошёл без вопроса
+    expect(policy.rules.allow).toEqual(expect.arrayContaining(["execute:cd *", "execute:ls *"]));
+  });
+
+  test("always on a crafted line saves no catch-all rule", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: '"*" x' }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const policy = new Policy({ workspace: ws });
+    const events = await turn(
+      agent(fake, {
+        policy,
+        approver: async (r) => ({ type: "approve", always: r.suggested_rule }),
+      }),
+      "go",
+    );
+    expect(policy.rules.allow).toEqual([]);
+    const warns = notices(events, "warn");
+    expect(warns.length).toBeGreaterThan(0);
+    expect(warns.every((w) => w.startsWith("rule not saved: "))).toBe(true);
+  });
+
+  test("always on an elevated line says it will keep asking", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "sudo true" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const events = await turn(
+      agent(fake, { approver: async (r) => ({ type: "approve", always: r.suggested_rule }) }),
+      "go",
+    );
+    expect(notices(events, "info")).toEqual([
+      "команды с sudo/env-префиксом или такими переменными всегда спрашиваются, " +
+        "даже с правилом «всегда»",
+    ]);
+  });
+
+  test("anchors are updated after a tool: a file changed since the read is refused", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call("read_file", { file_path: "a.txt" }, "c1"),
+      FakeProvider.call("edit_file", { file_path: "a.txt", old: "alpha", new: "omega" }, "c2"),
+      FakeProvider.text("done"),
+    ]);
+    const approver: Approver = async () => {
+      throw new Error("must not ask");
+    };
+    const a = agent(fake, { approver });
+    const events: TurnEvent[] = [];
+    for await (const e of a.run(sid, { text: "go" })) {
+      events.push(e);
+      if (e.event === "tool_finished" && e.call_id === "c1") {
+        writeFileSync(join(dir, "a.txt"), "hand edit\n");
+      }
+    }
+    expect(asked(events)).toEqual([]);
+    expect(resultText("c2").text).toContain("has changed on disk since Luna last saw it");
+  });
+});
+
+describe("Agent.run: undo journal", () => {
+  test("undo after a turn skips a file the user edited since", async () => {
+    const undo = await UndoJournal.open(ws.root, sid);
+    const fake = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "n.py", content: "x = 2\n" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    await turn(agent(fake, { approver: approveAll, undo }), "go");
+    expect(readFileSync(join(dir, "n.py"), "utf8")).toBe("x = 2\n");
+    writeFileSync(join(dir, "n.py"), "x = 3  # user\n");
+    const res = await undo.undo();
+    expect(readFileSync(join(dir, "n.py"), "utf8")).toBe("x = 3  # user\n");
+    expect(res?.note).toContain("skipped n.py: changed since the turn");
+  });
+
+  gitTest("git undo leaves a file edited outside Luna during the turn", async () => {
+    await gitProject();
+    const undo = await UndoJournal.open(ws.root, sid);
+    const editor = defineTool({
+      name: "editor",
+      description: "Stands in for the user's editor saving a file while the turn runs.",
+      params: z.object({}),
+      run: async () => {
+        writeFileSync(join(dir, "c.txt"), "saved in the editor\n");
+        return ok("ok");
+      },
+    });
+    const fake = new FakeProvider([
+      assistantMessage([
+        {
+          type: "tool_call",
+          id: "c1",
+          name: "write_file",
+          args: { file_path: "n.txt", content: "new\n" },
+          extra: {},
+        },
+        { type: "tool_call", id: "c2", name: "editor", args: {}, extra: {} },
+      ]),
+      FakeProvider.text("done"),
+    ]);
+    await turn(
+      agent(fake, {
+        tools: [...builtinTools(), editor],
+        policy: new Policy({ workspace: ws, yolo: true }),
+        undo,
+      }),
+      "go",
+    );
+    const res = await undo.undo();
+    expect(existsSync(join(dir, "n.txt"))).toBe(false);
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("saved in the editor\n");
+    expect(res?.note ?? "").not.toContain("also restored");
+  });
+
+  gitTest("git undo after a command restores and names its files", async () => {
+    await gitProject();
+    const undo = await UndoJournal.open(ws.root, sid);
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "printf changed > c.txt" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    await turn(agent(fake, { policy: new Policy({ workspace: ws, yolo: true }), undo }), "go");
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("changed");
+    const res = await undo.undo();
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("user file\n");
+    expect(res?.note).toContain("also restored (changed by commands or outside Luna): c.txt");
+  });
+
+  test("the journal is told about each turn, write and command", async () => {
+    const { undo, calls } = fakeUndo(false);
+    const fake = new FakeProvider([
+      assistantMessage([
+        {
+          type: "tool_call",
+          id: "c1",
+          name: "write_file",
+          args: { file_path: "sub/../n.txt", content: "x" },
+          extra: {},
+        },
+        { type: "tool_call", id: "c2", name: "execute", args: { command: "true" }, extra: {} },
+        { type: "tool_call", id: "c3", name: "read_file", args: { file_path: "a.txt" }, extra: {} },
+      ]),
+      FakeProvider.text("done"),
+    ]);
+    const events = await turn(agent(fake, { approver: approveAll, undo }), "go");
+    const turnId = (events[0] as { turn_id: string }).turn_id;
+    expect(calls).toEqual([
+      `begin ${turnId}`,
+      `write ${turnId} n.txt`,
+      `command ${turnId}`,
+      `end ${turnId}`,
+    ]);
+  });
+
+  test("a failing journal warns and never fails the turn", async () => {
+    const { undo, calls } = fakeUndo(true);
+    const fake = new FakeProvider([
+      assistantMessage([
+        {
+          type: "tool_call",
+          id: "c1",
+          name: "write_file",
+          args: { file_path: "n.txt", content: "x" },
+          extra: {},
+        },
+        { type: "tool_call", id: "c2", name: "execute", args: { command: "true" }, extra: {} },
+      ]),
+      FakeProvider.text("done"),
+    ]);
+    const events = await turn(agent(fake, { approver: approveAll, undo }), "go");
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(readFileSync(join(dir, "n.txt"), "utf8")).toBe("x");
+    expect(resultText("c2").isError).toBe(false);
+    const warns = notices(events, "warn");
+    expect(warns).toHaveLength(4);
+    for (const what of ["begin", "write", "command", "end"]) {
+      expect(warns.some((w) => w.includes(`(${what} broke)`))).toBe(true);
+    }
+    // заметка о конце хода приходит до последнего события
+    expect(events.at(-2)).toMatchObject({ event: "notice", level: "warn" });
+    expect(calls.filter((c) => c.startsWith("end"))).toHaveLength(1);
+  });
+
+  test("a closed generator still ends the journal turn, after the tools stop", async () => {
+    const { undo, calls } = fakeUndo(false);
+    const fake = new FakeProvider([
+      FakeProvider.call("execute", { command: "sleep 2" }, "c1"),
+      FakeProvider.text("again"),
+    ]);
+    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }), undo });
+    for await (const e of a.run(sid, { text: "slow" })) if (e.event === "tool_started") break;
+    expect(calls.map((c) => c.split(" ")[0])).toEqual(["begin", "command", "end"]);
+    expect(
+      log
+        .records(sid)
+        .map((r) => r.type)
+        .slice(-2),
+    ).toEqual(["tool_results", "cancelled"]);
+  });
+
+  test("a cancelled turn ends the journal turn once", async () => {
+    const { undo, calls } = fakeUndo(false);
+    const ac = new AbortController();
+    ac.abort();
+    const events = await turn(agent(new FakeProvider([]), { undo }), "x", ac.signal);
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(calls.map((c) => c.split(" ")[0])).toEqual(["begin", "end"]);
   });
 });
 
