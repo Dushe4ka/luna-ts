@@ -18,8 +18,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { LunaError } from "./errors.ts";
 import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
+import { runGit } from "./platform/git.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
-import { runArgv } from "./platform/process.ts";
 import { splitlines } from "./policy/pystr.ts";
 
 /** Состояние Luna, которое никогда не входит в снимок (worktree субагентов — тоже в .luna). */
@@ -30,7 +30,6 @@ const EXCLUDES = [":(exclude).luna/undo", ":(exclude).luna/worktrees"];
  * `true`) превратил бы LF в CRLF при восстановлении, а `core.safecrlf` мог бы сорвать снимок.
  * `.gitattributes` репозитория по-прежнему действует.
  */
-const EXACT_BYTES = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"];
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_ADD_TIMEOUT_MS = 60_000;
@@ -115,13 +114,13 @@ const sortedPy = (items: Iterable<string>) => [...items].sort(comparePy);
 async function git(
   root: string,
   args: readonly string[],
-  opts: { env?: Record<string, string | undefined>; raw?: boolean } = {},
+  opts: { env?: Record<string, string>; raw?: boolean } = {},
 ): Promise<string | null> {
   try {
-    const r = await runArgv(["git", ...EXACT_BYTES, ...args], {
+    const r = await runGit(args, {
       cwd: root as AbsPath,
       timeoutMs: GIT_TIMEOUT_MS,
-      env: opts.env,
+      ...(opts.env ? { env: opts.env } : {}),
       stderr: "discard",
       maxOutput: GIT_MAX_OUTPUT,
     });
@@ -632,25 +631,15 @@ export class UndoJournal {
   protected async snapshotTree(): Promise<string | null> {
     const tmp = mkdtempSync(join(tmpdir(), "luna-undo-index-"));
     try {
-      const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index") };
+      const env = { GIT_INDEX_FILE: join(tmp, "index") };
       // `git add` выходит с 1 и предупреждением «ignored paths», когда `.luna` в
       // .gitignore, хотя временный индекс собран верно; 128 — настоящий сбой, и пустое
       // дерево из него недопустимо (undo удалил бы все файлы). `add.ignoreErrors`
       // выключен, чтобы код 1 не прятал настоящую ошибку индексации.
       let code: number | null;
       try {
-        const r = await runArgv(
-          [
-            "git",
-            ...EXACT_BYTES,
-            "-c",
-            "add.ignoreErrors=false",
-            "add",
-            "-A",
-            "--",
-            ".",
-            ...EXCLUDES,
-          ],
+        const r = await runGit(
+          ["-c", "add.ignoreErrors=false", "add", "-A", "--", ".", ...EXCLUDES],
           {
             cwd: this.root,
             timeoutMs: GIT_ADD_TIMEOUT_MS,

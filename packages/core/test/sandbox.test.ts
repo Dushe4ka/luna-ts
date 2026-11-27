@@ -225,6 +225,35 @@ describe("DockerSandbox", () => {
     await expect(box.start()).rejects.toThrow("docker run failed: no daemon");
   });
 
+  test.skipIf(!POSIX)("docker run without a container id is a LunaError", async () => {
+    const script = join(dir, "docker");
+    writeFileSync(script, "#!/bin/sh\nexit 0\n");
+    chmodSync(script, 0o755);
+    const box = new DockerSandbox(dir, { docker: script });
+    await expect(box.start()).rejects.toThrow("docker run printed no container id");
+    expect(box.containerId).toBeNull();
+  });
+
+  test.skipIf(!POSIX)("a passthrough name in the explicit env is forwarded by name", async () => {
+    const restore = setEnv({ GITHUB_TOKEN: "ghp-host-token" });
+    try {
+      const { script, log } = fakeDocker();
+      const box = new DockerSandbox(dir, { docker: script, envPassthrough: ["GITHUB_TOKEN"] });
+      await box.run("true", {
+        cwd: dir,
+        timeoutMs: 10_000,
+        env: { GITHUB_TOKEN: "ghp-explicit-token", A: "1" },
+      });
+      const execLine = logLines(log)[1] ?? "";
+      expect(execLine).toContain("-e GITHUB_TOKEN ");
+      expect(execLine).not.toContain("ghp-explicit-token");
+      expect(execLine).not.toContain("ghp-host-token");
+      expect(execLine).toContain("-e A=1");
+    } finally {
+      restore();
+    }
+  });
+
   test("invalid network is a LunaError", () => {
     expect(() => new DockerSandbox(dir, { network: "host" as "none" })).toThrow(LunaError);
   });

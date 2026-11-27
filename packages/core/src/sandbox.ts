@@ -2,53 +2,10 @@
 
 import { isAbsolute, relative, sep } from "node:path";
 import { LunaError } from "./errors.ts";
+import { scrubEnv } from "./platform/env.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunResult, runArgv, runCommand, ShellNotFound } from "./platform/process.ts";
-import { fnmatchcase } from "./policy/fnmatch.ts";
 import { pyRepr, splitlines, strip } from "./policy/pystr.ts";
-
-/**
- * Имена переменных, которые команды `execute` по умолчанию не получают. Команда модели может
- * напечатать своё окружение (`env`), а вывод уходит в транскрипт, журнал и провайдеру — поэтому
- * ключи, токены и секреты отбрасываются. Шаблоны — `fnmatch`, сравниваются с учётом регистра
- * с именем в верхнем регистре. Пропустить конкретную переменную — `envPassthrough` песочницы.
- */
-export const SECRET_ENV_PATTERNS: readonly string[] = Object.freeze([
-  "*_API_KEY",
-  "*_TOKEN",
-  "*_SECRET",
-  "*_SECRET_*",
-  "*_PASSWORD",
-  "*_CREDENTIALS",
-  "GIGACHAT_*",
-  "LUNA_SERVER_TOKEN",
-]);
-
-/** `name` подходит под один из секретных шаблонов. */
-export function isSecretEnv(
-  name: string,
-  patterns: Iterable<string> = SECRET_ENV_PATTERNS,
-): boolean {
-  // Python `str.upper()`: для имён переменных окружения хватает `toUpperCase`
-  const upper = name.toUpperCase();
-  for (const p of patterns) if (fnmatchcase(upper, p)) return true;
-  return false;
-}
-
-/** Копия `env` без секретных переменных, кроме имён из `passthrough`. */
-export function scrubEnv(
-  env: Record<string, string | undefined>,
-  opts: { passthrough?: Iterable<string>; patterns?: Iterable<string> } = {},
-): Record<string, string> {
-  const keep = new Set(opts.passthrough ?? []);
-  const patterns = [...(opts.patterns ?? SECRET_ENV_PATTERNS)];
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (v === undefined) continue;
-    if (keep.has(k) || !isSecretEnv(k, patterns)) out[k] = v;
-  }
-  return out;
-}
 
 /** Итог одной команды; вывод — stdout и stderr вместе, уже обрезанный по `maxOutput`. */
 export interface SandboxResult {
@@ -94,7 +51,7 @@ export interface LocalSandboxOptions {
 
 /**
  * Команды на этой машине, в своей группе процессов (убивается целиком по таймауту и отмене).
- * Окружение — окружение процесса без секретов ({@link SECRET_ENV_PATTERNS}); имена из
+ * Окружение — окружение процесса без секретов (`SECRET_ENV_PATTERNS`); имена из
  * `envPassthrough` сохраняются.
  */
 export class LocalSandbox implements Sandbox {
@@ -147,7 +104,7 @@ export interface DockerSandboxOptions {
 /**
  * Один контейнер на сессию; проект смонтирован в `/workspace`.
  *
- * Контейнер не видит окружение этой машины. Секретные переменные ({@link SECRET_ENV_PATTERNS})
+ * Контейнер не видит окружение этой машины. Секретные переменные (`SECRET_ENV_PATTERNS`)
  * выбрасываются из явного `env`; переменные из `envPassthrough` передаются по имени
  * (`docker exec -e NAME`), так что их значения никогда не попадают в argv.
  */
@@ -205,16 +162,26 @@ export class DockerSandbox implements Sandbox {
     ];
     const r = await this.cli(argv, DOCKER_START_TIMEOUT_MS, DOCKER_CONTROL_OUTPUT);
     if (r.exitCode !== 0) throw new LunaError(`docker run failed: ${strip(r.output)}`);
-    this.containerId = splitlines(strip(r.output)).at(-1) ?? "";
+    const id = splitlines(strip(r.output)).at(-1);
+    if (!id) throw new LunaError("docker run printed no container id");
+    this.containerId = id;
   }
 
   async run(command: string, opts: SandboxRunOptions): Promise<SandboxResult> {
     await this.start();
-    const explicit = scrubEnv(opts.env ?? {}, { passthrough: this.envPassthrough });
-    const envArgs = Object.entries(explicit).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+    // имена из envPassthrough всегда идут по имени (`-e NAME`): значение — из окружения
+    // docker CLI (явное `env` важнее хостового), в argv его нет
+    const given = opts.env ?? {};
+    const forwarded: Record<string, string> = {};
     for (const name of this.envPassthrough) {
-      if (!(name in explicit) && process.env[name] !== undefined) envArgs.push("-e", name);
+      const value = Object.hasOwn(given, name) ? given[name] : process.env[name];
+      if (value !== undefined) forwarded[name] = value;
     }
+    const explicit = Object.fromEntries(
+      Object.entries(scrubEnv(given)).filter(([k]) => !Object.hasOwn(forwarded, k)),
+    );
+    const envArgs = Object.entries(explicit).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+    for (const name of Object.keys(forwarded)) envArgs.push("-e", name);
     const argv = [
       this.docker,
       "exec",
@@ -226,7 +193,7 @@ export class DockerSandbox implements Sandbox {
       "-lc",
       command,
     ];
-    return toResult(await this.cli(argv, opts.timeoutMs, this.maxOutput, opts.signal));
+    return toResult(await this.cli(argv, opts.timeoutMs, this.maxOutput, opts.signal, forwarded));
   }
 
   /** Удалить контейнер. */
@@ -263,12 +230,13 @@ export class DockerSandbox implements Sandbox {
     timeoutMs: number,
     maxOutput: number,
     signal?: AbortSignal,
+    forwarded: Record<string, string> = {},
   ): Promise<RunResult> {
     return runArgv(argv, {
       cwd: this.root,
       timeoutMs,
       signal,
-      env: scrubEnv(process.env, { passthrough: this.envPassthrough }),
+      env: { ...scrubEnv(process.env, { passthrough: this.envPassthrough }), ...forwarded },
       maxOutput,
     });
   }
