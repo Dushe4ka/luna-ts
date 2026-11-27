@@ -96,7 +96,8 @@ describe("Rules match Python", async () => {
     }
     if (bad.length) console.error(`${bad.length} mismatches`, JSON.stringify(bad.slice(0, 10)));
     expect(bad.slice(0, 3)).toEqual([]);
-  });
+    // ~2.5 с локально, до ~9 с на раннерах CI — 5 с по умолчанию мало
+  }, 60_000);
 });
 
 describe("Python string helpers", () => {

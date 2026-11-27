@@ -100,7 +100,9 @@ describe("Workspace.resolve", () => {
     ] as const) {
       expect<string>(ws.rel(ws.resolve(raw))).toBe(rel);
     }
-    for (const raw of ["~/../x", "/usr/x", "~/usr/x"]) {
+    // `/usr` существует только на POSIX; на Windows `/usr/x` законно уходит в проект,
+    // как `/nosuchdir/x` выше
+    for (const raw of posix ? ["~/../x", "/usr/x", "~/usr/x"] : ["~/../x"]) {
       expect(kindOf(() => ws.resolve(raw))).toBe("outside_workspace");
     }
   });
