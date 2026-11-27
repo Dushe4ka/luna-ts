@@ -49,6 +49,11 @@ describe("Workspace.resolve", () => {
     expect(kindOf(() => ws.resolve("a\0b"))).toBe("invalid_path");
   });
 
+  test("a path longer than 4096 code units is an invalid path", () => {
+    expect(kindOf(() => ws.resolve("a".repeat(4097)))).toBe("invalid_path");
+    expect(kindOf(() => ws.resolve("a".repeat(4096)))).toBe("none");
+  });
+
   test.if(posix)("a real host path is outside", () => {
     expect(kindOf(() => ws.resolve("/etc/passwd"))).toBe("outside_workspace");
   });

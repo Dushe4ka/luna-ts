@@ -9,6 +9,11 @@ const DRIVE_LETTER = /^[A-Za-z]:[\\/]/;
 const UNC = /^\\\\/;
 /** Корневая форма без диска — «виртуальный корень» агента. */
 const ROOT_FORMS: ReadonlySet<string> = new Set(["", ".", "/"]);
+/**
+ * Длиннее путь не открыть ни на одной ОС (PATH_MAX Linux — 4096), а разбор такого пути
+ * квадратичен: `"a/".repeat(100_000)` занимал секунды на каждый вызов.
+ */
+const MAX_PATH_LENGTH = 4096;
 
 /** `\` — разделитель на любой ОС: все методы читают путь агента одинаково. */
 const slashes = (path: string) => path.replaceAll("\\", "/");
@@ -45,6 +50,12 @@ export class Workspace {
     if (raw.includes("\0")) {
       throw new ToolError(
         `invalid path: ${JSON.stringify(raw)} (embedded null byte)`,
+        "invalid_path",
+      );
+    }
+    if (raw.length > MAX_PATH_LENGTH) {
+      throw new ToolError(
+        `invalid path: ${JSON.stringify(raw)} (File name too long)`,
         "invalid_path",
       );
     }

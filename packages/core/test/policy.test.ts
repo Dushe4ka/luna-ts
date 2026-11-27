@@ -296,6 +296,16 @@ describe("Policy verdicts", () => {
     policy.after("write_file", { file_path: "a\u0000b" }, false); // и без исключения
   });
 
+  test("a path too long for any OS is denied quickly", () => {
+    const policy = new Policy({ rules: rules({}), workspace: new Workspace(dir), yolo: true });
+    const huge = "a/".repeat(100_000);
+    const started = performance.now();
+    const verdict = policy.check(readFile, { file_path: huge });
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(verdict.action).toBe("deny");
+    expect(message(verdict)).toBe(`invalid path: '${huge}'`);
+  });
+
   test("path outside the workspace is matched in its raw relative form", () => {
     const p = new Policy({
       rules: rules({ deny: ["read_file:../secret"] }),
