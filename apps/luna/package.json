@@ -3,9 +3,6 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "bin": {
-    "luna": "./src/cli.ts"
-  },
   "dependencies": {
     "@decimalturn/toml-patch": "3.3.2",
     "@luna/core": "workspace:*",

@@ -14,9 +14,6 @@
     "apps/luna": {
       "name": "luna",
       "version": "0.0.1",
-      "bin": {
-        "luna": "./src/cli.ts",
-      },
       "dependencies": {
         "@decimalturn/toml-patch": "3.3.2",
         "@luna/core": "workspace:*",
