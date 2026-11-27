@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,12 +19,14 @@ import {
   type ModelRequest,
   ProjectIndex,
   type Provider,
+  runArgv,
   toAbsPath,
 } from "@luna/core";
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
 
+const HAS_GIT = Bun.which("git") !== null;
 let dir: string;
 let stdout: string[];
 let stderr: string[];
@@ -377,20 +380,24 @@ describe("folder trust", () => {
     expect(made).toBe(0);
   });
 
-  test("a symlinked cwd asks about the real folder and trusts it", async () => {
-    const link = join(dir, "ссылка");
-    symlinkSync(work, link);
-    deps.cwd = link;
-    deps.isTty = true;
-    deps.ask = answer("y");
-    expect(await main(["run", "hi"], deps)).toBe(0);
-    expect(asked[0]).toContain(`папке ${toAbsPath(work)}?`);
-    expect(asked[0]).not.toContain("ссылка");
-    expect(trusted(work)).toBe(true);
-    deps.cwd = work;
-    deps.ask = () => Promise.reject(new Error("asked twice"));
-    expect(await main(["run", "hi"], deps)).toBe(0);
-  });
+  // симлинк на Windows требует прав администратора или режима разработчика
+  test.if(process.platform !== "win32")(
+    "a symlinked cwd asks about the real folder and trusts it",
+    async () => {
+      const link = join(dir, "ссылка");
+      symlinkSync(work, link);
+      deps.cwd = link;
+      deps.isTty = true;
+      deps.ask = answer("y");
+      expect(await main(["run", "hi"], deps)).toBe(0);
+      expect(asked[0]).toContain(`папке ${toAbsPath(work)}?`);
+      expect(asked[0]).not.toContain("ссылка");
+      expect(trusted(work)).toBe(true);
+      deps.cwd = work;
+      deps.ask = () => Promise.reject(new Error("asked twice"));
+      expect(await main(["run", "hi"], deps)).toBe(0);
+    },
+  );
 
   test("a usage error is reported before the trust question", async () => {
     deps.isTty = true;
@@ -486,5 +493,73 @@ describe("permission rules and --yes", () => {
     expect(sessions.length).toBe(1);
     const journal = readFileSync(join(dir, ".luna", "undo", sessions[0] as string, "journal.json"));
     expect(journal.toString()).toContain("ok.txt");
+  });
+
+  test("each run prunes undo journals beyond the last 20 sessions", async () => {
+    const undoDir = join(dir, ".luna", "undo");
+    let first = "";
+    for (let i = 0; i < 22; i++) {
+      deps.makeProvider = writeBoth;
+      stdout = [];
+      expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+      if (i === 0) {
+        first = readdirSync(undoDir)[0] as string;
+        // старейший журнал — гарантированно первый, даже при одинаковых mtime
+        const hourAgo = Date.now() / 1000 - 3600;
+        utimesSync(join(undoDir, first, "journal.json"), hourAgo, hourAgo);
+      }
+    }
+    const left = readdirSync(undoDir);
+    // 20 прежних сессий + текущая, её gc не трогает
+    expect(left.length).toBe(21);
+    expect(left).not.toContain(first);
+  });
+
+  test.skipIf(!HAS_GIT)("in git mode a pruned session loses its shadow ref", async () => {
+    // git журнала (внутри main) и git теста не видят глобальный конфиг пользователя
+    writeFileSync(join(dir, "gitconfig"), "");
+    const isolated: Record<string, string> = {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: join(dir, "gitconfig"),
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    };
+    const saved = Object.keys(isolated).map((k) => [k, process.env[k]] as const);
+    Object.assign(process.env, isolated);
+    try {
+      const git = async (...args: string[]) => {
+        const r = await runArgv(["git", ...args], { cwd: toAbsPath(dir), timeoutMs: 30_000 });
+        if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
+        return r.output;
+      };
+      await git("init", "-q");
+      await git("add", "README.md");
+      await git("commit", "-qm", "init");
+      const undoDir = join(dir, ".luna", "undo");
+      const refs = async () =>
+        (await git("for-each-ref", "--format=%(refname)", "refs/luna/undo/"))
+          .split("\n")
+          .filter(Boolean);
+      deps.makeProvider = writeBoth;
+      expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+      const old = readdirSync(undoDir)[0] as string;
+      expect(await refs()).toEqual([`refs/luna/undo/${old}`]);
+      // старше 7 дней — удаляется при следующем запуске
+      const weekAgo = Date.now() / 1000 - 8 * 86400;
+      utimesSync(join(undoDir, old, "journal.json"), weekAgo, weekAgo);
+      deps.makeProvider = writeBoth;
+      expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+      const left = readdirSync(undoDir);
+      expect(left).toHaveLength(1);
+      expect(left).not.toContain(old);
+      expect(await refs()).toEqual([`refs/luna/undo/${left[0]}`]);
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

@@ -8,6 +8,7 @@ import {
   builtinTools,
   cost,
   EventLog,
+  gcUndo,
   lookup,
   Policy,
   ProjectIndex,
@@ -137,6 +138,12 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const workspace = new Workspace(deps.cwd);
   const log = new EventLog(dbPath);
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
+  try {
+    // как Python `_run_core`: старые журналы (7 дней / 20 сессий) убираются перед запуском
+    await gcUndo(workspace.root, { keep: sessionId });
+  } catch {
+    // best effort: неудачная уборка не мешает работе
+  }
   let undo: UndoJournal;
   try {
     undo = await UndoJournal.open(workspace.root, sessionId);
