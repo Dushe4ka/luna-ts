@@ -3,7 +3,16 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolContext } from "@luna/core";
-import { glob, grep, ls, newToolState, readFile, type Tool, Workspace } from "@luna/core";
+import {
+  glob,
+  grep,
+  LocalSandbox,
+  ls,
+  newToolState,
+  readFile,
+  type Tool,
+  Workspace,
+} from "@luna/core";
 
 let dir: string;
 let ctx: ToolContext;
@@ -27,6 +36,8 @@ beforeEach(() => {
     sessionId: "s",
     callId: "c",
     state: newToolState(),
+    sandbox: new LocalSandbox(),
+    emit: () => {},
   };
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));

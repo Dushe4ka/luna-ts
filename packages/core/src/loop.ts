@@ -24,6 +24,7 @@ import { splitCommand } from "./policy/shellsplit.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
 import { readableError } from "./providers/retry.ts";
 import type { ModelRequest, Provider, StopReason } from "./providers/types.ts";
+import { LocalSandbox, type Sandbox } from "./sandbox.ts";
 import { buildContext, cancelledResult } from "./store/context.ts";
 import type { EventLog } from "./store/eventlog.ts";
 import {
@@ -67,6 +68,8 @@ export interface AgentOptions {
   /** Журнал /undo: снимок на каждый ход. */
   undo?: UndoJournal;
   maxSteps?: number;
+  /** Где идут команды `execute`; по умолчанию `LocalSandbox` без секретов в окружении. */
+  sandbox?: Sandbox;
 }
 
 export interface TurnInput {
@@ -139,10 +142,12 @@ export class Agent {
   private readonly states = new Map<string, ToolState>();
   private readonly locks = new PathLocks();
   private readonly maxSteps: number;
+  readonly sandbox: Sandbox;
 
   constructor(private readonly opts: AgentOptions) {
     this.tools = new Map(opts.tools.map((t) => [t.name, t]));
     this.maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
+    this.sandbox = opts.sandbox ?? new LocalSandbox();
   }
 
   /**
@@ -381,7 +386,15 @@ export class Agent {
           // как Python `_invoke`: сбой журнала /undo — ошибка этого вызова, инструмент не идёт
           await this.noteJournal(turnId, tool, args);
           output = await tool.invoke(
-            { workspace: this.opts.workspace, signal, sessionId, callId: call.id, state },
+            {
+              workspace: this.opts.workspace,
+              signal,
+              sessionId,
+              callId: call.id,
+              state,
+              sandbox: this.sandbox,
+              emit: (event) => channel.push(event),
+            },
             args,
           );
         } catch (err) {

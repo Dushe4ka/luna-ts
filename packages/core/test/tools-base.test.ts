@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import type { ToolContext } from "@luna/core";
-import { argsPreview, defineTool, newToolState, ok, ToolError, Workspace } from "@luna/core";
+import {
+  argsPreview,
+  defineTool,
+  LocalSandbox,
+  newToolState,
+  ok,
+  ToolError,
+  Workspace,
+} from "@luna/core";
 import { z } from "zod";
 
 const ctx = (signal = new AbortController().signal): ToolContext => ({
@@ -10,6 +18,8 @@ const ctx = (signal = new AbortController().signal): ToolContext => ({
   sessionId: "s",
   callId: "c",
   state: newToolState(),
+  sandbox: new LocalSandbox(),
+  emit: () => {},
 });
 
 const echo = defineTool({

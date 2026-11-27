@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { runCommand } from "../platform/process.ts";
 import { defineTool } from "./base.ts";
 
 export const DEFAULT_EXEC_TIMEOUT_S = 120;
@@ -19,9 +18,9 @@ export const execute = defineTool({
   }),
   mutating: true,
   describe: (a) => `$ ${a.command}`,
-  async run({ command, timeout }, { workspace, signal }) {
+  async run({ command, timeout }, { workspace, signal, sandbox }) {
     const seconds = Math.min(timeout, MAX_EXEC_TIMEOUT_S);
-    const result = await runCommand(command, {
+    const result = await sandbox.run(command, {
       cwd: workspace.root,
       timeoutMs: seconds * 1000,
       signal,

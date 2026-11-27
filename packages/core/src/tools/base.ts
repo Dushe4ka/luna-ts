@@ -1,8 +1,9 @@
-import type { ResultPart } from "@luna/protocol";
+import type { ResultPart, TurnEvent } from "@luna/protocol";
 import { z } from "zod";
 import { ToolError } from "../errors.ts";
 import type { RelPath } from "../platform/paths.ts";
 import { splitWords } from "../policy/pystr.ts";
+import type { Sandbox } from "../sandbox.ts";
 import type { Workspace } from "../workspace.ts";
 
 export interface ToolOutput {
@@ -38,6 +39,10 @@ export interface ToolContext {
   sessionId: string;
   callId: string;
   state: ToolState;
+  /** Где идут команды `execute`. */
+  sandbox: Sandbox;
+  /** Событие в поток текущего хода (например, обновление списка задач). */
+  emit: (event: TurnEvent) => void;
 }
 
 export interface ToolSpec {

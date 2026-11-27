@@ -25,6 +25,7 @@ export * from "./providers/retry.ts";
 export * from "./providers/sse.ts";
 export * from "./providers/types.ts";
 export * from "./roles.ts";
+export * from "./sandbox.ts";
 export * from "./store/context.ts";
 export * from "./store/eventlog.ts";
 export * from "./store/projects.ts";

@@ -18,6 +18,8 @@ export interface RunOptions {
   maxOutput?: number | undefined;
   /** `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен. */
   stderr?: "merge" | "discard" | undefined;
+  /** Текст для stdin: пишется целиком, затем stdin закрывается. Нет — stdin закрыт сразу. */
+  input?: string | undefined;
 }
 
 export interface RunResult {
@@ -34,7 +36,7 @@ export class ShellNotFound extends LunaError {
 }
 
 /**
- * Единственное место, где запускаются дочерние процессы: stdin закрыт,
+ * Единственное место, где запускаются дочерние процессы: stdin закрыт (или получает `input`),
  * stdout+stderr собираются вместе (или stderr отбрасывается), вывод декодируется как UTF-8, окно скрыто,
  * на POSIX процесс — лидер своей группы (убивается вместе с потомками).
  */
@@ -45,11 +47,20 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
     const child = spawn(command, args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["ignore", "pipe", opts.stderr === "discard" ? "ignore" : "pipe"],
+      stdio: [
+        opts.input === undefined ? "ignore" : "pipe",
+        "pipe",
+        opts.stderr === "discard" ? "ignore" : "pipe",
+      ],
       detached: !IS_WIN,
       windowsHide: true,
     });
     if (IS_WIN && child.pid !== undefined) winJobs()?.track(child.pid);
+    if (opts.input !== undefined && child.stdin) {
+      // процесс может выйти, не дочитав stdin: EPIPE здесь — не ошибка вызова
+      child.stdin.on("error", () => {});
+      child.stdin.end(opts.input);
+    }
     const chunks: Buffer[] = [];
     child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
     child.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -103,9 +114,16 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
   });
 }
 
-/** Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout. */
-export function runCommand(command: string, opts: RunOptions): Promise<RunResult> {
-  return runArgv([...defaultShell(), `exec 2>&1\n${command}`], opts);
+/**
+ * Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout.
+ * `shell` — префикс argv оболочки (по умолчанию `findShell()`); бросает `ShellNotFound`.
+ */
+export function runCommand(
+  command: string,
+  opts: RunOptions,
+  shell: () => readonly string[] = defaultShell,
+): Promise<RunResult> {
+  return runArgv([...shell(), `exec 2>&1\n${command}`], opts);
 }
 
 export function killTree(pid: number): void {

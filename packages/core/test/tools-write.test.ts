@@ -14,6 +14,7 @@ import {
   deleteTool,
   editFile,
   execute,
+  LocalSandbox,
   newToolState,
   type RelPath,
   readFile,
@@ -39,6 +40,8 @@ beforeEach(() => {
     sessionId: "s",
     callId: "c",
     state: newToolState(),
+    sandbox: new LocalSandbox(),
+    emit: () => {},
   };
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
@@ -225,6 +228,32 @@ describe("execute", () => {
     );
     const out = await run(execute, { command: "sleep 10", timeout: 1 });
     expect(out.text).toContain("timed out after 1s");
+  });
+
+  test("secret variables do not reach the command", async () => {
+    const saved = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "sk-test";
+    try {
+      const out = await run(execute, { command: "env" });
+      expect(out.text).toEndWith("[exit code 0]");
+      expect(out.text).not.toContain("sk-test");
+      expect(out.text).not.toContain("OPENAI_API_KEY");
+    } finally {
+      if (saved === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = saved;
+    }
+  });
+
+  test("pass_env lets a named secret through", async () => {
+    const saved = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "sk-test";
+    try {
+      ctx = { ...ctx, sandbox: new LocalSandbox({ envPassthrough: ["OPENAI_API_KEY"] }) };
+      expect((await run(execute, { command: "env" })).text).toContain("OPENAI_API_KEY=sk-test");
+    } finally {
+      if (saved === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = saved;
+    }
   });
 
   test("describe shows the command", () => {

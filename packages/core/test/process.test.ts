@@ -104,6 +104,14 @@ describe("runArgv truncation", () => {
   });
 });
 
+describe("runArgv input", () => {
+  test("input reaches stdin and closes it", async () => {
+    const r = await runCommand("cat", { cwd, timeoutMs: 10_000, input: "через stdin\n" });
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toBe("через stdin\n");
+  });
+});
+
 describe("capOutput", () => {
   test("keeps head and tail", () => {
     const out = capOutput("a".repeat(50) + "b".repeat(50), 20);
