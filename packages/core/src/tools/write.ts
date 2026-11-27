@@ -6,8 +6,9 @@ import {
   stat,
   writeFile as writeBytes,
 } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, relative, sep } from "node:path";
 import { z } from "zod";
+import type { RelPath } from "../platform/paths.ts";
 import { defineTool, fail, ok } from "./base.ts";
 import { splitLines } from "./files.ts";
 
@@ -127,7 +128,8 @@ export const deleteTool = defineTool({
     // resolveEntry: симлинк удаляется сам, а не каталог, на который он указывает
     const target = workspace.resolveEntry(file_path);
     if (target === workspace.root) return fail("refusing to delete the project root");
-    const rel = workspace.rel(target);
+    // свой путь записи, а не цели: `workspace.rel` прошёл бы по симлинку
+    const rel = (relative(workspace.root, target).split(sep).join("/") || ".") as RelPath;
     const info = await lstat(target).catch(() => null);
     if (!info) return fail(`not found: ${rel}`);
     await rm(target, { recursive: info.isDirectory() && !info.isSymbolicLink(), force: true });

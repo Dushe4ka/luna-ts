@@ -1,0 +1,193 @@
+/**
+ * Строковые операции Python, от которых зависит паритет политики (`str.strip()`,
+ * `str.split()`, `str.lower()`, `str.casefold()`, `repr`).
+ *
+ * Классы символов берутся из сгенерированного `unicode-py.ts`: встроенные `\s`,
+ * `toLowerCase()` и т. п. в JS следуют другой версии Unicode и другим определениям.
+ */
+
+import { PY_CASEFOLD, PY_SPACE, PY_UNASSIGNED } from "./unicode-py.ts";
+
+// таблица по кодовым единицам: все пробельные Python — в BMP, суррогаты пробелами не бывают
+const SPACE_CODE = (() => {
+  const re = new RegExp(`^[${PY_SPACE}]$`, "u");
+  const table = new Uint8Array(0x10000);
+  for (let c = 0; c < 0x10000; c++) {
+    if (c < 0xd800 || c > 0xdfff) table[c] = re.test(String.fromCharCode(c)) ? 1 : 0;
+  }
+  return table;
+})();
+
+/** Python `str.isspace()` для одного символа (все пробельные Python — в BMP). */
+export const isSpace = (ch: string): boolean => SPACE_CODE[ch.charCodeAt(0)] === 1;
+
+/**
+ * Python `str.strip()` без аргументов. Двумя индексами, а не `^\s+|\s+$`: такое выражение
+ * пробует `\s+$` с каждой позиции серии пробелов — квадратично. Суррогаты пробелами не
+ * бывают, поэтому проход по кодовым единицам совпадает с проходом по кодовым точкам.
+ */
+export function strip(s: string): string {
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi && isSpace(s[lo] as string)) lo++;
+  while (hi > lo && isSpace(s[hi - 1] as string)) hi--;
+  return lo === 0 && hi === s.length ? s : s.slice(lo, hi);
+}
+
+/** Python `str.split()` без аргументов (одним проходом: регулярка на длинной строке медленна). */
+export function splitWords(s: string): string[] {
+  const out: string[] = [];
+  let start = -1;
+  for (let k = 0; k < s.length; k++) {
+    if (SPACE_CODE[s.charCodeAt(k)]) {
+      if (start >= 0) out.push(s.slice(start, k));
+      start = -1;
+    } else if (start < 0) {
+      start = k;
+    }
+  }
+  if (start >= 0) out.push(s.slice(start));
+  return out;
+}
+
+const UNASSIGNED_RUNS = new RegExp(`([${PY_UNASSIGNED}]+)`, "u");
+
+/**
+ * Python `str.lower()`. Отличие от `toLowerCase()` — только символы, которых нет в Unicode
+ * Python (15.0), но у которых в Unicode движка есть строчная пара (55 кодовых точек в
+ * Unicode 16): Python их не меняет. Отрезки между ними переводятся по отдельности.
+ */
+export function pyLower(s: string): string {
+  return s
+    .split(UNASSIGNED_RUNS)
+    .map((part, k) => (k % 2 ? part : part.toLowerCase()))
+    .join("");
+}
+
+let foldTable: Map<string, string> | null = null;
+
+function casefoldTable(): Map<string, string> {
+  if (!foldTable) {
+    foldTable = new Map();
+    for (const entry of PY_CASEFOLD.split(",")) {
+      const source = String.fromCodePoint(entry.codePointAt(0) as number);
+      foldTable.set(source, entry.slice(source.length));
+    }
+  }
+  return foldTable;
+}
+
+/**
+ * Python `str.casefold()`: полная свёртка регистра по кодовым точкам, без контекста
+ * (в отличие от `lower()`, `Σ` всегда даёт `σ`). Таблица — из Unicode Python.
+ */
+export function pyCasefold(s: string): string {
+  const table = casefoldTable();
+  let out = "";
+  for (const ch of s) out += table.get(ch) ?? ch;
+  return out;
+}
+
+const NOT_PRINTABLE = new RegExp(`^[\\p{C}\\p{Z}${PY_UNASSIGNED}]$`, "u");
+
+const hex = (code: number, width: number): string => code.toString(16).padStart(width, "0");
+
+/** Python `repr(str)`: кавычки, экранирование и `str.isprintable()`. */
+export function pyRepr(s: string): string {
+  const quote = s.includes("'") && !s.includes('"') ? '"' : "'";
+  let out = quote;
+  for (const ch of s) {
+    const code = ch.codePointAt(0) as number;
+    if (ch === quote || ch === "\\") out += `\\${ch}`;
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (code < 0x20 || code === 0x7f) out += `\\x${hex(code, 2)}`;
+    else if (code < 0x7f || ch === " " || !NOT_PRINTABLE.test(ch)) out += ch;
+    else if (code <= 0xff) out += `\\x${hex(code, 2)}`;
+    else if (code <= 0xffff) out += `\\u${hex(code, 4)}`;
+    else out += `\\U${hex(code, 8)}`;
+  }
+  return out + quote;
+}
+
+/**
+ * Python `repr(float)`: кратчайшие цифры (как в JS), но экспонента при порядке `< -4` или
+ * `>= 16`, со знаком и минимум двумя цифрами (`1e+21`, `1.5e-07`), а целое — с `.0`.
+ */
+function floatRepr(n: number): string {
+  if (!Number.isFinite(n)) return Number.isNaN(n) ? "nan" : n > 0 ? "inf" : "-inf";
+  const [mantissa, exp] = n.toExponential().split("e") as [string, string];
+  const power = Number(exp);
+  if (power < -4 || power >= 16) {
+    const sign = power < 0 ? "-" : "+";
+    return `${mantissa}e${sign}${String(Math.abs(power)).padStart(2, "0")}`;
+  }
+  const fixed = String(n);
+  return fixed.includes(".") ? fixed : `${fixed}.0`;
+}
+
+/**
+ * Python `str()` для значения из JSON-аргументов (`json.loads`): `None`, `True`, списки и
+ * словари — как их `repr`. JSON-числа JS не различает (`1` и `1.0`): безопасное целое
+ * печатается как Python `int`, остальное — как `float`.
+ */
+export function pyStr(value: unknown): string {
+  return typeof value === "string" ? value : pyValueRepr(value);
+}
+
+function pyValueRepr(value: unknown): string {
+  if (typeof value === "string") return pyRepr(value);
+  if (value === null || value === undefined) return "None";
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) ? String(value) : floatRepr(value);
+  }
+  if (typeof value === "bigint") return String(value);
+  if (Array.isArray(value)) return `[${value.map(pyValueRepr).join(", ")}]`;
+  if (typeof value === "object") {
+    const items = Object.entries(value).map(([k, v]) => `${pyRepr(k)}: ${pyValueRepr(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return String(value);
+}
+
+/** Python `bool(value)` для JSON-значений: ложны `None`, `False`, `0`, `""`, `[]`, `{}`. */
+export function pyTruthy(value: unknown): boolean {
+  if (value === null || value === undefined || value === false || value === 0 || value === "") {
+    return false;
+  }
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  return true;
+}
+
+/** Разделители строк Python `str.splitlines()` (кроме пары `\r\n`). */
+const LINE_BREAKS = new Set([
+  "\n",
+  "\r",
+  "\v",
+  "\f",
+  "\x1c",
+  "\x1d",
+  "\x1e",
+  "\x85",
+  "\u2028",
+  "\u2029",
+]);
+
+/** Python `str.splitlines()` (без концов строк). */
+export function splitlines(text: string): string[] {
+  const lines: string[] = [];
+  let start = 0;
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k] ?? "";
+    if (!LINE_BREAKS.has(ch)) continue;
+    lines.push(text.slice(start, k));
+    if (ch === "\r" && text[k + 1] === "\n") k++;
+    start = k + 1;
+  }
+  if (start < text.length) lines.push(text.slice(start));
+  return lines;
+}

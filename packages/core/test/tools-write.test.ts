@@ -15,6 +15,7 @@ import {
   editFile,
   execute,
   newToolState,
+  type RelPath,
   readFile,
   type Tool,
   type ToolContext,
@@ -184,6 +185,22 @@ describe("delete", () => {
       await run(deleteTool, { file_path: "link" });
       expect(existsSync(join(dir, "link"))).toBe(false);
       expect(existsSync(join(dir, "real", "k.txt"))).toBe(true);
+    },
+  );
+
+  test.if(process.platform !== "win32")(
+    "a file symlink is reported and forgotten by its own name",
+    async () => {
+      writeFileSync(join(dir, "a.txt"), "keep");
+      symlinkSync("a.txt", join(dir, "link"));
+      await run(readFile, { file_path: "a.txt" });
+      ctx.state.seen.add("link" as RelPath);
+      const out = await run(deleteTool, { file_path: "link" });
+      expect(out.text).toBe("deleted link");
+      expect(existsSync(join(dir, "link"))).toBe(false);
+      expect(read("a.txt")).toBe("keep");
+      expect(ctx.state.seen.has("a.txt" as RelPath)).toBe(true);
+      expect(ctx.state.seen.has("link" as RelPath)).toBe(false);
     },
   );
 });

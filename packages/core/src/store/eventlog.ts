@@ -13,7 +13,8 @@ export type RecordType =
   | "tool_results"
   | "turn_done"
   | "turn_error"
-  | "cancelled";
+  | "cancelled"
+  | "approval";
 
 export interface SessionInfo {
   id: string;

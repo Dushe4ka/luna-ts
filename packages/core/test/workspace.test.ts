@@ -49,6 +49,11 @@ describe("Workspace.resolve", () => {
     expect(kindOf(() => ws.resolve("a\0b"))).toBe("invalid_path");
   });
 
+  test("a path longer than 4096 code units is an invalid path", () => {
+    expect(kindOf(() => ws.resolve("a".repeat(4097)))).toBe("invalid_path");
+    expect(kindOf(() => ws.resolve("a".repeat(4096)))).toBe("none");
+  });
+
   test.if(posix)("a real host path is outside", () => {
     expect(kindOf(() => ws.resolve("/etc/passwd"))).toBe("outside_workspace");
   });
@@ -80,6 +85,26 @@ describe("Workspace.resolve", () => {
     symlinkSync(join(dir, "l2"), join(dir, "l1"));
     symlinkSync(join(dir, "l1"), join(dir, "l2"));
     expect(kindOf(() => ws.resolve("l1"))).toBe("invalid_path");
+  });
+
+  test("rooted and home forms map like Python PurePosixPath(raw).parts[1:]", () => {
+    for (const [raw, rel] of [
+      ["~/.env", ".env"],
+      ["~", "."],
+      ["~/src/a.py", "src/a.py"],
+      ["~/./.env", ".env"],
+      ["//src/a.py", "src/a.py"],
+      ["///src/a.py", "src/a.py"],
+      ["/./src/a.py", "src/a.py"],
+      ["/nosuchdir/x", "nosuchdir/x"],
+    ] as const) {
+      expect<string>(ws.rel(ws.resolve(raw))).toBe(rel);
+    }
+    // `/usr` существует только на POSIX; на Windows `/usr/x` законно уходит в проект,
+    // как `/nosuchdir/x` выше
+    for (const raw of posix ? ["~/../x", "/usr/x", "~/usr/x"] : ["~/../x"]) {
+      expect(kindOf(() => ws.resolve(raw))).toBe("outside_workspace");
+    }
   });
 
   test("not-yet-existing file resolves inside", () => {

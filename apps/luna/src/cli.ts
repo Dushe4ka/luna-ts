@@ -1,15 +1,23 @@
 #!/usr/bin/env bun
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
   Agent,
-  approveAll,
+  appendRule,
   builtinTools,
   cost,
   EventLog,
+  gcUndo,
   lookup,
+  Policy,
+  ProjectIndex,
   type Provider,
-  readOnlyOnly,
+  Rules,
+  RulesFileError,
+  rejectAll,
+  toAbsPath,
+  UndoJournal,
   userConfigDir,
   Workspace,
 } from "@luna/core";
@@ -28,7 +36,17 @@ export interface CliDeps {
   cwd: string;
   /** Для тестов: подменяет адаптер после проверки конфига и ключа; `apiKey` всегда `null`. */
   makeProvider?: (name: string, apiKey: string | null) => Provider;
+  /** stdin и stderr — терминал; по умолчанию — у текущего процесса. */
+  isTty?: boolean;
+  /** Задаёт вопрос и читает строку ответа; Ctrl+C и EOF — отказ (reject или пустая строка). */
+  ask?: (question: string) => Promise<string>;
 }
+
+/** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
+export const REFUSED_MESSAGE = "Luna не запущена: папка не отмечена как доверенная.";
+const NOT_TRUSTED_MESSAGE =
+  "luna: this folder is not trusted yet; open it once with `luna` and confirm";
+const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] "prompt"
        luna --version`;
@@ -69,6 +87,10 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`${USAGE}\n`);
     return 2;
   }
+  // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`) не читаются.
+  const configDir = userConfigDir(deps.env);
+  const dbPath = deps.env.LUNA_DB ?? join(configDir, "luna.db");
+  if (!(await ensureTrusted(deps, dbPath))) return 1;
   let config: LunaConfig;
   try {
     config = loadConfig({
@@ -88,6 +110,16 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
   for (const warning of config.warnings) deps.err(`warning: ${warning}\n`);
+  const projectRules = join(deps.cwd, ".luna", "permissions.toml");
+  let rules: Rules;
+  try {
+    rules = Rules.load([join(configDir, "config.toml"), projectRules]);
+  } catch (err) {
+    // fail closed: без deny-правил не работаем
+    if (!(err instanceof RulesFileError)) throw err;
+    deps.err(`error: ${err.message}\n`);
+    return 1;
+  }
   const registry = mergeProviders(config.customProviders);
   let provider: Provider;
   let model: string;
@@ -103,9 +135,23 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
   if (deps.makeProvider) provider = deps.makeProvider(config.provider, null);
-  const configDir = userConfigDir(deps.env);
   const workspace = new Workspace(deps.cwd);
-  const log = new EventLog(deps.env.LUNA_DB ?? join(configDir, "luna.db"));
+  const log = new EventLog(dbPath);
+  const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
+  try {
+    // как Python `_run_core`: старые журналы (7 дней / 20 сессий) убираются перед запуском
+    await gcUndo(workspace.root, { keep: sessionId });
+  } catch {
+    // best effort: неудачная уборка не мешает работе
+  }
+  let undo: UndoJournal;
+  try {
+    undo = await UndoJournal.open(workspace.root, sessionId);
+  } catch (err) {
+    log.close();
+    deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
   const agent = new Agent({
     provider,
     model,
@@ -113,9 +159,18 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     tools: builtinTools(),
     workspace,
     log,
-    authorize: values.yes ? approveAll : readOnlyOnly,
+    policy: new Policy({
+      rules,
+      yolo: config.yolo || values.yes,
+      workspace,
+      persistRule: (rule) => {
+        appendRule(projectRules, rule);
+      },
+    }),
+    // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
+    approver: rejectAll,
+    undo,
   });
-  const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
   const controller = new AbortController();
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
@@ -137,6 +192,71 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (!values.json) deps.err(usageLine(model, total, config));
   if (cancelled) return 130;
   return failed ? 1 : 0;
+}
+
+/**
+ * Пускает ли пользователь Luna в `deps.cwd` (порт `ensure_trusted` Python). Доверенная папка
+ * только отмечается открытой; неизвестная — вопрос в терминале, без терминала — отказ.
+ */
+async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
+  const workdir = toAbsPath(resolve(deps.cwd));
+  const index = new ProjectIndex(dbPath);
+  try {
+    if (index.isTrusted(workdir)) {
+      index.touch(workdir);
+      return true;
+    }
+    const tty = deps.isTty ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
+    if (!tty) {
+      deps.err(`${NOT_TRUSTED_MESSAGE}\n`);
+      return false;
+    }
+    let reply = "";
+    try {
+      reply = await (deps.ask ?? askLine)(
+        `Доверять папке ${workdir}? Luna сможет читать и менять файлы в ней. [y/N] `,
+      );
+    } catch {
+      deps.err("\n"); // Ctrl+C / EOF — «нет»
+    }
+    if (!YES.has(reply.trim().toLowerCase())) {
+      deps.err(`${REFUSED_MESSAGE}\n`);
+      return false;
+    }
+    let why = "";
+    try {
+      index.trust(workdir);
+    } catch (err) {
+      why = ` (${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (why || !index.isTrusted(workdir)) {
+      deps.err(`Не удалось сохранить доверие: база ${dbPath} недоступна.${why}\n`);
+      return false;
+    }
+    return true;
+  } finally {
+    index.close();
+  }
+}
+
+/** Одна строка из stdin с вопросом в stderr; Ctrl+C и EOF — пустой ответ. */
+function askLine(question: string): Promise<string> {
+  return new Promise((done) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let finished = false;
+    const finish = (answer: string) => {
+      if (finished) return;
+      finished = true;
+      rl.close();
+      done(answer);
+    };
+    rl.on("SIGINT", () => {
+      process.stderr.write("\n");
+      finish("");
+    });
+    rl.on("close", () => finish(""));
+    rl.question(question, finish);
+  });
 }
 
 const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));

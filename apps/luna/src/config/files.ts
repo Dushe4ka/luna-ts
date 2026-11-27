@@ -1,10 +1,8 @@
 import {
   closeSync,
-  existsSync,
   fsyncSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -64,106 +62,5 @@ export function writeAtomic(path: string, text: string): void {
   replaceFile(path, text, mode);
 }
 
-/** Сколько пустой lock считается «ещё пишется», прежде чем его заберут. */
-const FOREIGN_GRACE_MS = 300;
-
-const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-
-/** Жив ли процесс-владелец; при неопределённости считаем живым. */
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-function readLock(lockPath: string): string | null {
-  try {
-    return readFileSync(lockPath, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Забирает брошенный lock: переименование в уникальное имя выигрывает ровно один процесс,
- * затем файл удаляется. Если под именем оказался уже чужой (свежий) lock — возвращаем его.
- */
-function takeOver(lockPath: string, observed: string): void {
-  const grave = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
-  try {
-    renameSync(lockPath, grave);
-  } catch {
-    return; // другой процесс успел раньше
-  }
-  if (readLock(grave) !== observed && !existsSync(lockPath)) {
-    try {
-      renameSync(grave, lockPath);
-      return;
-    } catch {
-      // уже занят — просто удаляем
-    }
-  }
-  rmSync(grave, { force: true });
-}
-
-/**
- * Межпроцессная блокировка на файле-маркере (в Bun нет flock). В файле — pid и токен
- * владельца: чужой lock забирается, только если владелец мёртв или lock старше `staleMs`;
- * снимается lock только со своим токеном.
- */
-export function withFileLock<T>(
-  lockPath: string,
-  fn: () => T,
-  opts: { timeoutMs?: number; staleMs?: number; onTimeout?: (lockPath: string) => Error } = {},
-): T {
-  const timeout = opts.timeoutMs ?? 10_000;
-  const stale = opts.staleMs ?? 30_000;
-  const deadline = Date.now() + timeout;
-  const token = `${process.pid}\n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
-  mkdirSync(dirname(lockPath), { recursive: true });
-  for (;;) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const content = readLock(lockPath);
-      if (content !== null) {
-        const [first = "", token = ""] = content.split("\n");
-        const pid = Number.parseInt(first, 10);
-        let age = 0;
-        try {
-          age = Date.now() - statSync(lockPath).mtimeMs;
-        } catch {
-          // lock уже сняли
-        }
-        const old = age > stale;
-        const dead = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
-        // Пустой или чужого формата lock (например, оставленный flock-версией на Python) —
-        // брошенный. Короткая отсрочка: наш же lock между открытием и записью токена пуст.
-        const foreign = !(Number.isInteger(pid) && pid > 0 && token) && age > FOREIGN_GRACE_MS;
-        if (old || dead || foreign) {
-          takeOver(lockPath, content);
-          continue;
-        }
-      }
-      if (Date.now() > deadline) {
-        throw opts.onTimeout?.(lockPath) ?? new Error(`timed out waiting for ${lockPath}`);
-      }
-      sleepSync(25);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    if (readLock(lockPath) === token) rmSync(lockPath, { force: true });
-  }
-}
+/** Межпроцессный lock переехал в ядро; приложение импортирует его отсюда, как раньше. */
+export { withFileLock } from "@luna/core";

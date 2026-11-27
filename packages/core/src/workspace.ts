@@ -9,6 +9,11 @@ const DRIVE_LETTER = /^[A-Za-z]:[\\/]/;
 const UNC = /^\\\\/;
 /** Корневая форма без диска — «виртуальный корень» агента. */
 const ROOT_FORMS: ReadonlySet<string> = new Set(["", ".", "/"]);
+/**
+ * Длиннее путь не открыть ни на одной ОС (PATH_MAX Linux — 4096), а разбор такого пути
+ * квадратичен: `"a/".repeat(100_000)` занимал секунды на каждый вызов.
+ */
+const MAX_PATH_LENGTH = 4096;
 
 /** `\` — разделитель на любой ОС: все методы читают путь агента одинаково. */
 const slashes = (path: string) => path.replaceAll("\\", "/");
@@ -48,6 +53,12 @@ export class Workspace {
         "invalid_path",
       );
     }
+    if (raw.length > MAX_PATH_LENGTH) {
+      throw new ToolError(
+        `invalid path: ${JSON.stringify(raw)} (File name too long)`,
+        "invalid_path",
+      );
+    }
     const foreign = DRIVE_LETTER.test(original) || UNC.test(original);
     if (foreign && !IS_WIN) throw this.outside(raw);
     if (ROOT_FORMS.has(raw)) return this.root;
@@ -57,7 +68,9 @@ export class Workspace {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
     } else if (isAbsolute(candidate) || raw.startsWith("/")) {
       if (!this.under(this.real(candidate))) {
-        const parts = raw.split("/").filter(Boolean);
+        // Python: `PurePosixPath(raw).parts[1:]` — первая часть (корень `/` или `~`)
+        // отбрасывается, так что `~/.env` — это `<root>/.env`
+        const parts = posixParts(raw).slice(1);
         const first = parts[0] ?? "";
         const onHost = first !== "" && existsSync(join("/", first));
         const inProject = first !== "" && existsSync(join(this.root, first));
@@ -116,6 +129,14 @@ export class Workspace {
       "outside_workspace",
     );
   }
+}
+
+/** Python `PurePosixPath(raw).parts`: корень (`/`, ровно `//`) и непустые части без `.`. */
+function posixParts(raw: string): string[] {
+  const parts: string[] = [];
+  if (raw.startsWith("/")) parts.push(raw.startsWith("//") && !raw.startsWith("///") ? "//" : "/");
+  for (const part of raw.split("/")) if (part !== "" && part !== ".") parts.push(part);
+  return parts;
 }
 
 function expandHome(raw: string): string {

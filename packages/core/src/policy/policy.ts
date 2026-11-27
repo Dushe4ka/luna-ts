@@ -1,0 +1,328 @@
+/**
+ * Вердикт на каждый вызов инструмента (allow / deny / ask) поверх {@link Rules}, режим плана,
+ * yolo, якоря против правок устаревших файлов и форма решения человека на проводе (порт
+ * `luna_core.policy`: `Decision`, `Verdict`, `AnchorTracker`, `Policy`).
+ *
+ * Fail closed: путь, который не может существовать, — отказ, а не вопрос; deny-правило
+ * сверяется с путём, разрешённым через {@link Workspace}, а не с сырым аргументом.
+ */
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type ApprovalRequest, assertNever } from "@luna/protocol";
+import { z } from "zod";
+import { LunaError, ToolError } from "../errors.ts";
+import { argsPreview, type Tool } from "../tools/base.ts";
+import type { Workspace } from "../workspace.ts";
+import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
+import { pyRepr, pyStr, pyTruthy } from "./pystr.ts";
+import {
+  caseInsensitiveFs,
+  checkRuleSafe,
+  DEFAULT_APPROVAL,
+  MUTATING_FILE_TOOLS,
+  posixNormpath,
+  Rules,
+  relPath,
+  suggestRule,
+  suggestRules,
+} from "./rules.ts";
+
+/** Ответ человека на запрос подтверждения. */
+export type ApprovalDecision =
+  | { type: "approve"; always?: string }
+  | { type: "edit"; args: Record<string, unknown>; always?: string }
+  | { type: "reject"; message?: string };
+
+const DECISION_TYPES: ReadonlySet<unknown> = new Set(["approve", "edit", "reject"]);
+
+/** Python `repr()` для значения из JSON. */
+const pyReprValue = (value: unknown): string =>
+  typeof value === "string" ? pyRepr(value) : pyStr(value);
+
+const WireDecision = z.looseObject({
+  type: z.enum(["approve", "edit", "reject"]),
+  args: z.record(z.string(), z.unknown()).nullish(),
+  message: z.string().nullish(),
+  always: z.string().nullish(),
+});
+
+/**
+ * Разбирает форму решения на проводе (`{"type": ..., "args"|"message"|"always": ...}`).
+ *
+ * Пустые `message` / `always` отбрасываются, как их опускает Python `to_dict`. Строже Python:
+ * `edit` без объекта `args` и поля не того типа — {@link LunaError}, а не догадка; `always`
+ * у `reject` и `message` у `approve` / `edit` не переносятся (их цикл не использует).
+ */
+export function decisionFromWire(data: unknown): ApprovalDecision {
+  const kind =
+    typeof data === "object" && data !== null && !Array.isArray(data)
+      ? (data as Record<string, unknown>).type
+      : undefined;
+  if (!DECISION_TYPES.has(kind)) {
+    throw new LunaError(`unknown decision type ${pyReprValue(kind)}`);
+  }
+  const parsed = WireDecision.safeParse(data);
+  if (!parsed.success) {
+    throw new LunaError(`invalid decision: ${z.prettifyError(parsed.error)}`);
+  }
+  const { type, args, message, always } = parsed.data;
+  const withAlways = always ? { always } : {};
+  switch (type) {
+    case "approve":
+      return { type, ...withAlways };
+    case "edit":
+      if (!args) throw new LunaError("invalid decision: edit needs an args object");
+      return { type, args: { ...args }, ...withAlways };
+    case "reject":
+      return message ? { type, message } : { type };
+    default:
+      return assertNever(type, "decision type");
+  }
+}
+
+/** Форма решения на проводе (Python `Decision.to_dict`). */
+export function decisionToWire(d: ApprovalDecision): Record<string, unknown> {
+  const out: Record<string, unknown> = { type: d.type };
+  if (d.type === "edit") out.args = d.args;
+  if (d.type === "reject" && d.message) out.message = d.message;
+  if (d.type !== "reject" && d.always) out.always = d.always;
+  return out;
+}
+
+/** Что политика говорит об одном вызове (`call_id` в `request` пуст — его подставит цикл). */
+export type Verdict =
+  | { action: "allow" }
+  | { action: "deny"; message: string }
+  | { action: "ask"; request: ApprovalRequest };
+
+/** Последний увиденный хэш содержимого по пути; правка изменившегося файла отклоняется. */
+export class AnchorTracker {
+  readonly root: string;
+  private readonly anchors = new Map<string, string>();
+
+  constructor(root: string) {
+    this.root = root;
+  }
+
+  private static key(rel: string): string {
+    let lo = 0;
+    while (lo < rel.length && rel[lo] === "/") lo++;
+    return posixNormpath(rel.slice(lo));
+  }
+
+  private hash(key: string): string | null {
+    let bytes: Uint8Array;
+    try {
+      bytes = readFileSync(join(this.root, key));
+    } catch {
+      return null; // Python: `OSError` → None
+    }
+    return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+  }
+
+  /** Запоминает текущее содержимое файла как увиденное. */
+  remember(rel: string): void {
+    const key = AnchorTracker.key(rel);
+    const digest = this.hash(key);
+    if (digest !== null) this.anchors.set(key, digest);
+  }
+
+  /** `true`, если якоря нет или файл всё ещё совпадает с ним. */
+  check(rel: string): boolean {
+    const key = AnchorTracker.key(rel);
+    const anchored = this.anchors.get(key);
+    return anchored === undefined || this.hash(key) === anchored;
+  }
+
+  /** Убирает один якорь. */
+  forget(rel: string): void {
+    this.anchors.delete(AnchorTracker.key(rel));
+  }
+
+  /** Убирает якорь и все якоря под ним. */
+  forgetUnder(rel: string): void {
+    const prefix = AnchorTracker.key(rel);
+    this.anchors.delete(prefix);
+    for (const key of [...this.anchors.keys()]) {
+      if (key.startsWith(`${prefix}/`)) this.anchors.delete(key);
+    }
+  }
+}
+
+export interface PolicyOptions {
+  rules?: Rules;
+  approvalTools?: ReadonlySet<string>;
+  yolo?: boolean;
+  planMode?: boolean | (() => boolean);
+  workspace?: Workspace;
+  persistRule?: (rule: string) => void;
+  anchors?: AnchorTracker;
+  /** По умолчанию — платформа `rules`, иначе {@link DEFAULT_PLATFORM}. */
+  platform?: PolicyPlatform;
+}
+
+const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FILE_TOOLS]);
+
+/** Аргумент `args[key]` как Python `args.get(key)` (только собственные поля). */
+const arg = (args: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(args, key) ? args[key] : undefined;
+
+/** Python `args.get("file_path") or args.get("path") or ""`. */
+function rawPath(args: Record<string, unknown>): unknown {
+  const filePath = arg(args, "file_path");
+  if (pyTruthy(filePath)) return filePath;
+  const path = arg(args, "path");
+  return pyTruthy(path) ? path : "";
+}
+
+/** Решает на каждый вызов инструмента: выполнить, отказать или спросить человека. */
+export class Policy {
+  readonly rules: Rules;
+  readonly approvalTools: ReadonlySet<string>;
+  readonly yolo: boolean;
+  readonly planMode: boolean | (() => boolean);
+  readonly workspace: Workspace | null;
+  readonly persistRule: ((rule: string) => void) | null;
+  readonly anchors: AnchorTracker | null;
+  readonly platform: PolicyPlatform;
+
+  constructor(opts: PolicyOptions = {}) {
+    this.platform = opts.platform ?? opts.rules?.platform ?? DEFAULT_PLATFORM;
+    this.rules = opts.rules ?? new Rules({}, this.platform);
+    this.workspace = opts.workspace ?? null;
+    if (this.workspace !== null && !this.rules.foldCase) {
+      this.rules.foldCase = caseInsensitiveFs(this.workspace.root);
+    }
+    this.approvalTools = new Set(opts.approvalTools ?? DEFAULT_APPROVAL);
+    this.yolo = opts.yolo ?? false;
+    this.planMode = opts.planMode ?? false;
+    this.persistRule = opts.persistRule ?? null;
+    this.anchors =
+      opts.anchors ?? (this.workspace !== null ? new AnchorTracker(this.workspace.root) : null);
+  }
+
+  /** `true`, пока режим плана отклоняет мутирующие вызовы. */
+  get planning(): boolean {
+    return typeof this.planMode === "function" ? Boolean(this.planMode()) : this.planMode;
+  }
+
+  /** Путь файлового аргумента относительно проекта; `null`, если путь не может существовать. */
+  private rel(args: Record<string, unknown>): string | null {
+    const raw = rawPath(args);
+    if (!pyTruthy(raw)) return "";
+    const text = pyStr(raw);
+    if (this.workspace === null) return relPath(text, this.platform);
+    let resolved: string;
+    try {
+      resolved = this.workspace.resolve(text);
+    } catch (err) {
+      if (err instanceof ToolError && err.kind === "outside_workspace") {
+        return relPath(text, this.platform);
+      }
+      // неверный путь, NUL-байт, отказ ОС — и любая другая ошибка: fail closed
+      return null;
+    }
+    try {
+      return this.workspace.rel(resolved);
+    } catch {
+      // Python: `relative_to` после `resolve` — `ValueError` → None (а не сырой путь)
+      return null;
+    }
+  }
+
+  /** Вердикт для вызова `tool` с `args`. */
+  check(tool: Tool, args: Record<string, unknown>): Verdict {
+    const name = tool.name;
+    const rel = this.rel(args);
+    if (rel === null) {
+      // fail closed: о пути, который не может существовать, спрашивать незачем
+      return { action: "deny", message: `invalid path: ${pyReprValue(rawPath(args))}` };
+    }
+    // субъект правила — путь, разрешённый через workspace, а не сырой аргумент:
+    // `src/../.env` должен попасть под то же deny-правило, что и `.env`
+    const matchArgs = rel && name !== "execute" ? { ...args, file_path: rel } : args;
+    const match = this.rules.match(name, matchArgs);
+    if (match === "deny") {
+      return { action: "deny", message: `blocked by a Luna permission rule (${name})` };
+    }
+    const mutating = tool.mutating || this.approvalTools.has(name);
+    if (mutating && this.planning) {
+      return {
+        action: "deny",
+        message: `plan mode is on — refusing to ${name}. Run /plan off to make changes.`,
+      };
+    }
+    if (rel && MUTATING_FILE_TOOLS.has(name) && this.anchors && !this.anchors.check(rel)) {
+      return {
+        action: "deny",
+        message:
+          `${rel} has changed on disk since Luna last saw it (hand edit, another ` +
+          "process, or a formatter) — read it again before retrying",
+      };
+    }
+    if (match === "allow" || (this.yolo && match !== "ask")) return { action: "allow" };
+    if (match === "ask" || this.approvalTools.has(name)) {
+      const request: ApprovalRequest = {
+        call_id: "",
+        name,
+        args: { ...args } as ApprovalRequest["args"],
+        description: argsPreview(args, 80),
+        suggested_rule: suggestRule(name, args, this.platform),
+        suggested_rules: suggestRules(name, args, this.rules, this.platform),
+      };
+      return { action: "ask", request };
+    }
+    return { action: "allow" };
+  }
+
+  /** Обновляет якоря после выполнения инструмента. */
+  after(name: string, args: Record<string, unknown>, ok: boolean): void {
+    if (this.anchors === null) return;
+    const rel = this.rel(args);
+    if (!rel || !ANCHORED_TOOLS.has(name)) return;
+    if (name === "delete") {
+      if (ok) this.anchors.forgetUnder(rel);
+    } else if (name === "read_file" && !ok) {
+      this.anchors.forget(rel);
+    } else if (ok) {
+      this.anchors.remember(rel);
+    }
+  }
+
+  /**
+   * Разрешает `rule` до конца сессии (и сохраняет, если задан `persistRule`).
+   *
+   * Бросает `UnsafeRule` — до любых изменений — для правила, которое разрешило бы любые
+   * команды (см. `checkRuleSafe`).
+   */
+  rememberAlways(rule: string): void {
+    checkRuleSafe(rule, this.platform);
+    if (!this.rules.allow.includes(rule)) this.rules.allow.push(rule);
+    this.persistRule?.(rule);
+  }
+
+  /**
+   * Политика для субагента: те же правила и режим плана.
+   *
+   * Якоря общие, если субагент работает в том же workspace, и свежие — если в другом
+   * (git worktree).
+   */
+  child(workspace?: Workspace): Policy {
+    const same =
+      workspace === undefined ||
+      (this.workspace !== null && workspace.root === this.workspace.root);
+    const target = workspace ?? this.workspace;
+    const anchors = same ? this.anchors : null;
+    return new Policy({
+      rules: this.rules,
+      approvalTools: this.approvalTools,
+      yolo: this.yolo,
+      planMode: this.planMode,
+      platform: this.platform,
+      ...(target !== null ? { workspace: target } : {}),
+      ...(this.persistRule !== null ? { persistRule: this.persistRule } : {}),
+      ...(anchors !== null ? { anchors } : {}),
+    });
+  }
+}
