@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -371,7 +372,24 @@ describe("folder trust", () => {
     expect(await main(["run", "hi"], deps)).toBe(1);
     expect(stderr.join("")).toContain("Не удалось сохранить доверие");
     expect(stderr.join("")).toContain(broken);
+    // причина ошибки базы видна пользователю
+    expect(stderr.join("")).toMatch(/недоступна\. \(cannot save folder trust: .+\)\n$/);
     expect(made).toBe(0);
+  });
+
+  test("a symlinked cwd asks about the real folder and trusts it", async () => {
+    const link = join(dir, "ссылка");
+    symlinkSync(work, link);
+    deps.cwd = link;
+    deps.isTty = true;
+    deps.ask = answer("y");
+    expect(await main(["run", "hi"], deps)).toBe(0);
+    expect(asked[0]).toContain(`папке ${toAbsPath(work)}?`);
+    expect(asked[0]).not.toContain("ссылка");
+    expect(trusted(work)).toBe(true);
+    deps.cwd = work;
+    deps.ask = () => Promise.reject(new Error("asked twice"));
+    expect(await main(["run", "hi"], deps)).toBe(0);
   });
 
   test("a usage error is reported before the trust question", async () => {

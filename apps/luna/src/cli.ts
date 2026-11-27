@@ -216,13 +216,14 @@ async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
       deps.err(`${REFUSED_MESSAGE}\n`);
       return false;
     }
+    let why = "";
     try {
       index.trust(workdir);
-    } catch {
-      // ниже isTrusted скажет false
+    } catch (err) {
+      why = ` (${err instanceof Error ? err.message : String(err)})`;
     }
-    if (!index.isTrusted(workdir)) {
-      deps.err(`Не удалось сохранить доверие: база ${dbPath} недоступна.\n`);
+    if (why || !index.isTrusted(workdir)) {
+      deps.err(`Не удалось сохранить доверие: база ${dbPath} недоступна.${why}\n`);
       return false;
     }
     return true;

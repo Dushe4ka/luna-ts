@@ -15,6 +15,10 @@ const DDL =
   "path TEXT PRIMARY KEY, trusted_at REAL, last_opened REAL NOT NULL)";
 
 const now = () => Date.now() / 1000;
+/**
+ * Ключ — реальный путь. `realpathSync.native` на macOS ещё и приводит регистр к записанному
+ * на диске (`/tmp/Proj` и `/tmp/proj` — одна папка), это строже `Path.resolve()` Python.
+ */
 const key = (path: AbsPath) => realpathLoose(path);
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
 

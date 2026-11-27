@@ -8,7 +8,8 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 - Установка: `bun install`
 - Всё сразу: `bun run check` (tsc + biome + тесты)
 - Тесты: `bun test`; один файл: `bun test packages/core/test/workspace.test.ts`
-- Сборка бинарника: `bun run build` → `dist/luna`
+- Сборка бинарника: `bun run build` → `dist/luna` (флаги `--no-compile-autoload-*` обязательны: `.env`/`bunfig.toml` из cwd не должны грузиться до проверки доверия; страж — `apps/luna/test/build.test.ts`)
+- Смоук недоверенной папки: `bun run smoke` (`scripts/ci/smoke-untrusted.sh`, в CI на ubuntu/macos). `bun apps/luna/src/cli.ts` грузит `.env`/`bunfig.toml` — не в недоверенных папках
 
 ## Структура
 
@@ -22,7 +23,7 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
   - `models/` — каталог моделей `catalog.ts` + `models.toml` (окна, цены; `lookup`, `cost`)
   - `roles.ts` — модели по ролям (`ModelRoles`)
 - `apps/luna` — CLI (`luna run`: доверие к папке до чтения проектного конфига, правила, yolo, undo); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
-- `scripts/` — `gen-schema.ts`, `python/` (экспорт эталонных данных из Python-версии)
+- `scripts/` — `gen-schema.ts`, `ci/smoke-untrusted.sh`, `python/` (экспорт эталонных данных из Python-версии)
 
 ## Соглашения
 
