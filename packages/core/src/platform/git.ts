@@ -1,13 +1,17 @@
 /**
- * Git на этой машине для самой Luna (снимки /undo, сведения о дереве).
+ * Git на этой машине для самой Luna — только над её собственными репозиториями
+ * (теневой репозиторий /undo в каталоге состояния).
  *
- * Конфиг и `.gitattributes` репозитория может менять модель (`execute`, в том числе из
- * Docker: `.git` смонтирован), а git выполняет из них команды: `core.fsmonitor`, хуки,
- * фильтры `clean`/`smudge`/`process`, `textconv` и внешние diff-драйверы. Поэтому здесь
- * всё это выключено, а окружение — без секретов.
+ * Конфиг, хуки, `.git/modules` и `.git/info` репозитория пользователя может менять модель
+ * (`execute`, в том числе из Docker: `.git` смонтирован), а git выполняет из них команды
+ * (`core.fsmonitor`, хуки, filter/textconv/diff-драйверы, `core.worktree`, подмодули…).
+ * Поэтому git Luna никогда не читает репозиторий пользователя: `GIT_DIR` всегда указывает
+ * на репозиторий Luna, рабочее дерево задаётся явно, глобальный и системный конфиг выключены,
+ * унаследованные `GIT_*` отброшены, окружение — без секретов. Без единого определения
+ * драйвера атрибуты `filter=`/`diff=` из `.gitattributes` рабочего дерева ничего не запускают.
  */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubEnv } from "./env.ts";
@@ -15,107 +19,85 @@ import { type RunOptions, type RunResult, runArgv } from "./process.ts";
 
 const IS_WIN = process.platform === "win32";
 
-/** Сырые байты рабочей копии: без перевода концов строк и его проверок. */
-export const GIT_EXACT_BYTES: readonly string[] = [
-  "-c",
-  "core.autocrlf=false",
-  "-c",
-  "core.safecrlf=false",
-];
-
-const CONFIG_TIMEOUT_MS = 30_000;
-const CONFIG_MAX_OUTPUT = 1_000_000;
-/** Команды, у которых `textconv` и внешний diff выключаются флагами. */
+/** Подкоманды, которым `textconv` и внешний diff выключаются флагами. */
 const DIFF_COMMANDS: ReadonlySet<string> = new Set(["diff", "log", "show"]);
 
-let noHooksDir: string | undefined;
-/** Каталог хуков, в котором ничего нет: `/dev/null` на POSIX, пустой временный на Windows. */
-function noHooks(): string {
-  if (!IS_WIN) return "/dev/null";
-  noHooksDir ??= mkdtempSync(join(tmpdir(), "luna-no-hooks-"));
-  return noHooksDir;
+let nullDir: string | undefined;
+/** Пустой временный каталог процесса (Windows: там нет `/dev/null`). */
+function emptyDir(): string {
+  nullDir ??= mkdtempSync(join(tmpdir(), "luna-git-null-"));
+  return nullDir;
 }
 
-/** Глобальные опции git перед подкомандой: без пейджера, сырые байты, без fsmonitor и хуков. */
+let nullFileCache: string | undefined;
+/** Пустой файл: `/dev/null` на POSIX, пустой временный файл на Windows. */
+function nullFile(): string {
+  if (!IS_WIN) return "/dev/null";
+  if (nullFileCache === undefined) {
+    const path = join(emptyDir(), "empty");
+    writeFileSync(path, "");
+    nullFileCache = path;
+  }
+  return nullFileCache;
+}
+
+/** Каталог хуков, в котором ничего нет (и не может появиться на POSIX). */
+const noHooks = (): string => (IS_WIN ? join(emptyDir(), "hooks") : "/dev/null");
+
+/**
+ * Глобальные опции git перед подкомандой: без пейджера; сырые байты (`core.autocrlf`, в Git
+ * for Windows по умолчанию `true`, превратил бы LF в CRLF); без fsmonitor, хуков, подмодулей,
+ * сетевых протоколов, автоматической уборки и чужих файлов атрибутов/исключений.
+ */
 export function gitHardening(): string[] {
-  return [
-    "--no-pager",
-    ...GIT_EXACT_BYTES,
-    "-c",
+  const options = [
+    "core.autocrlf=false",
+    "core.safecrlf=false",
     "core.fsmonitor=false",
-    "-c",
     `core.hooksPath=${noHooks()}`,
-    "-c",
+    `core.attributesFile=${nullFile()}`,
+    `core.excludesFile=${nullFile()}`,
+    "submodule.recurse=false",
+    "diff.submodule=short",
+    "protocol.allow=never",
     "commit.gpgSign=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "advice.addEmbeddedRepo=false",
   ];
+  return ["--no-pager", ...options.flatMap((o) => ["-c", o])];
 }
 
 /**
- * Окружение git: окружение процесса и `extra` без секретов, без системного конфига, без
- * вопросов в терминал, пейджера, редактора и догрузки объектов с promisor-удалённого.
+ * Окружение git: окружение процесса без секретов и без унаследованных `GIT_*` (git, запущенный
+ * из хука, передал бы свои `GIT_DIR`/`GIT_INDEX_FILE`/`GIT_CONFIG_*`), без глобального и
+ * системного конфига, без вопросов в терминал, пейджера, редактора и догрузки объектов.
+ * `extra` — переменные самой Luna (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`).
  */
 export function gitEnv(
   extra: Record<string, string> = {},
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string> {
+  const inherited = Object.fromEntries(
+    Object.entries(base).filter(([k]) => !k.toUpperCase().startsWith("GIT_")),
+  );
   return {
-    ...scrubEnv({ ...base, ...extra }),
+    ...scrubEnv(inherited),
     GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: nullFile(),
+    GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_NO_LAZY_FETCH: "1",
+    GIT_OPTIONAL_LOCKS: "0",
     GIT_PAGER: "cat",
     GIT_EDITOR: ":",
+    // снимки не зависят от того, настроено ли у пользователя имя
+    GIT_AUTHOR_NAME: "Luna",
+    GIT_AUTHOR_EMAIL: "luna@localhost",
+    GIT_COMMITTER_NAME: "Luna",
+    GIT_COMMITTER_EMAIL: "luna@localhost",
+    ...extra,
   };
-}
-
-/**
- * Имена filter-драйверов из конфига (`filter.<имя>.<ключ>`). `git config` только читает
- * файлы и ничего не выполняет.
- */
-async function filterDrivers(cwd: RunOptions["cwd"], env: Record<string, string>) {
-  const r = await runArgv(
-    ["git", ...gitHardening(), "config", "--null", "--get-regexp", "^filter\\."],
-    { cwd, env, timeoutMs: CONFIG_TIMEOUT_MS, stderr: "discard", maxOutput: CONFIG_MAX_OUTPUT },
-  );
-  const names = new Set<string>();
-  if (r.exitCode !== 0) return names;
-  for (const entry of r.output.split("\0")) {
-    const nl = entry.indexOf("\n");
-    const key = nl < 0 ? entry : entry.slice(0, nl);
-    const last = key.lastIndexOf(".");
-    if (key.startsWith("filter.") && last > "filter".length) {
-      names.add(key.slice("filter.".length, last));
-    }
-  }
-  return names;
-}
-
-/**
- * Переопределения, выключающие каждый filter-драйвер (пустая команда — содержимое как есть).
- * Через `GIT_CONFIG_COUNT`, а не `-c`: имя драйвера может содержать `=`. Добавляются после
- * уже заданных в окружении, чтобы победить их.
- */
-function withDisabledFilters(
-  env: Record<string, string>,
-  names: Iterable<string>,
-): Record<string, string> {
-  const out = { ...env };
-  const existing = env.GIT_CONFIG_COUNT ?? "";
-  let n = /^\d+$/.test(existing) ? Number(existing) : 0;
-  for (const name of names) {
-    for (const [key, value] of [
-      ["clean", ""],
-      ["smudge", ""],
-      ["process", ""],
-      ["required", "false"],
-    ] as const) {
-      out[`GIT_CONFIG_KEY_${n}`] = `filter.${name}.${key}`;
-      out[`GIT_CONFIG_VALUE_${n}`] = value;
-      n++;
-    }
-  }
-  if (n) out.GIT_CONFIG_COUNT = String(n);
-  return out;
 }
 
 /** У `diff`/`log`/`show` — `--no-textconv --no-ext-diff` сразу после подкоманды. */
@@ -128,17 +110,22 @@ function hardenArgs(args: readonly string[]): string[] {
   return out;
 }
 
-export type GitRunOptions = Omit<RunOptions, "env"> & { env?: Record<string, string> };
+export type GitRunOptions = Omit<RunOptions, "env"> & {
+  /** Репозиторий Luna (`GIT_DIR`). Обязателен: git не ищет репозиторий от `cwd`. */
+  gitDir: string;
+  /** Рабочее дерево (`GIT_WORK_TREE`); нет — команда без рабочего дерева. */
+  workTree?: string;
+  /** Свои переменные (например, `GIT_INDEX_FILE`). */
+  env?: Record<string, string>;
+};
 
-/**
- * Единственный запуск git для самой Luna. `env` — только свои переменные (например,
- * `GIT_INDEX_FILE`); остальное берётся из окружения процесса без секретов.
- */
-export async function runGit(args: readonly string[], opts: GitRunOptions): Promise<RunResult> {
-  const env = gitEnv(opts.env);
-  const drivers = await filterDrivers(opts.cwd, env);
+/** Единственный запуск git для самой Luna (см. описание модуля). */
+export function runGit(args: readonly string[], opts: GitRunOptions): Promise<RunResult> {
+  const { gitDir, workTree, env, ...rest } = opts;
+  const own: Record<string, string> = { ...env, GIT_DIR: gitDir };
+  if (workTree !== undefined) own.GIT_WORK_TREE = workTree;
   return runArgv(["git", ...gitHardening(), ...hardenArgs(args)], {
-    ...opts,
-    env: withDisabledFilters(env, drivers),
+    ...rest,
+    env: gitEnv(own),
   });
 }

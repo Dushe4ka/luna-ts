@@ -16,7 +16,9 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 - `packages/protocol` — zod-схемы сообщений и событий хода (протокол v1); JSON Schema — `schema/` в корне репозитория (не в `packages/protocol`), генерация `bun run gen:schema`
 - `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `loop.ts`
   - `policy/` — правила доступа (`rules.ts`: `Rules.load`, `appendRule`), вердикты `policy.ts` (`Policy`, yolo, план, якоря), разбор команд (`shellsplit.ts`, `shlex.ts`, `fnmatch.ts`) — перенос 1:1 с Python, сверка с фикстурами
-  - `undo.ts` — `UndoJournal`: снимки на каждый ход (теневое дерево git или журнал файлов в `.luna/undo/`)
+  - `undo.ts` — `UndoJournal`: снимки на каждый ход (теневой git-репозиторий Luna или журнал файлов) в `userStateDir()/undo/<хеш проекта>/`, вне рабочего дерева
+  - `platform/git.ts` — `runGit`: единственный запуск git самой Luna (только свой `GIT_DIR`, без конфига, хуков, подмодулей и секретов пользователя)
+  - `platform/env.ts` — `SECRET_ENV_PATTERNS`, `scrubEnv`; `sandbox.ts` — `LocalSandbox` / `DockerSandbox` для `execute`
   - `store/projects.ts` — `ProjectIndex`: доверие к папкам в `luna.db` (ключ — realpath, ошибка базы — не доверена)
   - `platform/filelock.ts` — межпроцессный lock-файл (sync и async)
   - `providers/` — адаптеры (`anthropic`, `openai-chat`, `openai-responses`, `google`, `gigachat`), реестр пресетов `registry.ts`, `rategate.ts`, общий транспорт (`sse`, `retry`, `guard`)

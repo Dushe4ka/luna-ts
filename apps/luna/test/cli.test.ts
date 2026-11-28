@@ -21,6 +21,7 @@ import {
   type Provider,
   runArgv,
   toAbsPath,
+  undoStateDir,
 } from "@luna/core";
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, VERSION } from "../src/cli.ts";
@@ -52,6 +53,7 @@ beforeEach(() => {
     env: {
       LUNA_DB: db,
       XDG_CONFIG_HOME: join(dir, "cfg"),
+      XDG_STATE_HOME: join(dir, "state"),
       DEEPSEEK_API_KEY: "test-key",
       ANTHROPIC_API_KEY: "test-key",
     },
@@ -117,7 +119,11 @@ describe("luna CLI", () => {
     mkdirSync(cfg, { recursive: true });
     writeFileSync(join(cfg, "credentials.toml"), '[deepseek]\napi_key = "sk-SECRET123\n');
     const { makeProvider: _unused, ...real } = deps;
-    real.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
+    real.env = {
+      LUNA_DB: db,
+      XDG_CONFIG_HOME: join(dir, "cfg"),
+      XDG_STATE_HOME: join(dir, "state"),
+    };
     expect(await main(["run", "--provider", "deepseek", "x"], real)).toBe(1);
     const all = stderr.join("") + stdout.join("");
     expect(all).not.toContain("SECRET123");
@@ -196,7 +202,11 @@ describe("luna CLI", () => {
       return Promise.reject(new Error("no network in tests"));
     }) as unknown as typeof fetch;
     try {
-      deps.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
+      deps.env = {
+        LUNA_DB: db,
+        XDG_CONFIG_HOME: join(dir, "cfg"),
+        XDG_STATE_HOME: join(dir, "state"),
+      };
       deps.makeProvider = () => {
         made = true;
         return new FakeProvider([]);
@@ -489,14 +499,16 @@ describe("permission rules and --yes", () => {
   test("writes are journalled for /undo", async () => {
     deps.makeProvider = writeBoth;
     expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
-    const sessions = readdirSync(join(dir, ".luna", "undo"));
+    const undoDir = join(undoStateDir(dir, join(dir, "state", "luna")), "sessions");
+    const sessions = readdirSync(undoDir);
     expect(sessions.length).toBe(1);
-    const journal = readFileSync(join(dir, ".luna", "undo", sessions[0] as string, "journal.json"));
+    expect(existsSync(join(dir, ".luna", "undo"))).toBe(false);
+    const journal = readFileSync(join(undoDir, sessions[0] as string, "journal.json"));
     expect(journal.toString()).toContain("ok.txt");
   });
 
   test("each run prunes undo journals beyond the last 20 sessions", async () => {
-    const undoDir = join(dir, ".luna", "undo");
+    const undoDir = join(undoStateDir(dir, join(dir, "state", "luna")), "sessions");
     let first = "";
     for (let i = 0; i < 22; i++) {
       deps.makeProvider = writeBoth;
@@ -537,9 +549,17 @@ describe("permission rules and --yes", () => {
       await git("init", "-q");
       await git("add", "README.md");
       await git("commit", "-qm", "init");
-      const undoDir = join(dir, ".luna", "undo");
+      const state = undoStateDir(dir, join(dir, "state", "luna"));
+      const undoDir = join(state, "sessions");
       const refs = async () =>
-        (await git("for-each-ref", "--format=%(refname)", "refs/luna/undo/"))
+        (
+          await git(
+            `--git-dir=${join(state, "git")}`,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/luna/undo/",
+          )
+        )
           .split("\n")
           .filter(Boolean);
       deps.makeProvider = writeBoth;

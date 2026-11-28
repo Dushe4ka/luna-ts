@@ -19,6 +19,7 @@ import {
   toAbsPath,
   UndoJournal,
   userConfigDir,
+  userStateDir,
   Workspace,
 } from "@luna/core";
 import { addUsage, assertNever, emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
@@ -140,13 +141,15 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
   try {
     // как Python `_run_core`: старые журналы (7 дней / 20 сессий) убираются перед запуском
-    await gcUndo(workspace.root, { keep: sessionId });
+    await gcUndo(workspace.root, { keep: sessionId, stateDir: userStateDir(deps.env) });
   } catch {
     // best effort: неудачная уборка не мешает работе
   }
   let undo: UndoJournal;
   try {
-    undo = await UndoJournal.open(workspace.root, sessionId);
+    undo = await UndoJournal.open(workspace.root, sessionId, {
+      stateDir: userStateDir(deps.env),
+    });
   } catch (err) {
     log.close();
     deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);

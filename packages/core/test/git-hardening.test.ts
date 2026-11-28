@@ -1,19 +1,31 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AbsPath, gitEnv, runArgv, runGit, toAbsPath, UndoJournal } from "@luna/core";
+import {
+  type AbsPath,
+  gitEnv,
+  runArgv,
+  runGit,
+  toAbsPath,
+  UndoJournal,
+  undoStateDir,
+} from "@luna/core";
 
 // Репозиторий с «вредной» конфигурацией: всё, что git мог бы выполнить, пишет своё
-// окружение в файл-маркер. Хостовый git Luna не должен запускать ничего из этого.
+// окружение в файл-маркер. Git самой Luna не должен запускать ничего из этого и не должен
+// читать или писать что-либо вне проекта.
 const POSIX_GIT = process.platform !== "win32" && Bun.which("git") !== null;
 const gitTest = test.skipIf(!POSIX_GIT);
 
@@ -31,7 +43,12 @@ const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), "luna-git-home-"));
   writeFileSync(join(home, "gitconfig"), "");
-  const env = { ...ENV, GIT_CONFIG_GLOBAL: join(home, "gitconfig"), XDG_CONFIG_HOME: home };
+  const env = {
+    ...ENV,
+    GIT_CONFIG_GLOBAL: join(home, "gitconfig"),
+    XDG_CONFIG_HOME: home,
+    XDG_STATE_HOME: join(home, "state"),
+  };
   for (const [k, v] of Object.entries(env)) {
     saved[k] = process.env[k];
     process.env[k] = v;
@@ -47,23 +64,36 @@ afterAll(() => {
 
 let tmp: AbsPath;
 let marks: string;
+/** Каталоги вне проекта: скрипты атакующего, «хостовые» файлы, чужие репозитории. */
+let outside: string;
+let state: string;
 beforeEach(() => {
   tmp = toAbsPath(mkdtempSync(join(tmpdir(), "luna-git-hard-")));
   marks = mkdtempSync(join(tmpdir(), "luna-git-marks-"));
+  outside = mkdtempSync(join(tmpdir(), "luna-git-outside-"));
+  state = mkdtempSync(join(tmpdir(), "luna-git-state-"));
 });
 afterEach(() => {
-  rmSync(tmp, { recursive: true, force: true });
-  rmSync(marks, { recursive: true, force: true });
+  for (const d of [tmp, marks, outside, state]) rmSync(d, { recursive: true, force: true });
 });
 
 /** Команда, оставляющая маркер `name` со своим окружением. */
 const leak = (name: string) => `env > '${join(marks, name)}'`;
 const leaked = () => readdirSync(marks);
-
-async function git(...args: string[]): Promise<void> {
-  const r = await runArgv(["git", ...args], { cwd: tmp, timeoutMs: 30_000 });
-  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
+/** Исполняемый скрипт вне проекта: маркер `name`, затем `cat` (как фильтр). */
+function script(name: string): string {
+  const path = join(outside, `evil-${name}.sh`);
+  writeFileSync(path, `#!/bin/sh\n${leak(name)}\ncat "$@" 2>/dev/null\n`);
+  chmodSync(path, 0o755);
+  return path;
 }
+
+async function sh(command: string, cwd: string = tmp): Promise<string> {
+  const r = await runArgv(["/bin/sh", "-c", command], { cwd: toAbsPath(cwd), timeoutMs: 30_000 });
+  if (r.exitCode !== 0) throw new Error(`${command}: ${r.output}`);
+  return r.output;
+}
+const git = (...args: string[]) => sh(`git ${args.map((a) => `'${a}'`).join(" ")}`);
 
 async function repo(): Promise<void> {
   await git("init", "-q");
@@ -72,21 +102,41 @@ async function repo(): Promise<void> {
   await git("commit", "-qm", "init");
 }
 
-/** Полный круг undo: снимки хода, diff, откат. */
-async function cycle(): Promise<string> {
-  const j = await UndoJournal.open(tmp, "s1");
+/** Подмодуль `sm` из репозитория вне проекта. */
+async function withSubmodule(): Promise<void> {
+  const sub = join(outside, "sub");
+  mkdirSync(sub);
+  await sh("git init -q && echo s > s.txt && git add . && git commit -qm s", sub);
+  await sh(`git -c protocol.file.allow=always submodule add -q '${sub}' sm && git commit -qm sm`);
+}
+
+const open = () => UndoJournal.open(tmp, "s1", { stateDir: state });
+
+/** Полный круг undo: снимки хода, diff, откат, повтор, diff. */
+async function cycle(midTurn?: () => Promise<void> | void): Promise<string> {
+  const j = await open();
+  expect(j.isGit).toBe(true);
   await j.beginTurn("t1");
   await j.beforeWrite("t1", "a.txt");
   await j.noteCommand("t1");
   writeFileSync(join(tmp, "a.txt"), "two\n");
   writeFileSync(join(tmp, "b.txt"), "bee\n");
+  await midTurn?.();
   await j.endTurn("t1");
   const diff = await j.diff();
   await j.undo();
+  await j.redo();
+  await j.diff();
   return diff;
 }
 
-describe("host git never runs repo-configured code", () => {
+/** Все объекты теневого репозитория одной строкой. */
+async function shadowObjects(): Promise<string> {
+  const gitDir = join(undoStateDir(tmp, state), "git");
+  return sh(`git --git-dir='${gitDir}' cat-file --batch-all-objects --batch`);
+}
+
+describe("the repo's git config, hooks and attributes never run", () => {
   gitTest("core.fsmonitor", async () => {
     await repo();
     await git("config", "core.fsmonitor", `${leak("fsmonitor")}; true #`);
@@ -143,13 +193,229 @@ describe("host git never runs repo-configured code", () => {
     await git("config", "core.hooksPath", custom);
     await cycle();
     expect(leaked()).toEqual([]);
-    expect(existsSync(join(tmp, "a.txt"))).toBe(true);
+  });
+
+  gitTest("a filter hidden behind a huge config", async () => {
+    await repo();
+    writeFileSync(join(tmp, ".gitattributes"), "*.txt filter=evil\n");
+    const pad = "A".repeat(700_000);
+    appendFileSync(
+      join(tmp, ".git", "config"),
+      `[filter "pad1"]\n\tclean = ${pad}\n[filter "evil"]\n\tclean = ${script("trunc")}\n` +
+        `\tsmudge = ${script("trunc-smudge")}\n[filter "pad2"]\n\tclean = ${pad}\n`,
+    );
+    await cycle();
+    expect(leaked()).toEqual([]);
+  });
+
+  gitTest(
+    "a config swapped back and forth during snapshots",
+    async () => {
+      await repo();
+      writeFileSync(join(tmp, ".gitattributes"), "*.txt filter=evil\n");
+      writeFileSync(join(outside, "good.cfg"), "[user]\n\tname = x\n");
+      writeFileSync(join(outside, "bad.cfg"), `[filter "evil"]\n\tclean = ${script("race")}\n`);
+      await git("config", "include.path", join(outside, "inc.cfg"));
+      const swapper = Bun.spawn(
+        [
+          "/bin/sh",
+          "-c",
+          "while :; do cp good.cfg i1; mv i1 inc.cfg; cp bad.cfg i2; mv i2 inc.cfg; done",
+        ],
+        { cwd: outside, stdio: ["ignore", "ignore", "ignore"] },
+      );
+      try {
+        const j = await open();
+        for (let i = 0; i < 50; i++) {
+          writeFileSync(join(tmp, `f${i}.txt`), `x${i}\n`);
+          await j.beginTurn(`t${i}`);
+        }
+      } finally {
+        swapper.kill();
+        await swapper.exited;
+      }
+      expect(leaked()).toEqual([]);
+    },
+    60_000,
+  );
+
+  gitTest("core.worktree cannot pull host files into a snapshot", async () => {
+    await repo();
+    const host = join(outside, "host");
+    mkdirSync(host);
+    writeFileSync(join(host, "id_rsa"), "-----BEGIN HOST PRIVATE KEY-----\n");
+    const j = await open();
+    await j.beginTurn("t1");
+    await j.noteCommand("t1");
+    await git("config", "core.worktree", host); // команда модели
+    await j.endTurn("t1");
+    expect(await j.diff()).not.toContain("HOST PRIVATE");
+    await git("config", "--unset", "core.worktree");
+    expect(await shadowObjects()).not.toContain("HOST PRIVATE");
+  });
+
+  gitTest("core.worktree cannot make /undo write outside the project", async () => {
+    await repo();
+    const victim = join(outside, "victim");
+    mkdirSync(victim);
+    writeFileSync(join(victim, "victim.txt"), "ORIGINAL VICTIM\n");
+    const j = await open();
+    await j.beginTurn("t1");
+    await j.noteCommand("t1");
+    writeFileSync(join(tmp, "victim.txt"), "ATTACKER PAYLOAD\n");
+    await j.endTurn("t1");
+    await j.beginTurn("t2");
+    await j.noteCommand("t2");
+    await git("config", "core.worktree", victim);
+    await j.endTurn("t2");
+    await j.undo();
+    await j.undo();
+    expect(readFileSync(join(victim, "victim.txt"), "utf8")).toBe("ORIGINAL VICTIM\n");
+    expect(readdirSync(victim)).toEqual(["victim.txt"]);
+    expect(existsSync(join(tmp, "victim.txt"))).toBe(false); // undo отменил ход в проекте
+  });
+
+  gitTest("submodule filters and hooks with submodule.recurse", async () => {
+    await repo();
+    await withSubmodule();
+    await sh("echo '* filter=x' > sm/.gitattributes");
+    await git("config", "submodule.recurse", "true");
+    await cycle(async () => {
+      await sh("cd sm && echo new > s.txt && git add -A && git commit -qm new");
+      await sh(
+        `git -C sm config filter.x.clean '${script("subclean")}' && ` +
+          `git -C sm config filter.x.smudge '${script("subsmudge")}' && ` +
+          "git -C sm config filter.x.required true",
+      );
+      const hooks = join(tmp, ".git", "modules", "sm", "hooks");
+      mkdirSync(hooks, { recursive: true });
+      writeFileSync(join(hooks, "post-checkout"), `#!/bin/sh\n${leak("subhook")}\n`);
+      chmodSync(join(hooks, "post-checkout"), 0o755);
+    });
+    expect(leaked()).toEqual([]);
+  });
+
+  gitTest("submodule textconv / external diff with diff.submodule=diff", async () => {
+    await repo();
+    await withSubmodule();
+    await git("config", "diff.submodule", "diff");
+    await cycle(async () => {
+      await sh(
+        "cd sm && echo '* diff=y' > .gitattributes && echo new > s.txt && " +
+          "git add -A && git commit -qm new",
+      );
+      await sh(
+        `git -C sm config diff.y.textconv '${script("subtc")}' && ` +
+          `git -C sm config diff.y.command '${script("subcmd")}' && ` +
+          `git -C sm config diff.external '${script("subext")}' && ` +
+          `git -C sm config core.pager '${script("subpager")}'`,
+      );
+    });
+    expect(leaked()).toEqual([]);
+  });
+
+  gitTest("nested repos and .git files are not entered or written through", async () => {
+    await repo();
+    await sh(
+      "mkdir nested && cd nested && git init -q && echo n > n && git add . && " +
+        `git commit -qm n && git config core.fsmonitor '${script("nested-fsm")}' && ` +
+        `git config filter.x.clean '${script("nested-clean")}' && echo '* filter=x' > .gitattributes`,
+    );
+    const far = join(outside, "far");
+    mkdirSync(far);
+    await sh(
+      "git init -q && echo o > o && git add . && git commit -qm o && " +
+        `git config core.fsmonitor '${script("far-fsm")}'`,
+      far,
+    );
+    mkdirSync(join(tmp, "gf"));
+    writeFileSync(join(tmp, "gf", ".git"), `gitdir: ${join(far, ".git")}\n`);
+    writeFileSync(join(tmp, "gf", "x"), "x\n");
+    await cycle(() => {
+      writeFileSync(join(tmp, "nested", "n"), "changed\n");
+      writeFileSync(join(tmp, "gf", "x"), "changed\n");
+    });
+    expect(leaked()).toEqual([]);
+    // undo не спускается во вложенные репозитории
+    expect(readFileSync(join(tmp, "nested", "n"), "utf8")).toBe("changed\n");
+    expect(readFileSync(join(tmp, "gf", "x"), "utf8")).toBe("changed\n");
+    expect(readdirSync(far).sort()).toEqual([".git", "o"]);
+  });
+
+  gitTest("undo does not write through a directory replaced by a symlink", async () => {
+    await repo();
+    mkdirSync(join(tmp, "sub"));
+    writeFileSync(join(tmp, "sub", "f.txt"), "f\n");
+    const target = join(outside, "target");
+    mkdirSync(target);
+    const j = await open();
+    await j.beginTurn("t1");
+    await j.noteCommand("t1");
+    rmSync(join(tmp, "sub"), { recursive: true });
+    symlinkSync(target, join(tmp, "sub"));
+    await j.endTurn("t1");
+    await j.undo();
+    expect(readdirSync(target)).toEqual([]);
+  });
+
+  gitTest(
+    "an inherited GIT_DIR (Luna run from a git hook) does not redirect snapshots",
+    async () => {
+      await repo();
+      const other = join(outside, "other");
+      mkdirSync(other);
+      await sh("git init -q && echo other > a.txt && git add . && git commit -qm o", other);
+      const inherited = {
+        GIT_DIR: join(other, ".git"),
+        GIT_WORK_TREE: other,
+        GIT_INDEX_FILE: join(other, ".git", "index"),
+      };
+      const before = Object.fromEntries(Object.keys(inherited).map((k) => [k, process.env[k]]));
+      Object.assign(process.env, inherited);
+      try {
+        const j = await open();
+        expect(j.isGit).toBe(true);
+        await j.beginTurn("t1");
+        await j.beforeWrite("t1", "a.txt");
+        writeFileSync(join(tmp, "a.txt"), "two\n");
+        await j.endTurn("t1");
+        expect(await j.diff()).toContain("+two");
+        await j.undo();
+      } finally {
+        for (const [k, v] of Object.entries(before)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+      expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("one\n");
+      expect(readFileSync(join(other, "a.txt"), "utf8")).toBe("other\n");
+      expect(await sh("git status --porcelain", other)).toBe("");
+    },
+  );
+
+  gitTest("nothing of undo lives inside the project", async () => {
+    await repo();
+    const j = await open();
+    await cycle();
+    expect(j.dir.startsWith(state)).toBe(true);
+    expect(existsSync(join(tmp, ".luna"))).toBe(false);
+    expect(await sh("git for-each-ref refs/luna")).toBe("");
   });
 });
 
 describe("runGit environment", () => {
-  test("gitEnv drops secrets and keeps git from prompting or reading system config", () => {
-    const env = gitEnv({ GIT_INDEX_FILE: "/tmp/i" }, { PATH: "/bin", GITHUB_TOKEN: "x", A: "1" });
+  test("gitEnv drops secrets and inherited GIT_* and isolates git config", () => {
+    const env = gitEnv(
+      { GIT_INDEX_FILE: "/tmp/i" },
+      {
+        PATH: "/bin",
+        GITHUB_TOKEN: "x",
+        A: "1",
+        GIT_DIR: "/elsewhere",
+        GIT_CONFIG_PARAMETERS: "'core.fsmonitor=evil'",
+        GIT_CONFIG_COUNT: "1",
+      },
+    );
     expect(env).toMatchObject({
       PATH: "/bin",
       A: "1",
@@ -157,19 +423,27 @@ describe("runGit environment", () => {
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",
     });
-    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.GIT_CONFIG_GLOBAL).toBeDefined();
+    for (const k of ["GITHUB_TOKEN", "GIT_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]) {
+      expect(env[k]).toBeUndefined();
+    }
   });
 
   gitTest("a secret does not reach the git child process", async () => {
-    await repo();
+    const gitDir = join(state, "probe.git");
+    expect((await runGit(["init", "-q"], { cwd: tmp, gitDir, timeoutMs: 30_000 })).exitCode).toBe(
+      0,
+    );
     // shell-алиас — единственный способ здесь увидеть окружение самого git
     const r = await runGit(["-c", "alias.probe=!env", "probe"], {
       cwd: tmp,
+      gitDir,
       timeoutMs: 30_000,
       env: { GIT_INDEX_FILE: "/tmp/luna-probe-index" },
     });
     expect(r.exitCode).toBe(0);
     expect(r.output).toContain("GIT_INDEX_FILE=/tmp/luna-probe-index");
+    expect(r.output).toContain(`GIT_DIR=${gitDir}`);
     expect(r.output).not.toContain(SECRET);
     expect(r.output).not.toContain("OPENAI_API_KEY");
   });
