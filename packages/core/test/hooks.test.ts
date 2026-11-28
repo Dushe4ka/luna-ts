@@ -192,8 +192,26 @@ test("load command hooks from config", async () => {
   expect((await hooks.run("pre_tool", { args: {} }, { tool: "ls" })).block).toBe(false);
 });
 
-test("payload is json serialisable contract", () => {
-  expect(JSON.stringify({ event: "pre_tool", tool: "x", args: {}, session_id: "s" })).toBeTruthy();
+test("payload is json serialisable contract", async () => {
+  const payload = { event: "pre_tool", tool: "x", args: {}, session_id: "s" };
+  const want = '{"event": "pre_tool", "tool": "x", "args": {}, "session_id": "s"}';
+  expect(pyJsonDumps(payload)).toBe(want);
+  const out = join(dir, "stdin");
+  await new CommandHook(`cat > ${sh(out)}`, { cwd: dir })(payload);
+  expect(readFileSync(out, "utf8")).toBe(want);
+});
+
+test.skipIf(!POSIX)("a hook killed by a signal reports the negative code", async () => {
+  const hook = new CommandHook("echo boom 1>&2; kill -9 $$", { cwd: dir });
+  const result = await hook({ tool: "x", args: {} });
+  expect(result.notices).toEqual(["hook `echo boom 1>&2; kill -9 $$` exited -9: boom"]);
+});
+
+test.skipIf(!POSIX)("a daemon holding stdout after exit 0 does not hold the hook", async () => {
+  const start = Date.now();
+  const result = await new CommandHook("sleep 20 & echo hi", { cwd: dir })({ tool: "x" });
+  expect(result.context).toBe("hi");
+  expect(Date.now() - start).toBeLessThan(2_000);
 });
 
 test("command hook env is scrubbed of secrets", async () => {
@@ -249,6 +267,13 @@ test("pyFormatG matches Python format(n, 'g')", () => {
     [2.5e-4, "0.00025"],
     [100000, "100000"],
     [1e6, "1e+06"],
+    // точные двоичные середины: округление к чётному, как в Python
+    [1234565, "1.23456e+06"],
+    [123456.5, "123456"],
+    [1234575, "1.23458e+06"],
+    [12345650, "1.23456e+07"],
+    [0.0001234565, "0.000123457"],
+    [-2.5, "-2.5"],
   ];
   for (const [n, want] of cases) expect(pyFormatG(n)).toBe(want);
 });

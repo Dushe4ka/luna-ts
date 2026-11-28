@@ -196,14 +196,35 @@ export function splitlines(text: string): string[] {
 export function pyFormatG(n: number): string {
   if (!Number.isFinite(n)) return Number.isNaN(n) ? "nan" : n > 0 ? "inf" : "-inf";
   if (n === 0) return Object.is(n, -0) ? "-0" : "0";
-  const trim = (s: string) => (s.includes(".") ? s.replace(/\.?0+$/, "") : s);
-  const [mantissa, exp] = n.toExponential(5).split("e") as [string, string];
-  const power = Number(exp);
-  if (power < -4 || power >= 6) {
-    const sign = power < 0 ? "-" : "+";
-    return `${trim(mantissa)}e${sign}${String(Math.abs(power)).padStart(2, "0")}`;
+  const sign = n < 0 ? "-" : "";
+  // `toExponential` округляет середину вверх, Python — к чётному по точному значению double:
+  // 101 точная значащая цифра, округление до 6 — вручную
+  const [m, e] = Math.abs(n).toExponential(100).split("e") as [string, string];
+  const all = m.replace(".", "");
+  let power = Number(e);
+  let head = all.slice(0, 6);
+  const rest = all.slice(6);
+  const up =
+    rest[0] !== undefined &&
+    (rest[0] > "5" ||
+      (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || Number(head.at(-1)) % 2 === 1)));
+  if (up) {
+    head = String(Number(head) + 1);
+    if (head.length > 6) {
+      head = head.slice(0, 6);
+      power++;
+    }
   }
-  return trim(n.toFixed(5 - power));
+  const trimZeros = (s: string) => s.replace(/0+$/, "");
+  if (power < -4 || power >= 6) {
+    const frac = trimZeros(head.slice(1));
+    const exp = `e${power < 0 ? "-" : "+"}${String(Math.abs(power)).padStart(2, "0")}`;
+    return `${sign}${head[0]}${frac ? `.${frac}` : ""}${exp}`;
+  }
+  const digits = power < 0 ? `${"0".repeat(-power)}${head}` : head;
+  const point = power < 0 ? 1 : power + 1;
+  const frac = trimZeros(digits.slice(point));
+  return `${sign}${digits.slice(0, point)}${frac ? `.${frac}` : ""}`;
 }
 
 /**

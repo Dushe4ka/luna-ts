@@ -34,6 +34,8 @@ export interface RunResult {
   truncated: boolean;
   /** Только при `stderr: "separate"`: stderr (сообщение об ошибке запуска — тоже здесь). */
   stderrText?: string;
+  /** Процесс убит сигналом (`exitCode` тогда `null`): имя сигнала, напр. `"SIGKILL"`. */
+  signal?: NodeJS.Signals;
 }
 
 export class ShellNotFound extends LunaError {
@@ -88,7 +90,11 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       kill();
     }, opts.timeoutMs);
 
-    const finish = (exitCode: number | null, override?: string) => {
+    const finish = (
+      exitCode: number | null,
+      override?: string,
+      signal: NodeJS.Signals | null = null,
+    ) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -106,6 +112,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
           aborted,
           truncated: text.length > limit || errText.length > limit,
           stderrText: capOutput(errText, limit),
+          ...(signal ? { signal } : {}),
         });
         return;
       }
@@ -116,6 +123,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
         timedOut,
         aborted,
         truncated: text.length > limit,
+        ...(signal ? { signal } : {}),
       });
     };
 
@@ -123,14 +131,14 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
     else opts.signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (err) => finish(127, `failed to start ${command}: ${err.message}`));
-    child.on("close", (code) => finish(code));
-    child.on("exit", (code) => {
+    child.on("close", (code, signal) => finish(code, undefined, signal));
+    child.on("exit", (code, signal) => {
       setTimeout(() => {
         if (settled) return;
         kill();
         child.stdout?.destroy();
         child.stderr?.destroy();
-        finish(code);
+        finish(code, undefined, signal);
       }, PIPE_GRACE_MS);
     });
   });

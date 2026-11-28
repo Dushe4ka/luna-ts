@@ -2,6 +2,7 @@
  * Точки хуков вокруг цикла: функции и пользовательские командные хуки из конфига.
  * Перенос `PY/packages/luna-core/src/luna_core/hooks.py`.
  */
+import { constants as osConstants } from "node:os";
 import { LunaError } from "./errors.ts";
 import { scrubEnv } from "./platform/env.ts";
 import type { AbsPath } from "./platform/paths.ts";
@@ -181,6 +182,8 @@ export interface CommandHook {
  */
 // biome-ignore lint/suspicious/noUnsafeDeclarationMerging: вызываемый класс — сигнатура вызова в интерфейсе
 export class CommandHook {
+  // только `declare`: экземпляр — функция `self` из конструктора, значения ставит
+  // `defineProperties`; инициализаторы полей попали бы на выброшенный `this`
   declare readonly command: string;
   declare readonly cwd: AbsPath;
   declare readonly timeoutMs: number;
@@ -240,7 +243,14 @@ async function runHook(hook: CommandHook, payload: Record<string, unknown>): Pro
   }
   // Python `stderr.strip()[:300]` — по кодовым точкам
   const tail = Array.from(strip(stderr)).slice(0, 300).join("");
-  return { notices: [`hook \`${cmd}\` exited ${result.exitCode ?? "by signal"}: ${tail}`] };
+  return { notices: [`hook \`${cmd}\` exited ${returnCode(result)}: ${tail}`] };
+}
+
+/** Python `Popen.returncode`: убитый сигналом процесс — отрицательный номер сигнала. */
+function returnCode(result: RunResult): number | string {
+  if (result.exitCode !== null) return result.exitCode;
+  const num = result.signal === undefined ? undefined : osConstants.signals[result.signal];
+  return num === undefined ? "None" : -num;
 }
 
 /** `Hooks` из таблиц `[[hooks]]` конфига (неверные записи пропускаются). */
