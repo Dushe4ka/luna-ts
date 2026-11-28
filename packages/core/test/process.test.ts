@@ -93,6 +93,35 @@ describe("runArgv stderr", () => {
   });
 });
 
+describe("stderr separate", () => {
+  test("runCommand keeps stdout and stderr apart", async () => {
+    const r = await runCommand("echo out; echo err 1>&2", {
+      cwd,
+      timeoutMs: 10_000,
+      stderr: "separate",
+    });
+    expect(r).toEqual({
+      exitCode: 0,
+      output: "out\n",
+      stderrText: "err\n",
+      timedOut: false,
+      aborted: false,
+      truncated: false,
+    });
+  });
+
+  test("a spawn failure lands in stderrText", async () => {
+    const r = await runArgv(["/нет/такой/программы"], {
+      cwd,
+      timeoutMs: 10_000,
+      stderr: "separate",
+    });
+    expect(r.exitCode).toBe(127);
+    expect(r.output).toBe("");
+    expect(r.stderrText).toContain("failed to start /нет/такой/программы");
+  });
+});
+
 describe("runArgv truncation", () => {
   test.skipIf(process.platform === "win32")("a capped output is flagged", async () => {
     const argv = ["/bin/sh", "-c", "printf '%0100d' 0"];

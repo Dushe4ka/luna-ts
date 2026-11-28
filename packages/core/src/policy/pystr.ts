@@ -191,3 +191,42 @@ export function splitlines(text: string): string[] {
   if (start < text.length) lines.push(text.slice(start));
   return lines;
 }
+
+/** Python `format(n, "g")`: 6 значащих цифр, без хвостовых нулей, экспонента вне `[-4, 6)`. */
+export function pyFormatG(n: number): string {
+  if (!Number.isFinite(n)) return Number.isNaN(n) ? "nan" : n > 0 ? "inf" : "-inf";
+  if (n === 0) return Object.is(n, -0) ? "-0" : "0";
+  const trim = (s: string) => (s.includes(".") ? s.replace(/\.?0+$/, "") : s);
+  const [mantissa, exp] = n.toExponential(5).split("e") as [string, string];
+  const power = Number(exp);
+  if (power < -4 || power >= 6) {
+    const sign = power < 0 ? "-" : "+";
+    return `${trim(mantissa)}e${sign}${String(Math.abs(power)).padStart(2, "0")}`;
+  }
+  return trim(n.toFixed(5 - power));
+}
+
+/**
+ * Python `json.dumps(value, ensure_ascii=False)`: разделители `", "` и `": "`, не-ASCII как
+ * есть. Числа — как в {@link pyStr}: безопасное целое как `int`, остальное как `float`.
+ */
+export function pyJsonDumps(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "NaN";
+    if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
+    return Number.isSafeInteger(value) ? String(value) : floatRepr(value);
+  }
+  if (typeof value === "bigint") return String(value);
+  if (Array.isArray(value)) return `[${value.map(pyJsonDumps).join(", ")}]`;
+  if (typeof value === "object") {
+    const items = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${JSON.stringify(k)}: ${pyJsonDumps(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return JSON.stringify(String(value));
+}

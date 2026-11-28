@@ -16,8 +16,11 @@ export interface RunOptions {
   signal?: AbortSignal | undefined;
   env?: Record<string, string | undefined> | undefined;
   maxOutput?: number | undefined;
-  /** `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен. */
-  stderr?: "merge" | "discard" | undefined;
+  /**
+   * `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен;
+   * `"separate"` — stderr отдельно, в `RunResult.stderrText`.
+   */
+  stderr?: "merge" | "discard" | "separate" | undefined;
   /** Текст для stdin: пишется целиком, затем stdin закрывается. Нет — stdin закрыт сразу. */
   input?: string | undefined;
 }
@@ -29,6 +32,8 @@ export interface RunResult {
   aborted: boolean;
   /** Вывод длиннее `maxOutput`: середина вырезана `capOutput`. */
   truncated: boolean;
+  /** Только при `stderr: "separate"`: stderr (сообщение об ошибке запуска — тоже здесь). */
+  stderrText?: string;
 }
 
 export class ShellNotFound extends LunaError {
@@ -37,8 +42,9 @@ export class ShellNotFound extends LunaError {
 
 /**
  * Единственное место, где запускаются дочерние процессы: stdin закрыт (или получает `input`),
- * stdout+stderr собираются вместе (или stderr отбрасывается), вывод декодируется как UTF-8, окно скрыто,
- * на POSIX процесс — лидер своей группы (убивается вместе с потомками).
+ * stdout+stderr собираются вместе (или stderr отбрасывается, или собирается отдельно), вывод
+ * декодируется как UTF-8, окно скрыто, на POSIX процесс — лидер своей группы (убивается
+ * вместе с потомками).
  */
 export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunResult> {
   const [command, ...args] = argv;
@@ -61,9 +67,11 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       child.stdin.on("error", () => {});
       child.stdin.end(opts.input);
     }
+    const separate = opts.stderr === "separate";
     const chunks: Buffer[] = [];
+    const errChunks: Buffer[] = separate ? [] : chunks;
     child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => errChunks.push(chunk));
 
     let timedOut = false;
     let aborted = false;
@@ -86,8 +94,22 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       clearTimeout(timer);
       if (IS_WIN && child.pid !== undefined) winJobs()?.forget(child.pid);
       opts.signal?.removeEventListener("abort", onAbort);
-      const text = override ?? new TextDecoder().decode(Buffer.concat(chunks));
+      const decode = (parts: Buffer[]) => new TextDecoder().decode(Buffer.concat(parts));
       const limit = opts.maxOutput ?? DEFAULT_MAX_OUTPUT;
+      if (separate) {
+        const text = override === undefined ? decode(chunks) : "";
+        const errText = override ?? decode(errChunks);
+        resolve({
+          exitCode,
+          output: capOutput(text, limit),
+          timedOut,
+          aborted,
+          truncated: text.length > limit || errText.length > limit,
+          stderrText: capOutput(errText, limit),
+        });
+        return;
+      }
+      const text = override ?? decode(chunks);
       resolve({
         exitCode,
         output: capOutput(text, limit),
@@ -115,7 +137,8 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
 }
 
 /**
- * Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout.
+ * Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout
+ * (при `stderr: "separate"` — отдельно, в `stderrText`).
  * `shell` — префикс argv оболочки (по умолчанию `findShell()`); бросает `ShellNotFound`.
  */
 export function runCommand(
@@ -123,7 +146,8 @@ export function runCommand(
   opts: RunOptions,
   shell: () => readonly string[] = defaultShell,
 ): Promise<RunResult> {
-  return runArgv([...shell(), `exec 2>&1\n${command}`], opts);
+  const merge = opts.stderr === "separate" ? "" : "exec 2>&1\n";
+  return runArgv([...shell(), `${merge}${command}`], opts);
 }
 
 export function killTree(pid: number): void {
