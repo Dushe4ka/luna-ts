@@ -40,8 +40,11 @@ const trustDir = (path: string) => {
   index.close();
 };
 
+// каталог состояния Luna — вне проекта (внутри него undo выключается)
+let stateHome: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "кли-"));
+  stateHome = mkdtempSync(join(tmpdir(), "кли-state-"));
   writeFileSync(join(dir, "README.md"), "# Demo\n");
   stdout = [];
   stderr = [];
@@ -53,7 +56,7 @@ beforeEach(() => {
     env: {
       LUNA_DB: db,
       XDG_CONFIG_HOME: join(dir, "cfg"),
-      XDG_STATE_HOME: join(dir, "state"),
+      XDG_STATE_HOME: stateHome,
       DEEPSEEK_API_KEY: "test-key",
       ANTHROPIC_API_KEY: "test-key",
     },
@@ -67,7 +70,10 @@ beforeEach(() => {
       ]),
   };
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(stateHome, { recursive: true, force: true });
+});
 
 describe("luna CLI", () => {
   test("--version", async () => {
@@ -122,7 +128,7 @@ describe("luna CLI", () => {
     real.env = {
       LUNA_DB: db,
       XDG_CONFIG_HOME: join(dir, "cfg"),
-      XDG_STATE_HOME: join(dir, "state"),
+      XDG_STATE_HOME: stateHome,
     };
     expect(await main(["run", "--provider", "deepseek", "x"], real)).toBe(1);
     const all = stderr.join("") + stdout.join("");
@@ -205,7 +211,7 @@ describe("luna CLI", () => {
       deps.env = {
         LUNA_DB: db,
         XDG_CONFIG_HOME: join(dir, "cfg"),
-        XDG_STATE_HOME: join(dir, "state"),
+        XDG_STATE_HOME: stateHome,
       };
       deps.makeProvider = () => {
         made = true;
@@ -496,10 +502,22 @@ describe("permission rules and --yes", () => {
     expect(made).toBe(false);
   });
 
+  test("undo is off, with one warning, when the state dir is inside the project", async () => {
+    deps.env = { ...deps.env, XDG_STATE_HOME: join(dir, "state-in-project") };
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+    const notices = stdout
+      .map((line) => JSON.parse(line) as { event: string; text?: string })
+      .filter((e) => e.event === "notice" && e.text?.startsWith("undo is off"));
+    expect(notices).toHaveLength(1);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(true);
+    expect(existsSync(join(dir, "state-in-project"))).toBe(false);
+  });
+
   test("writes are journalled for /undo", async () => {
     deps.makeProvider = writeBoth;
     expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
-    const undoDir = join(undoStateDir(dir, join(dir, "state", "luna")), "sessions");
+    const undoDir = join(undoStateDir(dir, join(stateHome, "luna")), "sessions");
     const sessions = readdirSync(undoDir);
     expect(sessions.length).toBe(1);
     expect(existsSync(join(dir, ".luna", "undo"))).toBe(false);
@@ -508,7 +526,7 @@ describe("permission rules and --yes", () => {
   });
 
   test("each run prunes undo journals beyond the last 20 sessions", async () => {
-    const undoDir = join(undoStateDir(dir, join(dir, "state", "luna")), "sessions");
+    const undoDir = join(undoStateDir(dir, join(stateHome, "luna")), "sessions");
     let first = "";
     for (let i = 0; i < 22; i++) {
       deps.makeProvider = writeBoth;
@@ -549,7 +567,7 @@ describe("permission rules and --yes", () => {
       await git("init", "-q");
       await git("add", "README.md");
       await git("commit", "-qm", "init");
-      const state = undoStateDir(dir, join(dir, "state", "luna"));
+      const state = undoStateDir(dir, join(stateHome, "luna"));
       const undoDir = join(state, "sessions");
       const refs = async () =>
         (

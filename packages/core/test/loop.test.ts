@@ -48,15 +48,21 @@ let log: EventLog;
 let ws: Workspace;
 let sid: string;
 
+// каталог состояния /undo — вне проекта (внутри него undo выключается)
+let stateDir: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "цикл-"));
+  stateDir = mkdtempSync(join(tmpdir(), "цикл-state-"));
   writeFileSync(join(dir, "a.txt"), "alpha\n");
   writeFileSync(join(dir, "b.txt"), "beta\n");
   ws = new Workspace(dir);
   log = new EventLog(":memory:");
   sid = log.create(ws.root);
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+});
 
 function agent(provider: FakeProvider, extra: Partial<AgentOptions> = {}): Agent {
   return new Agent({
@@ -652,7 +658,7 @@ describe("Agent.run: policy and approvals", () => {
 
 describe("Agent.run: undo journal", () => {
   test("undo after a turn skips a file the user edited since", async () => {
-    const undo = await UndoJournal.open(ws.root, sid, { stateDir: join(dir, "state") });
+    const undo = await UndoJournal.open(ws.root, sid, { stateDir });
     const fake = new FakeProvider([
       FakeProvider.call("write_file", { file_path: "n.py", content: "x = 2\n" }, "c1"),
       FakeProvider.text("done"),
@@ -667,7 +673,7 @@ describe("Agent.run: undo journal", () => {
 
   gitTest("git undo leaves a file edited outside Luna during the turn", async () => {
     await gitProject();
-    const undo = await UndoJournal.open(ws.root, sid, { stateDir: join(dir, "state") });
+    const undo = await UndoJournal.open(ws.root, sid, { stateDir });
     const editor = defineTool({
       name: "editor",
       description: "Stands in for the user's editor saving a file while the turn runs.",
@@ -706,7 +712,7 @@ describe("Agent.run: undo journal", () => {
 
   gitTest("git undo after a command restores and names its files", async () => {
     await gitProject();
-    const undo = await UndoJournal.open(ws.root, sid, { stateDir: join(dir, "state") });
+    const undo = await UndoJournal.open(ws.root, sid, { stateDir });
     const fake = new FakeProvider([
       FakeProvider.call("execute", { command: "printf changed > c.txt" }, "c1"),
       FakeProvider.text("done"),
@@ -804,7 +810,7 @@ describe("Agent.run: undo journal", () => {
   test.if(posix && HAS_GIT)("git undo of a deleted symlink restores the link", async () => {
     await gitProject();
     symlinkSync("c.txt", join(dir, "link"));
-    const undo = await UndoJournal.open(ws.root, sid, { stateDir: join(dir, "state") });
+    const undo = await UndoJournal.open(ws.root, sid, { stateDir });
     const fake = new FakeProvider([
       FakeProvider.call("delete", { file_path: "link" }, "c1"),
       FakeProvider.text("done"),

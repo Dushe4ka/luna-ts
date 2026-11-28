@@ -76,5 +76,7 @@ export function userStateDir(
   if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, "luna");
   if (platform === "win32" && env.LOCALAPPDATA)
     return win32.join(env.LOCALAPPDATA, "luna", "state");
-  return join(homedir(), ".local", "state", "luna");
+  // как Python `expanduser("~")`: на POSIX — `$HOME`
+  const home = (platform !== "win32" && env.HOME) || homedir();
+  return join(home, ".local", "state", "luna");
 }

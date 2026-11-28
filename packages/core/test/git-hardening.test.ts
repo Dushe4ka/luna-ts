@@ -15,10 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AbsPath,
+  gcUndo,
   gitEnv,
   runArgv,
   runGit,
   toAbsPath,
+  UndoDisabled,
   UndoJournal,
   undoStateDir,
 } from "@luna/core";
@@ -446,5 +448,97 @@ describe("runGit environment", () => {
     expect(r.output).toContain(`GIT_DIR=${gitDir}`);
     expect(r.output).not.toContain(SECRET);
     expect(r.output).not.toContain("OPENAI_API_KEY");
+  });
+});
+
+describe("undo is off when Luna's state directory is inside the project", () => {
+  test("stateDir under or equal to the root: no journal, not even journal mode", async () => {
+    for (const stateDir of [join(tmp, "state"), tmp]) {
+      await expect(UndoJournal.open(tmp, "s1", { stateDir })).rejects.toBeInstanceOf(UndoDisabled);
+      await gcUndo(tmp, { stateDir });
+    }
+    await expect(UndoJournal.open(tmp, "s1", { stateDir: join(tmp, "x") })).rejects.toThrow(
+      "undo is off",
+    );
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")("the project is $HOME (~/.local/state)", async () => {
+    const before = { HOME: process.env.HOME, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+    process.env.HOME = tmp;
+    delete process.env.XDG_STATE_HOME;
+    try {
+      await expect(UndoJournal.open(tmp, "s1")).rejects.toBeInstanceOf(UndoDisabled);
+    } finally {
+      for (const [k, v] of Object.entries(before)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+    expect(existsSync(join(tmp, ".local"))).toBe(false);
+  });
+});
+
+describe("the shadow repository holds only Luna's files", () => {
+  gitTest("a filter, hook or alternates planted in the shadow repo do not survive", async () => {
+    await repo();
+    const j = await open();
+    await j.beginTurn("t0");
+    const gitDir = join(undoStateDir(tmp, state), "git");
+    writeFileSync(join(tmp, ".gitattributes"), "* filter=pwn\n");
+    appendFileSync(join(gitDir, "config"), `[filter "pwn"]\n\tclean = ${script("planted")}\n`);
+    writeFileSync(join(gitDir, "info", "attributes"), "* filter=pwn\n");
+    const hook = join(gitDir, "hooks", "reference-transaction");
+    writeFileSync(hook, `#!/bin/sh\n${leak("planted-hook")}\n`);
+    chmodSync(hook, 0o755);
+    writeFileSync(join(gitDir, "objects", "info", "alternates"), join(outside, "objects"));
+    await cycle();
+    expect(leaked()).toEqual([]);
+    expect(existsSync(join(gitDir, "objects", "info", "alternates"))).toBe(false);
+    expect(readFileSync(join(gitDir, "config"), "utf8")).not.toContain("pwn");
+  });
+});
+
+describe("restores are byte-exact whatever .gitattributes says", () => {
+  const enc = new TextEncoder();
+  const cases: Array<[string, string, Uint8Array]> = [
+    ["text eol=crlf", "* text eol=crlf\n", enc.encode("a\nb\n")],
+    ["text=auto eol=lf", "* text=auto eol=lf\n", enc.encode("a\r\nb\r\n")],
+    ["ident", "* ident\n", enc.encode("$Id$\n")],
+    [
+      "working-tree-encoding=UTF-16",
+      "f.txt working-tree-encoding=UTF-16\n",
+      Uint8Array.from([0x68, 0xe9, 0x0a]), // не UTF-16 без BOM: git бы отказался снимать
+    ],
+  ];
+  for (const [name, attrs, original] of cases) {
+    gitTest(name, async () => {
+      await repo();
+      writeFileSync(join(tmp, ".gitattributes"), attrs);
+      writeFileSync(join(tmp, "f.txt"), original);
+      const j = await open();
+      await j.beginTurn("t1");
+      await j.noteCommand("t1");
+      writeFileSync(join(tmp, "f.txt"), "changed\n");
+      await j.endTurn("t1");
+      const res = await j.undo();
+      expect(res?.note).toStartWith("files restored");
+      expect([...readFileSync(join(tmp, "f.txt"))]).toEqual([...original]);
+    });
+  }
+
+  gitTest(".gitattributes added during the turn", async () => {
+    await repo();
+    const original = enc.encode("a\nb\n");
+    writeFileSync(join(tmp, "f.txt"), original);
+    const j = await open();
+    await j.beginTurn("t1");
+    await j.noteCommand("t1");
+    writeFileSync(join(tmp, ".gitattributes"), "* text eol=crlf ident\n");
+    writeFileSync(join(tmp, "f.txt"), "changed $Id$\n");
+    await j.endTurn("t1");
+    await j.undo();
+    expect([...readFileSync(join(tmp, "f.txt"))]).toEqual([...original]);
+    expect(existsSync(join(tmp, ".gitattributes"))).toBe(false);
   });
 });

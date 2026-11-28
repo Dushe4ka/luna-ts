@@ -17,6 +17,7 @@ import {
   RulesFileError,
   rejectAll,
   toAbsPath,
+  UndoDisabled,
   UndoJournal,
   userConfigDir,
   userStateDir,
@@ -145,15 +146,21 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   } catch {
     // best effort: неудачная уборка не мешает работе
   }
-  let undo: UndoJournal;
+  let undo: UndoJournal | undefined;
+  let undoOff: TurnEvent | undefined;
   try {
     undo = await UndoJournal.open(workspace.root, sessionId, {
       stateDir: userStateDir(deps.env),
     });
   } catch (err) {
-    log.close();
-    deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
+    if (err instanceof UndoDisabled) {
+      // fail closed: без журнала вовсе, но работа продолжается
+      undoOff = { event: "notice", level: "warn", text: err.message };
+    } else {
+      log.close();
+      deps.err(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
   }
   const agent = new Agent({
     provider,
@@ -172,7 +179,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     }),
     // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
     approver: rejectAll,
-    undo,
+    ...(undo ? { undo } : {}),
   });
   const controller = new AbortController();
   const onSigint = () => controller.abort();
@@ -180,6 +187,10 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
+  if (undoOff) {
+    if (values.json) deps.out(`${JSON.stringify(undoOff)}\n`);
+    else render(undoOff, deps);
+  }
   try {
     for await (const event of agent.run(sessionId, { text: prompt }, controller.signal)) {
       if (event.event === "error") failed = true;
