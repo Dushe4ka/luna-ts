@@ -393,6 +393,10 @@ export class Agent {
           { signal },
         );
         for (const note of outcome.notices) yield info(note);
+        if (signal.aborted) {
+          yield this.cancelled(sessionId, turnId, st);
+          return;
+        }
         if (outcome.block && outcome.message && steps < this.maxSteps) {
           log.append(sessionId, "user", { message: userMessage(outcome.message) });
           continue;
@@ -793,7 +797,9 @@ export class Agent {
       const info = await lstat(target).catch(() => null);
       if (info?.isSymbolicLink()) throw new Error(`${OVERFLOW_DIR}/${name} is a symbolic link`);
     }
-    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | (NOFOLLOW ?? 0);
+    // O_NONBLOCK: FIFO на месте файла — ENXIO, а не вечное ожидание читателя
+    const flags =
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | (NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     const handle = await open(target, flags, 0o644);
     try {
       const info = await handle.stat();

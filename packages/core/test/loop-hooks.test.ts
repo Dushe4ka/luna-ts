@@ -28,6 +28,7 @@ import {
   ModelRoles,
   ok,
   Policy,
+  runArgv,
   type UndoJournal,
   Workspace,
 } from "@luna/core";
@@ -182,6 +183,23 @@ describe("tool output clipping", () => {
     );
     expect(result(2).text).toContain("the full output could not be saved (");
     expect(readFileSync(join(dir, "main.py"), "utf8")).toBe("print()\n");
+  });
+
+  test.if(posix)("a FIFO at the overflow path does not hang the turn", async () => {
+    mkdirSync(join(dir, ".luna", "tool-output"), { recursive: true });
+    const made = await runArgv(["mkfifo", join(dir, ".luna", "tool-output", "c1.txt")], {
+      cwd: ws.root,
+      timeoutMs: 5_000,
+    });
+    expect(made.exitCode).toBe(0);
+    bigFile();
+    const begun = Date.now();
+    const events = await turn(
+      agent(new FakeProvider([readBig(), FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
+    );
+    expect(Date.now() - begun).toBeLessThan(5_000);
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(result(2).text).toContain("the full output could not be saved (");
   });
 
   test.if(posix)("the overflow file never writes through a hard link", async () => {
@@ -476,6 +494,24 @@ describe("hooks and cancellation", () => {
     expect(events.some((e) => e.event === "tool_started")).toBe(false);
     await Bun.sleep(2_500);
     expect(existsSync(join(dir, "marker"))).toBe(false);
+  });
+
+  test("a turn cancelled during turn_end ends as cancelled", async () => {
+    const ac = new AbortController();
+    const hooks = new Hooks();
+    hooks.add("turn_end", async () => {
+      ac.abort();
+      return { block: true, message: "again" };
+    });
+    const a = agent(new FakeProvider([FakeProvider.text("done")]), { hooks });
+    const events: TurnEvent[] = [];
+    for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(events.some((e) => e.event === "turn_done")).toBe(false);
+    const types = log.records(sid).map((r) => r.type);
+    expect(types.at(-1)).toBe("cancelled");
+    expect(types.filter((t) => t === "cancelled").length).toBe(1);
+    expect(types).not.toContain("turn_done");
   });
 
   test("post_tool hooks get a grace period after a cancel, then are cut off", async () => {
