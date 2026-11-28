@@ -255,7 +255,7 @@ export function pyJsonDumps(value: unknown): string {
 /** Python `json.dumps(value)` (по умолчанию `ensure_ascii=True`): не-ASCII как `\\uXXXX`. */
 export function pyJsonDumpsAscii(value: unknown): string {
   return pyJsonDumps(value).replace(
-    /[\u0080-\uffff]/g,
+    /[\u007f-\uffff]/g,
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }

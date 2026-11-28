@@ -32,6 +32,7 @@ import {
   TurnEvent as TurnEventSchema,
   userMessage,
 } from "@luna/protocol";
+import { pyJsonDumpsAscii } from "../src/policy/pystr.ts";
 
 let dir: string;
 let ws: Workspace;
@@ -137,12 +138,22 @@ describe("estimateTokens", () => {
     // json.dumps({"k": "я"}) == '{"k": "\\u044f"}' — 15 символов, плюс имя "ab"
     expect(estimateTokens(req)).toBe(Math.floor(17 / 4));
   });
+
+  test("DEL and astral characters escape like Python json.dumps", () => {
+    expect(pyJsonDumpsAscii({ k: "\u007f" })).toBe('{"k": "\\u007f"}');
+    expect(pyJsonDumpsAscii({ k: "~я😀" })).toBe('{"k": "~\\u044f\\ud83d\\ude00"}');
+  });
 });
 
 describe("Compactor", () => {
   test("SUMMARY_PROMPT is the Python text", () => {
-    expect(SUMMARY_PROMPT.startsWith("You compress a coding session")).toBe(true);
-    expect(SUMMARY_PROMPT.endsWith("Do not invent anything.")).toBe(true);
+    expect(SUMMARY_PROMPT).toBe(
+      "You compress a coding session so the work can continue without the full transcript.\n" +
+        "Write a dense summary in the language of the conversation with these sections:\n" +
+        "Goal; Decisions and constraints; Files touched (paths and what changed); Commands run\n" +
+        "and their results; Open problems and next steps. Keep exact names, paths, error\n" +
+        "messages and numbers. Do not invent anything.",
+    );
   });
 
   // test_manual_compact_keeps_last_turns
@@ -206,6 +217,25 @@ describe("Compactor", () => {
       text: "compaction skipped: not now",
     });
     expect(seen).toEqual([{ session_id: sid, messages: 4, event: "pre_compact" }]);
+  });
+
+  test("a cancel during pre_compact shows no hook notices and writes nothing", async () => {
+    const ac = new AbortController();
+    const hooks = new Hooks();
+    // первый хук даёт уведомление о таймауте, второй отменяет ход
+    hooks.add("pre_compact", () => new Promise(() => {}), { timeoutMs: 10 });
+    hooks.add("pre_compact", async () => {
+      ac.abort();
+      return null;
+    });
+    const summarizer = new FakeProvider([FakeProvider.text("S")]);
+    const c = new Compactor({ provider: summarizer });
+    const events = await all(
+      c.compact(makeAgent(new FakeProvider([]), { hooks }), sid, { signal: ac.signal }),
+    );
+    expect(events).toEqual([]);
+    expect(summarizer.requests.length).toBe(0);
+    expect(log.records(sid).some((r) => r.type === "compacted")).toBe(false);
   });
 
   // test_failure_leaves_history_alone

@@ -217,8 +217,8 @@ export class Compactor {
       { session_id: sessionId, messages: old.length },
       { signal },
     );
-    for (const note of outcome.notices) yield notice("info", note);
     if (signal?.aborted) return; // отмену записывает цикл
+    for (const note of outcome.notices) yield notice("info", note);
     if (outcome.block) {
       if (automatic) state.set("compaction_blocked", entryCount());
       yield notice("info", `compaction skipped: ${outcome.message || "blocked by a hook"}`);
