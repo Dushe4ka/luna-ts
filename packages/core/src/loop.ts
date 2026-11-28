@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, open } from "node:fs/promises";
-import { dirname, relative, sep } from "node:path";
+import { lstat, mkdir, open } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import {
   type ApprovalRequest,
   addUsage,
@@ -101,10 +102,13 @@ const DEFAULT_MAX_STEPS = 50;
 const DEFAULT_TOOL_OUTPUT_BUDGET = 30_000;
 /** Python `output[:20_000]` в payload `post_tool`. */
 const POST_TOOL_OUTPUT = 20_000;
-/** Каталог полных выводов относительно корня проекта. */
-const OVERFLOW_DIR = ".luna/tool-output";
-/** Запись не идёт через симлинк на месте файла (на Windows флага нет). */
-const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+/** Каталог полных выводов относительно корня проекта, по компонентам. */
+const OVERFLOW_PARTS = [".luna", "tool-output"] as const;
+const OVERFLOW_DIR = OVERFLOW_PARTS.join("/");
+/** Запись не идёт через симлинк на месте файла (на Windows флага нет — там `lstat`). */
+const NOFOLLOW: number | undefined = fsConstants.O_NOFOLLOW;
+/** Python `_GRACE`: сколько хуки `post_tool` ещё ждутся после отмены хода. */
+const POST_TOOL_GRACE_MS = 2_000;
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
 interface Pending {
@@ -166,8 +170,33 @@ const info = (text: string): TurnEvent => ({ event: "notice", level: "info", tex
 const outputText = (output: ToolOutput): string =>
   output.content.map((p) => (p.type === "text" ? p.text : "")).join("");
 
-/** Имя файла из id вызова: id приходит от модели и не должен стать путём. */
-const overflowName = (callId: string): string => callId.replace(/[^A-Za-z0-9_-]/g, "_") || "_";
+/**
+ * Имя файла из id вызова: id приходит от модели и не должен стать путём. Если id пришлось
+ * очистить, добавляется короткий хеш исходного id (`a.b` и `a/b` не сталкиваются).
+ */
+function overflowName(callId: string): string {
+  const clean = callId.replace(/[^A-Za-z0-9_-]/g, "_");
+  if (clean === callId && clean !== "") return clean;
+  return `${clean}-${createHash("sha256").update(callId).digest("hex").slice(0, 8)}`;
+}
+
+/** Сигнал, который отменяется через `ms` после отмены `signal` (Python watchdog `_GRACE`). */
+function withGrace(signal: AbortSignal, ms: number): { signal: AbortSignal; dispose(): void } {
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => {
+    timer = setTimeout(() => ac.abort(signal.reason), ms);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: ac.signal,
+    dispose() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    },
+  };
+}
 
 const journalWarning = (what: string, err: unknown): TurnEvent =>
   warn(`undo journal: ${what} failed (${errorText(err)}); /undo may not cover this turn`);
@@ -266,10 +295,14 @@ export class Agent {
     const images = input.images ?? [];
     const user = userMessage(input.text, images);
     if (first) {
-      const outcome = await this.hooks.run("session_start", {
-        session_id: sessionId,
-        workdir: log.info(sessionId)?.workdir ?? this.opts.workspace.root,
-      });
+      const outcome = await this.hooks.run(
+        "session_start",
+        {
+          session_id: sessionId,
+          workdir: log.info(sessionId)?.workdir ?? this.opts.workspace.root,
+        },
+        { signal },
+      );
       for (const note of outcome.notices) yield info(note);
       if (outcome.context) user.content.push(textBlock(`\n\n${outcome.context}`));
     }
@@ -354,11 +387,11 @@ export class Agent {
         stopReason = acc.stopReason;
         if (stopReason === "max_tokens")
           yield { event: "notice", level: "warn", text: "the answer was cut off at max_tokens" };
-        const outcome = await this.hooks.run("turn_end", {
-          session_id: sessionId,
-          turn_id: turnId,
-          text: messageText(message),
-        });
+        const outcome = await this.hooks.run(
+          "turn_end",
+          { session_id: sessionId, turn_id: turnId, text: messageText(message) },
+          { signal },
+        );
         for (const note of outcome.notices) yield info(note);
         if (outcome.block && outcome.message && steps < this.maxSteps) {
           log.append(sessionId, "user", { message: userMessage(outcome.message) });
@@ -529,8 +562,9 @@ export class Agent {
   }
 
   /**
-   * Политика и подтверждение для одного вызова (порт Python `_prepare`). Бросает только
-   * при сбое политики — вызывающий превращает это в результат-ошибку.
+   * Политика, подтверждение и хуки `pre_tool` для одного вызова (порт Python `_prepare`).
+   * Бросает при сбое политики или реестра хуков — вызывающий превращает это в
+   * результат-ошибку.
    */
   private async *prepare(
     sessionId: string,
@@ -550,7 +584,7 @@ export class Agent {
     const pre = await this.hooks.run(
       "pre_tool",
       { session_id: sessionId, tool: call.name, args },
-      { tool: call.name },
+      { tool: call.name, signal },
     );
     for (const note of pre.notices) yield info(note);
     if (pre.block)
@@ -664,31 +698,32 @@ export class Agent {
     signal: AbortSignal,
   ): Promise<ToolOutput> {
     let out = output;
-    // отменённый ход не ждёт хуков: закрытие генератора ждёт завершения всех вызовов
-    if (!signal.aborted) {
-      try {
-        const post = await this.hooks.run(
-          "post_tool",
-          {
-            session_id: sessionId,
-            tool: call.name,
-            args,
-            ok: !out.isError,
-            output: pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
-          },
-          { tool: call.name },
-        );
-        for (const note of post.notices) push(info(note));
-        if (post.context || post.block) {
-          out = {
-            content: [...out.content, textBlock(`\n\n${post.message || post.context}`)],
-            isError: out.isError || post.block,
-            detail: out.detail,
-          };
-        }
-      } catch (err) {
-        push(warn(`post_tool hooks for ${call.name} failed: ${errorText(err)}`));
+    // после отмены хуки ждутся не дольше `_GRACE`: закрытие генератора ждёт всех вызовов
+    const grace = withGrace(signal, POST_TOOL_GRACE_MS);
+    try {
+      const post = await this.hooks.run(
+        "post_tool",
+        {
+          session_id: sessionId,
+          tool: call.name,
+          args,
+          ok: !out.isError,
+          output: pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
+        },
+        { tool: call.name, signal: grace.signal },
+      );
+      for (const note of post.notices) push(info(note));
+      if (post.context || post.block) {
+        out = {
+          content: [...out.content, textBlock(`\n\n${post.message || post.context}`)],
+          isError: out.isError || post.block,
+          detail: out.detail,
+        };
       }
+    } catch (err) {
+      push(warn(`post_tool hooks for ${call.name} failed: ${errorText(err)}`));
+    } finally {
+      grace.dispose();
     }
     out = await this.clip(out, call.id);
     try {
@@ -711,10 +746,10 @@ export class Agent {
     const length = pyLen(full);
     const budget = this.toolOutputBudget;
     if (length <= budget) return output;
-    const rel = `${OVERFLOW_DIR}/${overflowName(callId)}.txt`;
+    const name = `${overflowName(callId)}.txt`;
     let where: string;
     try {
-      await this.saveOverflow(rel, full);
+      const rel = await this.saveOverflow(name, full);
       where = `full output saved to ${rel} — read it with read_file`;
     } catch (err) {
       where = `the full output could not be saved (${errorText(err)})`;
@@ -733,22 +768,44 @@ export class Agent {
   }
 
   /**
-   * Запись внутри проекта: путь разрешается через `Workspace` (симлинк `.luna` или
-   * `tool-output` наружу — ошибка), после `mkdir` проверяется снова, а сам файл открывается
-   * без следования по симлинку.
+   * Запись внутри проекта. Каталоги создаются по одному, и каждый после создания разрешается
+   * через `Workspace` (симлинк `.luna` или `tool-output` наружу — ошибка, `mkdir` за пределами
+   * корня не идёт). Сам файл открывается без следования по симлинку (`O_NOFOLLOW`; на Windows
+   * флага нет — симлинк отсекает `lstat`, между ним и `open` остаётся окно гонки) и без
+   * `O_TRUNC`: обрезается, только если это обычный файл без других жёстких ссылок, иначе
+   * запись пошла бы в чужой файл проекта мимо политики и /undo.
    */
-  private async saveOverflow(rel: string, text: string): Promise<void> {
+  private async saveOverflow(name: string, text: string): Promise<string> {
     const { workspace } = this.opts;
-    const target = workspace.resolve(rel);
-    await mkdir(dirname(target), { recursive: true });
-    if (workspace.resolve(rel) !== target) throw new Error(`${rel} changed while saving`);
-    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | NOFOLLOW;
+    let dir: string = workspace.root;
+    const done: string[] = [];
+    for (const part of OVERFLOW_PARTS) {
+      try {
+        await mkdir(join(dir, part));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+      done.push(part);
+      dir = workspace.resolve(done.join("/"));
+    }
+    const target = join(dir, name);
+    if (NOFOLLOW === undefined) {
+      const info = await lstat(target).catch(() => null);
+      if (info?.isSymbolicLink()) throw new Error(`${OVERFLOW_DIR}/${name} is a symbolic link`);
+    }
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | (NOFOLLOW ?? 0);
     const handle = await open(target, flags, 0o644);
     try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink > 1) {
+        throw new Error(`${OVERFLOW_DIR}/${name} is not a plain file`);
+      }
+      await handle.truncate(0);
       await handle.writeFile(text, "utf8");
     } finally {
       await handle.close();
     }
+    return `${OVERFLOW_DIR}/${name}`;
   }
 
   /** Отметка в журнале /undo перед вызовом; ошибку журнала бросает вызывающему. */

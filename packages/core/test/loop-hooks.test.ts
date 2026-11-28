@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -16,6 +18,7 @@ import {
   type AgentOptions,
   buildContext,
   builtinTools,
+  CommandHook,
   defineTool,
   EventLog,
   FakeProvider,
@@ -25,6 +28,7 @@ import {
   ModelRoles,
   ok,
   Policy,
+  type UndoJournal,
   Workspace,
 } from "@luna/core";
 import {
@@ -151,8 +155,60 @@ describe("tool output clipping", () => {
     await turn(
       agent(new FakeProvider([call, FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
     );
-    expect(result(2).text).toContain(".luna/tool-output/______x.txt");
-    expect(existsSync(join(dir, ".luna", "tool-output", "______x.txt"))).toBe(true);
+    const name = /\.luna\/tool-output\/(______x-[0-9a-f]{8}\.txt)/.exec(result(2).text)?.[1];
+    expect(name).toBeDefined();
+    expect(existsSync(join(dir, ".luna", "tool-output", name ?? ""))).toBe(true);
+  });
+
+  test("sanitised call ids do not collide", async () => {
+    bigFile();
+    const read = (id: string) =>
+      FakeProvider.call("read_file", { file_path: "big.txt", limit: 3000 }, id);
+    await turn(
+      agent(new FakeProvider([read("a.b"), read("a/b"), FakeProvider.text("ok")]), {
+        toolOutputBudget: 5000,
+      }),
+    );
+    expect(readdirSync(join(dir, ".luna", "tool-output")).length).toBe(2);
+  });
+
+  test.if(posix)("the overflow file never writes through an in-project symlink", async () => {
+    writeFileSync(join(dir, "main.py"), "print()\n");
+    mkdirSync(join(dir, ".luna", "tool-output"), { recursive: true });
+    symlinkSync(join(dir, "main.py"), join(dir, ".luna", "tool-output", "c1.txt"));
+    bigFile();
+    await turn(
+      agent(new FakeProvider([readBig(), FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
+    );
+    expect(result(2).text).toContain("the full output could not be saved (");
+    expect(readFileSync(join(dir, "main.py"), "utf8")).toBe("print()\n");
+  });
+
+  test.if(posix)("the overflow file never writes through a hard link", async () => {
+    writeFileSync(join(dir, "main.py"), "print()\n");
+    mkdirSync(join(dir, ".luna", "tool-output"), { recursive: true });
+    linkSync(join(dir, "main.py"), join(dir, ".luna", "tool-output", "c1.txt"));
+    bigFile();
+    await turn(
+      agent(new FakeProvider([readBig(), FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
+    );
+    expect(result(2).text).toContain("is not a plain file");
+    expect(readFileSync(join(dir, "main.py"), "utf8")).toBe("print()\n");
+  });
+
+  test.if(posix)("a .luna link out of the project creates no directory outside", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "снаружи-"));
+    try {
+      symlinkSync(join(outside, "missing"), join(dir, ".luna"));
+      bigFile();
+      await turn(
+        agent(new FakeProvider([readBig(), FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
+      );
+      expect(result(2).text).toContain("the full output could not be saved (");
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test("a small output is untouched; the default budget is 30 000", async () => {
@@ -247,6 +303,15 @@ describe("hooks in the loop", () => {
       original(name, args, success);
     };
     const order: string[] = [];
+    const journal: string[] = [];
+    const undo = {
+      beginTurn: async () => {},
+      beforeWrite: async (_turn: string, rel: string) => {
+        journal.push(rel);
+      },
+      noteCommand: async () => {},
+      endTurn: async () => {},
+    } as unknown as UndoJournal;
     const a = agent(
       new FakeProvider([
         FakeProvider.call("write_file", { file_path: "n.txt", content: "x" }, "w1"),
@@ -255,6 +320,7 @@ describe("hooks in the loop", () => {
       {
         hooks,
         policy,
+        undo,
         approver: async () => {
           order.push("approval");
           return { type: "edit", args: { file_path: "edited.txt", content: "y" } };
@@ -274,6 +340,7 @@ describe("hooks in the loop", () => {
     expect(existsSync(join(dir, "hooked.txt"))).toBe(true);
     expect(existsSync(join(dir, "edited.txt"))).toBe(false);
     expect(after).toEqual([{ file_path: "hooked.txt", content: "from hook" }]);
+    expect(journal).toEqual(["hooked.txt"]);
     expect(events.find((e) => e.event === "tool_started")).toMatchObject({
       args: { file_path: "hooked.txt", content: "from hook" },
     });
@@ -375,6 +442,72 @@ describe("hooks in the loop", () => {
     );
     expect(result(2)).toEqual({ text: "ls failed: TypeError: bad", isError: true });
     expect(events.at(-1)?.event).toBe("turn_done");
+  });
+});
+
+describe("hooks and cancellation", () => {
+  test("a cancelled turn does not wait for a slow pre_tool command hook", async () => {
+    const started = join(dir, "started").replaceAll("\\", "/");
+    const marker = join(dir, "marker").replaceAll("\\", "/");
+    const hooks = new Hooks();
+    // внук через ~2 с создал бы `marker`: отмена должна убить всё дерево хука
+    hooks.add(
+      "pre_tool",
+      new CommandHook(`touch '${started}'; (sleep 2; touch '${marker}') & sleep 30`, {
+        cwd: ws.root,
+        timeoutMs: 60_000,
+      }),
+      { timeoutMs: 65_000 },
+    );
+    const a = agent(new FakeProvider([FakeProvider.call("ls", {}), FakeProvider.text("ok")]), {
+      hooks,
+    });
+    const ac = new AbortController();
+    const events: TurnEvent[] = [];
+    const begun = Date.now();
+    const running = (async () => {
+      for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+    })();
+    while (!existsSync(join(dir, "started"))) await Bun.sleep(20);
+    ac.abort();
+    await running;
+    expect(Date.now() - begun).toBeLessThan(10_000);
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(events.some((e) => e.event === "tool_started")).toBe(false);
+    await Bun.sleep(2_500);
+    expect(existsSync(join(dir, "marker"))).toBe(false);
+  });
+
+  test("post_tool hooks get a grace period after a cancel, then are cut off", async () => {
+    const hooks = new Hooks();
+    let gotSignal: AbortSignal | undefined;
+    hooks.add("post_tool", (_payload, signal) => {
+      gotSignal = signal;
+      return new Promise(() => {}); // никогда не отвечает
+    });
+    const ac = new AbortController();
+    const slow = defineTool({
+      name: "slow",
+      description: "Wait for the cancel.",
+      params: z.object({}),
+      async run() {
+        ac.abort();
+        return ok("done");
+      },
+    });
+    const a = agent(new FakeProvider([FakeProvider.call("slow", {}), FakeProvider.text("ok")]), {
+      tools: [slow],
+      hooks,
+    });
+    const begun = Date.now();
+    const events: TurnEvent[] = [];
+    for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+    const elapsed = Date.now() - begun;
+    expect(elapsed).toBeGreaterThanOrEqual(1_900);
+    expect(elapsed).toBeLessThan(5_000);
+    expect(gotSignal?.aborted).toBe(true);
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(events.filter((e) => e.event === "tool_finished").length).toBe(1);
   });
 });
 

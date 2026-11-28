@@ -48,8 +48,10 @@ export interface MergedHookResult {
   notices: string[];
 }
 
+/** `signal` отменяется вместе с ходом: хук должен бросить работу (команда убивается). */
 export type HookFn = ((
   payload: Record<string, unknown>,
+  signal?: AbortSignal,
 ) => Promise<HookResult | null | undefined>) & { hookName?: string };
 
 interface Entry {
@@ -59,13 +61,24 @@ interface Entry {
 }
 
 const TIMED_OUT: unique symbol = Symbol("timed out");
+const ABORTED: unique symbol = Symbol("aborted");
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  signal: AbortSignal | undefined,
+): Promise<T | typeof TIMED_OUT | typeof ABORTED> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<typeof TIMED_OUT>((resolve) => {
+  let onAbort = () => {};
+  const expired = new Promise<typeof TIMED_OUT | typeof ABORTED>((resolve) => {
     timer = setTimeout(() => resolve(TIMED_OUT), ms);
+    onAbort = () => resolve(ABORTED);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
-  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, expired]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  });
 }
 
 function checkPoint(point: string): asserts point is HookPoint {
@@ -105,12 +118,13 @@ export class Hooks {
   /**
    * Запустить хуки `point` по порядку и слить их результаты. Хуки видят `payload.args`,
    * изменённые предыдущими; первый блокирующий хук останавливает цепочку. Исключение или
-   * таймаут хука становится уведомлением и цепочку не блокирует.
+   * таймаут хука становится уведомлением и цепочку не блокирует. Отмена `signal` (ход
+   * отменён) обрывает цепочку сразу: хуки, которые ещё не ответили, не ждутся.
    */
   async run(
     point: HookPoint,
     payload: Record<string, unknown>,
-    opts: { tool?: string } = {},
+    opts: { tool?: string; signal?: AbortSignal | undefined } = {},
   ): Promise<MergedHookResult> {
     checkPoint(point);
     const notices: string[] = [];
@@ -119,12 +133,17 @@ export class Hooks {
     let message = "";
     let args: Record<string, unknown> | undefined;
     const current: Record<string, unknown> = { ...payload, event: point };
+    const { signal } = opts;
     for (const entry of this.#entries(point)) {
+      if (signal?.aborted) break;
       if (opts.tool !== undefined && !fnmatch(opts.tool, entry.match)) continue;
       const name = entry.fn.hookName || entry.fn.name || "<hook>";
       let result: HookResult | null | undefined;
       try {
-        const outcome = await withTimeout(entry.fn(current), entry.timeoutMs);
+        const work = Promise.resolve().then(() => entry.fn(current, signal));
+        work.catch(() => {}); // ответ после отмены никому не нужен
+        const outcome = await withTimeout(work, entry.timeoutMs, signal);
+        if (outcome === ABORTED) break;
         if (outcome === TIMED_OUT) {
           notices.push(`hook ${name} timed out after ${pyFormatG(entry.timeoutMs / 1000)}s`);
           continue;
@@ -172,7 +191,7 @@ export interface CommandHookOptions {
 /** Экземпляр вызывается как функция-хук: `await hook(payload)`. */
 export interface CommandHook {
   // biome-ignore lint/style/useShorthandFunctionType: интерфейс сливается с классом `CommandHook`
-  (payload: Record<string, unknown>): Promise<HookResult>;
+  (payload: Record<string, unknown>, signal?: AbortSignal): Promise<HookResult>;
 }
 
 /**
@@ -192,8 +211,8 @@ export class CommandHook {
   declare readonly shell: (() => readonly string[]) | undefined;
 
   constructor(command: string, opts: CommandHookOptions) {
-    const self = ((payload: Record<string, unknown>) =>
-      runHook(self, payload)) as unknown as CommandHook;
+    const self = ((payload: Record<string, unknown>, signal?: AbortSignal) =>
+      runHook(self, payload, signal)) as unknown as CommandHook;
     Object.setPrototypeOf(self, new.target.prototype);
     const first = splitWords(command)[0];
     Object.defineProperties(self, {
@@ -212,7 +231,11 @@ export class CommandHook {
 Object.setPrototypeOf(CommandHook.prototype, Function.prototype);
 
 /** Код выхода 0 — продолжить (stdout — контекст), 2 — заблокировать, иное — уведомление. */
-async function runHook(hook: CommandHook, payload: Record<string, unknown>): Promise<HookResult> {
+async function runHook(
+  hook: CommandHook,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<HookResult> {
   const cmd = hook.command;
   let result: RunResult;
   try {
@@ -221,6 +244,7 @@ async function runHook(hook: CommandHook, payload: Record<string, unknown>): Pro
       {
         cwd: hook.cwd,
         timeoutMs: hook.timeoutMs,
+        signal,
         env: scrubEnv(process.env, { passthrough: hook.envPassthrough }),
         input: pyJsonDumps(payload),
         stderr: "separate",
@@ -232,6 +256,7 @@ async function runHook(hook: CommandHook, payload: Record<string, unknown>): Pro
       return { notices: [`hook \`${cmd}\` not run: ${err.message}`] };
     throw err;
   }
+  if (result.aborted) return { notices: [`hook \`${cmd}\` cancelled`] };
   if (result.timedOut) {
     return { notices: [`hook \`${cmd}\` timed out after ${pyFormatG(hook.timeoutMs / 1000)}s`] };
   }
