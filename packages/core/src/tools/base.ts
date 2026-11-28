@@ -114,11 +114,16 @@ export function defineTool<S extends z.ZodObject>(def: ToolDef<S>): Tool {
         }
       } catch (err) {
         if (err instanceof ToolError) return fail(`${def.name}: ${err.message}`);
-        const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-        return fail(`${def.name} failed: ${text}`);
+        return failure(def.name, err);
       }
     },
   };
+}
+
+/** Python `Tool.invoke`: исключение обработчика — результат `<name> failed: <Тип>: <текст>`. */
+export function failure(name: string, err: unknown): ToolOutput {
+  const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return fail(`${name} failed: ${text}`);
 }
 
 /** Инструмент мог проигнорировать signal — не ждём его дольше отмены. */

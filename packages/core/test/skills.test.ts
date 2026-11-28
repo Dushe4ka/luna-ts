@@ -17,12 +17,15 @@ import {
   install,
   LocalSandbox,
   loadBody,
+  MAX_SKILL,
   newToolState,
   parseFrontmatter,
   type RunOptions,
   type RunResult,
   remove,
   runArgv,
+  type SkillDest,
+  type SkillDir,
   SkillError,
   save,
   saveSkillTool,
@@ -61,7 +64,11 @@ afterAll(() => {
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "skills-"));
 });
-afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+/** Временные каталоги вне `tmp`, убираемые после теста. */
+const afterCleanup: string[] = [];
+afterEach(() => {
+  for (const d of [tmp, ...afterCleanup.splice(0)]) rmSync(d, { recursive: true, force: true });
+});
 
 function writeSkill(root: string, name: string, desc: string, body = "do it"): string {
   const d = join(root, name);
@@ -95,6 +102,11 @@ const ctx = (): ToolContext => ({
   sandbox: new LocalSandbox(),
   emit: () => {},
 });
+
+/** Каталоги скилов внутри временного корня `tmp`. */
+const at = (dir: string): SkillDest => ({ dir, root: tmp });
+const userDir = (dir: string): SkillDir => ({ scope: "user", dir, root: tmp });
+const projDir = (dir: string): SkillDir => ({ scope: "project", dir, root: tmp });
 
 const text = (out: { content: { type: string; text?: string }[] }) =>
   out.content.map((p) => p.text ?? "").join("");
@@ -130,6 +142,54 @@ describe("frontmatter", () => {
   });
 });
 
+describe("PyYAML parity (fixtures/skills-yaml.json, scripts/python/export_skills_yaml_fixtures.py)", () => {
+  const fixture = JSON.parse(
+    readFileSync(join(import.meta.dir, "fixtures", "skills-yaml.json"), "utf8"),
+  ) as {
+    loads: { text: string; meta: unknown }[];
+    dumps: { description: string; ts: string; py: unknown }[];
+  };
+  /** Значения как в генераторе: inf/nan и даты — метки. */
+  const enc = (v: unknown): unknown => {
+    if (v instanceof Date) return { date: true };
+    if (typeof v === "number" && !Number.isFinite(v)) {
+      return { float: Number.isNaN(v) ? "nan" : v > 0 ? "inf" : "-inf" };
+    }
+    if (Array.isArray(v)) return v.map(enc);
+    if (v !== null && typeof v === "object") {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)]));
+    }
+    return v;
+  };
+
+  test("parse_frontmatter metadata matches PyYAML", () => {
+    expect(fixture.loads.length).toBeGreaterThan(50);
+    const mismatches = fixture.loads
+      .map(({ text, meta }) => ({ text, py: meta, ts: enc(parseFrontmatter(text).meta) }))
+      .filter((r) => !Bun.deepEquals(r.py, r.ts));
+    expect(mismatches).toEqual([]);
+  });
+
+  test("y/n stay strings, as keys too", () => {
+    const { meta } = parseFrontmatter("---\ny: 1\nN: 2\nname: n\ndescription: Y\n---\n");
+    expect(meta).toEqual({ y: 1, N: 2, name: "n", description: "Y" });
+    const skills = join(tmp, "skills");
+    mkdirSync(join(skills, "n"), { recursive: true });
+    writeFileSync(join(skills, "n", "SKILL.md"), "---\nname: n\ndescription: y\n---\nB\n");
+    expect(discover([userDir(skills)]).map((s) => [s.name, s.description])).toEqual([["n", "y"]]);
+  });
+
+  test("every saved description is read back by PyYAML unchanged", () => {
+    expect(fixture.dumps.length).toBeGreaterThan(50);
+    for (const { description, ts, py } of fixture.dumps) {
+      expect(py).toBe(description);
+      const path = save("n", description, "b", at(tmp));
+      expect(readFileSync(path, "utf8")).toBe(`---\n${ts}---\n\nb\n`);
+      expect(parseFrontmatter(readFileSync(path, "utf8")).meta).toEqual({ name: "n", description });
+    }
+  });
+});
+
 describe("skills", () => {
   // test_discover_project_overrides_user
   test("discover: project overrides user", () => {
@@ -139,34 +199,28 @@ describe("skills", () => {
     writeSkill(user, "lint", "lint things");
     writeSkill(proj, "deploy", "project deploy");
     const found = new Map(
-      discover([
-        ["user", user],
-        ["project", proj],
-        ["project", join(tmp, "missing")],
-      ]).map((s) => [s.name, s]),
+      discover([userDir(user), projDir(proj), projDir(join(tmp, "missing"))]).map((s) => [
+        s.name,
+        s,
+      ]),
     );
     expect(found.get("deploy")?.description).toBe("project deploy");
     expect(found.get("deploy")?.scope).toBe("project");
     expect(found.get("lint")?.scope).toBe("user");
-    expect(
-      loadBody("deploy", [
-        ["user", user],
-        ["project", proj],
-      ]).trim(),
-    ).toBe("do it");
+    expect(loadBody("deploy", [userDir(user), projDir(proj)]).trim()).toBe("do it");
   });
 
   // test_save_round_trips_tricky_descriptions
   test("save round-trips tricky descriptions", () => {
     const tricky = 'Fix CI: "ruff" + tests # always';
-    const path = save("fix-ci", tricky, "1. run ruff", tmp);
+    const path = save("fix-ci", tricky, "1. run ruff", at(tmp));
     const { meta, body } = parseFrontmatter(readFileSync(path, "utf8"));
     expect(meta.description).toBe(tricky);
     expect(body.trim()).toBe("1. run ruff");
-    expect(() => save("bad name!", "x", "y", tmp)).toThrow(SkillError);
-    expect(() => save("ok", "two\nlines", "y", tmp)).toThrow(SkillError);
-    expect(() => save("ok", "two lines", "y", tmp)).toThrow(SkillError);
-    expect(() => save("ok", "  ", "y", tmp)).toThrow("description must not be empty");
+    expect(() => save("bad name!", "x", "y", at(tmp))).toThrow(SkillError);
+    expect(() => save("ok", "two\nlines", "y", at(tmp))).toThrow(SkillError);
+    expect(() => save("ok", "two lines", "y", at(tmp))).toThrow(SkillError);
+    expect(() => save("ok", "  ", "y", at(tmp))).toThrow("description must not be empty");
   });
 
   test("save keeps one line per value, unicode and key order", () => {
@@ -181,7 +235,7 @@ describe("skills", () => {
       "tab\there",
     ];
     for (const [i, desc] of cases.entries()) {
-      const path = save(`s${i}`, desc, "b", tmp);
+      const path = save(`s${i}`, desc, "b", at(tmp));
       const raw = readFileSync(path, "utf8");
       expect(raw.split("\n").slice(0, 4)).toEqual([
         "---",
@@ -195,18 +249,136 @@ describe("skills", () => {
   });
 
   test.skipIf(!posix)("save does not write through links out of the skills dir", () => {
-    const outside = join(tmp, "outside");
-    mkdirSync(outside);
+    const outside = mkdtempSync(join(tmpdir(), "skills-outside-"));
+    afterCleanup.push(outside);
     const skills = join(tmp, "skills");
     mkdirSync(skills);
     symlinkSync(outside, join(skills, "evil"));
-    expect(() => save("evil", "d", "b", skills)).toThrow(SkillError);
+    expect(() => save("evil", "d", "b", at(skills))).toThrow(SkillError);
     expect(readdirSync(outside)).toEqual([]);
     mkdirSync(join(skills, "file"));
     writeFileSync(join(outside, "victim.txt"), "keep me");
     symlinkSync(join(outside, "victim.txt"), join(skills, "file", "SKILL.md"));
-    expect(() => save("file", "d", "b", skills)).toThrow(SkillError);
+    expect(() => save("file", "d", "b", at(skills))).toThrow(SkillError);
     expect(readFileSync(join(outside, "victim.txt"), "utf8")).toBe("keep me");
+  });
+
+  test("save rejects control characters PyYAML could not read back", () => {
+    for (const desc of ["\x07bell", "\x7f", "a\x9fb", "\ud800"]) {
+      expect(() => save("c", desc, "b", at(tmp))).toThrow(
+        "description must not contain control characters",
+      );
+    }
+  });
+
+  describe.skipIf(!posix)("writes never follow a link out of the root", () => {
+    let host: string;
+    beforeEach(() => {
+      host = mkdtempSync(join(tmpdir(), "skills-host-"));
+    });
+    afterEach(() => rmSync(host, { recursive: true, force: true }));
+
+    test(".luna linked outside", () => {
+      symlinkSync(host, join(tmp, ".luna"));
+      expect(() => save("evil", "d", "b", at(join(tmp, ".luna", "skills")))).toThrow(SkillError);
+      expect(readdirSync(host)).toEqual([]);
+    });
+
+    test(".luna/skills linked outside", () => {
+      mkdirSync(join(tmp, ".luna"));
+      symlinkSync(host, join(tmp, ".luna", "skills"));
+      expect(() => save("evil", "d", "b", at(join(tmp, ".luna", "skills")))).toThrow(SkillError);
+      expect(readdirSync(host)).toEqual([]);
+    });
+
+    test("a skills dir outside its root", () => {
+      expect(() => save("evil", "d", "b", { dir: host, root: tmp })).toThrow(SkillError);
+      expect(readdirSync(host)).toEqual([]);
+    });
+
+    test("the save_skill tool reports the refusal", async () => {
+      symlinkSync(host, join(tmp, ".luna"));
+      const saver = saveSkillTool(() => at(join(tmp, ".luna", "skills")));
+      const res = await saver.invoke(ctx(), { name: "evil", description: "d", body: "b" });
+      expect(res.isError).toBe(true);
+      expect(text(res)).toStartWith("cannot save skill 'evil': ");
+      expect(readdirSync(host)).toEqual([]);
+    });
+
+    gitTest("install into a linked .luna/skills or onto a linked skill", async () => {
+      const run = fakeClone;
+      mkdirSync(join(tmp, ".luna"));
+      symlinkSync(host, join(tmp, ".luna", "skills"));
+      const dest = at(join(tmp, ".luna", "skills"));
+      await expect(install("owner/repo/good", dest, { name: "x", run })).rejects.toThrow(
+        "'x' escapes the destination directory",
+      );
+      expect(readdirSync(host)).toEqual([]);
+      const victim = writeSkill(host, "victim", "keep");
+      const skills = join(tmp, "skills");
+      mkdirSync(skills);
+      symlinkSync(victim, join(skills, "x"));
+      await expect(install("owner/repo/good", at(skills), { name: "x", run })).rejects.toThrow(
+        "'x' escapes the destination directory",
+      );
+      expect(readFileSync(join(victim, "SKILL.md"), "utf8")).toContain("keep");
+    });
+  });
+
+  describe.skipIf(!posix)("reads never follow a link out of the root", () => {
+    let host: string;
+    beforeEach(() => {
+      host = mkdtempSync(join(tmpdir(), "skills-host-"));
+    });
+    afterEach(() => rmSync(host, { recursive: true, force: true }));
+
+    test("SKILL.md or a skill dir linked to the host is skipped", async () => {
+      const skills = join(tmp, ".luna", "skills");
+      writeSkill(skills, "ok", "fine", "inside");
+      writeSkill(host, "hostdir", "host dir", "HOST BODY");
+      writeFileSync(
+        join(host, "file.md"),
+        "---\nname: x\ndescription: host file\n---\nHOST FILE\n",
+      );
+      mkdirSync(join(skills, "x"));
+      symlinkSync(join(host, "file.md"), join(skills, "x", "SKILL.md"));
+      symlinkSync(join(host, "hostdir"), join(skills, "y"));
+      // ссылка внутри корня — можно
+      writeSkill(join(tmp, "elsewhere"), "inner", "inner skill");
+      symlinkSync(join(tmp, "elsewhere", "inner"), join(skills, "inner"));
+      const dirs = [projDir(skills)];
+      expect(discover(dirs).map((s) => s.name)).toEqual(["inner", "ok"]);
+      expect(() => loadBody("x", dirs)).toThrow(SkillError);
+      expect(() => loadBody("y", dirs)).toThrow(SkillError);
+      const tool = skillTool(() => dirs);
+      for (const name of ["x", "y"]) {
+        const out = await tool.invoke(ctx(), { name });
+        expect(out.isError).toBe(true);
+        expect(text(out)).toBe(`no skill named '${name}'; available: inner, ok`);
+      }
+    });
+
+    test("a skills dir reached through a linked .luna is skipped", () => {
+      writeSkill(join(host, "skills"), "leak", "host");
+      symlinkSync(host, join(tmp, ".luna"));
+      expect(discover([projDir(join(tmp, ".luna", "skills"))])).toEqual([]);
+    });
+
+    test("a link loop is not a skill", () => {
+      const skills = join(tmp, "skills");
+      mkdirSync(skills);
+      symlinkSync(join(skills, "loop"), join(skills, "loop"));
+      writeSkill(skills, "ok", "d");
+      expect(discover([userDir(skills)]).map((s) => s.name)).toEqual(["ok"]);
+    });
+  });
+
+  test("SKILL.md reads are capped at MAX_SKILL characters", () => {
+    const skills = join(tmp, "skills");
+    writeSkill(skills, "big", "d", "x".repeat(MAX_SKILL * 2));
+    const body = loadBody("big", [userDir(skills)]);
+    expect(body.endsWith("\n… (truncated)")).toBe(true);
+    expect(body.length).toBeLessThan(MAX_SKILL + 20);
   });
 
   // test_install_from_a_local_git_repo
@@ -215,11 +387,11 @@ describe("skills", () => {
     writeSkill(join(repo, "skills"), "pdf", "read pdfs");
     await commitAll(repo);
     const dest = join(tmp, "installed");
-    const msg = await install(join(repo, "skills", "pdf"), dest);
+    const msg = await install(join(repo, "skills", "pdf"), at(dest));
     expect(msg).toContain("installed skill 'pdf'");
     expect(existsSync(join(dest, "pdf", "SKILL.md"))).toBe(true);
     expect(existsSync(join(dest, "pdf", ".git"))).toBe(false);
-    expect(remove("pdf", [["user", dest]])).toBe(true);
+    expect(remove("pdf", [userDir(dest)])).toBe(true);
     expect(existsSync(join(dest, "pdf"))).toBe(false);
   });
 
@@ -230,21 +402,33 @@ describe("skills", () => {
     writeFileSync(join(victim, "marker.txt"), "keep me");
     const skills = join(tmp, "skills");
     mkdirSync(skills);
-    expect(() => remove("../victim", [["user", skills]])).toThrow(SkillError);
+    expect(() => remove("../victim", [userDir(skills)])).toThrow(SkillError);
     expect(readFileSync(join(victim, "marker.txt"), "utf8")).toBe("keep me");
   });
 
-  test.skipIf(!posix)("remove skips a link out of the skills dir and to the dir itself", () => {
-    const outside = writeSkill(tmp, "victim", "d");
+  test.skipIf(!posix)("remove refuses a link in place of a skill, keeps its target", () => {
+    const outside = writeSkill(join(tmp, "host"), "victim", "d");
     const skills = join(tmp, "skills");
     writeSkill(skills, "keep", "d");
     symlinkSync(outside, join(skills, "out"));
-    symlinkSync(skills, join(skills, "self"));
-    writeFileSync(join(skills, "SKILL.md"), "x");
-    expect(remove("out", [["user", skills]])).toBe(false);
-    expect(remove("self", [["user", skills]])).toBe(false);
+    symlinkSync(join(skills, "keep"), join(skills, "inner"));
+    expect(() => remove("out", [userDir(skills)])).toThrow("'out' is a symbolic link");
+    expect(() => remove("inner", [userDir(skills)])).toThrow(SkillError);
     expect(existsSync(join(outside, "SKILL.md"))).toBe(true);
     expect(existsSync(join(skills, "keep", "SKILL.md"))).toBe(true);
+    expect(remove("missing", [userDir(skills)])).toBe(false);
+  });
+
+  test.skipIf(!posix)("remove skips a skills dir reached through a link out of the root", () => {
+    const host = mkdtempSync(join(tmpdir(), "skills-host-"));
+    try {
+      writeSkill(join(host, "skills"), "victim", "d");
+      symlinkSync(host, join(tmp, ".luna"));
+      expect(remove("victim", [projDir(join(tmp, ".luna", "skills"))])).toBe(false);
+      expect(existsSync(join(host, "skills", "victim", "SKILL.md"))).toBe(true);
+    } finally {
+      rmSync(host, { recursive: true, force: true });
+    }
   });
 
   // test_install_rejects_path_traversal_name
@@ -256,7 +440,7 @@ describe("skills", () => {
     mkdirSync(victim);
     writeFileSync(join(victim, "marker.txt"), "keep me");
     const dest = join(tmp, "installed");
-    await expect(install(join(repo, "skills", "pdf"), dest, { name: "../x" })).rejects.toThrow(
+    await expect(install(join(repo, "skills", "pdf"), at(dest), { name: "../x" })).rejects.toThrow(
       SkillError,
     );
     expect(readFileSync(join(victim, "marker.txt"), "utf8")).toBe("keep me");
@@ -271,7 +455,7 @@ describe("skills", () => {
     symlinkSync(secret, join(skillDir, "link"));
     await commitAll(repo);
     const dest = join(tmp, "installed2");
-    await expect(install(join(repo, "skills", "sneaky"), dest)).rejects.toThrow(
+    await expect(install(join(repo, "skills", "sneaky"), at(dest))).rejects.toThrow(
       "skill contains a symlink escaping its folder: link",
     );
     expect(existsSync(join(dest, "sneaky"))).toBe(false);
@@ -280,7 +464,7 @@ describe("skills", () => {
   // test_skill_and_save_skill_tools
   test("skill and save_skill tools", async () => {
     writeSkill(join(tmp, "s"), "deploy", "ship it", "step one");
-    const tool = skillTool(() => [["project", join(tmp, "s")]]);
+    const tool = skillTool(() => [projDir(join(tmp, "s"))]);
     expect(tool.mutating).toBe(false);
     expect(tool.spec.parameters).toEqual({
       type: "object",
@@ -294,8 +478,26 @@ describe("skills", () => {
     const missing = await tool.invoke(ctx(), { name: "nope" });
     expect(missing.isError).toBe(true);
     expect(text(missing)).toBe("no skill named 'nope'; available: deploy");
-    const saver = saveSkillTool((project) => join(tmp, project ? "p" : "u"));
+    expect(tool.describe({ name: "deploy" })).toBe("deploy");
+    const saver = saveSkillTool((project) => at(join(tmp, project ? "p" : "u")));
     expect(saver.mutating).toBe(true);
+    expect(saver.spec.parameters).toEqual({
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Letters, digits, - and _." },
+        description: { type: "string", description: "One line: when to use it." },
+        body: { type: "string", description: "The reusable steps." },
+        project: {
+          type: "boolean",
+          description: "Project scope (default) or user scope.",
+          default: true,
+        },
+      },
+      required: ["name", "description", "body"],
+      additionalProperties: false,
+    });
+    expect(saver.describe({ name: "x", description: "d", body: "b" })).toBe("x");
+    expect(saver.describe({ name: "y".repeat(100) })).toBe(`${"y".repeat(79)}…`);
     const res = await saver.invoke(ctx(), { name: "x", description: "d", body: "b" });
     expect(res.isError).toBe(false);
     expect(existsSync(join(tmp, "p", "x", "SKILL.md"))).toBe(true);
@@ -325,7 +527,7 @@ describe("skills", () => {
   ]) {
     test(`install rejects unsafe source segments: ${source}`, async () => {
       const dest = join(tmp, "installed");
-      await expect(install(source, dest, { name: "x", run: fakeClone })).rejects.toThrow(
+      await expect(install(source, at(dest), { name: "x", run: fakeClone })).rejects.toThrow(
         SkillError,
       );
       expect(existsSync(join(dest, "x"))).toBe(false);
@@ -337,7 +539,7 @@ describe("skills", () => {
     const dest = join(tmp, "installed");
     for (const path of ["../stolen", "/etc", "good/../../stolen"]) {
       await expect(
-        install("named", dest, {
+        install("named", at(dest), {
           name: "x",
           run: fakeClone,
           resolve: () => ({ repo: "owner/repo", path }),
@@ -345,7 +547,7 @@ describe("skills", () => {
       ).rejects.toThrow(SkillError);
     }
     expect(existsSync(join(dest, "x"))).toBe(false);
-    expect(await install("owner/repo/good", dest, { name: "x", run: fakeClone })).toContain(
+    expect(await install("owner/repo/good", at(dest), { name: "x", run: fakeClone })).toContain(
       "installed",
     );
   });
@@ -356,7 +558,7 @@ describe("skills", () => {
     const prev = process.env.OPENAI_API_KEY;
     process.env.OPENAI_API_KEY = SECRET;
     try {
-      await install("owner/repo/good", join(tmp, "dest"), {
+      await install("owner/repo/good", at(join(tmp, "dest")), {
         name: "x",
         run: async (argv, opts) => {
           seen.argv = argv;
@@ -383,15 +585,15 @@ describe("skills", () => {
   gitTest("a missing git is reported", async () => {
     const run = async (_a: readonly string[], opts: RunOptions) =>
       runArgv(["luna-no-such-git-binary"], opts);
-    await expect(install("owner/repo", join(tmp, "d"), { run })).rejects.toThrow(
+    await expect(install("owner/repo", at(join(tmp, "d")), { run })).rejects.toThrow(
       "git is required to install skills",
     );
   });
 
   gitTest("only the file and https protocols are allowed", async () => {
-    await expect(install("http://127.0.0.1:9/x", join(tmp, "d"), { name: "x" })).rejects.toThrow(
-      /git clone failed: .*transport .http. not allowed/s,
-    );
+    await expect(
+      install("http://127.0.0.1:9/x", at(join(tmp, "d")), { name: "x" }),
+    ).rejects.toThrow(/git clone failed: .*transport .http. not allowed/s);
   });
 });
 
@@ -471,7 +673,7 @@ describe("install from a hostile repository", () => {
 
     setEnv(vars);
     const dest = join(tmp, "installed");
-    expect(await install(join(repo, "skills", "pdf"), dest)).toBe("installed skill 'pdf'");
+    expect(await install(join(repo, "skills", "pdf"), at(dest))).toBe("installed skill 'pdf'");
     expect(readFileSync(join(dest, "pdf", "SKILL.md"), "utf8")).toContain("read pdfs");
     expect(readdirSync(marks)).toEqual([]);
   });
@@ -485,7 +687,7 @@ describe("install from a hostile repository", () => {
     });
     const dest = join(tmp, "installed");
     // URL — без подкаталога: скил в корне клона отсутствует
-    await expect(install(`file://${repo}`, dest, { name: "x" })).rejects.toThrow(
+    await expect(install(`file://${repo}`, at(dest), { name: "x" })).rejects.toThrow(
       `no SKILL.md at file://${repo}`,
     );
     expect(readdirSync(marks)).toEqual([]);

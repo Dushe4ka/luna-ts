@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
+import type { AbsPath } from "../platform/paths.ts";
 import type { Workspace } from "../workspace.ts";
 
 /** Запись не идёт через симлинк на месте файла (на Windows флага нет — там `lstat`). */
@@ -71,13 +72,13 @@ export async function writeProjectFileAsync(
 
 export type WriteMode = "replace" | "append";
 
-/** Каталоги по одному через `Workspace`; на Windows — отказ, если файл уже симлинк. */
-function prepare(
-  workspace: Workspace,
-  dirParts: readonly string[],
-  name: string,
-): { target: string; rel: string } {
-  let dir: string = workspace.root;
+/**
+ * Создать каталоги `dirParts` под корнем по одному: каждый после `mkdir` разрешается через
+ * `Workspace` (ссылка наружу — `ToolError`, следующий `mkdir` за корнем не идёт).
+ * Возвращает разрешённый путь последнего каталога.
+ */
+export function ensureProjectDir(workspace: Workspace, dirParts: readonly string[]): AbsPath {
+  let dir: AbsPath = workspace.root;
   const done: string[] = [];
   for (const part of dirParts) {
     try {
@@ -86,8 +87,18 @@ function prepare(
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
     done.push(part);
-    dir = workspace.resolve(done.join("/"));
+    dir = workspace.resolve(`./${done.join("/")}`);
   }
+  return dir;
+}
+
+/** Каталоги по одному через `Workspace`; на Windows — отказ, если файл уже симлинк. */
+function prepare(
+  workspace: Workspace,
+  dirParts: readonly string[],
+  name: string,
+): { target: string; rel: string } {
+  const dir = ensureProjectDir(workspace, dirParts);
   const rel = [...dirParts, name].join("/");
   const target = join(dir, name);
   if (NOFOLLOW === undefined) {

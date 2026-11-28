@@ -1,37 +1,47 @@
 /**
  * Agent Skills: каталоги с `SKILL.md` и YAML-frontmatter (перенос `PY/.../luna_core/skills.py`).
  *
- * YAML разбирается и пишется только библиотекой `yaml` (схема 1.1, как PyYAML `safe_load`):
- * никакой ручной сборки или разбора frontmatter.
+ * YAML разбирается и пишется только библиотекой `yaml` с разрешением скаляров как у PyYAML
+ * (`util/pyyaml.ts`): никакой ручной сборки или разбора frontmatter.
+ *
+ * Каждый каталог скилов привязан к корню, которому принадлежит (проектный — к корню проекта,
+ * пользовательский — к каталогу конфигурации). Проектные каталоги может менять модель,
+ * поэтому ни чтение, ни запись не идут по ссылкам за пределы этого корня.
  */
 
 import {
   copyFileSync,
   type Dirent,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
-import { parseDocument, stringify } from "yaml";
-import { LunaError } from "./errors.ts";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { readCapped } from "./context.ts";
+import { LunaError, ToolError } from "./errors.ts";
 import { gitEnv, gitHardening } from "./platform/git.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunOptions, type RunResult, runArgv } from "./platform/process.ts";
 import { comparePy, pyRepr, pyStr, pyTruthy, rstrip, strip } from "./policy/pystr.ts";
-import { argsPreview, fail, ok, type Tool, type ToolOutput } from "./tools/base.ts";
-import { writeProjectFile } from "./util/projectwrite.ts";
+import { argsPreview, fail, failure, ok, type Tool } from "./tools/base.ts";
+import { ensureProjectDir, writeProjectFile } from "./util/projectwrite.ts";
+import { PY_UNPRINTABLE, pyYamlDump, pyYamlLoad } from "./util/pyyaml.ts";
 import { Workspace } from "./workspace.ts";
 
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 /** Python `str.splitlines()` делит по этим символам: описание с ними — не одна строка. */
 const LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85  ";
+/**
+ * Предел чтения `SKILL.md` в символах — как у вложений `@file` (`MAX_ATTACH`). У Python
+ * предела нет, но файл из проекта может быть сколь угодно большим.
+ */
+export const MAX_SKILL = 100_000;
 /** Python ждёт `git clone` без ограничения; здесь — щедрый предел, чтобы не висеть вечно. */
 const CLONE_TIMEOUT_MS = 600_000;
 
@@ -49,26 +59,24 @@ export interface SkillInfo {
   readonly scope: string;
 }
 
-/** Пары `(scope, dir)`: более поздний каталог перекрывает имя из раннего. */
-export type SkillDirs = readonly (readonly [scope: string, dir: string])[];
+export type SkillScope = "user" | "project";
+
+/**
+ * Каталог скилов `dir` внутри корня `root`: проектный — корень проекта, пользовательский —
+ * каталог конфигурации. Чтение и запись не уходят из `root` по ссылкам.
+ */
+export interface SkillDest {
+  readonly dir: string;
+  readonly root: string;
+}
+
+/** Каталог скилов с областью; более поздний в списке перекрывает имя из раннего. */
+export interface SkillDir extends SkillDest {
+  readonly scope: SkillScope;
+}
 
 /** Запуск `git clone` (подменяется в тестах); по умолчанию — `runArgv`. */
 export type SkillRunner = (argv: readonly string[], opts: RunOptions) => Promise<RunResult>;
-
-/** Python `yaml.safe_load`: YAML 1.1, повторный ключ — последний побеждает. */
-const PARSE_OPTIONS = { version: "1.1", uniqueKeys: false } as const;
-/**
- * Python `yaml.safe_dump(allow_unicode=True, sort_keys=False, width=10_000)`: одна строка
- * на значение (без переноса), юникод как есть, порядок ключей сохранён, одинарные кавычки
- * там, где хватает их (как у PyYAML).
- */
-const DUMP_OPTIONS = {
-  version: "1.1",
-  lineWidth: 0,
-  minContentWidth: 0,
-  sortMapEntries: false,
-  singleQuote: true,
-} as const;
 
 /**
  * Отделить `---` YAML-frontmatter от тела (`{ meta: {}, body: text }`, если его нет).
@@ -83,9 +91,7 @@ export function parseFrontmatter(text: string): { meta: Record<string, unknown>;
   const rest = text.slice(cut + 4);
   let meta: unknown;
   try {
-    const doc = parseDocument(text.slice(3, cut), PARSE_OPTIONS);
-    if (doc.errors.length || doc.warnings.length) return { meta: {}, body: text };
-    meta = doc.toJS();
+    meta = pyYamlLoad(text.slice(3, cut));
   } catch {
     return { meta: {}, body: text };
   }
@@ -111,9 +117,14 @@ const isDir = (path: string): boolean => statOrNull(path)?.isDirectory() === tru
 const isFile = (path: string): boolean => statOrNull(path)?.isFile() === true;
 const exists = (path: string): boolean => statOrNull(path) !== null;
 
-/** Python `read_text(encoding="utf-8")`: неверный UTF-8 — ошибка; BOM не срезается. */
-const readStrict = (path: string): string =>
-  new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+/** Ссылка на месте каталога скила: удаление или замена стёрли бы её цель. */
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
 
 /** Python `Path.is_relative_to` для уже разрешённых путей. */
 function isWithin(path: string, root: string): boolean {
@@ -121,29 +132,89 @@ function isWithin(path: string, root: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-/** Скилы в порядке `(scope, dir)`; более поздний каталог перекрывает имя. */
-export function discover(dirs: SkillDirs): SkillInfo[] {
-  const found = new Map<string, SkillInfo>();
-  for (const [scope, root] of dirs) {
-    if (!isDir(root)) continue;
-    for (const child of readdirSync(root).sort(comparePy)) {
-      const path = join(root, child);
-      const md = join(path, "SKILL.md");
-      if (!isFile(md)) continue;
-      // Python: `errors="replace"` — битые байты не прячут скил
-      const { name, description } = parseFrontmatter(readFileSync(md, "utf8")).meta;
-      if (typeof name === "string" && typeof description === "string") {
-        found.set(child, { name: child, description: strip(description), path, scope });
-      }
-    }
-  }
-  return [...found.values()].sort((a, b) => comparePy(a.name, b.name));
+/** Части `dest.dir` от `dest.root` или `null`, если каталог вне корня уже по пути. */
+function dirParts(dest: SkillDest): string[] | null {
+  const rel = relative(resolve(dest.root), resolve(dest.dir));
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel === "" ? [] : rel.split(sep);
 }
 
-/** Инструкции скила `name`. */
-export function loadBody(name: string, dirs: SkillDirs): string {
-  for (const info of discover(dirs)) {
-    if (info.name === name) return parseFrontmatter(readStrict(join(info.path, "SKILL.md"))).body;
+/**
+ * Каталог скилов, разрешённый внутри корня: вне корня (по пути или ссылкой по дороге) —
+ * `null`. С `create` недостающие каталоги создаются по одному (`ensureProjectDir`), и ни
+ * один `mkdir` не идёт за корень по ссылке.
+ */
+function skillsDir(dest: SkillDest, create: boolean): AbsPath | null {
+  const parts = dirParts(dest);
+  if (parts === null) return null;
+  try {
+    if (create) {
+      mkdirSync(dest.root, { recursive: true });
+      return ensureProjectDir(new Workspace(dest.root), parts);
+    }
+    return new Workspace(dest.root).resolve(`./${parts.join("/")}`);
+  } catch (err) {
+    if (err instanceof ToolError) return null;
+    throw err;
+  }
+}
+
+/** Разрешённый `SKILL.md`, если и каталог скила, и файл (после ссылок) внутри корня. */
+function containedSkill(skill: string, realRoot: string): string | null {
+  try {
+    if (!isWithin(realpathLoose(skill), realRoot)) return null;
+    const md = realpathLoose(join(skill, "SKILL.md"));
+    return isWithin(md, realRoot) && isFile(md) ? md : null;
+  } catch (err) {
+    // цикл ссылок — не скил
+    if (err instanceof LunaError) return null;
+    throw err;
+  }
+}
+
+interface Found {
+  info: SkillInfo;
+  realRoot: string;
+}
+
+function scan(dirs: readonly SkillDir[]): Found[] {
+  const found = new Map<string, Found>();
+  for (const dir of dirs) {
+    const base = skillsDir(dir, false);
+    if (base === null || !isDir(base)) continue;
+    const realRoot = realpathLoose(dir.root);
+    for (const child of readdirSync(base).sort(comparePy)) {
+      const md = containedSkill(join(base, child), realRoot);
+      if (md === null) continue;
+      // Python: `errors="replace"` — битые байты не прячут скил
+      const { name, description } = parseFrontmatter(readCapped(md, MAX_SKILL)).meta;
+      if (typeof name !== "string" || typeof description !== "string") continue;
+      const path = join(dir.dir, child);
+      found.set(child, {
+        info: { name: child, description: strip(description), path, scope: dir.scope },
+        realRoot,
+      });
+    }
+  }
+  return [...found.values()].sort((a, b) => comparePy(a.info.name, b.info.name));
+}
+
+/**
+ * Скилы в порядке каталогов; более поздний каталог перекрывает имя. Скил, каталог или
+ * `SKILL.md` которого ведёт ссылкой за корень своего каталога, пропускается.
+ */
+export function discover(dirs: readonly SkillDir[]): SkillInfo[] {
+  return scan(dirs).map((f) => f.info);
+}
+
+/** Инструкции скила `name` (не больше `MAX_SKILL` символов). */
+export function loadBody(name: string, dirs: readonly SkillDir[]): string {
+  for (const { info, realRoot } of scan(dirs)) {
+    if (info.name !== name) continue;
+    // ссылку могли подменить после обхода каталога: проверка — прямо перед чтением
+    const md = containedSkill(info.path, realRoot);
+    if (md === null) break;
+    return parseFrontmatter(readCapped(md, MAX_SKILL)).body;
   }
   throw new SkillError(`no skill named ${pyRepr(name)}`);
 }
@@ -163,37 +234,42 @@ function validate(name: string, description: string): void {
   if ([...description].some((ch) => LINE_BREAKS.includes(ch))) {
     throw new SkillError("description must be a single line");
   }
+  // Python пишет их экранированными; `yaml` часть пишет как есть, и PyYAML файл не прочтёт
+  if (PY_UNPRINTABLE.test(description)) {
+    throw new SkillError("description must not contain control characters");
+  }
 }
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /**
- * Записать `destDir/<name>/SKILL.md` и вернуть его путь. Каталог скила и сам файл не ведут
- * по ссылкам за пределы `destDir` (проектный каталог скилов может менять модель): запись —
- * через `writeProjectFile` с корнем `destDir`.
+ * Записать `<dest.dir>/<name>/SKILL.md` и вернуть его путь. Каталоги создаются по одному
+ * внутри `dest.root`, файл открывается без следования по ссылке (`writeProjectFile`):
+ * ссылка `.luna`, `.luna/skills`, каталога скила или `SKILL.md` наружу — `SkillError`.
  */
-export function save(name: string, description: string, body: string, destDir: string): string {
+export function save(name: string, description: string, body: string, dest: SkillDest): string {
   validate(name, description);
-  mkdirSync(destDir, { recursive: true });
-  const front = stringify({ name, description }, DUMP_OPTIONS);
-  const text = `---\n${front}---\n\n${rstrip(body)}\n`;
+  const parts = dirParts(dest);
+  if (parts === null) throw new SkillError(`${dest.dir} is outside ${dest.root}`);
+  const text = `---\n${pyYamlDump({ name, description })}---\n\n${rstrip(body)}\n`;
   try {
-    writeProjectFile(new Workspace(destDir), [name], "SKILL.md", text, "replace");
+    mkdirSync(dest.root, { recursive: true });
+    writeProjectFile(new Workspace(dest.root), [...parts, name], "SKILL.md", text, "replace");
   } catch (err) {
     throw new SkillError(`cannot save skill ${pyRepr(name)}: ${errText(err)}`);
   }
-  return join(destDir, name, "SKILL.md");
+  return join(dest.dir, name, "SKILL.md");
 }
 
-/** Удалить скил `name` из первого каталога, где он есть. */
-export function remove(name: string, dirs: SkillDirs): boolean {
+/** Удалить скил `name` из первого каталога, где он есть; ссылку на месте скила — отказ. */
+export function remove(name: string, dirs: readonly SkillDir[]): boolean {
   validateName(name);
-  for (const [, root] of dirs) {
-    const realRoot = realpathLoose(root);
-    const target = realpathLoose(join(root, name));
-    // ссылка на сам каталог скилов стёрла бы все скилы разом
-    if (!isWithin(target, realRoot) || target === realRoot) continue;
-    if (isFile(join(target, "SKILL.md"))) {
+  for (const dir of dirs) {
+    const base = skillsDir(dir, false);
+    if (base === null) continue;
+    const target = join(base, name);
+    if (isLink(target)) throw new SkillError(`${pyRepr(name)} is a symbolic link; not removing it`);
+    if (isDir(target) && containedSkill(target, realpathLoose(dir.root)) !== null) {
       rmSync(target, { recursive: true, force: true });
       return true;
     }
@@ -223,7 +299,7 @@ interface Source {
 }
 
 /** Python `_source`: что клонировать, какой подкаталог взять и имя по умолчанию. */
-function parseSource(source: string, resolve?: (s: string) => Record<string, unknown>): Source {
+function parseSource(source: string, resolver?: (s: string) => Record<string, unknown>): Source {
   const src = source.replace(/\/+$/, "");
   const local = expandUser(src);
   // `isAbsolute` добавляет пути Windows с диском; на POSIX они и так начинаются с `/`
@@ -254,8 +330,8 @@ function parseSource(source: string, resolve?: (s: string) => Record<string, unk
       local: false,
     };
   }
-  if (resolve === undefined) throw new SkillError(`unknown skill source ${pyRepr(source)}`);
-  const spec = resolve(src);
+  if (resolver === undefined) throw new SkillError(`unknown skill source ${pyRepr(source)}`);
+  const spec = resolver(src);
   const path = pyTruthy(spec.path) ? pyStr(spec.path) : null;
   if (path !== null) safeSegments(source, path.split("/"));
   return {
@@ -349,10 +425,14 @@ export interface InstallOptions {
   resolve?: (s: string) => Record<string, unknown>;
 }
 
-/** Склонировать `source` и скопировать скил в `destDir`; возвращает строку статуса. */
+/**
+ * Склонировать `source` и скопировать скил в `dest.dir`; возвращает строку статуса.
+ * Каталог назначения создаётся внутри `dest.root` без ссылок наружу; ссылка на месте
+ * `<dir>/<name>` — отказ (замена стёрла бы её цель).
+ */
 export async function install(
   source: string,
-  destDir: string,
+  dest: SkillDest,
   opts: InstallOptions = {},
 ): Promise<string> {
   const parsed = parseSource(source, opts.resolve);
@@ -385,30 +465,23 @@ export async function install(
     if (!isFile(md)) throw new SkillError(`no SKILL.md at ${source}`);
     // до чтения SKILL.md: сам файл может оказаться ссылкой наружу
     rejectExternalSymlinks(src);
-    const { meta } = parseFrontmatter(readStrict(md));
+    const { meta } = parseFrontmatter(readCapped(md, MAX_SKILL));
     if (typeof meta.name !== "string" || typeof meta.description !== "string") {
       throw new SkillError(
         `${source}: SKILL.md needs YAML frontmatter with 'name' and 'description'`,
       );
     }
-    mkdirSync(destDir, { recursive: true });
-    const destRoot = realpathLoose(destDir);
-    const dest = realpathLoose(join(destRoot, skillName));
-    if (!isWithin(dest, destRoot) || dest === destRoot) {
+    const base = skillsDir(dest, true);
+    const target = base === null ? null : join(base, skillName);
+    if (target === null || isLink(target)) {
       throw new SkillError(`${pyRepr(skillName)} escapes the destination directory`);
     }
-    rmSync(dest, { recursive: true, force: true });
-    copyTree(src, dest);
+    rmSync(target, { recursive: true, force: true });
+    copyTree(src, target);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
   return `installed skill ${pyRepr(skillName)}`;
-}
-
-/** Python `Tool.invoke`: исключение обработчика — результат с ошибкой. */
-function failed(name: string, err: unknown): ToolOutput {
-  const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  return fail(`${name} failed: ${text}`);
 }
 
 /** Python `str(args.get(key, fallback))`. */
@@ -427,7 +500,7 @@ const SKILL_SCHEMA = {
 };
 
 /** Инструмент `skill`: инструкции скила по имени (Python `raw=True`, схема дословно). */
-export function skillTool(dirsFn: () => SkillDirs): Tool {
+export function skillTool(dirsFn: () => readonly SkillDir[]): Tool {
   return {
     name: SKILL_NAME,
     description: SKILL_DESCRIPTION,
@@ -447,7 +520,7 @@ export function skillTool(dirsFn: () => SkillDirs): Tool {
           return fail(`no skill named ${pyRepr(name)}; available: ${names || "(none installed)"}`);
         }
       } catch (err) {
-        return failed(SKILL_NAME, err);
+        return failure(SKILL_NAME, err);
       }
     },
   };
@@ -472,7 +545,7 @@ const SAVE_SCHEMA = {
 };
 
 /** Инструмент `save_skill`: сохранить повторяемый многошаговый приём как скил. */
-export function saveSkillTool(destFn: (project: boolean) => string): Tool {
+export function saveSkillTool(destFn: (project: boolean) => SkillDest): Tool {
   return {
     name: SAVE_NAME,
     description: SAVE_DESCRIPTION,
@@ -498,7 +571,7 @@ export function saveSkillTool(destFn: (project: boolean) => string): Tool {
           `saved skill ${argStr(args, "name", null)}`,
         );
       } catch (err) {
-        return failed(SAVE_NAME, err);
+        return failure(SAVE_NAME, err);
       }
     },
   };
