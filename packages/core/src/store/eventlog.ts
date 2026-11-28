@@ -14,7 +14,8 @@ export type RecordType =
   | "turn_done"
   | "turn_error"
   | "cancelled"
-  | "approval";
+  | "approval"
+  | "todos";
 
 export interface SessionInfo {
   id: string;

@@ -251,3 +251,25 @@ export function pyJsonDumps(value: unknown): string {
   }
   return JSON.stringify(String(value));
 }
+
+const SURROGATE = /[\uD800-\uDFFF]/;
+
+/** Python `len(s)`: число кодовых точек, а не кодовых единиц UTF-16. */
+export function pyLen(s: string): number {
+  if (!SURROGATE.test(s)) return s.length;
+  let n = 0;
+  for (const _ of s) n++;
+  return n;
+}
+
+/** Python `s[start:end]` по кодовым точкам (отрицательные индексы — от конца). */
+export function pySlice(s: string, start?: number, end?: number): string {
+  const points = SURROGATE.test(s) ? Array.from(s) : null;
+  const len = points?.length ?? s.length;
+  const bound = (i: number | undefined, fallback: number) =>
+    i === undefined ? fallback : i < 0 ? Math.max(0, len + i) : Math.min(i, len);
+  const lo = bound(start, 0);
+  const hi = bound(end, len);
+  if (hi <= lo) return "";
+  return points ? points.slice(lo, hi).join("") : s.slice(lo, hi);
+}

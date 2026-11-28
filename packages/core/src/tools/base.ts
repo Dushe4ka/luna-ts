@@ -5,6 +5,7 @@ import type { RelPath } from "../platform/paths.ts";
 import { splitWords } from "../policy/pystr.ts";
 import type { Sandbox } from "../sandbox.ts";
 import type { Workspace } from "../workspace.ts";
+import type { Todo } from "./todos.ts";
 
 export interface ToolOutput {
   content: ResultPart[];
@@ -29,6 +30,8 @@ export const fail = (text: string): ToolOutput => ({
 export interface ToolState {
   /** Файлы, которые агент прочитал или записал: перезаписывать можно только их. */
   seen: Set<RelPath>;
+  /** План агента от `write_todos`. */
+  todos?: Todo[];
 }
 
 export const newToolState = (): ToolState => ({ seen: new Set() });

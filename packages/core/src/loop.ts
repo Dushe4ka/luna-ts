@@ -1,29 +1,36 @@
-import { relative, sep } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
+import { dirname, relative, sep } from "node:path";
 import {
   type ApprovalRequest,
   addUsage,
   emptyUsage,
   type ImageBlock,
+  messageText,
   type ToolCallBlock,
   type ToolResultBlock,
   type TurnEvent,
+  text as textBlock,
   toolCalls,
   toolResultsMessage,
   userMessage,
 } from "@luna/protocol";
 import { ProviderError, ToolError } from "./errors.ts";
+import { Hooks } from "./hooks.ts";
+import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
 import {
   type ApprovalDecision,
   decisionFromWire,
   decisionToWire,
   type Policy,
 } from "./policy/policy.ts";
-import { pyRepr, pyStr, splitlines } from "./policy/pystr.ts";
+import { pyFormatG, pyLen, pyRepr, pySlice, pyStr, splitlines } from "./policy/pystr.ts";
 import { MUTATING_FILE_TOOLS, UnsafeRule } from "./policy/rules.ts";
 import { splitCommand } from "./policy/shellsplit.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
 import { readableError } from "./providers/retry.ts";
 import type { ModelRequest, Provider, StopReason } from "./providers/types.ts";
+import type { ModelRoles, Role } from "./roles.ts";
 import { LocalSandbox, type Sandbox } from "./sandbox.ts";
 import { buildContext, cancelledResult } from "./store/context.ts";
 import type { EventLog } from "./store/eventlog.ts";
@@ -70,6 +77,19 @@ export interface AgentOptions {
   maxSteps?: number;
   /** Где идут команды `execute`; по умолчанию `LocalSandbox` без секретов в окружении. */
   sandbox?: Sandbox;
+  /** Хуки `session_start` / `pre_tool` / `post_tool` / `turn_end`. */
+  hooks?: Hooks | undefined;
+  maxTokens?: number | undefined;
+  temperature?: number | undefined;
+  reasoning?: "low" | "medium" | "high" | undefined;
+  /** Бюджет сессии в USD: ход останавливается перед вызовом модели сверх него. */
+  maxCost?: number | undefined;
+  /** Длиннее (в символах) вывод инструмента обрезается; полный текст — в `.luna/tool-output`. */
+  toolOutputBudget?: number | undefined;
+  /** Модели по ролям: картинки — vision, режим плана — plan. */
+  roles?: ModelRoles | undefined;
+  /** Пользовательские записи каталога моделей (окно, цены, vision). */
+  modelOverrides?: CatalogEntries | undefined;
 }
 
 export interface TurnInput {
@@ -78,6 +98,13 @@ export interface TurnInput {
 }
 
 const DEFAULT_MAX_STEPS = 50;
+const DEFAULT_TOOL_OUTPUT_BUDGET = 30_000;
+/** Python `output[:20_000]` в payload `post_tool`. */
+const POST_TOOL_OUTPUT = 20_000;
+/** Каталог полных выводов относительно корня проекта. */
+const OVERFLOW_DIR = ".luna/tool-output";
+/** Запись не идёт через симлинк на месте файла (на Windows флага нет). */
+const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
 interface Pending {
@@ -133,6 +160,14 @@ function pathArg(args: Record<string, unknown>): string | null {
 }
 
 const warn = (text: string): TurnEvent => ({ event: "notice", level: "warn", text });
+const info = (text: string): TurnEvent => ({ event: "notice", level: "info", text });
+
+/** Python `"".join(p.text for p in output.content if isinstance(p, Text))`. */
+const outputText = (output: ToolOutput): string =>
+  output.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+
+/** Имя файла из id вызова: id приходит от модели и не должен стать путём. */
+const overflowName = (callId: string): string => callId.replace(/[^A-Za-z0-9_-]/g, "_") || "_";
 
 const journalWarning = (what: string, err: unknown): TurnEvent =>
   warn(`undo journal: ${what} failed (${errorText(err)}); /undo may not cover this turn`);
@@ -142,12 +177,16 @@ export class Agent {
   private readonly states = new Map<string, ToolState>();
   private readonly locks = new PathLocks();
   private readonly maxSteps: number;
+  private readonly toolOutputBudget: number;
   readonly sandbox: Sandbox;
+  readonly hooks: Hooks;
 
   constructor(private readonly opts: AgentOptions) {
     this.tools = new Map(opts.tools.map((t) => [t.name, t]));
     this.maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
+    this.toolOutputBudget = opts.toolOutputBudget ?? DEFAULT_TOOL_OUTPUT_BUDGET;
     this.sandbox = opts.sandbox ?? new LocalSandbox();
+    this.hooks = opts.hooks ?? new Hooks();
   }
 
   /**
@@ -211,7 +250,8 @@ export class Agent {
     signal: AbortSignal,
     st: TurnState,
   ): AsyncGenerator<TurnEvent> {
-    const { log, provider, undo } = this.opts;
+    const { log, undo, roles, modelOverrides, maxCost } = this.opts;
+    const first = !log.records(sessionId).some((r) => r.type === "user");
     const turnId = newId();
     st.turnId = turnId;
     log.append(sessionId, "turn_started", { turn_id: turnId });
@@ -223,7 +263,33 @@ export class Agent {
         yield journalWarning("starting the turn", err);
       }
     }
-    log.append(sessionId, "user", { message: userMessage(input.text, input.images ?? []) });
+    const images = input.images ?? [];
+    const user = userMessage(input.text, images);
+    if (first) {
+      const outcome = await this.hooks.run("session_start", {
+        session_id: sessionId,
+        workdir: log.info(sessionId)?.workdir ?? this.opts.workspace.root,
+      });
+      for (const note of outcome.notices) yield info(note);
+      if (outcome.context) user.content.push(textBlock(`\n\n${outcome.context}`));
+    }
+    let provider = this.opts.provider;
+    let model = this.opts.model;
+    let role: Role | null = null;
+    if (roles !== undefined) {
+      ({ provider, model, role } = roles.forTurn(provider, model, {
+        images: images.length > 0,
+        plan: this.opts.policy.planning,
+        ...(modelOverrides === undefined ? {} : { overrides: modelOverrides }),
+      }));
+      if (role)
+        yield { event: "notice", level: "dim", text: `${role} model for this turn: ${model}` };
+    }
+    const modelInfo = lookup(model, modelOverrides);
+    if (images.length > 0 && role !== "vision" && !modelInfo.vision) {
+      yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
+    }
+    log.append(sessionId, "user", { message: user });
 
     let total = emptyUsage();
     let steps = 0;
@@ -237,16 +303,26 @@ export class Agent {
         yield {
           event: "notice",
           level: "warn",
-          text: `stopped after maxSteps=${this.maxSteps} model calls`,
+          text: `stopped after max_steps=${this.maxSteps} model calls`,
         };
         stopReason = "max_steps";
         break;
+      }
+      if (
+        maxCost !== undefined &&
+        this.sessionCost(sessionId) + (cost(total, modelInfo) ?? 0) >= maxCost
+      ) {
+        const message = `budget reached: max_cost=$${pyFormatG(maxCost)}`;
+        log.append(sessionId, "turn_error", { turn_id: turnId, message, kind: "budget" });
+        st.terminated = true;
+        yield { event: "error", message, kind: "budget" };
+        return;
       }
       steps++;
       const acc = new StreamAccumulator(provider.name);
       st.acc = acc;
       try {
-        for await (const event of provider.stream(this.request(sessionId, signal))) {
+        for await (const event of provider.stream(this.request(sessionId, signal, model))) {
           acc.feed(event);
           if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
           else if (event.type === "thinking_delta" && event.text)
@@ -278,6 +354,16 @@ export class Agent {
         stopReason = acc.stopReason;
         if (stopReason === "max_tokens")
           yield { event: "notice", level: "warn", text: "the answer was cut off at max_tokens" };
+        const outcome = await this.hooks.run("turn_end", {
+          session_id: sessionId,
+          turn_id: turnId,
+          text: messageText(message),
+        });
+        for (const note of outcome.notices) yield info(note);
+        if (outcome.block && outcome.message && steps < this.maxSteps) {
+          log.append(sessionId, "user", { message: userMessage(outcome.message) });
+          continue;
+        }
         break;
       }
       const pending = st.pending as Pending;
@@ -289,22 +375,36 @@ export class Agent {
         return;
       }
     }
+    const price = cost(total, modelInfo);
     log.append(sessionId, "turn_done", {
       turn_id: turnId,
       usage: total,
-      cost: null,
+      cost: price,
       stop_reason: stopReason,
     });
     st.terminated = true;
-    yield { event: "turn_done", usage: total, cost: null, stop_reason: stopReason };
+    yield { event: "turn_done", usage: total, cost: price, stop_reason: stopReason };
   }
 
-  private request(sessionId: string, signal: AbortSignal): ModelRequest {
+  /** USD, потраченные сессией: ходы с известной ценой (Python `Session.cost`). */
+  private sessionCost(sessionId: string): number {
+    let total = 0;
+    for (const r of this.opts.log.records(sessionId)) {
+      if (r.type === "turn_done" && typeof r.payload.cost === "number") total += r.payload.cost;
+    }
+    return total;
+  }
+
+  private request(sessionId: string, signal: AbortSignal, model: string): ModelRequest {
+    const { maxTokens, temperature, reasoning } = this.opts;
     return {
-      model: this.opts.model,
+      model,
       system: this.opts.system,
       messages: buildContext(this.opts.log.records(sessionId)),
       tools: [...this.tools.values()].map((t) => t.spec),
+      maxTokens,
+      temperature,
+      reasoning,
       cache: true,
       signal,
     };
@@ -381,46 +481,47 @@ export class Agent {
           args_preview: argsPreview(args),
         });
         const started = performance.now();
-        let output: ToolOutput;
+        const push = (event: TurnEvent) => channel.push(event);
+        let output = fail("cancelled by the user");
         try {
-          // как Python `_invoke`: сбой журнала /undo — ошибка этого вызова, инструмент не идёт
-          await this.noteJournal(turnId, tool, args);
-          output = await tool.invoke(
-            {
-              workspace: this.opts.workspace,
-              signal,
-              sessionId,
-              callId: call.id,
-              state,
-              sandbox: this.sandbox,
-              emit: (event) => channel.push(event),
-            },
-            args,
-          );
-        } catch (err) {
-          // сломанный журнал или инструмент, нарушивший контракт «не бросает» (MCP и т. п.)
-          output = fail(`${tool.name} failed: ${errorName(err)}: ${errorText(err)}`);
+          try {
+            // как Python `_invoke`: сбой журнала /undo — ошибка этого вызова, инструмент не идёт
+            await this.noteJournal(turnId, tool, args);
+            output = await tool.invoke(
+              {
+                workspace: this.opts.workspace,
+                signal,
+                sessionId,
+                callId: call.id,
+                state,
+                sandbox: this.sandbox,
+                emit: push,
+              },
+              args,
+            );
+          } catch (err) {
+            // сломанный журнал или инструмент, нарушивший контракт «не бросает» (MCP и т. п.)
+            output = fail(`${tool.name} failed: ${errorName(err)}: ${errorText(err)}`);
+          }
+          output = await this.postProcess(sessionId, call, args, output, state, push, signal);
+        } finally {
+          // результат и tool_finished — при любом исходе
+          results.set(call.id, {
+            type: "tool_result",
+            call_id: call.id,
+            content: output.content,
+            is_error: output.isError,
+            name: call.name,
+          });
+          channel.push({
+            event: "tool_finished",
+            call_id: call.id,
+            name: call.name,
+            ok: !output.isError,
+            detail: output.detail || firstLine(output),
+            duration: (performance.now() - started) / 1000,
+          });
         }
-        results.set(call.id, {
-          type: "tool_result",
-          call_id: call.id,
-          content: output.content,
-          is_error: output.isError,
-          name: call.name,
-        });
-        try {
-          this.opts.policy.after(call.name, args, !output.isError);
-        } catch (err) {
-          channel.push(warn(`bookkeeping after ${call.name} failed: ${errorText(err)}`));
-        }
-        channel.push({
-          event: "tool_finished",
-          call_id: call.id,
-          name: call.name,
-          ok: !output.isError,
-          detail: output.detail || firstLine(output),
-          duration: (performance.now() - started) / 1000,
-        });
       }),
     );
     pending.done = Promise.allSettled(tasks).then(() => channel.close());
@@ -437,13 +538,37 @@ export class Agent {
     tool: Tool,
     signal: AbortSignal,
   ): AsyncGenerator<TurnEvent, Outcome> {
-    const { policy, log } = this.opts;
+    const { policy } = this.opts;
     let args: Record<string, unknown> = { ...call.args };
     const verdict = policy.check(tool, args);
     if (verdict.action === "deny") return { kind: "refuse", text: verdict.message };
-    if (verdict.action === "allow") return { kind: "run", args };
+    if (verdict.action === "ask") {
+      const asked = yield* this.ask(sessionId, call, args, verdict.request, signal);
+      if (asked.kind !== "run") return asked;
+      args = asked.args;
+    }
+    const pre = await this.hooks.run(
+      "pre_tool",
+      { session_id: sessionId, tool: call.name, args },
+      { tool: call.name },
+    );
+    for (const note of pre.notices) yield info(note);
+    if (pre.block)
+      return { kind: "refuse", text: pre.message || `blocked by a hook (${call.name})` };
+    return { kind: "run", args: pre.args !== undefined ? { ...pre.args } : args };
+  }
 
-    const request: ApprovalRequest = { ...verdict.request, call_id: call.id };
+  /** Подтверждение вызова, которому политика ответила `ask`. */
+  private async *ask(
+    sessionId: string,
+    call: ToolCallBlock,
+    callArgs: Record<string, unknown>,
+    verdictRequest: ApprovalRequest,
+    signal: AbortSignal,
+  ): AsyncGenerator<TurnEvent, Outcome> {
+    const { policy, log } = this.opts;
+    let args = callArgs;
+    const request: ApprovalRequest = { ...verdictRequest, call_id: call.id };
     yield { event: "approval_needed", value: { action_requests: [request] } };
     const answer = await this.awaitDecision(request, signal);
     if (answer === null) return { kind: "stop" };
@@ -522,6 +647,107 @@ export class Agent {
       return { failed: errorText(err) };
     } finally {
       signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * После инструмента (Python `_post_process`): хуки `post_tool`, обрезка, учёт политики,
+   * запись плана. Сбой хуков или учёта — уведомление, результат инструмента не теряется.
+   */
+  private async postProcess(
+    sessionId: string,
+    call: ToolCallBlock,
+    args: Record<string, unknown>,
+    output: ToolOutput,
+    state: ToolState,
+    push: (event: TurnEvent) => void,
+    signal: AbortSignal,
+  ): Promise<ToolOutput> {
+    let out = output;
+    // отменённый ход не ждёт хуков: закрытие генератора ждёт завершения всех вызовов
+    if (!signal.aborted) {
+      try {
+        const post = await this.hooks.run(
+          "post_tool",
+          {
+            session_id: sessionId,
+            tool: call.name,
+            args,
+            ok: !out.isError,
+            output: pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
+          },
+          { tool: call.name },
+        );
+        for (const note of post.notices) push(info(note));
+        if (post.context || post.block) {
+          out = {
+            content: [...out.content, textBlock(`\n\n${post.message || post.context}`)],
+            isError: out.isError || post.block,
+            detail: out.detail,
+          };
+        }
+      } catch (err) {
+        push(warn(`post_tool hooks for ${call.name} failed: ${errorText(err)}`));
+      }
+    }
+    out = await this.clip(out, call.id);
+    try {
+      this.opts.policy.after(call.name, args, !out.isError);
+      if (call.name === "write_todos" && !out.isError) {
+        this.opts.log.append(sessionId, "todos", { todos: state.todos ?? [] });
+      }
+    } catch (err) {
+      push(warn(`bookkeeping after ${call.name} failed: ${errorText(err)}`));
+    }
+    return out;
+  }
+
+  /**
+   * Длинный вывод (Python `_clip`): голова и хвост, полный текст — в
+   * `.luna/tool-output/<call_id>.txt`. Сбой записи не отменяет обрезку.
+   */
+  private async clip(output: ToolOutput, callId: string): Promise<ToolOutput> {
+    const full = outputText(output);
+    const length = pyLen(full);
+    const budget = this.toolOutputBudget;
+    if (length <= budget) return output;
+    const rel = `${OVERFLOW_DIR}/${overflowName(callId)}.txt`;
+    let where: string;
+    try {
+      await this.saveOverflow(rel, full);
+      where = `full output saved to ${rel} — read it with read_file`;
+    } catch (err) {
+      where = `the full output could not be saved (${errorText(err)})`;
+    }
+    const half = Math.floor(budget / 2) - 200;
+    const omitted = length - 2 * half;
+    const clipped =
+      `${pySlice(full, undefined, half)}\n\n… [${omitted} characters omitted; ${where}] …` +
+      `\n\n${pySlice(full, -half)}`;
+    const images = output.content.filter((p) => p.type === "image");
+    return {
+      content: [textBlock(clipped), ...images],
+      isError: output.isError,
+      detail: output.detail,
+    };
+  }
+
+  /**
+   * Запись внутри проекта: путь разрешается через `Workspace` (симлинк `.luna` или
+   * `tool-output` наружу — ошибка), после `mkdir` проверяется снова, а сам файл открывается
+   * без следования по симлинку.
+   */
+  private async saveOverflow(rel: string, text: string): Promise<void> {
+    const { workspace } = this.opts;
+    const target = workspace.resolve(rel);
+    await mkdir(dirname(target), { recursive: true });
+    if (workspace.resolve(rel) !== target) throw new Error(`${rel} changed while saving`);
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | NOFOLLOW;
+    const handle = await open(target, flags, 0o644);
+    try {
+      await handle.writeFile(text, "utf8");
+    } finally {
+      await handle.close();
     }
   }
 

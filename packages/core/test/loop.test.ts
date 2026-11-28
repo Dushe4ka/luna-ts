@@ -191,7 +191,7 @@ describe("Agent.run", () => {
   test("max steps", async () => {
     const fake = new FakeProvider([FakeProvider.call("ls", {}), FakeProvider.call("ls", {})]);
     const events = await turn(agent(fake, { maxSteps: 2 }), "loop");
-    expect(events.some((e) => e.event === "notice" && e.level === "warn")).toBe(true);
+    expect(notices(events, "warn")).toEqual(["stopped after max_steps=2 model calls"]);
     expect(events.at(-1)).toMatchObject({ event: "turn_done", stop_reason: "max_steps" });
   });
 
