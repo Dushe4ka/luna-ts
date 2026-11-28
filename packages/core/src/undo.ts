@@ -72,11 +72,14 @@ function resetShadow(gitDir: string): void {
     writeFileSync(tmp, text, "utf8");
     renameSync(tmp, path);
   };
+  // через ссылку на сам репозиторий сброс писал и удалял бы в её цели
+  if (isSymlink(gitDir)) throw new UndoDisabled(`undo is off: ${gitDir} is a symlink`);
   writeAtomic(join(gitDir, "config"), SHADOW_CONFIG);
-  // `info` — только настоящий каталог: через подложенную ссылку запись ушла бы наружу
-  const info = join(gitDir, "info");
-  if (isSymlink(info) || (existsSync(info) && !isDir(info))) rmSync(info, { force: true });
-  mkdirSync(info, { recursive: true });
+  // `info`, `objects`, `objects/info` — только настоящие каталоги: через подложенную
+  // ссылку запись и удаление ушли бы в её цель (саму цель Luna никогда не трогает)
+  realDir(join(gitDir, "info"));
+  if (realDir(join(gitDir, "objects"))) mkdirSync(join(gitDir, "objects", "pack"));
+  realDir(join(gitDir, "objects", "info"));
   writeAtomic(join(gitDir, "info", "exclude"), SHADOW_EXCLUDE);
   writeAtomic(join(gitDir, "info", "attributes"), SHADOW_ATTRIBUTES);
   rmSync(join(gitDir, "hooks"), { recursive: true, force: true });
@@ -88,6 +91,61 @@ function resetShadow(gitDir: string): void {
 /** Undo выключен: каталог состояния Luna лежит внутри проекта (его могла бы менять модель). */
 export class UndoDisabled extends LunaError {
   override name = "UndoDisabled";
+}
+
+/**
+ * Делает `path` настоящим каталогом: ссылку или файл на его месте удаляет (только саму
+ * запись, не цель ссылки) и создаёт каталог. `true` — каталог создан заново.
+ */
+function realDir(path: string): boolean {
+  let st: ReturnType<typeof lstatSync> | undefined;
+  try {
+    st = lstatSync(path);
+  } catch {
+    st = undefined;
+  }
+  if (st?.isDirectory()) return false;
+  if (st) unlinkSync(path);
+  mkdirSync(path);
+  return true;
+}
+
+/**
+ * Проверяет каждый компонент пути от `stateDir` (не включая) до `target`: только настоящий
+ * каталог (не ссылка) и не внутри проекта. `create` — недостающие создаются по одному,
+ * иначе проверка останавливается на первом отсутствующем. Нарушение — `UndoDisabled`.
+ */
+function secureStatePath(stateDir: string, target: string, root: string, create: boolean): void {
+  const rel = relative(stateDir, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new UndoDisabled(`undo is off: ${target} is outside Luna's state directory`);
+  }
+  let current = stateDir;
+  for (const part of rel.split(sep)) {
+    current = join(current, part);
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try {
+      st = lstatSync(current);
+    } catch {
+      st = undefined;
+    }
+    if (!st) {
+      if (!create) return;
+      mkdirSync(current);
+      st = lstatSync(current);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new UndoDisabled(
+        `undo is off: Luna's state path ${current} is a symlink or not a directory; remove it`,
+      );
+    }
+    if (isWithin(current, root)) {
+      throw new UndoDisabled(
+        `undo is off: Luna's state directory ${current} is inside the project; ` +
+          "set XDG_STATE_HOME outside it",
+      );
+    }
+  }
 }
 
 /** `child` совпадает с `parent` или лежит внутри (без учёта регистра на macOS/Windows). */
@@ -572,7 +630,15 @@ export class UndoJournal {
       );
     }
     const base = undoStateDir(resolved, stateDir);
+    const gitDir = join(base, "git");
+    const sessionDir = join(base, "sessions", sessionId || "default");
+    // каталоги Luna создаются по одному и проверяются: ссылка на любом уровне (в том числе
+    // в проект) — `UndoDisabled`, через неё ничего не пишется
+    mkdirSync(stateDir, { recursive: true });
+    secureStatePath(stateDir, sessionDir, resolved, true);
+    secureStatePath(stateDir, gitDir, resolved, false);
     const isGit = insideGitRepo(resolved) && (await ensureShadow(base, resolved));
+    if (isGit) secureStatePath(stateDir, gitDir, resolved, false);
     return new UndoJournal(resolved, sessionId, base, isGit);
   }
 
@@ -1079,6 +1145,12 @@ export async function gcUndo(
   const stateDir = opts.stateDir ?? userStateDir();
   if (isWithin(stateDir, resolved)) return; // undo выключен (см. `UndoDisabled`)
   const state = undoStateDir(resolved, stateDir);
+  try {
+    secureStatePath(stateDir, join(state, "sessions"), resolved, false);
+    secureStatePath(stateDir, join(state, "git"), resolved, false);
+  } catch {
+    return; // undo выключен (см. `UndoDisabled`)
+  }
   const shadow: Shadow = { root: resolved, gitDir: join(state, "git") };
   const hasShadow = isFile(join(shadow.gitDir, "HEAD"));
   const base = join(state, "sessions");
@@ -1092,7 +1164,11 @@ export async function gcUndo(
     }
   };
   const dated = readdirSync(base)
-    .filter((name) => name !== opts.keep && isDir(join(base, name)))
+    // ссылка вместо журнала сессии: через неё lock и удаление ушли бы в её цель
+    .filter((name) => {
+      const path = join(base, name);
+      return name !== opts.keep && !isSymlink(path) && isDir(path) && !isWithin(path, resolved);
+    })
     .map((name) => ({ name, path: join(base, name), mtime: mtime(join(base, name)) }))
     .sort((x, y) => x.mtime - y.mtime);
   const survivors = dated.filter((d) => d.mtime >= cutoff);

@@ -3,12 +3,14 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -476,6 +478,117 @@ describe("undo is off when Luna's state directory is inside the project", () => 
       }
     }
     expect(existsSync(join(tmp, ".local"))).toBe(false);
+  });
+});
+
+describe("undo refuses symlinked state paths", () => {
+  /** Пути Luna под каталогом состояния: `undo`, `<hash>`, `git`, `sessions`, сессия. */
+  const levels = () => {
+    const base = undoStateDir(tmp, state);
+    return [
+      join(state, "undo"),
+      base,
+      join(base, "git"),
+      join(base, "sessions"),
+      join(base, "sessions", "s1"),
+    ];
+  };
+
+  gitTest("a link at any level into the project: UndoDisabled, nothing written there", async () => {
+    await repo();
+    const planted = join(tmp, "planted");
+    mkdirSync(planted);
+    for (const level of levels()) {
+      rmSync(state, { recursive: true, force: true });
+      mkdirSync(join(level, ".."), { recursive: true });
+      symlinkSync(planted, level);
+      await expect(open()).rejects.toBeInstanceOf(UndoDisabled);
+      await gcUndo(tmp, { stateDir: state });
+      expect(readdirSync(planted)).toEqual([]);
+    }
+    expect(readdirSync(tmp).sort()).toEqual([".git", "a.txt", "planted"]);
+  });
+
+  gitTest("a link at any level to elsewhere is refused too", async () => {
+    await repo();
+    for (const level of levels()) {
+      rmSync(state, { recursive: true, force: true });
+      mkdirSync(join(level, ".."), { recursive: true });
+      const target = mkdtempSync(join(outside, "t-"));
+      symlinkSync(target, level);
+      await expect(open()).rejects.toThrow("undo is off");
+      expect(readdirSync(target)).toEqual([]);
+    }
+  });
+
+  gitTest("gcUndo never locks or deletes through a linked session dir", async () => {
+    await repo();
+    await open();
+    const victim = join(tmp, "victim");
+    mkdirSync(victim);
+    writeFileSync(join(victim, "journal.json"), "{}");
+    const old = new Date(Date.now() - 30 * 86_400_000);
+    utimesSync(join(victim, "journal.json"), old, old);
+    utimesSync(victim, old, old);
+    symlinkSync(victim, join(undoStateDir(tmp, state), "sessions", "old"));
+    await gcUndo(tmp, { stateDir: state, keepDays: 1 });
+    expect(readdirSync(victim)).toEqual(["journal.json"]);
+  });
+});
+
+describe("shadow reset never deletes through links", () => {
+  gitTest("a linked objects/info: the link goes, its target stays", async () => {
+    await repo();
+    await open();
+    const gitDir = join(undoStateDir(tmp, state), "git");
+    const target = join(outside, "oi");
+    mkdirSync(target);
+    writeFileSync(join(target, "alternates"), `${join(outside, "objects")}\n`);
+    writeFileSync(join(target, "http-alternates"), "http://x\n");
+    rmSync(join(gitDir, "objects", "info"), { recursive: true, force: true });
+    symlinkSync(target, join(gitDir, "objects", "info"));
+    await cycle();
+    expect(readdirSync(target).sort()).toEqual(["alternates", "http-alternates"]);
+    expect(lstatSync(join(gitDir, "objects", "info")).isDirectory()).toBe(true);
+    expect(existsSync(join(gitDir, "objects", "info", "alternates"))).toBe(false);
+    expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("two\n");
+  });
+
+  gitTest("a linked objects dir: the link goes, its target stays", async () => {
+    await repo();
+    await open();
+    const gitDir = join(undoStateDir(tmp, state), "git");
+    const target = join(outside, "objs");
+    mkdirSync(join(target, "info"), { recursive: true });
+    writeFileSync(join(target, "info", "alternates"), `${join(outside, "objects")}\n`);
+    rmSync(join(gitDir, "objects"), { recursive: true, force: true });
+    symlinkSync(target, join(gitDir, "objects"));
+    await cycle();
+    expect(readdirSync(target)).toEqual(["info"]);
+    expect(readdirSync(join(target, "info"))).toEqual(["alternates"]);
+    expect(lstatSync(join(gitDir, "objects")).isDirectory()).toBe(true);
+    expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("two\n");
+  });
+
+  gitTest("linked hooks, info and worktrees: only the links go", async () => {
+    await repo();
+    await open();
+    const gitDir = join(undoStateDir(tmp, state), "git");
+    for (const name of ["hooks", "info", "worktrees"]) {
+      const target = join(outside, `t-${name}`);
+      mkdirSync(target);
+      writeFileSync(join(target, "keep"), name);
+      writeFileSync(join(target, "grafts"), name);
+      rmSync(join(gitDir, name), { recursive: true, force: true });
+      symlinkSync(target, join(gitDir, name));
+    }
+    await cycle();
+    for (const name of ["hooks", "info", "worktrees"]) {
+      expect(readdirSync(join(outside, `t-${name}`)).sort()).toEqual(["grafts", "keep"]);
+    }
+    expect(lstatSync(join(gitDir, "info")).isDirectory()).toBe(true);
+    expect(lstatSync(join(gitDir, "hooks")).isDirectory()).toBe(true);
+    expect(existsSync(join(gitDir, "worktrees"))).toBe(false);
   });
 });
 
