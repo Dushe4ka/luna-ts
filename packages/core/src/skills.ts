@@ -6,7 +6,8 @@
  *
  * Каждый каталог скилов привязан к корню, которому принадлежит (проектный — к корню проекта,
  * пользовательский — к каталогу конфигурации). Проектные каталоги может менять модель,
- * поэтому ни чтение, ни запись не идут по ссылкам за пределы этого корня.
+ * поэтому запись (в любой области) и чтение проектных скилов не идут по ссылкам за пределы
+ * корня; пользовательские скилы читаются по ссылкам, как у Python.
  */
 
 import {
@@ -23,7 +24,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { readCapped } from "./context.ts";
+import { readCapped, readCappedStrict } from "./context.ts";
 import { LunaError, ToolError } from "./errors.ts";
 import { gitEnv, gitHardening } from "./platform/git.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
@@ -63,7 +64,7 @@ export type SkillScope = "user" | "project";
 
 /**
  * Каталог скилов `dir` внутри корня `root`: проектный — корень проекта, пользовательский —
- * каталог конфигурации. Чтение и запись не уходят из `root` по ссылкам.
+ * каталог конфигурации. Запись не уходит из `root` по ссылкам; чтение — только проектное.
  */
 export interface SkillDest {
   readonly dir: string;
@@ -174,17 +175,31 @@ function containedSkill(skill: string, realRoot: string): string | null {
 
 interface Found {
   info: SkillInfo;
-  realRoot: string;
+  /** Проектная область: разрешённый корень, за который чтение не выходит; иначе `null`. */
+  realRoot: string | null;
+}
+
+/**
+ * `SKILL.md` скила для чтения. Проектный — только внутри корня (`containedSkill`), его
+ * каталог может менять модель. Пользовательский идёт по ссылкам, как у Python: каталог
+ * конфигурации — пользователя (скилы из dotfiles по ссылке — обычное дело).
+ */
+function skillFile(skill: string, realRoot: string | null): string | null {
+  if (realRoot !== null) return containedSkill(skill, realRoot);
+  const md = join(skill, "SKILL.md");
+  // разрешённый путь: `readCapped` открывает файл без следования по последней ссылке
+  return isFile(md) ? realpathLoose(md) : null;
 }
 
 function scan(dirs: readonly SkillDir[]): Found[] {
   const found = new Map<string, Found>();
   for (const dir of dirs) {
-    const base = skillsDir(dir, false);
+    const project = dir.scope === "project";
+    const base = project ? skillsDir(dir, false) : dir.dir;
     if (base === null || !isDir(base)) continue;
-    const realRoot = realpathLoose(dir.root);
+    const realRoot = project ? realpathLoose(dir.root) : null;
     for (const child of readdirSync(base).sort(comparePy)) {
-      const md = containedSkill(join(base, child), realRoot);
+      const md = skillFile(join(base, child), realRoot);
       if (md === null) continue;
       // Python: `errors="replace"` — битые байты не прячут скил
       const { name, description } = parseFrontmatter(readCapped(md, MAX_SKILL)).meta;
@@ -200,21 +215,24 @@ function scan(dirs: readonly SkillDir[]): Found[] {
 }
 
 /**
- * Скилы в порядке каталогов; более поздний каталог перекрывает имя. Скил, каталог или
- * `SKILL.md` которого ведёт ссылкой за корень своего каталога, пропускается.
+ * Скилы в порядке каталогов; более поздний каталог перекрывает имя. Проектный скил, каталог
+ * или `SKILL.md` которого ведёт ссылкой за корень проекта, пропускается.
  */
 export function discover(dirs: readonly SkillDir[]): SkillInfo[] {
   return scan(dirs).map((f) => f.info);
 }
 
-/** Инструкции скила `name` (не больше `MAX_SKILL` символов). */
+/**
+ * Инструкции скила `name` (не больше `MAX_SKILL` символов). Ошибка открытия или чтения —
+ * исключение, как у Python `read_text`, а не пустые инструкции.
+ */
 export function loadBody(name: string, dirs: readonly SkillDir[]): string {
   for (const { info, realRoot } of scan(dirs)) {
     if (info.name !== name) continue;
     // ссылку могли подменить после обхода каталога: проверка — прямо перед чтением
-    const md = containedSkill(info.path, realRoot);
+    const md = skillFile(info.path, realRoot);
     if (md === null) break;
-    return parseFrontmatter(readCapped(md, MAX_SKILL)).body;
+    return parseFrontmatter(readCappedStrict(md, MAX_SKILL)).body;
   }
   throw new SkillError(`no skill named ${pyRepr(name)}`);
 }

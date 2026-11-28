@@ -13,7 +13,7 @@ import {
 import { machine, type } from "node:os";
 import { basename, join } from "node:path";
 import type { ImageBlock } from "@luna/protocol";
-import { ToolError } from "./errors.ts";
+import { LunaError, ToolError } from "./errors.ts";
 import { memoryFiles } from "./memory.ts";
 import type { AbsPath } from "./platform/paths.ts";
 import { describeShell } from "./platform/process.ts";
@@ -70,15 +70,22 @@ const NODE_IO: ReadIO = { openSync, fstatSync, readSync, closeSync };
  * FIFO — пустая строка.
  */
 export function readCapped(path: string, limit: number, io: ReadIO = NODE_IO): string {
-  let fd: number;
   try {
-    fd = io.openSync(path, READ_FLAGS);
+    return readCappedStrict(path, limit, io);
   } catch {
     return "";
   }
+}
+
+/**
+ * Как `readCapped`, но ошибка открытия или чтения — исключение, а не пустая строка
+ * (не обычный файл — `LunaError`).
+ */
+export function readCappedStrict(path: string, limit: number, io: ReadIO = NODE_IO): string {
+  const fd = io.openSync(path, READ_FLAGS);
   let raw: Buffer;
   try {
-    if (!io.fstatSync(fd).isFile()) return "";
+    if (!io.fstatSync(fd).isFile()) throw new LunaError(`${path} is not a regular file`);
     raw = Buffer.alloc((limit + 1) * MAX_UTF8);
     let got = 0;
     while (got < raw.length) {
@@ -87,8 +94,6 @@ export function readCapped(path: string, limit: number, io: ReadIO = NODE_IO): s
       got += n;
     }
     raw = raw.subarray(0, got);
-  } catch {
-    return "";
   } finally {
     io.closeSync(fd);
   }

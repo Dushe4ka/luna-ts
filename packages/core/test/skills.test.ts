@@ -22,6 +22,7 @@ import {
   parseFrontmatter,
   type RunOptions,
   type RunResult,
+  readCappedStrict,
   remove,
   runArgv,
   type SkillDest,
@@ -165,7 +166,13 @@ describe("PyYAML parity (fixtures/skills-yaml.json, scripts/python/export_skills
   test("parse_frontmatter metadata matches PyYAML", () => {
     expect(fixture.loads.length).toBeGreaterThan(50);
     const mismatches = fixture.loads
-      .map(({ text, meta }) => ({ text, py: meta, ts: enc(parseFrontmatter(text).meta) }))
+      // Python падает на несуществующей дате (`ValueError` мимо `except yaml.YAMLError`),
+      // luna-ts отдаёт пустые метаданные
+      .map(({ text, meta }) => ({
+        text,
+        py: Bun.deepEquals(meta, { python_error: "ValueError" }) ? {} : meta,
+        ts: enc(parseFrontmatter(text).meta),
+      }))
       .filter((r) => !Bun.deepEquals(r.py, r.ts));
     expect(mismatches).toEqual([]);
   });
@@ -364,13 +371,45 @@ describe("skills", () => {
       expect(discover([projDir(join(tmp, ".luna", "skills"))])).toEqual([]);
     });
 
-    test("a link loop is not a skill", () => {
+    test("a link loop is not a skill, in either scope", () => {
       const skills = join(tmp, "skills");
       mkdirSync(skills);
       symlinkSync(join(skills, "loop"), join(skills, "loop"));
       writeSkill(skills, "ok", "d");
       expect(discover([userDir(skills)]).map((s) => s.name)).toEqual(["ok"]);
+      expect(discover([projDir(skills)]).map((s) => s.name)).toEqual(["ok"]);
     });
+
+    test("user scope follows links, as Python does (dotfile-managed skills)", async () => {
+      // ~/.config/luna/skills → ~/dotfiles/sk, skills/mine → elsewhere, SKILL.md → elsewhere
+      writeSkill(join(host, "sk"), "shared", "from dotfiles", "SHARED BODY");
+      writeSkill(join(host, "elsewhere"), "mine", "linked skill", "MINE BODY");
+      writeFileSync(join(host, "file.md"), "---\nname: f\ndescription: linked file\n---\nFILE\n");
+      symlinkSync(join(host, "sk"), join(tmp, "skills"));
+      symlinkSync(join(host, "elsewhere", "mine"), join(host, "sk", "mine"));
+      mkdirSync(join(host, "sk", "f"));
+      symlinkSync(join(host, "file.md"), join(host, "sk", "f", "SKILL.md"));
+      const user = [userDir(join(tmp, "skills"))];
+      expect(discover(user).map((s) => [s.name, s.scope])).toEqual([
+        ["f", "user"],
+        ["mine", "user"],
+        ["shared", "user"],
+      ]);
+      expect(loadBody("mine", user).trim()).toBe("MINE BODY");
+      const out = await skillTool(() => user).invoke(ctx(), { name: "f" });
+      expect(text(out).trim()).toBe("FILE");
+      // тот же каталог проектной областью — ничего наружу
+      expect(discover([projDir(join(tmp, "skills"))])).toEqual([]);
+    });
+  });
+
+  // `loadBody` читает через `readCappedStrict`: сбой между обходом и чтением — исключение
+  // (в инструменте `skill` — `failure`), а не пустые инструкции
+  test("a read failure is an error, not an empty body", () => {
+    expect(() => readCappedStrict(join(tmp, "missing.md"), 10)).toThrow();
+    expect(() => readCappedStrict(tmp, 10)).toThrow();
+    writeFileSync(join(tmp, "f.md"), "abc");
+    expect(readCappedStrict(join(tmp, "f.md"), 10)).toBe("abc");
   });
 
   test("SKILL.md reads are capped at MAX_SKILL characters", () => {

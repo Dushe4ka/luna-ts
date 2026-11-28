@@ -301,6 +301,58 @@
       }
     },
     {
+      "text": "---\nname: x\ndescription: 2024-1-1\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "2024-1-1"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01 10:00:00.\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01t10:00:00.5 +03:00\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-1-1 1:00:00Z\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-13-45\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-02-30\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01 25:00:00\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
       "text": "---\nname: x\ndescription: !foo x\n---\nB\n",
       "meta": {}
     },

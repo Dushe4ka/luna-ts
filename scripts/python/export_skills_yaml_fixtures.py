@@ -1,7 +1,8 @@
 """Выгружает эталон PyYAML для frontmatter скилов (дифференциальный тест luna-ts).
 
 Файл packages/core/test/fixtures/skills-yaml.json:
-  loads: [{text, meta}] — ``meta`` из Python ``parse_frontmatter(text)[0]`` (кодирование ниже);
+  loads: [{text, meta}] — ``meta`` из Python ``parse_frontmatter(text)[0]`` (кодирование ниже;
+         ``{"python_error": "ValueError"}`` — Python падает, luna-ts отдаёт ``{}``);
   dumps: [{description, ts, py}] — ``ts``: frontmatter, который пишет luna-ts
          (``pyYamlDump({name, description})``), ``py``: что из него читает PyYAML ``safe_load``
          (``None``, если не читает). Тест требует ``py == description`` и неизменный ``ts``.
@@ -34,6 +35,8 @@ SCALARS = [
     "null", "Null", "NULL", "1:30", "190:20:30", "0b101", "010", "0x1F", "1_000", "1__0",
     "+1", "-0", ".inf", "-.Inf", ".NaN", "1e3", "1.5e3", "1.5e+3", "12e03", "1.", "0.", "-.5",
     ".5", "1_0.5", "0o17", "2024-01-01", "2024-1-1 10:00:00", "2024-01-01T10:00:00Z",
+    "2024-1-1", "2024-01-01 10:00:00.", "2024-01-01t10:00:00.5 +03:00", "2024-1-1 1:00:00Z",
+    "2024-13-45", "2024-02-30", "2024-01-01 25:00:00",
     "!foo x", "!!python/object:os.system x", "&a x", "*a", "a #b", "x]", "--- x", "...",
     "'q'", '"d"', "|", ">", "it's", "ünï 日本",
 ]
@@ -79,6 +82,15 @@ def key(k: object) -> str:
     return str(k)
 
 
+def meta_of(text: str) -> object:
+    """``parse_frontmatter(text)[0]``; ``ValueError`` конструктора (несуществующая дата)
+    Python не ловит — помечается ``{"python_error": "ValueError"}``, luna-ts ждёт ``{}``."""
+    try:
+        return enc(parse_frontmatter(text)[0])
+    except ValueError:
+        return {"python_error": "ValueError"}
+
+
 def ts_dumps(descriptions: list[str]) -> list[str]:
     script = (
         'import { pyYamlDump } from "./packages/core/src/util/pyyaml.ts";'
@@ -101,10 +113,10 @@ def main() -> None:
     loads = []
     for s in SCALARS:
         texts = [f"---\nname: x\ndescription: {s}\n---\nB\n"]
-        loads.extend({"text": t, "meta": enc(parse_frontmatter(t)[0])} for t in texts)
+        loads.extend({"text": t, "meta": meta_of(t)} for t in texts)
     for k in KEYS:
         t = f"---\n{k}: v\nname: {k}\ndescription: d\n---\nB\n"
-        loads.append({"text": t, "meta": enc(parse_frontmatter(t)[0])})
+        loads.append({"text": t, "meta": meta_of(t)})
     for t in (
         "---\nbase: &b {name: x, description: d}\nm:\n  <<: *b\n  extra: 1\nname: x\n"
         "description: d\n---\nB\n",
@@ -112,7 +124,7 @@ def main() -> None:
         "---\nname: x\ndescription: d\n---\n---\nB\n",
         "---\n[x\n---\nB\n",
     ):
-        loads.append({"text": t, "meta": enc(parse_frontmatter(t)[0])})
+        loads.append({"text": t, "meta": meta_of(t)})
     dumps = []
     for d, ts in zip(DESCRIPTIONS, ts_dumps(DESCRIPTIONS), strict=True):
         try:

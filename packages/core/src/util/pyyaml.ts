@@ -2,7 +2,8 @@
  * YAML как у PyYAML `safe_load` / `safe_dump` поверх библиотеки `yaml` (схема 1.1).
  *
  * Схема `yaml-1.1` библиотеки разрешает простые скаляры не так, как PyYAML: `y`/`n` у неё
- * булевы, `1e3` — число, `=` — строка. Здесь bool/int/float заменены тегами с регулярками
+ * булевы, `1e3` — число, `2024-1-1` — дата, `=` — строка. Здесь bool/int/float/timestamp
+ * заменены тегами с регулярками
  * PyYAML (`yaml/resolver.py`, дословно), а `=` (тег `value`, у `safe_load` нет конструктора)
  * — ошибка разбора, как `ConstructorError`. При записи те же теги и «сторож» со всеми
  * неявными регулярками PyYAML заставляют библиотеку брать в кавычки любую строку, которую
@@ -31,6 +32,9 @@ const PY_FLOAT =
 const PY_NULL = /^(?:~|null|Null|NULL|)$/;
 const PY_TIMESTAMP =
   /^(?:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ \t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?)$/;
+/** PyYAML `construct_yaml_timestamp`: части метки, найденной `PY_TIMESTAMP`. */
+const PY_TIMESTAMP_PARTS =
+  /^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:(?:[Tt]|[ \t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(?:[ \t]*(Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)?$/;
 const PY_MERGE = /^(?:<<)$/;
 const PY_VALUE = /^(?:=)$/;
 /** Не входит в `Reader.NON_PRINTABLE` PyYAML наоборот: такие символы он не читает как есть. */
@@ -65,6 +69,38 @@ function pyFloat(source: string): number {
   return sign * Number.parseFloat(s);
 }
 
+/**
+ * Python `date`/`datetime` из метки времени (UTC; смещение зоны учтено). Несуществующая дата
+ * (`2024-13-45`) у Python — `ValueError` из конструктора, здесь — ошибка разбора.
+ */
+function pyTimestamp(source: string, onError: (message: string) => void): Date | null {
+  const m = PY_TIMESTAMP_PARTS.exec(source);
+  if (!m) {
+    onError(`invalid timestamp: ${source}`);
+    return null;
+  }
+  const [, y, mo, d, h, mi, sec, frac, tz, sign, tzh, tzm] = m;
+  const num = (v: string | undefined) => Number(v ?? 0);
+  const ms = Math.trunc(Number(`0.${frac || "0"}`) * 1000);
+  const at = new Date(Date.UTC(num(y), num(mo) - 1, num(d), num(h), num(mi), num(sec), ms));
+  const valid =
+    at.getUTCFullYear() === num(y) &&
+    at.getUTCMonth() === num(mo) - 1 &&
+    at.getUTCDate() === num(d) &&
+    at.getUTCHours() === num(h) &&
+    at.getUTCMinutes() === num(mi) &&
+    at.getUTCSeconds() === num(sec);
+  if (!valid) {
+    onError(`invalid timestamp: ${source}`);
+    return null;
+  }
+  if (tz !== undefined && tz !== "Z") {
+    const offset = (num(tzh) * 60 + num(tzm)) * 60_000;
+    return new Date(at.getTime() - (sign === "-" ? -offset : offset));
+  }
+  return at;
+}
+
 const boolTag = (value: boolean, test: RegExp): ScalarTag => ({
   identify: (v) => v === value,
   default: true,
@@ -94,6 +130,14 @@ const PY_TAGS: ScalarTag[] = [
     stringify: ({ value }) => String(value),
   },
   {
+    identify: (v) => v instanceof Date,
+    default: true,
+    tag: `${T}timestamp`,
+    test: PY_TIMESTAMP,
+    resolve: pyTimestamp,
+    stringify: ({ value }) => (value as Date).toISOString(),
+  },
+  {
     identify: () => false,
     default: true,
     tag: `${T}value`,
@@ -105,7 +149,12 @@ const PY_TAGS: ScalarTag[] = [
   },
 ];
 
-const REPLACED: ReadonlySet<string> = new Set([`${T}bool`, `${T}int`, `${T}float`]);
+const REPLACED: ReadonlySet<string> = new Set([
+  `${T}bool`,
+  `${T}int`,
+  `${T}float`,
+  `${T}timestamp`,
+]);
 
 /**
  * `<<` значением (не ключом): у `safe_load` для него нет конструктора — ошибка. Стоит после
@@ -122,7 +171,7 @@ const MERGE_VALUE: ScalarTag = {
   },
 };
 
-/** Теги `yaml-1.1` с bool/int/float/value/`<<` по правилам PyYAML. */
+/** Теги `yaml-1.1` с bool/int/float/timestamp/value/`<<` по правилам PyYAML. */
 function pyTags(tags: Tags): Tags {
   const kept = tags.filter((t) => typeof t === "string" || !REPLACED.has(t.tag));
   return [...PY_TAGS, ...kept, MERGE_VALUE];
@@ -149,7 +198,13 @@ const DUMP_GUARD: ScalarTag = {
 type Options = DocumentOptions & SchemaOptions & ParseOptions;
 
 /** Python `yaml.safe_load`: YAML 1.1, повторный ключ — последний побеждает. */
-const LOAD_OPTIONS: Options = { version: "1.1", uniqueKeys: false, customTags: pyTags };
+const LOAD_OPTIONS: Options = {
+  version: "1.1",
+  uniqueKeys: false,
+  customTags: pyTags,
+  // предупреждения (неизвестный тег) — отказ в `pyYamlLoad`, не строка в stderr
+  logLevel: "error",
+};
 
 /**
  * Python `yaml.safe_dump(allow_unicode=True, sort_keys=False, width=10_000)`: одна строка на
