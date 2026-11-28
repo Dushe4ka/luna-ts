@@ -1,3 +1,4 @@
+export * from "./compaction.ts";
 export * from "./errors.ts";
 export * from "./hooks.ts";
 export * from "./loop.ts";

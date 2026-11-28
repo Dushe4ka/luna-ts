@@ -252,6 +252,14 @@ export function pyJsonDumps(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
+/** Python `json.dumps(value)` (по умолчанию `ensure_ascii=True`): не-ASCII как `\\uXXXX`. */
+export function pyJsonDumpsAscii(value: unknown): string {
+  return pyJsonDumps(value).replace(
+    /[\u0080-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 const SURROGATE = /[\uD800-\uDFFF]/;
 
 /** Python `len(s)`: число кодовых точек, а не кодовых единиц UTF-16. */

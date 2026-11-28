@@ -16,6 +16,7 @@ import {
   toolResultsMessage,
   userMessage,
 } from "@luna/protocol";
+import type { CompactionHost, Compactor } from "./compaction.ts";
 import { ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
 import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
@@ -91,6 +92,8 @@ export interface AgentOptions {
   roles?: ModelRoles | undefined;
   /** Пользовательские записи каталога моделей (окно, цены, vision). */
   modelOverrides?: CatalogEntries | undefined;
+  /** Сводка старой истории перед вызовом модели, когда контекст заполняется. */
+  compactor?: Compactor | undefined;
 }
 
 export interface TurnInput {
@@ -201,9 +204,10 @@ function withGrace(signal: AbortSignal, ms: number): { signal: AbortSignal; disp
 const journalWarning = (what: string, err: unknown): TurnEvent =>
   warn(`undo journal: ${what} failed (${errorText(err)}); /undo may not cover this turn`);
 
-export class Agent {
+export class Agent implements CompactionHost {
   private readonly tools: ReadonlyMap<string, Tool>;
   private readonly states = new Map<string, ToolState>();
+  private readonly sessionStates = new Map<string, Map<string, unknown>>();
   private readonly locks = new PathLocks();
   private readonly maxSteps: number;
   private readonly toolOutputBudget: number;
@@ -216,6 +220,32 @@ export class Agent {
     this.toolOutputBudget = opts.toolOutputBudget ?? DEFAULT_TOOL_OUTPUT_BUDGET;
     this.sandbox = opts.sandbox ?? new LocalSandbox();
     this.hooks = opts.hooks ?? new Hooks();
+  }
+
+  get provider(): Provider {
+    return this.opts.provider;
+  }
+
+  get model(): string {
+    return this.opts.model;
+  }
+
+  get modelOverrides(): CatalogEntries | undefined {
+    return this.opts.modelOverrides;
+  }
+
+  get log(): EventLog {
+    return this.opts.log;
+  }
+
+  /** Состояние сессии в памяти процесса (Python `session.state`): метки компакции и т. п. */
+  sessionState(sessionId: string): Map<string, unknown> {
+    let state = this.sessionStates.get(sessionId);
+    if (!state) {
+      state = new Map();
+      this.sessionStates.set(sessionId, state);
+    }
+    return state;
   }
 
   /**
@@ -332,6 +362,16 @@ export class Agent {
         yield this.cancelled(sessionId, turnId, st);
         return;
       }
+      if (this.opts.compactor !== undefined) {
+        yield* this.opts.compactor.maybeCompact(this, sessionId, {
+          window: modelInfo.contextWindow,
+          signal,
+        });
+        if (signal.aborted) {
+          yield this.cancelled(sessionId, turnId, st);
+          return;
+        }
+      }
       if (steps >= this.maxSteps) {
         yield {
           event: "notice",
@@ -355,7 +395,7 @@ export class Agent {
       const acc = new StreamAccumulator(provider.name);
       st.acc = acc;
       try {
-        for await (const event of provider.stream(this.request(sessionId, signal, model))) {
+        for await (const event of provider.stream(this.request(sessionId, { model, signal }))) {
           acc.feed(event);
           if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
           else if (event.type === "thinking_delta" && event.text)
@@ -432,10 +472,11 @@ export class Agent {
     return total;
   }
 
-  private request(sessionId: string, signal: AbortSignal, model: string): ModelRequest {
+  /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
+  request(sessionId: string, opts: { model?: string; signal?: AbortSignal } = {}): ModelRequest {
     const { maxTokens, temperature, reasoning } = this.opts;
     return {
-      model,
+      model: opts.model || this.opts.model,
       system: this.opts.system,
       messages: buildContext(this.opts.log.records(sessionId)),
       tools: [...this.tools.values()].map((t) => t.spec),
@@ -443,7 +484,7 @@ export class Agent {
       temperature,
       reasoning,
       cache: true,
-      signal,
+      signal: opts.signal ?? new AbortController().signal,
     };
   }
 
