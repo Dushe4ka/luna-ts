@@ -14,10 +14,19 @@ import { machine, type } from "node:os";
 import { basename, join } from "node:path";
 import type { ImageBlock } from "@luna/protocol";
 import { ToolError } from "./errors.ts";
-import { localIsoDate, memoryFiles } from "./memory.ts";
+import { memoryFiles } from "./memory.ts";
 import type { AbsPath } from "./platform/paths.ts";
 import { describeShell } from "./platform/process.ts";
-import { comparePy, pyLen, pyLower, pySlice, rstrip, splitWords, strip } from "./policy/pystr.ts";
+import {
+  comparePy,
+  localIsoDate,
+  pyLen,
+  pyLower,
+  pySlice,
+  rstrip,
+  splitWords,
+  strip,
+} from "./policy/pystr.ts";
 import { ShlexError, shlexSplit } from "./policy/shlex.ts";
 import type { SkillInfo } from "./skills.ts";
 import { Workspace } from "./workspace.ts";
@@ -184,17 +193,20 @@ export function buildSystemPrompt(base: string, opts: SystemPromptOptions): stri
   return `${parts.join("\n\n")}\n`;
 }
 
-/** Картинка не больше `MAX_IMAGE_BYTES`: размер известен до чтения, читается не больше лимита. */
-function readImage(path: string): { size: number; data?: Buffer } | null {
+/**
+ * Картинка не больше `MAX_IMAGE_BYTES`: размер известен до чтения, читается не больше лимита.
+ * Ошибку открытия Python не ловит (исключение) — здесь это `cannot be read: <code>`.
+ */
+function readImage(path: string): ImageRead {
   let fd: number;
   try {
     fd = openSync(path, READ_FLAGS);
-  } catch {
-    return null;
+  } catch (err) {
+    return { error: errCode(err) };
   }
   try {
     const info = fstatSync(fd);
-    if (!info.isFile()) return null;
+    if (!info.isFile()) return { error: "not a regular file" };
     if (info.size > MAX_IMAGE_BYTES) return { size: info.size };
     const buf = Buffer.alloc(MAX_IMAGE_BYTES + 1);
     let got = 0;
@@ -203,15 +215,20 @@ function readImage(path: string): { size: number; data?: Buffer } | null {
       if (n <= 0) break;
       got += n;
     }
-    // файл вырос после fstat
-    if (got > MAX_IMAGE_BYTES) return { size: got };
+    // файл вырос после fstat: настоящий размер — по новому fstat
+    if (got > MAX_IMAGE_BYTES) return { size: Math.max(got, fstatSync(fd).size) };
     return { size: got, data: buf.subarray(0, got) };
-  } catch {
-    return null;
+  } catch (err) {
+    return { error: errCode(err) };
   } finally {
     closeSync(fd);
   }
 }
+
+type ImageRead = { size: number; data?: Buffer } | { error: string };
+
+const errCode = (err: unknown): string =>
+  (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : String(err));
 
 /** Python `sorted(p.name + ("/" if p.is_dir() else "") for p in path.iterdir())`. */
 function listDir(path: string): string[] {
@@ -259,8 +276,8 @@ export function expandMentions(
       extra += `\n\n<dir ${rel}>\n${listDir(path).join("\n")}\n</dir>`;
     } else if (isFile(path) && media !== undefined) {
       const image = readImage(path);
-      if (image === null) {
-        extra += `\n(@${rel}: not found)`;
+      if ("error" in image) {
+        extra += `\n(@${rel}: cannot be read: ${image.error})`;
       } else if (image.data === undefined) {
         extra += `\n(@${rel}: image too large, ${(image.size / 1_048_576).toFixed(1)} MB)`;
       } else {

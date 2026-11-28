@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   linkSync,
@@ -40,6 +40,7 @@ import {
   TurnEvent as TurnEventSchema,
 } from "@luna/protocol";
 import { z } from "zod";
+import * as projectWrite from "../src/util/projectwrite.ts";
 
 const posix = process.platform !== "win32";
 
@@ -119,6 +120,23 @@ describe("tool output clipping", () => {
     );
     expect(text).toMatch(/\n\n… \[\d+ characters omitted; /);
     expect(statSync(join(dir, ".luna", "tool-output", "c1.txt")).size).toBeGreaterThan(30_000);
+  });
+
+  // test_overflow_file_is_written_off_the_event_loop
+  test("the overflow file is written off the event loop", async () => {
+    bigFile();
+    const asyncWrite = spyOn(projectWrite, "writeProjectFileAsync");
+    const syncWrite = spyOn(projectWrite, "writeProjectFile");
+    try {
+      await turn(
+        agent(new FakeProvider([readBig(), FakeProvider.text("ok")]), { toolOutputBudget: 5000 }),
+      );
+      expect(asyncWrite).toHaveBeenCalledTimes(1);
+      expect(syncWrite).not.toHaveBeenCalled();
+    } finally {
+      asyncWrite.mockRestore();
+      syncWrite.mockRestore();
+    }
   });
 
   // test_unsaveable_overflow_is_still_clipped

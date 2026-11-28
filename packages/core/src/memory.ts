@@ -4,7 +4,7 @@ import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { LunaError, ToolError } from "./errors.ts";
-import { comparePy, pyLower, pyRepr } from "./policy/pystr.ts";
+import { comparePy, localIsoDate, pyLower, pyRepr } from "./policy/pystr.ts";
 import { argsPreview, defineTool, ok } from "./tools/base.ts";
 import { writeProjectFile } from "./util/projectwrite.ts";
 import { Workspace } from "./workspace.ts";
@@ -18,12 +18,6 @@ const MEMORY_DIR = MEMORY_PARTS.join("/");
 const GLOB_FOLDS_CASE = process.platform === "win32";
 
 const isKind = (kind: string): kind is MemoryKind => (KINDS as readonly string[]).includes(kind);
-
-/** Локальная дата `YYYY-MM-DD` (Python `date.today().isoformat()`). */
-export function localIsoDate(now: Date = new Date()): string {
-  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
-  return `${pad(now.getFullYear(), 4)}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
 
 /**
  * Существующие файлы памяти — отсортированные пути от корня с `/`. Каталог разрешается

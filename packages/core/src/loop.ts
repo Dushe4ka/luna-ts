@@ -45,7 +45,7 @@ import {
 import type { UndoJournal } from "./undo.ts";
 import { Channel } from "./util/channel.ts";
 import { PathLocks } from "./util/pathlocks.ts";
-import { writeProjectFile } from "./util/projectwrite.ts";
+import { writeProjectFileAsync } from "./util/projectwrite.ts";
 import type { Workspace } from "./workspace.ts";
 
 /**
@@ -790,7 +790,7 @@ export class Agent implements CompactionHost {
     const name = `${overflowName(callId)}.txt`;
     let where: string;
     try {
-      const rel = this.saveOverflow(name, full);
+      const rel = await this.saveOverflow(name, full);
       where = `full output saved to ${rel} — read it with read_file`;
     } catch (err) {
       where = `the full output could not be saved (${errorText(err)})`;
@@ -808,9 +808,9 @@ export class Agent implements CompactionHost {
     };
   }
 
-  /** Запись через `writeProjectFile`: ссылки, FIFO и жёсткие ссылки не пропускаются. */
-  private saveOverflow(name: string, text: string): string {
-    return writeProjectFile(this.opts.workspace, OVERFLOW_PARTS, name, text, "replace");
+  /** Запись через `writeProjectFileAsync`: ссылки, FIFO и жёсткие ссылки не пропускаются. */
+  private saveOverflow(name: string, text: string): Promise<string> {
+    return writeProjectFileAsync(this.opts.workspace, OVERFLOW_PARTS, name, text, "replace");
   }
 
   /** Отметка в журнале /undo перед вызовом; ошибку журнала бросает вызывающему. */

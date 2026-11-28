@@ -302,3 +302,9 @@ export function pySlice(s: string, start?: number, end?: number): string {
   if (hi <= lo) return "";
   return points ? points.slice(lo, hi).join("") : s.slice(lo, hi);
 }
+
+/** Локальная дата `YYYY-MM-DD` (Python `date.today().isoformat()`). */
+export function localIsoDate(now: Date = new Date()): string {
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+  return `${pad(now.getFullYear(), 4)}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}

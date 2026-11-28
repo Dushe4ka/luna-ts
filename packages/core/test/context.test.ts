@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -186,6 +186,15 @@ describe("expandMentions", () => {
     expect(images).toEqual([]);
     expect(text).toContain("(@huge.png: image too large, 5.0 MB)");
     expect(text).not.toContain("<image: huge.png>");
+  });
+
+  const isRoot = posix && process.getuid?.() === 0;
+  test.if(posix && !isRoot)("an unreadable image is reported with its error code", () => {
+    writeFileSync(join(dir, "locked.png"), PNG);
+    chmodSync(join(dir, "locked.png"), 0o000);
+    const { text, images } = expandMentions("@locked.png", new Workspace(dir));
+    expect(images).toEqual([]);
+    expect(text).toBe("@locked.png\n(@locked.png: cannot be read: EACCES)");
   });
 
   test("image suffix is case-insensitive; a bare .png is a text file", () => {
