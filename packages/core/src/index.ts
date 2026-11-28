@@ -1,7 +1,9 @@
 export * from "./compaction.ts";
+export * from "./context.ts";
 export * from "./errors.ts";
 export * from "./hooks.ts";
 export * from "./loop.ts";
+export * from "./memory.ts";
 export * from "./models/catalog.ts";
 export * from "./platform/env.ts";
 export * from "./platform/filelock.ts";
@@ -30,6 +32,7 @@ export * from "./providers/sse.ts";
 export * from "./providers/types.ts";
 export * from "./roles.ts";
 export * from "./sandbox.ts";
+export * from "./skills.ts";
 export * from "./store/context.ts";
 export * from "./store/eventlog.ts";
 export * from "./store/projects.ts";

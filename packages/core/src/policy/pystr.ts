@@ -34,6 +34,27 @@ export function strip(s: string): string {
   return lo === 0 && hi === s.length ? s : s.slice(lo, hi);
 }
 
+/** Python `str.rstrip()` без аргументов. */
+export function rstrip(s: string): string {
+  let hi = s.length;
+  while (hi > 0 && isSpace(s[hi - 1] as string)) hi--;
+  return hi === s.length ? s : s.slice(0, hi);
+}
+
+/** Сравнение строк по code point, как `sorted()` в Python. */
+export function comparePy(a: string, b: string): number {
+  const ai = a[Symbol.iterator]();
+  const bi = b[Symbol.iterator]();
+  for (;;) {
+    const x = ai.next();
+    const y = bi.next();
+    if (x.done) return y.done ? 0 : -1;
+    if (y.done) return 1;
+    const d = (x.value.codePointAt(0) ?? 0) - (y.value.codePointAt(0) ?? 0);
+    if (d !== 0) return d;
+  }
+}
+
 /** Python `str.split()` без аргументов (одним проходом: регулярка на длинной строке медленна). */
 export function splitWords(s: string): string[] {
   const out: string[] = [];

@@ -222,6 +222,19 @@ export function findShell(lookup: ShellLookup = {}): string[] {
   );
 }
 
+/** Python `describe_shell`: одна строка для системного промпта и `luna doctor`. */
+export function describeShell(lookup: ShellLookup = {}): string {
+  if ((lookup.platform ?? process.platform) !== "win32") return "sh (POSIX)";
+  let path: string;
+  try {
+    path = findShell(lookup)[0] as string;
+  } catch (err) {
+    if (err instanceof ShellNotFound) return "нет (Git Bash не найден)";
+    throw err;
+  }
+  return `Git Bash (${path}) — use POSIX shell syntax and forward slashes in paths`;
+}
+
 let cachedShell: string[] | undefined;
 function defaultShell(): string[] {
   cachedShell ??= findShell();

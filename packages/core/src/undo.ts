@@ -20,7 +20,7 @@ import { LunaError } from "./errors.ts";
 import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
 import { runGit } from "./platform/git.ts";
 import { type AbsPath, realpathLoose, userStateDir } from "./platform/paths.ts";
-import { splitlines } from "./policy/pystr.ts";
+import { comparePy, splitlines } from "./policy/pystr.ts";
 
 /**
  * Состояние Luna, которое никогда не входит в снимок: worktree субагентов и журналы /undo
@@ -219,20 +219,6 @@ interface JournalData {
 }
 
 type Applied = [done: string[], skipped: string[], failed: string[]];
-
-/** Сравнение строк по code point, как `sorted()` в Python. */
-function comparePy(a: string, b: string): number {
-  const ai = a[Symbol.iterator]();
-  const bi = b[Symbol.iterator]();
-  for (;;) {
-    const x = ai.next();
-    const y = bi.next();
-    if (x.done) return y.done ? 0 : -1;
-    if (y.done) return 1;
-    const d = (x.value.codePointAt(0) ?? 0) - (y.value.codePointAt(0) ?? 0);
-    if (d !== 0) return d;
-  }
-}
 
 const sortedPy = (items: Iterable<string>) => [...items].sort(comparePy);
 

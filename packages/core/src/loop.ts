@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { relative, sep } from "node:path";
 import {
   type ApprovalRequest,
   addUsage,
@@ -47,6 +45,7 @@ import {
 import type { UndoJournal } from "./undo.ts";
 import { Channel } from "./util/channel.ts";
 import { PathLocks } from "./util/pathlocks.ts";
+import { writeProjectFile } from "./util/projectwrite.ts";
 import type { Workspace } from "./workspace.ts";
 
 /**
@@ -107,9 +106,6 @@ const DEFAULT_TOOL_OUTPUT_BUDGET = 30_000;
 const POST_TOOL_OUTPUT = 20_000;
 /** Каталог полных выводов относительно корня проекта, по компонентам. */
 const OVERFLOW_PARTS = [".luna", "tool-output"] as const;
-const OVERFLOW_DIR = OVERFLOW_PARTS.join("/");
-/** Запись не идёт через симлинк на месте файла (на Windows флага нет — там `lstat`). */
-const NOFOLLOW: number | undefined = fsConstants.O_NOFOLLOW;
 /** Python `_GRACE`: сколько хуки `post_tool` ещё ждутся после отмены хода. */
 const POST_TOOL_GRACE_MS = 2_000;
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
@@ -794,7 +790,7 @@ export class Agent implements CompactionHost {
     const name = `${overflowName(callId)}.txt`;
     let where: string;
     try {
-      const rel = await this.saveOverflow(name, full);
+      const rel = this.saveOverflow(name, full);
       where = `full output saved to ${rel} — read it with read_file`;
     } catch (err) {
       where = `the full output could not be saved (${errorText(err)})`;
@@ -812,47 +808,9 @@ export class Agent implements CompactionHost {
     };
   }
 
-  /**
-   * Запись внутри проекта. Каталоги создаются по одному, и каждый после создания разрешается
-   * через `Workspace` (симлинк `.luna` или `tool-output` наружу — ошибка, `mkdir` за пределами
-   * корня не идёт). Сам файл открывается без следования по симлинку (`O_NOFOLLOW`; на Windows
-   * флага нет — симлинк отсекает `lstat`, между ним и `open` остаётся окно гонки) и без
-   * `O_TRUNC`: обрезается, только если это обычный файл без других жёстких ссылок, иначе
-   * запись пошла бы в чужой файл проекта мимо политики и /undo.
-   */
-  private async saveOverflow(name: string, text: string): Promise<string> {
-    const { workspace } = this.opts;
-    let dir: string = workspace.root;
-    const done: string[] = [];
-    for (const part of OVERFLOW_PARTS) {
-      try {
-        await mkdir(join(dir, part));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      }
-      done.push(part);
-      dir = workspace.resolve(done.join("/"));
-    }
-    const target = join(dir, name);
-    if (NOFOLLOW === undefined) {
-      const info = await lstat(target).catch(() => null);
-      if (info?.isSymbolicLink()) throw new Error(`${OVERFLOW_DIR}/${name} is a symbolic link`);
-    }
-    // O_NONBLOCK: FIFO на месте файла — ENXIO, а не вечное ожидание читателя
-    const flags =
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | (NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    const handle = await open(target, flags, 0o644);
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.nlink > 1) {
-        throw new Error(`${OVERFLOW_DIR}/${name} is not a plain file`);
-      }
-      await handle.truncate(0);
-      await handle.writeFile(text, "utf8");
-    } finally {
-      await handle.close();
-    }
-    return `${OVERFLOW_DIR}/${name}`;
+  /** Запись через `writeProjectFile`: ссылки, FIFO и жёсткие ссылки не пропускаются. */
+  private saveOverflow(name: string, text: string): string {
+    return writeProjectFile(this.opts.workspace, OVERFLOW_PARTS, name, text, "replace");
   }
 
   /** Отметка в журнале /undo перед вызовом; ошибку журнала бросает вызывающему. */
