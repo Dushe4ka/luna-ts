@@ -98,6 +98,7 @@ describe("withFileLockAsync", () => {
       runArgv([process.execPath, worker, lock, counter, "30"], {
         cwd: toAbsPath(dir),
         timeoutMs: 60_000,
+        env: process.env,
       }),
     );
     for (const r of await Promise.all(runs)) expect(r).toMatchObject({ exitCode: 0, output: "" });

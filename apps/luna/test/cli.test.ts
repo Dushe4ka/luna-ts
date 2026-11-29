@@ -609,7 +609,11 @@ describe("permission rules and --yes", () => {
     Object.assign(process.env, isolated);
     try {
       const git = async (...args: string[]) => {
-        const r = await runArgv(["git", ...args], { cwd: toAbsPath(dir), timeoutMs: 30_000 });
+        const r = await runArgv(["git", ...args], {
+          cwd: toAbsPath(dir),
+          timeoutMs: 30_000,
+          env: process.env,
+        });
         if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
         return r.output;
       };

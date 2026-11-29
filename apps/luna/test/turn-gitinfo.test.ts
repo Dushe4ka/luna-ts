@@ -299,6 +299,7 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
       await runArgv(["mkfifo", join(tmp, ".git", "HEAD")], {
         cwd: toAbsPath(tmp),
         timeoutMs: 5_000,
+        env: process.env,
       });
       const started = Date.now();
       expect(await gitStatus(tmp)).toBeNull();
@@ -314,6 +315,7 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
       await runArgv(["mkfifo", join(tmp, ".git", "index")], {
         cwd: toAbsPath(tmp),
         timeoutMs: 5_000,
+        env: process.env,
       });
       expect(await gitStatus(tmp)).toBeNull();
     });
@@ -488,6 +490,7 @@ describe("the user's global ignore file (read as data, never git's config)", () 
     await runArgv(["mkfifo", join(home, "git", "ignore")], {
       cwd: toAbsPath(home),
       timeoutMs: 5_000,
+      env: process.env,
     });
     expect(await dirtyPaths(tmp)).toEqual(["a.log"]);
     write("proj-ignore", "*.log\n");

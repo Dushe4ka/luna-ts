@@ -81,6 +81,7 @@ async function runsTouch(commands: string[]): Promise<FuzzResult> {
         const res = await runArgv(["/bin/sh", "-c", commands[i] as string], {
           cwd: toAbsPath(dir),
           timeoutMs: 5000,
+          env: process.env,
         });
         // Harness-level failures (not sh's own exit codes, e.g. 127 for "not found").
         const reason = res.timedOut

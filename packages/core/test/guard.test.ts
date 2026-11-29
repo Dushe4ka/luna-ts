@@ -4,8 +4,10 @@ import { join } from "node:path";
 
 const repo = join(import.meta.dir, "../../..");
 const ALLOWED = "packages/core/src/platform/process.ts";
+// `child_process`; `Bun.spawn`/`Bun.spawnSync`/`Bun.$` (и через `[...]`); деструктуризация
+// `{ $, spawn } = Bun`; импорт модуля `bun`
 const FORBIDDEN =
-  /(?:node:)?child_process|\bBun\s*(?:\.|\[)\s*["']?(?:spawn|spawnSync)\b|(?:from|import\s*\(|require\s*\()\s*["']bun["']/;
+  /(?:node:)?child_process|\bBun\s*(?:\.|\[)\s*["']?(?:(?:spawn|spawnSync)\b|\$)|\{[^}]*(?:\bspawn|\$)[^}]*\}\s*=\s*(?:globalThis\s*\.\s*)?Bun\b|(?:from|import\s*\(|require\s*\()\s*["']bun["']/;
 
 test("child processes are spawned only in platform/process.ts", () => {
   const offenders: string[] = [];
@@ -33,6 +35,12 @@ test("the guard regex catches known bypasses and ignores ordinary code", () => {
     "Bun.spawn(['ls']);",
     "Bun.spawnSync(['ls']);",
     'Bun["spawn"](["ls"]);',
+    "await Bun.$`ls`;",
+    "const out = await Bun .$`ls`.text();",
+    'Bun["$"]`ls`;',
+    "const { $ } = Bun;",
+    "const { spawn: run } = Bun;",
+    "const { spawnSync } = globalThis.Bun;",
   ];
   for (const code of bypasses) expect(FORBIDDEN.test(code)).toBe(true);
   const ordinary = [
@@ -40,6 +48,8 @@ test("the guard regex catches known bypasses and ignores ordinary code", () => {
     'import { test } from "bun:test";',
     "const s = Bun.which('git');",
     "const x = await Bun.file('a').text();",
+    "const { file } = Bun;",
+    "const price = `${total}$`;",
   ];
   for (const code of ordinary) expect(FORBIDDEN.test(code)).toBe(false);
 });

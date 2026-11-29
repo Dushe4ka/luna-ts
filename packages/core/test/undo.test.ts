@@ -82,7 +82,7 @@ const write = (rel: string, text: string | Uint8Array) => writeFileSync(p(rel), 
 const bytes = (rel: string) => new Uint8Array(readFileSync(p(rel)));
 
 async function git(...args: string[]): Promise<string> {
-  const r = await runArgv(["git", ...args], { cwd: tmp, timeoutMs: 30_000 });
+  const r = await runArgv(["git", ...args], { cwd: tmp, timeoutMs: 30_000, env: process.env });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
   return r.output;
 }
@@ -516,6 +516,7 @@ describe("UndoJournal", () => {
       runArgv([process.execPath, writer, tmp, prefix, String(count)], {
         cwd: tmp,
         timeoutMs: 120_000,
+        env: process.env,
       }),
     );
     for (const r of await Promise.all(runs)) expect(r).toMatchObject({ exitCode: 0, output: "" });

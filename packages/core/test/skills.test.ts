@@ -82,7 +82,7 @@ async function sh(argv: string[], cwd: string, env?: Record<string, string>): Pr
   const r = await runArgv(argv, {
     cwd: toAbsPath(cwd),
     timeoutMs: 30_000,
-    ...(env ? { env: { ...process.env, ...env } } : {}),
+    env: { ...process.env, ...env },
   });
   if (r.exitCode !== 0) throw new Error(`${argv.join(" ")}: ${r.output}`);
 }

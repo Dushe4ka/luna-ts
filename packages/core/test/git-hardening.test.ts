@@ -93,7 +93,11 @@ function script(name: string): string {
 }
 
 async function sh(command: string, cwd: string = tmp): Promise<string> {
-  const r = await runArgv(["/bin/sh", "-c", command], { cwd: toAbsPath(cwd), timeoutMs: 30_000 });
+  const r = await runArgv(["/bin/sh", "-c", command], {
+    cwd: toAbsPath(cwd),
+    timeoutMs: 30_000,
+    env: process.env,
+  });
   if (r.exitCode !== 0) throw new Error(`${command}: ${r.output}`);
   return r.output;
 }

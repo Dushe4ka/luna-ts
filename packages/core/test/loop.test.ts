@@ -344,7 +344,11 @@ afterAll(() => {
 /** Git-проект с закоммиченным `c.txt` в каталоге теста. */
 async function gitProject(): Promise<void> {
   const git = async (...args: string[]) => {
-    const r = await runArgv(["git", ...args], { cwd: toAbsPath(dir), timeoutMs: 30_000 });
+    const r = await runArgv(["git", ...args], {
+      cwd: toAbsPath(dir),
+      timeoutMs: 30_000,
+      env: process.env,
+    });
     if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
   };
   await git("init", "-q");

@@ -208,6 +208,7 @@ describe("tool output clipping", () => {
     const made = await runArgv(["mkfifo", join(dir, ".luna", "tool-output", "c1.txt")], {
       cwd: ws.root,
       timeoutMs: 5_000,
+      env: process.env,
     });
     expect(made.exitCode).toBe(0);
     bigFile();

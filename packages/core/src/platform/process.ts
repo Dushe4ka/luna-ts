@@ -14,7 +14,11 @@ export interface RunOptions {
   cwd: AbsPath;
   timeoutMs: number;
   signal?: AbortSignal | undefined;
-  env?: Record<string, string | undefined> | undefined;
+  /**
+   * Окружение дочернего процесса. Обязательно: каждый вызов сам решает, что передать
+   * (обычно `scrubEnv(...)` — без секретов); `process.env` целиком — только явно.
+   */
+  env: Record<string, string | undefined>;
   maxOutput?: number | undefined;
   /**
    * `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен;
@@ -54,7 +58,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: opts.cwd,
-      env: opts.env ?? process.env,
+      env: opts.env,
       stdio: [
         opts.input === undefined ? "ignore" : "pipe",
         "pipe",
