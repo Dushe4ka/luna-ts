@@ -26,6 +26,7 @@ import {
   type PipelineState,
   prepareTurn,
   SKIPPED_ALL,
+  SKIPPED_ALL_TIMEOUT,
   verifyStep,
 } from "../src/turn/engine.ts";
 import { bunScript, posix } from "./support/shellcmd.ts";
@@ -507,7 +508,7 @@ describe("beforeTurn / formatAndDiagnose / noticeLevel", () => {
     const state = newState("s");
     await beforeTurn(state);
     expect(state.dirtyBefore).toEqual([]);
-    expect(state.dirtyUnknown).toBe(true);
+    expect(state.dirtyUnknown).toBe("unreadable");
     const [notes, text] = await formatAndDiagnose(
       cfg({ formatCommand: f.command, diagnoseCommand: diag.command }),
       state.dirtyBefore,
@@ -519,6 +520,19 @@ describe("beforeTurn / formatAndDiagnose / noticeLevel", () => {
     expect(text).toBe("");
   });
 
+  gitTest("a git status timeout is named as such in the skip notice", async () => {
+    await git("init", "-q");
+    const f = recordingFormatter();
+    const [notes, text] = await formatAndDiagnose(cfg({ formatCommand: f.command }), [], {
+      beforeUnknown: "timeout",
+    });
+    expect(f.ran()).toBe(false);
+    expect(notes).toEqual([{ level: "dim", text: SKIPPED_ALL_TIMEOUT }]);
+    expect(SKIPPED_ALL_TIMEOUT).toBe("⌁ git status timed out; skipped format and diagnostics");
+    expect(noticeLevel(SKIPPED_ALL_TIMEOUT)).toBe("dim");
+    expect(text).toBe("");
+  });
+
   gitTest("case A: unreadable at turn start, readable at the end — nothing formatted", async () => {
     await git("init", "-q");
     writeFileSync(join(tmp, "users.txt"), "user's own edit\n");
@@ -526,7 +540,7 @@ describe("beforeTurn / formatAndDiagnose / noticeLevel", () => {
     writeFileSync(headPath(), BAD_HEAD);
     const state = newState("s");
     await beforeTurn(state);
-    expect(state.dirtyUnknown).toBe(true);
+    expect(state.dirtyUnknown).toBe("unreadable");
     writeFileSync(headPath(), good);
     writeFileSync(join(tmp, "turn.txt"), "turn's edit\n");
     const f = recordingFormatter();

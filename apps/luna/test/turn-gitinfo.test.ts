@@ -12,19 +12,22 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { runArgv, toAbsPath } from "@luna/core";
 import {
   dirtyPaths,
   gitStatus,
+  gitStatusResult,
   globalExcludesFile,
   isGitRepo,
   parsePorcelainZ,
 } from "../src/turn/gitinfo.ts";
 
-// Тесты с настоящим git — только POSIX (скрипты-маркеры на sh), как git-hardening ядра.
-const POSIX_GIT = process.platform !== "win32" && Bun.which("git") !== null;
-const gitTest = test.skipIf(!POSIX_GIT);
+const HAS_GIT = Bun.which("git") !== null;
+/** Настоящий git на любой ОС: только git и файлы, без sh-скриптов, FIFO и ссылок. */
+const gitTest = test.skipIf(!HAS_GIT);
+/** Только POSIX: вредные sh-хуки и маркеры, mkfifo, символические ссылки. */
+const posixGitTest = test.skipIf(process.platform === "win32" || !HAS_GIT);
 
 let home: string;
 let gitEnvBase: Record<string, string | undefined>;
@@ -203,7 +206,7 @@ async function plantHostileConfig(): Promise<void> {
 }
 
 describe("dirtyPaths never runs git against the user's repository config", () => {
-  gitTest("hostile .git/config: no marker, correct paths", async () => {
+  posixGitTest("hostile .git/config: no marker, correct paths", async () => {
     const expected = await mixedRepo();
     await plantHostileConfig();
     const paths = await dirtyPaths(tmp);
@@ -211,14 +214,14 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
     expect(sorted(paths)).toEqual(sorted([...expected, ".gitattributes", "myhooks/"]));
   });
 
-  gitTest("control: the user's own git status does run the planted config", async () => {
+  posixGitTest("control: the user's own git status does run the planted config", async () => {
     await mixedRepo();
     await plantHostileConfig();
     await git(tmp, "status", "--porcelain").catch(() => "");
     expect(leaked().length).toBeGreaterThan(0);
   });
 
-  gitTest("a submodule with a hostile config is not entered", async () => {
+  posixGitTest("a submodule with a hostile config is not entered", async () => {
     const outside = mkdtempSync(join(tmpdir(), "luna-gitinfo-sub-"));
     try {
       await git(outside, "init", "-q");
@@ -240,7 +243,7 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
     }
   });
 
-  gitTest("a linked worktree (.git file + commondir) with a hostile main config", async () => {
+  posixGitTest("a linked worktree (.git file + commondir) with a hostile main config", async () => {
     await git(tmp, "init", "-q");
     write("a.txt", "a\n");
     await git(tmp, "add", ".");
@@ -292,7 +295,7 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
   });
 
   describe("what cannot be read safely is 'can't tell' (null), never a hang", () => {
-    gitTest("HEAD replaced by a FIFO", async () => {
+    posixGitTest("HEAD replaced by a FIFO", async () => {
       await git(tmp, "init", "-q");
       write("a.txt", "a\n");
       unlinkSync(join(tmp, ".git", "HEAD"));
@@ -307,7 +310,7 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
       expect(Date.now() - started).toBeLessThan(4_000);
     });
 
-    gitTest("the index replaced by a FIFO", async () => {
+    posixGitTest("the index replaced by a FIFO", async () => {
       await git(tmp, "init", "-q");
       write("a.txt", "a\n");
       await git(tmp, "add", ".");
@@ -341,6 +344,16 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
     });
   });
 
+  gitTest("a status that times out is reported as a timeout, not as unreadable", async () => {
+    await git(tmp, "init", "-q");
+    write("a.txt", "a\n");
+    expect(await gitStatusResult(tmp, { timeoutMs: 1 })).toBe("timeout");
+    expect(await gitStatusResult(tmp)).toEqual(["a.txt"]);
+    writeFileSync(join(tmp, ".git", "HEAD"), "ref: refs/heads/../../evil\n");
+    expect(await gitStatusResult(tmp)).toBe("unreadable");
+    expect(await gitStatusResult(marks)).toBe("unreadable"); // не репозиторий
+  });
+
   gitTest("the temporary repository is removed afterwards", async () => {
     await git(tmp, "init", "-q");
     write("a.txt", "a\n");
@@ -369,13 +382,10 @@ describe("a planted .git never points status at another repository", () => {
   });
 
   gitTest("a .git file naming another worktree's gitdir (no back-link to us)", async () => {
-    const wt = join(other, "..", `${other.split("/").at(-1)}-wt`);
+    const wt = join(other, "..", `${basename(other)}-wt`);
     try {
       await git(other, "worktree", "add", "-q", "-b", "w", wt);
-      write(
-        ".git",
-        `gitdir: ${join(other, ".git", "worktrees", wt.split("/").at(-1) as string)}\n`,
-      );
+      write(".git", `gitdir: ${join(other, ".git", "worktrees", basename(wt))}\n`);
       expect(await gitStatus(tmp)).toBeNull();
       expect(await gitStatus(wt)).toEqual([]); // настоящий worktree — со ссылкой назад
     } finally {
@@ -383,7 +393,7 @@ describe("a planted .git never points status at another repository", () => {
     }
   });
 
-  gitTest("a .git symlink to another repo", async () => {
+  posixGitTest("a .git symlink to another repo", async () => {
     symlinkSync(join(other, ".git"), join(tmp, ".git"));
     expect(isGitRepo(tmp)).toBe(true); // Python `exists()` идёт по ссылке
     expect(await gitStatus(tmp)).toBeNull();
@@ -400,25 +410,25 @@ describe("a planted .git never points status at another repository", () => {
   }
   const otherHead = async () => (await git(other, "rev-parse", "HEAD")).trim();
 
-  gitTest("a symlinked objects dir with HEAD set to the other repo's commit", async () => {
+  posixGitTest("a symlinked objects dir with HEAD set to the other repo's commit", async () => {
     await linkInto("objects");
     writeFileSync(join(tmp, ".git", "HEAD"), `${await otherHead()}\n`);
     expect(await gitStatus(tmp)).toBeNull();
   });
 
-  gitTest("symlinked objects + refs (HEAD stays a symbolic ref)", async () => {
+  posixGitTest("symlinked objects + refs (HEAD stays a symbolic ref)", async () => {
     await linkInto("objects");
     rmSync(join(tmp, ".git", "refs"), { recursive: true, force: true });
     symlinkSync(join(other, ".git", "refs"), join(tmp, ".git", "refs"));
     expect(await gitStatus(tmp)).toBeNull();
   });
 
-  gitTest("a symlinked refs dir alone", async () => {
+  posixGitTest("a symlinked refs dir alone", async () => {
     await linkInto("refs");
     expect(await gitStatus(tmp)).toBeNull();
   });
 
-  gitTest("symlinked HEAD, index and packed-refs", async () => {
+  posixGitTest("symlinked HEAD, index and packed-refs", async () => {
     await git(other, "pack-refs", "--all");
     for (const name of ["HEAD", "index", "packed-refs"]) {
       rmSync(tmp, { recursive: true, force: true });
@@ -466,24 +476,27 @@ describe("the user's global ignore file (read as data, never git's config)", () 
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("an in-project ignore file is refused even for a root given through a link", async () => {
-    const link = join(home, "root-link");
-    symlinkSync(tmp, link);
-    try {
-      const cfgDir = join(realpathSync(tmp), "cfg");
-      mkdirSync(join(cfgDir, "git"), { recursive: true });
-      writeFileSync(join(cfgDir, "git", "ignore"), "*\n");
-      const env = { HOME: home, XDG_CONFIG_HOME: cfgDir };
-      expect(await globalExcludesFile(link, env)).toBeUndefined();
-      expect(await globalExcludesFile(tmp, { HOME: home, XDG_CONFIG_HOME: home })).toBe(
-        join(home, "git", "ignore"),
-      );
-    } finally {
-      unlinkSync(link);
-    }
-  });
+  posixGitTest(
+    "an in-project ignore file is refused even for a root given through a link",
+    async () => {
+      const link = join(home, "root-link");
+      symlinkSync(tmp, link);
+      try {
+        const cfgDir = join(realpathSync(tmp), "cfg");
+        mkdirSync(join(cfgDir, "git"), { recursive: true });
+        writeFileSync(join(cfgDir, "git", "ignore"), "*\n");
+        const env = { HOME: home, XDG_CONFIG_HOME: cfgDir };
+        expect(await globalExcludesFile(link, env)).toBeUndefined();
+        expect(await globalExcludesFile(tmp, { HOME: home, XDG_CONFIG_HOME: home })).toBe(
+          join(home, "git", "ignore"),
+        );
+      } finally {
+        unlinkSync(link);
+      }
+    },
+  );
 
-  gitTest("a FIFO or an in-project ignore file is not used, nothing hangs", async () => {
+  posixGitTest("a FIFO or an in-project ignore file is not used, nothing hangs", async () => {
     await git(tmp, "init", "-q");
     write("a.log", "l\n");
     mkdirSync(join(home, "git"));

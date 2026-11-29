@@ -504,18 +504,36 @@ export function parsePorcelainZ(out: string): string[] {
   return paths;
 }
 
+/** Почему изменённые пути неизвестны: состояние не прочлось или `git status` не успел. */
+export type StatusFailure = "unreadable" | "timeout";
+
+export interface StatusOptions {
+  signal?: AbortSignal | undefined;
+  /** По умолчанию — 5 с, как в Python. */
+  timeoutMs?: number | undefined;
+}
+
 /**
  * Изменённые пути по `git status --porcelain -z` (см. описание модуля), `null` — «не знаю»:
  * не репозиторий, что-то прочесть безопасно не удалось или git не справился.
  */
 export async function gitStatus(workdir: string, signal?: AbortSignal): Promise<string[] | null> {
-  if (!isGitRepo(workdir)) return null;
+  const result = await gitStatusResult(workdir, { signal });
+  return Array.isArray(result) ? result : null;
+}
+
+/** Как `gitStatus`, но вместо `null` — причина (`"timeout"` — `git status` не успел). */
+export async function gitStatusResult(
+  workdir: string,
+  opts: StatusOptions = {},
+): Promise<string[] | StatusFailure> {
+  if (!isGitRepo(workdir)) return "unreadable";
   const root = realpathLoose(workdir);
   let tmp: string | undefined;
   try {
     tmp = await mkdtemp(join(tmpdir(), "luna-status-"));
     // временный репозиторий внутри проекта видела бы (и могла бы менять) модель
-    if (isWithin(realpathLoose(tmp), root)) return null;
+    if (isWithin(realpathLoose(tmp), root)) return "unreadable";
     const extra = await buildStatusRepo(root, tmp);
     const r = await runGit(
       [
@@ -530,16 +548,17 @@ export async function gitStatus(workdir: string, signal?: AbortSignal): Promise<
         cwd: root as AbsPath,
         gitDir: join(tmp, "git"),
         workTree: root,
-        timeoutMs: GIT_TIMEOUT_MS,
-        signal,
+        timeoutMs: opts.timeoutMs ?? GIT_TIMEOUT_MS,
+        signal: opts.signal,
         stderr: "discard",
         maxOutput: STATUS_MAX_OUTPUT,
       },
     );
-    if (r.exitCode !== 0 || r.truncated) return null;
+    if (r.timedOut) return "timeout";
+    if (r.exitCode !== 0 || r.truncated) return "unreadable";
     return parsePorcelainZ(r.output);
   } catch {
-    return null;
+    return "unreadable";
   } finally {
     if (tmp !== undefined) await rm(tmp, { recursive: true, force: true }).catch(() => {});
   }

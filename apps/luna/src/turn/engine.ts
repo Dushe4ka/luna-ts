@@ -15,11 +15,11 @@ import {
   renderPinned,
   Workspace,
 } from "@luna/core";
-import type { ImageBlock } from "@luna/protocol";
+import { assertNever, type ImageBlock } from "@luna/protocol";
 import type { LunaConfig } from "../config/config.ts";
 import * as diagnose from "./diagnose.ts";
 import * as fmt from "./fmt.ts";
-import { gitStatus, isGitRepo } from "./gitinfo.ts";
+import { gitStatusResult, isGitRepo, type StatusFailure } from "./gitinfo.ts";
 import { runVerify } from "./verify.ts";
 
 /** Инструменты, успешный вызов которых делает ход мутирующим (после него — format/verify). */
@@ -57,9 +57,9 @@ export interface PipelineState {
   dirtyBefore: string[];
   /**
    * `beforeTurn` не смог прочесть состояние git репозитория: снимка нет, и format/diagnose
-   * этого хода пропускаются (без повторных попыток).
+   * этого хода пропускаются (без повторных попыток). `"timeout"` — `git status` не успел.
    */
-  dirtyUnknown?: boolean;
+  dirtyUnknown?: boolean | StatusFailure;
 }
 
 export type PipelineConfig = Pick<
@@ -118,10 +118,10 @@ export function prepareTurn(
 /** Состояние самой Luna (`.luna/`: журнал undo, вывод инструментов) не форматируется. */
 const ownPath = (path: string): boolean => path === ".luna" || path.startsWith(".luna/");
 
-/** Изменённые пути без `.luna/`; `null` — состояние git прочесть не удалось. */
-async function dirty(workdir: string, signal?: AbortSignal): Promise<string[] | null> {
-  const paths = await gitStatus(workdir, signal);
-  return paths === null ? null : paths.filter((p) => !ownPath(p));
+/** Изменённые пути без `.luna/`; иначе — почему их узнать не удалось. */
+async function dirty(workdir: string, signal?: AbortSignal): Promise<string[] | StatusFailure> {
+  const paths = await gitStatusResult(workdir, { signal });
+  return Array.isArray(paths) ? paths.filter((p) => !ownPath(p)) : paths;
 }
 
 /** Сбросить состояние pipeline на ход и запомнить, какие файлы уже были изменены. */
@@ -129,8 +129,8 @@ export async function beforeTurn(state: PipelineState): Promise<void> {
   state.mutated = false;
   state.fixupTurn = null;
   const before = isGitRepo(state.workdir) ? await dirty(state.workdir) : [];
-  state.dirtyBefore = before ?? [];
-  state.dirtyUnknown = before === null;
+  state.dirtyBefore = Array.isArray(before) ? before : [];
+  state.dirtyUnknown = Array.isArray(before) ? false : before;
 }
 
 const passEnv = (cfg: PipelineConfig): string[] => [...(cfg.executePassEnv ?? [])];
@@ -138,13 +138,28 @@ const passEnv = (cfg: PipelineConfig): string[] => [...(cfg.executePassEnv ?? []
 /** Состояние git репозитория прочесть не удалось — format/diagnose пропущены. */
 export const SKIPPED_ALL = "⌁ git state unreadable; skipped format and diagnostics";
 export const SKIPPED_DIAGNOSTICS = "⌁ git state unreadable; skipped diagnostics";
+/** `git status` не уложился в таймаут — format/diagnose пропущены. */
+export const SKIPPED_ALL_TIMEOUT = "⌁ git status timed out; skipped format and diagnostics";
+export const SKIPPED_DIAGNOSTICS_TIMEOUT = "⌁ git status timed out; skipped diagnostics";
 
-const UNKNOWN: unique symbol = Symbol("unknown");
+const skipNotice = (why: StatusFailure, all: boolean): string => {
+  switch (why) {
+    case "unreadable":
+      return all ? SKIPPED_ALL : SKIPPED_DIAGNOSTICS;
+    case "timeout":
+      return all ? SKIPPED_ALL_TIMEOUT : SKIPPED_DIAGNOSTICS_TIMEOUT;
+    default:
+      return assertNever(why, "status failure");
+  }
+};
 
 export interface FormatOptions {
   signal?: AbortSignal | undefined;
-  /** Снимка `beforeTurn` нет (состояние git не прочлось): ничего не форматировать. */
-  beforeUnknown?: boolean | undefined;
+  /**
+   * Снимка `beforeTurn` нет: ничего не форматировать. `true` — то же, что `"unreadable"`;
+   * `"timeout"` — `git status` не успел.
+   */
+  beforeUnknown?: boolean | StatusFailure | undefined;
 }
 
 /**
@@ -170,20 +185,22 @@ export async function formatAndDiagnose(
     notices.push({ level: "dim", text });
     return [notices, ""];
   };
-  if (isRepo && opts.beforeUnknown) return skipped(SKIPPED_ALL);
+  if (isRepo && opts.beforeUnknown) {
+    return skipped(skipNotice(opts.beforeUnknown === "timeout" ? "timeout" : "unreadable", true));
+  }
 
-  /** Пути, изменённые ходом; `null` — вне репозитория (весь проект); `UNKNOWN` — не прочлось. */
-  const touched = async (): Promise<string[] | null | typeof UNKNOWN> => {
+  /** Пути, изменённые ходом; `null` — вне репозитория (весь проект); строка — не узнать. */
+  const touched = async (): Promise<string[] | null | StatusFailure> => {
     if (!isRepo) return null;
     const current = await dirty(cfg.workdir, signal);
-    if (current === null) return UNKNOWN;
+    if (!Array.isArray(current)) return current;
     return beforeSet === null ? current : current.filter((p) => !beforeSet.has(p));
   };
   const nothingNew = (changed: string[] | null) =>
     changed !== null && beforeSet !== null && changed.length === 0;
 
   let changed = await touched();
-  if (changed === UNKNOWN) return skipped(SKIPPED_ALL);
+  if (typeof changed === "string") return skipped(skipNotice(changed, true));
   if (nothingNew(changed)) return [notices, ""];
   const fmtCmd = cfg.formatCommand === "auto" ? fmt.detect(cfg.workdir) : cfg.formatCommand;
   if (fmtCmd) {
@@ -196,7 +213,7 @@ export async function formatAndDiagnose(
     cfg.diagnoseCommand === "auto" ? diagnose.detect(cfg.workdir) : cfg.diagnoseCommand;
   if (!diagCmd) return [notices, ""];
   changed = await touched();
-  if (changed === UNKNOWN) return skipped(SKIPPED_DIAGNOSTICS);
+  if (typeof changed === "string") return skipped(skipNotice(changed, false));
   // форматирование могло вернуть правку хода к закоммиченному содержимому
   if (nothingNew(changed)) return [notices, ""];
   const text = await diagnose.run(diagCmd, cfg.workdir, changed ?? [], run);
