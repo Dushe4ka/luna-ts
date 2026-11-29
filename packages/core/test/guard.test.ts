@@ -49,7 +49,7 @@ test("the guard regex catches known bypasses and ignores ordinary code", () => {
     "const s = Bun.which('git');",
     "const x = await Bun.file('a').text();",
     "const { file } = Bun;",
-    "const price = `${total}$`;",
+    "const label = `cost $` + Bun.version;",
   ];
   for (const code of ordinary) expect(FORBIDDEN.test(code)).toBe(false);
 });
