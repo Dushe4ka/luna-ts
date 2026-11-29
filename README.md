@@ -163,7 +163,8 @@ Luna, затем окружение (папка, ОС, оболочка, дат�
     network = "none"            # "none" (по умолчанию) или "bridge"
 
 Один контейнер на запуск (`docker run -d --rm`, проект смонтирован в `/workspace`);
-при выходе — в том числе после ошибки и Ctrl+C — он удаляется (`docker rm -f`).
+при выходе — в том числе после ошибки, Ctrl+C, SIGTERM и SIGHUP — он удаляется
+(`docker rm -f`).
 
 Ни команды `execute`, ни хуки, ни format/diagnose/verify не получают секретных
 переменных окружения (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD` и т. п.). Нужные
@@ -187,14 +188,14 @@ Luna, затем окружение (папка, ОС, оболочка, дат�
     timeout = 60            # секунды, по умолчанию 60
 
 Команда запускается в папке проекта оболочкой (`sh`, на Windows Git Bash); payload —
-JSON на stdin:
+JSON на stdin, `event` — имя точки:
 
-- `session_start` — `{"session_id", "workdir"}` (первый ход сессии);
-- `pre_tool` — `{"session_id", "tool", "args"}` (до вызова, после подтверждения);
-- `post_tool` — `{"session_id", "tool", "args", "ok", "output"}` (`output` — первые
+- `session_start` — `{"event", "session_id", "workdir"}` (первый ход сессии);
+- `pre_tool` — `{"event", "session_id", "tool", "args"}` (до вызова, после подтверждения);
+- `post_tool` — `{"event", "session_id", "tool", "args", "ok", "output"}` (`output` — первые
   20 000 символов);
-- `turn_end` — `{"session_id", "turn_id", "text"}` (ответ без вызовов инструментов);
-- `pre_compact` — `{"session_id", "messages"}` (перед сводкой истории).
+- `turn_end` — `{"event", "session_id", "turn_id", "text"}` (ответ без вызовов инструментов);
+- `pre_compact` — `{"event", "session_id", "messages"}` (перед сводкой истории).
 
 Код выхода `0` — продолжить: stdout — контекст (для `session_start` дописывается к
 сообщению, для `post_tool` — к результату инструмента). `2` — заблокировать: вызов
@@ -255,7 +256,7 @@ summarize`), иначе основная. Неудачная попытка не
 - `1` — ошибка хода, конфига, правил или ролей моделей, нет ключа, некорректный
   `credentials.toml` или папка не доверена;
 - `2` — неверное использование (аргументы, неизвестный провайдер, пустой запрос);
-- `130` — ход отменён (Ctrl+C).
+- `130` — ход отменён (Ctrl+C, SIGINT); `143` — SIGTERM; `129` — SIGHUP.
 
 ## Структура
 

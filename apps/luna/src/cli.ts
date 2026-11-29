@@ -69,6 +69,11 @@ function parseCliArgs(args: string[]) {
   });
 }
 
+/** Сигналы, отменяющие ход, и коды выхода (128 + номер сигнала). */
+const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+type CancelSignal = keyof typeof SIGNAL_EXIT;
+const CANCEL_SIGNALS = Object.keys(SIGNAL_EXIT) as CancelSignal[];
+
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
     deps.out(`luna ${VERSION}\n`);
@@ -116,6 +121,13 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
   for (const warning of config.warnings) deps.err(`warning: ${warning}\n`);
+  if (resolve(deps.cwd, config.workdir) !== resolve(deps.cwd)) {
+    // доверие проверено для `deps.cwd`: `[agent] workdir` не уводит в другую папку
+    deps.err(
+      `warning: luna run ignores the workdir '${config.workdir}' ([agent] workdir / ` +
+        "LUNA_WORKDIR) and works in the current folder\n",
+    );
+  }
   const registry = mergeProviders(config.customProviders);
   let provider: Provider;
   let model: string;
@@ -132,7 +144,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const { makeProvider } = deps;
   const workspace = new Workspace(deps.cwd);
-  // доверие проверено для `deps.cwd`: `[agent] workdir` здесь не уводит в другую папку
   config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
   const log = new EventLog(dbPath);
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
@@ -190,9 +201,17 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`error: ${err.message}\n`);
     return 1;
   }
+  // Первый сигнал отменяет ход (песочница закрывается в `finally`), повторный — по умолчанию.
   const controller = new AbortController();
-  const onSigint = () => controller.abort();
-  process.once("SIGINT", onSigint);
+  let caught: CancelSignal = "SIGINT";
+  const handlers = CANCEL_SIGNALS.map((signal) => {
+    const handler = () => {
+      if (!controller.signal.aborted) caught = signal;
+      controller.abort();
+    };
+    process.once(signal, handler);
+    return [signal, handler] as const;
+  });
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
@@ -216,7 +235,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       emit(event);
     }
   } finally {
-    process.off("SIGINT", onSigint);
+    for (const [signal, handler] of handlers) process.off(signal, handler);
     try {
       await bundle.close();
     } finally {
@@ -224,7 +243,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     }
   }
   if (!values.json) deps.err(usageLine(model, total, config));
-  if (cancelled) return 130;
+  if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
 
@@ -309,7 +328,7 @@ function relevel(event: TurnEvent): TurnEvent {
   return event;
 }
 
-function render(event: TurnEvent, deps: CliDeps): void {
+export function render(event: TurnEvent, deps: CliDeps): void {
   switch (event.event) {
     case "text_delta":
       deps.out(event.text);
@@ -337,7 +356,10 @@ function render(event: TurnEvent, deps: CliDeps): void {
     case "approval_needed":
     case "todos":
     case "usage_delta":
+      return;
     case "compacted":
+      deps.err(`compacted ${event.removed} messages into a summary\n`);
+      return;
     case "background_done":
     case "reload_requested":
       return;

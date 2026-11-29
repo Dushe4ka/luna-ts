@@ -25,7 +25,7 @@ import {
   undoStateDir,
 } from "@luna/core";
 import { assistantMessage, emptyUsage } from "@luna/protocol";
-import { type CliDeps, main, VERSION } from "../src/cli.ts";
+import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
@@ -264,6 +264,53 @@ describe("luna CLI", () => {
     expect(await main(["run", "--json", "x"], deps)).toBe(0);
     expect(stderr.join("")).not.toContain(" in / ");
   });
+
+  test("text mode shows a compaction like Python", () => {
+    render({ event: "compacted", summary: "s", removed: 7 }, deps);
+    expect(stderr.join("")).toBe("compacted 7 messages into a summary\n");
+    expect(stdout).toEqual([]);
+  });
+
+  test("a workdir other than . is reported as ignored", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.env.LUNA_WORKDIR = "elsewhere";
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).toContain(
+      "warning: luna run ignores the workdir 'elsewhere' ([agent] workdir / LUNA_WORKDIR)",
+    );
+  });
+
+  test("the default workdir gives no warning", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.env.LUNA_WORKDIR = ".";
+    expect(await main(["run", "x"], deps)).toBe(0);
+    writeFileSync(join(dir, ".luna.toml"), '[agent]\nworkdir = "."\n');
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("ignores the workdir");
+  });
+
+  for (const [signal, code] of [
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const) {
+    test(`${signal} cancels the turn and exits ${code}`, async () => {
+      const interrupting: Provider = {
+        name: "interrupting",
+        stream(request: ModelRequest) {
+          process.emit(signal);
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: () => Promise.reject(request.signal.reason),
+            }),
+          } as AsyncGenerator<ModelEvent>;
+        },
+      };
+      deps.makeProvider = () => interrupting;
+      expect(await main(["run", "x"], deps)).toBe(code);
+      expect(stderr.join("")).toContain("cancelled");
+      expect(process.listenerCount(signal)).toBe(0);
+    });
+  }
 
   test("Ctrl+C exits 130", async () => {
     const interrupting: Provider = {
@@ -716,9 +763,17 @@ describe("luna run on the Luna agent", () => {
     expect(made).toBe(false);
   });
 
-  for (const failing of [false, true]) {
+  const endings = [
+    ["ok", 0],
+    ["error", 1],
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const;
+  for (const [ending, code] of endings) {
+    const signal = ending.startsWith("SIG") ? (ending as NodeJS.Signals) : null;
     test.skipIf(!POSIX)(
-      `a docker sandbox from the config is closed at exit${failing ? " after an error" : ""}`,
+      `a docker sandbox from the config is closed at exit${ending === "ok" ? "" : ` after ${ending}`}`,
       async () => {
         const bin = mkdtempSync(join(tmpdir(), "кли-bin-"));
         const dockerLog = join(bin, "docker.log");
@@ -740,12 +795,26 @@ esac
         process.env.PATH = `${bin}:${savedPath ?? ""}`;
         try {
           project('[sandbox]\nkind = "docker"\nimage = "img:3"\n');
+          const fake = new FakeProvider([
+            FakeProvider.call("execute", { command: "echo inside > inside.txt" }),
+            ending === "error" ? [new Error("boom")] : FakeProvider.text("ok"),
+          ]);
           deps.makeProvider = () =>
-            new FakeProvider([
-              FakeProvider.call("execute", { command: "echo inside > inside.txt" }),
-              failing ? [new Error("boom")] : FakeProvider.text("ok"),
-            ]);
-          expect(await main(["run", "--yes", "x"], deps)).toBe(failing ? 1 : 0);
+            signal === null
+              ? fake
+              : {
+                  name: "signalled",
+                  stream(request: ModelRequest) {
+                    if (fake.requests.length === 0) return fake.stream(request);
+                    process.emit(signal);
+                    return {
+                      [Symbol.asyncIterator]: () => ({
+                        next: () => Promise.reject(request.signal.reason),
+                      }),
+                    } as AsyncGenerator<ModelEvent>;
+                  },
+                };
+          expect(await main(["run", "--yes", "x"], deps)).toBe(code);
           expect(existsSync(join(dir, "inside.txt"))).toBe(true);
           const lines = readFileSync(dockerLog, "utf8").split("\n").filter(Boolean);
           expect(lines[0]).toContain("img:3 sleep infinity");
