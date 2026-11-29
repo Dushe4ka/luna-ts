@@ -64,3 +64,13 @@ export function shlexSplit(text: string): string[] {
   if (token !== null) out.push(token);
   return out;
 }
+
+/** Python `shlex._find_unsafe`: всё, кроме `[\w@%+=:,./-]` в ASCII. */
+const UNSAFE = /[^\w@%+=:,./-]/;
+
+/** Python `shlex.quote`: слово shell, которое оболочка прочтёт ровно как `s`. */
+export function shlexQuote(s: string): string {
+  if (!s) return "''";
+  if (!UNSAFE.test(s)) return s;
+  return `'${s.replaceAll("'", `'"'"'`)}'`;
+}

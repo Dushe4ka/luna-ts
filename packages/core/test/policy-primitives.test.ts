@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fnmatch, fnmatchcase, ShlexError, shlexSplit } from "@luna/core";
+import { fnmatch, fnmatchcase, ShlexError, shlexQuote, shlexSplit } from "@luna/core";
 import { loadFixture } from "./fixtures/policy/load.ts";
 
 interface ShlexRow {
@@ -65,4 +65,21 @@ describe("fnmatchcase edge cases (verified against Python)", () => {
     expect(fnmatchcase("axb", "a[!]]b")).toBe(true);
     expect(fnmatchcase("a]b", "a[!]]b")).toBe(false);
   });
+});
+
+// Python `shlex.quote` (ожидания сняты с CPython 3.12)
+test("shlexQuote matches Python shlex.quote", () => {
+  const rows: Array<[string, string]> = [
+    ["", "''"],
+    ["a", "a"],
+    ["./a b", "'./a b'"],
+    ["it's", "'it'\"'\"'s'"],
+    ["x$(touch P).py", "'x$(touch P).py'"],
+    ["é", "'é'"],
+    ["--version", "--version"],
+    ["a@b%c+=:,./-_", "a@b%c+=:,./-_"],
+  ];
+  for (const [input, out] of rows) expect(shlexQuote(input)).toBe(out);
+  // кавычки снимаются тем же разбором shell
+  for (const [input] of rows) expect(shlexSplit(shlexQuote(input))).toEqual([input]);
 });
