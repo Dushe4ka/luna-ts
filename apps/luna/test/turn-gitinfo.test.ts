@@ -6,6 +6,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -20,9 +21,16 @@ const gitTest = test.skipIf(!POSIX_GIT);
 
 let home: string;
 let gitEnvBase: Record<string, string | undefined>;
+const ISOLATED = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const;
+const savedEnv: Record<string, string | undefined> = {};
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), "luna-gitinfo-home-"));
   writeFileSync(join(home, "gitconfig"), "");
+  // gitinfo читает глобальный ignore пользователя — только из временного HOME
+  for (const k of ISOLATED) savedEnv[k] = process.env[k];
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = home;
+  process.env.GIT_CONFIG_GLOBAL = join(home, "gitconfig");
   // git самих тестов не читает настоящий ~/.gitconfig
   gitEnvBase = {
     ...process.env,
@@ -36,7 +44,13 @@ beforeAll(() => {
     GIT_COMMITTER_EMAIL: "t@t",
   };
 });
-afterAll(() => rmSync(home, { recursive: true, force: true }));
+afterAll(() => {
+  for (const k of ISOLATED) {
+    if (savedEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = savedEnv[k];
+  }
+  rmSync(home, { recursive: true, force: true });
+});
 
 let tmp: string;
 let marks: string;
@@ -211,6 +225,8 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
       writeFileSync(join(tmp, "sm", "s.txt"), "changed\n");
       write("top.txt", "t\n");
       expect(await dirtyPaths(tmp)).toEqual(["top.txt"]);
+      // сам подмодуль как workdir: `.git`-файл ведёт в `<предок>/.git/modules/sm`
+      expect(await dirtyPaths(join(tmp, "sm"))).toEqual(["s.txt"]);
       expect(leaked()).toEqual([]);
     } finally {
       rmSync(outside, { recursive: true, force: true });
@@ -323,5 +339,97 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
     const before = ours();
     await dirtyPaths(tmp);
     expect(ours()).toEqual(before);
+  });
+});
+
+describe("a planted .git never points status at another repository", () => {
+  let other: string;
+  beforeEach(async () => {
+    other = mkdtempSync(join(tmpdir(), "luna-gitinfo-other-"));
+    await git(other, "init", "-q");
+    writeFileSync(join(other, "secret-name.txt"), "s\n");
+    await git(other, "add", ".");
+    await git(other, "commit", "-qm", "s");
+  });
+  afterEach(() => rmSync(other, { recursive: true, force: true }));
+
+  gitTest("a .git file naming another repo's .git", async () => {
+    write(".git", `gitdir: ${join(other, ".git")}\n`);
+    expect(isGitRepo(tmp)).toBe(true);
+    expect(await gitStatus(tmp)).toBeNull();
+  });
+
+  gitTest("a .git file naming another worktree's gitdir (no back-link to us)", async () => {
+    const wt = join(other, "..", `${other.split("/").at(-1)}-wt`);
+    try {
+      await git(other, "worktree", "add", "-q", "-b", "w", wt);
+      write(
+        ".git",
+        `gitdir: ${join(other, ".git", "worktrees", wt.split("/").at(-1) as string)}\n`,
+      );
+      expect(await gitStatus(tmp)).toBeNull();
+      expect(await gitStatus(wt)).toEqual([]); // настоящий worktree — со ссылкой назад
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
+
+  gitTest("a .git symlink to another repo", async () => {
+    symlinkSync(join(other, ".git"), join(tmp, ".git"));
+    expect(isGitRepo(tmp)).toBe(true); // Python `exists()` идёт по ссылке
+    expect(await gitStatus(tmp)).toBeNull();
+  });
+
+  gitTest("commondir in a .git directory leading outside it is ignored", async () => {
+    await git(tmp, "init", "-q");
+    write("mine.txt", "m\n");
+    writeFileSync(join(tmp, ".git", "commondir"), `${join(other, ".git")}\n`);
+    expect(await dirtyPaths(tmp)).toEqual(["mine.txt"]);
+  });
+});
+
+describe("the user's global ignore file (read as data, never git's config)", () => {
+  afterEach(() => {
+    rmSync(join(home, "git"), { recursive: true, force: true });
+    writeFileSync(join(home, "gitconfig"), "");
+  });
+
+  gitTest("$XDG_CONFIG_HOME/git/ignore is honoured", async () => {
+    await git(tmp, "init", "-q");
+    write("a.log", "l\n");
+    write("a.txt", "t\n");
+    mkdirSync(join(home, "git"));
+    writeFileSync(join(home, "git", "ignore"), "*.log\n");
+    expect(await dirtyPaths(tmp)).toEqual(["a.txt"]);
+  });
+
+  gitTest("core.excludesFile from the global config, with ~ expanded", async () => {
+    await git(tmp, "init", "-q");
+    write("a.log", "l\n");
+    write("a.tmp", "t\n");
+    writeFileSync(join(home, "my-ignore"), "*.tmp\n");
+    writeFileSync(
+      join(home, "gitconfig"),
+      `[core]\n\texcludesFile = ~/my-ignore\n\tfsmonitor = "${leak("global")}; true #"\n`,
+    );
+    expect(await dirtyPaths(tmp)).toEqual(["a.log"]);
+    expect(leaked()).toEqual([]);
+  });
+
+  gitTest("a FIFO or an in-project ignore file is not used, nothing hangs", async () => {
+    await git(tmp, "init", "-q");
+    write("a.log", "l\n");
+    mkdirSync(join(home, "git"));
+    await runArgv(["mkfifo", join(home, "git", "ignore")], {
+      cwd: toAbsPath(home),
+      timeoutMs: 5_000,
+    });
+    expect(await dirtyPaths(tmp)).toEqual(["a.log"]);
+    write("proj-ignore", "*.log\n");
+    writeFileSync(
+      join(home, "gitconfig"),
+      `[core]\n\texcludesFile = ${join(tmp, "proj-ignore")}\n`,
+    );
+    expect(sorted(await dirtyPaths(tmp))).toEqual(["a.log", "proj-ignore"]);
   });
 });

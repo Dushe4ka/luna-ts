@@ -9,13 +9,24 @@
  * который Luna сама прочла из `.git/HEAD` / refs / `packed-refs`, индекс — копия. Конфиг
  * временного репозитория пишет Luna (только проверенные булевы `core.*` и формат хеша), так
  * что ни одного драйвера, хука или fsmonitor git не знает. Всё, что прочесть безопасно не
- * удалось, — «не знаю» (`null`), и вызывающий ведёт себя как вне репозитория.
+ * удалось, — «не знаю» (`null`): pipeline тогда пропускает format и diagnose. Принимаются
+ * только раскладки `.git`, которые создаёт сам git (см. `repoDirs`); глобальный ignore
+ * пользователя читается как данные и передаётся копией.
  */
 
-import { constants as fsConstants, statSync } from "node:fs";
-import { type FileHandle, mkdir, mkdtemp, open, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants as fsConstants, lstatSync, statSync } from "node:fs";
+import {
+  type FileHandle,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type AbsPath, realpathLoose, runGit } from "@luna/core";
 
 /** Python `timeout=5` у `git status`. */
@@ -69,8 +80,17 @@ export function isGitRepo(workdir: string): boolean {
   }
 }
 
+/**
+ * До открытия: путь (по ссылке) — обычный файл. Открытие FIFO на Windows или устройства с
+ * побочным эффектом так и не случается; после открытия fstat проверяет ещё раз (подмена).
+ */
+async function precheck(path: string): Promise<void> {
+  if (!(await stat(path)).isFile()) throw new Unreadable(`${path} is not a regular file`);
+}
+
 /** Обычный файл целиком, не больше `max` байт; FIFO, каталог, устройство — `Unreadable`. */
 async function readRegular(path: string, max: number): Promise<Buffer> {
+  await precheck(path);
   const fh = await open(path, READ_FLAGS);
   try {
     const st = await fh.stat();
@@ -107,6 +127,7 @@ const text = (buf: Buffer): string => buf.toString("utf8");
  * индекса git узнаёт «гоночно чистые» записи, свежий mtime копии спрятал бы правку.
  */
 async function copyRegular(src: string, dest: string, budget: { left: number }): Promise<void> {
+  await precheck(src);
   const from = await open(src, READ_FLAGS);
   let to: FileHandle | undefined;
   try {
@@ -135,27 +156,66 @@ interface RepoDirs {
   commonDir: string;
 }
 
-/** `.git` — каталог или файл `gitdir: …` (worktree, подмодуль); `commondir` — общий каталог. */
+const same = (a: string, b: string): boolean => realpathLoose(a) === realpathLoose(b);
+/** `child` строго внутри `parent` (оба — по реальным путям). */
+const strictlyWithin = (child: string, parent: string): boolean =>
+  !same(child, parent) && isWithin(realpathLoose(child), realpathLoose(parent));
+
+/** Каталоги-предки `root` (без него самого), от ближнего к корню ФС. */
+function ancestors(root: string): string[] {
+  const out: string[] = [];
+  for (let dir = dirname(root); ; dir = dirname(dir)) {
+    out.push(dir);
+    if (dirname(dir) === dir) return out;
+  }
+}
+
+/**
+ * Каталоги репозитория по `.git` проекта. Принимаются только раскладки, которые создаёт сам
+ * git, — иначе подложенный `.git` направил бы status на чужой репозиторий машины:
+ *
+ * - `.git` — каталог (не ссылка): `gitDir` — он сам; `commondir` в нём учитывается, только
+ *   если ведёт внутрь этого же `.git`, иначе игнорируется;
+ * - `.git` — файл `gitdir: G` связанного worktree: у `G` есть `commondir` `C`, `G` лежит
+ *   в `C/worktrees/`, а обратная ссылка `G/gitdir` ведёт на `<root>/.git`;
+ * - `.git` — файл `gitdir: G` подмодуля: `G` без `commondir` лежит в `<предок>/.git/modules/`.
+ *
+ * Иное (ссылка `.git`, чужой gitdir) — `Unreadable`, то есть «не знаю».
+ */
 async function repoDirs(root: string): Promise<RepoDirs> {
   const dotGit = join(root, ".git");
-  const st = statSync(dotGit);
-  let gitDir: string;
-  if (st.isDirectory()) {
-    gitDir = dotGit;
-  } else if (st.isFile()) {
-    const first = text(await readRegular(dotGit, SMALL_MAX)).split("\n", 1)[0] ?? "";
-    if (!first.startsWith("gitdir:")) throw new Unreadable(".git file without gitdir");
-    const target = first.slice("gitdir:".length).trim();
-    if (!target) throw new Unreadable(".git file without gitdir");
-    gitDir = resolve(root, target);
-  } else {
-    throw new Unreadable(".git is neither a directory nor a file");
+  const lst = lstatSync(dotGit);
+  if (lst.isSymbolicLink()) throw new Unreadable(".git is a symlink");
+  if (lst.isDirectory()) {
+    const common = await readOptional(join(dotGit, "commondir"), SMALL_MAX);
+    const candidate = common === undefined ? dotGit : resolve(dotGit, text(common).trim());
+    const inside = isDir(candidate) && isWithin(realpathLoose(candidate), realpathLoose(dotGit));
+    return { gitDir: dotGit, commonDir: inside ? candidate : dotGit };
   }
-  if (!statSync(gitDir).isDirectory()) throw new Unreadable("gitdir is not a directory");
+  if (!lst.isFile()) throw new Unreadable(".git is neither a directory nor a file");
+  const first = text(await readRegular(dotGit, SMALL_MAX)).split("\n", 1)[0] ?? "";
+  if (!first.startsWith("gitdir:")) throw new Unreadable(".git file without gitdir");
+  const target = first.slice("gitdir:".length).trim();
+  if (!target) throw new Unreadable(".git file without gitdir");
+  const gitDir = resolve(root, target);
+  if (!isDir(gitDir)) throw new Unreadable("gitdir is not a directory");
   const common = await readOptional(join(gitDir, "commondir"), SMALL_MAX);
-  const commonDir = common === undefined ? gitDir : resolve(gitDir, text(common).trim());
-  if (!statSync(commonDir).isDirectory()) throw new Unreadable("commondir is not a directory");
-  return { gitDir, commonDir };
+  if (common !== undefined) {
+    const commonDir = resolve(gitDir, text(common).trim());
+    if (!isDir(commonDir) || !strictlyWithin(gitDir, join(commonDir, "worktrees"))) {
+      throw new Unreadable("gitdir is not a worktree of its commondir");
+    }
+    const back = text(await readRegular(join(gitDir, "gitdir"), SMALL_MAX)).trim();
+    if (!back || !same(resolve(gitDir, back), dotGit)) {
+      throw new Unreadable("worktree gitdir does not link back to this .git");
+    }
+    return { gitDir, commonDir };
+  }
+  const isSubmodule = ancestors(root).some((dir) =>
+    strictlyWithin(gitDir, join(dir, ".git", "modules")),
+  );
+  if (!isSubmodule) throw new Unreadable("gitdir is neither a worktree nor a submodule");
+  return { gitDir, commonDir: gitDir };
 }
 
 /** Имя ref, которое безопасно превратить в путь: `refs/…`, без `.`/`..`/скрытых частей. */
@@ -198,12 +258,14 @@ function gitBool(value: string | null): boolean | undefined {
 }
 
 /**
- * Несколько значений конфига пользователя, прочтённых как текст (git его не читает): формат
- * хеша и булевы `core.*`. `include`-ы не раскрываются. Хранилище refs, отличное от `files`
- * (reftable), или неизвестная версия формата — `Unreadable`.
+ * Записи конфига git, прочтённого как текст (git его не читает): `(раздел, ключ, значение)`,
+ * раздел и ключ — в нижнем регистре, у подразделов (`[core "x"]`, `[core.x]`) раздел `""`.
+ * `include`-ы не раскрываются; значение без `=` — `null`; кавычки вокруг значения снимаются.
  */
-function parseSettings(raw: string): RepoSettings {
-  const out: RepoSettings = { objectFormat: "sha1", core: {} };
+function forEachConfigEntry(
+  raw: string,
+  fn: (section: string, key: string, value: string | null) => void,
+): void {
   let section = "";
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -211,17 +273,27 @@ function parseSettings(raw: string): RepoSettings {
     if (trimmed.startsWith("[")) {
       const end = trimmed.indexOf("]");
       const header = (end < 0 ? trimmed.slice(1) : trimmed.slice(1, end)).trim();
-      // `[core "x"]` / `[core.x]` — подраздел, не сам `core`
       section = /^[A-Za-z0-9-]+$/.test(header) ? header.toLowerCase() : "";
       continue;
     }
-    if (section !== "core" && section !== "extensions") continue;
+    if (!section) continue;
     const eq = trimmed.indexOf("=");
     const key = (eq < 0 ? trimmed : trimmed.slice(0, eq)).trim().toLowerCase();
     let value: string | null = eq < 0 ? null : trimmed.slice(eq + 1).trim();
     if (value !== null && value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
       value = value.slice(1, -1);
     }
+    fn(section, key, value);
+  }
+}
+
+/**
+ * Несколько значений конфига пользователя: формат хеша и булевы `core.*`. Хранилище refs,
+ * отличное от `files` (reftable), или неизвестная версия формата — `Unreadable`.
+ */
+function parseSettings(raw: string): RepoSettings {
+  const out: RepoSettings = { objectFormat: "sha1", core: {} };
+  forEachConfigEntry(raw, (section, key, value) => {
     if (section === "core" && key === "repositoryformatversion") {
       if (value !== "0" && value !== "1") throw new Unreadable("unknown repository format");
     } else if (section === "core" && CORE_BOOLS.has(key)) {
@@ -236,8 +308,44 @@ function parseSettings(raw: string): RepoSettings {
     } else if (section === "extensions" && key === "refstorage") {
       if ((value ?? "").toLowerCase() !== "files") throw new Unreadable("unsupported ref storage");
     }
-  }
+  });
   return out;
+}
+
+/**
+ * Глобальный файл исключений пользователя, как его ищет git: `core.excludesFile` из
+ * глобального конфига (`GIT_CONFIG_GLOBAL` или `$XDG_CONFIG_HOME/git/config` и
+ * `~/.gitconfig`, прочтённых как текст), иначе `$XDG_CONFIG_HOME/git/ignore`
+ * (`~/.config/git/ignore`). Относительный путь и путь внутри проекта не берутся.
+ */
+export async function globalExcludesFile(
+  root: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<string | undefined> {
+  const home = env.HOME || homedir();
+  const xdg = env.XDG_CONFIG_HOME || join(home, ".config");
+  const configs =
+    env.GIT_CONFIG_GLOBAL !== undefined
+      ? [env.GIT_CONFIG_GLOBAL]
+      : [join(xdg, "git", "config"), join(home, ".gitconfig")];
+  let value: string | undefined;
+  for (const path of configs) {
+    let raw: Buffer | undefined;
+    try {
+      raw = await readOptional(path, CONFIG_MAX);
+    } catch {
+      continue; // не обычный файл, слишком большой — как будто его нет
+    }
+    if (raw === undefined) continue;
+    forEachConfigEntry(text(raw), (section, key, v) => {
+      if (section === "core" && key === "excludesfile" && v !== null) value = v;
+    });
+  }
+  let path = value ?? join(xdg, "git", "ignore");
+  if (!path) return undefined;
+  if (path === "~" || path.startsWith("~/")) path = join(home, path.slice(1));
+  if (!isAbsolute(path) || isWithin(realpathLoose(path), root)) return undefined;
+  return path;
 }
 
 /** HEAD пользователя: id коммита по `HEAD`, loose refs и `packed-refs` (как текст). */
@@ -307,8 +415,11 @@ function isWithin(child: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
-/** Временный репозиторий Luna, повторяющий HEAD и индекс пользователя (см. описание модуля). */
-async function buildStatusRepo(root: string, tmp: string): Promise<void> {
+/**
+ * Временный репозиторий Luna, повторяющий HEAD и индекс пользователя (см. описание модуля).
+ * Возвращает глобальные опции git для status (глобальный файл исключений пользователя).
+ */
+async function buildStatusRepo(root: string, tmp: string): Promise<string[]> {
   const dirs = await repoDirs(root);
   const config = await readOptional(join(dirs.commonDir, "config"), CONFIG_MAX);
   const settings = parseSettings(config === undefined ? "" : text(config));
@@ -336,18 +447,30 @@ async function buildStatusRepo(root: string, tmp: string): Promise<void> {
   await put(join("info", "exclude"), exclude ?? "");
 
   const budget = { left: INDEX_MAX };
+  let hasIndex = true;
   try {
     await copyRegular(join(dirs.gitDir, "index"), join(gitDir, "index"), budget);
   } catch (err) {
-    if (missing(err)) return; // индекса ещё нет (ничего не добавлено)
-    throw err;
+    if (!missing(err)) throw err;
+    hasIndex = false; // индекса ещё нет (ничего не добавлено)
   }
   // split index: общая часть ищется рядом с индексом — копируются все `sharedindex.*`
-  for (const name of await readdir(dirs.gitDir)) {
+  for (const name of hasIndex ? await readdir(dirs.gitDir) : []) {
     if (SHARED_INDEX.test(name)) {
       await copyRegular(join(dirs.gitDir, name), join(gitDir, name), budget);
     }
   }
+  // глобальные исключения пользователя — копией: git не откроет FIFO и не прочтёт лишнего
+  const globalExcludes = await globalExcludesFile(root);
+  if (globalExcludes === undefined) return [];
+  const copy = join(tmp, "global-excludes");
+  try {
+    await copyRegular(globalExcludes, copy, { left: EXCLUDE_MAX });
+  } catch {
+    await rm(copy, { force: true });
+    return []; // нет файла или он не обычный — без глобальных исключений
+  }
+  return ["-c", `core.excludesFile=${copy}`];
 }
 
 /**
@@ -381,9 +504,16 @@ export async function gitStatus(workdir: string, signal?: AbortSignal): Promise<
     tmp = await mkdtemp(join(tmpdir(), "luna-status-"));
     // временный репозиторий внутри проекта видела бы (и могла бы менять) модель
     if (isWithin(realpathLoose(tmp), root)) return null;
-    await buildStatusRepo(root, tmp);
+    const extra = await buildStatusRepo(root, tmp);
     const r = await runGit(
-      ["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=all"],
+      [
+        ...extra,
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+      ],
       {
         cwd: root as AbsPath,
         gitDir: join(tmp, "git"),

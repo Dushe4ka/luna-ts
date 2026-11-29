@@ -25,6 +25,8 @@ import {
   type PipelineConfig,
   type PipelineState,
   prepareTurn,
+  SKIPPED_ALL,
+  verifyStep,
 } from "../src/turn/engine.ts";
 import { bunScript, posix } from "./support/shellcmd.ts";
 
@@ -33,14 +35,25 @@ const gitTest = test.skipIf(!HAS_GIT);
 
 let tmp: string;
 let home: string;
+const savedEnv: Record<string, string | undefined> = {};
+const ISOLATED = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const;
 let log: EventLog;
 beforeEach(() => {
   tmp = toAbsPath(mkdtempSync(join(tmpdir(), "luna-engine-")));
   home = mkdtempSync(join(tmpdir(), "luna-engine-home-"));
   writeFileSync(join(home, "gitconfig"), "");
+  // глобальный ignore пользователя (gitinfo читает его) — из временного HOME
+  for (const k of ISOLATED) savedEnv[k] = process.env[k];
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = home;
+  process.env.GIT_CONFIG_GLOBAL = join(home, "gitconfig");
   log = new EventLog(":memory:");
 });
 afterEach(() => {
+  for (const k of ISOLATED) {
+    if (savedEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = savedEnv[k];
+  }
   rmSync(tmp, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
 });
@@ -69,6 +82,7 @@ function newState(sessionId: string): PipelineState {
     mutated: false,
     fixupTurn: null,
     dirtyBefore: [],
+    dirtyUnknown: false,
   };
 }
 
@@ -471,19 +485,117 @@ describe("beforeTurn / formatAndDiagnose / noticeLevel", () => {
     expect(notes).toEqual([]); // Python: `formatted` пуст — уведомления нет
   });
 
-  gitTest("an unreadable repo state falls back to the non-repo behaviour", async () => {
-    await git("init", "-q");
-    writeFileSync(join(tmp, ".git", "HEAD"), "ref: refs/heads/../../evil\n");
-    const argvFile = posix(join(home, "argv.txt"));
-    const fmtCmd = bunScript(
+  /** Форматтер, записывающий свои аргументы; `ran()` — запускался ли, `args()` — с чем. */
+  function recordingFormatter() {
+    const argvFile = join(home, "argv.txt");
+    const command = bunScript(
       home,
       "fmt",
-      `require("fs").writeFileSync(${JSON.stringify(argvFile)}, String(process.argv.length - 2))`,
+      `require("fs").writeFileSync(${JSON.stringify(posix(argvFile))}, process.argv.slice(2).join("|"))`,
     );
+    return { command, ran: () => existsSync(argvFile), args: () => readFileSync(argvFile, "utf8") };
+  }
+  const BAD_HEAD = "ref: refs/heads/../../evil\n";
+  const headPath = () => join(tmp, ".git", "HEAD");
+
+  gitTest("an unreadable repo state (before and after) formats nothing", async () => {
+    await git("init", "-q");
+    writeFileSync(join(tmp, "users.txt"), "user's own edit\n");
+    writeFileSync(headPath(), BAD_HEAD);
+    const f = recordingFormatter();
+    const diag = recordingFormatter();
     const state = newState("s");
     await beforeTurn(state);
     expect(state.dirtyBefore).toEqual([]);
-    await formatAndDiagnose(cfg({ formatCommand: fmtCmd }), state.dirtyBefore);
-    expect(readFileSync(argvFile, "utf8")).toBe("0");
+    expect(state.dirtyUnknown).toBe(true);
+    const [notes, text] = await formatAndDiagnose(
+      cfg({ formatCommand: f.command, diagnoseCommand: diag.command }),
+      state.dirtyBefore,
+      { beforeUnknown: state.dirtyUnknown },
+    );
+    expect(f.ran()).toBe(false);
+    expect(notes).toEqual([{ level: "dim", text: SKIPPED_ALL }]);
+    expect(noticeLevel(SKIPPED_ALL)).toBe("dim");
+    expect(text).toBe("");
+  });
+
+  gitTest("case A: unreadable at turn start, readable at the end — nothing formatted", async () => {
+    await git("init", "-q");
+    writeFileSync(join(tmp, "users.txt"), "user's own edit\n");
+    const good = readFileSync(headPath(), "utf8");
+    writeFileSync(headPath(), BAD_HEAD);
+    const state = newState("s");
+    await beforeTurn(state);
+    expect(state.dirtyUnknown).toBe(true);
+    writeFileSync(headPath(), good);
+    writeFileSync(join(tmp, "turn.txt"), "turn's edit\n");
+    const f = recordingFormatter();
+    const [notes] = await formatAndDiagnose(cfg({ formatCommand: f.command }), state.dirtyBefore, {
+      beforeUnknown: state.dirtyUnknown,
+    });
+    expect(f.ran()).toBe(false); // users.txt пользователя не тронут
+    expect(notes).toEqual([{ level: "dim", text: SKIPPED_ALL }]);
+  });
+
+  gitTest("case B: readable at turn start, unreadable at the end — nothing formatted", async () => {
+    await git("init", "-q");
+    writeFileSync(join(tmp, "users.txt"), "user's own edit\n");
+    const state = newState("s");
+    await beforeTurn(state);
+    expect(state.dirtyUnknown).toBe(false);
+    expect(state.dirtyBefore).toEqual(["users.txt"]);
+    writeFileSync(join(tmp, "turn.txt"), "turn's edit\n");
+    writeFileSync(headPath(), BAD_HEAD);
+    const f = recordingFormatter();
+    const [notes] = await formatAndDiagnose(cfg({ formatCommand: f.command }), state.dirtyBefore, {
+      beforeUnknown: state.dirtyUnknown,
+    });
+    expect(f.ran()).toBe(false); // ни весь проект, ни `.luna/`
+    expect(notes).toEqual([{ level: "dim", text: SKIPPED_ALL }]);
+  });
+
+  gitTest("through the hooks: the skip is a notice, verify still runs", async () => {
+    await git("init", "-q");
+    writeFileSync(headPath(), BAD_HEAD);
+    const f = recordingFormatter();
+    const c = cfg({ formatCommand: f.command, verifyCommand: "true" });
+    const state = newState(log.create(toAbsPath(tmp)));
+    const a = agent(
+      [WRITE, FakeProvider.text("done")],
+      makeHooks(
+        () => state,
+        () => c,
+      ),
+    );
+    await beforeTurn(state);
+    const events = await turn(a, state.sessionId, "go");
+    expect(f.ran()).toBe(false);
+    expect(notices(events)).toEqual([SKIPPED_ALL, "✓ verify ok"]);
+  });
+
+  test("a turn cancelled during verify: no verify notice, no fix-up armed", async () => {
+    const c = cfg({ verifyCommand: bunScript(home, "slow", "setTimeout(() => {}, 60_000)") });
+    expect(await verifyStep(c, AbortSignal.abort())).toBeNull();
+    const state = newState("s");
+    state.mutated = true;
+    const hooks = makeHooks(
+      () => state,
+      () => c,
+    );
+    const ctrl = new AbortController();
+    const merged = hooks.run(
+      "turn_end",
+      { session_id: "s", turn_id: "t" },
+      { signal: ctrl.signal },
+    );
+    setTimeout(() => ctrl.abort(), 300);
+    expect((await merged).notices).toEqual([]);
+    // функция хука доживает после отмены: verify убит, и до 1.5 с ждём, не взведёт ли она
+    // повтор (без исправления `fixupTurn` становился "t" сразу после убийства команды)
+    const started = Date.now();
+    while (Date.now() - started < 1_500 && state.fixupTurn === null) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(state.fixupTurn).toBeNull();
   });
 });

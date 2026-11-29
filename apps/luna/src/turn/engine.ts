@@ -55,6 +55,11 @@ export interface PipelineState {
   mutated: boolean;
   fixupTurn: string | null;
   dirtyBefore: string[];
+  /**
+   * `beforeTurn` не смог прочесть состояние git репозитория: снимка нет, и format/diagnose
+   * этого хода пропускаются (без повторных попыток).
+   */
+  dirtyUnknown?: boolean;
 }
 
 export type PipelineConfig = Pick<
@@ -123,69 +128,94 @@ async function dirty(workdir: string, signal?: AbortSignal): Promise<string[] | 
 export async function beforeTurn(state: PipelineState): Promise<void> {
   state.mutated = false;
   state.fixupTurn = null;
-  state.dirtyBefore = isGitRepo(state.workdir) ? ((await dirty(state.workdir)) ?? []) : [];
+  const before = isGitRepo(state.workdir) ? await dirty(state.workdir) : [];
+  state.dirtyBefore = before ?? [];
+  state.dirtyUnknown = before === null;
 }
 
 const passEnv = (cfg: PipelineConfig): string[] => [...(cfg.executePassEnv ?? [])];
+
+/** Состояние git репозитория прочесть не удалось — format/diagnose пропущены. */
+export const SKIPPED_ALL = "⌁ git state unreadable; skipped format and diagnostics";
+export const SKIPPED_DIAGNOSTICS = "⌁ git state unreadable; skipped diagnostics";
+
+const UNKNOWN: unique symbol = Symbol("unknown");
+
+export interface FormatOptions {
+  signal?: AbortSignal | undefined;
+  /** Снимка `beforeTurn` нет (состояние git не прочлось): ничего не форматировать. */
+  beforeUnknown?: boolean | undefined;
+}
 
 /**
  * Отформатировать, затем продиагностировать файлы, изменённые ходом: `[notices, diagnostics]`.
  *
  * `before` — снимок `beforeTurn`: обрабатываются только пути, ставшие изменёнными за ход, так
  * что файл, который пользователь уже правил, не трогается. `null` — весь проект. Вне
- * репозитория — и когда состояние git прочесть безопасно не удалось — команды идут над всем
- * проектом без путей (поведение Python вне репозитория).
+ * репозитория команды идут над всем проектом без путей (как Python). В репозитории, чьё
+ * состояние git прочесть безопасно не удалось (до хода или сейчас), format и diagnose
+ * пропускаются с уведомлением: «весь проект» тронул бы файлы пользователя и `.luna/`.
  */
 export async function formatAndDiagnose(
   cfg: PipelineConfig,
   before: readonly string[] | null,
-  signal?: AbortSignal,
+  opts: FormatOptions = {},
 ): Promise<[Notice[], string]> {
   const notices: Notice[] = [];
+  const { signal } = opts;
   const beforeSet = before === null ? null : new Set(before);
   const isRepo = isGitRepo(cfg.workdir);
-  const opts = { passEnv: passEnv(cfg), signal };
+  const run = { passEnv: passEnv(cfg), signal };
+  const skipped = (text: string): [Notice[], string] => {
+    notices.push({ level: "dim", text });
+    return [notices, ""];
+  };
+  if (isRepo && opts.beforeUnknown) return skipped(SKIPPED_ALL);
 
-  /** Пути, изменённые ходом; `null` — «не знаю» (как вне репозитория). */
-  const touched = async (): Promise<string[] | null> => {
+  /** Пути, изменённые ходом; `null` — вне репозитория (весь проект); `UNKNOWN` — не прочлось. */
+  const touched = async (): Promise<string[] | null | typeof UNKNOWN> => {
     if (!isRepo) return null;
     const current = await dirty(cfg.workdir, signal);
-    if (current === null || beforeSet === null) return current;
-    return current.filter((p) => !beforeSet.has(p));
+    if (current === null) return UNKNOWN;
+    return beforeSet === null ? current : current.filter((p) => !beforeSet.has(p));
   };
   const nothingNew = (changed: string[] | null) =>
     changed !== null && beforeSet !== null && changed.length === 0;
 
   let changed = await touched();
+  if (changed === UNKNOWN) return skipped(SKIPPED_ALL);
   if (nothingNew(changed)) return [notices, ""];
   const fmtCmd = cfg.formatCommand === "auto" ? fmt.detect(cfg.workdir) : cfg.formatCommand;
   if (fmtCmd) {
-    const formatted = await fmt.run(fmtCmd, cfg.workdir, changed ?? [], opts);
-    if (formatted.length)
+    const formatted = await fmt.run(fmtCmd, cfg.workdir, changed ?? [], run);
+    if (formatted.length) {
       notices.push({ level: "dim", text: `⌁ formatted ${formatted.length} file(s)` });
+    }
   }
   const diagCmd =
     cfg.diagnoseCommand === "auto" ? diagnose.detect(cfg.workdir) : cfg.diagnoseCommand;
   if (!diagCmd) return [notices, ""];
   changed = await touched();
+  if (changed === UNKNOWN) return skipped(SKIPPED_DIAGNOSTICS);
   // форматирование могло вернуть правку хода к закоммиченному содержимому
   if (nothingNew(changed)) return [notices, ""];
-  const text = await diagnose.run(diagCmd, cfg.workdir, changed ?? [], opts);
+  const text = await diagnose.run(diagCmd, cfg.workdir, changed ?? [], run);
   if (text) notices.push({ level: "dim", text });
   return [notices, text];
 }
 
-/** Один запуск verify-команды: `[ok, хвост вывода, notices]`. */
+/**
+ * Один запуск verify-команды: `[ok, хвост вывода, notices]`; `null` — ход отменён и команда
+ * убита: результата нет (и ложного «verify failed» тоже).
+ */
 export async function verifyStep(
   cfg: PipelineConfig,
   signal?: AbortSignal,
-): Promise<[boolean, string, Notice[]]> {
-  const { ok, tail } = await runVerify(cfg.verifyCommand, cfg.workdir, {
-    passEnv: passEnv(cfg),
-    signal,
-  });
-  if (ok) return [true, "", [{ level: "ok", text: "✓ verify ok" }]];
-  return [false, tail, [{ level: "warn", text: `verify failed\n${tail}` }]];
+): Promise<[boolean, string, Notice[]] | null> {
+  const r = await runVerify(cfg.verifyCommand, cfg.workdir, { passEnv: passEnv(cfg), signal });
+  if (r.aborted || signal?.aborted) return null;
+  if (r.ok) return [true, "", [{ level: "ok", text: "✓ verify ok" }]];
+  return [false, r.tail, [{ level: "warn", text: `verify failed\n${r.tail}` }]];
 }
 
 /** Сообщение единственного автоматического исправления после проваленного verify. */
@@ -246,12 +276,18 @@ export function makeHooks(
     state.mutated = false;
     let texts: string[] = [];
     if (mutated) {
-      const [notices, diagnostics] = await formatAndDiagnose(cfg, state.dirtyBefore, signal);
+      const [notices, diagnostics] = await formatAndDiagnose(cfg, state.dirtyBefore, {
+        signal,
+        beforeUnknown: state.dirtyUnknown,
+      });
       state.pendingDiagnostics = diagnostics;
       texts = notices.map((n) => n.text);
     }
-    if (!cfg.verifyCommand) return { notices: texts };
-    const [ok, tail, verifyNotices] = await verifyStep(cfg, signal);
+    if (!cfg.verifyCommand || signal?.aborted) return { notices: texts };
+    const step = await verifyStep(cfg, signal);
+    // отменённый ход: ни уведомления verify, ни просьбы исправить
+    if (step === null) return { notices: texts };
+    const [ok, tail, verifyNotices] = step;
     if (ok) return { notices: [...texts, ...verifyNotices.map((n) => n.text)] };
     if (inFixup) {
       return { notices: [...texts, `⚠ verify still failing after 1 retry\n${tail}`] };

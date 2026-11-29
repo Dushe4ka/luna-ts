@@ -57,7 +57,7 @@ test("a cancelled run kills the command instead of waiting for it", async () => 
   const r = await runVerify(bunScript(tmp, "slow", "setTimeout(() => {}, 60_000)"), tmp, {
     signal: ctrl.signal,
   });
-  expect(r.ok).toBe(false);
+  expect(r).toEqual({ ok: false, tail: "", aborted: true });
   expect(Date.now() - started).toBeLessThan(10_000);
 });
 

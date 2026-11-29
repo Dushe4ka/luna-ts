@@ -15,6 +15,8 @@ export interface VerifyResult {
   ok: boolean;
   /** Последние `VERIFY_TAIL_LINES` строк stdout+stderr. */
   tail: string;
+  /** Команду убила отмена хода: результата нет. */
+  aborted?: true;
 }
 
 /**
@@ -30,6 +32,7 @@ export async function runVerify(
   if (!strip(command)) return { ok: true, tail: "" };
   try {
     const r = await runProjectCommand(command, workdir, TIMEOUT_S * 1000, opts);
+    if (r.aborted) return { ok: false, tail: "", aborted: true };
     if (r.timedOut) return { ok: false, tail: `verify command timed out after ${TIMEOUT_S}s` };
     const tail = splitlines(combined(r)).slice(-VERIFY_TAIL_LINES).join("\n");
     return { ok: r.exitCode === 0, tail };
