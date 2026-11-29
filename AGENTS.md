@@ -24,7 +24,12 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
   - `providers/` — адаптеры (`anthropic`, `openai-chat`, `openai-responses`, `google`, `gigachat`), реестр пресетов `registry.ts`, `rategate.ts`, общий транспорт (`sse`, `retry`, `guard`)
   - `models/` — каталог моделей `catalog.ts` + `models.toml` (окна, цены; `lookup`, `cost`)
   - `roles.ts` — модели по ролям (`ModelRoles`)
-- `apps/luna` — CLI (`luna run`: доверие к папке до чтения проектного конфига, правила, yolo, undo); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
+  - `hooks.ts` — `Hooks` (session_start / pre_tool / post_tool / turn_end / pre_compact), `CommandHook`, `loadCommandHooks` из `[[hooks]]`
+  - `context.ts` — `buildSystemPrompt` (окружение, `AGENTS.md`, память, скилы), `expandMentions` (`@путь`), `PinnedFiles`
+  - `memory.ts` — `.luna/memory/*.md` и инструмент `remember`; `skills.ts` — `SKILL.md` (`discover`, `skillTool`, `saveSkillTool`, установка)
+  - `compaction.ts` — `Compactor`: сводка старой истории при заполнении окна
+  - `loop.ts` — `Agent`; `AgentOptions.system` — строка или функция от id сессии (пересобирается на каждый запрос)
+- `apps/luna` — CLI (`luna run`: доверие к папке до чтения проектного конфига, правила, yolo, undo, `@`-вложения, pipeline); `src/agent.ts` — `buildAgent` (перенос `build_agent`: политика, инструменты, хуки, песочница, компакция, роли; `AgentBundle.close()` закрывает песочницу); `src/prompts.ts` — `LUNA_SYSTEM_PROMPT` дословно; `src/turn/*` — pipeline хода (`engine.ts`: `prepareTurn`, `beforeTurn`, `makeHooks`; format / diagnose / verify, git-состояние); `src/config/*` — слоистый конфиг (`config.ts`), ключи (`credentials.ts`), провайдеры приложения (`providers.ts`: `buildProvider`, `mergeProviders`, `keyHint`), роли, запись `config.toml` без потери комментариев
 - `scripts/` — `gen-schema.ts`, `ci/smoke-untrusted.sh`, `python/` (экспорт эталонных данных из Python-версии)
 
 ## Соглашения

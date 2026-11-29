@@ -66,7 +66,8 @@ export const approveAll: Approver = async () => ({ type: "approve" });
 export interface AgentOptions {
   provider: Provider;
   model: string;
-  system: string;
+  /** Системный промпт; функция вызывается на каждый запрос модели (Python `system(session)`). */
+  system: string | ((sessionId: string) => string);
   tools: Tool[];
   workspace: Workspace;
   log: EventLog;
@@ -232,6 +233,29 @@ export class Agent implements CompactionHost {
 
   get log(): EventLog {
     return this.opts.log;
+  }
+
+  /** Имена инструментов агента по порядку. */
+  get toolNames(): string[] {
+    return [...this.tools.keys()];
+  }
+
+  get policy(): Policy {
+    return this.opts.policy;
+  }
+
+  get workspace(): Workspace {
+    return this.opts.workspace;
+  }
+
+  get roles(): ModelRoles | undefined {
+    return this.opts.roles;
+  }
+
+  /** Системный промпт для запроса в сессии `sessionId` (Python `Agent.system_prompt`). */
+  systemPrompt(sessionId: string): string {
+    const { system } = this.opts;
+    return typeof system === "function" ? system(sessionId) : system;
   }
 
   /** Состояние сессии в памяти процесса (Python `session.state`): метки компакции и т. п. */
@@ -473,7 +497,7 @@ export class Agent implements CompactionHost {
     const { maxTokens, temperature, reasoning } = this.opts;
     return {
       model: opts.model || this.opts.model,
-      system: this.opts.system,
+      system: this.systemPrompt(sessionId),
       messages: buildContext(this.opts.log.records(sessionId)),
       tools: [...this.tools.values()].map((t) => t.spec),
       maxTokens,

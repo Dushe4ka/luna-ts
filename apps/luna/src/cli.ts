@@ -3,18 +3,13 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
-  Agent,
-  appendRule,
-  builtinTools,
   cost,
   EventLog,
   gcUndo,
   lookup,
-  Policy,
+  PinnedFiles,
   ProjectIndex,
   type Provider,
-  Rules,
-  RulesFileError,
   rejectAll,
   toAbsPath,
   UndoDisabled,
@@ -25,9 +20,17 @@ import {
 } from "@luna/core";
 import { addUsage, assertNever, emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
 import pkg from "../package.json" with { type: "json" };
+import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
+import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
-import { systemPrompt } from "./prompt.ts";
+import {
+  beforeTurn,
+  makeHooks,
+  noticeLevel,
+  type PipelineState,
+  prepareTurn,
+} from "./turn/engine.ts";
 
 export const VERSION: string = pkg.version;
 
@@ -89,7 +92,8 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`${USAGE}\n`);
     return 2;
   }
-  // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`) не читаются.
+  // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`, хуки, песочница)
+  // не читаются.
   const configDir = userConfigDir(deps.env);
   const dbPath = deps.env.LUNA_DB ?? join(configDir, "luna.db");
   if (!(await ensureTrusted(deps, dbPath))) return 1;
@@ -112,16 +116,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
   for (const warning of config.warnings) deps.err(`warning: ${warning}\n`);
-  const projectRules = join(deps.cwd, ".luna", "permissions.toml");
-  let rules: Rules;
-  try {
-    rules = Rules.load([join(configDir, "config.toml"), projectRules]);
-  } catch (err) {
-    // fail closed: без deny-правил не работаем
-    if (!(err instanceof RulesFileError)) throw err;
-    deps.err(`error: ${err.message}\n`);
-    return 1;
-  }
   const registry = mergeProviders(config.customProviders);
   let provider: Provider;
   let model: string;
@@ -136,8 +130,10 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`error: ${message}\n${keyHint(config.provider)}\n`);
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
-  if (deps.makeProvider) provider = deps.makeProvider(config.provider, null);
+  const { makeProvider } = deps;
   const workspace = new Workspace(deps.cwd);
+  // доверие проверено для `deps.cwd`: `[agent] workdir` здесь не уводит в другую папку
+  config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
   const log = new EventLog(dbPath);
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
   try {
@@ -162,46 +158,70 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       return 1;
     }
   }
-  const agent = new Agent({
-    provider,
-    model,
-    system: systemPrompt(workspace.root),
-    tools: builtinTools(),
-    workspace,
-    log,
-    policy: new Policy({
-      rules,
-      yolo: config.yolo || values.yes,
-      workspace,
-      persistRule: (rule) => {
-        appendRule(projectRules, rule);
-      },
-    }),
-    // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
-    approver: rejectAll,
-    ...(undo ? { undo } : {}),
-  });
+  const state: PipelineState = {
+    workdir: workspace.root,
+    sessionId,
+    pinned: new PinnedFiles(),
+    pendingDiagnostics: "",
+    mutated: false,
+    fixupTurn: null,
+    dirtyBefore: [],
+  };
+  const pipelineConfig = config;
+  let bundle: AgentBundle;
+  try {
+    bundle = await buildAgent(config, {
+      // подменённый адаптер создаётся только после проверки правил и ролей
+      provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
+      env: deps.env,
+      log,
+      onWarn: (text) => deps.err(`warning: ${text}\n`),
+      hooks: makeHooks(
+        () => state,
+        () => pipelineConfig,
+      ),
+      // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
+      approver: rejectAll,
+      ...(undo ? { undo } : {}),
+    });
+  } catch (err) {
+    log.close();
+    if (!(err instanceof LunaConfigError)) throw err;
+    deps.err(`error: ${err.message}\n`);
+    return 1;
+  }
   const controller = new AbortController();
   const onSigint = () => controller.abort();
   process.once("SIGINT", onSigint);
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
-  if (undoOff) {
-    if (values.json) deps.out(`${JSON.stringify(undoOff)}\n`);
-    else render(undoOff, deps);
-  }
+  const emit = (raw: TurnEvent) => {
+    const event = relevel(raw);
+    if (values.json) deps.out(`${JSON.stringify(event)}\n`);
+    else render(event, deps);
+  };
   try {
-    for await (const event of agent.run(sessionId, { text: prompt }, controller.signal)) {
+    if (undoOff) emit(undoOff);
+    const prepared = prepareTurn(state, prompt, {
+      workdir: workspace.root,
+      subagentNames: new Set(),
+    });
+    await beforeTurn(state);
+    const input = { text: prepared.text, images: prepared.images };
+    for await (const event of bundle.agent.run(sessionId, input, controller.signal)) {
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
-      if (values.json) deps.out(`${JSON.stringify(event)}\n`);
-      else render(event, deps);
+      emit(event);
     }
   } finally {
     process.off("SIGINT", onSigint);
-    log.close();
+    try {
+      await bundle.close();
+    } finally {
+      log.close();
+    }
   }
   if (!values.json) deps.err(usageLine(model, total, config));
   if (cancelled) return 130;
@@ -279,6 +299,14 @@ function usageLine(model: string, total: Usage, config: LunaConfig): string {
   const price = cost(total, lookup(model, config.pricing));
   const money = price === null ? "" : ` · $${price.toFixed(4)}`;
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
+}
+
+/** Уведомление хука (`info`) получает уровень по своему первому символу (Python `relevel`). */
+function relevel(event: TurnEvent): TurnEvent {
+  if (event.event === "notice" && event.level === "info") {
+    return { ...event, level: noticeLevel(event.text) };
+  }
+  return event;
 }
 
 function render(event: TurnEvent, deps: CliDeps): void {
