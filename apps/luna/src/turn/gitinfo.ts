@@ -344,7 +344,18 @@ export async function globalExcludesFile(
   let path = value ?? join(xdg, "git", "ignore");
   if (!path) return undefined;
   if (path === "~" || path.startsWith("~/")) path = join(home, path.slice(1));
-  if (!isAbsolute(path) || isWithin(realpathLoose(path), root)) return undefined;
+  if (!isAbsolute(path) || isWithin(realpathLoose(path), realpathLoose(root))) return undefined;
+  return path;
+}
+
+/**
+ * `rel` внутри `dir` без выхода по ссылке: реальный путь — строго внутри реального `dir`,
+ * иначе `Unreadable`. Ссылки `objects` / `refs` / `HEAD` / `index` на другой репозиторий
+ * машины показали бы status его имена файлов.
+ */
+function own(dir: string, ...rel: string[]): string {
+  const path = join(dir, ...rel);
+  if (!strictlyWithin(path, dir)) throw new Unreadable(`${path} leads outside ${dir}`);
   return path;
 }
 
@@ -355,7 +366,7 @@ async function readHead(dirs: RepoDirs, settings: RepoSettings): Promise<Head> {
   const packedRefs = async (): Promise<Map<string, string>> => {
     if (packed !== undefined) return packed;
     packed = new Map();
-    const raw = await readOptional(join(dirs.commonDir, "packed-refs"), PACKED_REFS_MAX);
+    const raw = await readOptional(own(dirs.commonDir, "packed-refs"), PACKED_REFS_MAX);
     for (const line of raw === undefined ? [] : text(raw).split("\n")) {
       if (line.startsWith("#") || line.startsWith("^")) continue;
       const space = line.indexOf(" ");
@@ -366,14 +377,14 @@ async function readHead(dirs: RepoDirs, settings: RepoSettings): Promise<Head> {
     }
     return packed;
   };
-  let content = text(await readRegular(join(dirs.gitDir, "HEAD"), SMALL_MAX)).trim();
+  let content = text(await readRegular(own(dirs.gitDir, "HEAD"), SMALL_MAX)).trim();
   for (let depth = 0; depth <= MAX_SYMREF_DEPTH; depth++) {
     if (hex.test(content)) return { commit: content };
     if (!content.startsWith("ref:")) throw new Unreadable("HEAD is neither an id nor a ref");
     const name = content.slice("ref:".length).trim();
     if (!validRef(name)) throw new Unreadable(`unsafe ref name in HEAD: ${name}`);
     const base = PER_WORKTREE.some((p) => name.startsWith(p)) ? dirs.gitDir : dirs.commonDir;
-    const path = join(base, ...name.split("/"));
+    const path = own(base, ...name.split("/"));
     // каталог на месте ref — loose ref нет (git тогда смотрит в packed-refs)
     const loose = isDir(path) ? undefined : await readOptional(path, SMALL_MAX);
     if (loose !== undefined) {
@@ -424,7 +435,8 @@ async function buildStatusRepo(root: string, tmp: string): Promise<string[]> {
   const config = await readOptional(join(dirs.commonDir, "config"), CONFIG_MAX);
   const settings = parseSettings(config === undefined ? "" : text(config));
   const head = await readHead(dirs, settings);
-  const objects = resolve(dirs.commonDir, "objects");
+  const objects = own(dirs.commonDir, "objects");
+  own(dirs.commonDir, "refs");
   if (!isDir(objects)) throw new Unreadable("objects is not a directory");
   const alternate = IS_WIN ? objects.replaceAll("\\", "/") : objects;
   // строка alternates: перевод строки или кавычка в начале изменили бы её смысл
@@ -449,7 +461,7 @@ async function buildStatusRepo(root: string, tmp: string): Promise<string[]> {
   const budget = { left: INDEX_MAX };
   let hasIndex = true;
   try {
-    await copyRegular(join(dirs.gitDir, "index"), join(gitDir, "index"), budget);
+    await copyRegular(own(dirs.gitDir, "index"), join(gitDir, "index"), budget);
   } catch (err) {
     if (!missing(err)) throw err;
     hasIndex = false; // индекса ещё нет (ничего не добавлено)
@@ -457,7 +469,7 @@ async function buildStatusRepo(root: string, tmp: string): Promise<string[]> {
   // split index: общая часть ищется рядом с индексом — копируются все `sharedindex.*`
   for (const name of hasIndex ? await readdir(dirs.gitDir) : []) {
     if (SHARED_INDEX.test(name)) {
-      await copyRegular(join(dirs.gitDir, name), join(gitDir, name), budget);
+      await copyRegular(own(dirs.gitDir, name), join(gitDir, name), budget);
     }
   }
   // глобальные исключения пользователя — копией: git не откроет FIFO и не прочтёт лишнего

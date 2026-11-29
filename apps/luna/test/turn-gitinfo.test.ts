@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -13,7 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runArgv, toAbsPath } from "@luna/core";
-import { dirtyPaths, gitStatus, isGitRepo, parsePorcelainZ } from "../src/turn/gitinfo.ts";
+import {
+  dirtyPaths,
+  gitStatus,
+  globalExcludesFile,
+  isGitRepo,
+  parsePorcelainZ,
+} from "../src/turn/gitinfo.ts";
 
 // Тесты с настоящим git — только POSIX (скрипты-маркеры на sh), как git-hardening ядра.
 const POSIX_GIT = process.platform !== "win32" && Bun.which("git") !== null;
@@ -380,6 +387,47 @@ describe("a planted .git never points status at another repository", () => {
     expect(await gitStatus(tmp)).toBeNull();
   });
 
+  /** Свой репозиторий, у которого `.git/<name>` заменён ссылкой на то же в `other`. */
+  async function linkInto(name: string): Promise<void> {
+    await git(tmp, "init", "-q");
+    write("mine.txt", "m\n");
+    await git(tmp, "add", ".");
+    await git(tmp, "commit", "-qm", "m");
+    rmSync(join(tmp, ".git", name), { recursive: true, force: true });
+    symlinkSync(join(other, ".git", name), join(tmp, ".git", name));
+  }
+  const otherHead = async () => (await git(other, "rev-parse", "HEAD")).trim();
+
+  gitTest("a symlinked objects dir with HEAD set to the other repo's commit", async () => {
+    await linkInto("objects");
+    writeFileSync(join(tmp, ".git", "HEAD"), `${await otherHead()}\n`);
+    expect(await gitStatus(tmp)).toBeNull();
+  });
+
+  gitTest("symlinked objects + refs (HEAD stays a symbolic ref)", async () => {
+    await linkInto("objects");
+    rmSync(join(tmp, ".git", "refs"), { recursive: true, force: true });
+    symlinkSync(join(other, ".git", "refs"), join(tmp, ".git", "refs"));
+    expect(await gitStatus(tmp)).toBeNull();
+  });
+
+  gitTest("a symlinked refs dir alone", async () => {
+    await linkInto("refs");
+    expect(await gitStatus(tmp)).toBeNull();
+  });
+
+  gitTest("symlinked HEAD, index and packed-refs", async () => {
+    await git(other, "pack-refs", "--all");
+    for (const name of ["HEAD", "index", "packed-refs"]) {
+      rmSync(tmp, { recursive: true, force: true });
+      mkdirSync(tmp);
+      await linkInto(name);
+      // packed-refs читается, только когда loose ref нет
+      if (name === "packed-refs") rmSync(join(tmp, ".git", "refs", "heads"), { recursive: true });
+      expect(await gitStatus(tmp)).toBeNull();
+    }
+  });
+
   gitTest("commondir in a .git directory leading outside it is ignored", async () => {
     await git(tmp, "init", "-q");
     write("mine.txt", "m\n");
@@ -414,6 +462,23 @@ describe("the user's global ignore file (read as data, never git's config)", () 
     );
     expect(await dirtyPaths(tmp)).toEqual(["a.log"]);
     expect(leaked()).toEqual([]);
+  });
+
+  gitTest("an in-project ignore file is refused even for a root given through a link", async () => {
+    const link = join(home, "root-link");
+    symlinkSync(tmp, link);
+    try {
+      const cfgDir = join(realpathSync(tmp), "cfg");
+      mkdirSync(join(cfgDir, "git"), { recursive: true });
+      writeFileSync(join(cfgDir, "git", "ignore"), "*\n");
+      const env = { HOME: home, XDG_CONFIG_HOME: cfgDir };
+      expect(await globalExcludesFile(link, env)).toBeUndefined();
+      expect(await globalExcludesFile(tmp, { HOME: home, XDG_CONFIG_HOME: home })).toBe(
+        join(home, "git", "ignore"),
+      );
+    } finally {
+      unlinkSync(link);
+    }
   });
 
   gitTest("a FIFO or an in-project ignore file is not used, nothing hangs", async () => {
