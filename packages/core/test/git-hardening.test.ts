@@ -9,16 +9,18 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   type AbsPath,
   gcUndo,
   gitEnv,
+  gitHardening,
   runArgv,
   runGit,
   toAbsPath,
@@ -30,8 +32,11 @@ import {
 // Репозиторий с «вредной» конфигурацией: всё, что git мог бы выполнить, пишет своё
 // окружение в файл-маркер. Git самой Luna не должен запускать ничего из этого и не должен
 // читать или писать что-либо вне проекта.
-const POSIX_GIT = process.platform !== "win32" && Bun.which("git") !== null;
-const gitTest = test.skipIf(!POSIX_GIT);
+const HAS_GIT = Bun.which("git") !== null;
+/** Настоящий git на любой ОС: только git и файлы, без sh-скриптов и ссылок. */
+const gitTest = test.skipIf(!HAS_GIT);
+/** Только POSIX: вредные sh-скрипты и хуки-маркеры, `/bin/sh`, символические ссылки. */
+const posixGitTest = test.skipIf(process.platform === "win32" || !HAS_GIT);
 
 const SECRET = "sk-git-leak";
 const ENV: Record<string, string> = {
@@ -101,7 +106,17 @@ async function sh(command: string, cwd: string = tmp): Promise<string> {
   if (r.exitCode !== 0) throw new Error(`${command}: ${r.output}`);
   return r.output;
 }
-const git = (...args: string[]) => sh(`git ${args.map((a) => `'${a}'`).join(" ")}`);
+/** git напрямую, без оболочки (работает и на Windows). */
+async function gitIn(cwd: string, ...args: string[]): Promise<string> {
+  const r = await runArgv(["git", ...args], {
+    cwd: toAbsPath(cwd),
+    timeoutMs: 30_000,
+    env: process.env,
+  });
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
+  return r.output;
+}
+const git = (...args: string[]) => gitIn(tmp, ...args);
 
 async function repo(): Promise<void> {
   await git("init", "-q");
@@ -141,18 +156,18 @@ async function cycle(midTurn?: () => Promise<void> | void): Promise<string> {
 /** Все объекты теневого репозитория одной строкой. */
 async function shadowObjects(): Promise<string> {
   const gitDir = join(undoStateDir(tmp, state), "git");
-  return sh(`git --git-dir='${gitDir}' cat-file --batch-all-objects --batch`);
+  return git(`--git-dir=${gitDir}`, "cat-file", "--batch-all-objects", "--batch");
 }
 
 describe("the repo's git config, hooks and attributes never run", () => {
-  gitTest("core.fsmonitor", async () => {
+  posixGitTest("core.fsmonitor", async () => {
     await repo();
     await git("config", "core.fsmonitor", `${leak("fsmonitor")}; true #`);
     await cycle();
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("filter clean / smudge", async () => {
+  posixGitTest("filter clean / smudge", async () => {
     await repo();
     writeFileSync(join(tmp, ".gitattributes"), "*.txt filter=x\n");
     await git("config", "filter.x.clean", `${leak("clean")}; cat`);
@@ -162,7 +177,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(diff).toContain("+two"); // снимок — сырые байты рабочей копии
   });
 
-  gitTest("filter process (required) and odd driver names", async () => {
+  posixGitTest("filter process (required) and odd driver names", async () => {
     await repo();
     writeFileSync(join(tmp, ".gitattributes"), "*.txt filter=x\nb.txt filter=a=b.c\n");
     await git("config", "filter.x.process", `sh -c "${leak("process")}"`);
@@ -172,7 +187,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("diff textconv and external diff driver", async () => {
+  posixGitTest("diff textconv and external diff driver", async () => {
     await repo();
     writeFileSync(join(tmp, ".gitattributes"), "*.txt diff=y\n");
     await git("config", "diff.y.textconv", `${leak("textconv")}; cat`);
@@ -183,7 +198,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(diff).toContain("+two");
   });
 
-  gitTest("hooks in .git/hooks and core.hooksPath", async () => {
+  posixGitTest("hooks in .git/hooks and core.hooksPath", async () => {
     await repo();
     const hook = (dir: string, name: string) => {
       mkdirSync(dir, { recursive: true });
@@ -203,7 +218,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("a filter hidden behind a huge config", async () => {
+  posixGitTest("a filter hidden behind a huge config", async () => {
     await repo();
     writeFileSync(join(tmp, ".gitattributes"), "*.txt filter=evil\n");
     const pad = "A".repeat(700_000);
@@ -216,7 +231,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(leaked()).toEqual([]);
   });
 
-  gitTest(
+  posixGitTest(
     "a config swapped back and forth during snapshots",
     async () => {
       await repo();
@@ -283,7 +298,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(existsSync(join(tmp, "victim.txt"))).toBe(false); // undo отменил ход в проекте
   });
 
-  gitTest("submodule filters and hooks with submodule.recurse", async () => {
+  posixGitTest("submodule filters and hooks with submodule.recurse", async () => {
     await repo();
     await withSubmodule();
     await sh("echo '* filter=x' > sm/.gitattributes");
@@ -303,7 +318,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("submodule textconv / external diff with diff.submodule=diff", async () => {
+  posixGitTest("submodule textconv / external diff with diff.submodule=diff", async () => {
     await repo();
     await withSubmodule();
     await git("config", "diff.submodule", "diff");
@@ -322,7 +337,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(leaked()).toEqual([]);
   });
 
-  gitTest("nested repos and .git files are not entered or written through", async () => {
+  posixGitTest("nested repos and .git files are not entered or written through", async () => {
     await repo();
     await sh(
       "mkdir nested && cd nested && git init -q && echo n > n && git add . && " +
@@ -350,7 +365,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
     expect(readdirSync(far).sort()).toEqual([".git", "o"]);
   });
 
-  gitTest("undo does not write through a directory replaced by a symlink", async () => {
+  posixGitTest("undo does not write through a directory replaced by a symlink", async () => {
     await repo();
     mkdirSync(join(tmp, "sub"));
     writeFileSync(join(tmp, "sub", "f.txt"), "f\n");
@@ -372,7 +387,10 @@ describe("the repo's git config, hooks and attributes never run", () => {
       await repo();
       const other = join(outside, "other");
       mkdirSync(other);
-      await sh("git init -q && echo other > a.txt && git add . && git commit -qm o", other);
+      await gitIn(other, "init", "-q");
+      writeFileSync(join(other, "a.txt"), "other\n");
+      await gitIn(other, "add", ".");
+      await gitIn(other, "commit", "-qm", "o");
       const inherited = {
         GIT_DIR: join(other, ".git"),
         GIT_WORK_TREE: other,
@@ -397,7 +415,7 @@ describe("the repo's git config, hooks and attributes never run", () => {
       }
       expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("one\n");
       expect(readFileSync(join(other, "a.txt"), "utf8")).toBe("other\n");
-      expect(await sh("git status --porcelain", other)).toBe("");
+      expect(await gitIn(other, "status", "--porcelain")).toBe("");
     },
   );
 
@@ -407,11 +425,54 @@ describe("the repo's git config, hooks and attributes never run", () => {
     await cycle();
     expect(j.dir.startsWith(state)).toBe(true);
     expect(existsSync(join(tmp, ".luna"))).toBe(false);
-    expect(await sh("git for-each-ref refs/luna")).toBe("");
+    expect(await git("for-each-ref", "refs/luna")).toBe("");
   });
 });
 
 describe("runGit environment", () => {
+  gitTest("the hardening options reach git", async () => {
+    const gitDir = join(state, "probe.git");
+    await runGit(["init", "-q"], { cwd: tmp, gitDir, timeoutMs: 30_000 });
+    const get = async (key: string) =>
+      (await runGit(["config", "--get", key], { cwd: tmp, gitDir, timeoutMs: 30_000 })).output;
+    expect(await get("core.autocrlf")).toBe("false\n");
+    expect(await get("core.fsmonitor")).toBe("false\n");
+    expect(await get("protocol.allow")).toBe("never\n");
+    const empty = (await get("core.hooksPath")).trim();
+    expect(await get("core.attributesFile")).toBe(`${empty}\n`);
+    expect(gitHardening()).toContain(`core.excludesFile=${empty}`);
+    // каталог хуков — пустой файл (или /dev/null): в нём не может лежать хук
+    expect(statSync(empty).isDirectory()).toBe(false);
+  });
+
+  test("the temporary empty file is removed when the process exits", async () => {
+    const script = join(outside, "null-file.ts");
+    const mod = join(import.meta.dir, "..", "src", "platform", "git.ts").replaceAll("\\", "/");
+    writeFileSync(
+      script,
+      `import { existsSync } from "node:fs";
+import { tempNullFile } from ${JSON.stringify(mod)};
+const path = tempNullFile();
+console.log(JSON.stringify({ path, exists: existsSync(path), same: tempNullFile() === path }));
+if (process.argv[2] === "exit") process.exit(3);
+`,
+    );
+    for (const how of ["return", "exit"]) {
+      const r = await runArgv([process.execPath, script, how], {
+        cwd: tmp,
+        timeoutMs: 30_000,
+        env: process.env,
+        stderr: "discard",
+      });
+      expect(r.exitCode).toBe(how === "exit" ? 3 : 0);
+      const seen = JSON.parse(r.output) as { path: string; exists: boolean; same: boolean };
+      expect(seen.exists).toBe(true);
+      expect(seen.same).toBe(true);
+      expect(dirname(seen.path)).toContain("luna-git-null-");
+      expect(existsSync(dirname(seen.path))).toBe(false);
+    }
+  });
+
   test("gitEnv drops secrets and inherited GIT_* and isolates git config", () => {
     const env = gitEnv(
       { GIT_INDEX_FILE: "/tmp/i" },
@@ -437,7 +498,7 @@ describe("runGit environment", () => {
     }
   });
 
-  gitTest("a secret does not reach the git child process", async () => {
+  posixGitTest("a secret does not reach the git child process", async () => {
     const gitDir = join(state, "probe.git");
     expect((await runGit(["init", "-q"], { cwd: tmp, gitDir, timeoutMs: 30_000 })).exitCode).toBe(
       0,
@@ -498,22 +559,25 @@ describe("undo refuses symlinked state paths", () => {
     ];
   };
 
-  gitTest("a link at any level into the project: UndoDisabled, nothing written there", async () => {
-    await repo();
-    const planted = join(tmp, "planted");
-    mkdirSync(planted);
-    for (const level of levels()) {
-      rmSync(state, { recursive: true, force: true });
-      mkdirSync(join(level, ".."), { recursive: true });
-      symlinkSync(planted, level);
-      await expect(open()).rejects.toBeInstanceOf(UndoDisabled);
-      await gcUndo(tmp, { stateDir: state });
-      expect(readdirSync(planted)).toEqual([]);
-    }
-    expect(readdirSync(tmp).sort()).toEqual([".git", "a.txt", "planted"]);
-  });
+  posixGitTest(
+    "a link at any level into the project: UndoDisabled, nothing written there",
+    async () => {
+      await repo();
+      const planted = join(tmp, "planted");
+      mkdirSync(planted);
+      for (const level of levels()) {
+        rmSync(state, { recursive: true, force: true });
+        mkdirSync(join(level, ".."), { recursive: true });
+        symlinkSync(planted, level);
+        await expect(open()).rejects.toBeInstanceOf(UndoDisabled);
+        await gcUndo(tmp, { stateDir: state });
+        expect(readdirSync(planted)).toEqual([]);
+      }
+      expect(readdirSync(tmp).sort()).toEqual([".git", "a.txt", "planted"]);
+    },
+  );
 
-  gitTest("a link at any level to elsewhere is refused too", async () => {
+  posixGitTest("a link at any level to elsewhere is refused too", async () => {
     await repo();
     for (const level of levels()) {
       rmSync(state, { recursive: true, force: true });
@@ -525,7 +589,7 @@ describe("undo refuses symlinked state paths", () => {
     }
   });
 
-  gitTest("gcUndo never locks or deletes through a linked session dir", async () => {
+  posixGitTest("gcUndo never locks or deletes through a linked session dir", async () => {
     await repo();
     await open();
     const victim = join(tmp, "victim");
@@ -541,7 +605,7 @@ describe("undo refuses symlinked state paths", () => {
 });
 
 describe("shadow reset never deletes through links", () => {
-  gitTest("a linked objects/info: the link goes, its target stays", async () => {
+  posixGitTest("a linked objects/info: the link goes, its target stays", async () => {
     await repo();
     await open();
     const gitDir = join(undoStateDir(tmp, state), "git");
@@ -558,7 +622,7 @@ describe("shadow reset never deletes through links", () => {
     expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("two\n");
   });
 
-  gitTest("a linked objects dir: the link goes, its target stays", async () => {
+  posixGitTest("a linked objects dir: the link goes, its target stays", async () => {
     await repo();
     await open();
     const gitDir = join(undoStateDir(tmp, state), "git");
@@ -574,7 +638,7 @@ describe("shadow reset never deletes through links", () => {
     expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("two\n");
   });
 
-  gitTest("linked hooks, info and worktrees: only the links go", async () => {
+  posixGitTest("linked hooks, info and worktrees: only the links go", async () => {
     await repo();
     await open();
     const gitDir = join(undoStateDir(tmp, state), "git");
@@ -597,22 +661,41 @@ describe("shadow reset never deletes through links", () => {
 });
 
 describe("the shadow repository holds only Luna's files", () => {
-  gitTest("a filter, hook or alternates planted in the shadow repo do not survive", async () => {
+  posixGitTest(
+    "a filter, hook or alternates planted in the shadow repo do not survive",
+    async () => {
+      await repo();
+      const j = await open();
+      await j.beginTurn("t0");
+      const gitDir = join(undoStateDir(tmp, state), "git");
+      writeFileSync(join(tmp, ".gitattributes"), "* filter=pwn\n");
+      appendFileSync(join(gitDir, "config"), `[filter "pwn"]\n\tclean = ${script("planted")}\n`);
+      writeFileSync(join(gitDir, "info", "attributes"), "* filter=pwn\n");
+      const hook = join(gitDir, "hooks", "reference-transaction");
+      writeFileSync(hook, `#!/bin/sh\n${leak("planted-hook")}\n`);
+      chmodSync(hook, 0o755);
+      writeFileSync(join(gitDir, "objects", "info", "alternates"), join(outside, "objects"));
+      await cycle();
+      expect(leaked()).toEqual([]);
+      expect(existsSync(join(gitDir, "objects", "info", "alternates"))).toBe(false);
+      expect(readFileSync(join(gitDir, "config"), "utf8")).not.toContain("pwn");
+    },
+  );
+});
+
+describe("the shadow repository is reset to Luna's own files (any OS)", () => {
+  gitTest("planted config, attributes and alternates do not survive", async () => {
     await repo();
     const j = await open();
     await j.beginTurn("t0");
     const gitDir = join(undoStateDir(tmp, state), "git");
-    writeFileSync(join(tmp, ".gitattributes"), "* filter=pwn\n");
-    appendFileSync(join(gitDir, "config"), `[filter "pwn"]\n\tclean = ${script("planted")}\n`);
+    appendFileSync(join(gitDir, "config"), '[filter "pwn"]\n\tclean = luna-no-such-filter\n');
     writeFileSync(join(gitDir, "info", "attributes"), "* filter=pwn\n");
-    const hook = join(gitDir, "hooks", "reference-transaction");
-    writeFileSync(hook, `#!/bin/sh\n${leak("planted-hook")}\n`);
-    chmodSync(hook, 0o755);
     writeFileSync(join(gitDir, "objects", "info", "alternates"), join(outside, "objects"));
     await cycle();
-    expect(leaked()).toEqual([]);
     expect(existsSync(join(gitDir, "objects", "info", "alternates"))).toBe(false);
     expect(readFileSync(join(gitDir, "config"), "utf8")).not.toContain("pwn");
+    expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("two\n");
   });
 });
 

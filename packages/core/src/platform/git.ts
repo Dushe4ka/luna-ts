@@ -11,7 +11,7 @@
  * драйвера атрибуты `filter=`/`diff=` из `.gitattributes` рабочего дерева ничего не запускают.
  */
 
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scrubEnv } from "./env.ts";
@@ -22,27 +22,30 @@ const IS_WIN = process.platform === "win32";
 /** Подкоманды, которым `textconv` и внешний diff выключаются флагами. */
 const DIFF_COMMANDS: ReadonlySet<string> = new Set(["diff", "log", "show"]);
 
-let nullDir: string | undefined;
-/** Пустой временный каталог процесса (Windows: там нет `/dev/null`). */
-function emptyDir(): string {
-  nullDir ??= mkdtempSync(join(tmpdir(), "luna-git-null-"));
-  return nullDir;
-}
-
 let nullFileCache: string | undefined;
-/** Пустой файл: `/dev/null` на POSIX, пустой временный файл на Windows. */
-function nullFile(): string {
-  if (!IS_WIN) return "/dev/null";
+/**
+ * Пустой временный файл процесса (на Windows нет `/dev/null`): создаётся один раз, его
+ * каталог `luna-git-null-*` удаляется при выходе процесса.
+ */
+export function tempNullFile(): string {
   if (nullFileCache === undefined) {
-    const path = join(emptyDir(), "empty");
+    const dir = mkdtempSync(join(tmpdir(), "luna-git-null-"));
+    process.once("exit", () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort: временный каталог ОС
+      }
+    });
+    const path = join(dir, "empty");
     writeFileSync(path, "");
     nullFileCache = path;
   }
   return nullFileCache;
 }
 
-/** Каталог хуков, в котором ничего нет (и не может появиться на POSIX). */
-const noHooks = (): string => (IS_WIN ? join(emptyDir(), "hooks") : "/dev/null");
+/** Пустой файл: `/dev/null` на POSIX, пустой временный файл на Windows. */
+const nullFile = (): string => (IS_WIN ? tempNullFile() : "/dev/null");
 
 /**
  * Глобальные опции git перед подкомандой: без пейджера; сырые байты (`core.autocrlf`, в Git
@@ -54,7 +57,8 @@ export function gitHardening(): string[] {
     "core.autocrlf=false",
     "core.safecrlf=false",
     "core.fsmonitor=false",
-    `core.hooksPath=${noHooks()}`,
+    // каталог хуков — файл: `<файл>/<хук>` не существует ни на одной ОС
+    `core.hooksPath=${nullFile()}`,
     `core.attributesFile=${nullFile()}`,
     `core.excludesFile=${nullFile()}`,
     "submodule.recurse=false",
