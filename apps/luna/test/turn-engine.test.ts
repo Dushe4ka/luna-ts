@@ -12,6 +12,7 @@ import {
   PinnedFiles,
   Policy,
   runArgv,
+  Session,
   toAbsPath,
   Workspace,
 } from "@luna/core";
@@ -39,6 +40,16 @@ let home: string;
 const savedEnv: Record<string, string | undefined> = {};
 const ISOLATED = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const;
 let log: EventLog;
+/** Одна `Session` на id в тесте: состояние инструментов живёт между ходами. */
+const sessions = new Map<string, Session>();
+const sessionFor = (id: string): Session => {
+  let s = sessions.get(id);
+  if (!s) {
+    s = Session.open(log, id);
+    sessions.set(id, s);
+  }
+  return s;
+};
 beforeEach(() => {
   tmp = toAbsPath(mkdtempSync(join(tmpdir(), "luna-engine-")));
   home = mkdtempSync(join(tmpdir(), "luna-engine-home-"));
@@ -49,6 +60,7 @@ beforeEach(() => {
   process.env.XDG_CONFIG_HOME = home;
   process.env.GIT_CONFIG_GLOBAL = join(home, "gitconfig");
   log = new EventLog(":memory:");
+  sessions.clear();
 });
 afterEach(() => {
   for (const k of ISOLATED) {
@@ -106,7 +118,6 @@ function agent(script: ReturnType<typeof FakeProvider.text>[], hooks: Hooks): Ag
     system: "sys",
     tools: builtinTools(),
     workspace,
-    log,
     policy: new Policy({ workspace, yolo: true }),
     hooks,
   });
@@ -114,7 +125,7 @@ function agent(script: ReturnType<typeof FakeProvider.text>[], hooks: Hooks): Ag
 
 async function turn(a: Agent, sessionId: string, text: string): Promise<TurnEvent[]> {
   const out: TurnEvent[] = [];
-  for await (const e of a.run(sessionId, { text })) out.push(e);
+  for await (const e of a.run(sessionFor(sessionId), { text })) out.push(e);
   return out;
 }
 

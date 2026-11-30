@@ -15,8 +15,8 @@ import { type CatalogEntries, lookup } from "./models/catalog.ts";
 import { pyJsonDumps, pyJsonDumpsAscii, pyLen, pySlice, strip } from "./policy/pystr.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
 import type { ModelRequest, Provider } from "./providers/types.ts";
-import { type ContextEntry, contextEntries } from "./store/context.ts";
-import type { EventLog } from "./store/eventlog.ts";
+import type { Session } from "./session.ts";
+import type { ContextEntry } from "./store/context.ts";
 
 export const SUMMARY_PROMPT = `You compress a coding session so the work can continue without the full transcript.
 Write a dense summary in the language of the conversation with these sections:
@@ -41,10 +41,7 @@ export interface CompactionHost {
   readonly model: string;
   readonly modelOverrides?: CatalogEntries | undefined;
   readonly hooks: Hooks;
-  readonly log: EventLog;
-  request(sessionId: string, opts?: { model?: string }): ModelRequest;
-  /** Состояние сессии в памяти процесса (Python `session.state`). */
-  sessionState(sessionId: string): Map<string, unknown>;
+  request(session: Session, opts?: { model?: string }): ModelRequest;
 }
 
 /** Грубый размер запроса: символы ÷ 4 плюс фиксированная цена картинки. */
@@ -154,14 +151,14 @@ export class Compactor {
    */
   async *maybeCompact(
     agent: CompactionHost,
-    sessionId: string,
+    session: Session,
     opts: { window?: number; signal?: AbortSignal } = {},
   ): AsyncGenerator<TurnEvent> {
     const window = opts.window ?? lookup(agent.model, agent.modelOverrides).contextWindow;
-    const estimated = estimateTokens(agent.request(sessionId));
+    const estimated = estimateTokens(agent.request(session));
     if (estimated < this.threshold * window) return;
-    const state = agent.sessionState(sessionId);
-    const size = contextEntries(agent.log.records(sessionId)).length;
+    const { state } = session;
+    const size = session.entries().length;
     const backoffAt = state.get("compaction_backoff");
     // отрицательная разница (история сократилась, например /undo) — метка устарела
     if (
@@ -177,29 +174,28 @@ export class Compactor {
       if (fresh && !nearLimit) return;
       state.delete("compaction_blocked");
     }
-    yield* this.run(agent, sessionId, "", true, opts.signal);
+    yield* this.run(agent, session, "", true, opts.signal);
   }
 
   /** Сводка всего до последних `keepTurns` ходов (вручную; backoff не действует). */
   async *compact(
     agent: CompactionHost,
-    sessionId: string,
+    session: Session,
     opts: { instructions?: string; signal?: AbortSignal } = {},
   ): AsyncGenerator<TurnEvent> {
-    yield* this.run(agent, sessionId, opts.instructions ?? "", false, opts.signal);
+    yield* this.run(agent, session, opts.instructions ?? "", false, opts.signal);
   }
 
   private async *run(
     agent: CompactionHost,
-    sessionId: string,
+    session: Session,
     instructions: string,
     automatic: boolean,
     signal: AbortSignal | undefined,
   ): AsyncGenerator<TurnEvent> {
-    const { log } = agent;
-    const state = agent.sessionState(sessionId);
-    const entryCount = () => contextEntries(log.records(sessionId)).length;
-    const entries = contextEntries(log.records(sessionId));
+    const { state } = session;
+    const entryCount = () => session.entries().length;
+    const entries = session.entries();
     const { keys, order } = distinctTurnKeys(entries);
     let old: ContextEntry[] = [];
     if (order.length > this.keepTurns) {
@@ -214,7 +210,7 @@ export class Compactor {
     }
     const outcome = await agent.hooks.run(
       "pre_compact",
-      { session_id: sessionId, messages: old.length },
+      { session_id: session.id, messages: old.length },
       { signal },
     );
     if (signal?.aborted) return; // отмену записывает цикл
@@ -225,7 +221,7 @@ export class Compactor {
       return;
     }
     let previous: string | null = null;
-    for (const r of log.records(sessionId)) {
+    for (const r of session.records()) {
       if (r.type === "compacted") previous = r.payload.summary as string;
     }
     const summarizeModel = this.model || agent.model;
@@ -269,7 +265,7 @@ export class Compactor {
     state.delete("compaction_backoff");
     state.delete("compaction_blocked");
     const removed = old.length;
-    log.append(sessionId, "compacted", {
+    session.append("compacted", {
       summary,
       upto_seq: (old[removed - 1] as ContextEntry).seq,
       removed,

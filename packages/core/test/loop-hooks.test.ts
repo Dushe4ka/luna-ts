@@ -29,15 +29,18 @@ import {
   ok,
   Policy,
   runArgv,
+  Session,
   type UndoJournal,
   Workspace,
 } from "@luna/core";
 import {
   assistantMessage,
   type ImageBlock,
+  type Message,
   messageText,
   type TurnEvent,
   TurnEvent as TurnEventSchema,
+  userMessage,
 } from "@luna/protocol";
 import { z } from "zod";
 import * as projectWrite from "../src/util/projectwrite.ts";
@@ -48,23 +51,29 @@ let dir: string;
 let log: EventLog;
 let ws: Workspace;
 let sid: string;
+let session: Session;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "цикл-хуки-"));
   ws = new Workspace(dir);
   log = new EventLog(":memory:");
   sid = log.create(ws.root);
+  session = Session.open(log, sid);
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-function agent(provider: FakeProvider, extra: Partial<AgentOptions> = {}): Agent {
+/** Агент для теста; `undo` — журнал /undo сессии теста (`session.undoJournal`). */
+function agent(
+  provider: FakeProvider,
+  { undo, ...extra }: Partial<AgentOptions> & { undo?: UndoJournal } = {},
+): Agent {
+  if (undo !== undefined) session = Session.open(log, sid, { undo });
   return new Agent({
     provider,
     model: "m",
     system: "sys",
     tools: builtinTools(),
     workspace: ws,
-    log,
     policy: new Policy({ workspace: ws }),
     ...extra,
   });
@@ -72,7 +81,7 @@ function agent(provider: FakeProvider, extra: Partial<AgentOptions> = {}): Agent
 async function turn(a: Agent, text = "hi", images?: ImageBlock[]): Promise<TurnEvent[]> {
   const out: TurnEvent[] = [];
   const input = images === undefined ? { text } : { text, images };
-  for await (const e of a.run(sid, input)) {
+  for await (const e of a.run(session, input)) {
     TurnEventSchema.parse(e);
     out.push(e);
   }
@@ -503,7 +512,7 @@ describe("hooks and cancellation", () => {
     const events: TurnEvent[] = [];
     const begun = Date.now();
     const running = (async () => {
-      for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+      for await (const e of a.run(session, { text: "go" }, ac.signal)) events.push(e);
     })();
     while (!existsSync(join(dir, "started"))) await Bun.sleep(20);
     ac.abort();
@@ -524,7 +533,7 @@ describe("hooks and cancellation", () => {
     });
     const a = agent(new FakeProvider([FakeProvider.text("done")]), { hooks });
     const events: TurnEvent[] = [];
-    for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+    for await (const e of a.run(session, { text: "go" }, ac.signal)) events.push(e);
     expect(events.at(-1)?.event).toBe("cancelled");
     expect(events.some((e) => e.event === "turn_done")).toBe(false);
     const types = log.records(sid).map((r) => r.type);
@@ -556,7 +565,7 @@ describe("hooks and cancellation", () => {
     });
     const begun = Date.now();
     const events: TurnEvent[] = [];
-    for await (const e of a.run(sid, { text: "go" }, ac.signal)) events.push(e);
+    for await (const e of a.run(session, { text: "go" }, ac.signal)) events.push(e);
     const elapsed = Date.now() - begun;
     expect(elapsed).toBeGreaterThanOrEqual(1_900);
     expect(elapsed).toBeLessThan(5_000);
@@ -744,6 +753,72 @@ describe("model roles in the loop", () => {
     expect(notices(events, "warn")).toContain(
       "text-only may not accept images; set a vision model in [roles] if it fails",
     );
+  });
+
+  // test_side_question_is_not_logged
+  test("a side question is not logged", async () => {
+    const main = new FakeProvider([FakeProvider.text("main answer"), FakeProvider.text("side")]);
+    const a = agent(main, { model: "big" });
+    await turn(a, "main question");
+    const before = log.records(sid).length;
+    const answer = await a.sideQuestion(session, "btw, what is 2+2?");
+    expect(answer.text).toBe("side");
+    expect(answer.notice).toBe("");
+    expect(answer.usage.input).toBe(10);
+    expect(log.records(sid)).toHaveLength(before);
+    const sent = main.requests[1];
+    expect(sent?.tools).toEqual([]);
+    expect(sent?.system).toBe("sys");
+    expect(messageText(sent?.messages.at(-1) as Message)).toBe("btw, what is 2+2?");
+    expect(messageText(sent?.messages.at(-2) as Message)).toBe("main answer");
+  });
+
+  // test_side_question_with_image_uses_the_vision_role
+  test("a side question with an image uses the vision role", async () => {
+    const main = new FakeProvider([FakeProvider.text("main answer")]);
+    const vision = new FakeProvider([FakeProvider.text("a dog")]);
+    const a = agent(main, {
+      model: "text-only",
+      tools: [],
+      roles: new ModelRoles({ vision: { provider: vision, model: "seeing" } }),
+      modelOverrides: OVERRIDES,
+    });
+    await turn(a, "main question");
+    const answer = await a.sideQuestion(session, "btw what is this?", { images: [IMAGE] });
+    expect(answer.text).toBe("a dog");
+    expect(answer.notice).toBe("");
+    const sent = vision.requests[0];
+    expect(sent?.model).toBe("seeing");
+    expect(sent?.messages.at(-1)?.content[1]).toEqual(IMAGE);
+    expect(main.requests.slice(1)).toEqual([]);
+  });
+
+  // test_side_question_images_without_vision_set_a_notice
+  test("side question images without vision set a notice", async () => {
+    const main = new FakeProvider([FakeProvider.text("main answer"), FakeProvider.text("sure")]);
+    const a = agent(main, { model: "text-only", tools: [], modelOverrides: OVERRIDES });
+    await turn(a, "main question");
+    const answer = await a.sideQuestion(session, "what is this?", { images: [IMAGE] });
+    expect(answer.text).toBe("sure");
+    expect(answer.notice).toContain("images");
+  });
+
+  // test_steer_while_waiting_for_approval_arrives_after_the_tool_batch
+  test("a steer while waiting for approval arrives after the tool batch", async () => {
+    const main = new FakeProvider([
+      FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+      FakeProvider.text("ok"),
+    ]);
+    const a = agent(main, { model: "big" });
+    for await (const e of a.run(session, { text: "go" })) {
+      if (e.event !== "approval_needed") continue;
+      session.queue("use -n instead");
+      session.decide("c1", { type: "approve" });
+    }
+    const second = main.requests[1]?.messages ?? [];
+    expect(second.at(-2)?.role).toBe("tool");
+    expect(second.at(-1)).toEqual(userMessage("use -n instead"));
+    expect(second.at(-3)?.content[0]?.type).toBe("tool_call");
   });
 
   test("the turn's cost uses the role model's price", async () => {

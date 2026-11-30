@@ -11,6 +11,7 @@ import {
   ProjectIndex,
   type Provider,
   rejectAll,
+  Session,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
@@ -185,7 +186,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
-      log,
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,
@@ -193,7 +193,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       ),
       // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
       approver: rejectAll,
-      ...(undo ? { undo } : {}),
     });
   } catch (err) {
     log.close();
@@ -228,7 +227,8 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     });
     await beforeTurn(state);
     const input = { text: prepared.text, images: prepared.images };
-    for await (const event of bundle.agent.run(sessionId, input, controller.signal)) {
+    const session = Session.open(log, sessionId, { undo: undo ?? null });
+    for await (const event of bundle.agent.run(session, input, controller.signal)) {
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);

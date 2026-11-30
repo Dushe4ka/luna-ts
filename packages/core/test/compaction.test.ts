@@ -20,6 +20,7 @@ import {
   Policy,
   type Provider,
   ProviderError,
+  Session,
   SUMMARY_PROMPT,
   Workspace,
 } from "@luna/core";
@@ -38,6 +39,7 @@ let dir: string;
 let ws: Workspace;
 let log: EventLog;
 let sid: string;
+let session: Session;
 
 const user = (text: string) => userMessage(text);
 const answer = (text: string) => assistantMessage([{ type: "text", text }]);
@@ -60,6 +62,7 @@ beforeEach(() => {
   ws = new Workspace(dir);
   log = new EventLog(":memory:");
   sid = log.create(ws.root);
+  session = Session.open(log, sid);
   appendTurns(sid, 0, 6);
 });
 afterEach(() => {
@@ -78,7 +81,6 @@ function makeAgent(
     system: "",
     tools: [],
     workspace: ws,
-    log,
     policy: new Policy({ workspace: ws }),
     hooks: opts.hooks,
     modelOverrides: { "tiny-model": { window: opts.window ?? 100_000 }, ...opts.overrides },
@@ -161,7 +163,7 @@ describe("Compactor", () => {
     const summarizer = new FakeProvider([FakeProvider.text("SUMMARY of turns 0-1")]);
     const a = makeAgent(new FakeProvider([]));
     const c = new Compactor({ keepTurns: 4, provider: summarizer, model: "sum-model" });
-    const events = await all(c.compact(a, sid));
+    const events = await all(c.compact(a, session));
     expect(events).toEqual([{ event: "compacted", summary: "SUMMARY of turns 0-1", removed: 4 }]);
     const msgs = texts();
     expect(msgs[0]).toBe("<summary of the earlier conversation>\nSUMMARY of turns 0-1\n</summary>");
@@ -186,9 +188,9 @@ describe("Compactor", () => {
     const summarizer = new FakeProvider([FakeProvider.text("S1"), FakeProvider.text("S2")]);
     const a = makeAgent(new FakeProvider([]));
     const c = new Compactor({ keepTurns: 4, provider: summarizer });
-    await all(c.compact(a, sid));
+    await all(c.compact(a, session));
     c.keepTurns = 1;
-    await all(c.compact(a, sid));
+    await all(c.compact(a, session));
     expect(sentText(summarizer, 1)).toContain("<previous summary>\nS1\n</previous summary>");
     expect(texts()[0]?.split("S2").length).toBe(2);
     expect(texts()[1]?.startsWith("question 5")).toBe(true);
@@ -197,7 +199,7 @@ describe("Compactor", () => {
   // test_nothing_to_compact
   test("nothing to compact", async () => {
     const c = new Compactor({ keepTurns: 10, provider: new FakeProvider([]) });
-    const events = await all(c.compact(makeAgent(new FakeProvider([])), sid));
+    const events = await all(c.compact(makeAgent(new FakeProvider([])), session));
     expect(events).toEqual([{ event: "notice", level: "info", text: "nothing to compact yet" }]);
   });
 
@@ -210,7 +212,7 @@ describe("Compactor", () => {
       return { block: true, message: "not now" };
     });
     const c = new Compactor({ provider: new FakeProvider([]) });
-    const events = await all(c.compact(makeAgent(new FakeProvider([]), { hooks }), sid));
+    const events = await all(c.compact(makeAgent(new FakeProvider([]), { hooks }), session));
     expect(events[0]).toEqual({
       event: "notice",
       level: "info",
@@ -231,7 +233,7 @@ describe("Compactor", () => {
     const summarizer = new FakeProvider([FakeProvider.text("S")]);
     const c = new Compactor({ provider: summarizer });
     const events = await all(
-      c.compact(makeAgent(new FakeProvider([]), { hooks }), sid, { signal: ac.signal }),
+      c.compact(makeAgent(new FakeProvider([]), { hooks }), session, { signal: ac.signal }),
     );
     expect(events).toEqual([]);
     expect(summarizer.requests.length).toBe(0);
@@ -243,7 +245,7 @@ describe("Compactor", () => {
     const before = texts();
     const bad = new FakeProvider([[new ProviderError("boom", "server")]]);
     const events = await all(
-      new Compactor({ provider: bad }).compact(makeAgent(new FakeProvider([])), sid),
+      new Compactor({ provider: bad }).compact(makeAgent(new FakeProvider([])), session),
     );
     expect(isNotice(events[0]) && events[0].level).toBe("warn");
     expect(noticeText(events[0])).toBe("compaction failed: boom");
@@ -254,11 +256,9 @@ describe("Compactor", () => {
     const bad = new FakeProvider([[new Error("kaput")]]);
     const a = makeAgent(new FakeProvider([]), { window: 1000 });
     const c = new Compactor({ keepTurns: 2, provider: bad });
-    const events = await all(c.maybeCompact(a, sid));
+    const events = await all(c.maybeCompact(a, session));
     expect(events).toEqual([{ event: "notice", level: "warn", text: "compaction failed: kaput" }]);
-    expect(a.sessionState(sid).get("compaction_backoff")).toBe(
-      contextEntries(log.records(sid)).length,
-    );
+    expect(session.state.get("compaction_backoff")).toBe(contextEntries(log.records(sid)).length);
   });
 
   // test_compact_counts_distinct_turns_not_user_role_entries
@@ -277,7 +277,7 @@ describe("Compactor", () => {
     const events = await all(
       new Compactor({ keepTurns: 4, provider: summarizer }).compact(
         makeAgent(new FakeProvider([])),
-        s,
+        Session.open(log, s),
       ),
     );
     expect(events).toEqual([{ event: "compacted", summary: "SUMMARY of turns 0-1", removed: 4 }]);
@@ -298,14 +298,14 @@ describe("Compactor", () => {
     const c = new Compactor({ threshold: 0.8, keepTurns: 2, provider: bad });
     const warned = (events: TurnEvent[]) => events.some((e) => isNotice(e) && e.level === "warn");
 
-    expect(warned(await all(c.maybeCompact(a, sid)))).toBe(true);
+    expect(warned(await all(c.maybeCompact(a, session)))).toBe(true);
     expect(bad.requests.length).toBe(1);
-    expect(await all(c.maybeCompact(a, sid))).toEqual([]);
-    expect(await all(c.maybeCompact(a, sid))).toEqual([]);
+    expect(await all(c.maybeCompact(a, session))).toEqual([]);
+    expect(await all(c.maybeCompact(a, session))).toEqual([]);
     expect(bad.requests.length).toBe(1);
 
     appendTurns(sid, 6, 8);
-    const events = await all(c.maybeCompact(a, sid));
+    const events = await all(c.maybeCompact(a, session));
     expect(warned(events)).toBe(true);
     expect(noticeText(events.at(-1))).toBe("compaction failed: boom again");
     expect(bad.requests.length).toBe(2);
@@ -315,7 +315,7 @@ describe("Compactor", () => {
   test("automatic nothing-to-compact is silent", async () => {
     const a = makeAgent(new FakeProvider([]), { window: 1000 });
     const c = new Compactor({ threshold: 0.8, keepTurns: 10, provider: new FakeProvider([]) });
-    for (let i = 0; i < 3; i++) expect(await all(c.maybeCompact(a, sid))).toEqual([]);
+    for (let i = 0; i < 3; i++) expect(await all(c.maybeCompact(a, session))).toEqual([]);
   });
 
   // test_oversized_transcript_is_trimmed
@@ -323,7 +323,7 @@ describe("Compactor", () => {
     const summarizer = new FakeProvider([FakeProvider.text("SUMMARY")]);
     const a = makeAgent(new FakeProvider([]), { overrides: { "tiny-sum": { window: 200 } } });
     const events = await all(
-      new Compactor({ keepTurns: 0, provider: summarizer, model: "tiny-sum" }).compact(a, sid),
+      new Compactor({ keepTurns: 0, provider: summarizer, model: "tiny-sum" }).compact(a, session),
     );
     expect(events[0]?.event).toBe("compacted");
     const sent = sentText(summarizer);
@@ -331,7 +331,7 @@ describe("Compactor", () => {
     expect(sent.length).toBeLessThanOrEqual(560);
   });
 
-  const auto = (c: Compactor, a: Agent) => all(c.maybeCompact(a, sid, { window: 1500 }));
+  const auto = (c: Compactor, a: Agent) => all(c.maybeCompact(a, session, { window: 1500 }));
 
   // test_always_blocking_pre_compact_hook_backs_off
   test("an always-blocking pre_compact hook backs off", async () => {
@@ -352,7 +352,7 @@ describe("Compactor", () => {
     }
     expect(calls.length).toBe(1);
     // ручной /compact не подавляется
-    const manual = await all(c.compact(a, sid));
+    const manual = await all(c.compact(a, session));
     expect(noticeText(manual[0])).toContain("not now");
     expect(calls.length).toBe(2);
     for (let i = 0; i < 30; i++) appendMore();
@@ -370,18 +370,18 @@ describe("Compactor", () => {
     const c = new Compactor({ provider: new FakeProvider([FakeProvider.text("SUMMARY")]) });
     for (let i = 0; i < 40; i++) appendMore();
     expect((await auto(c, a)).length).toBe(1);
-    expect(a.sessionState(sid).has("compaction_blocked")).toBe(true);
+    expect(session.state.has("compaction_blocked")).toBe(true);
     state.block = false;
-    const manual = await all(c.compact(a, sid));
+    const manual = await all(c.compact(a, session));
     expect(manual.some((e) => e.event === "compacted")).toBe(true);
-    expect(a.sessionState(sid).has("compaction_blocked")).toBe(false);
+    expect(session.state.has("compaction_blocked")).toBe(false);
   });
 
   // test_blocked_marker_with_shrunk_history_counts_as_expired
   test("a blocked marker with shrunk history counts as expired", async () => {
     const a = makeAgent(new FakeProvider([]));
     const c = new Compactor({ provider: new FakeProvider([FakeProvider.text("S")]) });
-    a.sessionState(sid).set("compaction_blocked", contextEntries(log.records(sid)).length + 80);
+    session.state.set("compaction_blocked", contextEntries(log.records(sid)).length + 80);
     const events = await auto(c, a);
     expect(events.some((e) => e.event === "compacted")).toBe(true);
   });
@@ -398,7 +398,7 @@ describe("Compactor", () => {
     const c = new Compactor({ provider: new FakeProvider([]) });
     expect((await auto(c, a)).length).toBe(1);
     expect(await auto(c, a)).toEqual([]);
-    const tight = await all(c.maybeCompact(a, sid, { window: 1100 }));
+    const tight = await all(c.maybeCompact(a, session, { window: 1100 }));
     expect(calls).toBe(2);
     expect(tight.length).toBeGreaterThan(0);
   });
@@ -455,7 +455,7 @@ describe("compaction in the loop", () => {
       { window: 1000 },
       { compactor: new Compactor({ threshold: 0.8, keepTurns: 2 }) },
     );
-    const events = await all(a.run(sid, { text: "next" }));
+    const events = await all(a.run(session, { text: "next" }));
     expect(events.some((e) => e.event === "compacted")).toBe(true);
     expect(events.at(-1)?.event).toBe("turn_done");
     expect(sentText(main, 1)).toContain("SUMMARY");
@@ -470,7 +470,7 @@ describe("compaction in the loop", () => {
       { compactor: new Compactor({ threshold: 0, keepTurns: 0, provider: blocking }) },
     );
     const ac = new AbortController();
-    const done = all(a.run(sid, { text: "go" }, ac.signal));
+    const done = all(a.run(session, { text: "go" }, ac.signal));
     await blocking.started.promise;
     ac.abort();
     const events = await done;
@@ -491,13 +491,12 @@ describe("compaction in the loop", () => {
       system: "",
       tools: [],
       workspace: ws,
-      log,
       roles: new ModelRoles({ plan: "thinker" }),
       policy: new Policy({ workspace: ws, planMode: true }),
       modelOverrides: { big: { window: 100_000 }, thinker: { window: 1000 } },
       compactor: new Compactor({ threshold: 0.8, keepTurns: 1, provider: summarizer }),
     });
-    const events = await all(a.run(sid, { text: "next" }));
+    const events = await all(a.run(session, { text: "next" }));
     expect(events.some((e) => e.event === "compacted")).toBe(true);
   });
 });
