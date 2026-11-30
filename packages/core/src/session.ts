@@ -17,6 +17,7 @@ import { pyJsonDumps, pyRepr, pySlice, splitlines, strip } from "./policy/pystr.
 import { buildContext, type ContextEntry, contextEntries, scanRecords } from "./store/context.ts";
 import type { EventLog, EventRecord, RecordType } from "./store/eventlog.ts";
 import type { UndoJournal, UndoResult } from "./undo.ts";
+import { BEGIN_TURN, END_TURN, WITHDRAW } from "./util/turnctl.ts";
 
 /** Python `title[:80]`: длина заголовка из первой строки запроса. */
 const TITLE_CHARS = 80;
@@ -249,8 +250,8 @@ export class Session {
     pending.resolve(parsed);
   }
 
-  /** Снять ожидание `callId` (ход отменён во время подтверждения). */
-  withdraw(callId: string): void {
+  /** Снять ожидание `callId` (ход отменён во время подтверждения). @internal */
+  [WITHDRAW](callId: string): void {
     const pending = this.decisions.get(callId);
     if (pending === undefined) return;
     this.decisions.delete(callId);
@@ -287,15 +288,15 @@ export class Session {
     return this.cancel !== null;
   }
 
-  /** Начало хода (для `Agent.run`): сигнал отмены хода; второй ход — `LunaError`. */
-  beginTurn(): AbortSignal {
+  /** Начало хода (только `Agent.run`): сигнал отмены хода; второй ход — `LunaError`. @internal */
+  [BEGIN_TURN](): AbortSignal {
     if (this.cancel !== null) throw new LunaError("a turn is already running in this session");
     this.cancel = new AbortController();
     return this.cancel.signal;
   }
 
-  /** Конец хода (для `Agent.run`): ожидающие подтверждения снимаются. */
-  endTurn(): void {
+  /** Конец хода (только `Agent.run`): ожидающие подтверждения снимаются. @internal */
+  [END_TURN](): void {
     this.cancel = null;
     const pending = [...this.decisions.values()];
     this.decisions.clear();

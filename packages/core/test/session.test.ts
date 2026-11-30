@@ -22,6 +22,7 @@ import {
   UndoJournal,
 } from "@luna/core";
 import { assistantMessage, messageText, type Usage, userMessage } from "@luna/protocol";
+import { BEGIN_TURN, END_TURN } from "../src/util/turnctl.ts";
 
 const HAS_GIT = Bun.which("git") !== null;
 const gitTest = test.skipIf(!HAS_GIT);
@@ -394,13 +395,15 @@ describe("Session", () => {
   test("turn flags", async () => {
     const s = Session.create(log, tmp);
     expect(s.cancelTurn()).toBe(false);
-    const cancel = s.beginTurn();
-    expect(() => s.beginTurn()).toThrow(LunaError);
+    // управление ходом — не публичный API: сервер не может закончить живой ход
+    for (const name of ["beginTurn", "endTurn", "withdraw"]) expect(name in s).toBe(false);
+    const cancel = s[BEGIN_TURN]();
+    expect(() => s[BEGIN_TURN]()).toThrow(LunaError);
     const fut = s.expectDecision("c1");
     expect(s.busy).toBe(true);
     expect(s.cancelTurn()).toBe(true);
     expect(cancel.aborted).toBe(true);
-    s.endTurn();
+    s[END_TURN]();
     expect(s.busy).toBe(false);
     // конец хода снимает ожидающие подтверждения
     expect(s.pendingApprovals()).toEqual([]);
@@ -432,7 +435,7 @@ describe("Session", () => {
     const md = s.export("md");
     expect(md).toContain('## Luna\n\n→ ls({"path": "дир"})');
     // незавершённый вызов закрыт синтетическим результатом
-    expect(md).toContain("## ls (error)\n\ncancelled by the user");
+    expect(md).toContain("## ls (error)\n\ncancelled: the call did not finish");
   });
 
   test("todos are the latest plan", () => {

@@ -5,6 +5,7 @@ import {
   addUsage,
   emptyUsage,
   type ImageBlock,
+  type Message,
   messageText,
   type ToolCallBlock,
   type ToolResultBlock,
@@ -46,6 +47,7 @@ import {
 import { Channel } from "./util/channel.ts";
 import { PathLocks } from "./util/pathlocks.ts";
 import { writeProjectFileAsync } from "./util/projectwrite.ts";
+import { BEGIN_TURN, END_TURN, WITHDRAW } from "./util/turnctl.ts";
 import type { Workspace } from "./workspace.ts";
 
 /**
@@ -74,6 +76,9 @@ export interface AgentOptions {
   /**
    * Кто отвечает на `ask`. Нет — решение приходит через `session.decide` (событие
    * `approval_needed` уходит в поток); `luna run` и тесты передают `rejectAll`/`approveAll`.
+   * На пути через `session.decide` генератор хода ждёт решения внутри себя, и
+   * `gen.return()` это ожидание не прерывает (вызов `return` встанет в очередь за ним):
+   * отменять такой ход нужно через `session.cancelTurn()` (или сигнал `run`).
    */
   approver?: Approver;
   maxSteps?: number;
@@ -272,7 +277,7 @@ export class Agent implements CompactionHost {
    */
   async *run(session: Session, input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
     // второй ход в занятой сессии — `LunaError` до любой записи
-    const cancel = session.beginTurn();
+    const cancel = session[BEGIN_TURN]();
     const ac = new AbortController();
     const onCancel = () => ac.abort();
     const onCaller = () => ac.abort(signal?.reason);
@@ -298,7 +303,7 @@ export class Agent implements CompactionHost {
         }
         await this.endJournal(session, st); // закрытый генератор: заметку уже некому показать
       } finally {
-        session.endTurn();
+        session[END_TURN]();
       }
     }
   }
@@ -353,8 +358,11 @@ export class Agent implements CompactionHost {
         ? `${model} may not accept images; set a vision model in [roles] if it fails`
         : "";
     const request: ModelRequest = {
-      ...this.request(session, { model, ...(opts.signal ? { signal: opts.signal } : {}) }),
-      messages: [...session.messages(), userMessage(text, images)],
+      ...this.request(session, {
+        model,
+        messages: [...session.messages(), userMessage(text, images)],
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      }),
       tools: [],
     };
     const acc = new StreamAccumulator(provider.name);
@@ -530,12 +538,15 @@ export class Agent implements CompactionHost {
   }
 
   /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
-  request(session: Session, opts: { model?: string; signal?: AbortSignal } = {}): ModelRequest {
+  request(
+    session: Session,
+    opts: { model?: string; messages?: Message[]; signal?: AbortSignal } = {},
+  ): ModelRequest {
     const { maxTokens, temperature, reasoning } = this.opts;
     return {
       model: opts.model || this.opts.model,
       system: this.systemPrompt(session),
-      messages: session.messages(),
+      messages: opts.messages ?? session.messages(),
       tools: [...this.tools.values()].map((t) => t.spec),
       maxTokens,
       temperature,
@@ -715,7 +726,7 @@ export class Agent implements CompactionHost {
         signal,
       );
     } finally {
-      if (expected !== null) session.withdraw(call.id);
+      if (expected !== null) session[WITHDRAW](call.id);
     }
     if (answer === null) return { kind: "stop" };
     if ("failed" in answer) {

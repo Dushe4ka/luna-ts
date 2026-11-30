@@ -9,7 +9,10 @@ import {
 import type { EventRecord } from "./eventlog.ts";
 
 const MESSAGE_TYPES: ReadonlySet<string> = new Set(["user", "assistant", "tool_results"]);
+/** Результат вызова, прерванного отменой хода (Python `_fill_cancelled`). */
 export const CANCELLED_RESULT_TEXT = "cancelled by the user";
+/** Результат вызова без записи результата в журнале (Python `patch_dangling`). */
+export const DANGLING_RESULT_TEXT = "cancelled: the call did not finish";
 
 /** Видимое сообщение журнала с его позицией и ходом (Python `Entry`). */
 export interface ContextEntry {
@@ -93,7 +96,9 @@ export function patchDangling(messages: readonly Message[]): Message[] {
         ? next.content.flatMap((b) => (b.type === "tool_result" ? [b.call_id] : []))
         : [],
     );
-    const missing = calls.filter((c) => !answered.has(c.id)).map(cancelledResult);
+    const missing = calls
+      .filter((c) => !answered.has(c.id))
+      .map((c) => cancelledResult(c, DANGLING_RESULT_TEXT));
     if (missing.length === 0) continue;
     if (next?.role === "tool") {
       out.push({ ...next, content: [...next.content, ...missing] });
@@ -105,11 +110,15 @@ export function patchDangling(messages: readonly Message[]): Message[] {
   return out;
 }
 
-export function cancelledResult(call: ToolCallBlock): ToolResultBlock {
+/** Результат-ошибка для вызова, который не дошёл до конца. */
+export function cancelledResult(
+  call: ToolCallBlock,
+  text: string = CANCELLED_RESULT_TEXT,
+): ToolResultBlock {
   return {
     type: "tool_result",
     call_id: call.id,
-    content: [{ type: "text", text: CANCELLED_RESULT_TEXT }],
+    content: [{ type: "text", text }],
     is_error: true,
     name: call.name,
   };

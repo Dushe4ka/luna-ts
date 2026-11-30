@@ -80,7 +80,12 @@ describe("context", () => {
       userMessage("next"),
     ]);
     expect(out.map((m) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
-    expect(out[2]?.content[0]).toMatchObject({ call_id: "c1", is_error: true });
+    // текст — как Python `patch_dangling`
+    expect(out[2]?.content[0]).toMatchObject({
+      call_id: "c1",
+      is_error: true,
+      content: [{ type: "text", text: "cancelled: the call did not finish" }],
+    });
   });
 
   test("patchDangling completes a partial tool message", () => {

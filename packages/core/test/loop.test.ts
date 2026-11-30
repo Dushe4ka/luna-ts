@@ -46,6 +46,7 @@ import {
   TurnEvent as TurnEventSchema,
 } from "@luna/protocol";
 import { z } from "zod";
+import { BEGIN_TURN, END_TURN } from "../src/util/turnctl.ts";
 
 let dir: string;
 let log: EventLog;
@@ -411,12 +412,12 @@ describe("Agent.run: session", () => {
   });
 
   test("a busy session rejects a second turn", async () => {
-    session.beginTurn();
+    session[BEGIN_TURN]();
     const a = agent(new FakeProvider([FakeProvider.text("x")]));
     await expect(turn(a, "hi")).rejects.toThrow(LunaError);
     expect(log.records(sid)).toEqual([]);
     expect(session.busy).toBe(true); // чужой ход не сбит
-    session.endTurn();
+    session[END_TURN]();
     expect((await turn(a, "hi")).at(-1)?.event).toBe("turn_done");
   });
 
@@ -453,7 +454,7 @@ describe("Agent.run: session", () => {
     expect(session.busy).toBe(false);
   });
 
-  test("tool state and compaction state live in session.state", async () => {
+  test("tool state lives in session.state, not in the agent", async () => {
     const fake = new FakeProvider([
       FakeProvider.call("read_file", { file_path: "a.txt" }, "c1"),
       FakeProvider.text("ok"),
