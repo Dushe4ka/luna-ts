@@ -81,6 +81,36 @@ function untilCancelled<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
 }
 
 /** Python `OrderedDict` законченных id: отметить `id`, вернуть вытесненные (старые первыми). */
+/**
+ * Последние `limit` событий (Python `deque(maxlen=limit)`). Вытеснение — сдвиг начала,
+ * массив уплотняется раз в `limit` вытеснений: амортизированно O(1) на событие.
+ */
+class EventBuffer {
+  private items: IndexedEvent[] = [];
+  private head = 0;
+
+  constructor(private readonly limit: number) {}
+
+  push(event: IndexedEvent): void {
+    this.items.push(event);
+    if (this.items.length - this.head > this.limit) this.head++;
+    if (this.head >= this.limit) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  /** События с `index > after`, старые первыми. */
+  after(after: number): IndexedEvent[] {
+    const out: IndexedEvent[] = [];
+    for (let k = this.head; k < this.items.length; k++) {
+      const e = this.items[k] as IndexedEvent;
+      if (e.index > after) out.push(e);
+    }
+    return out;
+  }
+}
+
 function markDone(done: Map<string, null>, id: string): string[] {
   done.delete(id);
   done.set(id, null);
@@ -111,6 +141,11 @@ export interface TaskInfo {
 }
 
 /** Работа задачи; `signal` отменяется `cancel` / `shutdown`. */
+/**
+ * Работа задачи; `signal` отменяется `cancel` / `shutdown`. Работа обязана его соблюдать:
+ * отменённая задача сразу освобождает слот, и работа, которая игнорирует сигнал, продолжает
+ * идти сверх `maxParallel` (её результат отбрасывается).
+ */
 export type TaskFactory = (signal: AbortSignal) => Promise<unknown>;
 
 interface LiveTask {
@@ -148,7 +183,11 @@ export class BackgroundTasks {
     this.semaphore = new Semaphore(maxParallel);
   }
 
-  /** Запустить `factory()` в фоне; возвращает handle задачи. */
+  /**
+   * Запустить `factory(signal)` в фоне; возвращает handle задачи. `factory` должна соблюдать
+   * `signal`: после отмены слот уже свободен, и проигнорировавшая сигнал работа превысит
+   * `maxParallel`.
+   */
   start(label: string, factory: TaskFactory, opts: { session: Session }): string {
     const { session } = opts;
     const handle = `bg-${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
@@ -331,7 +370,7 @@ export class AgentManager {
   private readonly runs = new Map<string, RunInfo>();
   /** Только живые запуски. */
   private readonly live = new Map<string, LiveRun>();
-  private readonly buffers = new Map<string, IndexedEvent[]>();
+  private readonly buffers = new Map<string, EventBuffer>();
   /** Монотонно в сессии, через все её запуски. */
   private readonly nextIndex = new Map<string, number>();
   private readonly listeners = new Map<string, RunListener[]>();
@@ -361,7 +400,7 @@ export class AgentManager {
       origin: opts.origin ?? "message",
     };
     this.runs.set(session.id, info);
-    this.buffers.set(session.id, []);
+    this.buffers.set(session.id, new EventBuffer(this.limit));
     if (!this.nextIndex.has(session.id)) this.nextIndex.set(session.id, 0);
     this.done.delete(session.id);
     const cancel = new AbortController();
@@ -372,12 +411,11 @@ export class AgentManager {
   }
 
   private publish(sessionId: string, wire: TurnEvent): void {
-    const events = this.buffers.get(sessionId) as IndexedEvent[];
+    const events = this.buffers.get(sessionId) as EventBuffer;
     const index = this.nextIndex.get(sessionId) as number;
     this.nextIndex.set(sessionId, index + 1);
     const event = { ...wire, index };
     events.push(event);
-    if (events.length > this.limit) events.shift(); // Python `deque(maxlen=buffer)`
     for (const fn of [...(this.listeners.get(sessionId) ?? [])]) {
       try {
         fn(event);
@@ -496,7 +534,7 @@ export class AgentManager {
 
   /** События хода из буфера с `index > after` (по умолчанию все). */
   events(sessionId: string, after = -1): IndexedEvent[] {
-    return (this.buffers.get(sessionId) ?? []).filter((e) => e.index > after);
+    return this.buffers.get(sessionId)?.after(after) ?? [];
   }
 
   /** Следит ли за запуском хоть один клиент. */

@@ -318,8 +318,88 @@ describe("AgentManager", () => {
     manager.start(a, session, "second");
     await manager.wait(session.id);
     const second = manager.events(session.id);
-    expect(second[0]?.index).toBeGreaterThan(last);
+    expect(second[0]?.index).toBe(last + 1);
     expect(manager.events(session.id, last).at(-1)?.event).toBe("turn_done");
+  });
+
+  test("the buffer keeps exactly the last `buffer` events, in linear time", async () => {
+    const total = 20_000;
+    const chatty = defineTool({
+      name: "chatty",
+      description: "Emit many notices.",
+      params: z.object({}),
+      run: async (_args, ctx) => {
+        for (let k = 0; k < total; k++) ctx.emit({ event: "notice", level: "dim", text: `n${k}` });
+        return ok("done");
+      },
+    });
+    const session = newSession();
+    const manager = new AgentManager({ buffer: 5000 });
+    const t0 = performance.now();
+    manager.start(
+      agent(new FakeProvider([FakeProvider.call("chatty", {}), FakeProvider.text("end")]), [
+        chatty,
+      ]),
+      session,
+      "go",
+    );
+    expect((await manager.wait(session.id)).status).toBe("done");
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    const events = manager.events(session.id);
+    expect(events).toHaveLength(5000);
+    const lastIndex = events.at(-1)?.index as number;
+    expect(lastIndex).toBeGreaterThan(total);
+    expect(events.map((e) => e.index)).toEqual(events.map((_, k) => lastIndex - 4999 + k));
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(manager.events(session.id, lastIndex - 2).map((e) => e.index)).toEqual([
+      lastIndex - 1,
+      lastIndex,
+    ]);
+    expect(manager.events(session.id, lastIndex)).toEqual([]);
+    expect(manager.events(session.id).map((e) => e.index)).toEqual(events.map((e) => e.index));
+  });
+
+  test("a hard cancel releases the maxParallel slot", async () => {
+    const manager = new AgentManager({ maxParallel: 1 });
+    const quick = (text: string) => agent(new FakeProvider([FakeProvider.text(text)]));
+    const gate = Promise.withResolvers<void>();
+    const holder = newSession();
+    manager.start(
+      agent(new FakeProvider([FakeProvider.call("wait_gate", {}), FakeProvider.text("x")]), [
+        gateTool(gate.promise),
+      ]),
+      holder,
+      "hold",
+    );
+    await until(() => manager.get(holder.id)?.status === "running");
+    // отмена, пока запуск ждёт слот
+    const queued = newSession();
+    manager.start(quick("never"), queued, "go");
+    expect(manager.get(queued.id)?.status).toBe("queued");
+    expect(manager.cancel(queued.id)).toBe(true);
+    expect((await manager.wait(queued.id)).status).toBe("cancelled");
+    gate.resolve();
+    expect((await manager.wait(holder.id)).status).toBe("done");
+    const next = newSession();
+    manager.start(quick("next"), next, "go");
+    expect((await manager.wait(next.id)).status).toBe("done");
+
+    // shutdown посреди хода, который держит слот
+    const stuck = Promise.withResolvers<void>();
+    const running = newSession();
+    manager.start(
+      agent(new FakeProvider([FakeProvider.call("wait_gate", {}), FakeProvider.text("x")]), [
+        gateTool(stuck.promise),
+      ]),
+      running,
+      "hold",
+    );
+    await until(() => manager.events(running.id).some((e) => e.event === "tool_started"));
+    await manager.shutdown();
+    expect(manager.get(running.id)?.status).toBe("cancelled");
+    const after = newSession();
+    manager.start(quick("after"), after, "go");
+    expect((await manager.wait(after.id)).status).toBe("done");
   });
 
   test("swallowed callback errors are logged", async () => {
