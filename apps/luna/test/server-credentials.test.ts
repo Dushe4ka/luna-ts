@@ -177,4 +177,29 @@ describe("POST /credentials", () => {
     expect(JSON.parse(text)).toEqual({ error: "cannot_store" });
     expect(text).not.toContain(SECRET);
   });
+  test("an unreadable project config falls back to the built-in providers", async () => {
+    mkdirSync(join(wd, ".luna.toml")); // EISDIR: loadConfig оборачивает в LunaConfigError
+    const { s } = start();
+    const resp = await set(s);
+    expect(resp.status).toBe(200);
+    expect(getApiKey("anthropic", env)).toBe(SECRET);
+  });
+
+  test("an unhandled error logs only its name", async () => {
+    const error = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { app, s } = start();
+      app.get("/boom", () => {
+        throw new Error(`boom ${SECRET}`);
+      });
+      const resp = await s.fetch("/boom");
+      expect(resp.status).toBe(500);
+      expect(await resp.json()).toEqual({ error: "internal_error" });
+      const printed = error.mock.calls.flat().map(String).join("\n");
+      expect(printed).toContain("Error");
+      expect(printed).not.toContain(SECRET);
+    } finally {
+      error.mockRestore();
+    }
+  });
 });

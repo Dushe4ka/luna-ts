@@ -99,8 +99,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {
-    // только код: сообщение исключения могло бы процитировать тело запроса
-    console.error(`luna server: unhandled error on ${c.req.method} ${c.req.path}:`, err);
+    // Только имя ошибки: сообщение или стек могли бы процитировать тело запроса (ключ из
+    // `POST /credentials`), а ключ не должен попасть в лог ни при какой регрессии.
+    console.error(`luna server: unhandled ${err.name} on ${c.req.method} ${c.req.path}`);
     return c.json({ error: "internal_error" }, 500);
   });
   return Object.assign(app, { state });

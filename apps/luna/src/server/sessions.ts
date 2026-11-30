@@ -74,9 +74,18 @@ export function relativeTime(updated: number, now: number = nowSeconds()): strin
   }
 }
 
-/** Идёт ли `sessionId`, удаляется ли он или есть ли у него живые фоновые задачи. */
+/**
+ * Идёт ли `sessionId`, удаляется или создаётся ли его runtime, есть ли у него живые фоновые
+ * задачи.
+ */
 function busy(registry: RuntimeRegistry, sessionId: string): boolean {
-  if (registry.running(sessionId) || registry.deleting.has(sessionId)) return true;
+  if (
+    registry.running(sessionId) ||
+    registry.deleting.has(sessionId) ||
+    registry.isLoading(sessionId)
+  ) {
+    return true;
+  }
   const runtime = registry.peek(sessionId);
   return runtime !== null && (runtime.lock.locked || runtime.hasLiveTasks);
 }

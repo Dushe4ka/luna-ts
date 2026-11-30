@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FakeProvider, Session, toAbsPath } from "@luna/core";
+import { FakeProvider, Session, toAbsPath, UndoJournal } from "@luna/core";
 import { relativeTime, sessionGroup } from "../src/server/sessions.ts";
 import { dbPath } from "../src/store.ts";
 import {
@@ -201,5 +201,25 @@ describe("/sessions", () => {
     const { s } = start();
     const resp = await s.fetch("/sessions/nope", { method: "DELETE" });
     expect(await resp.json()).toEqual({ deleted: false });
+  });
+  test("a session whose runtime is still loading cannot be deleted", async () => {
+    const gate = Promise.withResolvers<void>();
+    const real = UndoJournal.open.bind(UndoJournal);
+    const open = spyOn(UndoJournal, "open").mockImplementation(async (...args) => {
+      await gate.promise;
+      return real(...args);
+    });
+    try {
+      const { app, s } = start();
+      const pending = app.state.runtimes.get("t1", wd);
+      const resp = await s.fetch("/sessions/t1", { method: "DELETE" });
+      expect(resp.status).toBe(409);
+      expect(await resp.json()).toEqual({ error: "session_busy" });
+      gate.resolve();
+      expect((await pending).id).toBe("t1");
+      expect(app.state.log.info("t1")).not.toBeNull();
+    } finally {
+      open.mockRestore();
+    }
   });
 });

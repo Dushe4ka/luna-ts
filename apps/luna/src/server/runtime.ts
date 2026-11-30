@@ -10,6 +10,7 @@
 import { statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  type AbsPath,
   type AgentManager,
   BackgroundTasks,
   type EventLog,
@@ -283,6 +284,11 @@ export class SessionRuntime {
     this.pending.delete(callId);
   }
 
+  /** Собирается ли сейчас бандл агента (сборка или пересборка идёт). */
+  get building(): boolean {
+    return this.bundleLock.locked;
+  }
+
   /** Идёт ли `task(background=true)` этой сессии. */
   get hasLiveTasks(): boolean {
     return this.background.list().some((t) => t.status === "queued" || t.status === "running");
@@ -378,6 +384,11 @@ export class RuntimeRegistry {
     return this.items.get(sessionId) ?? null;
   }
 
+  /** Создаётся ли runtime `sessionId` прямо сейчас (удалять такую сессию нельзя). */
+  isLoading(sessionId: string): boolean {
+    return this.loading.has(sessionId);
+  }
+
   /** Загруженные runtime'ы. */
   all(): SessionRuntime[] {
     return [...this.items.values()];
@@ -395,6 +406,8 @@ export class RuntimeRegistry {
       this.running(runtime.id) ||
       this.finishing.has(runtime.id) ||
       runtime.lock.locked ||
+      // идущая сборка: запрос ждёт этот бандл, его песочницу закрывать нельзя
+      runtime.building ||
       runtime.hasLiveTasks ||
       runtime.session.pendingApprovals().length > 0
     );
@@ -432,7 +445,7 @@ export class RuntimeRegistry {
     }
   }
 
-  private async load(sessionId: string, resolved: ReturnType<typeof toAbsPath>) {
+  private async load(sessionId: string, resolved: AbsPath) {
     const state = this.store.load(sessionId, resolved);
     let undo: UndoJournal | null = null;
     let undoOff: string | null = null;
@@ -442,6 +455,10 @@ export class RuntimeRegistry {
       // fail closed: без журнала, но сессия работает (как `luna run`)
       undoOff = err instanceof Error ? err.message : String(err);
       if (!(err instanceof UndoDisabled)) console.warn(`undo journal for ${sessionId}: ${undoOff}`);
+    }
+    // пока открывался журнал, сессию могли удалить
+    if (this.deleting.has(sessionId) || this.log.info(sessionId) === null) {
+      throw new SessionDeleting(sessionId);
     }
     const runtime = new SessionRuntime(state, Session.open(this.log, sessionId, { undo }), {
       store: this.store,
@@ -457,8 +474,7 @@ export class RuntimeRegistry {
     for (const [key, candidate] of [...this.items]) {
       if (this.items.size <= this.capacity) break;
       if (key !== sessionId && this.evictable(candidate)) {
-        this.items.delete(key);
-        await candidate.aclose();
+        if (this.items.delete(key)) await candidate.aclose();
       }
     }
     return runtime;

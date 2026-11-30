@@ -1,14 +1,21 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { AgentManager, EventLog } from "@luna/core";
+import {
+  AgentManager,
+  EventLog,
+  FakeProvider,
+  type ModelEvent,
+  type Provider,
+  UndoJournal,
+} from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
-// Внутреннее управление ходом (как `_begin_turn` в Python-тесте): только для теста.
-import { BEGIN_TURN, END_TURN } from "../../../packages/core/src/util/turnctl.ts";
 import type { AgentBundle } from "../src/agent.ts";
 import {
+  makeSessionBuild,
   RuntimeRegistry,
   type SessionBuild,
+  SessionDeleting,
   type SessionRuntime,
   WorkdirMismatch,
 } from "../src/server/runtime.ts";
@@ -61,6 +68,22 @@ const registry = (opts: { built?: Built; capacity?: number; build?: SessionBuild
   registries.push(reg);
   return reg;
 };
+
+/** Провайдер, чей первый запрос ждёт `release()`: ход «идёт», пока его не отпустят. */
+function gateProvider() {
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const inner = new FakeProvider([FakeProvider.text("ok")]);
+  const provider: Provider = {
+    name: "gate",
+    async *stream(request): AsyncGenerator<ModelEvent> {
+      entered.resolve();
+      await gate.promise;
+      yield* inner.stream(request);
+    },
+  };
+  return { provider, entered: entered.promise, release: () => gate.resolve() };
+}
 
 const stored = (id: string) => {
   const store = new SessionStateStore(env);
@@ -164,15 +187,38 @@ describe("RuntimeRegistry / SessionRuntime", () => {
   });
 
   test("a running session is never evicted", async () => {
-    const reg = registry({ capacity: 1 });
+    const gate = gateProvider();
+    const reg = registry({
+      capacity: 1,
+      build: makeSessionBuild({ env, providerFactory: () => gate.provider }),
+    });
     const running = await reg.get("t1", wd);
-    running.session[BEGIN_TURN]();
+    reg.manager.start((await running.bundle()).agent, running.session, "hi");
+    await gate.entered; // ход идёт и ждёт модель
     try {
+      expect(running.session.busy).toBe(true);
       await reg.get("t2", wd);
       expect(await reg.get("t1", wd)).toBe(running);
     } finally {
-      running.session[END_TURN]();
+      gate.release();
+      await reg.manager.wait("t1");
     }
+  });
+
+  test("a runtime whose bundle is being built is never evicted", async () => {
+    const gate = Promise.withResolvers<void>();
+    const build: SessionBuild = async (runtime) => {
+      if (runtime.id === "t1") await gate.promise;
+      return fake();
+    };
+    const reg = registry({ capacity: 1, build });
+    const first = await reg.get("t1", wd);
+    const pending = first.bundle(); // запрос ждёт сборку
+    await reg.get("t2", wd);
+    expect(reg.peek("t1")).toBe(first);
+    gate.resolve();
+    const bundle = (await pending) as unknown as FakeBundle;
+    expect(bundle.closed).toBe(false);
   });
 
   test("a session with a mutating command in flight is never evicted", async () => {
@@ -255,5 +301,33 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     expect(reg.peek("t1")).toBeNull();
     rt.session.notify({ event: "notice", level: "info", text: "late" });
     expect(seen).toEqual([]);
+  });
+  test("a session deleted while its runtime loads is refused, not half-loaded", async () => {
+    const gate = Promise.withResolvers<void>();
+    const real = UndoJournal.open.bind(UndoJournal);
+    const open = spyOn(UndoJournal, "open").mockImplementation(async (...args) => {
+      await gate.promise;
+      return real(...args);
+    });
+    try {
+      const reg = registry();
+      const pending = reg.get("t1", wd);
+      expect(reg.isLoading("t1")).toBe(true);
+      reg.log.delete("t1"); // удаление прошло, пока открывался журнал
+      gate.resolve();
+      await expect(pending).rejects.toBeInstanceOf(SessionDeleting);
+      expect(reg.peek("t1")).toBeNull();
+      expect(reg.isLoading("t1")).toBe(false);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  test("a project config that cannot be read falls back to defaults", async () => {
+    mkdirSync(join(wd, ".luna.toml")); // EISDIR
+    const rt = await registry().get("t1", wd);
+    const cfg = rt.config();
+    expect(cfg.provider).toBe("anthropic");
+    expect(cfg.workdir).toBe(wd);
   });
 });
