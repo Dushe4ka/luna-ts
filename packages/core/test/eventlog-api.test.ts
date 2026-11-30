@@ -32,6 +32,13 @@ function fileLog(name = "s.db"): { log: EventLog; path: string } {
   logs.push(log);
   return { log, path };
 }
+function setTimes(path: string, times: Record<string, [number, number]>): void {
+  const raw = new Database(path);
+  for (const [id, [created, updated]] of Object.entries(times)) {
+    raw.run("UPDATE sessions SET created = ?, updated = ? WHERE id = ?", [created, updated, id]);
+  }
+  raw.close();
+}
 const turn = (log: EventLog, id: string, turnId: string) => {
   log.append(id, "turn_started", { turn_id: turnId });
   log.append(id, "user", { message: userMessage(turnId) });
@@ -62,6 +69,15 @@ describe("EventLog API (port of test_session.py)", () => {
       meta: { kind: "fork" },
     });
     expect(log.fork(id, null, {})).not.toBe(child);
+  });
+
+  test("fork honours an overridden workdir and title", () => {
+    const { log } = fileLog();
+    const id = log.create(wd, { title: "w" });
+    turn(log, id, "a");
+    const other = toAbsPath(join(tmpdir(), "fork-wd"));
+    const child = log.fork(id, null, { workdir: other, title: "renamed" });
+    expect(log.info(child)).toMatchObject({ workdir: other, title: "renamed", parentId: id });
   });
 
   test("fork of a missing session throws and leaves no rows", () => {
@@ -163,19 +179,21 @@ describe("EventLog API (port of test_session.py)", () => {
     const raw = new Database(path);
     raw.run("UPDATE sessions SET updated = 0 WHERE id = ?", [old]);
     raw.close();
-    expect(log.prune(30)).toBe(1);
+    expect(log.prune(30, toAbsPath(join(tmpdir(), "elsewhere")))).toBe(0);
+    expect(log.info(old)).not.toBeNull();
+    expect(log.prune(30, wd)).toBe(1);
     expect(log.info(old)).toBeNull();
     expect(log.info(fresh)).not.toBeNull();
-    expect(log.prune(30, toAbsPath(join(tmpdir(), "elsewhere")))).toBe(0);
+    expect(log.prune(30)).toBe(0);
   });
 
-  test("children are ordered by creation", async () => {
-    const { log } = fileLog();
+  test("children are ordered by creation", () => {
+    const { log, path } = fileLog();
     const root = log.create(wd);
-    const a = log.create(wd, { parentId: root });
-    await Bun.sleep(3);
     const b = log.create(wd, { parentId: root });
+    const a = log.create(wd, { parentId: root });
     log.create(wd);
+    setTimes(path, { [a]: [1, 1], [b]: [2, 2] });
     expect(log.children(root).map((i) => i.id)).toEqual([a, b]);
   });
 
@@ -192,14 +210,13 @@ describe("EventLog API (port of test_session.py)", () => {
     expect(log.info("missing")).toBeNull();
   });
 
-  test("list filters by workdir, orders by updated and honours the limit", async () => {
-    const { log } = fileLog();
+  test("list filters by workdir, orders by updated and honours the limit", () => {
+    const { log, path } = fileLog();
     const other = toAbsPath(join(tmpdir(), "other-wd"));
     const a = log.create(wd);
-    await Bun.sleep(3);
     const b = log.create(wd);
-    await Bun.sleep(3);
     const c = log.create(other);
+    setTimes(path, { [a]: [1, 1], [b]: [2, 2], [c]: [3, 3] });
     expect(log.list(wd).map((i) => i.id)).toEqual([b, a]);
     expect(log.list().map((i) => i.id)).toEqual([c, b, a]);
     expect(log.list(undefined, 2).length).toBe(2);
@@ -259,6 +276,12 @@ describe("store helpers (port of tests/test_store.py)", () => {
     expect(makeTitle("  hello   world\n")).toBe("hello world");
     expect(makeTitle("x".repeat(100))).toBe(`${"x".repeat(72)}…`);
     expect(makeTitle("x".repeat(72))).toBe("x".repeat(72));
+    // значения сняты с реального Python
+    expect(makeTitle(`${"x".repeat(71)}😀😀`)).toBe(`${"x".repeat(71)}😀…`);
+    expect(makeTitle("😀".repeat(40))).toBe("😀".repeat(40));
+    expect(makeTitle("\x1fa\x1fb\x1f")).toBe("a b");
+    expect(makeTitle("\ufeffab\ufeff")).toBe("\ufeffab\ufeff");
+    expect(makeTitle("a\x1cb\x85c\u200bd\xa0e")).toBe("a b c\u200bd e");
   });
 
   test("conversations skip children and empty sessions", () => {

@@ -75,13 +75,24 @@ export const DB_SCHEMA_VERSION = 1;
 
 /** Доводит старую базу до текущей схемы, ничего не теряя (все шаги идемпотентны). */
 function migrate(db: Database): void {
-  const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
-  if ((version?.user_version ?? 0) >= DB_SCHEMA_VERSION) return;
-  const columns = db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all();
-  if (!columns.some((c) => c.name === "meta")) {
-    db.run("ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
+  const current = () =>
+    db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+  if (current() >= DB_SCHEMA_VERSION) return;
+  // под блокировкой записи: два процесса не должны оба делать ALTER
+  db.run("BEGIN IMMEDIATE");
+  try {
+    if (current() < DB_SCHEMA_VERSION) {
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all();
+      if (!columns.some((c) => c.name === "meta")) {
+        db.run("ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
+      }
+      db.run(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
+    }
+    db.run("COMMIT");
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
   }
-  db.run(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
 }
 
 function parseMeta(raw: string | null): Record<string, unknown> {

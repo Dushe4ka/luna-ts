@@ -1,5 +1,7 @@
 /** Хелперы хранилища сессий приложения (порт `PY/luna/core/store.py`). */
+
 import type { AbsPath } from "../platform/paths.ts";
+import { isSpace, pyLen, pySlice, strip } from "../policy/pystr.ts";
 import type { EventLog, SessionInfo } from "./eventlog.ts";
 
 const TITLE_MAX = 72;
@@ -8,8 +10,21 @@ const ALL = 1_000_000_000;
 
 /** Схлопнуть пробелы и обрезать заголовок для списка сессий. */
 export function makeTitle(text: string): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length <= TITLE_MAX ? clean : `${clean.slice(0, TITLE_MAX)}…`;
+  // `re.sub(r"\s+", " ")` и `.strip()` Python: пробелы по таблице Python, длина и срез по кодовым точкам
+  let collapsed = "";
+  let inSpace = false;
+  for (const ch of text) {
+    if (isSpace(ch)) {
+      inSpace = true;
+      continue;
+    }
+    if (inSpace) collapsed += " ";
+    inSpace = false;
+    collapsed += ch;
+  }
+  if (inSpace) collapsed += " ";
+  const clean = strip(collapsed);
+  return pyLen(clean) <= TITLE_MAX ? clean : `${pySlice(clean, 0, TITLE_MAX)}…`;
 }
 
 /** Верхнеуровневая сессия или ветка (ветка — отдельный разговор); не дочерний запуск. */
