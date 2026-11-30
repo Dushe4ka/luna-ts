@@ -27,6 +27,7 @@ import {
   toAbsPath,
   UndoJournal,
   type UndoResult,
+  undoStateDir,
   withFileLockAsync,
 } from "@luna/core";
 
@@ -46,7 +47,12 @@ const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), "luna-undo-home-"));
   writeFileSync(join(home, "gitconfig"), "");
-  const env = { ...GIT_ENV, GIT_CONFIG_GLOBAL: join(home, "gitconfig"), XDG_CONFIG_HOME: home };
+  const env = {
+    ...GIT_ENV,
+    GIT_CONFIG_GLOBAL: join(home, "gitconfig"),
+    XDG_CONFIG_HOME: home,
+    XDG_STATE_HOME: join(home, "state"),
+  };
   for (const [k, v] of Object.entries(env)) {
     saved[k] = process.env[k];
     process.env[k] = v;
@@ -67,12 +73,16 @@ beforeEach(() => {
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
 const p = (rel: string) => join(tmp, rel);
+/** Журналы сессий проекта в каталоге состояния (вне рабочего дерева). */
+const sessions = (...rel: string[]) => join(undoStateDir(tmp), "sessions", ...rel);
+const shadowGit = (...args: string[]) =>
+  git(`--git-dir=${join(undoStateDir(tmp), "git")}`, ...args);
 const read = (rel: string) => readFileSync(p(rel), "utf8");
 const write = (rel: string, text: string | Uint8Array) => writeFileSync(p(rel), text);
 const bytes = (rel: string) => new Uint8Array(readFileSync(p(rel)));
 
 async function git(...args: string[]): Promise<string> {
-  const r = await runArgv(["git", ...args], { cwd: tmp, timeoutMs: 30_000 });
+  const r = await runArgv(["git", ...args], { cwd: tmp, timeoutMs: 30_000, env: process.env });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
   return r.output;
 }
@@ -192,7 +202,7 @@ describe("UndoJournal", () => {
   test("gc keeps the named session", async () => {
     for (const sid of ["a", "b", "c"]) await (await UndoJournal.open(tmp, sid)).beginTurn("t");
     await gcUndo(tmp, { keepMax: 1, keep: "a" });
-    const left = readdirSync(p(".luna/undo")).sort();
+    const left = readdirSync(sessions()).sort();
     expect(left).toContain("a");
     expect(left).toHaveLength(2);
   });
@@ -485,14 +495,15 @@ describe("UndoJournal", () => {
     await repo();
     for (const sid of ["a", "b"]) await (await UndoJournal.open(tmp, sid)).beginTurn("t");
     const refs = async () =>
-      (await git("for-each-ref", "--format=%(refname)", "refs/luna/undo"))
+      (await shadowGit("for-each-ref", "--format=%(refname)", "refs/luna/undo"))
         .split("\n")
         .filter(Boolean)
         .sort();
     expect(await refs()).toEqual(["refs/luna/undo/a", "refs/luna/undo/b"]);
     await gcUndo(tmp, { keepMax: 0, keep: "a" });
     expect(await refs()).toEqual(["refs/luna/undo/a"]);
-    expect(readdirSync(p(".luna/undo"))).toEqual(["a"]);
+    expect(readdirSync(sessions())).toEqual(["a"]);
+    expect(await git("for-each-ref", "refs/luna")).toBe(""); // репозиторий пользователя не тронут
   });
 
   test("two processes share one journal without losing updates", async () => {
@@ -505,10 +516,11 @@ describe("UndoJournal", () => {
       runArgv([process.execPath, writer, tmp, prefix, String(count)], {
         cwd: tmp,
         timeoutMs: 120_000,
+        env: process.env,
       }),
     );
     for (const r of await Promise.all(runs)) expect(r).toMatchObject({ exitCode: 0, output: "" });
-    const data = JSON.parse(readFileSync(p(".luna/undo/s/journal.json"), "utf8"));
+    const data = JSON.parse(readFileSync(sessions("s", "journal.json"), "utf8"));
     expect(Object.keys(data.turns[0].files)).toHaveLength(2 * count);
   }, 130_000);
 
@@ -526,7 +538,7 @@ describe("UndoJournal", () => {
   test("gc skips a journal whose lock is held", async () => {
     const j = await UndoJournal.open(tmp, "old");
     await j.beginTurn("t1");
-    const dir = p(".luna/undo/old");
+    const dir = sessions("old");
     utimesSync(join(dir, "journal.json"), 0, 0);
     await withFileLockAsync(join(dir, "journal.lock"), async () => {
       await gcUndo(tmp, { keepDays: 1, keepMax: 0 });

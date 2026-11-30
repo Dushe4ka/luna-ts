@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -21,10 +22,12 @@ import {
   type Provider,
   runArgv,
   toAbsPath,
+  undoStateDir,
 } from "@luna/core";
 import { assistantMessage, emptyUsage } from "@luna/protocol";
-import { type CliDeps, main, VERSION } from "../src/cli.ts";
+import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
+import { bunScript } from "./support/shellcmd.ts";
 
 const HAS_GIT = Bun.which("git") !== null;
 let dir: string;
@@ -39,8 +42,11 @@ const trustDir = (path: string) => {
   index.close();
 };
 
+// каталог состояния Luna — вне проекта (внутри него undo выключается)
+let stateHome: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "кли-"));
+  stateHome = mkdtempSync(join(tmpdir(), "кли-state-"));
   writeFileSync(join(dir, "README.md"), "# Demo\n");
   stdout = [];
   stderr = [];
@@ -52,6 +58,7 @@ beforeEach(() => {
     env: {
       LUNA_DB: db,
       XDG_CONFIG_HOME: join(dir, "cfg"),
+      XDG_STATE_HOME: stateHome,
       DEEPSEEK_API_KEY: "test-key",
       ANTHROPIC_API_KEY: "test-key",
     },
@@ -65,7 +72,10 @@ beforeEach(() => {
       ]),
   };
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  rmSync(stateHome, { recursive: true, force: true });
+});
 
 describe("luna CLI", () => {
   test("--version", async () => {
@@ -117,7 +127,11 @@ describe("luna CLI", () => {
     mkdirSync(cfg, { recursive: true });
     writeFileSync(join(cfg, "credentials.toml"), '[deepseek]\napi_key = "sk-SECRET123\n');
     const { makeProvider: _unused, ...real } = deps;
-    real.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
+    real.env = {
+      LUNA_DB: db,
+      XDG_CONFIG_HOME: join(dir, "cfg"),
+      XDG_STATE_HOME: stateHome,
+    };
     expect(await main(["run", "--provider", "deepseek", "x"], real)).toBe(1);
     const all = stderr.join("") + stdout.join("");
     expect(all).not.toContain("SECRET123");
@@ -196,7 +210,11 @@ describe("luna CLI", () => {
       return Promise.reject(new Error("no network in tests"));
     }) as unknown as typeof fetch;
     try {
-      deps.env = { LUNA_DB: db, XDG_CONFIG_HOME: join(dir, "cfg") };
+      deps.env = {
+        LUNA_DB: db,
+        XDG_CONFIG_HOME: join(dir, "cfg"),
+        XDG_STATE_HOME: stateHome,
+      };
       deps.makeProvider = () => {
         made = true;
         return new FakeProvider([]);
@@ -246,6 +264,53 @@ describe("luna CLI", () => {
     expect(await main(["run", "--json", "x"], deps)).toBe(0);
     expect(stderr.join("")).not.toContain(" in / ");
   });
+
+  test("text mode shows a compaction like Python", () => {
+    render({ event: "compacted", summary: "s", removed: 7 }, deps);
+    expect(stderr.join("")).toBe("compacted 7 messages into a summary\n");
+    expect(stdout).toEqual([]);
+  });
+
+  test("a workdir other than . is reported as ignored", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.env.LUNA_WORKDIR = "elsewhere";
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).toContain(
+      "warning: luna run ignores the workdir 'elsewhere' ([agent] workdir / LUNA_WORKDIR)",
+    );
+  });
+
+  test("the default workdir gives no warning", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.env.LUNA_WORKDIR = ".";
+    expect(await main(["run", "x"], deps)).toBe(0);
+    writeFileSync(join(dir, ".luna.toml"), '[agent]\nworkdir = "."\n');
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("ignores the workdir");
+  });
+
+  for (const [signal, code] of [
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const) {
+    test(`${signal} cancels the turn and exits ${code}`, async () => {
+      const interrupting: Provider = {
+        name: "interrupting",
+        stream(request: ModelRequest) {
+          process.emit(signal);
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: () => Promise.reject(request.signal.reason),
+            }),
+          } as AsyncGenerator<ModelEvent>;
+        },
+      };
+      deps.makeProvider = () => interrupting;
+      expect(await main(["run", "x"], deps)).toBe(code);
+      expect(stderr.join("")).toContain("cancelled");
+      expect(process.listenerCount(signal)).toBe(0);
+    });
+  }
 
   test("Ctrl+C exits 130", async () => {
     const interrupting: Provider = {
@@ -486,17 +551,31 @@ describe("permission rules and --yes", () => {
     expect(made).toBe(false);
   });
 
+  test("undo is off, with one warning, when the state dir is inside the project", async () => {
+    deps.env = { ...deps.env, XDG_STATE_HOME: join(dir, "state-in-project") };
+    deps.makeProvider = writeBoth;
+    expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+    const notices = stdout
+      .map((line) => JSON.parse(line) as { event: string; text?: string })
+      .filter((e) => e.event === "notice" && e.text?.startsWith("undo is off"));
+    expect(notices).toHaveLength(1);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(true);
+    expect(existsSync(join(dir, "state-in-project"))).toBe(false);
+  });
+
   test("writes are journalled for /undo", async () => {
     deps.makeProvider = writeBoth;
     expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
-    const sessions = readdirSync(join(dir, ".luna", "undo"));
+    const undoDir = join(undoStateDir(dir, join(stateHome, "luna")), "sessions");
+    const sessions = readdirSync(undoDir);
     expect(sessions.length).toBe(1);
-    const journal = readFileSync(join(dir, ".luna", "undo", sessions[0] as string, "journal.json"));
+    expect(existsSync(join(dir, ".luna", "undo"))).toBe(false);
+    const journal = readFileSync(join(undoDir, sessions[0] as string, "journal.json"));
     expect(journal.toString()).toContain("ok.txt");
   });
 
   test("each run prunes undo journals beyond the last 20 sessions", async () => {
-    const undoDir = join(dir, ".luna", "undo");
+    const undoDir = join(undoStateDir(dir, join(stateHome, "luna")), "sessions");
     let first = "";
     for (let i = 0; i < 22; i++) {
       deps.makeProvider = writeBoth;
@@ -530,16 +609,28 @@ describe("permission rules and --yes", () => {
     Object.assign(process.env, isolated);
     try {
       const git = async (...args: string[]) => {
-        const r = await runArgv(["git", ...args], { cwd: toAbsPath(dir), timeoutMs: 30_000 });
+        const r = await runArgv(["git", ...args], {
+          cwd: toAbsPath(dir),
+          timeoutMs: 30_000,
+          env: process.env,
+        });
         if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
         return r.output;
       };
       await git("init", "-q");
       await git("add", "README.md");
       await git("commit", "-qm", "init");
-      const undoDir = join(dir, ".luna", "undo");
+      const state = undoStateDir(dir, join(stateHome, "luna"));
+      const undoDir = join(state, "sessions");
       const refs = async () =>
-        (await git("for-each-ref", "--format=%(refname)", "refs/luna/undo/"))
+        (
+          await git(
+            `--git-dir=${join(state, "git")}`,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/luna/undo/",
+          )
+        )
           .split("\n")
           .filter(Boolean);
       deps.makeProvider = writeBoth;
@@ -562,4 +653,181 @@ describe("permission rules and --yes", () => {
       }
     }
   });
+});
+
+describe("luna run on the Luna agent", () => {
+  const POSIX = process.platform !== "win32";
+  const project = (text: string) => writeFileSync(join(dir, ".luna.toml"), text);
+  const toml = (s: string) => JSON.stringify(s);
+
+  test("@file attaches the file to the message", async () => {
+    writeFileSync(join(dir, "notes.txt"), "заметка-42\n");
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "look at @notes.txt"], deps)).toBe(0);
+    const sent = JSON.stringify(fake.requests[0]?.messages);
+    expect(sent).toContain("<attached: notes.txt>");
+    expect(sent).toContain("заметка-42");
+  });
+
+  test("the system prompt is Luna's, with AGENTS.md", async () => {
+    writeFileSync(join(dir, "AGENTS.md"), "Пиши тесты.");
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.system).toContain("You are Luna, a calm CLI coding companion.");
+    expect(fake.requests[0]?.system).toContain("Пиши тесты.");
+  });
+
+  test("a failing verify_command gives exactly one fix-up", async () => {
+    const verify = bunScript(dir, "verify", 'console.log("VERIFY-BROKEN"); process.exit(1);');
+    project(
+      `[agent]\nverify_command = ${toml(verify)}\nformat_command = ""\ndiagnose_command = ""\n`,
+    );
+    const fake = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "a.txt", content: "x" }),
+      FakeProvider.text("done"),
+      FakeProvider.text("tried to fix"),
+    ]);
+    deps.makeProvider = () => fake;
+    expect(await main(["run", "--yes", "x"], deps)).toBe(0);
+    expect(fake.requests).toHaveLength(3);
+    const fixup = JSON.stringify(fake.requests[2]?.messages.at(-1));
+    expect(fixup).toContain("The verify command");
+    expect(fixup).toContain("VERIFY-BROKEN");
+    const err = stderr.join("");
+    expect(err).toContain("verify failed");
+    expect(err).toContain("verify still failing after 1 retry");
+  });
+
+  test("pipeline notices get their level in --json", async () => {
+    const verify = bunScript(dir, "verify", "process.exit(0);");
+    project(
+      `[agent]\nverify_command = ${toml(verify)}\nformat_command = ""\ndiagnose_command = ""\n`,
+    );
+    deps.makeProvider = () =>
+      new FakeProvider([
+        FakeProvider.call("write_file", { file_path: "a.txt", content: "x" }),
+        FakeProvider.text("done"),
+      ]);
+    expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+    const events = stdout.map(
+      (l) => JSON.parse(l) as { event: string; level?: string; text?: string },
+    );
+    expect(events).toContainEqual({ event: "notice", level: "ok", text: "✓ verify ok" });
+  });
+
+  test("a secret in the environment is not visible to execute", async () => {
+    const saved = { leak: process.env.OPENAI_API_KEY, pass: process.env.LUNA_TEST_TOKEN };
+    process.env.OPENAI_API_KEY = "sk-must-not-leak";
+    process.env.LUNA_TEST_TOKEN = "passed-on-purpose";
+    try {
+      project('[execute]\npass_env = ["LUNA_TEST_TOKEN"]\n');
+      deps.makeProvider = () =>
+        new FakeProvider([
+          FakeProvider.call("execute", {
+            command: 'echo "[$OPENAI_API_KEY][$LUNA_TEST_TOKEN]" > env.txt',
+          }),
+          FakeProvider.text("ok"),
+        ]);
+      expect(await main(["run", "--yes", "x"], deps)).toBe(0);
+      expect(readFileSync(join(dir, "env.txt"), "utf8").trim()).toBe("[][passed-on-purpose]");
+    } finally {
+      for (const [k, v] of [
+        ["OPENAI_API_KEY", saved.leak],
+        ["LUNA_TEST_TOKEN", saved.pass],
+      ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  test("project [[hooks]] run after the trust gate", async () => {
+    project('[[hooks]]\nevent = "pre_tool"\nmatch = "execute"\ncommand = "exit 2"\n');
+    deps.makeProvider = () =>
+      new FakeProvider([
+        FakeProvider.call("execute", { command: "echo ran > ran.txt" }),
+        FakeProvider.text("ok"),
+      ]);
+    expect(await main(["run", "--yes", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ran.txt"))).toBe(false);
+    expect(stderr.join("")).toContain("blocked by hook");
+  });
+
+  test("a misspelt provider prefix of a role fails before any request", async () => {
+    project('[model]\nfast = "opnai:gpt-5-mini"\n');
+    let made = false;
+    deps.makeProvider = () => {
+      made = true;
+      return new FakeProvider([]);
+    };
+    expect(await main(["run", "x"], deps)).toBe(1);
+    expect(stderr.join("")).toContain("did you mean 'openai'?");
+    expect(made).toBe(false);
+  });
+
+  const endings = [
+    ["ok", 0],
+    ["error", 1],
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const;
+  for (const [ending, code] of endings) {
+    const signal = ending.startsWith("SIG") ? (ending as NodeJS.Signals) : null;
+    test.skipIf(!POSIX)(
+      `a docker sandbox from the config is closed at exit${ending === "ok" ? "" : ` after ${ending}`}`,
+      async () => {
+        const bin = mkdtempSync(join(tmpdir(), "кли-bin-"));
+        const dockerLog = join(bin, "docker.log");
+        writeFileSync(
+          join(bin, "docker"),
+          `#!/bin/sh
+printf '%s\\n' "$*" >> '${dockerLog}'
+case "$1" in
+  run) echo cid123 ;;
+  exec)
+    while [ "$#" -gt 0 ] && [ "$1" != cid123 ]; do shift; done
+    shift
+    exec /bin/sh -c "$3" ;;
+esac
+`,
+        );
+        chmodSync(join(bin, "docker"), 0o755);
+        const savedPath = process.env.PATH;
+        process.env.PATH = `${bin}:${savedPath ?? ""}`;
+        try {
+          project('[sandbox]\nkind = "docker"\nimage = "img:3"\n');
+          const fake = new FakeProvider([
+            FakeProvider.call("execute", { command: "echo inside > inside.txt" }),
+            ending === "error" ? [new Error("boom")] : FakeProvider.text("ok"),
+          ]);
+          deps.makeProvider = () =>
+            signal === null
+              ? fake
+              : {
+                  name: "signalled",
+                  stream(request: ModelRequest) {
+                    if (fake.requests.length === 0) return fake.stream(request);
+                    process.emit(signal);
+                    return {
+                      [Symbol.asyncIterator]: () => ({
+                        next: () => Promise.reject(request.signal.reason),
+                      }),
+                    } as AsyncGenerator<ModelEvent>;
+                  },
+                };
+          expect(await main(["run", "--yes", "x"], deps)).toBe(code);
+          expect(existsSync(join(dir, "inside.txt"))).toBe(true);
+          const lines = readFileSync(dockerLog, "utf8").split("\n").filter(Boolean);
+          expect(lines[0]).toContain("img:3 sleep infinity");
+          expect(lines.at(-1)).toBe("rm -f cid123");
+        } finally {
+          process.env.PATH = savedPath;
+          rmSync(bin, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });

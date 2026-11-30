@@ -5,7 +5,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { patch, parse as patchParse } from "@decimalturn/toml-patch";
-import { type CatalogEntries, ROLES, type Role, userConfigDir } from "@luna/core";
+import {
+  type CatalogEntries,
+  HOOK_POINTS,
+  type HookEntry,
+  ROLES,
+  type Role,
+  userConfigDir,
+} from "@luna/core";
 import { parse, TomlError } from "smol-toml";
 import { LunaConfigError } from "./credentials.ts";
 import { writeAtomic } from "./files.ts";
@@ -14,20 +21,7 @@ import { DEFAULT_PROVIDER, mergeProviders, PROVIDERS, type ProviderSpec } from "
 type Env = Record<string, string | undefined>;
 type Table = Record<string, unknown>;
 
-export const HOOK_POINTS = [
-  "session_start",
-  "pre_tool",
-  "post_tool",
-  "turn_end",
-  "pre_compact",
-] as const;
-
-export interface HookEntry {
-  event: (typeof HOOK_POINTS)[number];
-  command: string;
-  match?: string;
-  timeout?: number;
-}
+export { HOOK_POINTS, type HookEntry } from "@luna/core";
 
 /** Полностью разрешённые настройки запуска. */
 export interface LunaConfig {

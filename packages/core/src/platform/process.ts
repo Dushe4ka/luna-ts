@@ -14,10 +14,19 @@ export interface RunOptions {
   cwd: AbsPath;
   timeoutMs: number;
   signal?: AbortSignal | undefined;
-  env?: Record<string, string | undefined> | undefined;
+  /**
+   * Окружение дочернего процесса. Обязательно: каждый вызов сам решает, что передать
+   * (обычно `scrubEnv(...)` — без секретов); `process.env` целиком — только явно.
+   */
+  env: Record<string, string | undefined>;
   maxOutput?: number | undefined;
-  /** `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен. */
-  stderr?: "merge" | "discard" | undefined;
+  /**
+   * `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен;
+   * `"separate"` — stderr отдельно, в `RunResult.stderrText`.
+   */
+  stderr?: "merge" | "discard" | "separate" | undefined;
+  /** Текст для stdin: пишется целиком, затем stdin закрывается. Нет — stdin закрыт сразу. */
+  input?: string | undefined;
 }
 
 export interface RunResult {
@@ -27,6 +36,10 @@ export interface RunResult {
   aborted: boolean;
   /** Вывод длиннее `maxOutput`: середина вырезана `capOutput`. */
   truncated: boolean;
+  /** Только при `stderr: "separate"`: stderr (сообщение об ошибке запуска — тоже здесь). */
+  stderrText?: string;
+  /** Процесс убит сигналом (`exitCode` тогда `null`): имя сигнала, напр. `"SIGKILL"`. */
+  signal?: NodeJS.Signals;
 }
 
 export class ShellNotFound extends LunaError {
@@ -34,9 +47,10 @@ export class ShellNotFound extends LunaError {
 }
 
 /**
- * Единственное место, где запускаются дочерние процессы: stdin закрыт,
- * stdout+stderr собираются вместе (или stderr отбрасывается), вывод декодируется как UTF-8, окно скрыто,
- * на POSIX процесс — лидер своей группы (убивается вместе с потомками).
+ * Единственное место, где запускаются дочерние процессы: stdin закрыт (или получает `input`),
+ * stdout+stderr собираются вместе (или stderr отбрасывается, или собирается отдельно), вывод
+ * декодируется как UTF-8, окно скрыто, на POSIX процесс — лидер своей группы (убивается
+ * вместе с потомками).
  */
 export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunResult> {
   const [command, ...args] = argv;
@@ -44,15 +58,26 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: opts.cwd,
-      env: opts.env ?? process.env,
-      stdio: ["ignore", "pipe", opts.stderr === "discard" ? "ignore" : "pipe"],
+      env: opts.env,
+      stdio: [
+        opts.input === undefined ? "ignore" : "pipe",
+        "pipe",
+        opts.stderr === "discard" ? "ignore" : "pipe",
+      ],
       detached: !IS_WIN,
       windowsHide: true,
     });
     if (IS_WIN && child.pid !== undefined) winJobs()?.track(child.pid);
+    if (opts.input !== undefined && child.stdin) {
+      // процесс может выйти, не дочитав stdin: EPIPE здесь — не ошибка вызова
+      child.stdin.on("error", () => {});
+      child.stdin.end(opts.input);
+    }
+    const separate = opts.stderr === "separate";
     const chunks: Buffer[] = [];
+    const errChunks: Buffer[] = separate ? [] : chunks;
     child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => errChunks.push(chunk));
 
     let timedOut = false;
     let aborted = false;
@@ -69,20 +94,40 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       kill();
     }, opts.timeoutMs);
 
-    const finish = (exitCode: number | null, override?: string) => {
+    const finish = (
+      exitCode: number | null,
+      override?: string,
+      signal: NodeJS.Signals | null = null,
+    ) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (IS_WIN && child.pid !== undefined) winJobs()?.forget(child.pid);
       opts.signal?.removeEventListener("abort", onAbort);
-      const text = override ?? new TextDecoder().decode(Buffer.concat(chunks));
+      const decode = (parts: Buffer[]) => new TextDecoder().decode(Buffer.concat(parts));
       const limit = opts.maxOutput ?? DEFAULT_MAX_OUTPUT;
+      if (separate) {
+        const text = override === undefined ? decode(chunks) : "";
+        const errText = override ?? decode(errChunks);
+        resolve({
+          exitCode,
+          output: capOutput(text, limit),
+          timedOut,
+          aborted,
+          truncated: text.length > limit || errText.length > limit,
+          stderrText: capOutput(errText, limit),
+          ...(signal ? { signal } : {}),
+        });
+        return;
+      }
+      const text = override ?? decode(chunks);
       resolve({
         exitCode,
         output: capOutput(text, limit),
         timedOut,
         aborted,
         truncated: text.length > limit,
+        ...(signal ? { signal } : {}),
       });
     };
 
@@ -90,22 +135,31 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
     else opts.signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (err) => finish(127, `failed to start ${command}: ${err.message}`));
-    child.on("close", (code) => finish(code));
-    child.on("exit", (code) => {
+    child.on("close", (code, signal) => finish(code, undefined, signal));
+    child.on("exit", (code, signal) => {
       setTimeout(() => {
         if (settled) return;
         kill();
         child.stdout?.destroy();
         child.stderr?.destroy();
-        finish(code);
+        finish(code, undefined, signal);
       }, PIPE_GRACE_MS);
     });
   });
 }
 
-/** Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout. */
-export function runCommand(command: string, opts: RunOptions): Promise<RunResult> {
-  return runArgv([...defaultShell(), `exec 2>&1\n${command}`], opts);
+/**
+ * Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout
+ * (при `stderr: "separate"` — отдельно, в `stderrText`).
+ * `shell` — префикс argv оболочки (по умолчанию `findShell()`); бросает `ShellNotFound`.
+ */
+export function runCommand(
+  command: string,
+  opts: RunOptions,
+  shell: () => readonly string[] = defaultShell,
+): Promise<RunResult> {
+  const merge = opts.stderr === "separate" ? "" : "exec 2>&1\n";
+  return runArgv([...shell(), `${merge}${command}`], opts);
 }
 
 export function killTree(pid: number): void {
@@ -170,6 +224,19 @@ export function findShell(lookup: ShellLookup = {}): string[] {
   throw new ShellNotFound(
     "Git Bash not found. Install Git for Windows or set LUNA_GIT_BASH_PATH (luna doctor explains).",
   );
+}
+
+/** Python `describe_shell`: одна строка для системного промпта и `luna doctor`. */
+export function describeShell(lookup: ShellLookup = {}): string {
+  if ((lookup.platform ?? process.platform) !== "win32") return "sh (POSIX)";
+  let path: string;
+  try {
+    path = findShell(lookup)[0] as string;
+  } catch (err) {
+    if (err instanceof ShellNotFound) return "нет (Git Bash не найден)";
+    throw err;
+  }
+  return `Git Bash (${path}) — use POSIX shell syntax and forward slashes in paths`;
 }
 
 let cachedShell: string[] | undefined;

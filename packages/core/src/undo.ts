@@ -15,22 +15,146 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { LunaError } from "./errors.ts";
 import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
-import { type AbsPath, realpathLoose } from "./platform/paths.ts";
-import { runArgv } from "./platform/process.ts";
-import { splitlines } from "./policy/pystr.ts";
-
-/** Состояние Luna, которое никогда не входит в снимок (worktree субагентов — тоже в .luna). */
-const EXCLUDES = [":(exclude).luna/undo", ":(exclude).luna/worktrees"];
+import { runGit } from "./platform/git.ts";
+import { type AbsPath, realpathLoose, userStateDir } from "./platform/paths.ts";
+import { comparePy, splitlines } from "./policy/pystr.ts";
 
 /**
- * Снимки и восстановление байт-в-байт: `core.autocrlf` (в Git for Windows по умолчанию
- * `true`) превратил бы LF в CRLF при восстановлении, а `core.safecrlf` мог бы сорвать снимок.
- * `.gitattributes` репозитория по-прежнему действует.
+ * Состояние Luna, которое никогда не входит в снимок: worktree субагентов и журналы /undo
+ * прежних версий (`.luna/undo`).
  */
-const EXACT_BYTES = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"];
+const EXCLUDES = [":(exclude).luna/undo", ":(exclude).luna/worktrees"];
+/** То же в `info/exclude` теневого репозитория. */
+const SHADOW_EXCLUDE = "/.luna/undo/\n/.luna/worktrees/\n";
+/**
+ * `info/attributes` теневого репозитория — у него приоритет над `.gitattributes` дерева:
+ * снимок и восстановление байт-в-байт (без EOL, `ident`, фильтров и перекодировки).
+ * `diff` и `merge` — «не заданы», а не `-diff`: иначе diff показал бы текст как бинарный.
+ */
+const SHADOW_ATTRIBUTES = "* -text !eol -ident !filter !diff !merge -working-tree-encoding\n";
+const IS_WIN = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
+/** Конфиг теневого репозитория целиком; пишет только Luna. */
+const SHADOW_CONFIG = [
+  "[core]",
+  "\trepositoryformatversion = 0",
+  `\tfilemode = ${!IS_WIN}`,
+  "\tbare = false",
+  "\tlogallrefupdates = false",
+  `\tsymlinks = ${!IS_WIN}`,
+  `\tignorecase = ${IS_WIN || IS_MAC}`,
+  `\tprecomposeunicode = ${IS_MAC}`,
+  "[gc]",
+  "\tauto = 0",
+  "",
+].join("\n");
+/** Файлы теневого репозитория, которые меняют, откуда git берёт объекты и конфиг. */
+const SHADOW_FOREIGN = [
+  ["objects", "info", "alternates"],
+  ["objects", "info", "http-alternates"],
+  ["info", "grafts"],
+  ["commondir"],
+  ["config.worktree"],
+  ["shallow"],
+];
+
+/**
+ * Приводит служебные файлы теневого репозитория ровно к содержимому Luna: то, что команда
+ * в локальном режиме могла туда подложить, не доживёт до следующего снимка.
+ */
+function resetShadow(gitDir: string): void {
+  // атомарно: параллельный git другой сессии не должен прочитать полуписаный конфиг
+  const writeAtomic = (path: string, text: string) => {
+    const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+    writeFileSync(tmp, text, "utf8");
+    renameSync(tmp, path);
+  };
+  // через ссылку на сам репозиторий сброс писал и удалял бы в её цели
+  if (isSymlink(gitDir)) throw new UndoDisabled(`undo is off: ${gitDir} is a symlink`);
+  writeAtomic(join(gitDir, "config"), SHADOW_CONFIG);
+  // `info`, `objects`, `objects/info` — только настоящие каталоги: через подложенную
+  // ссылку запись и удаление ушли бы в её цель (саму цель Luna никогда не трогает)
+  realDir(join(gitDir, "info"));
+  if (realDir(join(gitDir, "objects"))) mkdirSync(join(gitDir, "objects", "pack"));
+  realDir(join(gitDir, "objects", "info"));
+  writeAtomic(join(gitDir, "info", "exclude"), SHADOW_EXCLUDE);
+  writeAtomic(join(gitDir, "info", "attributes"), SHADOW_ATTRIBUTES);
+  rmSync(join(gitDir, "hooks"), { recursive: true, force: true });
+  mkdirSync(join(gitDir, "hooks"), { recursive: true });
+  for (const parts of SHADOW_FOREIGN) rmSync(join(gitDir, ...parts), { force: true });
+  rmSync(join(gitDir, "worktrees"), { recursive: true, force: true });
+}
+
+/** Undo выключен: каталог состояния Luna лежит внутри проекта (его могла бы менять модель). */
+export class UndoDisabled extends LunaError {
+  override name = "UndoDisabled";
+}
+
+/**
+ * Делает `path` настоящим каталогом: ссылку или файл на его месте удаляет (только саму
+ * запись, не цель ссылки) и создаёт каталог. `true` — каталог создан заново.
+ */
+function realDir(path: string): boolean {
+  let st: ReturnType<typeof lstatSync> | undefined;
+  try {
+    st = lstatSync(path);
+  } catch {
+    st = undefined;
+  }
+  if (st?.isDirectory()) return false;
+  if (st) unlinkSync(path);
+  mkdirSync(path);
+  return true;
+}
+
+/**
+ * Проверяет каждый компонент пути от `stateDir` (не включая) до `target`: только настоящий
+ * каталог (не ссылка) и не внутри проекта. `create` — недостающие создаются по одному,
+ * иначе проверка останавливается на первом отсутствующем. Нарушение — `UndoDisabled`.
+ */
+function secureStatePath(stateDir: string, target: string, root: string, create: boolean): void {
+  const rel = relative(stateDir, target);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new UndoDisabled(`undo is off: ${target} is outside Luna's state directory`);
+  }
+  let current = stateDir;
+  for (const part of rel.split(sep)) {
+    current = join(current, part);
+    let st: ReturnType<typeof lstatSync> | undefined;
+    try {
+      st = lstatSync(current);
+    } catch {
+      st = undefined;
+    }
+    if (!st) {
+      if (!create) return;
+      mkdirSync(current);
+      st = lstatSync(current);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new UndoDisabled(
+        `undo is off: Luna's state path ${current} is a symlink or not a directory; remove it`,
+      );
+    }
+    if (isWithin(current, root)) {
+      throw new UndoDisabled(
+        `undo is off: Luna's state directory ${current} is inside the project; ` +
+          "set XDG_STATE_HOME outside it",
+      );
+    }
+  }
+}
+
+/** `child` совпадает с `parent` или лежит внутри (без учёта регистра на macOS/Windows). */
+function isWithin(child: string, parent: string): boolean {
+  const norm = (p: string) =>
+    IS_WIN || IS_MAC ? realpathLoose(p).toLowerCase() : realpathLoose(p);
+  const rel = relative(norm(parent), norm(child));
+  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+}
 
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_ADD_TIMEOUT_MS = 60_000;
@@ -96,32 +220,31 @@ interface JournalData {
 
 type Applied = [done: string[], skipped: string[], failed: string[]];
 
-/** Сравнение строк по code point, как `sorted()` в Python. */
-function comparePy(a: string, b: string): number {
-  const ai = a[Symbol.iterator]();
-  const bi = b[Symbol.iterator]();
-  for (;;) {
-    const x = ai.next();
-    const y = bi.next();
-    if (x.done) return y.done ? 0 : -1;
-    if (y.done) return 1;
-    const d = (x.value.codePointAt(0) ?? 0) - (y.value.codePointAt(0) ?? 0);
-    if (d !== 0) return d;
-  }
-}
-
 const sortedPy = (items: Iterable<string>) => [...items].sort(comparePy);
 
+/**
+ * Теневой репозиторий проекта: `GIT_DIR` Luna вне рабочего дерева и само дерево. Git никогда
+ * не читает `.git` пользователя (его конфиг, хуки и подмодули может подменить модель).
+ */
+interface Shadow {
+  root: AbsPath;
+  gitDir: string;
+}
+
 async function git(
-  root: string,
+  shadow: Shadow,
   args: readonly string[],
-  opts: { env?: Record<string, string | undefined>; raw?: boolean } = {},
+  opts: { env?: Record<string, string>; raw?: boolean } = {},
 ): Promise<string | null> {
   try {
-    const r = await runArgv(["git", ...EXACT_BYTES, ...args], {
-      cwd: root as AbsPath,
+    // перед каждым вызовом: подложенное в теневой репозиторий не доживает до команды
+    resetShadow(shadow.gitDir);
+    const r = await runGit(args, {
+      cwd: shadow.root,
+      gitDir: shadow.gitDir,
+      workTree: shadow.root,
       timeoutMs: GIT_TIMEOUT_MS,
-      env: opts.env,
+      ...(opts.env ? { env: opts.env } : {}),
       stderr: "discard",
       maxOutput: GIT_MAX_OUTPUT,
     });
@@ -137,9 +260,9 @@ async function git(
  * `{путь: статус}` путей, различающихся между деревьями `a` и `b`.
  * `A` — только в `b`, `D` — только в `a`, остальное — в обоих.
  */
-async function changed(root: string, a: string, b: string): Promise<Map<string, string> | null> {
+async function changed(shadow: Shadow, a: string, b: string): Promise<Map<string, string> | null> {
   const out = await git(
-    root,
+    shadow,
     ["diff", "--name-status", "--no-renames", "-z", a, b, "--", ".", ...EXCLUDES],
     { raw: true },
   );
@@ -400,28 +523,109 @@ function unifiedDiff(a: string[], b: string[], fromfile: string, tofile: string)
   return out;
 }
 
-async function isGitRoot(root: string): Promise<boolean> {
-  return (await git(root, ["rev-parse", "--is-inside-work-tree"])) === "true";
+/**
+ * Лежит ли `root` в git-репозитории: есть ли `.git` (каталог или файл) в нём или выше.
+ * Проверка без запуска git — git в репозитории пользователя не запускается вовсе.
+ */
+function insideGitRepo(root: string): boolean {
+  let dir = root;
+  for (;;) {
+    try {
+      lstatSync(join(dir, ".git"));
+      return true;
+    } catch {
+      // нет `.git` на этом уровне
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+/** Каталог состояния /undo проекта: `<state>/undo/<sha256(realpath(root))[:16]>`. */
+export function undoStateDir(root: string, stateDir: string = userStateDir()): string {
+  const hash = createHash("sha256").update(realpathLoose(root)).digest("hex").slice(0, 16);
+  return join(stateDir, "undo", hash);
+}
+
+/**
+ * Создаёт теневой репозиторий (идемпотентно). Его конфиг и `info/exclude` пишет только Luna.
+ * `false` — git недоступен или репозиторий не создался (тогда журнальный режим).
+ */
+async function ensureShadow(base: string, root: AbsPath): Promise<boolean> {
+  const gitDir = join(base, "git");
+  try {
+    if (isFile(join(gitDir, "HEAD"))) {
+      resetShadow(gitDir);
+      return true;
+    }
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "root"), `${root}\n`, "utf8");
+    const init = await runGit(["init", "-q"], {
+      cwd: base as AbsPath,
+      gitDir,
+      timeoutMs: GIT_TIMEOUT_MS,
+      stderr: "discard",
+    });
+    if (init.exitCode !== 0) return false;
+    // конфиг `git init` заменяется своим (рабочее дерево задаёт GIT_WORK_TREE)
+    resetShadow(gitDir);
+    return isFile(join(gitDir, "HEAD"));
+  } catch {
+    return false;
+  }
+}
+
+export interface UndoOpenOptions {
+  /** Каталог состояния Luna (по умолчанию `userStateDir()`). */
+  stateDir?: string;
 }
 
 /** История файлов одной сессии, одна запись на ход. */
 export class UndoJournal {
   readonly root: AbsPath;
   readonly sessionId: string;
-  /** `.luna/undo/<session>`. */
+  /** `<state>/undo/<hash>/sessions/<session>` — вне рабочего дерева. */
   readonly dir: string;
   readonly isGit: boolean;
+  private readonly shadow: Shadow;
 
-  private constructor(root: AbsPath, sessionId: string, isGit: boolean) {
+  private constructor(root: AbsPath, sessionId: string, base: string, isGit: boolean) {
     this.root = root;
     this.sessionId = sessionId || "default";
-    this.dir = join(root, ".luna", "undo", this.sessionId);
+    this.dir = join(base, "sessions", this.sessionId);
+    this.shadow = { root, gitDir: join(base, "git") };
     this.isGit = isGit;
   }
 
-  static async open(root: AbsPath, sessionId: string): Promise<UndoJournal> {
+  /**
+   * Git-режим — когда проект лежит в git-репозитории и теневой репозиторий создан; иначе
+   * журнальный. Каталог состояния внутри проекта — `UndoDisabled` (никакого журнала).
+   */
+  static async open(
+    root: AbsPath,
+    sessionId: string,
+    opts: UndoOpenOptions = {},
+  ): Promise<UndoJournal> {
     const resolved = realpathLoose(root) as AbsPath;
-    return new UndoJournal(resolved, sessionId, await isGitRoot(resolved));
+    const stateDir = opts.stateDir ?? userStateDir();
+    if (isWithin(stateDir, resolved)) {
+      throw new UndoDisabled(
+        `undo is off: Luna's state directory ${stateDir} is inside the project; ` +
+          "set XDG_STATE_HOME outside it",
+      );
+    }
+    const base = undoStateDir(resolved, stateDir);
+    const gitDir = join(base, "git");
+    const sessionDir = join(base, "sessions", sessionId || "default");
+    // каталоги Luna создаются по одному и проверяются: ссылка на любом уровне (в том числе
+    // в проект) — `UndoDisabled`, через неё ничего не пишется
+    mkdirSync(stateDir, { recursive: true });
+    secureStatePath(stateDir, sessionDir, resolved, true);
+    secureStatePath(stateDir, gitDir, resolved, false);
+    const isGit = insideGitRepo(resolved) && (await ensureShadow(base, resolved));
+    if (isGit) secureStatePath(stateDir, gitDir, resolved, false);
+    return new UndoJournal(resolved, sessionId, base, isGit);
   }
 
   // -- хранение ------------------------------------------------------------
@@ -524,9 +728,9 @@ export class UndoJournal {
         const tree = await this.snapshotTree();
         if (tree) {
           record.pre_tree = tree;
-          const commit = await git(this.root, ["commit-tree", tree, "-m", `luna turn ${turnId}`]);
+          const commit = await git(this.shadow, ["commit-tree", tree, "-m", `luna turn ${turnId}`]);
           if (commit) {
-            await git(this.root, ["update-ref", `refs/luna/undo/${this.sessionId}`, commit]);
+            await git(this.shadow, ["update-ref", `refs/luna/undo/${this.sessionId}`, commit]);
           }
         }
       } else {
@@ -630,29 +834,26 @@ export class UndoJournal {
 
   /** Записывает дерево рабочей копии в объект tree, не трогая настоящий индекс. */
   protected async snapshotTree(): Promise<string | null> {
+    try {
+      resetShadow(this.shadow.gitDir);
+    } catch {
+      return null;
+    }
     const tmp = mkdtempSync(join(tmpdir(), "luna-undo-index-"));
     try {
-      const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index") };
+      const env = { GIT_INDEX_FILE: join(tmp, "index") };
       // `git add` выходит с 1 и предупреждением «ignored paths», когда `.luna` в
       // .gitignore, хотя временный индекс собран верно; 128 — настоящий сбой, и пустое
       // дерево из него недопустимо (undo удалил бы все файлы). `add.ignoreErrors`
       // выключен, чтобы код 1 не прятал настоящую ошибку индексации.
       let code: number | null;
       try {
-        const r = await runArgv(
-          [
-            "git",
-            ...EXACT_BYTES,
-            "-c",
-            "add.ignoreErrors=false",
-            "add",
-            "-A",
-            "--",
-            ".",
-            ...EXCLUDES,
-          ],
+        const r = await runGit(
+          ["-c", "add.ignoreErrors=false", "add", "-A", "--", ".", ...EXCLUDES],
           {
             cwd: this.root,
+            gitDir: this.shadow.gitDir,
+            workTree: this.root,
             timeoutMs: GIT_ADD_TIMEOUT_MS,
             env,
             stderr: "discard",
@@ -664,7 +865,7 @@ export class UndoJournal {
         return null;
       }
       if (code !== 0 && code !== 1) return null;
-      return await git(this.root, ["write-tree"], { env });
+      return await git(this.shadow, ["write-tree"], { env });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -848,7 +1049,7 @@ export class UndoJournal {
     scope: readonly string[] | null,
   ): Promise<Applied | null> {
     const unavailable: Applied = [[], [], ["(no snapshot of the worktree)"]];
-    let paths = await changed(this.root, source, target);
+    let paths = await changed(this.shadow, source, target);
     if (paths === null) return unavailable;
     if (scope !== null) {
       paths = new Map([...paths].filter(([p]) => inScope(p, scope)));
@@ -856,8 +1057,8 @@ export class UndoJournal {
     if (!paths.size) return null;
     const current = await this.snapshotTree();
     if (current === null) return unavailable;
-    const moved = await changed(this.root, source, current);
-    const pending = await changed(this.root, current, target);
+    const moved = await changed(this.shadow, source, current);
+    const pending = await changed(this.shadow, current, target);
     if (moved === null || pending === null) return unavailable;
     const all = [...paths.keys()];
     const skipped = all.filter((p) => moved.has(p) && pending.has(p));
@@ -868,7 +1069,7 @@ export class UndoJournal {
     for (let i = 0; i < restore.length; i += RESTORE_CHUNK) {
       const chunk = restore.slice(i, i + RESTORE_CHUNK);
       const args = ["--literal-pathspecs", "restore", "--source", target, "--worktree", "--"];
-      if ((await git(this.root, [...args, ...chunk])) === null) failed.push(...chunk);
+      if ((await git(this.shadow, [...args, ...chunk])) === null) failed.push(...chunk);
     }
     for (const rel of remove) {
       const path = join(this.root, rel);
@@ -889,7 +1090,7 @@ export class UndoJournal {
       const first = data.turns.find((t) => t.pre_tree)?.pre_tree;
       const now = await this.snapshotTree();
       if (!first || !now) return "";
-      return (await git(this.root, ["diff", first, now, "--", ".", ...EXCLUDES])) ?? "";
+      return (await git(this.shadow, ["diff", first, now, "--", ".", ...EXCLUDES])) ?? "";
     }
     const earliest = new Map<string, Image>();
     for (const turn of data.turns) {
@@ -916,14 +1117,29 @@ export class UndoJournal {
   }
 }
 
-/** Удаляет старые журналы сессий (и их теневые ref). Журнал под lock'ом не трогается. */
+/**
+ * Удаляет старые журналы сессий проекта (и их ref в теневом репозитории). Журнал под
+ * lock'ом не трогается.
+ */
 export async function gcUndo(
   root: AbsPath,
-  opts: { keepDays?: number; keepMax?: number; keep?: string } = {},
+  opts: { keepDays?: number; keepMax?: number; keep?: string; stateDir?: string } = {},
 ): Promise<void> {
   const keepDays = opts.keepDays ?? 7;
   const keepMax = opts.keepMax ?? 20;
-  const base = join(root, ".luna", "undo");
+  const resolved = realpathLoose(root) as AbsPath;
+  const stateDir = opts.stateDir ?? userStateDir();
+  if (isWithin(stateDir, resolved)) return; // undo выключен (см. `UndoDisabled`)
+  const state = undoStateDir(resolved, stateDir);
+  try {
+    secureStatePath(stateDir, join(state, "sessions"), resolved, false);
+    secureStatePath(stateDir, join(state, "git"), resolved, false);
+  } catch {
+    return; // undo выключен (см. `UndoDisabled`)
+  }
+  const shadow: Shadow = { root: resolved, gitDir: join(state, "git") };
+  const hasShadow = isFile(join(shadow.gitDir, "HEAD"));
+  const base = join(state, "sessions");
   if (!isDir(base)) return;
   const cutoff = Date.now() / 1000 - keepDays * 86400;
   const mtime = (d: string): number => {
@@ -934,7 +1150,11 @@ export async function gcUndo(
     }
   };
   const dated = readdirSync(base)
-    .filter((name) => name !== opts.keep && isDir(join(base, name)))
+    // ссылка вместо журнала сессии: через неё lock и удаление ушли бы в её цель
+    .filter((name) => {
+      const path = join(base, name);
+      return name !== opts.keep && !isSymlink(path) && isDir(path) && !isWithin(path, resolved);
+    })
     .map((name) => ({ name, path: join(base, name), mtime: mtime(join(base, name)) }))
     .sort((x, y) => x.mtime - y.mtime);
   const survivors = dated.filter((d) => d.mtime >= cutoff);
@@ -953,7 +1173,7 @@ export async function gcUndo(
     if (release === null) continue;
     try {
       rmtree(d.path);
-      await git(root, ["update-ref", "-d", `refs/luna/undo/${d.name}`]);
+      if (hasShadow) await git(shadow, ["update-ref", "-d", `refs/luna/undo/${d.name}`]);
     } finally {
       release();
     }

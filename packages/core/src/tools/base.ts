@@ -1,9 +1,11 @@
-import type { ResultPart } from "@luna/protocol";
+import type { ResultPart, TurnEvent } from "@luna/protocol";
 import { z } from "zod";
 import { ToolError } from "../errors.ts";
 import type { RelPath } from "../platform/paths.ts";
 import { splitWords } from "../policy/pystr.ts";
+import type { Sandbox } from "../sandbox.ts";
 import type { Workspace } from "../workspace.ts";
+import type { Todo } from "./todos.ts";
 
 export interface ToolOutput {
   content: ResultPart[];
@@ -28,6 +30,8 @@ export const fail = (text: string): ToolOutput => ({
 export interface ToolState {
   /** Файлы, которые агент прочитал или записал: перезаписывать можно только их. */
   seen: Set<RelPath>;
+  /** План агента от `write_todos`. */
+  todos?: Todo[];
 }
 
 export const newToolState = (): ToolState => ({ seen: new Set() });
@@ -38,6 +42,10 @@ export interface ToolContext {
   sessionId: string;
   callId: string;
   state: ToolState;
+  /** Где идут команды `execute`. */
+  sandbox: Sandbox;
+  /** Событие в поток текущего хода (например, обновление списка задач). */
+  emit: (event: TurnEvent) => void;
 }
 
 export interface ToolSpec {
@@ -106,11 +114,16 @@ export function defineTool<S extends z.ZodObject>(def: ToolDef<S>): Tool {
         }
       } catch (err) {
         if (err instanceof ToolError) return fail(`${def.name}: ${err.message}`);
-        const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-        return fail(`${def.name} failed: ${text}`);
+        return failure(def.name, err);
       }
     },
   };
+}
+
+/** Python `Tool.invoke`: исключение обработчика — результат `<name> failed: <Тип>: <текст>`. */
+export function failure(name: string, err: unknown): ToolOutput {
+  const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return fail(`${name} failed: ${text}`);
 }
 
 /** Инструмент мог проигнорировать signal — не ждём его дольше отмены. */

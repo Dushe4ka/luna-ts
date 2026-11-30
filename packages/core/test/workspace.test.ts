@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ToolError, userConfigDir, Workspace } from "@luna/core";
+import { ToolError, userConfigDir, userStateDir, Workspace } from "@luna/core";
 
 const posix = process.platform !== "win32";
 let dir: string;
@@ -147,5 +147,15 @@ describe("userConfigDir", () => {
       "C:\\Users\\u\\AppData\\Roaming\\luna",
     );
     expect(userConfigDir({}, "darwin")).toMatch(/\.config[\\/]luna$/);
+  });
+});
+
+describe("userStateDir", () => {
+  test("XDG_STATE_HOME first, then LOCALAPPDATA on Windows, then ~/.local/state", () => {
+    expect(userStateDir({ XDG_STATE_HOME: "/s" }, "linux")).toBe(join("/s", "luna"));
+    expect(userStateDir({ LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }, "win32")).toBe(
+      "C:\\Users\\u\\AppData\\Local\\luna\\state",
+    );
+    expect(userStateDir({}, "darwin")).toMatch(/\.local[\\/]state[\\/]luna$/);
   });
 });

@@ -15,7 +15,7 @@ import {
 const cwd = toAbsPath(mkdtempSync(join(tmpdir(), "проц-")));
 afterAll(() => rmSync(cwd, { recursive: true, force: true }));
 const run = (command: string, timeoutMs = 10_000, signal?: AbortSignal) =>
-  runCommand(command, { cwd, timeoutMs, signal });
+  runCommand(command, { cwd, timeoutMs, env: process.env, signal });
 
 describe("runCommand", () => {
   test("stdout and exit code", async () => {
@@ -76,13 +76,20 @@ describe("runCommand", () => {
 describe("runArgv stderr", () => {
   const argv = ["/bin/sh", "-c", "echo out; echo err 1>&2"];
   test.skipIf(process.platform === "win32")("merged by default", async () => {
-    expect((await runArgv(argv, { cwd, timeoutMs: 10_000 })).output).toBe("out\nerr\n");
-    const merged = await runArgv(argv, { cwd, timeoutMs: 10_000, stderr: "merge" });
+    expect((await runArgv(argv, { cwd, timeoutMs: 10_000, env: process.env })).output).toBe(
+      "out\nerr\n",
+    );
+    const merged = await runArgv(argv, {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+      stderr: "merge",
+    });
     expect(merged.output).toBe("out\nerr\n");
   });
 
   test.skipIf(process.platform === "win32")("discarded on request", async () => {
-    const r = await runArgv(argv, { cwd, timeoutMs: 10_000, stderr: "discard" });
+    const r = await runArgv(argv, { cwd, timeoutMs: 10_000, env: process.env, stderr: "discard" });
     expect(r).toEqual({
       exitCode: 0,
       output: "out\n",
@@ -93,14 +100,58 @@ describe("runArgv stderr", () => {
   });
 });
 
+describe("stderr separate", () => {
+  test("runCommand keeps stdout and stderr apart", async () => {
+    const r = await runCommand("echo out; echo err 1>&2", {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+      stderr: "separate",
+    });
+    expect(r).toEqual({
+      exitCode: 0,
+      output: "out\n",
+      stderrText: "err\n",
+      timedOut: false,
+      aborted: false,
+      truncated: false,
+    });
+  });
+
+  test("a spawn failure lands in stderrText", async () => {
+    const r = await runArgv(["/нет/такой/программы"], {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+      stderr: "separate",
+    });
+    expect(r.exitCode).toBe(127);
+    expect(r.output).toBe("");
+    expect(r.stderrText).toContain("failed to start /нет/такой/программы");
+  });
+});
+
 describe("runArgv truncation", () => {
   test.skipIf(process.platform === "win32")("a capped output is flagged", async () => {
     const argv = ["/bin/sh", "-c", "printf '%0100d' 0"];
-    const capped = await runArgv(argv, { cwd, timeoutMs: 10_000, maxOutput: 10 });
+    const capped = await runArgv(argv, { cwd, timeoutMs: 10_000, env: process.env, maxOutput: 10 });
     expect(capped.truncated).toBe(true);
     expect(capped.output).toContain("characters truncated");
-    const whole = await runArgv(argv, { cwd, timeoutMs: 10_000, maxOutput: 100 });
+    const whole = await runArgv(argv, { cwd, timeoutMs: 10_000, env: process.env, maxOutput: 100 });
     expect(whole.truncated).toBe(false);
+  });
+});
+
+describe("runArgv input", () => {
+  test("input reaches stdin and closes it", async () => {
+    const r = await runCommand("cat", {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+      input: "через stdin\n",
+    });
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toBe("через stdin\n");
   });
 });
 

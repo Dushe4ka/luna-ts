@@ -4,18 +4,58 @@ import {
   type ToolResultBlock,
   toolCalls,
   toolResultsMessage,
+  userMessage,
 } from "@luna/protocol";
 import type { EventRecord } from "./eventlog.ts";
 
 const MESSAGE_TYPES: ReadonlySet<string> = new Set(["user", "assistant", "tool_results"]);
 export const CANCELLED_RESULT_TEXT = "cancelled by the user";
 
-/** Контекст модели из журнала. Компакция и rewind добавятся в фазе 3. */
+/** Видимое сообщение журнала с его позицией и ходом (Python `Entry`). */
+export interface ContextEntry {
+  seq: number;
+  turnId: string | null;
+  message: Message;
+}
+
+interface Scan {
+  entries: ContextEntry[];
+  summary: string | null;
+  cut: number;
+}
+
+/** Python `Session._scan`: сообщения, последняя сводка и её отсечка. Rewind — в фазе 3c. */
+function scan(records: readonly EventRecord[]): Scan {
+  const entries: ContextEntry[] = [];
+  let summary: string | null = null;
+  let cut = 0;
+  let turn: string | null = null;
+  for (const r of records) {
+    if (r.type === "turn_started") turn = r.payload.turn_id as string;
+    else if (MESSAGE_TYPES.has(r.type)) {
+      entries.push({ seq: r.seq, turnId: turn, message: Message.parse(r.payload.message) });
+    } else if (r.type === "compacted") {
+      summary = r.payload.summary as string;
+      cut = Number(r.payload.upto_seq);
+    }
+  }
+  return { entries, summary, cut };
+}
+
+/** Видимые сообщения (после компакции) с позициями (Python `Session.entries`). */
+export function contextEntries(records: readonly EventRecord[]): ContextEntry[] {
+  const { entries, cut } = scan(records);
+  return entries.filter((e) => e.seq > cut);
+}
+
+/** Контекст модели: сводка (если была компакция), затем видимые сообщения, вызовы закрыты. */
 export function buildContext(records: readonly EventRecord[]): Message[] {
-  const messages = records
-    .filter((r) => MESSAGE_TYPES.has(r.type))
-    .map((r) => Message.parse(r.payload.message));
-  return patchDangling(messages);
+  const { entries, summary, cut } = scan(records);
+  const out = summary
+    ? [userMessage(`<summary of the earlier conversation>\n${summary}\n</summary>`)]
+    : [];
+  for (const e of entries) if (e.seq > cut) out.push(e.message);
+  return patchDangling(out);
 }
 
 /** Закрывает tool calls без результатов (краш или отмена) результатом «cancelled». */

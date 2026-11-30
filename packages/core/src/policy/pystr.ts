@@ -34,6 +34,27 @@ export function strip(s: string): string {
   return lo === 0 && hi === s.length ? s : s.slice(lo, hi);
 }
 
+/** Python `str.rstrip()` без аргументов. */
+export function rstrip(s: string): string {
+  let hi = s.length;
+  while (hi > 0 && isSpace(s[hi - 1] as string)) hi--;
+  return hi === s.length ? s : s.slice(0, hi);
+}
+
+/** Сравнение строк по code point, как `sorted()` в Python. */
+export function comparePy(a: string, b: string): number {
+  const ai = a[Symbol.iterator]();
+  const bi = b[Symbol.iterator]();
+  for (;;) {
+    const x = ai.next();
+    const y = bi.next();
+    if (x.done) return y.done ? 0 : -1;
+    if (y.done) return 1;
+    const d = (x.value.codePointAt(0) ?? 0) - (y.value.codePointAt(0) ?? 0);
+    if (d !== 0) return d;
+  }
+}
+
 /** Python `str.split()` без аргументов (одним проходом: регулярка на длинной строке медленна). */
 export function splitWords(s: string): string[] {
   const out: string[] = [];
@@ -190,4 +211,100 @@ export function splitlines(text: string): string[] {
   }
   if (start < text.length) lines.push(text.slice(start));
   return lines;
+}
+
+/** Python `format(n, "g")`: 6 значащих цифр, без хвостовых нулей, экспонента вне `[-4, 6)`. */
+export function pyFormatG(n: number): string {
+  if (!Number.isFinite(n)) return Number.isNaN(n) ? "nan" : n > 0 ? "inf" : "-inf";
+  if (n === 0) return Object.is(n, -0) ? "-0" : "0";
+  const sign = n < 0 ? "-" : "";
+  // `toExponential` округляет середину вверх, Python — к чётному по точному значению double:
+  // 101 точная значащая цифра, округление до 6 — вручную
+  const [m, e] = Math.abs(n).toExponential(100).split("e") as [string, string];
+  const all = m.replace(".", "");
+  let power = Number(e);
+  let head = all.slice(0, 6);
+  const rest = all.slice(6);
+  const up =
+    rest[0] !== undefined &&
+    (rest[0] > "5" ||
+      (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || Number(head.at(-1)) % 2 === 1)));
+  if (up) {
+    head = String(Number(head) + 1);
+    if (head.length > 6) {
+      head = head.slice(0, 6);
+      power++;
+    }
+  }
+  const trimZeros = (s: string) => s.replace(/0+$/, "");
+  if (power < -4 || power >= 6) {
+    const frac = trimZeros(head.slice(1));
+    const exp = `e${power < 0 ? "-" : "+"}${String(Math.abs(power)).padStart(2, "0")}`;
+    return `${sign}${head[0]}${frac ? `.${frac}` : ""}${exp}`;
+  }
+  const digits = power < 0 ? `${"0".repeat(-power)}${head}` : head;
+  const point = power < 0 ? 1 : power + 1;
+  const frac = trimZeros(digits.slice(point));
+  return `${sign}${digits.slice(0, point)}${frac ? `.${frac}` : ""}`;
+}
+
+/**
+ * Python `json.dumps(value, ensure_ascii=False)`: разделители `", "` и `": "`, не-ASCII как
+ * есть. Числа — как в {@link pyStr}: безопасное целое как `int`, остальное как `float`.
+ */
+export function pyJsonDumps(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (value === true) return "true";
+  if (value === false) return "false";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (Number.isNaN(value)) return "NaN";
+    if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
+    return Number.isSafeInteger(value) ? String(value) : floatRepr(value);
+  }
+  if (typeof value === "bigint") return String(value);
+  if (Array.isArray(value)) return `[${value.map(pyJsonDumps).join(", ")}]`;
+  if (typeof value === "object") {
+    const items = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${JSON.stringify(k)}: ${pyJsonDumps(v)}`);
+    return `{${items.join(", ")}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+/** Python `json.dumps(value)` (по умолчанию `ensure_ascii=True`): не-ASCII как `\\uXXXX`. */
+export function pyJsonDumpsAscii(value: unknown): string {
+  return pyJsonDumps(value).replace(
+    /[\u007f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+const SURROGATE = /[\uD800-\uDFFF]/;
+
+/** Python `len(s)`: число кодовых точек, а не кодовых единиц UTF-16. */
+export function pyLen(s: string): number {
+  if (!SURROGATE.test(s)) return s.length;
+  let n = 0;
+  for (const _ of s) n++;
+  return n;
+}
+
+/** Python `s[start:end]` по кодовым точкам (отрицательные индексы — от конца). */
+export function pySlice(s: string, start?: number, end?: number): string {
+  const points = SURROGATE.test(s) ? Array.from(s) : null;
+  const len = points?.length ?? s.length;
+  const bound = (i: number | undefined, fallback: number) =>
+    i === undefined ? fallback : i < 0 ? Math.max(0, len + i) : Math.min(i, len);
+  const lo = bound(start, 0);
+  const hi = bound(end, len);
+  if (hi <= lo) return "";
+  return points ? points.slice(lo, hi).join("") : s.slice(lo, hi);
+}
+
+/** Локальная дата `YYYY-MM-DD` (Python `date.today().isoformat()`). */
+export function localIsoDate(now: Date = new Date()): string {
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+  return `${pad(now.getFullYear(), 4)}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }

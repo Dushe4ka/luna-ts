@@ -31,6 +31,7 @@ test.if(process.platform === "win32")(
     await runCommand("sh -c 'cat /proc/$$/winpid > winpid.txt; exec sleep 60'", {
       cwd,
       timeoutMs: 1_500,
+      env: process.env,
     });
     const winpid = Number(readFileSync(join(cwd, "winpid.txt"), "utf8").trim());
     await Bun.sleep(500);

@@ -64,3 +64,19 @@ export function userConfigDir(
   if (platform === "win32" && env.APPDATA) return win32.join(env.APPDATA, "luna");
   return join(homedir(), ".config", "luna");
 }
+
+/**
+ * Каталог состояния Luna вне проектов (теневые git-репозитории и журналы /undo):
+ * `$XDG_STATE_HOME/luna` → `%LOCALAPPDATA%\luna\state` → `~/.local/state/luna`.
+ */
+export function userStateDir(
+  env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (env.XDG_STATE_HOME) return join(env.XDG_STATE_HOME, "luna");
+  if (platform === "win32" && env.LOCALAPPDATA)
+    return win32.join(env.LOCALAPPDATA, "luna", "state");
+  // как Python `expanduser("~")`: на POSIX — `$HOME`
+  const home = (platform !== "win32" && env.HOME) || homedir();
+  return join(home, ".local", "state", "luna");
+}

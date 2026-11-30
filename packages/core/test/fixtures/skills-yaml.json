@@ -1,0 +1,935 @@
+{
+  "loads": [
+    {
+      "text": "---\nname: x\ndescription: =\n---\nB\n",
+      "meta": {}
+    },
+    {
+      "text": "---\nname: x\ndescription: <<\n---\nB\n",
+      "meta": {}
+    },
+    {
+      "text": "---\nname: x\ndescription: y\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "y"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: n\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "n"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: Y\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "Y"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: N\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "N"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: yes\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": true
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: No\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": false
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: ON\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": true
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: oFF\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "oFF"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: True\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": true
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: FALSE\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": false
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: ~\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": null
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: \n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": null
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: null\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": null
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: Null\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": null
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: NULL\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": null
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1:30\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 90
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 190:20:30\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 685230
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 0b101\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 5
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 010\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 8
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 0x1F\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 31
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1_000\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 1000
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1__0\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 10
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: +1\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 1
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: -0\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 0
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: .inf\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "float": "inf"
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: -.Inf\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "float": "-inf"
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: .NaN\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "float": "nan"
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1e3\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "1e3"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1.5e3\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "1.5e3"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1.5e+3\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 1500.0
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 12e03\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "12e03"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1.\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 1.0
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 0.\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 0.0
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: -.5\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "-.5"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: .5\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 0.5
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 1_0.5\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": 10.5
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 0o17\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "0o17"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-1-1 10:00:00\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01T10:00:00Z\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-1-1\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "2024-1-1"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01 10:00:00.\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01t10:00:00.5 +03:00\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-1-1 1:00:00Z\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": {
+          "date": true
+        }
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-13-45\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-02-30\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 2024-01-01 25:00:00\n---\nB\n",
+      "meta": {
+        "python_error": "ValueError"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: !foo x\n---\nB\n",
+      "meta": {}
+    },
+    {
+      "text": "---\nname: x\ndescription: !!python/object:os.system x\n---\nB\n",
+      "meta": {}
+    },
+    {
+      "text": "---\nname: x\ndescription: &a x\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "x"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: *a\n---\nB\n",
+      "meta": {}
+    },
+    {
+      "text": "---\nname: x\ndescription: a #b\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "a"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: x]\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "x]"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: --- x\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "--- x"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: ...\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "..."
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: 'q'\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "q"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: \"d\"\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: |\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": ""
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: >\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": ""
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: it's\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "it's"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: ünï 日本\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "ünï 日本"
+      }
+    },
+    {
+      "text": "---\ny: v\nname: y\ndescription: d\n---\nB\n",
+      "meta": {
+        "y": "v",
+        "name": "y",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nn: v\nname: n\ndescription: d\n---\nB\n",
+      "meta": {
+        "n": "v",
+        "name": "n",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nyes: v\nname: yes\ndescription: d\n---\nB\n",
+      "meta": {
+        "true": "v",
+        "name": true,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nno: v\nname: no\ndescription: d\n---\nB\n",
+      "meta": {
+        "false": "v",
+        "name": false,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\non: v\nname: on\ndescription: d\n---\nB\n",
+      "meta": {
+        "true": "v",
+        "name": true,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\n1: v\nname: 1\ndescription: d\n---\nB\n",
+      "meta": {
+        "1": "v",
+        "name": 1,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\n~: v\nname: ~\ndescription: d\n---\nB\n",
+      "meta": {
+        "": "v",
+        "name": null,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\n1:30: v\nname: 1:30\ndescription: d\n---\nB\n",
+      "meta": {
+        "90": "v",
+        "name": 90,
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nbase: &b {name: x, description: d}\nm:\n  <<: *b\n  extra: 1\nname: x\ndescription: d\n---\nB\n",
+      "meta": {
+        "base": {
+          "name": "x",
+          "description": "d"
+        },
+        "m": {
+          "name": "x",
+          "description": "d",
+          "extra": 1
+        },
+        "name": "x",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nname: x\nname: y\ndescription: d\n---\nB\n",
+      "meta": {
+        "name": "y",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\nname: x\ndescription: d\n---\n---\nB\n",
+      "meta": {
+        "name": "x",
+        "description": "d"
+      }
+    },
+    {
+      "text": "---\n[x\n---\nB\n",
+      "meta": {}
+    }
+  ],
+  "dumps": [
+    {
+      "description": "Fix CI: \"ruff\" + tests # always",
+      "ts": "name: n\ndescription: 'Fix CI: \"ruff\" + tests # always'\n",
+      "py": "Fix CI: \"ruff\" + tests # always"
+    },
+    {
+      "description": "=",
+      "ts": "name: n\ndescription: '='\n",
+      "py": "="
+    },
+    {
+      "description": "<<",
+      "ts": "name: n\ndescription: '<<'\n",
+      "py": "<<"
+    },
+    {
+      "description": "y",
+      "ts": "name: n\ndescription: y\n",
+      "py": "y"
+    },
+    {
+      "description": "n",
+      "ts": "name: n\ndescription: n\n",
+      "py": "n"
+    },
+    {
+      "description": "Y",
+      "ts": "name: n\ndescription: Y\n",
+      "py": "Y"
+    },
+    {
+      "description": "N",
+      "ts": "name: n\ndescription: N\n",
+      "py": "N"
+    },
+    {
+      "description": "yes",
+      "ts": "name: n\ndescription: 'yes'\n",
+      "py": "yes"
+    },
+    {
+      "description": "No",
+      "ts": "name: n\ndescription: 'No'\n",
+      "py": "No"
+    },
+    {
+      "description": "ON",
+      "ts": "name: n\ndescription: 'ON'\n",
+      "py": "ON"
+    },
+    {
+      "description": "off",
+      "ts": "name: n\ndescription: 'off'\n",
+      "py": "off"
+    },
+    {
+      "description": "true",
+      "ts": "name: n\ndescription: 'true'\n",
+      "py": "true"
+    },
+    {
+      "description": "False",
+      "ts": "name: n\ndescription: 'False'\n",
+      "py": "False"
+    },
+    {
+      "description": "~",
+      "ts": "name: n\ndescription: '~'\n",
+      "py": "~"
+    },
+    {
+      "description": "null",
+      "ts": "name: n\ndescription: 'null'\n",
+      "py": "null"
+    },
+    {
+      "description": "NULL",
+      "ts": "name: n\ndescription: 'NULL'\n",
+      "py": "NULL"
+    },
+    {
+      "description": "1:30",
+      "ts": "name: n\ndescription: '1:30'\n",
+      "py": "1:30"
+    },
+    {
+      "description": "190:20:30",
+      "ts": "name: n\ndescription: '190:20:30'\n",
+      "py": "190:20:30"
+    },
+    {
+      "description": "0b101",
+      "ts": "name: n\ndescription: '0b101'\n",
+      "py": "0b101"
+    },
+    {
+      "description": "010",
+      "ts": "name: n\ndescription: '010'\n",
+      "py": "010"
+    },
+    {
+      "description": "0x1F",
+      "ts": "name: n\ndescription: '0x1F'\n",
+      "py": "0x1F"
+    },
+    {
+      "description": "1_000",
+      "ts": "name: n\ndescription: '1_000'\n",
+      "py": "1_000"
+    },
+    {
+      "description": "+1",
+      "ts": "name: n\ndescription: '+1'\n",
+      "py": "+1"
+    },
+    {
+      "description": "-0",
+      "ts": "name: n\ndescription: '-0'\n",
+      "py": "-0"
+    },
+    {
+      "description": ".inf",
+      "ts": "name: n\ndescription: '.inf'\n",
+      "py": ".inf"
+    },
+    {
+      "description": "-.Inf",
+      "ts": "name: n\ndescription: '-.Inf'\n",
+      "py": "-.Inf"
+    },
+    {
+      "description": ".NaN",
+      "ts": "name: n\ndescription: '.NaN'\n",
+      "py": ".NaN"
+    },
+    {
+      "description": "1e3",
+      "ts": "name: n\ndescription: 1e3\n",
+      "py": "1e3"
+    },
+    {
+      "description": "1.5e+3",
+      "ts": "name: n\ndescription: '1.5e+3'\n",
+      "py": "1.5e+3"
+    },
+    {
+      "description": "1.",
+      "ts": "name: n\ndescription: '1.'\n",
+      "py": "1."
+    },
+    {
+      "description": "-.5",
+      "ts": "name: n\ndescription: -.5\n",
+      "py": "-.5"
+    },
+    {
+      "description": ".5",
+      "ts": "name: n\ndescription: '.5'\n",
+      "py": ".5"
+    },
+    {
+      "description": "1_0.5",
+      "ts": "name: n\ndescription: '1_0.5'\n",
+      "py": "1_0.5"
+    },
+    {
+      "description": "0o17",
+      "ts": "name: n\ndescription: 0o17\n",
+      "py": "0o17"
+    },
+    {
+      "description": "2024-01-01",
+      "ts": "name: n\ndescription: '2024-01-01'\n",
+      "py": "2024-01-01"
+    },
+    {
+      "description": "2024-1-1 10:00:00",
+      "ts": "name: n\ndescription: '2024-1-1 10:00:00'\n",
+      "py": "2024-1-1 10:00:00"
+    },
+    {
+      "description": "2024-01-01T10:00:00Z",
+      "ts": "name: n\ndescription: '2024-01-01T10:00:00Z'\n",
+      "py": "2024-01-01T10:00:00Z"
+    },
+    {
+      "description": "!foo",
+      "ts": "name: n\ndescription: '!foo'\n",
+      "py": "!foo"
+    },
+    {
+      "description": "&a",
+      "ts": "name: n\ndescription: '&a'\n",
+      "py": "&a"
+    },
+    {
+      "description": "*a",
+      "ts": "name: n\ndescription: '*a'\n",
+      "py": "*a"
+    },
+    {
+      "description": "@x",
+      "ts": "name: n\ndescription: '@x'\n",
+      "py": "@x"
+    },
+    {
+      "description": "`x",
+      "ts": "name: n\ndescription: '`x'\n",
+      "py": "`x"
+    },
+    {
+      "description": "%x",
+      "ts": "name: n\ndescription: '%x'\n",
+      "py": "%x"
+    },
+    {
+      "description": "? x",
+      "ts": "name: n\ndescription: '? x'\n",
+      "py": "? x"
+    },
+    {
+      "description": "?x",
+      "ts": "name: n\ndescription: ?x\n",
+      "py": "?x"
+    },
+    {
+      "description": "- a",
+      "ts": "name: n\ndescription: '- a'\n",
+      "py": "- a"
+    },
+    {
+      "description": "-",
+      "ts": "name: n\ndescription: '-'\n",
+      "py": "-"
+    },
+    {
+      "description": ":x",
+      "ts": "name: n\ndescription: :x\n",
+      "py": ":x"
+    },
+    {
+      "description": "a: b",
+      "ts": "name: n\ndescription: 'a: b'\n",
+      "py": "a: b"
+    },
+    {
+      "description": "a :b",
+      "ts": "name: n\ndescription: a :b\n",
+      "py": "a :b"
+    },
+    {
+      "description": "a #b",
+      "ts": "name: n\ndescription: 'a #b'\n",
+      "py": "a #b"
+    },
+    {
+      "description": "a#b",
+      "ts": "name: n\ndescription: a#b\n",
+      "py": "a#b"
+    },
+    {
+      "description": "#x",
+      "ts": "name: n\ndescription: '#x'\n",
+      "py": "#x"
+    },
+    {
+      "description": "[x",
+      "ts": "name: n\ndescription: '[x'\n",
+      "py": "[x"
+    },
+    {
+      "description": "{x",
+      "ts": "name: n\ndescription: '{x'\n",
+      "py": "{x"
+    },
+    {
+      "description": "x]",
+      "ts": "name: n\ndescription: x]\n",
+      "py": "x]"
+    },
+    {
+      "description": ",x",
+      "ts": "name: n\ndescription: ',x'\n",
+      "py": ",x"
+    },
+    {
+      "description": "|",
+      "ts": "name: n\ndescription: '|'\n",
+      "py": "|"
+    },
+    {
+      "description": ">",
+      "ts": "name: n\ndescription: '>'\n",
+      "py": ">"
+    },
+    {
+      "description": "--- x",
+      "ts": "name: n\ndescription: --- x\n",
+      "py": "--- x"
+    },
+    {
+      "description": "---",
+      "ts": "name: n\ndescription: ---\n",
+      "py": "---"
+    },
+    {
+      "description": "...",
+      "ts": "name: n\ndescription: ...\n",
+      "py": "..."
+    },
+    {
+      "description": "  lead",
+      "ts": "name: n\ndescription: '  lead'\n",
+      "py": "  lead"
+    },
+    {
+      "description": "trail  ",
+      "ts": "name: n\ndescription: 'trail  '\n",
+      "py": "trail  "
+    },
+    {
+      "description": "'q'",
+      "ts": "name: n\ndescription: \"'q'\"\n",
+      "py": "'q'"
+    },
+    {
+      "description": "\"d\"",
+      "ts": "name: n\ndescription: '\"d\"'\n",
+      "py": "\"d\""
+    },
+    {
+      "description": "it's: x",
+      "ts": "name: n\ndescription: \"it's: x\"\n",
+      "py": "it's: x"
+    },
+    {
+      "description": "ünïcødé ✓ 日本",
+      "ts": "name: n\ndescription: ünïcødé ✓ 日本\n",
+      "py": "ünïcødé ✓ 日本"
+    },
+    {
+      "description": "tab\there",
+      "ts": "name: n\ndescription: 'tab\there'\n",
+      "py": "tab\there"
+    },
+    {
+      "description": "a\tb c",
+      "ts": "name: n\ndescription: 'a\tb c'\n",
+      "py": "a\tb c"
+    },
+    {
+      "description": "﻿bom",
+      "ts": "name: n\ndescription: ﻿bom\n",
+      "py": "﻿bom"
+    },
+    {
+      "description": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "ts": "name: n\ndescription: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+      "py": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "description": "a b",
+      "ts": "name: n\ndescription: a b\n",
+      "py": "a b"
+    },
+    {
+      "description": "C:\\path\\x",
+      "ts": "name: n\ndescription: C:\\path\\x\n",
+      "py": "C:\\path\\x"
+    },
+    {
+      "description": "100%",
+      "ts": "name: n\ndescription: 100%\n",
+      "py": "100%"
+    },
+    {
+      "description": "a, b",
+      "ts": "name: n\ndescription: a, b\n",
+      "py": "a, b"
+    },
+    {
+      "description": "{}",
+      "ts": "name: n\ndescription: '{}'\n",
+      "py": "{}"
+    },
+    {
+      "description": "[]",
+      "ts": "name: n\ndescription: '[]'\n",
+      "py": "[]"
+    }
+  ]
+}
