@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -52,6 +53,12 @@ beforeAll(() => {
     GIT_AUTHOR_EMAIL: "t@t",
     GIT_COMMITTER_NAME: "t",
     GIT_COMMITTER_EMAIL: "t@t",
+    // никакого фонового gc/maintenance: он пересоздаёт файлы в .git, пока тест их подменяет
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: "gc.auto",
+    GIT_CONFIG_VALUE_0: "0",
+    GIT_CONFIG_KEY_1: "maintenance.auto",
+    GIT_CONFIG_VALUE_1: "false",
   };
 });
 afterAll(() => {
@@ -344,10 +351,26 @@ describe("dirtyPaths never runs git against the user's repository config", () =>
     });
   });
 
-  gitTest("a status that times out is reported as a timeout, not as unreadable", async () => {
+  // git читает alternates пользователя: FIFO там держит git до таймаута — детерминированно,
+  // в отличие от `timeoutMs: 1`, который быстрый git на Linux успевал обогнать
+  posixGitTest("a status that times out is reported as a timeout, not as unreadable", async () => {
     await git(tmp, "init", "-q");
     write("a.txt", "a\n");
-    expect(await gitStatusResult(tmp, { timeoutMs: 1 })).toBe("timeout");
+    await git(tmp, "add", ".");
+    await git(tmp, "commit", "-qm", "a"); // status читает объекты HEAD — а с ними и alternates
+    write("a.txt", "b\n");
+    mkdirSync(join(tmp, ".git", "objects", "info"), { recursive: true });
+    await runArgv(["mkfifo", join(tmp, ".git", "objects", "info", "alternates")], {
+      cwd: toAbsPath(tmp),
+      timeoutMs: 5_000,
+      env: process.env,
+    });
+    expect(await gitStatusResult(tmp, { timeoutMs: 300 })).toBe("timeout");
+  });
+
+  gitTest("a status that does not time out reads the state; a bad HEAD is unreadable", async () => {
+    await git(tmp, "init", "-q");
+    write("a.txt", "a\n");
     expect(await gitStatusResult(tmp)).toEqual(["a.txt"]);
     writeFileSync(join(tmp, ".git", "HEAD"), "ref: refs/heads/../../evil\n");
     expect(await gitStatusResult(tmp)).toBe("unreadable");
@@ -405,8 +428,10 @@ describe("a planted .git never points status at another repository", () => {
     write("mine.txt", "m\n");
     await git(tmp, "add", ".");
     await git(tmp, "commit", "-qm", "m");
-    rmSync(join(tmp, ".git", name), { recursive: true, force: true });
-    symlinkSync(join(other, ".git", name), join(tmp, ".git", name));
+    // переименование освобождает имя атомарно (rmSync каталога objects на macOS CI не всегда успевал)
+    const own = join(tmp, ".git", name);
+    if (existsSync(own)) renameSync(own, join(tmp, `${name}.moved`));
+    symlinkSync(join(other, ".git", name), own);
   }
   const otherHead = async () => (await git(other, "rev-parse", "HEAD")).trim();
 
