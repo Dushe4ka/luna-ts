@@ -1,0 +1,259 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AgentManager, EventLog } from "@luna/core";
+import type { TurnEvent } from "@luna/protocol";
+// Внутреннее управление ходом (как `_begin_turn` в Python-тесте): только для теста.
+import { BEGIN_TURN, END_TURN } from "../../../packages/core/src/util/turnctl.ts";
+import type { AgentBundle } from "../src/agent.ts";
+import {
+  RuntimeRegistry,
+  type SessionBuild,
+  type SessionRuntime,
+  WorkdirMismatch,
+} from "../src/server/runtime.ts";
+import { SessionStateStore } from "../src/session-state.ts";
+import { cleanup, type Env, makeEnv } from "./support/server.ts";
+
+let tmp: string;
+let env: Env;
+let wd: string;
+let log: EventLog;
+const registries: RuntimeRegistry[] = [];
+
+beforeEach(() => {
+  ({ tmp, env } = makeEnv("runtime-"));
+  wd = join(tmp, "проект");
+  mkdirSync(wd);
+  wd = realpathSync(wd);
+  log = new EventLog(join(tmp, "log.db"));
+});
+afterEach(async () => {
+  for (const r of registries.splice(0)) await r.aclose();
+  log.close();
+  cleanup(tmp);
+});
+
+class FakeBundle {
+  closed = false;
+  async close(): Promise<void> {
+    this.closed = true;
+  }
+}
+const fake = () => new FakeBundle() as unknown as AgentBundle & FakeBundle;
+
+type Built = Array<[string, string, string | null]>;
+
+const registry = (opts: { built?: Built; capacity?: number; build?: SessionBuild } = {}) => {
+  const build: SessionBuild =
+    opts.build ??
+    (async (runtime: SessionRuntime) => {
+      const cfg = runtime.config();
+      opts.built?.push([runtime.id, cfg.provider, cfg.model]);
+      return fake();
+    });
+  const reg = new RuntimeRegistry(build, {
+    log,
+    manager: new AgentManager(),
+    env,
+    ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
+  });
+  registries.push(reg);
+  return reg;
+};
+
+const stored = (id: string) => {
+  const store = new SessionStateStore(env);
+  try {
+    return store.load(id, wd);
+  } finally {
+    store.close();
+  }
+};
+
+describe("RuntimeRegistry / SessionRuntime", () => {
+  test("each session gets its own bundle", async () => {
+    const reg = registry();
+    const a = await reg.get("t1", wd);
+    const b = await reg.get("t2", wd);
+    expect(await a.bundle()).not.toBe(await b.bundle());
+    expect(await reg.get("t1", wd)).toBe(a);
+    expect(await a.bundle()).toBe(await a.bundle()); // собирается один раз
+  });
+
+  test("concurrent gets of one session share one runtime", async () => {
+    const reg = registry();
+    const [a, b] = await Promise.all([reg.get("t1", wd), reg.get("t1", wd)]);
+    expect(a).toBe(b);
+  });
+
+  test("an unknown id creates the session with that id", async () => {
+    const reg = registry();
+    await reg.get("fresh", wd);
+    expect(reg.log.info("fresh")?.workdir).toBe(wd as never);
+  });
+
+  test("switch model rebuilds, closes the old bundle and persists", async () => {
+    const built: Built = [];
+    const rt = await registry({ built }).get("t1", wd);
+    const old = (await rt.bundle()) as unknown as FakeBundle;
+    await rt.switchModel("gpt-5");
+    expect(built.at(-1)?.[2]).toBe("gpt-5");
+    expect(old.closed).toBe(true);
+    expect(stored("t1").model).toBe("gpt-5");
+  });
+
+  test("a failed switch restores the previous model and bundle", async () => {
+    const build: SessionBuild = async (runtime) => {
+      if (runtime.state.model === "bad") throw new Error("unknown model");
+      return fake();
+    };
+    const rt = await registry({ build }).get("t1", wd);
+    const old = (await rt.bundle()) as unknown as FakeBundle;
+    await expect(rt.switchModel("bad")).rejects.toThrow("unknown model");
+    expect(rt.state.model).toBeNull();
+    expect((await rt.bundle()) as unknown).toBe(old);
+    expect(old.closed).toBe(false);
+    expect(stored("t1").model).toBeNull();
+  });
+
+  test("switch provider resets the model", async () => {
+    const rt = await registry().get("t1", wd);
+    await rt.switchModel("m1");
+    await rt.switchProvider("openai");
+    expect([rt.state.provider, rt.state.model]).toEqual(["openai", null]);
+    expect(rt.config().provider).toBe("openai");
+  });
+
+  test("the plan flag is per session", async () => {
+    const reg = registry();
+    const one = await reg.get("t1", wd);
+    const two = await reg.get("t2", wd);
+    one.setPlan(true);
+    expect(one.state.plan).toBe(true);
+    expect(two.state.plan).toBe(false);
+  });
+
+  test("LRU evicts idle runtimes, closes them and reloads their state", async () => {
+    const reg = registry({ capacity: 1 });
+    const first = await reg.get("t1", wd);
+    const bundle = (await first.bundle()) as unknown as FakeBundle;
+    first.setPlan(true);
+    await reg.get("t2", wd);
+    expect(bundle.closed).toBe(true);
+    const again = await reg.get("t1", wd);
+    expect(again).not.toBe(first);
+    expect(again.state.plan).toBe(true);
+  });
+
+  test("the same session with another workdir is refused", async () => {
+    const reg = registry();
+    await reg.get("t1", wd);
+    const other = join(wd, "other");
+    await expect(reg.get("t1", other)).rejects.toBeInstanceOf(WorkdirMismatch);
+    await reg.drop("t1"); // и когда он не загружен
+    await expect(reg.get("t1", other)).rejects.toBeInstanceOf(WorkdirMismatch);
+  });
+
+  test("a runtime waiting for approval is never evicted", async () => {
+    const reg = registry({ capacity: 1 });
+    const waiting = await reg.get("t1", wd);
+    void waiting.session.expectDecision("c1"); // пауза на подтверждении, блокировка свободна
+    await reg.get("t2", wd);
+    expect(await reg.get("t1", wd)).toBe(waiting);
+  });
+
+  test("a running session is never evicted", async () => {
+    const reg = registry({ capacity: 1 });
+    const running = await reg.get("t1", wd);
+    running.session[BEGIN_TURN]();
+    try {
+      await reg.get("t2", wd);
+      expect(await reg.get("t1", wd)).toBe(running);
+    } finally {
+      running.session[END_TURN]();
+    }
+  });
+
+  test("a session with a mutating command in flight is never evicted", async () => {
+    const reg = registry({ capacity: 1 });
+    const busy = await reg.get("t1", wd);
+    await busy.lock.run(async () => {
+      await reg.get("t2", wd);
+      expect(reg.peek("t1")).toBe(busy);
+    });
+  });
+
+  test("a failed auto-reload is an out-of-turn notice", async () => {
+    let calls = 0;
+    const build: SessionBuild = async () => {
+      calls += 1;
+      if (calls > 1) throw new Error("bad mcp.json");
+      return fake();
+    };
+    const rt = await registry({ build }).get("t1", wd);
+    await rt.bundle();
+    const seen: TurnEvent[] = [];
+    rt.listen((e) => seen.push(e));
+    rt.reloadAfterTurn = true;
+    await rt.afterTurn();
+    expect(seen).toEqual([
+      { event: "notice", level: "error", text: "auto-reload failed: bad mcp.json" },
+    ]);
+    expect(rt.reloadAfterTurn).toBe(false);
+  });
+
+  test("a changed subagents.toml rebuilds after the turn", async () => {
+    let calls = 0;
+    const build: SessionBuild = async () => {
+      calls += 1;
+      return fake();
+    };
+    const rt = await registry({ build }).get("t1", wd);
+    await rt.bundle();
+    const seen: TurnEvent[] = [];
+    rt.listen((e) => seen.push(e));
+    await rt.afterTurn();
+    expect(calls).toBe(1);
+    expect(seen).toEqual([]);
+    mkdirSync(join(wd, ".luna"));
+    writeFileSync(join(wd, ".luna", "subagents.toml"), '[subagent.new]\nprompt = "p"\n');
+    await rt.afterTurn();
+    expect(calls).toBe(2);
+    expect(seen).toEqual([
+      { event: "notice", level: "info", text: "auto-reloaded — new capabilities are live" },
+    ]);
+    await rt.afterTurn();
+    expect(calls).toBe(2);
+  });
+
+  test("an out-of-turn approval is kept until it is answered", async () => {
+    const rt = await registry().get("t1", wd);
+    void rt.session.expectDecision("c1");
+    const approval: TurnEvent = {
+      event: "approval_needed",
+      value: {
+        action_requests: [
+          { call_id: "c1", name: "delete", args: {}, description: "", suggested_rule: "delete" },
+        ],
+      },
+    };
+    rt.session.notify(approval);
+    expect(rt.pendingOutOfTurn()).toEqual([approval]);
+    rt.answered("c1");
+    expect(rt.pendingOutOfTurn()).toEqual([]);
+  });
+
+  test("aclose closes the bundle and stops listening", async () => {
+    const reg = registry();
+    const rt = await reg.get("t1", wd);
+    const bundle = (await rt.bundle()) as unknown as FakeBundle;
+    const seen: TurnEvent[] = [];
+    rt.listen((e) => seen.push(e));
+    await reg.drop("t1");
+    expect(bundle.closed).toBe(true);
+    expect(reg.peek("t1")).toBeNull();
+    rt.session.notify({ event: "notice", level: "info", text: "late" });
+    expect(seen).toEqual([]);
+  });
+});

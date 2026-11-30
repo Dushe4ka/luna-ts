@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
@@ -15,7 +15,6 @@ import {
   toAbsPath,
   UndoDisabled,
   UndoJournal,
-  userConfigDir,
   userStateDir,
   Workspace,
 } from "@luna/core";
@@ -25,6 +24,7 @@ import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
+import { dbPath as appDbPath } from "./store.ts";
 import {
   beforeTurn,
   makeHooks,
@@ -100,8 +100,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`, хуки, песочница)
   // не читаются.
-  const configDir = userConfigDir(deps.env);
-  const dbPath = deps.env.LUNA_DB ?? join(configDir, "luna.db");
+  const dbPath = appDbPath(deps.env);
   if (!(await ensureTrusted(deps, dbPath))) return 1;
   let config: LunaConfig;
   try {

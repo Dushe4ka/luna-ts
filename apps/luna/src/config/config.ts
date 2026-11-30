@@ -318,6 +318,19 @@ export function loadConfig(opts: {
   for (const [key, value] of Object.entries(opts.cli ?? {})) {
     if (value !== undefined && value !== null) merged[key] = value;
   }
+  return resolveMerged(merged);
+}
+
+/**
+ * Настройки по умолчанию для `workdir`, без чтения файлов и окружения (Python
+ * `LunaConfig(workdir=…)`): запасной вариант, когда конфиг прочесть не удалось.
+ */
+export function defaultConfig(workdir: string): LunaConfig {
+  return resolveMerged({ workdir });
+}
+
+/** Проверяет сведённые слои и строит LunaConfig. */
+function resolveMerged(merged: Table): LunaConfig {
   const get = (key: string, fallback: unknown = undefined) =>
     has(merged, key) ? merged[key] : fallback;
 

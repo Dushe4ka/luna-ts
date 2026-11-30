@@ -1,0 +1,157 @@
+/**
+ * Маршруты сессий поверх журнала событий ядра: список, создание, удаление (порт
+ * `PY/luna/server/sessions.py`).
+ */
+import { resolve } from "node:path";
+import { conversations, descendants, toAbsPath } from "@luna/core";
+import type { Hono } from "hono";
+import type { ServerState } from "./app.ts";
+import type { RuntimeRegistry } from "./runtime.ts";
+import { trustError } from "./trust.ts";
+
+const MONTHS = [
+  "янв",
+  "фев",
+  "мар",
+  "апр",
+  "май",
+  "июн",
+  "июл",
+  "авг",
+  "сен",
+  "окт",
+  "ноя",
+  "дек",
+] as const;
+const WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"] as const;
+
+export type SessionGroup = "today" | "yesterday" | "week" | "older";
+
+const nowSeconds = () => Date.now() / 1000;
+
+/** Номер локального календарного дня (Python `date.fromtimestamp(ts).toordinal()`). */
+function localDay(ts: number): number {
+  const d = new Date(ts * 1000);
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/**
+ * Группа по локальному календарному дню: today / yesterday / week / older. Календарные
+ * дни, а не окна по 24 часа: вчерашние 23:59 — «yesterday», даже две минуты назад. Время из
+ * будущего (сбитые часы) — «today».
+ */
+export function sessionGroup(updated: number, now: number = nowSeconds()): SessionGroup {
+  const days = localDay(now) - localDay(updated);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 7) return "week";
+  return "older";
+}
+
+/**
+ * Короткая метка под группу сессии: "11м"/"3ч" сегодня, "14:02" вчера, "вт" на этой
+ * неделе, "25 сен" раньше. Месяцы — из своей таблицы, не из локали процесса.
+ */
+export function relativeTime(updated: number, now: number = nowSeconds()): string {
+  const group = sessionGroup(updated, now);
+  const when = new Date(updated * 1000);
+  switch (group) {
+    case "today": {
+      const delta = Math.max(0, now - updated);
+      if (delta < 60) return "сейчас";
+      if (delta < 3600) return `${Math.floor(delta / 60)}м`;
+      return `${Math.floor(delta / 3600)}ч`;
+    }
+    case "yesterday":
+      return `${pad2(when.getHours())}:${pad2(when.getMinutes())}`;
+    case "week":
+      // Python `weekday()`: понедельник — 0
+      return WEEKDAYS[(when.getDay() + 6) % 7] as string;
+    case "older":
+      return `${when.getDate()} ${MONTHS[when.getMonth()]}`;
+  }
+}
+
+/** Идёт ли `sessionId`, удаляется ли он или есть ли у него живые фоновые задачи. */
+function busy(registry: RuntimeRegistry, sessionId: string): boolean {
+  if (registry.running(sessionId) || registry.deleting.has(sessionId)) return true;
+  const runtime = registry.peek(sessionId);
+  return runtime !== null && (runtime.lock.locked || runtime.hasLiveTasks);
+}
+
+/** Тело запроса как JSON-объект или `null`. */
+async function jsonObject(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const body: unknown = await request.json();
+    return typeof body === "object" && body !== null && !Array.isArray(body)
+      ? (body as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
+export function sessionRoutes(app: Hono, state: ServerState): void {
+  /**
+   * Сессии папки, новые первыми. Дочерние запуски субагентов и фоновых задач и сессии, в
+   * которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии в CLI).
+   */
+  app.get("/sessions", (c) => {
+    const workdir = c.req.query("workdir");
+    const error = trustError(state.trustCheck, workdir);
+    if (error !== null) return error;
+    const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
+    const now = nowSeconds();
+    const sessions = conversations(state.log, resolved).map((info) => {
+      const running = state.runtimes.running(info.id);
+      return {
+        id: info.id,
+        title: info.title || "(new session)",
+        created: info.created,
+        updated: info.updated,
+        group: sessionGroup(info.updated, now),
+        relative_time: relativeTime(info.updated, now),
+        running,
+        background: running && !state.manager.hasListeners(info.id),
+      };
+    });
+    return c.json({ sessions });
+  });
+
+  /** Пустая сессия в папке. */
+  app.post("/sessions", async (c) => {
+    const body = await jsonObject(c.req.raw);
+    if (body === null) return c.json({ error: "bad_request" }, 400);
+    const error = trustError(state.trustCheck, body.workdir);
+    if (error !== null) return error;
+    const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
+    return c.json({ id: state.log.create(toAbsPath(resolve(raw))) });
+  });
+
+  /**
+   * Удалить сессию с её запусками субагентов и фоновых задач. Отказ, пока сессия или такой
+   * потомок идёт или держит фоновые задачи (удаление каскадное, живой потомок потерял бы
+   * журнал). Пока они удаляются, runtime для них не создаётся, и ход в сессии, чей журнал
+   * сейчас исчезнет, не начнётся.
+   */
+  app.delete("/sessions/:id", async (c) => {
+    const sessionId = c.req.param("id");
+    const registry = state.runtimes;
+    const ids = [sessionId, ...descendants(state.log, sessionId)];
+    if (ids.some((sid) => busy(registry, sid))) {
+      return c.json({ error: "session_busy" }, 409);
+    }
+    for (const sid of ids) registry.deleting.add(sid);
+    let deleted: boolean;
+    try {
+      for (const sid of ids) await registry.drop(sid);
+      deleted = state.log.delete(sessionId);
+    } finally {
+      for (const sid of ids) registry.deleting.delete(sid);
+    }
+    return c.json({ deleted });
+  });
+}

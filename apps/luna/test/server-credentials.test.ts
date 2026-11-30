@@ -1,0 +1,180 @@
+/** `POST /credentials`: ключ сохраняется в обход команд (никогда текстом команды). */
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { credentialsPath, getApiKey, loadCredentials } from "../src/config/credentials.ts";
+import { cleanup, type Env, makeApp, makeEnv, type Served, serve, turn } from "./support/server.ts";
+
+const SECRET = "sk-ant-TOPSECRET-4242";
+
+let tmp: string;
+let env: Env;
+let wd: string;
+let served: Served | null = null;
+
+beforeEach(() => {
+  ({ tmp, env } = makeEnv("ключи-"));
+  wd = join(tmp, "проект");
+  mkdirSync(wd);
+});
+afterEach(async () => {
+  await served?.close();
+  served = null;
+  cleanup(tmp);
+});
+
+const start = (trustCheck: ((w: string) => boolean) | null = () => true) => {
+  const app = makeApp(env, { trustCheck });
+  served = serve(app);
+  return { app, s: served };
+};
+
+const set = (
+  s: Served,
+  opts: { provider?: string; key?: string; headers?: Record<string, string> } = {},
+) =>
+  s.fetch("/credentials", {
+    method: "POST",
+    json: { workdir: wd, provider: opts.provider ?? "anthropic", key: opts.key ?? SECRET },
+    ...(opts.headers ? { headers: opts.headers } : {}),
+  });
+
+describe("POST /credentials", () => {
+  test("requires the bearer token", async () => {
+    const { s } = start();
+    const resp = await fetch(`${s.base}/credentials`, {
+      method: "POST",
+      body: JSON.stringify({ workdir: wd, provider: "anthropic", key: SECRET }),
+    });
+    expect(resp.status).toBe(401);
+    expect(existsSync(credentialsPath(env))).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32")("stores the key 0600, stripped", async () => {
+    const { s } = start();
+    const resp = await set(s, { key: `  ${SECRET}\n` });
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toEqual({ ok: true, provider: "anthropic" });
+    expect(getApiKey("anthropic", env)).toBe(SECRET);
+    expect(statSync(credentialsPath(env)).mode & 0o777).toBe(0o600);
+    expect(Object.values(process.env)).not.toContain(SECRET);
+  });
+
+  const BAD: Array<[unknown, unknown, string]> = [
+    ["nope", SECRET, "unknown_provider"],
+    ["ollama", SECRET, "key_not_needed"],
+    ["anthropic", "   ", "empty_key"],
+    ["anthropic", "sk-a\nb", "bad_key"],
+    ["anthropic", "sk a", "bad_key"],
+    ["anthropic", "sk-\ud800", "bad_key"],
+    ["anthropic", null, "bad_request"],
+    [null, SECRET, "bad_request"],
+  ];
+  for (const [provider, key, code] of BAD) {
+    test(`rejects bad input with 4xx: ${code} (${JSON.stringify(provider)})`, async () => {
+      const { s } = start();
+      // JSON.stringify пишет одиночный суррогат как \ud800, как любой JSON-клиент
+      const resp = await s.fetch("/credentials", {
+        method: "POST",
+        body: JSON.stringify({ workdir: wd, provider, key }),
+      });
+      expect(resp.status).toBe(400);
+      const text = await resp.text();
+      expect(JSON.parse(text)).toEqual({ error: code });
+      expect(text).not.toContain(SECRET);
+      expect(existsSync(credentialsPath(env))).toBe(false);
+    });
+  }
+
+  test("a malformed body is 400", async () => {
+    const { s } = start();
+    const resp = await s.fetch("/credentials", { method: "POST", body: `{not json ${SECRET}` });
+    expect(resp.status).toBe(400);
+    expect(await resp.text()).not.toContain(SECRET);
+  });
+
+  test("an untrusted workdir is refused", async () => {
+    const { s } = start(() => false);
+    expect((await set(s)).status).toBe(403);
+    expect(existsSync(credentialsPath(env))).toBe(false);
+  });
+
+  test("a custom provider from the project config", async () => {
+    writeFileSync(
+      join(wd, ".luna.toml"),
+      '[provider.custom.mylocal]\nenv_var = "MYLOCAL_API_KEY"\nbase_url = "http://localhost:1/v1"\n',
+    );
+    const { s } = start();
+    const resp = await set(s, { provider: "mylocal" });
+    expect(resp.status).toBe(200);
+    expect(getApiKey("mylocal", env)).toBe(SECRET);
+    expect(loadCredentials(env).mylocal?.base_url).toBe("http://localhost:1/v1");
+  });
+
+  test("the key never leaks into logs, events, history or other files", async () => {
+    // `/provider` с эффектом `need_key` — команда фазы 4b; здесь — ключ, затем ход сессии
+    const warn = spyOn(console, "warn");
+    const error = spyOn(console, "error");
+    const log = spyOn(console, "log");
+    try {
+      const { app, s } = start();
+      expect((await set(s)).status).toBe(200);
+      await turn(app, "t1", wd, "hi");
+      const history = JSON.stringify(app.state.log.records("t1"));
+      expect(history).not.toContain(SECRET);
+      const printed = [...warn.mock.calls, ...error.mock.calls, ...log.mock.calls]
+        .flat()
+        .map(String)
+        .join("\n");
+      expect(printed).not.toContain(SECRET);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      log.mockRestore();
+    }
+    await served?.close();
+    const home = env.HOME as string;
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)],
+      );
+    for (const path of walk(home)) {
+      if (path === credentialsPath(env)) continue;
+      expect(readFileSync(path).includes(Buffer.from(SECRET)), path).toBe(false);
+    }
+  });
+
+  test("an oversized body is refused unread", async () => {
+    const { s } = start();
+    const resp = await set(s, { key: "k".repeat(9000) });
+    expect(resp.status).toBe(413);
+    expect(await resp.json()).toEqual({ error: "too_large" });
+    expect(existsSync(credentialsPath(env))).toBe(false);
+  });
+
+  test("an oversized body without a content-length is refused too", async () => {
+    const { s } = start();
+    const chunk = new TextEncoder().encode("k".repeat(4096));
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent++ < 4) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    const resp = await s.fetch("/credentials", { method: "POST", body, duplex: "half" } as never);
+    expect(resp.status).toBe(413);
+    expect(existsSync(credentialsPath(env))).toBe(false);
+  });
+
+  test("an unexpected storage failure is 500 without the key", async () => {
+    // файл ключей не читается: на его месте каталог
+    mkdirSync(credentialsPath(env), { recursive: true });
+    const { s } = start();
+    const resp = await set(s);
+    expect(resp.status).toBe(500);
+    const text = await resp.text();
+    expect(JSON.parse(text)).toEqual({ error: "cannot_store" });
+    expect(text).not.toContain(SECRET);
+  });
+});
