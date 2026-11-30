@@ -80,7 +80,6 @@ function untilCancelled<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
   });
 }
 
-/** Python `OrderedDict` законченных id: отметить `id`, вернуть вытесненные (старые первыми). */
 /**
  * Последние `limit` событий (Python `deque(maxlen=limit)`). Вытеснение — сдвиг начала,
  * массив уплотняется раз в `limit` вытеснений: амортизированно O(1) на событие.
@@ -111,6 +110,7 @@ class EventBuffer {
   }
 }
 
+/** Python `OrderedDict` законченных id: отметить `id`, вернуть вытесненные (старые первыми). */
 function markDone(done: Map<string, null>, id: string): string[] {
   done.delete(id);
   done.set(id, null);
@@ -140,7 +140,6 @@ export interface TaskInfo {
   summary: string;
 }
 
-/** Работа задачи; `signal` отменяется `cancel` / `shutdown`. */
 /**
  * Работа задачи; `signal` отменяется `cancel` / `shutdown`. Работа обязана его соблюдать:
  * отменённая задача сразу освобождает слот, и работа, которая игнорирует сигнал, продолжает
