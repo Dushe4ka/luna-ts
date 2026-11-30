@@ -18,7 +18,8 @@ export type RecordType =
   | "todos"
   | "compacted"
   | "rewound"
-  | "restored";
+  | "restored"
+  | "background_done";
 
 export interface SessionInfo {
   id: string;

@@ -1,0 +1,547 @@
+/**
+ * Фоновая работа: задачи субагентов внутри сессии и целые отсоединённые ходы сессий.
+ * Перенос `PY/packages/luna-core/src/luna_core/background.py`.
+ */
+import type { ImageBlock, TurnEvent } from "@luna/protocol";
+import { LunaError } from "./errors.ts";
+import type { Agent } from "./loop.ts";
+import { pySlice, pyStr } from "./policy/pystr.ts";
+import type { Session } from "./session.ts";
+
+/** Сколько законченных задач / запусков хранится для статуса и повтора событий. */
+export const KEEP_FINISHED = 200;
+
+const now = (): number => Date.now() / 1000;
+
+/** Python `type(exc).__name__`. */
+const errorName = (err: unknown): string =>
+  err instanceof Error ? err.name || "Error" : typeof err === "object" ? "object" : typeof err;
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+/** Python `f"{type(exc).__name__}: {exc}"`. */
+const describeError = (err: unknown): string => `${errorName(err)}: ${errorText(err)}`;
+
+/** Отмена задачи до или во время её работы (Python `asyncio.CancelledError`). */
+class Cancelled extends Error {
+  override name = "CancelledError";
+}
+
+/** Python `asyncio.Semaphore` с отменой ожидания. */
+class Semaphore {
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private free: number) {}
+
+  /** Занять слот; отмена `signal` во время ожидания — `Cancelled`, слот не занят. */
+  async acquire(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw new Cancelled();
+    if (this.free > 0) {
+      this.free--;
+      return;
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const onAbort = () => {
+      const k = this.waiters.indexOf(resolve);
+      if (k >= 0) this.waiters.splice(k, 1);
+      reject(new Cancelled());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    this.waiters.push(resolve);
+    try {
+      await promise;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) next();
+    else this.free++;
+  }
+}
+
+/** Ждать `promise`, пока не отменён `signal` (тогда — `Cancelled`). */
+function untilCancelled<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  promise.catch(() => {}); // результат брошенной работы уже никому не нужен
+  if (signal.aborted) return Promise.reject(new Cancelled());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Cancelled());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** Python `OrderedDict` законченных id: отметить `id`, вернуть вытесненные (старые первыми). */
+function markDone(done: Map<string, null>, id: string): string[] {
+  done.delete(id);
+  done.set(id, null);
+  const evicted: string[] = [];
+  for (const old of done.keys()) {
+    if (done.size <= KEEP_FINISHED) break;
+    done.delete(old);
+    evicted.push(old);
+  }
+  return evicted;
+}
+
+// -- задачи внутри сессии -------------------------------------------------------
+
+export type TaskStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+
+/** Фоновая задача внутри сессии (Python `TaskInfo`). */
+export interface TaskInfo {
+  handle: string;
+  label: string;
+  sessionId: string;
+  status: TaskStatus;
+  /** Секунды эпохи (Python `time.time()`). */
+  started: number;
+  finished: number | null;
+  ok: boolean | null;
+  summary: string;
+}
+
+/** Работа задачи; `signal` отменяется `cancel` / `shutdown`. */
+export type TaskFactory = (signal: AbortSignal) => Promise<unknown>;
+
+interface LiveTask {
+  done: Promise<void>;
+  cancel: AbortController;
+}
+
+/** Python `bool(getattr(result, "ok", True))`. */
+function resultOk(result: unknown): boolean {
+  if (typeof result === "object" && result !== null && "ok" in result) {
+    return Boolean((result as { ok: unknown }).ok);
+  }
+  return true;
+}
+
+/** Python `result.render() if hasattr(result, "render") else str(result)`. */
+function resultSummary(result: unknown): string {
+  if (typeof result === "object" && result !== null && "render" in result) {
+    const render = (result as { render: unknown }).render;
+    if (typeof render === "function") return String(render.call(result));
+  }
+  return pyStr(result);
+}
+
+/** Выполняет работу `task(background=true)` и доставляет результат родительской сессии. */
+export class BackgroundTasks {
+  private readonly semaphore: Semaphore;
+  private readonly infos = new Map<string, TaskInfo>();
+  /** Только живые задачи. */
+  private readonly tasks = new Map<string, LiveTask>();
+  /** Законченные handle, старые первыми. */
+  private readonly done = new Map<string, null>();
+
+  constructor(maxParallel = 4) {
+    this.semaphore = new Semaphore(maxParallel);
+  }
+
+  /** Запустить `factory()` в фоне; возвращает handle задачи. */
+  start(label: string, factory: TaskFactory, opts: { session: Session }): string {
+    const { session } = opts;
+    const handle = `bg-${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
+    const info: TaskInfo = {
+      handle,
+      label,
+      sessionId: session.id,
+      status: "queued",
+      started: now(),
+      finished: null,
+      ok: null,
+      summary: "",
+    };
+    this.infos.set(handle, info);
+    const cancel = new AbortController();
+    const live: LiveTask = { done: Promise.resolve(), cancel };
+    this.tasks.set(handle, live);
+    live.done = this.run(info, factory, session, cancel.signal);
+    return handle;
+  }
+
+  private async run(
+    info: TaskInfo,
+    factory: TaskFactory,
+    session: Session,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await this.semaphore.acquire(signal);
+      let result: unknown;
+      try {
+        signal.throwIfAborted();
+        info.status = "running";
+        result = await untilCancelled(
+          Promise.resolve().then(() => factory(signal)),
+          signal,
+        );
+      } finally {
+        this.semaphore.release();
+      }
+      info.ok = resultOk(result);
+      info.summary = resultSummary(result);
+      info.status = info.ok ? "done" : "failed";
+    } catch (err) {
+      if (err instanceof Cancelled || signal.aborted) {
+        info.status = "cancelled";
+        info.ok = false;
+        info.summary = "cancelled";
+      } else {
+        info.status = "failed";
+        info.ok = false;
+        info.summary = describeError(err);
+      }
+    } finally {
+      this.deliver(info, session);
+    }
+  }
+
+  /** Записать в журнал, поставить в очередь и оповестить — ровно один раз на задачу. */
+  private deliver(info: TaskInfo, session: Session): void {
+    if (info.finished !== null) return;
+    const { handle } = info;
+    if (info.status === "queued" || info.status === "running") {
+      info.status = "cancelled";
+      info.ok = false;
+      info.summary = "cancelled";
+    }
+    info.finished = now();
+    const ok = Boolean(info.ok);
+    try {
+      session.append("background_done", { handle, ok, summary: info.summary });
+    } catch (err) {
+      // закрытый журнал не должен терять доставку
+      console.warn(`could not log background task ${handle}: ${describeError(err)}`);
+    }
+    session.queue(`[background task ${handle} · ${info.label} · ${info.status}]\n${info.summary}`);
+    session.notify(backgroundDone(handle, ok, pySlice(info.summary, 0, 2000)));
+    this.tasks.delete(handle);
+    for (const old of markDone(this.done, handle)) this.infos.delete(old);
+  }
+
+  /** Задача по handle. */
+  get(handle: string): TaskInfo | null {
+    return this.infos.get(handle) ?? null;
+  }
+
+  /** Задачи (одной сессии), старые первыми. */
+  list(sessionId?: string): TaskInfo[] {
+    return [...this.infos.values()].filter(
+      (i) => sessionId === undefined || i.sessionId === sessionId,
+    );
+  }
+
+  /** Сколько задач ещё идёт или ждёт слота. */
+  get liveCount(): number {
+    return this.tasks.size;
+  }
+
+  /** Отменить идущую или ждущую задачу. */
+  cancel(handle: string): boolean {
+    const live = this.tasks.get(handle);
+    if (live === undefined) return false;
+    live.cancel.abort();
+    return true;
+  }
+
+  /**
+   * Дождаться конца задачи. Неизвестный handle или вытесненный после `KEEP_FINISHED`
+   * более новых законченных задач — `LunaError`.
+   */
+  async wait(handle: string): Promise<TaskInfo> {
+    const info = this.infos.get(handle);
+    if (info === undefined) throw new LunaError(`no task ${handle}`);
+    await this.tasks.get(handle)?.done;
+    return info;
+  }
+
+  /** Отменить всё. */
+  async shutdown(): Promise<void> {
+    const live = [...this.tasks.values()];
+    for (const task of live) task.cancel.abort();
+    await Promise.all(live.map((t) => t.done));
+  }
+}
+
+/** Событие протокола `background_done`. */
+function backgroundDone(handle: string, ok: boolean, summary: string): TurnEvent {
+  return { event: "background_done", handle, ok, summary };
+}
+
+// -- отсоединённые ходы сессий -----------------------------------------------------
+
+export type RunStatus = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
+
+/** Ход сессии, отсоединённый от клиентов (Python `RunInfo`). */
+export interface RunInfo {
+  sessionId: string;
+  label: string;
+  status: RunStatus;
+  /** Секунды эпохи (Python `time.time()`). */
+  started: number;
+  finished: number | null;
+  error: string;
+  cost: number;
+  text: string;
+  /** `"message"` — ход, который стримил клиент (`POST /messages`); `"background"` — `POST /background`. */
+  origin: string;
+}
+
+/** Событие хода на проводе с номером `index` (монотонным в сессии, через все её запуски). */
+export type IndexedEvent = TurnEvent & { index: number };
+
+export type RunListener = (event: IndexedEvent) => void;
+
+export interface AgentManagerOptions {
+  maxParallel?: number;
+  /** Вызывается один раз, когда запуск закончился (любым образом). */
+  onDone?: ((info: RunInfo) => void) | undefined;
+  /** Сколько последних событий хода хранится для повтора. */
+  buffer?: number;
+}
+
+export interface RunStartOptions {
+  images?: ImageBlock[];
+  label?: string;
+  origin?: string;
+}
+
+interface LiveRun {
+  done: Promise<void>;
+  cancel: AbortController;
+  session: Session;
+}
+
+/** Владеет отсоединёнными ходами сессий (сервер); клиенты подписываются и отписываются свободно. */
+export class AgentManager {
+  private readonly semaphore: Semaphore;
+  private readonly onDone: ((info: RunInfo) => void) | undefined;
+  private readonly limit: number;
+  private readonly runs = new Map<string, RunInfo>();
+  /** Только живые запуски. */
+  private readonly live = new Map<string, LiveRun>();
+  private readonly buffers = new Map<string, IndexedEvent[]>();
+  /** Монотонно в сессии, через все её запуски. */
+  private readonly nextIndex = new Map<string, number>();
+  private readonly listeners = new Map<string, RunListener[]>();
+  /** Законченные id сессий, старые первыми. */
+  private readonly done = new Map<string, null>();
+
+  constructor(opts: AgentManagerOptions = {}) {
+    this.semaphore = new Semaphore(opts.maxParallel ?? 4);
+    this.onDone = opts.onDone;
+    this.limit = opts.buffer ?? 5000;
+  }
+
+  /** Запустить один ход `session`, не привязанный ни к какому клиенту. */
+  start(agent: Agent, session: Session, text: string, opts: RunStartOptions = {}): RunInfo {
+    if (this.live.has(session.id) || session.busy) {
+      throw new LunaError(`session ${session.id} is already running`);
+    }
+    const info: RunInfo = {
+      sessionId: session.id,
+      label: opts.label || session.title || pySlice(text, 0, 60),
+      status: "queued",
+      started: now(),
+      finished: null,
+      error: "",
+      cost: 0,
+      text: "",
+      origin: opts.origin ?? "message",
+    };
+    this.runs.set(session.id, info);
+    this.buffers.set(session.id, []);
+    if (!this.nextIndex.has(session.id)) this.nextIndex.set(session.id, 0);
+    this.done.delete(session.id);
+    const cancel = new AbortController();
+    const live: LiveRun = { done: Promise.resolve(), cancel, session };
+    this.live.set(session.id, live);
+    live.done = this.run(agent, session, text, opts.images ?? [], info, cancel.signal);
+    return info;
+  }
+
+  private publish(sessionId: string, wire: TurnEvent): void {
+    const events = this.buffers.get(sessionId) as IndexedEvent[];
+    const index = this.nextIndex.get(sessionId) as number;
+    this.nextIndex.set(sessionId, index + 1);
+    const event = { ...wire, index };
+    events.push(event);
+    if (events.length > this.limit) events.shift(); // Python `deque(maxlen=buffer)`
+    for (const fn of [...(this.listeners.get(sessionId) ?? [])]) {
+      try {
+        fn(event);
+      } catch (err) {
+        // сломанный клиент не должен останавливать ход
+        console.warn(`run listener for session ${sessionId} failed: ${describeError(err)}`);
+      }
+    }
+  }
+
+  private async run(
+    agent: Agent,
+    session: Session,
+    text: string,
+    images: ImageBlock[],
+    info: RunInfo,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await this.semaphore.acquire(signal);
+      try {
+        signal.throwIfAborted();
+        info.status = "running";
+        for await (const event of agent.run(session, { text, images }, signal)) {
+          AgentManager.track(session, info, event);
+          this.publish(session.id, event);
+        }
+      } finally {
+        this.semaphore.release();
+      }
+    } catch (err) {
+      if (err instanceof Cancelled || signal.aborted) info.status = "cancelled";
+      else {
+        info.status = "failed";
+        info.error = describeError(err);
+      }
+    } finally {
+      this.finish(session, info);
+    }
+  }
+
+  private static track(session: Session, info: RunInfo, event: TurnEvent): void {
+    if (event.event === "approval_needed") info.status = "waiting";
+    else if (info.status === "waiting" && session.pendingApprovals().length === 0) {
+      info.status = "running";
+    }
+    switch (event.event) {
+      case "turn_started":
+        info.text = "";
+        break;
+      case "text_delta":
+        info.text += event.text;
+        break;
+      case "turn_done":
+        info.status = "done";
+        break;
+      case "error":
+        info.status = "failed";
+        info.error = event.message;
+        break;
+      case "cancelled":
+        info.status = "cancelled";
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Закрыть запуск: `onDone` и `background_done` — ровно один раз на запуск. */
+  private finish(session: Session, info: RunInfo): void {
+    if (info.finished !== null) return;
+    if (info.status === "queued" || info.status === "running" || info.status === "waiting") {
+      info.status = "cancelled";
+    }
+    info.finished = now();
+    try {
+      info.cost = session.cost();
+    } catch {
+      // Python `contextlib.suppress(Exception)`
+    }
+    if (this.onDone) {
+      try {
+        this.onDone(info);
+      } catch (err) {
+        // сломанный колбэк не должен терять уведомление
+        console.warn(`on_done callback for session ${session.id} failed: ${describeError(err)}`);
+      }
+    }
+    const summary = pySlice(info.text, -2000) || info.error;
+    session.notify(backgroundDone(session.id, info.status === "done", summary));
+    if (this.runs.get(session.id) === info) {
+      this.live.delete(session.id);
+      for (const old of markDone(this.done, session.id)) {
+        this.runs.delete(old);
+        this.buffers.delete(old);
+        this.nextIndex.delete(old);
+        if (!this.listeners.get(old)?.length) this.listeners.delete(old);
+      }
+    }
+  }
+
+  /** Запуск сессии. */
+  get(sessionId: string): RunInfo | null {
+    return this.runs.get(sessionId) ?? null;
+  }
+
+  /** Все запуски, новые первыми. */
+  list(): RunInfo[] {
+    return [...this.runs.values()].sort((a, b) => b.started - a.started);
+  }
+
+  /** Id сессий, чей запуск ещё идёт или ждёт слота. */
+  liveSessions(): string[] {
+    return [...this.live.keys()];
+  }
+
+  /** События хода из буфера с `index > after` (по умолчанию все). */
+  events(sessionId: string, after = -1): IndexedEvent[] {
+    return (this.buffers.get(sessionId) ?? []).filter((e) => e.index > after);
+  }
+
+  /** Следит ли за запуском хоть один клиент. */
+  hasListeners(sessionId: string): boolean {
+    return (this.listeners.get(sessionId)?.length ?? 0) > 0;
+  }
+
+  /** Получать живые события хода; возвращает отписку. */
+  subscribe(sessionId: string, fn: RunListener): () => void {
+    let listeners = this.listeners.get(sessionId);
+    if (listeners === undefined) {
+      listeners = [];
+      this.listeners.set(sessionId, listeners);
+    }
+    listeners.push(fn);
+    return () => {
+      const current = this.listeners.get(sessionId) ?? [];
+      const k = current.indexOf(fn);
+      if (k >= 0) current.splice(k, 1);
+    };
+  }
+
+  /** Остановить запуск. */
+  cancel(sessionId: string): boolean {
+    const live = this.live.get(sessionId);
+    if (live === undefined) return false;
+    if (!live.session.cancelTurn()) live.cancel.abort();
+    return true;
+  }
+
+  /**
+   * Дождаться конца запуска. Сессия, которая здесь не запускалась, или запуск, вытесненный
+   * после `KEEP_FINISHED` более новых законченных, — `LunaError`.
+   */
+  async wait(sessionId: string): Promise<RunInfo> {
+    const info = this.runs.get(sessionId);
+    if (info === undefined) throw new LunaError(`no run for session ${sessionId}`);
+    await this.live.get(sessionId)?.done;
+    return info;
+  }
+
+  /** Отменить все запуски (остановка сервера). */
+  async shutdown(): Promise<void> {
+    const live = [...this.live.values()];
+    for (const run of live) run.cancel.abort();
+    await Promise.all(live.map((r) => r.done));
+  }
+}
