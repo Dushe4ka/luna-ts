@@ -10,6 +10,7 @@ import {
   type EventLog,
   FakeProvider,
   type IndexedEvent,
+  type Provider,
   type ScriptItem,
   toAbsPath,
 } from "@luna/core";
@@ -44,6 +45,8 @@ export interface MakeAppOptions {
   /** Последний `FakeProvider` каждой сессии (Python `bundle.agent.provider`). */
   providers?: Map<string, FakeProvider>;
   turnDeps?: Partial<TurnDeps>;
+  /** Обернуть `FakeProvider` сессии (например, придержать ход на середине). */
+  wrap?: (provider: FakeProvider, sessionId: string) => Provider;
 }
 
 /** Приложение с токеном `t`; провайдер сессии — `FakeProvider` по её сценарию. */
@@ -61,7 +64,7 @@ export function makeApp(env: Env, opts: MakeAppOptions = {}): LunaApp {
         const script = opts.scripts?.[runtime.id] ?? opts.default ?? [FakeProvider.text("ok")];
         const provider = new FakeProvider([...script]);
         opts.providers?.set(runtime.id, provider);
-        return provider;
+        return opts.wrap ? opts.wrap(provider, runtime.id) : provider;
       },
     }),
   });

@@ -28,6 +28,9 @@
       "dependencies": {
         "@luna/protocol": "workspace:*",
       },
+      "devDependencies": {
+        "@luna/core": "workspace:*",
+      },
     },
     "packages/core": {
       "name": "@luna/core",
