@@ -48,9 +48,12 @@ beforeEach(() => {
   mkdirSync(project);
 });
 afterEach(async () => {
-  await running?.close();
-  running = null;
-  cleanup(tmp);
+  try {
+    await running?.close();
+  } finally {
+    running = null;
+    cleanup(tmp);
+  }
 });
 
 type Options = Parameters<typeof startServer>[1];
@@ -267,6 +270,7 @@ describe("3. approvals (PY test_server_approvals.py)", () => {
     });
     expect(errors).toHaveLength(1);
     expect(errors[0]?.status).toBe(404);
+    expect(errors[0]?.code).toBeUndefined(); // текстовая ошибка, не машинный код
     expect(errors[0]?.message).toBe("HTTP 404: no approval is pending for call 'c1'");
     expect(events.at(-1)?.event).toBe("turn_done");
     expect(readA()).toBe("x");
