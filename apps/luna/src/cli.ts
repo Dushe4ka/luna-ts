@@ -24,6 +24,7 @@ import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
+import { bypassProxyForLocal } from "./noproxy.ts";
 import { dbPath as appDbPath } from "./store.ts";
 import {
   beforeTurn,
@@ -374,6 +375,8 @@ export function render(event: TurnEvent, deps: CliDeps): void {
 }
 
 if (import.meta.main) {
+  // до любого `fetch`: локальный сервер и локальные модели — мимо `HTTP_PROXY`
+  bypassProxyForLocal(process.env);
   const code = await main(process.argv.slice(2), {
     env: process.env,
     out: (t) => process.stdout.write(t),
