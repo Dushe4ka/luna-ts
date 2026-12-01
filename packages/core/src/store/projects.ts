@@ -33,8 +33,9 @@ export class ProjectIndex {
     try {
       if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
       db = new Database(dbPath, { create: true });
-      db.run("PRAGMA journal_mode=WAL");
+      // busy_timeout — до WAL: иначе параллельное открытие свежей базы — SQLITE_BUSY сразу
       db.run("PRAGMA busy_timeout=30000");
+      db.run("PRAGMA journal_mode=WAL");
       db.run(DDL);
     } catch (err) {
       db?.close();

@@ -111,9 +111,11 @@ export class EventLog {
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
+    // busy_timeout — первым: переход свежей базы в WAL в соседнем процессе иначе даёт
+    // SQLITE_BUSY сразу, без ожидания
+    this.db.run("PRAGMA busy_timeout=30000");
     this.db.run("PRAGMA journal_mode=WAL");
     this.db.run("PRAGMA synchronous=NORMAL");
-    this.db.run("PRAGMA busy_timeout=30000");
     for (const statement of DDL) this.db.run(statement);
     migrate(this.db);
   }
