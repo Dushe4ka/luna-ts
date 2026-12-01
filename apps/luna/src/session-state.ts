@@ -6,10 +6,10 @@
  * Токены и стоимость здесь не хранятся — они берутся из журнала сессии. Best effort:
  * недоступная база даёт значения по умолчанию в памяти, а не ошибку.
  */
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { PinnedFiles } from "@luna/core";
+import { openSqlite, PinnedFiles } from "@luna/core";
 import { dbPath } from "./store.ts";
 import type { PipelineState } from "./turn/engine.ts";
 
@@ -69,9 +69,8 @@ export class SessionStateStore {
     try {
       const path = dbPath(env);
       mkdirSync(dirname(path), { recursive: true });
-      db = new Database(path, { create: true });
-      db.run("PRAGMA busy_timeout=30000");
-      db.run(DDL);
+      // открытие повторяется на SQLITE_BUSY (общая `luna.db`): см. `openSqlite`
+      db = openSqlite(path, { schema: (d) => d.run(DDL) });
     } catch {
       db?.close();
       db = null;

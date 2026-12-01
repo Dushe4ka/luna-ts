@@ -1,8 +1,9 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { openSqlite } from "./sqlite.ts";
 
 export const EVENT_SCHEMA_VERSION = 1;
 
@@ -110,14 +111,14 @@ export class EventLog {
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path, { create: true });
-    // busy_timeout — первым: переход свежей базы в WAL в соседнем процессе иначе даёт
-    // SQLITE_BUSY сразу, без ожидания
-    this.db.run("PRAGMA busy_timeout=30000");
-    this.db.run("PRAGMA journal_mode=WAL");
-    this.db.run("PRAGMA synchronous=NORMAL");
-    for (const statement of DDL) this.db.run(statement);
-    migrate(this.db);
+    // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
+    this.db = openSqlite(path, {
+      wal: true,
+      schema: (db) => {
+        for (const statement of DDL) db.run(statement);
+      },
+      after: migrate,
+    });
   }
 
   create(

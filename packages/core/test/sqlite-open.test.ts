@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runArgv, toAbsPath } from "@luna/core";
+import { isBusy, openSqlite, runArgv, toAbsPath } from "@luna/core";
 
 let dir = "";
 afterEach(() => {
@@ -45,3 +45,28 @@ console.log("ok");
     }
   }
 }, 120_000);
+
+test("openSqlite retries a busy open and rethrows other errors", () => {
+  dir = mkdtempSync(join(tmpdir(), "sqlite-open-"));
+  const path = join(dir, "luna.db");
+  let calls = 0;
+  const db = openSqlite(path, {
+    wal: true,
+    schema: (d) => {
+      calls++;
+      if (calls < 3) throw Object.assign(new Error("database is locked"), { errno: 5 });
+      d.run("CREATE TABLE t(x)");
+    },
+  });
+  expect(calls).toBe(3);
+  db.close();
+  expect(() =>
+    openSqlite(path, {
+      schema: () => {
+        throw new Error("boom");
+      },
+    }),
+  ).toThrow("boom");
+  expect(isBusy(Object.assign(new Error("x"), { code: "SQLITE_BUSY_SNAPSHOT" }))).toBe(true);
+  expect(isBusy(new Error("no such table"))).toBe(false);
+});
