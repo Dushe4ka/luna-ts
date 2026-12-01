@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { win32 } from "node:path";
+import { closeSync, existsSync, fchmodSync, mkdirSync, openSync } from "node:fs";
+import { dirname, win32 } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "./paths.ts";
-import { winJobs } from "./winjob.ts";
+import { winJobs, winProcessAlive } from "./winjob.ts";
 
 const IS_WIN = process.platform === "win32";
 export const DEFAULT_MAX_OUTPUT = 64_000;
@@ -160,6 +160,88 @@ export function runCommand(
 ): Promise<RunResult> {
   const merge = opts.stderr === "separate" ? "" : "exec 2>&1\n";
   return runArgv([...shell(), `${merge}${command}`], opts);
+}
+
+/**
+ * Как отсоединяется фоновый процесс (Python `_spawn_kwargs`). POSIX: своя сессия (`setsid`,
+ * как `start_new_session`) — закрытие терминала его не останавливает. Windows: libuv ставит
+ * `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` и не кладёт процесс в свой Job Object с
+ * KILL_ON_JOB_CLOSE — иначе он умер бы вместе с запустившим его клиентом. Python брал
+ * `CREATE_NO_WINDOW` вместо `DETACHED_PROCESS`, чтобы дочерние консольные программы сервера не
+ * открывали видимых окон; здесь это не нужно: каждый дочерний процесс сервера идёт через
+ * `runArgv`/`killTree` с `windowsHide` (`CREATE_NO_WINDOW`).
+ */
+export const DETACHED_SPAWN = { detached: true, windowsHide: true } as const;
+
+export interface DetachedOptions {
+  /** Рабочий каталог процесса: никогда не папка проекта. */
+  cwd: string;
+  /** Окружение целиком (как у `runArgv`): ничего не добавляется. */
+  env: Record<string, string | undefined>;
+  /** Журнал: stdout и stderr процесса дописываются сюда; права 0600. */
+  logPath: string;
+}
+
+/**
+ * Открыть журнал на дозапись с правами 0600 с рождения (Python `os.open(..., 0o600)` +
+ * `restrict`): в нём могут быть подробности запросов. Существующий файл тоже ужимается до 0600.
+ */
+export function openPrivateLog(path: string): number {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, "a", 0o600);
+  if (!IS_WIN) {
+    try {
+      fchmodSync(fd, 0o600);
+    } catch (err) {
+      closeSync(fd);
+      throw err;
+    }
+  }
+  return fd;
+}
+
+/**
+ * Единственный отсоединённый запуск: процесс переживает выход родителя (фоновый сервер Luna).
+ * stdin закрыт, stdout и stderr — в один журнал `logPath` (0600), окно скрыто.
+ */
+export function spawnDetached(argv: readonly string[], opts: DetachedOptions): { pid: number } {
+  const [command, ...args] = argv;
+  if (command === undefined) throw new LunaError("empty argv");
+  const fd = openPrivateLog(opts.logPath);
+  try {
+    const child = spawn(command, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", fd, fd],
+      ...DETACHED_SPAWN,
+    });
+    // ошибка запуска приходит событием позже: без обработчика она уронила бы процесс
+    child.on("error", () => {});
+    if (child.pid === undefined) throw new LunaError(`failed to start ${command}`);
+    child.unref();
+    return { pid: child.pid };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Жив ли процесс `pid`, не трогая его (Python `_default_is_alive`). Только положительные
+ * целые: `kill(0, …)` и `kill(-1, …)` адресовали бы группу и все процессы. Windows — WinAPI
+ * (`OpenProcess` + `GetExitCodeProcess` = STILL_ACTIVE).
+ */
+export function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (IS_WIN) {
+    const alive = winProcessAlive(pid);
+    if (alive !== null) return alive;
+  }
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 export function killTree(pid: number): void {

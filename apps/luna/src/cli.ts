@@ -55,6 +55,7 @@ const NOT_TRUSTED_MESSAGE =
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] "prompt"
+       luna serve [--port PORT] [--token TOKEN]
        luna --version`;
 
 function parseCliArgs(args: string[]) {
@@ -79,6 +80,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
     deps.out(`luna ${VERSION}\n`);
     return 0;
+  }
+  if (argv[0] === "serve") {
+    // тяжёлый сервер — только для `serve`: `luna --version` остаётся мгновенным
+    const { runServe } = await import("./server/run.ts");
+    return runServe(argv.slice(1), { env: deps.env, err: deps.err });
   }
   if (argv[0] !== "run") {
     deps.err(`${USAGE}\n`);
