@@ -7,8 +7,8 @@
 
 type Env = Record<string, string | undefined>;
 
-/** Хосты, которые всегда идут напрямую. */
-export const LOCAL_HOSTS: readonly string[] = ["127.0.0.1", "localhost", "::1"];
+/** Хосты, которые всегда идут напрямую (`[::1]` — так Bun сравнивает IPv6-адрес из URL). */
+export const LOCAL_HOSTS: readonly string[] = ["127.0.0.1", "localhost", "::1", "[::1]"];
 
 /**
  * Дописать `LOCAL_HOSTS` в `NO_PROXY` и `no_proxy`: прежние значения обеих переменных

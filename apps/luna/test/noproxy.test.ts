@@ -11,7 +11,7 @@ test("local hosts are appended to both variables, existing entries kept", () => 
     no_proxy: "intra.example",
   };
   bypassProxyForLocal(env);
-  const want = "corp.example,localhost,intra.example,127.0.0.1,::1";
+  const want = "corp.example,localhost,intra.example,127.0.0.1,::1,[::1]";
   expect(env.NO_PROXY).toBe(want);
   expect(env.no_proxy).toBe(want);
   bypassProxyForLocal(env); // повторный вызов ничего не дублирует
@@ -21,7 +21,10 @@ test("local hosts are appended to both variables, existing entries kept", () => 
 test("an empty environment gets just the local hosts", () => {
   const env: Record<string, string | undefined> = {};
   bypassProxyForLocal(env);
-  expect(env).toEqual({ NO_PROXY: "127.0.0.1,localhost,::1", no_proxy: "127.0.0.1,localhost,::1" });
+  expect(env).toEqual({
+    NO_PROXY: "127.0.0.1,localhost,::1,[::1]",
+    no_proxy: "127.0.0.1,localhost,::1,[::1]",
+  });
 });
 
 // Отдельный процесс: прокси задан в окружении с самого старта, как у пользователя.
