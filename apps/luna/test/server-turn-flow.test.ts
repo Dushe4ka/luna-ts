@@ -1,0 +1,288 @@
+/** Поток хода на сервере (порт `PY/tests/test_server_turn_flow.py`). */
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type Agent, FakeProvider, type Session } from "@luna/core";
+import type { TurnEvent } from "@luna/protocol";
+import { createApp } from "../src/server/app.ts";
+import { beforeTurn, prepareTurn } from "../src/turn/engine.ts";
+import {
+  cleanup,
+  type Env,
+  type MakeAppOptions,
+  makeApp,
+  makeEnv,
+  readSse,
+  type Served,
+  send,
+  serve,
+  settle,
+  stripIndex,
+} from "./support/server.ts";
+import { bunScript, posix } from "./support/shellcmd.ts";
+
+let tmp: string;
+let env: Env;
+let project: string;
+let served: Served | null = null;
+
+beforeEach(() => {
+  ({ tmp, env } = makeEnv("поток-"));
+  project = join(tmp, "проект");
+  mkdirSync(project);
+});
+afterEach(async () => {
+  await served?.close();
+  served = null;
+  cleanup(tmp);
+});
+
+const start = (opts: MakeAppOptions = {}) => {
+  const app = makeApp(env, opts);
+  served = serve(app);
+  return { app, s: served };
+};
+
+const writeCall = (path = "a.txt", callId = "w1") =>
+  FakeProvider.call("write_file", { file_path: path, content: "x" }, callId);
+
+/** `.luna.toml` проекта (Python `_project`). */
+const projectToml = (opts: { verify?: string; yolo?: boolean } = {}) => {
+  writeFileSync(
+    join(project, ".luna.toml"),
+    "[agent]\n" +
+      `verify_command = ${JSON.stringify(opts.verify ?? "")}\nformat_command = ""\n` +
+      `diagnose_command = ""\nyolo = ${opts.yolo ? "true" : "false"}\n`,
+  );
+};
+
+describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
+  test("two sessions in one workdir are isolated", async () => {
+    const { app } = start();
+    const one = await app.state.runtimes.get("t1", project);
+    one.setPlan(true);
+    const two = await app.state.runtimes.get("t2", project);
+    expect(two.state.plan).toBe(false);
+    expect((await one.bundle()).agent).not.toBe((await two.bundle()).agent);
+  });
+
+  test("a second turn while the session lock is held is 409", async () => {
+    const { app, s } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    const gate = Promise.withResolvers<void>();
+    const held = runtime.lock.run(() => gate.promise);
+    const resp = await s.fetch("/sessions/t1/messages", {
+      method: "POST",
+      json: { workdir: project, content: "hi" },
+    });
+    gate.resolve();
+    await held;
+    expect(resp.status).toBe(409);
+    expect(await resp.json()).toEqual({ error: "session_busy" });
+    expect(app.state.followers.size).toBe(0);
+  });
+
+  test("an abandoned approval keeps the session busy until cancelled", async () => {
+    const { app, s } = start({
+      default: [writeCall(), FakeProvider.text("done"), FakeProvider.text("ok")],
+    });
+    const first = await send(s, "t1", project, "write");
+    expect(first.events.at(-1)?.event).toBe("approval_needed");
+    const busy = await send(s, "t1", project, "hi");
+    expect(busy.resp.status).toBe(409);
+    const cancel = await s.fetch("/sessions/t1/cancel", { method: "POST" });
+    expect(await cancel.json()).toEqual({ cancelled: true });
+    await app.state.manager.wait("t1");
+    const { resp, events } = await send(s, "t1", project, "hi");
+    expect(resp.status).toBe(200);
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(existsSync(join(project, "a.txt"))).toBe(false);
+  });
+
+  test("a mutating turn with a failing verify streams notices and the fix-up", async () => {
+    // первая проверка падает с "boom", вторая проходит (Python подменял run_verify)
+    const flag = join(tmp, "verified.flag");
+    const verify = bunScript(
+      tmp,
+      "verify",
+      `const fs = require("fs");\nconst flag = ${JSON.stringify(posix(flag))};\n` +
+        `if (fs.existsSync(flag)) process.exit(0);\nfs.writeFileSync(flag, "");\n` +
+        `console.log("boom");\nprocess.exit(1);\n`,
+    );
+    projectToml({ verify, yolo: true });
+    const { s } = start({
+      default: [writeCall(), FakeProvider.text("wrote it"), FakeProvider.text("fixed it")],
+    });
+    const { events: raw } = await send(s, "t1", project, "write a file");
+    const events = stripIndex(raw);
+    const notices = events.filter((e) => e.event === "notice");
+    expect(notices).toContainEqual({ event: "notice", level: "warn", text: "verify failed\nboom" });
+    expect(notices).toContainEqual({ event: "notice", level: "ok", text: "✓ verify ok" });
+    const texts = events
+      .filter((e) => e.event === "text_delta")
+      .map((e) => String(e.text))
+      .join("");
+    expect(texts).toContain("fixed it");
+    expect(events.filter((e) => e.event === "turn_done").length).toBe(1);
+  });
+
+  test("pinned files reach the model", async () => {
+    writeFileSync(join(project, "keep.md"), "PINNED-CONTENT\n");
+    const providers = new Map<string, FakeProvider>();
+    const { app, s } = start({ providers });
+    const runtime = await app.state.runtimes.get("t1", project);
+    runtime.state.pinned.add("keep.md");
+    await send(s, "t1", project, "hi");
+    const last = providers.get("t1")?.requests[0]?.messages.at(-1);
+    expect(JSON.stringify(last?.content)).toContain("PINNED-CONTENT");
+  });
+
+  test("a turn is prepared only while holding the session lock", async () => {
+    const seen: boolean[] = [];
+    let app: ReturnType<typeof makeApp> | null = null;
+    ({ app } = start({
+      turnDeps: {
+        prepareTurn: (state, line, opts) => {
+          seen.push(app?.state.runtimes.peek("t1")?.lock.locked ?? false);
+          return prepareTurn(state, line, opts);
+        },
+      },
+    }));
+    await send(served as Served, "t1", project, "hi");
+    expect(seen).toEqual([true]);
+  });
+
+  test("racing messages get one turn and one 409", async () => {
+    // подготовка с паузой: оба запроса точно приходят, пока первый ход готовится
+    const { s } = start({
+      turnDeps: {
+        beforeTurn: async (state) => {
+          await beforeTurn(state);
+          await Bun.sleep(50);
+        },
+      },
+    });
+    const results = await Promise.all([
+      send(s, "t1", project, "one"),
+      send(s, "t1", project, "two"),
+    ]);
+    expect(results.map((r) => r.resp.status).sort()).toEqual([200, 409]);
+  });
+
+  test("a failing prepare reports a readable error", async () => {
+    const { app, s } = start({
+      turnDeps: {
+        prepareTurn: () => {
+          throw new TypeError("bad .luna.toml");
+        },
+      },
+    });
+    const logged: string[] = [];
+    const original = console.error;
+    console.error = (text: string) => logged.push(text);
+    let events: Record<string, unknown>[];
+    try {
+      ({ events } = await send(s, "t1", project, "hi"));
+    } finally {
+      console.error = original;
+    }
+    expect(logged).toEqual(["could not prepare a turn for t1: TypeError"]);
+    const runtime = app.state.runtimes.peek("t1");
+    expect(events).toEqual([
+      {
+        event: "error",
+        message: "Не удалось подготовить ход: TypeError: bad .luna.toml",
+        kind: "error",
+      },
+    ]);
+    expect(runtime?.lock.locked).toBe(false);
+    expect(app.state.runtimes.running("t1")).toBe(false);
+    expect(app.state.followers.size).toBe(0);
+  });
+
+  test("a message without content is a readable error (Python KeyError)", async () => {
+    const { s } = start();
+    const original = console.error;
+    console.error = () => {};
+    let events: Record<string, unknown>[];
+    try {
+      const resp = await s.fetch("/sessions/t1/messages", {
+        method: "POST",
+        json: { workdir: project },
+      });
+      events = await readSse(resp);
+    } finally {
+      console.error = original;
+    }
+    expect(events).toEqual([
+      { event: "error", message: "Не удалось подготовить ход: KeyError: 'content'", kind: "error" },
+    ]);
+  });
+
+  test("a client disconnect mid-turn lets the turn finish", async () => {
+    projectToml({ yolo: true });
+    const { app, s } = start({
+      default: [
+        FakeProvider.call("execute", { command: "sleep 0.2" }, "c1"),
+        FakeProvider.text("a"),
+      ],
+    });
+    const controller = new AbortController();
+    const resp = await s.fetch("/sessions/t1/messages", {
+      method: "POST",
+      json: { workdir: project, content: "hi" },
+      signal: controller.signal,
+    });
+    await readSse(resp, () => true); // первое событие пришло, потом клиент уходит
+    controller.abort();
+    const info = await app.state.manager.wait("t1");
+    const runtime = app.state.runtimes.peek("t1");
+    expect(info.status).toBe("done");
+    expect(runtime?.lock.locked).toBe(false);
+    expect(runtime?.session.busy).toBe(false);
+  });
+
+  test("reload_after on a message rebuilds after the turn", async () => {
+    const built: string[] = [];
+    const { app, s } = start({ built });
+    const { events } = await send(s, "t1", project, "WRITE AGENTS.md", {
+      extra: { reload_after: true },
+    });
+    await settle(app);
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(built).toEqual(["t1", "t1"]);
+  });
+
+  // test_reload_requested_by_a_tool_rebuilds_after_the_turn: инструмента manage_skills в TS
+  // ещё нет (фаза 6); путь сервера проверяется агентом, который сам выдаёт reload_requested.
+  test("reload_requested from the run rebuilds after the turn", async () => {
+    const built: string[] = [];
+    const agent = {
+      async *run(session: Session): AsyncGenerator<TurnEvent> {
+        void session;
+        yield { event: "turn_started", turn_id: "x" };
+        yield { event: "reload_requested" };
+        yield {
+          event: "turn_done",
+          usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 },
+          cost: 0,
+          stop_reason: "end",
+        };
+      },
+    } as unknown as Agent;
+    const app = createApp({
+      token: "t",
+      env,
+      trustCheck: () => true,
+      build: async (runtime) => {
+        built.push(runtime.id);
+        return { agent, close: async () => {} };
+      },
+    });
+    served = serve(app);
+    const { events } = await send(served, "t1", project, "drop the demo skill");
+    await settle(app);
+    expect(events.some((e) => e.event === "reload_requested")).toBe(true);
+    expect(built).toEqual(["t1", "t1"]);
+  });
+});

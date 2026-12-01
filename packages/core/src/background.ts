@@ -341,6 +341,9 @@ export type IndexedEvent = TurnEvent & { index: number };
 
 export type RunListener = (event: IndexedEvent) => void;
 
+/** То, что умеет запускать `AgentManager`: агент или обёртка над его `run`. */
+export type RunnableAgent = Pick<Agent, "run">;
+
 export interface AgentManagerOptions {
   maxParallel?: number;
   /** Вызывается один раз, когда запуск закончился (любым образом). */
@@ -383,7 +386,7 @@ export class AgentManager {
   }
 
   /** Запустить один ход `session`, не привязанный ни к какому клиенту. */
-  start(agent: Agent, session: Session, text: string, opts: RunStartOptions = {}): RunInfo {
+  start(agent: RunnableAgent, session: Session, text: string, opts: RunStartOptions = {}): RunInfo {
     if (this.live.has(session.id) || session.busy) {
       throw new LunaError(`session ${session.id} is already running`);
     }
@@ -426,7 +429,7 @@ export class AgentManager {
   }
 
   private async run(
-    agent: Agent,
+    agent: RunnableAgent,
     session: Session,
     text: string,
     images: ImageBlock[],

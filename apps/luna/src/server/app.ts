@@ -1,19 +1,29 @@
 /**
  * Приложение Hono локального сервера Luna (протокол v1 поверх `luna-core`). Порт
- * `PY/luna/server/app.py`: авторизация, `/health`, маршруты сессий и ключей. Ход по SSE,
- * история, подтверждения, отмена, фон, `/events`, `/agents`, `/state` подключаются через
- * `routes` (задача 5).
+ * `PY/luna/server/app.py`: авторизация, `/health`, маршруты сессий, ключей, хода (SSE),
+ * истории, подтверждений, отмены, фона, `/events`, `/agents`, `/state`; обработчик конца
+ * запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { AgentManager, EventLog, type RunInfo } from "@luna/core";
-import { PROTOCOL_VERSION } from "@luna/protocol";
+import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
 import { dbPath } from "../store.ts";
 import { credentialRoutes } from "./credentials.ts";
-import { RuntimeRegistry, type SessionBuild } from "./runtime.ts";
+import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
+import { stateRoutes } from "./state.ts";
 import type { TrustCheck } from "./trust.ts";
+import {
+  completionNotice,
+  defaultTurnDeps,
+  endFollowers,
+  type Follower,
+  RUN_DONE,
+  type TurnDeps,
+  turnRoutes,
+} from "./turns.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -27,9 +37,13 @@ export interface ServerState {
   readonly trustCheck: TrustCheck | null;
   /**
    * Обработчик конца запуска (Python `on_done`: уведомление, флаги перезагрузки,
-   * `after_turn`); его ставят маршруты хода. Вызывается `AgentManager` ровно один раз.
+   * `after_turn`). Вызывается `AgentManager` ровно один раз на запуск.
    */
   onRunDone: ((info: RunInfo) => void) | null;
+  /** Потоки клиентов по сессиям (Python `app.state.followers`). */
+  readonly followers: Map<string, Set<Follower>>;
+  /** Подменяемые зависимости хода (подготовка, уведомления Luna). */
+  readonly turnDeps: TurnDeps;
   /** Незаконченные обработчики конца запусков; `shutdown` их дожидается. */
   readonly finishing: Set<Promise<void>>;
   /** Закрыть ли журнал при `shutdown` (приложение открыло его само). */
@@ -55,8 +69,10 @@ export interface CreateAppOptions {
   log?: EventLog;
   /** Сколько runtime'ов держать загруженными. */
   capacity?: number;
-  /** Дополнительные маршруты (ход, история, подтверждения…), подключаются после базовых. */
+  /** Дополнительные маршруты, подключаются после базовых. */
   routes?: (app: Hono, state: ServerState) => void;
+  /** Подменить зависимости хода (тесты; Python — `monkeypatch`). */
+  turnDeps?: Partial<TurnDeps>;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -79,9 +95,12 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     }),
     trustCheck: opts.trustCheck,
     onRunDone: null,
+    followers: new Map(),
+    turnDeps: { ...defaultTurnDeps(), ...opts.turnDeps },
     finishing: new Set(),
     ownsLog: opts.log === undefined,
   };
+  state.onRunDone = (info) => onDone(state, info);
 
   const app = new Hono();
   const expected = digest(`Bearer ${opts.token}`);
@@ -96,6 +115,8 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
   credentialRoutes(app, state);
+  turnRoutes(app, state);
+  stateRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {
@@ -105,6 +126,54 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     return c.json({ error: "internal_error" }, 500);
   });
   return Object.assign(app, { state });
+}
+
+/** Законченный запуск: уведомление о конце, флаги перезагрузки, `afterTurn`. */
+async function finished(
+  state: ServerState,
+  info: RunInfo,
+  watched: boolean,
+  events: readonly TurnEvent[],
+  runtime: SessionRuntime | null,
+): Promise<void> {
+  try {
+    if (!watched) {
+      // конец никто не видел: уведомление покажется, когда сессию откроют
+      const [level, text] = completionNotice(info);
+      try {
+        state.log.append(info.sessionId, RUN_DONE, { level, text });
+      } catch {
+        // Python `contextlib.suppress(Exception)`: сессию могли удалить
+      }
+    }
+    if (runtime === null) return;
+    if (events.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
+    try {
+      await runtime.afterTurn();
+    } catch (err) {
+      // обработчик конца никогда не роняет сервер
+      const name = err instanceof Error ? err.name : typeof err;
+      console.error(`after_turn failed for ${info.sessionId}: ${name}`);
+    }
+  } finally {
+    state.runtimes.finishing.delete(info.sessionId);
+  }
+}
+
+/** Python `on_done`: вызывается `AgentManager` синхронно, сразу после последнего события. */
+function onDone(state: ServerState, info: RunInfo): void {
+  // кто подключён *сейчас*, когда последнее событие только что доставлено
+  const watched = state.manager.hasListeners(info.sessionId);
+  const events = state.manager.events(info.sessionId);
+  endFollowers(state, info, events);
+  // закреплён сейчас: выгрузка до запуска задачи не должна пропустить afterTurn
+  const runtime = state.runtimes.peek(info.sessionId);
+  if (runtime !== null) state.runtimes.finishing.add(info.sessionId);
+  // как `create_task`: обработчик идёт после текущего шага, а не внутри `AgentManager`
+  const task: Promise<void> = Promise.resolve()
+    .then(() => finished(state, info, watched, events, runtime))
+    .finally(() => state.finishing.delete(task));
+  state.finishing.add(task);
 }
 
 /** Отменить все запуски, дождаться их обработчиков и закрыть все runtime'ы. */

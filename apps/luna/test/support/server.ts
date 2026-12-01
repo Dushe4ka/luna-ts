@@ -17,6 +17,7 @@ import { userMessage } from "@luna/protocol";
 import { createApp, type LunaApp, shutdown } from "../../src/server/app.ts";
 import { makeSessionBuild } from "../../src/server/runtime.ts";
 import type { TrustCheck } from "../../src/server/trust.ts";
+import type { TurnDeps } from "../../src/server/turns.ts";
 
 export type Env = Record<string, string | undefined>;
 
@@ -40,6 +41,9 @@ export interface MakeAppOptions {
   trustCheck?: TrustCheck | null;
   built?: string[];
   log?: EventLog;
+  /** Последний `FakeProvider` каждой сессии (Python `bundle.agent.provider`). */
+  providers?: Map<string, FakeProvider>;
+  turnDeps?: Partial<TurnDeps>;
 }
 
 /** Приложение с токеном `t`; провайдер сессии — `FakeProvider` по её сценарию. */
@@ -49,12 +53,15 @@ export function makeApp(env: Env, opts: MakeAppOptions = {}): LunaApp {
     env,
     trustCheck: opts.trustCheck === undefined ? () => true : opts.trustCheck,
     ...(opts.log ? { log: opts.log } : {}),
+    ...(opts.turnDeps ? { turnDeps: opts.turnDeps } : {}),
     build: makeSessionBuild({
       env,
       providerFactory: (runtime) => {
         opts.built?.push(runtime.id);
         const script = opts.scripts?.[runtime.id] ?? opts.default ?? [FakeProvider.text("ok")];
-        return new FakeProvider([...script]);
+        const provider = new FakeProvider([...script]);
+        opts.providers?.set(runtime.id, provider);
+        return provider;
       },
     }),
   });
@@ -136,4 +143,100 @@ export function seed(log: EventLog, workdir: string, title: string, sessionId?: 
 
 export function cleanup(tmp: string): void {
   rmSync(tmp, { recursive: true, force: true });
+}
+
+/** Разобрать события `data:` потока SSE по мере прихода; `stop(event)` — бросить чтение. */
+export async function readSse(
+  resp: Response,
+  stop: (event: Record<string, unknown>) => boolean | Promise<boolean> = () => false,
+): Promise<Record<string, unknown>[]> {
+  const events: Record<string, unknown>[] = [];
+  if (resp.body === null) return events;
+  const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += value;
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const line = buffer.slice(0, nl).replace(/\r$/, "");
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf("\n");
+        if (!line.startsWith("data:")) continue;
+        const event = JSON.parse(line.slice(5)) as Record<string, unknown>;
+        events.push(event);
+        if (await stop(event)) return events;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return events;
+}
+
+export interface TurnResult {
+  resp: Response;
+  events: Record<string, unknown>[];
+}
+
+/**
+ * Одно сообщение `sid` через `POST /messages` (Python `server_helpers.turn`).
+ * `approval_needed` получает решение `decide` (поток идёт дальше) или, без `decide`,
+ * заканчивает чтение (ход остаётся на паузе; соединение закрывается).
+ */
+export async function send(
+  s: Served,
+  sid: string,
+  workdir: string,
+  content: string,
+  opts: { decide?: Record<string, unknown>; extra?: Record<string, unknown> } = {},
+): Promise<TurnResult> {
+  const controller = new AbortController();
+  const resp = await s.fetch(`/sessions/${sid}/messages`, {
+    method: "POST",
+    json: { workdir, content, ...opts.extra },
+    signal: controller.signal,
+  });
+  if (resp.status !== 200) {
+    await resp.arrayBuffer();
+    return { resp, events: [] };
+  }
+  const events = await readSse(resp, async (event) => {
+    if (event.event !== "approval_needed") return false;
+    if (opts.decide === undefined) return true;
+    const value = event.value as { action_requests: Array<{ call_id: string }> };
+    for (const request of value.action_requests) {
+      const answer = await s.fetch(`/sessions/${sid}/approve`, {
+        method: "POST",
+        json: { call_id: request.call_id, decision: opts.decide },
+      });
+      const body = await answer.json();
+      if (JSON.stringify(body) !== '{"ok":true}')
+        throw new Error(`approve: ${JSON.stringify(body)}`);
+    }
+    return false;
+  });
+  controller.abort();
+  return { resp, events };
+}
+
+/** События без поля повтора `index` (для точных сравнений). */
+export function stripIndex(events: Record<string, unknown>[]): Record<string, unknown>[] {
+  return events.map(({ index: _index, ...rest }) => rest);
+}
+
+/** Ждать `cond` до `ms` миллисекунд. */
+export async function until(cond: () => boolean, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for a condition");
+    await Bun.sleep(10);
+  }
+}
+
+/** Дождаться всех обработчиков конца запусков (Python `asyncio.gather(*app.state.finishing)`). */
+export async function settle(app: LunaApp): Promise<void> {
+  while (app.state.finishing.size > 0) await Promise.allSettled([...app.state.finishing]);
 }

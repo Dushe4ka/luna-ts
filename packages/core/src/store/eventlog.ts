@@ -19,7 +19,11 @@ export type RecordType =
   | "compacted"
   | "rewound"
   | "restored"
-  | "background_done";
+  | "background_done"
+  /** Сервер: запуск закончился, когда за ним никто не следил (уведомление для истории). */
+  | "run_done"
+  /** Сервер: уведомление Luna (автопрофили), выданное ходу этой сессии. */
+  | "luna_notice";
 
 export interface SessionInfo {
   id: string;

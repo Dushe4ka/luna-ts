@@ -1,0 +1,703 @@
+/**
+ * Маршруты хода: запуск в `AgentManager` и стриминг его событий (порт
+ * `PY/luna/server/turns.py`).
+ *
+ * Каждый ход — стримящееся сообщение или фоновый запуск — стартует через
+ * `AgentManager.start`. `POST /messages` только *подписывается* на этот запуск, поэтому
+ * клиент, который отключился (TUI закрыли, сеть упала), просто отписывается: ход доходит до
+ * конца, пишется в журнал, а его завершение выполняет `afterTurn`. Подтверждения — обычный
+ * JSON-вызов (`POST /approve`); открытый поток продолжается.
+ */
+import {
+  type AgentManager,
+  argsPreview,
+  decisionFromWire,
+  type EventRecord,
+  type IndexedEvent,
+  LunaError,
+  makeTitle,
+  pySlice,
+  pyTruthy,
+  type RunInfo,
+  type RunnableAgent,
+  type Session,
+  splitlines,
+  strip,
+  type TaskInfo,
+} from "@luna/core";
+import {
+  ImageBlock,
+  Message,
+  messageText,
+  resultText,
+  type TurnEvent,
+  toolCalls,
+} from "@luna/protocol";
+import type { Context, Hono } from "hono";
+import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import { beforeTurn, prepareTurn } from "../turn/engine.ts";
+import type { ServerState } from "./app.ts";
+import { LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
+import { jsonObject } from "./sessions.ts";
+import { trustError } from "./trust.ts";
+
+const FINAL: ReadonlySet<string> = new Set(["turn_done", "error", "cancelled"]);
+const MESSAGE_TYPES: ReadonlySet<string> = new Set(["user", "assistant", "tool_results"]);
+/** Запись журнала, которую сервер пишет, когда запуск закончился без клиента. */
+export const RUN_DONE = "run_done";
+/** Уведомление истории о ходе, закончившемся отменой (тот же текст, что и вживую). */
+export const CANCELLED_TEXT = "прервано";
+/** Запись журнала об уведомлении Luna (автопрофили), выданном этой сессии. */
+export const LUNA_NOTICE = "luna_notice";
+/** Интервал keep-alive комментариев SSE, как у `sse_starlette` (15 с). */
+export const PING_SECONDS = 15;
+
+type NoticeLevel = "dim" | "info" | "ok" | "warn" | "error";
+
+/**
+ * Подменяемые зависимости хода (в Python — функции модулей, которые тесты подменяют через
+ * `monkeypatch`).
+ */
+export interface TurnDeps {
+  prepareTurn: typeof prepareTurn;
+  beforeTurn: typeof beforeTurn;
+  /**
+   * Выдать накопленные уведомления Luna (Python `autoprofiles.deliver_notices`): каждое —
+   * через `emit`. Автопрофилей в TS пока нет — по умолчанию уведомлений нет.
+   */
+  deliverNotices: (emit: (level: NoticeLevel, text: string) => void) => void | Promise<void>;
+  /** Интервал keep-alive комментариев SSE, мс. */
+  pingMs: number;
+}
+
+export const defaultTurnDeps = (): TurnDeps => ({
+  prepareTurn,
+  beforeTurn,
+  deliverNotices: () => {},
+  pingMs: PING_SECONDS * 1000,
+});
+
+/** Python `type(exc).__name__`. */
+const errorName = (err: unknown): string =>
+  err instanceof Error ? err.name || "Error" : typeof err === "object" ? "object" : typeof err;
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+// -- запуск хода ------------------------------------------------------------------
+
+/** Картинки из тела запроса или `null`, если поле не той формы. */
+function bodyImages(raw: unknown): ImageBlock[] | null {
+  if (!pyTruthy(raw)) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: ImageBlock[] = [];
+  for (const item of raw) {
+    const parsed = ImageBlock.safeParse({ ...(item as object), type: "image" });
+    if (typeof item !== "object" || item === null || !parsed.success) return null;
+    out.push({ type: "image", media_type: parsed.data.media_type, data: parsed.data.data });
+  }
+  return out;
+}
+
+type Started = { runtime: SessionRuntime; info: RunInfo };
+
+/**
+ * Запуск хода: общая часть `/messages` и `/background`. Возвращает `{runtime, info}`,
+ * ответ-отказ или строку ошибки, если ход не удалось подготовить. `follower` получает
+ * события сессии вне хода ещё до начала запуска.
+ */
+async function start(
+  state: ServerState,
+  body: Record<string, unknown>,
+  sessionId: string,
+  follower: Follower | null,
+  origin: "message" | "background",
+): Promise<Started | Response | string> {
+  const error = trustError(state.trustCheck, body.workdir);
+  if (error !== null) return error;
+  const images = bodyImages(body.images);
+  if (images === null) return Response.json({ error: "bad_request" }, { status: 400 });
+  const workdir = typeof body.workdir === "string" ? body.workdir : ".";
+  const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
+  if (runtime instanceof Response) return runtime;
+  follower?.attach(runtime);
+  if (runtime.lock.locked || state.runtimes.running(sessionId)) {
+    return Response.json({ error: "session_busy" }, { status: 409 });
+  }
+  // свободная блокировка берётся синхронно, без уступки циклу событий: нет TOCTOU
+  return runtime.lock.run(async () => {
+    const deps = state.turnDeps;
+    let prepared: ReturnType<typeof prepareTurn>;
+    let bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
+    try {
+      if (!("content" in body)) {
+        throw Object.assign(new Error("'content'"), { name: "KeyError" });
+      }
+      if (typeof body.content !== "string") {
+        throw new TypeError("content must be a string");
+      }
+      // Субагентов из subagents.toml в TS пока нет: как и `luna run`, имён нет
+      prepared = deps.prepareTurn(runtime.state, body.content, {
+        workdir: runtime.workdir,
+        subagentNames: new Set(),
+      });
+      await deps.beforeTurn(runtime.state);
+      bundle = await runtime.bundle();
+    } catch (err) {
+      // сообщается пользователю, ход не начат
+      console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
+      return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
+    }
+    runtime.reloadAfterTurn = pyTruthy(body.reload_after);
+    runtime.reloadRequested = false;
+    if (!runtime.session.title) {
+      state.log.setTitle(sessionId, makeTitle(prepared.titleLine));
+    }
+    // уведомления берёт только ход, который стримит клиент: фоновый запуск, за которым
+    // никто не следит, оставляет их следующему ходу, который пользователь увидит
+    const agent: RunnableAgent =
+      origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
+    try {
+      const info = state.manager.start(agent, runtime.session, prepared.text, {
+        images: [...prepared.images, ...images],
+        label: makeTitle(prepared.titleLine),
+        origin,
+      });
+      // синхронно со стартом: всё, что в очереди раньше, — от прежнего запуска
+      follower?.follow(info);
+      return { runtime, info };
+    } catch (err) {
+      if (err instanceof LunaError)
+        return Response.json({ error: "session_busy" }, { status: 409 });
+      throw err;
+    }
+  });
+}
+
+/**
+ * Перенести накопленные уведомления Luna в журнал сессии и вернуть их событиями. Уведомление
+ * уходит из очереди только после записи в журнал, поэтому не теряется: живой поток его
+ * показывает, а история покажет снова, когда сессию откроют.
+ */
+async function takeNotices(session: Session, deps: TurnDeps): Promise<TurnEvent[]> {
+  const taken: TurnEvent[] = [];
+  const emit = (level: NoticeLevel, text: string) => {
+    session.append(LUNA_NOTICE, { level, text });
+    taken.push({ event: "notice", level, text });
+  };
+  try {
+    await deps.deliverNotices(emit);
+  } catch (err) {
+    // уведомления никогда не ломают ход
+    console.error(`delivering notices failed: ${errorName(err)}`);
+  }
+  return taken;
+}
+
+/**
+ * Агент, чьи стримящиеся ходы кончаются накопленными уведомлениями Luna. Уведомления идут
+ * *перед* последним событием хода, поэтому поток клиента (он кончается на этом событии) их
+ * ещё показывает.
+ */
+class WithNotices implements RunnableAgent {
+  constructor(
+    private readonly agent: RunnableAgent,
+    private readonly deps: TurnDeps,
+  ) {}
+
+  async *run(
+    session: Session,
+    input: Parameters<RunnableAgent["run"]>[1],
+    signal?: AbortSignal,
+  ): AsyncGenerator<TurnEvent> {
+    for await (const event of this.agent.run(session, input, signal)) {
+      if (event.event === "turn_done" || event.event === "error") {
+        for (const notice of await takeNotices(session, this.deps)) yield notice;
+      }
+      yield event;
+    }
+  }
+}
+
+/** Последнее событие для запуска, закончившегося без него (неожиданное исключение). */
+export function closingEvent(info: RunInfo, events: readonly TurnEvent[]): TurnEvent | null {
+  const last = events.at(-1);
+  if (last !== undefined && FINAL.has(last.event)) return null;
+  if (info.status === "failed") {
+    return { event: "error", message: info.error || "the turn failed", kind: "error" };
+  }
+  return { event: "cancelled" };
+}
+
+// -- подписчики --------------------------------------------------------------------
+
+/** Элемент очереди: событие запуска (`run`) или событие сессии вне хода. */
+interface Item {
+  run: boolean;
+  event: TurnEvent;
+}
+
+/**
+ * Взгляд одного клиента на сессию: события запуска и события вне хода. Поток кончается на
+ * последнем событии своего запуска, на конце запуска (`end`, даже если события не было:
+ * отменённый в очереди запуск не публикует ничего) или при отключении клиента (`close`).
+ */
+export class Follower {
+  private readonly items: Item[] = [];
+  private waiter: ((item: Item | null) => void) | null = null;
+  private readonly unsubscribe: Array<() => void> = [];
+  private closed = false;
+  private ended = false;
+  /** Запуск, за которым следит поток (`null` — ещё не начат или не известен). */
+  private run: RunInfo | null = null;
+
+  constructor(
+    private readonly state: ServerState,
+    private readonly sessionId: string,
+  ) {
+    let set = state.followers.get(sessionId);
+    if (set === undefined) {
+      set = new Set();
+      state.followers.set(sessionId, set);
+    }
+    set.add(this);
+    this.unsubscribe.push(state.manager.subscribe(sessionId, (event) => this.runEvent(event)));
+  }
+
+  private push(item: Item): void {
+    if (this.closed) return;
+    const waiter = this.waiter;
+    if (waiter !== null) {
+      this.waiter = null;
+      waiter(item);
+    } else this.items.push(item);
+  }
+
+  /** Событие запуска сессии. */
+  runEvent(event: TurnEvent): void {
+    this.push({ run: true, event });
+  }
+
+  /** Получать и события сессии вне хода. */
+  attach(runtime: SessionRuntime): void {
+    if (this.closed) return;
+    this.unsubscribe.push(runtime.listen((event) => this.push({ run: false, event })));
+  }
+
+  /**
+   * Следить за запуском `info`. События запуска, пришедшие раньше, — от прежнего запуска
+   * этой сессии (он закончился, пока загружался runtime); они отбрасываются.
+   */
+  follow(info: RunInfo): void {
+    this.run = info;
+    for (let k = this.items.length - 1; k >= 0; k--) {
+      if ((this.items[k] as Item).run) this.items.splice(k, 1);
+    }
+  }
+
+  /** Запуск `info` закончился: `closing` (если нужно), затем конец потока. */
+  finish(info: RunInfo, closing: TurnEvent | null): void {
+    if (this.run !== info) return;
+    if (closing !== null) this.runEvent(closing);
+    this.ended = true;
+    if (this.waiter !== null && this.items.length === 0) {
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter(null);
+    }
+  }
+
+  /** Следующий элемент; `null` — поток кончился. */
+  next(): Promise<Item | null> {
+    const item = this.items.shift();
+    if (item !== undefined) return Promise.resolve(item);
+    if (this.closed || this.ended) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      this.waiter = resolve;
+    });
+  }
+
+  /** Перестать получать (сам запуск идёт дальше); можно звать много раз. */
+  close(): void {
+    for (const unsubscribe of this.unsubscribe.splice(0)) unsubscribe();
+    const set = this.state.followers.get(this.sessionId);
+    if (set !== undefined) {
+      set.delete(this);
+      if (set.size === 0) this.state.followers.delete(this.sessionId);
+    }
+    this.closed = true;
+    this.items.length = 0;
+    const waiter = this.waiter;
+    this.waiter = null;
+    waiter?.(null);
+  }
+}
+
+/** Закрыть потоки запуска `info`: последнее событие, если его не было, и конец потока. */
+export function endFollowers(state: ServerState, info: RunInfo, events: readonly TurnEvent[]) {
+  const closing = closingEvent(info, events);
+  for (const follower of [...(state.followers.get(info.sessionId) ?? [])]) {
+    follower.finish(info, closing);
+  }
+}
+
+// -- SSE ---------------------------------------------------------------------------
+
+/** Время для ping-комментария в духе Python `datetime.now(timezone.utc)`. */
+const pingStamp = () => `${new Date().toISOString().replace("T", " ").replace("Z", "000+00:00")}`;
+
+/**
+ * Поток SSE: `body` пишет события; отключение клиента закрывает `follower` (подписки
+ * снимаются, ход идёт дальше). Каждые `pingMs` — keep-alive комментарий, как у `sse_starlette`.
+ */
+function sse(
+  c: Context,
+  pingMs: number,
+  follower: Follower | null,
+  body: (send: (event: TurnEvent) => Promise<void>) => Promise<void>,
+): Response {
+  c.header("X-Accel-Buffering", "no");
+  return streamSSE(c, async (stream: SSEStreamingApi) => {
+    const gone = () => follower?.close();
+    stream.onAbort(gone);
+    c.req.raw.signal.addEventListener("abort", gone, { once: true });
+    const ping = setInterval(() => {
+      void stream.write(`: ping - ${pingStamp()}\n\n`);
+    }, pingMs);
+    try {
+      if (c.req.raw.signal.aborted) return;
+      await body((event) => stream.writeSSE({ data: JSON.stringify(event) }));
+    } finally {
+      clearInterval(ping);
+      c.req.raw.signal.removeEventListener("abort", gone);
+      follower?.close();
+    }
+  });
+}
+
+// -- маршруты ----------------------------------------------------------------------
+
+/** Сведения о запуске на проводе (Python `dataclasses.asdict(RunInfo)`). */
+export function runInfoWire(info: RunInfo): Record<string, unknown> {
+  return {
+    session_id: info.sessionId,
+    label: info.label,
+    status: info.status,
+    started: info.started,
+    finished: info.finished,
+    error: info.error,
+    cost: info.cost,
+    text: info.text,
+    origin: info.origin,
+  };
+}
+
+/** Сведения о фоновой задаче на проводе (Python `dataclasses.asdict(TaskInfo)`). */
+export function taskInfoWire(info: TaskInfo): Record<string, unknown> {
+  return {
+    handle: info.handle,
+    label: info.label,
+    session_id: info.sessionId,
+    status: info.status,
+    started: info.started,
+    finished: info.finished,
+    ok: info.ok,
+    summary: info.summary,
+  };
+}
+
+/** Python `int(text)` для строки запроса: `null`, если это не целое. */
+function pyInt(text: string): number | null {
+  const clean = strip(text).replaceAll(/(?<=\d)_(?=\d)/g, "");
+  return /^[+-]?\d+$/.test(clean) ? Number.parseInt(clean, 10) : null;
+}
+
+function hiddenTurns(records: readonly EventRecord[]): Set<string> {
+  const hidden = new Set<string>();
+  for (const rec of records) {
+    if (rec.type === "rewound") hidden.add(rec.payload.turn_id as string);
+    else if (rec.type === "restored") hidden.delete(rec.payload.turn_id as string);
+  }
+  return hidden;
+}
+
+export type HistoryEntry =
+  | { role: "user" | "assistant"; content: string }
+  | { role: "tool"; name: string; args_preview: string; ok: boolean; detail: string }
+  | { role: "notice"; level: string; text: string };
+
+const isCancelledNotice = (e: HistoryEntry | undefined) =>
+  e !== undefined && e.role === "notice" && e.level === "dim" && e.text === CANCELLED_TEXT;
+
+/**
+ * Транскрипт, который TUI показывает по журналу сессии: текст пользователя и ассистента,
+ * строка на каждый законченный вызов инструмента и уведомление о конце запуска, который
+ * закончился без клиента. Показывается весь разговор (компакция укорачивает только контекст
+ * модели); отменённые ходы — нет.
+ */
+export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] {
+  const hidden = hiddenTurns(records);
+  const calls = new Map<string, { name?: string; args?: Record<string, unknown> }>();
+  const entries: HistoryEntry[] = [];
+  let turn: string | null = null;
+  for (const rec of records) {
+    if (rec.type === "turn_started") turn = rec.payload.turn_id as string;
+    if (rec.type === LUNA_NOTICE) {
+      // показывается, даже если его ход отменён
+      entries.push({
+        role: "notice",
+        level: rec.payload.level as string,
+        text: rec.payload.text as string,
+      });
+      continue;
+    }
+    if (turn !== null && hidden.has(turn)) continue;
+    if (rec.type === "approval") {
+      const raw = rec.payload.decision;
+      const decision = (typeof raw === "object" && raw !== null ? raw : {}) as Record<
+        string,
+        unknown
+      >;
+      if (decision.type === "edit" && decision.args !== undefined && decision.args !== null) {
+        const callId = rec.payload.call_id as string;
+        const call = calls.get(callId) ?? {};
+        call.args = decision.args as Record<string, unknown>; // что выполнилось, а не что предложили
+        calls.set(callId, call);
+      }
+      continue;
+    }
+    if (rec.type === "cancelled") {
+      entries.push({ role: "notice", level: "dim", text: CANCELLED_TEXT });
+      continue;
+    }
+    if (rec.type === RUN_DONE) {
+      if (isCancelledNotice(entries.at(-1))) entries.pop(); // итог запуска говорит то же, с меткой
+      entries.push({
+        role: "notice",
+        level: rec.payload.level as string,
+        text: rec.payload.text as string,
+      });
+      continue;
+    }
+    if (!MESSAGE_TYPES.has(rec.type)) continue;
+    const message = Message.parse(rec.payload.message);
+    if (message.role === "user" || message.role === "assistant") {
+      const text = messageText(message);
+      if (text) entries.push({ role: message.role, content: text });
+      for (const call of toolCalls(message))
+        calls.set(call.id, { name: call.name, args: call.args });
+      continue;
+    }
+    for (const result of message.content) {
+      if (result.type !== "tool_result") continue;
+      const call = calls.get(result.call_id) ?? {};
+      const text = strip(resultText(result));
+      entries.push({
+        role: "tool",
+        name: result.name || call.name || "",
+        args_preview: argsPreview(call.args ?? {}),
+        ok: !result.is_error,
+        detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",
+      });
+    }
+  }
+  return entries;
+}
+
+/** `[level, text]` о законченном запуске (показывается, когда сессию откроют). */
+export function completionNotice(info: RunInfo): [NoticeLevel, string] {
+  const label = info.label || "без названия";
+  if (info.status === "done") return ["ok", `фоновая сессия «${label}» завершена`];
+  if (info.status === "failed")
+    return ["error", `фоновая сессия «${label}» — ошибка: ${info.error}`];
+  return ["dim", `фоновая сессия «${label}» прервана`];
+}
+
+/** Ответ `POST /command` для неизвестной команды (`CommandResult.to_json`). */
+function unknownCommand(name: string): Record<string, unknown> {
+  return {
+    text: "",
+    notices: [{ level: "error", text: `неизвестная команда ${name} — /help` }],
+    choice: null,
+    confirm: null,
+    prompt: null,
+    effects: {},
+  };
+}
+
+/** Маршруты хода, истории, подтверждений, отмены, фона, `/events`, `/agents`. */
+export function turnRoutes(app: Hono, state: ServerState): void {
+  const manager: AgentManager = state.manager;
+
+  /** Ход со стримингом (ход идёт дальше, если клиент отключился). */
+  app.post("/sessions/:id/messages", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    if (body === null) return c.json({ error: "bad_request" }, 400);
+    // подписка до начала запуска: ни одно событие не теряется
+    const follower = new Follower(state, sessionId);
+    const gone = () => follower.close();
+    c.req.raw.signal.addEventListener("abort", gone, { once: true });
+    let started: Started | Response | string;
+    try {
+      started = await start(state, body, sessionId, follower, "message");
+    } catch (err) {
+      follower.close();
+      throw err;
+    } finally {
+      c.req.raw.signal.removeEventListener("abort", gone);
+    }
+    if (started instanceof Response) {
+      follower.close();
+      return started;
+    }
+    if (typeof started === "string") {
+      follower.close();
+      const message = started;
+      return sse(c, state.turnDeps.pingMs, null, async (send) => {
+        await send({ event: "error", message, kind: "error" });
+      });
+    }
+    if (c.req.raw.signal.aborted) follower.close();
+    return sse(c, state.turnDeps.pingMs, follower, async (send) => {
+      for (;;) {
+        const item = await follower.next();
+        if (item === null) return;
+        await send(relevel(item.event));
+        if (item.run && FINAL.has(item.event.event)) return;
+      }
+    });
+  });
+
+  /** Ход, не привязанный ни к какому клиенту. */
+  app.post("/sessions/:id/background", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    if (body === null) return c.json({ error: "bad_request" }, 400);
+    const started = await start(state, body, sessionId, null, "background");
+    if (started instanceof Response) return started;
+    if (typeof started === "string") return c.json({ error: started }, 500);
+    return c.json(runInfoWire(started.info));
+  });
+
+  /**
+   * Повторить события запуска из буфера, затем следить за ним вживую. После повтора идут
+   * подтверждения вне хода, всё ещё ждущие решения (фоновые субагенты); пока запуск жив,
+   * события вне хода пересылаются по мере появления. У них нет `index`.
+   */
+  app.get("/sessions/:id/events", (c) => {
+    const sessionId = c.req.param("id");
+    const raw = c.req.query("after");
+    const after = raw === undefined ? -1 : pyInt(raw);
+    if (after === null) return c.json({ error: "after must be an integer" }, 400);
+    const follower = new Follower(state, sessionId);
+    const runtime = state.runtimes.peek(sessionId);
+    if (runtime !== null) follower.attach(runtime);
+    // один синхронный снимок: буфер и был ли запуск жив *тогда*
+    const backlog: IndexedEvent[] = manager.events(sessionId, after);
+    const info = manager.get(sessionId);
+    const live = info !== null && LIVE.has(info.status);
+    const pending = runtime !== null ? runtime.pendingOutOfTurn() : [];
+    if (live) follower.follow(info);
+    if (c.req.raw.signal.aborted) follower.close();
+    return sse(c, state.turnDeps.pingMs, follower, async (send) => {
+      let last = after;
+      for (const event of backlog) {
+        last = event.index;
+        await send(relevel(event));
+        if (FINAL.has(event.event)) return;
+      }
+      for (const event of pending) await send(event);
+      if (info === null) return;
+      if (!live) {
+        const closing = backlog.length > 0 ? closingEvent(info, backlog) : null;
+        if (closing !== null) await send(closing);
+        return;
+      }
+      // жив на момент снимка: всё, что после него, — в очереди подписчика
+      for (;;) {
+        const item = await follower.next();
+        if (item === null) return;
+        const { run, event } = item;
+        if (run && "index" in event && typeof event.index === "number") {
+          if (event.index <= last) continue;
+          last = event.index;
+        }
+        await send(relevel(event));
+        if (run && FINAL.has(event.event)) return;
+      }
+    });
+  });
+
+  /** Ответ на ожидающее подтверждение; открытый поток продолжается. */
+  app.post("/sessions/:id/approve", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = (await jsonObject(c.req.raw)) ?? {};
+    const runtime = state.runtimes.peek(sessionId);
+    if (runtime === null) return c.json({ error: "no running turn" }, 404);
+    let callId: string;
+    try {
+      if (!("call_id" in body)) throw new LunaError("'call_id'");
+      if (typeof body.call_id !== "string") throw new LunaError("call_id must be a string");
+      callId = body.call_id;
+      if (!("decision" in body)) throw new LunaError("'decision'");
+      decisionFromWire(body.decision);
+    } catch (err) {
+      return c.json({ error: `bad decision: ${errorText(err)}` }, 400);
+    }
+    try {
+      runtime.session.decide(callId, body.decision);
+    } catch (err) {
+      // ничего не ждёт решения по этому вызову (неизвестный, уже решённый, ход отменён)
+      if (err instanceof LunaError) return c.json({ error: errorText(err) }, 404);
+      throw err;
+    }
+    runtime.answered(callId);
+    return c.json({ ok: true });
+  });
+
+  /** Отменить идущий ход. */
+  app.post("/sessions/:id/cancel", (c) => c.json({ cancelled: manager.cancel(c.req.param("id")) }));
+
+  /** Транскрипт сессии, старые первыми. */
+  app.get("/sessions/:id/messages", async (c) => {
+    const sessionId = c.req.param("id");
+    const workdir = c.req.query("workdir");
+    const error = trustError(state.trustCheck, workdir);
+    if (error !== null) return error;
+    const runtime = await runtimeFor(state.runtimes, sessionId, workdir || ".");
+    if (runtime instanceof Response) return runtime;
+    return c.json({ messages: historyEntries(runtime.session.records()) });
+  });
+
+  /** Фоновые запуски и фоновые задачи загруженных сессий. */
+  app.get("/agents", (c) =>
+    c.json({
+      runs: manager.list().map(runInfoWire),
+      tasks: state.runtimes.all().flatMap((r) => r.background.list().map(taskInfoWire)),
+    }),
+  );
+
+  // Slash-команды — фаза 4b: список пуст, любая команда — неизвестная.
+  app.get("/commands", (c) => {
+    const error = trustError(state.trustCheck, c.req.query("workdir"));
+    if (error !== null) return error;
+    return c.json({ commands: [] });
+  });
+
+  app.post("/sessions/:id/command", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    if (body === null) return c.json({ error: "bad_request" }, 400);
+    const error = trustError(state.trustCheck, body.workdir);
+    if (error !== null) return error;
+    const workdir = typeof body.workdir === "string" ? body.workdir : ".";
+    const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
+    if (runtime instanceof Response) return runtime;
+    if (typeof body.line !== "string") return c.json({ error: "bad_request" }, 400);
+    const name = strip(body.line).split(" ")[0] ?? "";
+    // неизвестная команда считается мутирующей (Python `command_kind`)
+    if (runtime.lock.locked || state.runtimes.running(sessionId)) {
+      return c.json({ error: "session_busy" }, 409);
+    }
+    return c.json(unknownCommand(name));
+  });
+}

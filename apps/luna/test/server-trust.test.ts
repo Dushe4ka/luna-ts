@@ -4,7 +4,15 @@ import { join } from "node:path";
 import { ProjectIndex, toAbsPath } from "@luna/core";
 import { makeTrustCheck, type TrustCheck } from "../src/server/trust.ts";
 import { dbPath } from "../src/store.ts";
-import { cleanup, type Env, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
+import {
+  cleanup,
+  type Env,
+  makeApp,
+  makeEnv,
+  readSse,
+  type Served,
+  serve,
+} from "./support/server.ts";
 
 let tmp: string;
 let env: Env;
@@ -37,10 +45,16 @@ const trust = (path: string) => {
   }
 };
 
-// Маршруты хода, истории, фона, `/state`, `/command` и `/commands` — задачи 5 и 4b.
+// `/command` и `/commands` в 4a — заглушки (команды — фаза 4b), но доверие проверяют уже сейчас.
 const ROUTES = [
   ["GET", "/sessions", "params"],
   ["POST", "/sessions", "json"],
+  ["GET", "/sessions/t1/messages", "params"],
+  ["POST", "/sessions/t1/messages", "json"],
+  ["POST", "/sessions/t1/background", "json"],
+  ["GET", "/sessions/t1/state", "params"],
+  ["POST", "/sessions/t1/command", "json"],
+  ["GET", "/commands", "params"],
   ["POST", "/credentials", "json"],
 ] as const;
 
@@ -48,7 +62,13 @@ describe("server trust", () => {
   for (const [method, path, where] of ROUTES) {
     test(`untrusted workdir is rejected: ${method} ${path}`, async () => {
       const { app, s } = start();
-      const body = { workdir: project, content: "hi", provider: "anthropic", key: "sk-x" };
+      const body = {
+        workdir: project,
+        content: "hi",
+        line: "/plan",
+        provider: "anthropic",
+        key: "sk-x",
+      };
       const resp =
         where === "params"
           ? await s.fetch(`${path}?workdir=${encodeURIComponent(project)}`, { method })
@@ -59,6 +79,21 @@ describe("server trust", () => {
       expect(app.state.runtimes.all()).toEqual([]);
     });
   }
+
+  test("session routes without a workdir need a loaded session", async () => {
+    const { app, s } = start();
+    const approve = await s.fetch("/sessions/t1/approve", {
+      method: "POST",
+      json: { call_id: "c1", decision: { type: "approve" } },
+    });
+    const cancel = await s.fetch("/sessions/t1/cancel", { method: "POST" });
+    const events = await readSse(await s.fetch("/sessions/t1/events"));
+    expect(approve.status).toBe(404);
+    expect(await cancel.json()).toEqual({ cancelled: false });
+    expect(events).toEqual([]);
+    expect(app.state.runtimes.all()).toEqual([]);
+    expect(app.state.log.info("t1")).toBeNull();
+  });
 
   test("a missing workdir is a 400", async () => {
     const resp = await start().s.fetch("/sessions");

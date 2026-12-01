@@ -91,7 +91,7 @@ function busy(registry: RuntimeRegistry, sessionId: string): boolean {
 }
 
 /** Тело запроса как JSON-объект или `null`. */
-async function jsonObject(request: Request): Promise<Record<string, unknown> | null> {
+export async function jsonObject(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const body: unknown = await request.json();
     return typeof body === "object" && body !== null && !Array.isArray(body)
