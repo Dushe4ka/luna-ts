@@ -299,6 +299,29 @@ describe("streams", () => {
     ]);
   });
 
+  test("a body cut mid-frame is a malformed event, not a clean end", async () => {
+    const luna = client(
+      serve(() =>
+        eventStream(`${sse({ event: "text_delta", text: "a" })}data: {"event":"turn_done","us`),
+      ),
+    );
+    const seen: string[] = [];
+    const err = await caught(
+      (async () => {
+        for await (const event of luna.send("s1", "x", { workdir: "/w" })) seen.push(event.event);
+      })(),
+    );
+    expect(err.message).toStartWith("malformed event from the Luna server: ");
+    expect(seen).toEqual(["text_delta"]);
+  });
+
+  test("a complete final event without a trailing newline is yielded", async () => {
+    const luna = client(serve(() => eventStream('data: {"event":"cancelled"}')));
+    expect(await collect(luna.send("s1", "x", { workdir: "/w" }))).toEqual([
+      { event: "cancelled" },
+    ]);
+  });
+
   test("unknown events are skipped", async () => {
     const luna = client(
       serve(() =>
