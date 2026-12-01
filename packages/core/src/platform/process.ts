@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, fchmodSync, mkdirSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fchmodSync, mkdirSync, openSync } from "node:fs";
 import { dirname, win32 } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "./paths.ts";
@@ -180,6 +180,11 @@ export interface DetachedOptions {
   env: Record<string, string | undefined>;
   /** Журнал: stdout и stderr процесса дописываются сюда; права 0600. */
   logPath: string;
+  /**
+   * Ошибка запуска (нет файла, нет cwd): приходит событием после возврата. Она всегда
+   * дописывается в журнал, затем передаётся сюда.
+   */
+  onError?: (err: Error) => void;
 }
 
 /**
@@ -215,8 +220,16 @@ export function spawnDetached(argv: readonly string[], opts: DetachedOptions): {
       stdio: ["ignore", fd, fd],
       ...DETACHED_SPAWN,
     });
-    // ошибка запуска приходит событием позже: без обработчика она уронила бы процесс
-    child.on("error", () => {});
+    // Ошибка запуска приходит событием позже (без обработчика она уронила бы процесс): в
+    // журнал и вызывающему, а не в пустоту.
+    child.on("error", (err) => {
+      try {
+        appendFileSync(opts.logPath, `luna: failed to start ${command}: ${err.message}\n`);
+      } catch {
+        // журнал недоступен — остаётся `onError`
+      }
+      opts.onError?.(err);
+    });
     if (child.pid === undefined) throw new LunaError(`failed to start ${command}`);
     child.unref();
     return { pid: child.pid };

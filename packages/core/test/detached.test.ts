@@ -104,3 +104,20 @@ test("processAlive: self yes, impossible pids no", () => {
     expect(processAlive(pid)).toBe(false);
   }
 });
+
+test("a spawn failure is written to the log and reported, not swallowed", async () => {
+  const cwd = fresh();
+  const log = join(cwd, "server.log");
+  const errors: string[] = [];
+  expect(() =>
+    spawnDetached([join(cwd, "no-such-binary")], {
+      cwd: toAbsPath(cwd),
+      env: {},
+      logPath: log,
+      onError: (err) => errors.push(err.message),
+    }),
+  ).toThrow("failed to start");
+  await until(() => errors.length > 0);
+  expect(errors[0]).toContain("ENOENT");
+  expect(readFileSync(log, "utf8")).toContain("luna: failed to start");
+});

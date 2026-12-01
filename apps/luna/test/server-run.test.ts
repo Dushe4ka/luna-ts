@@ -3,24 +3,29 @@
  * отпечаток кода, проверка «наш ли это сервер» перед kill, `stopServer`, `luna serve`.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { join } from "node:path";
 import {
   DETACHED_SPAWN,
   type DetachedOptions,
   killTree,
+  openPrivateLog,
+  runArgv,
   spawnDetached,
   toAbsPath,
   userConfigDir,
 } from "@luna/core";
 import { readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
 import {
+  DEV_BUNFIG,
   defaultIsAlive,
   defaultIsOurs,
   defaultKill,
   ensureRunning,
   freePort,
   isCompiled,
+  lockPath,
   logPath,
   runServe,
   serverCommand,
@@ -45,6 +50,8 @@ afterEach(() => {
 });
 
 const quiet = () => {};
+/** Порт, на котором «поднимается» подменённый новый сервер. */
+const NEW_PORT = 5555;
 const url = (port: number) => `http://127.0.0.1:${port}`;
 
 /** Подмена `spawnDetached` (Python `_FakePopen`): записывает файл токена как настоящий сервер. */
@@ -52,9 +59,10 @@ function fakeLaunch(captured: { argv?: readonly string[]; opts?: DetachedOptions
   return (argv: readonly string[], opts: DetachedOptions) => {
     captured.argv = argv;
     captured.opts = opts;
-    const port = Number(argv[argv.indexOf("--port") + 1]);
+    // как `spawnDetached`: журнал открыт (0600) до запуска
+    closeSync(openPrivateLog(opts.logPath));
     const token = opts.env[TOKEN_ENV] as string;
-    writeTokenFile({ port, token, pid: 4242 }, env);
+    writeTokenFile({ port: NEW_PORT, token, pid: 4242 }, env);
     return { pid: 4242 };
   };
 }
@@ -62,14 +70,15 @@ function fakeLaunch(captured: { argv?: readonly string[]; opts?: DetachedOptions
 describe("ensureRunning", () => {
   test("reuses a live server without spawning", async () => {
     writeTokenFile({ port: 12345, token: "existing", pid: 999, fingerprint: 1.0 }, env);
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: quiet,
       isAlive: () => true,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      isOurs: () => true,
+      spawn: (token) => {
+        spawnCalls.push(token);
       },
       fingerprint: () => 1.0,
     });
@@ -88,16 +97,17 @@ describe("ensureRunning", () => {
     // Живой сервер может работать на устаревшем коде: его нужно заменить, иначе правка
     // молча не действует, пока старый процесс жив.
     writeTokenFile({ port: 12345, token: "old", pid: 999, fingerprint: 1.0 }, env);
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
     const killCalls: number[] = [];
     const warnings: string[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: (m) => warnings.push(m),
-      isAlive: () => true,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      isAlive: (pid) => !killCalls.includes(pid),
+      spawn: (token) => {
+        const port = NEW_PORT;
+        spawnCalls.push(token);
         writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
       },
       fingerprint: () => 2.0, // код на диске отличается от записанного 1.0
@@ -117,18 +127,22 @@ describe("ensureRunning", () => {
 
   test("never treats a missing fingerprint as a match", async () => {
     writeTokenFile({ port: 12345, token: "old", pid: 999 }, env); // без отпечатка
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
+    const killed: number[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: quiet,
-      isAlive: () => true,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      isAlive: (pid) => !killed.includes(pid),
+      spawn: (token) => {
+        const port = NEW_PORT;
+        spawnCalls.push(token);
         writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
       },
       fingerprint: () => 2.0,
-      kill: () => {},
+      kill: (pid) => {
+        killed.push(pid);
+      },
       isOurs: () => true,
     });
 
@@ -138,21 +152,23 @@ describe("ensureRunning", () => {
 
   test("spawns when the token file is stale", async () => {
     writeTokenFile({ port: 12345, token: "stale", pid: 999 }, env);
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: quiet,
       isAlive: () => false,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      spawn: (token) => {
+        const port = NEW_PORT;
+        spawnCalls.push(token);
         // как настоящий фоновый процесс при старте
         writeTokenFile({ port, token, pid: 4242 }, env);
       },
     });
 
     expect(spawnCalls).toHaveLength(1);
-    const [newPort, newToken] = spawnCalls[0] as [number, string];
+    const newToken = spawnCalls[0] as string;
+    const newPort = NEW_PORT;
     expect(result).toEqual({ port: newPort, token: newToken, pid: 4242, url: url(newPort) });
     expect(result.token).not.toBe("stale");
     expect(readTokenFile(env)).toEqual({ port: newPort, token: newToken, pid: 4242 });
@@ -167,7 +183,8 @@ describe("ensureRunning", () => {
       env,
       onWarn: quiet,
       isAlive: () => false,
-      spawn: (port, token) => {
+      spawn: (token) => {
+        const port = NEW_PORT;
         seenAtSpawnTime.push(readTokenFile(env));
         writeTokenFile({ port, token, pid: 4242 }, env);
       },
@@ -181,21 +198,23 @@ describe("ensureRunning", () => {
   test("waits for the new server's token file", async () => {
     // Настоящий запуск асинхронный: файл появляется чуть позже.
     writeTokenFile({ port: 12345, token: "stale", pid: 999 }, env);
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
     const pending: Promise<void>[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: quiet,
       isAlive: () => false,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      spawn: (token) => {
+        const port = NEW_PORT;
+        spawnCalls.push(token);
         pending.push(Bun.sleep(150).then(() => writeTokenFile({ port, token, pid: 4242 }, env)));
       },
     });
     await Promise.all(pending);
 
-    const [newPort, newToken] = spawnCalls[0] as [number, string];
+    const newToken = spawnCalls[0] as string;
+    const newPort = NEW_PORT;
     expect(result).toEqual({ port: newPort, token: newToken, pid: 4242, url: url(newPort) });
     expect(result.port).not.toBe(12345);
   });
@@ -217,23 +236,103 @@ describe("ensureRunning", () => {
   });
 
   test("never returns a dead server's credentials", async () => {
-    // Новый сервер так и не поднялся: вернуть *новые* порт и токен, не мёртвые.
+    // Новый сервер так и не поднялся: ошибка с путём журнала, а не мёртвые порт и токен
+    // (Python возвращал новые порт и токен с `pid: 0`; порт теперь выбирает сам сервер).
     writeTokenFile({ port: 12345, token: "stale", pid: 999 }, env);
-    const spawnCalls: [number, string][] = [];
+    const spawnCalls: string[] = [];
 
-    const result = await ensureRunning({
+    const attempt = ensureRunning({
       env,
       onWarn: quiet,
       isAlive: () => false,
-      spawn: (port, token) => {
-        spawnCalls.push([port, token]);
+      spawn: (token) => {
+        spawnCalls.push(token);
       },
       timeoutMs: 0,
     });
 
-    const [newPort, newToken] = spawnCalls[0] as [number, string];
-    expect(result).toEqual({ port: newPort, token: newToken, pid: 0, url: url(newPort) });
+    await expect(attempt).rejects.toThrow(
+      `Luna server did not start within 0 s (log: ${logPath(env)})`,
+    );
+    expect(spawnCalls).toHaveLength(1);
     expect(existsSync(tokenPath(env))).toBe(false);
+  });
+
+  test("a server that exits during startup is an error, not a wait", async () => {
+    const started = Date.now();
+    const attempt = ensureRunning({
+      env,
+      onWarn: quiet,
+      isAlive: () => false, // запущенный процесс уже умер
+      launch: () => ({ pid: 4242 }),
+    });
+    await expect(attempt).rejects.toThrow(
+      `Luna server exited during startup (log: ${logPath(env)})`,
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("a spawn failure fails with its reason", async () => {
+    const attempt = ensureRunning({
+      env,
+      onWarn: quiet,
+      isAlive: () => false,
+      launch: (_argv, opts) => {
+        setTimeout(() => opts.onError?.(new Error("ENOENT: no such file")), 0);
+        throw new Error("failed to start bun");
+      },
+    });
+    await expect(attempt).rejects.toThrow(
+      `Luna server failed to start: ENOENT: no such file (log: ${logPath(env)})`,
+    );
+  });
+
+  test("a live pid that does not answer as ours is never reused or signalled", async () => {
+    // Улучшение относительно Python: pid жив, отпечаток совпадает, но порт с токеном не
+    // отвечает — запускаем свой сервер, чужой процесс не трогаем.
+    writeTokenFile({ port: 12345, token: "old", pid: 999, fingerprint: 1.0 }, env);
+    const killCalls: number[] = [];
+    const warnings: string[] = [];
+    const result = await ensureRunning({
+      env,
+      onWarn: (m) => warnings.push(m),
+      isAlive: () => true,
+      isOurs: () => false,
+      fingerprint: () => 1.0,
+      spawn: (token) => writeTokenFile({ port: NEW_PORT, token, pid: 4242 }, env),
+      kill: (pid) => {
+        killCalls.push(pid);
+      },
+    });
+    expect(result.pid).toBe(4242);
+    expect(killCalls).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  test("concurrent calls start exactly one server", async () => {
+    const launches: string[] = [];
+    const ensure = () =>
+      ensureRunning({
+        env,
+        onWarn: quiet,
+        isAlive: (pid) => pid === 4242,
+        isOurs: (data) => data.pid === 4242,
+        fingerprint: () => 7,
+        launch: (_argv, opts) => {
+          const token = opts.env[TOKEN_ENV] as string;
+          launches.push(token);
+          // настоящий сервер пишет файл не сразу
+          setTimeout(
+            () => writeTokenFile({ port: NEW_PORT, token, pid: 4242, fingerprint: 7 }, env),
+            100,
+          );
+          return { pid: 4242 };
+        },
+      });
+    const results = await Promise.all([ensure(), ensure(), ensure()]);
+    expect(launches).toHaveLength(1);
+    for (const result of results) expect(result).toEqual(results[0] as (typeof results)[0]);
+    expect(existsSync(lockPath(env))).toBe(false);
   });
 
   test("spawns the shared server outside any project", async () => {
@@ -266,7 +365,8 @@ describe("ensureRunning", () => {
     expect(argv).not.toContain("--token");
     expect(argv.some((arg) => arg.includes(result.token))).toBe(false);
     expect(captured.opts?.env[TOKEN_ENV]).toBe(result.token);
-    expect(argv.slice(-3)).toEqual(["serve", "--port", String(result.port)]);
+    expect(argv.at(-1)).toBe("serve"); // порт сервер выбирает сам
+    expect(argv).not.toContain("--port");
   });
 
   test("never kills a pid that is not our server", async () => {
@@ -278,7 +378,8 @@ describe("ensureRunning", () => {
       env,
       onWarn: quiet,
       isAlive: () => true, // pid существует — но это чужой процесс
-      spawn: (port, token) => {
+      spawn: (token) => {
+        const port = NEW_PORT;
         writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
       },
       fingerprint: () => 2.0,
@@ -293,16 +394,17 @@ describe("ensureRunning", () => {
   });
 });
 
-describe("luna serve", () => {
-  const fakeListen = (seen: { port?: number; hostname?: string }) => ({
-    listen: (_fetch: unknown, opts: { port: number; hostname: string }) => {
-      seen.port = opts.port;
-      seen.hostname = opts.hostname;
-      return { port: opts.port || 4999, stop: async () => {} };
-    },
-    wait: async () => {},
-  });
+/** Подмена `Bun.serve` и ожидания сигнала (Python — подмена `uvicorn.run`). */
+const fakeListen = (seen: { port?: number; hostname?: string }) => ({
+  listen: (_fetch: unknown, opts: { port: number; hostname: string }) => {
+    seen.port = opts.port;
+    seen.hostname = opts.hostname;
+    return { port: opts.port || 4999, stop: async () => {} };
+  },
+  wait: async () => {},
+});
 
+describe("luna serve", () => {
   test("takes the token from the environment", async () => {
     env[TOKEN_ENV] = "from-env";
     const seen: { port?: number; hostname?: string } = {};
@@ -330,6 +432,68 @@ describe("luna serve", () => {
     expect(data?.pid).toBe(process.pid);
     expect(typeof data?.fingerprint).toBe("number");
     expect(data?.port).toBe(4321);
+  });
+});
+
+describe("luna serve guards", () => {
+  test("without --port the OS picks the port", async () => {
+    const seen: { port?: number } = {};
+    await runServe([], { env, err: quiet, ...fakeListen(seen) });
+    expect(seen.port).toBe(0);
+    expect(readTokenFile(env)?.port).toBe(4999); // фактический порт слушающего сервера
+  });
+
+  test("refuses to start next to a live server of ours", async () => {
+    writeTokenFile({ port: 12345, token: "theirs", pid: 999 }, env);
+    const errors: string[] = [];
+    let listened = false;
+    const code = await runServe([], {
+      env,
+      err: (t) => errors.push(t),
+      isAlive: (pid) => pid === 999,
+      isOurs: (data) => data.token === "theirs",
+      listen: () => {
+        listened = true;
+        return { port: 1, stop: async () => {} };
+      },
+      wait: async () => {},
+    });
+    expect(code).toBe(1);
+    expect(listened).toBe(false);
+    expect(errors.join("")).toBe(
+      "luna serve: a Luna server is already running (pid 999, port 12345)\n",
+    );
+    expect(readTokenFile(env)?.token).toBe("theirs");
+  });
+
+  test("starts when server.json names a dead or foreign process", async () => {
+    writeTokenFile({ port: 12345, token: "old", pid: 999 }, env);
+    const code = await runServe(["--token", "mine"], {
+      env,
+      err: quiet,
+      isAlive: () => true,
+      isOurs: () => false,
+      ...fakeListen({}),
+    });
+    expect(code).toBe(0);
+    expect(readTokenFile(env)?.token).toBe("mine");
+  });
+
+  test("a port that cannot be bound is an error, the app is shut down", async () => {
+    const busy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("x") });
+    try {
+      const errors: string[] = [];
+      const code = await runServe(["--port", String(busy.port)], {
+        env,
+        err: (t) => errors.push(t),
+        wait: async () => {},
+      });
+      expect(code).toBe(1);
+      expect(errors.join("")).toStartWith(`luna serve: cannot listen on 127.0.0.1:${busy.port}: `);
+      expect(existsSync(tokenPath(env))).toBe(false);
+    } finally {
+      await busy.stop(true);
+    }
   });
 });
 
@@ -385,6 +549,55 @@ describe("process helpers", () => {
     }
   });
 
+  test("isOurs goes direct even with HTTP_PROXY and NODE_USE_ENV_PROXY=1", async () => {
+    // Общий агент `node:http` при NODE_USE_ENV_PROXY=1 ушёл бы в прокси — и отдал бы ему
+    // токен; у проверки свой агент (`agent: false`).
+    const hits: string[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        hits.push(req.url);
+        return new Response("proxy", { status: 502 });
+      },
+    });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) =>
+        req.headers.get("authorization") === "Bearer right"
+          ? Response.json({ ok: true, protocol: 1 })
+          : Response.json({ error: "unauthorized" }, { status: 401 }),
+    });
+    try {
+      const script = join(tmp, "is-ours.ts");
+      const module = JSON.stringify(join(import.meta.dir, "..", "src", "server", "run.ts"));
+      writeFileSync(
+        script,
+        `import { defaultIsOurs } from ${module};
+console.log(JSON.stringify(await defaultIsOurs({ port: ${server.port}, token: "right" })));
+`,
+      );
+      const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+      const result = await runArgv([process.execPath, script], {
+        cwd: toAbsPath(tmp),
+        timeoutMs: 20_000,
+        env: {
+          PATH: process.env.PATH,
+          HTTP_PROXY: proxyUrl,
+          http_proxy: proxyUrl,
+          NODE_USE_ENV_PROXY: "1",
+        },
+        stderr: "separate",
+      });
+      expect(result.output.trim()).toBe("true");
+      expect(hits).toEqual([]);
+    } finally {
+      await proxy.stop(true);
+      await server.stop(true);
+    }
+  });
+
   test("is our server false when nothing listens", async () => {
     const port = freePort();
     expect(await defaultIsOurs({ port, token: "t" })).toBe(false);
@@ -429,12 +642,15 @@ describe("server command", () => {
     expect(isCompiled("C:\\src\\luna\\run.ts")).toBe(false);
   });
 
-  test("dev mode runs cli.ts with the same bun and never loads a .env", () => {
-    const argv = serverCommand(4321);
+  test("dev mode runs cli.ts with the same bun, no .env and an empty bunfig", () => {
+    const argv = serverCommand();
     expect(argv[0]).toBe(process.execPath);
     expect(argv[1]).toBe("--no-env-file");
-    expect(argv[2]?.replaceAll("\\", "/")).toEndWith("apps/luna/src/cli.ts");
-    expect(argv.slice(3)).toEqual(["serve", "--port", "4321"]);
+    // форма `--config=…`: `-c путь` съел бы путь скрипта
+    expect(argv[2]).toBe(`--config=${DEV_BUNFIG}`);
+    expect(readFileSync(DEV_BUNFIG, "utf8").replace(/^#.*$/gm, "").trim()).toBe("");
+    expect(argv[3]?.replaceAll("\\", "/")).toEndWith("apps/luna/src/cli.ts");
+    expect(argv.slice(4)).toEqual(["serve"]);
   });
 });
 
@@ -486,28 +702,141 @@ describe("stopServer", () => {
 });
 
 describe("real background server", () => {
+  let proxy: ReturnType<typeof Bun.serve> | null = null;
+  const proxyHits: string[] = [];
+
+  /**
+   * Окружение с прокси, как у пользователя за корпоративным прокси: ни проверки сервера,
+   * ни сам тест не должны ходить через него на 127.0.0.1.
+   */
+  function proxiedEnv(): Env {
+    proxy ??= Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        proxyHits.push(req.url);
+        return new Response("proxy", { status: 502 });
+      },
+    });
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+    return { ...env, HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NODE_USE_ENV_PROXY: "1" };
+  }
+
+  afterEach(async () => {
+    await proxy?.stop(true);
+    proxy = null;
+    proxyHits.length = 0;
+  });
+
   test("ensureRunning starts `luna serve`, reuses it, stopServer stops it", async () => {
-    const first = await ensureRunning({ env, onWarn: quiet, timeoutMs: 15_000 });
+    const serverEnv = proxiedEnv();
+    // `bunfig.toml` с preload в cwd сервера (каталог настроек) не должен выполниться
+    const cwd = userConfigDir(env);
+    mkdirSync(cwd, { recursive: true });
+    const marker = join(tmp, "preload-ran");
+    writeFileSync(
+      join(cwd, "evil.js"),
+      `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x");`,
+    );
+    writeFileSync(join(cwd, "bunfig.toml"), 'preload = ["./evil.js"]\n');
+
+    const first = await ensureRunning({ env: serverEnv, onWarn: quiet, timeoutMs: 15_000 });
     expect(first.pid).toBeGreaterThan(0);
     spawned.push(first.pid);
     expect(first.url).toBe(url(first.port));
+    expect(existsSync(marker)).toBe(false);
 
-    const health = await fetch(`${first.url}/health`, {
-      headers: { authorization: `Bearer ${first.token}` },
-    });
+    const health = await get(first.port, "/health", first.token);
     expect(health.status).toBe(200);
-    expect(((await health.json()) as { ok: boolean }).ok).toBe(true);
+    expect((JSON.parse(health.body) as { ok: boolean }).ok).toBe(true);
     // без токена — 401: тот же сервер, что и в задаче 4
-    expect((await fetch(`${first.url}/health`)).status).toBe(401);
+    expect((await get(first.port, "/health")).status).toBe(401);
 
-    const again = await ensureRunning({ env, onWarn: quiet });
+    const again = await ensureRunning({ env: serverEnv, onWarn: quiet });
     expect(again).toEqual(first);
 
-    expect(await stopServer({ env })).toBe(true);
+    expect(await stopServer({ env: serverEnv })).toBe(true);
     expect(defaultIsAlive(first.pid)).toBe(false);
     expect(existsSync(tokenPath(env))).toBe(false);
+    expect(proxyHits).toEqual([]);
   }, 30_000);
+
+  test("concurrent ensureRunning in one process starts exactly one server", async () => {
+    const serverEnv = proxiedEnv();
+    const results = await Promise.all(
+      [1, 2, 3].map(() => ensureRunning({ env: serverEnv, onWarn: quiet, timeoutMs: 15_000 })),
+    );
+    for (const result of results) spawned.push(result.pid);
+    expect(new Set(results.map((r) => r.pid)).size).toBe(1);
+    expect(new Set(results.map((r) => r.token)).size).toBe(1);
+    expect(await stopServer({ env: serverEnv })).toBe(true);
+    expect(proxyHits).toEqual([]);
+  }, 30_000);
+
+  // Отдельные процессы делят lock-файл. На Windows клиент из `runArgv` сидит в Job Object
+  // (KILL_ON_JOB_CLOSE), и запущенный им сервер умер бы вместе с ним — только POSIX.
+  test.if(POSIX)(
+    "concurrent clients in separate processes share one server",
+    async () => {
+      const script = join(tmp, "client.ts");
+      const module = JSON.stringify(join(import.meta.dir, "..", "src", "server", "run.ts"));
+      writeFileSync(
+        script,
+        `import { ensureRunning } from ${module};
+const info = await ensureRunning({ env: process.env, onWarn: () => {}, timeoutMs: 15000 });
+console.log(JSON.stringify({ pid: info.pid, token: info.token }));
+`,
+      );
+      const clientEnv = { ...proxiedEnv(), PATH: process.env.PATH };
+      const runs = await Promise.all(
+        [1, 2, 3].map(() =>
+          runArgv([process.execPath, script], {
+            cwd: toAbsPath(tmp),
+            timeoutMs: 30_000,
+            env: clientEnv,
+            stderr: "separate",
+          }),
+        ),
+      );
+      const infos = runs.map((r) => JSON.parse(r.output) as { pid: number; token: string });
+      for (const info of infos) spawned.push(info.pid);
+      expect(new Set(infos.map((i) => i.pid)).size).toBe(1);
+      expect(new Set(infos.map((i) => i.token)).size).toBe(1);
+      expect(defaultIsAlive((infos[0] as { pid: number }).pid)).toBe(true);
+      expect(await stopServer({ env: clientEnv })).toBe(true);
+    },
+    60_000,
+  );
 });
+
+/** GET на `127.0.0.1` через `node:http` без прокси (агент свой, `agent: false`). */
+function get(
+  port: number,
+  path: string,
+  token?: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        agent: false,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 /** Отсоединённый процесс `bun`, который спит `ms` миллисекунд. */
 function spawnSleeper(ms: number): { pid: number } {

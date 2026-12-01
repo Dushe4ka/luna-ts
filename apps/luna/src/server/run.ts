@@ -2,18 +2,19 @@
  * Жизненный цикл процесса сервера: переиспользовать или запустить, остановить, подкоманда
  * `luna serve` (порт `PY/luna/server/run.py`).
  */
-import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, rmSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type DetachedOptions,
   killTree,
-  openPrivateLog,
+  LunaError,
   processAlive,
   spawnDetached,
   userConfigDir,
+  withFileLockAsync,
 } from "@luna/core";
 import { createApp, shutdown } from "./app.ts";
 import { readTokenFile, type TokenFile, tokenPath, writeTokenFile } from "./auth.ts";
@@ -30,8 +31,13 @@ export const TOKEN_ENV = "LUNA_SERVER_TOKEN";
 
 /** Сколько ждать файла токена нового сервера (Python — 5 секунд). */
 const SPAWN_TIMEOUT_MS = 5000;
-/** Сколько `stopServer` ждёт выхода остановленного сервера. */
+/** Сколько `stopServer` (и перезапуск устаревшего сервера) ждёт выхода остановленного. */
 const STOP_TIMEOUT_MS = 5000;
+/**
+ * Сколько сверх ожидания файла токена держатель lock'а запуска может проработать: проверка
+ * `/health` (2 с) и ожидание выхода устаревшего сервера (5 с) плюс запас.
+ */
+const LOCK_EXTRA_MS = 10_000;
 
 /**
  * Простой соединения в секундах для `Bun.serve` (максимум Bun — 255; по умолчанию 10 — меньше
@@ -49,6 +55,14 @@ export type ServerInfo = TokenFile & { url: string };
  */
 export function logPath(env: Env): string {
   return join(dirname(tokenPath(env)), "server.log");
+}
+
+/**
+ * Lock запуска (`server.lock` рядом с `server.json`): держится от чтения `server.json` до
+ * появления файла нового сервера, так что два клиента одновременно не запустят два сервера.
+ */
+export function lockPath(env: Env): string {
+  return join(dirname(tokenPath(env)), "server.lock");
 }
 
 /** Жив ли `pid` (Python `_default_is_alive`): WinAPI на Windows, `kill(pid, 0)` на POSIX. */
@@ -71,13 +85,16 @@ export function isCompiled(path: string = import.meta.path): boolean {
 
 /** Корень репозитория в dev-режиме: `apps/luna/src/server` → четыре уровня вверх. */
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..", "..");
+/** Пустой `bunfig.toml` для dev-запуска сервера: `bunfig.toml` из cwd не читается. */
+export const DEV_BUNFIG = join(import.meta.dir, "..", "..", "serve.bunfig.toml");
 
 /**
  * Отпечаток кода сервера (Python `_code_fingerprint`). Не номер версии: он не меняется при
  * каждой локальной правке, и фоновый сервер, запущенный дни назад, молча переиспользовался бы
  * со старым кодом. Собранный бинарник — время изменения самого исполняемого файла (больший из
- * mtime и ctime: распаковка с сохранённым mtime всё равно меняет ctime); dev-режим — самый
- * поздний mtime исходников `apps/*\/src` и `packages/*\/src` (сервер импортирует и ядро).
+ * mtime и ctime: распаковка с сохранённым mtime всё равно меняет ctime); dev-режим — хеш
+ * самого позднего mtime исходников `apps/*\/src` и `packages/*\/src` (сервер импортирует и
+ * ядро), их числа (удалённый файл) и mtime `bun.lock` (зависимости) — целое до 2^48.
  */
 export function codeFingerprint(): number {
   if (isCompiled()) {
@@ -85,22 +102,38 @@ export function codeFingerprint(): number {
     return Math.max(st.mtimeMs, st.ctimeMs);
   }
   let latest = 0;
+  let count = 0;
   const glob = new Bun.Glob("{apps,packages}/*/src/**/*.{ts,tsx}");
   for (const file of glob.scanSync({ cwd: REPO_ROOT })) {
     latest = Math.max(latest, statSync(join(REPO_ROOT, file)).mtimeMs);
+    count += 1;
   }
-  return latest;
+  let lock = 0;
+  try {
+    lock = statSync(join(REPO_ROOT, "bun.lock")).mtimeMs;
+  } catch {
+    // нет lock-файла
+  }
+  const digest = createHash("sha256").update(`${latest}:${count}:${lock}`).digest();
+  return digest.readUIntBE(0, 6);
 }
 
 /**
- * Команда фонового сервера. Бинарник — он сам с `serve`; dev-режим — тот же bun со скриптом
- * `cli.ts` и `--no-env-file`: `.env` не подхватывается (cwd — каталог настроек Luna, не проект,
- * так что и `bunfig.toml` проекта не читается).
+ * Команда фонового сервера; порт он выбирает сам (порт 0) и пишет в `server.json`. Бинарник —
+ * он сам с `serve` (собран без автозагрузки `.env`/`bunfig.toml`); dev-режим — тот же bun со
+ * скриптом `cli.ts`, `--no-env-file` (`.env` из cwd не читается) и `--config=<пустой файл>`
+ * (`bunfig.toml` из cwd с его `preload` — тоже). Форма `--config=…` обязательна: `-c путь`
+ * съел бы путь скрипта.
  */
-export function serverCommand(port: number): string[] {
-  const tail = ["serve", "--port", String(port)];
-  if (isCompiled()) return [process.execPath, ...tail];
-  return [process.execPath, "--no-env-file", join(import.meta.dir, "..", "cli.ts"), ...tail];
+export function serverCommand(): string[] {
+  if (isCompiled()) return [process.execPath, "serve"];
+  return [
+    process.execPath,
+    "--no-env-file",
+    `--config=${DEV_BUNFIG}`,
+    join(import.meta.dir, "..", "cli.ts"),
+    "serve",
+  ];
 }
 
 /** Поля `server.json`, по которым узнаётся наш сервер (файл мог испортиться). */
@@ -114,7 +147,8 @@ export interface ServerIdentity {
  * `server.json` переживает перезагрузку и падение, а его pid к тому времени может принадлежать
  * любому процессу. Токен знает только наш сервер: успешный `/health` с ним — проверка личности,
  * без которой pid из файла не убивается. Через `node:http`, а не `fetch`: `fetch` Bun
- * отправил бы запрос (и токен) через `HTTP_PROXY` даже на `127.0.0.1`.
+ * отправил бы запрос (и токен) через `HTTP_PROXY` даже на `127.0.0.1`. `agent: false` — свой
+ * агент без прокси: общий агент `node:http` при `NODE_USE_ENV_PROXY=1` тоже ушёл бы в прокси.
  */
 export function defaultIsOurs(data: ServerIdentity): Promise<boolean> {
   const { port, token } = data;
@@ -221,8 +255,11 @@ export interface EnsureRunningOptions {
   /** Предупреждение пользователю (перезапуск устаревшего сервера). */
   onWarn?: (text: string) => void;
   isAlive?: (pid: number) => boolean;
-  /** Подмена запуска целиком (тесты, Python `_spawn`): должна сама записать файл токена. */
-  spawn?: (port: number, token: string) => void | Promise<void>;
+  /**
+   * Подмена запуска целиком (тесты, Python `_spawn`): должна сама записать файл токена с
+   * переданным токеном.
+   */
+  spawn?: (token: string) => void | Promise<void>;
   /** Подмена `spawnDetached` (тесты, Python — подмена `subprocess.Popen`). */
   launch?: (argv: readonly string[], opts: DetachedOptions) => { pid: number };
   fingerprint?: () => number;
@@ -237,60 +274,110 @@ const withUrl = (data: TokenFile): ServerInfo => ({
   url: `http://127.0.0.1:${data.port}`,
 });
 
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+async function waitExit(pid: number, isAlive: (pid: number) => boolean, ms: number) {
+  const deadline = Date.now() + ms;
+  while (isAlive(pid) && Date.now() < deadline) await Bun.sleep(100);
+}
+
 /**
- * Данные работающего сервера; нет живого — запустить. Живой сервер с другим отпечатком кода
- * (`codeFingerprint`) считается мёртвым — перезапускается, а не переиспользуется, чтобы
- * локальные правки действовали. Записанный pid убивается, только если `isOurs` подтвердил,
- * что записанный порт всё ещё отвечает с записанным токеном: pid устаревшего файла мог
- * достаться чужому процессу.
+ * Данные работающего сервера; нет живого — запустить. Запуск идёт под lock'ом
+ * (`lockPath`): второй одновременный вызов — в этом или другом процессе — ждёт и получает
+ * данные сервера, который запустил первый. Живой сервер с другим отпечатком кода
+ * (`codeFingerprint`) перезапускается, а не переиспользуется, чтобы локальные правки
+ * действовали. Записанный pid получает сигнал, только если `isOurs` подтвердил, что
+ * записанный порт отвечает с записанным токеном: pid устаревшего файла мог достаться чужому
+ * процессу. Сервер, который не отвечает как наш, не переиспользуется (в отличие от Python):
+ * запускается свой, чужой pid не трогается.
  */
 export async function ensureRunning(opts: EnsureRunningOptions): Promise<ServerInfo> {
+  const hold = (opts.timeoutMs ?? SPAWN_TIMEOUT_MS) + LOCK_EXTRA_MS;
+  const path = lockPath(opts.env);
+  return withFileLockAsync(path, () => ensureLocked(opts), {
+    // держатель дольше `hold` не работает: такой lock брошен (или его владелец мёртв)
+    staleMs: hold,
+    timeoutMs: hold + LOCK_EXTRA_MS,
+    onTimeout: () =>
+      new LunaError(`timed out waiting for another Luna to start the server (${path})`),
+  });
+}
+
+async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const { env } = opts;
   const isAlive = opts.isAlive ?? defaultIsAlive;
+  const kill = opts.kill ?? defaultKill;
   const onWarn = opts.onWarn ?? ((text: string) => process.stderr.write(`${text}\n`));
   const fingerprint = (opts.fingerprint ?? codeFingerprint)();
   const existing = readTokenFile(env);
   if (existing !== null && isAlive(existing.pid)) {
-    if (existing.fingerprint === fingerprint) return withUrl(existing);
-    onWarn("Luna server code changed since it started — restarting the background server");
-    if (await (opts.isOurs ?? defaultIsOurs)(existing)) (opts.kill ?? defaultKill)(existing.pid);
+    if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
+      if (existing.fingerprint === fingerprint) return withUrl(existing);
+      onWarn("Luna server code changed since it started — restarting the background server");
+      kill(existing.pid);
+      // старый сервер должен отпустить базу и не мешать новому (`luna serve` не стартует
+      // рядом с живым нашим)
+      await waitExit(existing.pid, isAlive, STOP_TIMEOUT_MS);
+    }
+    // не наш (pid достался чужому процессу) — не трогаем, запускаем свой
   }
 
   if (existing !== null) {
-    // Устарел (мёртв или только что убит как устаревший): удалить, чтобы раннее чтение ниже
-    // не вернуло данные сервера, которого больше нет.
+    // Устарел (мёртв или только что остановлен): удалить, чтобы раннее чтение ниже не вернуло
+    // данные сервера, которого больше нет.
     rmSync(tokenPath(env), { force: true });
   }
 
-  const port = freePort();
   const token = randomBytes(16).toString("hex");
+  const log = logPath(env);
+  let child: { pid: number } | null = null;
+  let failure: Error | null = null;
   if (opts.spawn) {
-    await opts.spawn(port, token);
+    await opts.spawn(token);
   } else {
-    const path = logPath(env);
-    // журнал может хранить подробности запросов: приватный с рождения
-    closeSync(openPrivateLog(path));
     // Один сервер на все проекты: cwd — не папка запуска (её могут удалить, а в dev-режиме
-    // bun прочёл бы её `bunfig.toml`), а каталог настроек Luna.
+    // bun прочёл бы её `.env`/`bunfig.toml`), а каталог настроек Luna.
     const cwd = userConfigDir(env);
     mkdirSync(cwd, { recursive: true });
-    (opts.launch ?? spawnDetached)(serverCommand(port), {
-      cwd,
-      // токен — никогда не в argv: его видит любой через `ps`
-      env: { ...env, [TOKEN_ENV]: token },
-      logPath: path,
-    });
+    try {
+      child = (opts.launch ?? spawnDetached)(serverCommand(), {
+        cwd,
+        // токен — никогда не в argv: его видит любой через `ps`
+        env: { ...env, [TOKEN_ENV]: token },
+        logPath: log,
+        onError: (err) => {
+          failure = err;
+        },
+      });
+    } catch (err) {
+      // причина (ENOENT и т. п.) приходит событием чуть позже
+      for (let i = 0; i < 20 && failure === null; i++) await Bun.sleep(10);
+      const why = (failure as Error | null)?.message ?? message(err);
+      throw new LunaError(`Luna server failed to start: ${why} (log: ${log})`);
+    }
   }
 
-  // Запуск асинхронный: новый процесс пишет файл токена, только когда уже слушает порт, так
-  // что одно чтение здесь гонялось бы с ним. Ждём файла с нашим токеном.
+  // Запуск асинхронный: новый процесс пишет файл токена, только когда уже слушает порт. Ждём
+  // файла с нашим токеном; процесс умер раньше или не успел — ошибка, а не мёртвые данные.
   const deadline = Date.now() + (opts.timeoutMs ?? SPAWN_TIMEOUT_MS);
-  let data = readTokenFile(env);
-  while ((data === null || data.token !== token) && Date.now() < deadline) {
+  for (;;) {
+    const data = readTokenFile(env);
+    if (data !== null && data.token === token) return withUrl(data);
+    const failed = failure as Error | null;
+    if (failed !== null) {
+      throw new LunaError(`Luna server failed to start: ${failed.message} (log: ${log})`);
+    }
+    if (child !== null && !isAlive(child.pid)) {
+      throw new LunaError(`Luna server exited during startup (log: ${log})`);
+    }
+    if (Date.now() >= deadline) {
+      // свой, только что запущенный процесс: не дать ему позже подняться сиротой
+      if (child !== null) kill(child.pid);
+      const seconds = (opts.timeoutMs ?? SPAWN_TIMEOUT_MS) / 1000;
+      throw new LunaError(`Luna server did not start within ${seconds} s (log: ${log})`);
+    }
     await Bun.sleep(50);
-    data = readTokenFile(env);
   }
-  return withUrl(data ?? { port, token, pid: 0 });
 }
 
 export interface StopServerOptions {
@@ -315,8 +402,7 @@ export async function stopServer(opts: StopServerOptions): Promise<boolean> {
   }
   if (!isAlive(pid) || !(await (opts.isOurs ?? defaultIsOurs)(existing))) return false;
   (opts.kill ?? defaultKill)(pid);
-  const deadline = Date.now() + (opts.timeoutMs ?? STOP_TIMEOUT_MS);
-  while (isAlive(pid) && Date.now() < deadline) await Bun.sleep(100);
+  await waitExit(pid, isAlive, opts.timeoutMs ?? STOP_TIMEOUT_MS);
   rmSync(tokenPath(opts.env), { force: true });
   return true;
 }
@@ -338,6 +424,8 @@ export interface ServeDeps {
   ) => Listening;
   /** Ждать, пока сервер не пора останавливать (по умолчанию — SIGTERM/SIGINT). */
   wait?: () => Promise<void>;
+  isAlive?: (pid: number) => boolean;
+  isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
 }
 
 const SERVE_USAGE = "usage: luna serve [--port PORT] [--token TOKEN]";
@@ -365,8 +453,9 @@ function untilSignal(): Promise<void> {
 /**
  * `luna serve`: сервер на переднем плане, только на `127.0.0.1`. Токен — `--token`, иначе
  * `$LUNA_SERVER_TOKEN` (изымается из окружения, чтобы его не унаследовали execute и хуки),
- * иначе случайный. Файл токена пишется, когда порт уже слушается: его появление и значит,
- * что сервер готов.
+ * иначе случайный. Без `--port` порт выбирает ОС. Файл токена пишется, когда порт уже
+ * слушается: его появление и значит, что сервер готов. Рядом с живым нашим сервером из
+ * `server.json` второй не запускается.
  */
 export async function runServe(argv: string[], deps: ServeDeps): Promise<number> {
   let values: { port?: string | undefined; token?: string | undefined };
@@ -393,14 +482,33 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   delete deps.env[TOKEN_ENV];
   const token = values.token || envToken || randomBytes(16).toString("hex");
 
+  const existing = readTokenFile(deps.env);
+  if (
+    existing !== null &&
+    existing.pid !== process.pid &&
+    (deps.isAlive ?? defaultIsAlive)(existing.pid) &&
+    (await (deps.isOurs ?? defaultIsOurs)(existing))
+  ) {
+    deps.err(
+      `luna serve: a Luna server is already running (pid ${existing.pid}, port ${existing.port})\n`,
+    );
+    return 1;
+  }
+
   const app = createApp({
     token,
     env: deps.env,
     build: makeSessionBuild({ env: deps.env }),
     trustCheck: makeTrustCheck(deps.env),
   });
-  // без `--port` — свободный порт от самой ОС (порт 0), без гонки `freePort`
-  const server = (deps.listen ?? defaultListen)(app.fetch, { hostname: "127.0.0.1", port });
+  let server: Listening;
+  try {
+    server = (deps.listen ?? defaultListen)(app.fetch, { hostname: "127.0.0.1", port });
+  } catch (err) {
+    await shutdown(app);
+    deps.err(`luna serve: cannot listen on 127.0.0.1:${port}: ${message(err)}\n`);
+    return 1;
+  }
   try {
     writeTokenFile(
       { port: server.port ?? port, token, pid: process.pid, fingerprint: codeFingerprint() },
