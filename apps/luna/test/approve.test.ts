@@ -115,6 +115,26 @@ describe("promptDecision (PY tests/test_approve.py)", () => {
     expect(prompts.at(-1)).toContain("write_file");
   });
 
+  test("an unknown answer asks again instead of approving", async () => {
+    // русская раскладка: `т` вместо `n`, `н` вместо `y` — не угадываются, а переспрашиваются
+    const { io: x, prompts } = io(["т", "nn", "b", "н", "n", "нет"]);
+    expect(await promptDecision(AR_WRITE, x)).toEqual({ type: "reject", message: "нет" });
+    expect(prompts.filter((q) => q.startsWith("[Enter]"))).toHaveLength(5);
+  });
+
+  test("after unknown answers a valid one decides", async () => {
+    expect(await promptDecision(AR_WRITE, io(["т", "nn", "b", "y"]).io)).toEqual({
+      type: "approve",
+    });
+    expect(await promptDecision(AR_WRITE, io(["?", ""]).io)).toEqual({ type: "approve" });
+  });
+
+  test("Ctrl+C or EOF while re-asking is still an interruption", async () => {
+    await expect(promptDecision(AR_WRITE, io(["т", "b"]).io)).rejects.toBeInstanceOf(
+      ApprovalInterrupted,
+    );
+  });
+
   test("the choice line is Python's fallback prompt", async () => {
     const { io: x, prompts } = io([""]);
     await promptDecision(AR_WRITE, x);

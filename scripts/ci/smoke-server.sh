@@ -8,6 +8,7 @@
 set -euo pipefail
 
 bin="$(cd "$(dirname "${1:-dist/luna}")" && pwd)/$(basename "${1:-dist/luna}")"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"
 tmp="$(mktemp -d)"
 mock_pid=""
 cleanup() {
@@ -73,14 +74,14 @@ name = "mock-model"
 [provider.custom.mock]
 base_url = "http://127.0.0.1:$port/v1"
 EOF
-# папка проекта доверена заранее: без терминала `luna run` в недоверенной папке отказывает
+# папка проекта доверена заранее (тем же `ProjectIndex`, что и Luna): без терминала
+# `luna run` в недоверенной папке отказывает
 bun -e '
-const { Database } = require("bun:sqlite");
-const db = new Database(process.argv[1], { create: true });
-db.run("CREATE TABLE IF NOT EXISTS luna_projects(path TEXT PRIMARY KEY, trusted_at REAL, last_opened REAL NOT NULL)");
-db.query("INSERT INTO luna_projects VALUES (?, 1, 1)").run(process.argv[2]);
-db.close();
-' "$tmp/cfg/luna/luna.db" "$proj"
+const { ProjectIndex, toAbsPath } = await import(process.argv[1]);
+const index = new ProjectIndex(process.argv[2]);
+index.trust(toAbsPath(process.argv[3]));
+index.close();
+' "$repo/packages/core/src/index.ts" "$tmp/cfg/luna/luna.db" "$proj"
 
 luna() {
   (cd "$proj" && env -i PATH="/usr/bin:/bin" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/cfg" \

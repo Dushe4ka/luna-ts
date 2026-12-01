@@ -16,7 +16,7 @@ import {
   toAbsPath,
   userConfigDir,
 } from "@luna/core";
-import { readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
+import { keyFingerprint, readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
 import {
   DEV_BUNFIG,
   defaultIsAlive,
@@ -432,6 +432,20 @@ describe("luna serve", () => {
     expect(data?.pid).toBe(process.pid);
     expect(typeof data?.fingerprint).toBe("number");
     expect(data?.port).toBe(4321);
+  });
+
+  test("records fingerprints of provider keys, never the keys", async () => {
+    env.DEEPSEEK_API_KEY = "sk-secret-deepseek";
+    env.MY_LOCAL_API_KEY = "sk-secret-local";
+    env.UNRELATED_TOKEN = "not-a-provider-key";
+    await runServe(["--port", "4321"], { env, err: quiet, ...fakeListen({}) });
+    const raw = readFileSync(tokenPath(env), "utf8");
+    expect(raw).not.toContain("sk-secret");
+    expect(readTokenFile(env)?.keys).toEqual({
+      DEEPSEEK_API_KEY: keyFingerprint("sk-secret-deepseek"),
+      MY_LOCAL_API_KEY: keyFingerprint("sk-secret-local"),
+    });
+    expect(keyFingerprint("sk-secret-deepseek")).toMatch(/^[0-9a-f]{8}$/);
   });
 });
 

@@ -388,7 +388,10 @@ export class RuntimeRegistry {
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
   private readonly store: SessionStateStore;
-  /** Сессии без подтверждений (`POST /sessions` с `yolo`); только в памяти. */
+  /**
+   * Сессии без подтверждений (`POST /sessions` с `yolo`), чей runtime ещё не создан; только в
+   * памяти.
+   */
   private readonly yolo = new Set<string>();
 
   constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
@@ -512,7 +515,8 @@ export class RuntimeRegistry {
       build: this.build,
       env: this.env,
       undoOff,
-      yolo: this.yolo.has(sessionId),
+      // флаг переходит в runtime: выгрузка или удаление runtime забывает его вместе с ним
+      yolo: this.yolo.delete(sessionId),
     });
     if (this.deleting.has(sessionId)) {
       await runtime.aclose();

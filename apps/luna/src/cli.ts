@@ -34,6 +34,7 @@ import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
+import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
 import {
   beforeTurn,
@@ -67,7 +68,14 @@ export interface CliDeps {
   connect?: (
     env: Record<string, string | undefined>,
     onWarn: (text: string) => void,
-  ) => Promise<{ url: string; token: string }>;
+  ) => Promise<ServerAddress>;
+}
+
+/** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
+export interface ServerAddress {
+  url: string;
+  token: string;
+  keys?: Record<string, string>;
 }
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
@@ -178,8 +186,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     json: values.json,
     model,
     config,
-    // закрепить за сессией провайдера и модель, только если их задали флагами
-    pin: values.provider !== undefined || values.model !== undefined,
+    keyVar: registry[config.provider]?.envVar ?? null,
   };
   if (values["no-server"]) return runInProcess(deps, run, provider, dbPath);
   return runThroughServer(deps, run);
@@ -192,8 +199,24 @@ interface RunSpec {
   model: string;
   /** Конфиг с моделью, папкой проекта и yolo (`--yes`). */
   config: LunaConfig;
-  /** Передать провайдера и модель серверу (заданы `--provider` / `--model`). */
-  pin: boolean;
+  /** Переменная окружения с ключом провайдера (`null` — провайдер без ключа). */
+  keyVar: string | null;
+}
+
+/**
+ * Предупреждение, если работающий сервер ходит к провайдеру с другим ключом из окружения, чем
+ * у этого клиента: общий сервер живёт с окружением того, кто его запустил.
+ */
+function keyWarning(run: RunSpec, env: CliDeps["env"], server: ServerAddress): string | null {
+  const name = run.keyVar;
+  // сервер записывает только ключи пресетов и `*_API_KEY`: другие сверить не с чем
+  if (name === null || server.keys === undefined || !fingerprinted(name)) return null;
+  const mine = env[name] ? keyFingerprint(env[name] as string) : undefined;
+  if (mine === server.keys[name]) return null;
+  return (
+    `warning: the running Luna server has a different ${name} than this shell; ` +
+    "stop the server so that the next luna run starts it with your environment\n"
+  );
 }
 
 /** Терминал ли у процесса (stdin и stderr). */
@@ -219,7 +242,7 @@ function withoutIndex(event: TurnEvent): TurnEvent {
 async function defaultConnect(
   env: Record<string, string | undefined>,
   onWarn: (text: string) => void,
-): Promise<{ url: string; token: string }> {
+): Promise<ServerAddress> {
   // сервер — только для хода: `luna --version` остаётся мгновенным
   const { ensureRunning } = await import("./server/run.ts");
   return ensureRunning({ env, onWarn });
@@ -234,18 +257,23 @@ async function defaultConnect(
  */
 async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   const { config } = run;
-  let server: { url: string; token: string };
+  let server: ServerAddress;
   try {
     server = await (deps.connect ?? defaultConnect)(deps.env, (text) => deps.err(`${text}\n`));
   } catch (err) {
     deps.err(`luna: cannot start the local server: ${errorText(err)}\n`);
     return 1;
   }
+  const warning = keyWarning(run, deps.env, server);
+  if (warning !== null) deps.err(warning);
   const client = new LunaClient({ baseUrl: server.url, token: server.token });
   let sessionId: string;
   try {
+    // провайдер и модель — как их разрешил этот клиент (флаги, его `LUNA_*`, конфиг): строка
+    // расхода и настоящий ход говорят об одной модели
     sessionId = await client.createSession(config.workdir, {
-      ...(run.pin ? { provider: config.provider, model: run.model } : {}),
+      provider: config.provider,
+      model: run.model,
       yolo: config.yolo,
     });
   } catch (err) {
@@ -330,7 +358,8 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   } catch (err) {
     if (!(err instanceof ServerError)) throw err;
     deps.err(`luna: ${err.message}\n`);
-    return 1;
+    // связь оборвалась после сигнала: выход — по сигналу, как у отменённого хода
+    return signalled ? SIGNAL_EXIT[caught] : 1;
   } finally {
     for (const [signal, handler] of handlers) process.off(signal, handler);
     asking.abort();

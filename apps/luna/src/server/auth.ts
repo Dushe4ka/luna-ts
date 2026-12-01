@@ -2,10 +2,12 @@
  * Авторизация локального сервера: файл токена, который читают TUI и CLI (порт
  * `PY/luna/server/auth.py`).
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { userConfigDir } from "@luna/core";
 import { writePrivate } from "../config/files.ts";
+import { PROVIDERS } from "../config/providers.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -16,6 +18,44 @@ export interface TokenFile {
   pid: number;
   /** Отпечаток кода сервера на момент запуска (см. `ensureRunning`); нет — не записан. */
   fingerprint?: number;
+  /**
+   * Отпечатки ключей провайдеров в окружении сервера: имя переменной → {@link keyFingerprint}.
+   * Самих ключей в файле нет. Нет поля — сервер старый, сверять не с чем.
+   */
+  keys?: Record<string, string>;
+}
+
+/**
+ * Короткий отпечаток значения ключа: первые 8 hex SHA-256. Им сверяют, тот ли ключ у
+ * работающего сервера, что у клиента, не записывая сам ключ.
+ */
+export function keyFingerprint(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 8);
+}
+
+/** Переменные окружения ключей всех пресетов. */
+export function presetKeyVars(): string[] {
+  return Object.values(PROVIDERS).flatMap((spec) => (spec.envVar ? [spec.envVar] : []));
+}
+
+/** Отпечаток ключа из переменной `name` записывается в `server.json` (см. `keyFingerprints`). */
+export function fingerprinted(name: string): boolean {
+  return name.endsWith("_API_KEY") || presetKeyVars().includes(name);
+}
+
+/**
+ * Отпечатки ключей провайдеров в окружении `env`: переменные `envVars` (ключи пресетов) и все
+ * `*_API_KEY`, если заданы и не пусты.
+ */
+export function keyFingerprints(env: Env, envVars: Iterable<string>): Record<string, string> {
+  const names = new Set(envVars);
+  for (const name of Object.keys(env)) if (fingerprinted(name)) names.add(name);
+  const out: Record<string, string> = {};
+  for (const name of [...names].sort()) {
+    const value = env[name];
+    if (value) out[name] = keyFingerprint(value);
+  }
+  return out;
 }
 
 /** Путь к файлу токена локального сервера. */
@@ -28,13 +68,20 @@ export function tokenPath(env: Env): string {
  * кода запущенного сервера, по которому более новая сборка поймёт, что сервер устарел.
  */
 export function writeTokenFile(
-  data: { port: number; token: string; pid: number; fingerprint?: number | null },
+  data: {
+    port: number;
+    token: string;
+    pid: number;
+    fingerprint?: number | null;
+    keys?: Record<string, string>;
+  },
   env: Env,
 ): void {
   const out: TokenFile = { port: data.port, token: data.token, pid: data.pid };
   if (data.fingerprint !== undefined && data.fingerprint !== null) {
     out.fingerprint = data.fingerprint;
   }
+  if (data.keys !== undefined) out.keys = data.keys;
   writePrivate(tokenPath(env), JSON.stringify(out));
 }
 

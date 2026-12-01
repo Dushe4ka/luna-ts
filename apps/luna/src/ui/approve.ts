@@ -114,6 +114,18 @@ export function renderPanel(request: ApprovalAction): string {
 }
 
 const CHOICE = "[Enter] approve · [e] edit · [a] always · [n] reject > ";
+/** Ответы, которые диалог понимает; на любой другой вопрос повторяется. */
+const CHOICES: ReadonlySet<string> = new Set([
+  "",
+  "y",
+  "yes",
+  "n",
+  "no",
+  "a",
+  "always",
+  "e",
+  "edit",
+]);
 
 async function ask(io: PromptIO, question: string): Promise<string> {
   try {
@@ -132,7 +144,10 @@ export async function promptDecision(
   io: PromptIO,
 ): Promise<PromptDecision> {
   io.print(renderPanel(request));
-  const choice = pyLower(strip(await ask(io, CHOICE)));
+  // Отличие от Python (там незнакомый ответ — одобрение): незнакомый ответ, в том числе
+  // набранный в русской раскладке (`т`, `н`), — вопрос повторяется
+  let choice = pyLower(strip(await ask(io, CHOICE)));
+  while (!CHOICES.has(choice)) choice = pyLower(strip(await ask(io, CHOICE)));
 
   if (choice === "" || choice === "y" || choice === "yes") return { type: "approve" };
 
@@ -165,6 +180,6 @@ export async function promptDecision(
     return { type: "approve" };
   }
 
-  // как Python: незнакомый ответ — одобрение
+  // «» / y / yes — разрешить один раз
   return { type: "approve" };
 }

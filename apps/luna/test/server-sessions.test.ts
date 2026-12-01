@@ -113,6 +113,15 @@ describe("/sessions", () => {
     expect([config.provider, config.model, config.yolo]).toEqual(["anthropic", "m7", true]);
   });
 
+  test("yolo goes with the runtime: a dropped runtime forgets it", async () => {
+    const { app, s } = start();
+    const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd, yolo: true } });
+    const { id } = (await resp.json()) as { id: string };
+    expect((await app.state.runtimes.get(id, wd)).yolo).toBe(true);
+    await app.state.runtimes.drop(id);
+    expect((await app.state.runtimes.get(id, wd)).yolo).toBe(false);
+  });
+
   test("without options the session follows the config and is not yolo", async () => {
     const { app, s } = start();
     const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd } });

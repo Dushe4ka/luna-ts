@@ -17,7 +17,14 @@ import {
   withFileLockAsync,
 } from "@luna/core";
 import { createApp, shutdown } from "./app.ts";
-import { readTokenFile, type TokenFile, tokenPath, writeTokenFile } from "./auth.ts";
+import {
+  keyFingerprints,
+  presetKeyVars,
+  readTokenFile,
+  type TokenFile,
+  tokenPath,
+  writeTokenFile,
+} from "./auth.ts";
 import { makeSessionBuild } from "./runtime.ts";
 import { makeTrustCheck } from "./trust.ts";
 
@@ -511,7 +518,14 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   }
   try {
     writeTokenFile(
-      { port: server.port ?? port, token, pid: process.pid, fingerprint: codeFingerprint() },
+      {
+        port: server.port ?? port,
+        token,
+        pid: process.pid,
+        fingerprint: codeFingerprint(),
+        // клиент с другим ключом в окружении узнает, что сервер ходит с прежним
+        keys: keyFingerprints(deps.env, presetKeyVars()),
+      },
       deps.env,
     );
     await (deps.wait ?? untilSignal)();

@@ -28,6 +28,7 @@ import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
 import { createApp } from "../src/server/app.ts";
+import { keyFingerprint } from "../src/server/auth.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
 import { type Served, serve } from "./support/server.ts";
@@ -41,7 +42,7 @@ let deps: CliDeps;
 let db: string;
 /** Серверы, которые `luna run` получил в этом тесте; закрываются в `afterEach`. */
 let servers: Served[];
-let connects: number;
+let connects = 0;
 /** Журнал сервера в этом процессе (`could not prepare a turn…`) — не в вывод тестов. */
 let serverLog: Mock<typeof console.error>[];
 
@@ -49,25 +50,29 @@ let serverLog: Mock<typeof console.error>[];
  * Вместо `ensureRunning`: настоящий сервер протокола v1 в этом процессе на `127.0.0.1:0`, с
  * окружением этого запуска и `deps.makeProvider` вместо настроенного провайдера.
  */
-const connect: NonNullable<CliDeps["connect"]> = async (env) => {
-  connects++;
-  const app = createApp({
-    token: "t",
-    env,
-    trustCheck: makeTrustCheck(env),
-    build: makeSessionBuild({
+const connectWith =
+  (opts: { keys?: Record<string, string>; env?: (env: CliDeps["env"]) => CliDeps["env"] } = {}) =>
+  async (clientEnv: CliDeps["env"]) => {
+    connects++;
+    const env = opts.env ? opts.env(clientEnv) : clientEnv;
+    const app = createApp({
+      token: "t",
       env,
-      providerFactory: (runtime) => {
-        const make = deps.makeProvider;
-        if (make === undefined) throw new Error("the test gives no provider");
-        return make(runtime.config().provider, null);
-      },
-    }),
-  });
-  const served = serve(app);
-  servers.push(served);
-  return { url: served.base, token: "t" };
-};
+      trustCheck: makeTrustCheck(env),
+      build: makeSessionBuild({
+        env,
+        providerFactory: (runtime) => {
+          const make = deps.makeProvider;
+          if (make === undefined) throw new Error("the test gives no provider");
+          return make(runtime.config().provider, null);
+        },
+      }),
+    });
+    const served = serve(app);
+    servers.push(served);
+    return { url: served.base, token: "t", ...(opts.keys ? { keys: opts.keys } : {}) };
+  };
+const connect = connectWith();
 
 const trustDir = (path: string) => {
   const index = new ProjectIndex(db);
@@ -428,6 +433,7 @@ describe("folder trust", () => {
     expect(await main(["run", "hi"], deps)).toBe(1);
     expect(stderr.join("")).toBe(`${REFUSED}\n`);
     expect(made).toBe(0);
+    expect(connects).toBe(0);
   });
 
   for (const reply of ["y", "Y", "yes", "д", "да", " Да "]) {
@@ -454,6 +460,7 @@ describe("folder trust", () => {
       expect(stderr.join("")).toContain(REFUSED);
       expect(trusted(work)).toBe(false);
       expect(made).toBe(0);
+      expect(connects).toBe(0);
     });
   }
 
@@ -719,6 +726,60 @@ describe("luna run through the server", () => {
     expect(stdout.join("")).toBe("Это демо.\n");
     const health = await servers[0]?.fetch("/health");
     expect(health?.status).toBe(200);
+  });
+
+  test("the provider and model resolved by this client are the ones the turn uses", async () => {
+    deps.env.LUNA_MODEL = "m-from-this-shell";
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    // сервер запущен другим клиентом, без LUNA_MODEL
+    deps.connect = connectWith({ env: ({ LUNA_MODEL: _drop, ...rest }) => rest });
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.model).toBe("m-from-this-shell");
+    expect(stderr.join("")).toContain("· m-from-this-shell ·");
+  });
+
+  for (const [what, keys, warned] of [
+    ["the same key", { DEEPSEEK_API_KEY: keyFingerprint("test-key") }, false],
+    ["a different key", { DEEPSEEK_API_KEY: keyFingerprint("other-key") }, true],
+    ["no key", {}, true],
+    ["an old server.json without keys", undefined, false],
+  ] as const) {
+    test(`a running server with ${what} ${warned ? "is" : "is not"} reported`, async () => {
+      deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+      deps.connect = connectWith(keys ? { keys } : {});
+      expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+      const warning = stderr.join("").includes("different DEEPSEEK_API_KEY");
+      expect(warning).toBe(warned);
+      expect(stderr.join("")).not.toContain("test-key");
+    });
+  }
+
+  test("a connection lost after a signal still exits with the signal's code", async () => {
+    const app = createApp({
+      token: "t",
+      env: deps.env,
+      trustCheck: () => true,
+      build: makeSessionBuild({
+        env: deps.env,
+        providerFactory: () => ({
+          name: "dropping",
+          async *stream(): AsyncGenerator<ModelEvent> {
+            process.emit("SIGTERM");
+            // сервер падает целиком: ни отмена, ни поток хода не доходят
+            listener.stop(true);
+            await new Promise(() => {});
+          },
+        }),
+      }),
+    });
+    const listener = Bun.serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    deps.connect = async () => ({ url: `http://127.0.0.1:${listener.port}`, token: "t" });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(143);
+    } finally {
+      listener.stop(true);
+    }
   });
 
   test("--no-server runs the turn in this process", async () => {
