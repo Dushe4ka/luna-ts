@@ -557,7 +557,10 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       });
     }
     if (c.req.raw.signal.aborted) follower.close();
+    const undoOff = started.runtime.takeUndoNotice();
     return sse(c, state.turnDeps.pingMs, follower, async (send) => {
+      // журнал /undo выключен: клиент узнаёт об этом в начале первого хода сессии
+      if (undoOff !== null) await send({ event: "notice", level: "warn", text: undoOff });
       for (;;) {
         const item = await follower.next();
         if (item === null) return;

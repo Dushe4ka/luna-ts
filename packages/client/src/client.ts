@@ -56,6 +56,13 @@ export interface SendOptions {
   signal?: AbortSignal;
 }
 
+/** Настройки новой сессии (`POST /sessions`). */
+export interface SessionOptions {
+  provider?: string;
+  model?: string;
+  yolo?: boolean;
+}
+
 export interface AttachOptions {
   /** Повторить события с `index` больше этого; `-1` — с начала. */
   after?: number;
@@ -119,9 +126,17 @@ export class LunaClient {
     return field(data, "sessions") as JsonObject[];
   }
 
-  /** Создать сессию; возвращает её id. */
-  async createSession(workdir: string): Promise<string> {
-    return field(await this.json("POST", "/sessions", { body: { workdir } }), "id") as string;
+  /**
+   * Создать сессию; возвращает её id. `options` закрепляют за новой сессией провайдера и
+   * модель (как `/model`) и включают yolo (подтверждения не спрашиваются, запреты и
+   * `ask`-правила действуют).
+   */
+  async createSession(workdir: string, options: SessionOptions = {}): Promise<string> {
+    const body: JsonObject = { workdir };
+    if (options.provider) body.provider = options.provider;
+    if (options.model) body.model = options.model;
+    if (options.yolo) body.yolo = true;
+    return field(await this.json("POST", "/sessions", { body }), "id") as string;
   }
 
   /** Удалить сессию. */

@@ -14,6 +14,7 @@ import {
   type AgentManager,
   BackgroundTasks,
   type EventLog,
+  gcUndo,
   LunaError,
   type Provider,
   Session,
@@ -108,6 +109,8 @@ export interface SessionRuntimeOptions {
   env: Env;
   /** Почему журнал /undo выключен (`null` — включён или не нужен). */
   undoOff?: string | null;
+  /** Сессия без подтверждений (`POST /sessions` с `yolo`); запреты и `ask` действуют. */
+  yolo?: boolean;
 }
 
 /**
@@ -127,6 +130,10 @@ export class SessionRuntime {
   readonly background = new BackgroundTasks();
   /** Почему журнал /undo этой сессии выключен; `null` — включён. */
   readonly undoOff: string | null;
+  /** Без подтверждений (как `--yes` у `luna run`); `ask`-правила и запреты действуют. */
+  readonly yolo: boolean;
+  /** Уведомление о выключенном журнале /undo уже показано клиенту. */
+  private undoAnnounced = false;
   /** `reload_after` у сообщения (`/init`): пересобрать после этого хода. */
   reloadAfterTurn = false;
   /** Запуск выдал `reload_requested`: пересобрать после этого хода. */
@@ -148,6 +155,7 @@ export class SessionRuntime {
     this.build = opts.build;
     this.env = opts.env;
     this.undoOff = opts.undoOff ?? null;
+    this.yolo = opts.yolo ?? false;
     this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
   }
 
@@ -185,11 +193,22 @@ export class SessionRuntime {
       if (!(err instanceof LunaConfigError)) throw err;
       cfg = defaultConfig(this.workdir);
     }
+    if (this.yolo) cfg = { ...cfg, yolo: true };
     if (this.state.provider !== null) {
       return { ...cfg, provider: this.state.provider, model: this.state.model };
     }
     if (this.state.model !== null) return { ...cfg, model: this.state.model };
     return cfg;
+  }
+
+  /**
+   * Почему журнал /undo выключен — один раз за жизнь runtime (первый ход, который стримит
+   * клиент, начинается с этого уведомления); дальше `null`.
+   */
+  takeUndoNotice(): string | null {
+    if (this.undoOff === null || this.undoAnnounced) return null;
+    this.undoAnnounced = true;
+    return this.undoOff;
   }
 
   /** Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). */
@@ -369,6 +388,8 @@ export class RuntimeRegistry {
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
   private readonly store: SessionStateStore;
+  /** Сессии без подтверждений (`POST /sessions` с `yolo`); только в памяти. */
+  private readonly yolo = new Set<string>();
 
   constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
     this.build = build;
@@ -377,6 +398,24 @@ export class RuntimeRegistry {
     this.env = opts.env;
     this.capacity = opts.capacity ?? 8;
     this.store = new SessionStateStore(opts.env);
+  }
+
+  /**
+   * Настройки новой сессии от клиента (`POST /sessions`): провайдер и модель — в состоянии
+   * сессии (как `/model`), yolo — в памяти сервера.
+   */
+  configure(
+    sessionId: string,
+    workdir: string,
+    opts: { provider: string | null; model: string | null; yolo: boolean },
+  ): void {
+    if (opts.provider !== null || opts.model !== null) {
+      const state = this.store.load(sessionId, workdir);
+      state.provider = opts.provider;
+      state.model = opts.model;
+      this.store.save(state);
+    }
+    if (opts.yolo) this.yolo.add(sessionId);
   }
 
   /** Runtime, если он загружен. */
@@ -447,10 +486,18 @@ export class RuntimeRegistry {
 
   private async load(sessionId: string, resolved: AbsPath) {
     const state = this.store.load(sessionId, resolved);
+    const stateDir = userStateDir(this.env);
+    try {
+      // как Python перед запуском: старые журналы (7 дней / 20 сессий) убираются; журнал под
+      // lock'ом (открытая сессия) не трогается
+      await gcUndo(resolved, { keep: sessionId, stateDir });
+    } catch {
+      // best effort: неудачная уборка не мешает работе
+    }
     let undo: UndoJournal | null = null;
     let undoOff: string | null = null;
     try {
-      undo = await UndoJournal.open(resolved, sessionId, { stateDir: userStateDir(this.env) });
+      undo = await UndoJournal.open(resolved, sessionId, { stateDir });
     } catch (err) {
       // fail closed: без журнала, но сессия работает (как `luna run`)
       undoOff = err instanceof Error ? err.message : String(err);
@@ -465,6 +512,7 @@ export class RuntimeRegistry {
       build: this.build,
       env: this.env,
       undoOff,
+      yolo: this.yolo.has(sessionId),
     });
     if (this.deleting.has(sessionId)) {
       await runtime.aclose();
@@ -482,6 +530,7 @@ export class RuntimeRegistry {
 
   /** Забыть и закрыть runtime. */
   async drop(sessionId: string): Promise<void> {
+    this.yolo.delete(sessionId);
     const runtime = this.items.get(sessionId);
     if (runtime === undefined) return;
     this.items.delete(sessionId);

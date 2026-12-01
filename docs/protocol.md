@@ -151,9 +151,18 @@ session shows `"(new session)"`.
 Creates a session rooted at `workdir`. The id is opaque — treat it as an
 arbitrary string, not a UUID.
 
+Optional fields (a TS addition, used by `luna run --provider/--model/--yes`):
+`provider` and `model` (non-empty strings) pin the new session's provider and
+model, as `/model` would; `yolo` (boolean) runs the session without approval
+prompts — `deny` and `ask` rules still apply. `yolo` lives in the server's
+memory only (a restarted server forgets it). Any other type is
+`400 bad_request`. A Python server ignores these fields.
+
 ```json
 → POST /sessions {"workdir": "/repo"}
 ← 200 {"id": "s1"}
+→ POST /sessions {"workdir": "/repo", "provider": "anthropic", "model": "claude-sonnet-5", "yolo": true}
+← 200 {"id": "s2"}
 ```
 
 ### `DELETE /sessions/{id}`
@@ -211,7 +220,10 @@ the session (`background_done` of a `task(background=true)`, an
 `approval_needed` asked by a background subagent) are interleaved as they
 happen and carry no `index`. A second message while a turn runs is `409
 session_busy`; a turn that cannot be prepared (e.g. a broken project
-config) streams a single `error` event.
+config) streams a single `error` event. When the session's `/undo` journal is
+off (e.g. the state dir is inside the project), the first streamed turn of
+the loaded session starts with a `notice` (level `warn`, no `index`) saying
+why (TS server).
 
 ```json
 → POST /sessions/s1/messages {"workdir": "/repo", "content": "look", "images": [], "reload_after": false}

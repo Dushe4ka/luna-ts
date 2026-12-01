@@ -133,6 +133,18 @@ describe("ported from test_client.py", () => {
     expect(second?.params).toEqual({ workdir: "/w" });
   });
 
+  test("createSession passes the new session's provider, model and yolo", async () => {
+    const { calls, luna } = pair();
+    await luna.createSession("/w", { provider: "anthropic", model: "m1", yolo: true });
+    await luna.createSession("/w", { model: "m2" });
+    await luna.createSession("/w", {});
+    expect(calls.map((c) => c.body)).toEqual([
+      { workdir: "/w", provider: "anthropic", model: "m1", yolo: true },
+      { workdir: "/w", model: "m2" },
+      { workdir: "/w" },
+    ]);
+  });
+
   test("send streams events and images", async () => {
     const { calls, luna } = pair();
     const events = await collect(

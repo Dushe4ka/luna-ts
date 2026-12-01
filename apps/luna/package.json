@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@decimalturn/toml-patch": "3.3.2",
+    "@luna/client": "workspace:*",
     "@luna/core": "workspace:*",
     "@luna/protocol": "workspace:*",
     "hono": "4.13.19",

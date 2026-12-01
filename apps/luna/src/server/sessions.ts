@@ -102,6 +102,12 @@ export async function jsonObject(request: Request): Promise<Record<string, unkno
   }
 }
 
+/** Необязательное имя из тела: `null` — не задано, `undefined` — не той формы. */
+function optionalName(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
 /** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
@@ -130,14 +136,28 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     return c.json({ sessions });
   });
 
-  /** Пустая сессия в папке. */
+  /**
+   * Пустая сессия в папке. Необязательные `provider`, `model` (непустые строки) и `yolo`
+   * (bool) — настройки новой сессии от клиента (`luna run --provider/--model/--yes`):
+   * провайдер и модель закрепляются в состоянии сессии, как `/model`; yolo живёт, пока жив
+   * сервер.
+   */
   app.post("/sessions", async (c) => {
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
     const error = trustError(state.trustCheck, body.workdir);
     if (error !== null) return error;
+    const provider = optionalName(body.provider);
+    const model = optionalName(body.model);
+    const yolo = body.yolo ?? false;
+    if (provider === undefined || model === undefined || typeof yolo !== "boolean") {
+      return c.json({ error: "bad_request" }, 400);
+    }
     const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
-    return c.json({ id: state.log.create(toAbsPath(resolve(raw))) });
+    const workdir = toAbsPath(resolve(raw));
+    const id = state.log.create(workdir);
+    state.runtimes.configure(id, workdir, { provider, model, yolo });
+    return c.json({ id });
   });
 
   /**

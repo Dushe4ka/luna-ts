@@ -98,6 +98,40 @@ describe("/sessions", () => {
     expect(app.state.log.info(data.id)?.workdir).toBe(toAbsPath(realpathSync(wd)));
   });
 
+  test("create may pin the provider, the model and yolo of the new session", async () => {
+    const { app, s } = start();
+    const resp = await s.fetch("/sessions", {
+      method: "POST",
+      json: { workdir: wd, provider: "anthropic", model: "m7", yolo: true },
+    });
+    expect(resp.status).toBe(200);
+    const { id } = (await resp.json()) as { id: string };
+    const runtime = await app.state.runtimes.get(id, wd);
+    expect(runtime.state.provider).toBe("anthropic");
+    expect(runtime.state.model).toBe("m7");
+    const config = runtime.config();
+    expect([config.provider, config.model, config.yolo]).toEqual(["anthropic", "m7", true]);
+  });
+
+  test("without options the session follows the config and is not yolo", async () => {
+    const { app, s } = start();
+    const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd } });
+    const { id } = (await resp.json()) as { id: string };
+    const runtime = await app.state.runtimes.get(id, wd);
+    expect([runtime.state.provider, runtime.state.model]).toEqual([null, null]);
+    expect(runtime.config().yolo).toBe(false);
+  });
+
+  for (const bad of [{ provider: 1 }, { model: ["m"] }, { yolo: "yes" }, { provider: "" }]) {
+    test(`create with ${JSON.stringify(bad)} is a 400`, async () => {
+      const { app, s } = start();
+      const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd, ...bad } });
+      expect(resp.status).toBe(400);
+      expect(await resp.json()).toEqual({ error: "bad_request" });
+      expect(app.state.log.list().length).toBe(0);
+    });
+  }
+
   test("a body that is not a JSON object is a 400", async () => {
     const { s } = start();
     const resp = await s.fetch("/sessions", { method: "POST", body: "[1]" });
