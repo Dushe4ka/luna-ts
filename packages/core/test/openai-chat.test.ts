@@ -1,12 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  type ModelEvent,
-  type ModelRequest,
-  OpenAIChat,
-  ProviderError,
-  parseSse,
-} from "@luna/core";
-import { assistantMessage, toolResultsMessage, userMessage } from "@luna/protocol";
+import { type ModelEvent, type ModelRequest, OpenAIChat, ProviderError } from "@luna/core";
+import { assistantMessage, parseSse, toolResultsMessage, userMessage } from "@luna/protocol";
 
 function streamOf(...pieces: string[]): ReadableStream<Uint8Array> {
   const enc = new TextEncoder();
