@@ -70,7 +70,9 @@ Machine-readable codes the app server uses: `unauthorized` (401),
 `workdir_required` / `workdir_not_absolute` / `workdir_mismatch` (400 — the
 session belongs to another project) / `workdir_not_trusted` (403),
 `session_busy` (409 — a turn or a mutating command is running),
-`client_command` (400 — a command the client handles itself).
+`client_command` (400 — a command the client handles itself),
+`bad_request` (400 — a malformed body: not JSON, wrong field types, a malformed
+decision).
 
 `LunaClient` raises `luna_core.client.ServerError` with that message (or the
 raw response text/reason when the body is not JSON) for every non-2xx
