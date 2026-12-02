@@ -98,11 +98,15 @@ function bodyImages(raw: unknown): ImageBlock[] | null {
 }
 
 type Started = { runtime: SessionRuntime; info: RunInfo };
+/** Итог подготовки и старта: запуск, ответ-отказ или строка ошибки подготовки. */
+type Launched = Started | Response | string;
 
 /**
- * Запуск хода: общая часть `/messages` и `/background`. Возвращает `{runtime, info}`,
- * ответ-отказ или строку ошибки, если ход не удалось подготовить. `follower` получает
- * события сессии вне хода ещё до начала запуска.
+ * Запуск хода: общая часть `/messages` и `/background`. Проверки запроса (доверие, тело,
+ * папка сессии, занятость) идут сразу; их отказ — ответ-ошибка, поток ещё не открыт. Если
+ * проверки прошли, блокировка сессии уже взята (синхронно с проверкой занятости), а
+ * `launched` — подготовка и старт под ней: запуск, отказ или строка ошибки подготовки.
+ * `follower` получает события сессии вне хода ещё до начала запуска.
  */
 async function start(
   state: ServerState,
@@ -110,7 +114,7 @@ async function start(
   sessionId: string,
   follower: Follower | null,
   origin: "message" | "background",
-): Promise<Started | Response | string> {
+): Promise<Response | { launched: Promise<Launched> }> {
   const error = trustError(state.trustCheck, body.workdir);
   if (error !== null) return error;
   const images = bodyImages(body.images);
@@ -123,53 +127,69 @@ async function start(
     return Response.json({ error: "session_busy" }, { status: 409 });
   }
   // свободная блокировка берётся синхронно, без уступки циклу событий: нет TOCTOU
-  return runtime.lock.run(async () => {
-    const deps = state.turnDeps;
-    let prepared: ReturnType<typeof prepareTurn>;
-    let bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
-    try {
-      if (!("content" in body)) {
-        throw Object.assign(new Error("'content'"), { name: "KeyError" });
-      }
-      if (typeof body.content !== "string") {
-        throw new TypeError("content must be a string");
-      }
-      // Субагентов из subagents.toml в TS пока нет: как и `luna run`, имён нет
-      prepared = deps.prepareTurn(runtime.state, body.content, {
-        workdir: runtime.workdir,
-        subagentNames: new Set(),
-      });
-      await deps.beforeTurn(runtime.state);
-      bundle = await runtime.bundle();
-    } catch (err) {
-      // сообщается пользователю, ход не начат
-      console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
-      return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
+  const launched = runtime.lock.run(() =>
+    launch(state, runtime, body, images, sessionId, follower, origin),
+  );
+  return { launched };
+}
+
+/** Подготовить и стартовать ход под блокировкой сессии (см. {@link start}). */
+async function launch(
+  state: ServerState,
+  runtime: SessionRuntime,
+  body: Record<string, unknown>,
+  images: ImageBlock[],
+  sessionId: string,
+  follower: Follower | null,
+  origin: "message" | "background",
+): Promise<Launched> {
+  const deps = state.turnDeps;
+  let prepared: ReturnType<typeof prepareTurn>;
+  let bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
+  try {
+    if (!("content" in body)) {
+      throw Object.assign(new Error("'content'"), { name: "KeyError" });
     }
-    runtime.reloadAfterTurn = pyTruthy(body.reload_after);
-    runtime.reloadRequested = false;
-    if (!runtime.session.title) {
-      state.log.setTitle(sessionId, makeTitle(prepared.titleLine));
+    if (typeof body.content !== "string") {
+      throw new TypeError("content must be a string");
     }
-    // уведомления берёт только ход, который стримит клиент: фоновый запуск, за которым
-    // никто не следит, оставляет их следующему ходу, который пользователь увидит
-    const agent: RunnableAgent =
-      origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
-    try {
-      const info = state.manager.start(agent, runtime.session, prepared.text, {
-        images: [...prepared.images, ...images],
-        label: makeTitle(prepared.titleLine),
-        origin,
-      });
-      // синхронно со стартом: всё, что в очереди раньше, — от прежнего запуска
-      follower?.follow(info);
-      return { runtime, info };
-    } catch (err) {
-      if (err instanceof LunaError)
-        return Response.json({ error: "session_busy" }, { status: 409 });
-      throw err;
-    }
-  });
+    // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
+    // уже собран с прежним
+    runtime.config();
+    // Субагентов из subagents.toml в TS пока нет: как и `luna run`, имён нет
+    prepared = deps.prepareTurn(runtime.state, body.content, {
+      workdir: runtime.workdir,
+      subagentNames: new Set(),
+    });
+    await deps.beforeTurn(runtime.state);
+    bundle = await runtime.bundle();
+  } catch (err) {
+    // сообщается пользователю, ход не начат
+    console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
+    return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
+  }
+  runtime.reloadAfterTurn = pyTruthy(body.reload_after);
+  runtime.reloadRequested = false;
+  if (!runtime.session.title) {
+    state.log.setTitle(sessionId, makeTitle(prepared.titleLine));
+  }
+  // уведомления берёт только ход, который стримит клиент: фоновый запуск, за которым
+  // никто не следит, оставляет их следующему ходу, который пользователь увидит
+  const agent: RunnableAgent =
+    origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
+  try {
+    const info = state.manager.start(agent, runtime.session, prepared.text, {
+      images: [...prepared.images, ...images],
+      label: makeTitle(prepared.titleLine),
+      origin,
+    });
+    // синхронно со стартом: всё, что в очереди раньше, — от прежнего запуска
+    follower?.follow(info);
+    return { runtime, info };
+  } catch (err) {
+    if (err instanceof LunaError) return Response.json({ error: "session_busy" }, { status: 409 });
+    throw err;
+  }
 }
 
 /**
@@ -347,12 +367,15 @@ const pingStamp = () => `${new Date().toISOString().replace("T", " ").replace("Z
 /**
  * Поток SSE: `body` пишет события; отключение клиента закрывает `follower` (подписки
  * снимаются, ход идёт дальше). Каждые `pingMs` — keep-alive комментарий, как у `sse_starlette`.
+ * `flush` — сразу ping-комментарий: Bun отправляет заголовки только с первым байтом тела, а
+ * клиент должен получить их до долгой подготовки хода.
  */
 function sse(
   c: Context,
   pingMs: number,
   follower: Follower | null,
   body: (send: (event: TurnEvent) => Promise<void>) => Promise<void>,
+  flush = false,
 ): Response {
   c.header("X-Accel-Buffering", "no");
   return streamSSE(c, async (stream: SSEStreamingApi) => {
@@ -364,6 +387,7 @@ function sse(
     }, pingMs);
     try {
       if (c.req.raw.signal.aborted) return;
+      if (flush) await stream.write(`: ping - ${pingStamp()}\n\n`);
       await body((event) => stream.writeSSE({ data: JSON.stringify(event) }));
     } finally {
       clearInterval(ping);
@@ -536,38 +560,59 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     const follower = new Follower(state, sessionId);
     const gone = () => follower.close();
     c.req.raw.signal.addEventListener("abort", gone, { once: true });
-    let started: Started | Response | string;
+    let checked: Awaited<ReturnType<typeof start>>;
     try {
-      started = await start(state, body, sessionId, follower, "message");
+      checked = await start(state, body, sessionId, follower, "message");
     } catch (err) {
       follower.close();
       throw err;
     } finally {
       c.req.raw.signal.removeEventListener("abort", gone);
     }
-    if (started instanceof Response) {
+    if (checked instanceof Response) {
       follower.close();
-      return started;
+      return checked;
     }
-    if (typeof started === "string") {
-      follower.close();
-      const message = started;
-      return sse(c, state.turnDeps.pingMs, null, async (send) => {
-        await send({ event: "error", message, kind: "error" });
-      });
-    }
+    // поток открывается до подготовки хода (git status, сборка агента): клиент получает
+    // заголовки сразу, а ошибка подготовки приходит событием `error` этого потока
+    const { launched } = checked;
+    launched.catch(() => {}); // ход идёт и без клиента; ошибку разбирает поток ниже
     if (c.req.raw.signal.aborted) follower.close();
-    const undoOff = started.runtime.takeUndoNotice();
-    return sse(c, state.turnDeps.pingMs, follower, async (send) => {
-      // журнал /undo выключен: клиент узнаёт об этом в начале первого хода сессии
-      if (undoOff !== null) await send({ event: "notice", level: "warn", text: undoOff });
-      for (;;) {
-        const item = await follower.next();
-        if (item === null) return;
-        await send(relevel(item.event));
-        if (item.run && FINAL.has(item.event.event)) return;
-      }
-    });
+    return sse(
+      c,
+      state.turnDeps.pingMs,
+      follower,
+      async (send) => {
+        let started: Launched;
+        try {
+          started = await launched;
+        } catch (err) {
+          console.error(`could not start a turn for ${sessionId}: ${errorName(err)}`);
+          await send({ event: "error", message: "internal_error", kind: "error" });
+          return;
+        }
+        if (started instanceof Response) {
+          // запуск уже идёт (гонка со стартом вне этой блокировки)
+          const answer = (await started.json()) as { error?: string };
+          await send({ event: "error", message: answer.error ?? "session_busy", kind: "error" });
+          return;
+        }
+        if (typeof started === "string") {
+          await send({ event: "error", message: started, kind: "error" });
+          return;
+        }
+        // журнал /undo выключен: клиент узнаёт об этом в начале первого хода сессии
+        const undoOff = started.runtime.takeUndoNotice();
+        if (undoOff !== null) await send({ event: "notice", level: "warn", text: undoOff });
+        for (;;) {
+          const item = await follower.next();
+          if (item === null) return;
+          await send(relevel(item.event));
+          if (item.run && FINAL.has(item.event.event)) return;
+        }
+      },
+      true,
+    );
   });
 
   /** Ход, не привязанный ни к какому клиенту. */
@@ -575,7 +620,9 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     const sessionId = c.req.param("id");
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
-    const started = await start(state, body, sessionId, null, "background");
+    const checked = await start(state, body, sessionId, null, "background");
+    if (checked instanceof Response) return checked;
+    const started = await checked.launched;
     if (started instanceof Response) return started;
     if (typeof started === "string") return c.json({ error: started }, 500);
     return c.json(runInfoWire(started.info));

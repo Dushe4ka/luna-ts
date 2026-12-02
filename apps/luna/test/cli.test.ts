@@ -27,11 +27,11 @@ import {
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
-import { createApp } from "../src/server/app.ts";
+import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
 import { keyFingerprint } from "../src/server/auth.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
-import { type Served, serve } from "./support/server.ts";
+import { type Served, serve, until } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
 const HAS_GIT = Bun.which("git") !== null;
@@ -779,6 +779,116 @@ describe("luna run through the server", () => {
       expect(await main(["run", "x"], deps)).toBe(143);
     } finally {
       listener.stop(true);
+    }
+  });
+
+  /** Провайдер, который ждёт отмены хода (или `ms`, после чего отвечает текстом). */
+  const waiting = (ms = 60_000): Provider => ({
+    name: "waiting",
+    async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+      const aborted = Promise.withResolvers<void>();
+      request.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      if (request.signal.aborted) aborted.resolve();
+      const timedOut = await Promise.race([
+        aborted.promise.then(() => false),
+        Bun.sleep(ms).then(() => true),
+      ]);
+      if (!timedOut) throw request.signal.reason;
+      yield* new FakeProvider([FakeProvider.text("late")]).stream(request);
+    },
+  });
+
+  /**
+   * Сервер в этом процессе за прослойкой: она записывает ответы `/cancel` и может оборвать
+   * поток хода сразу после `turn_started` (поток кончается без последнего события).
+   */
+  const proxied = (opts: {
+    provider: Provider;
+    cut?: boolean;
+    signalOnPrepare?: NodeJS.Signals;
+  }) => {
+    const cancels: boolean[] = [];
+    let app: LunaApp;
+    app = createApp({
+      token: "t",
+      env: deps.env,
+      trustCheck: () => true,
+      build: makeSessionBuild({ env: deps.env, providerFactory: () => opts.provider }),
+      turnDeps: {
+        beforeTurn: async () => {
+          if (opts.signalOnPrepare === undefined) return;
+          // сигнал, пока ход готовится: запуска ещё нет, отмена отвечает `false`
+          process.emit(opts.signalOnPrepare);
+          await until(() => cancels.length > 0);
+        },
+      },
+    });
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const resp = await app.fetch(request);
+        if (path.endsWith("/cancel")) {
+          cancels.push(((await resp.clone().json()) as { cancelled: boolean }).cancelled);
+        }
+        if (!opts.cut || !path.endsWith("/messages") || request.method !== "POST") return resp;
+        const reader = (resp.body as ReadableStream<Uint8Array>).getReader();
+        let seen = "";
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const { done, value } = await reader.read();
+            if (done) return controller.close();
+            controller.enqueue(value);
+            seen += new TextDecoder().decode(value);
+            if (seen.includes("turn_started")) {
+              await reader.cancel();
+              controller.close();
+            }
+          },
+        });
+        return new Response(body, { headers: resp.headers });
+      },
+    });
+    deps.connect = async () => ({ url: `http://127.0.0.1:${listener.port}`, token: "t" });
+    return {
+      cancels,
+      get app() {
+        return app;
+      },
+      async close() {
+        try {
+          await shutdown(app);
+        } finally {
+          await listener.stop(true);
+        }
+      },
+    };
+  };
+
+  test("a stream that ends without its final event cancels the turn on the server", async () => {
+    const server = proxied({ provider: waiting(), cut: true });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(1);
+      expect(stderr.join("")).toContain("connection to the Luna server dropped");
+      expect(server.cancels).toEqual([true]);
+      const [run] = server.app.state.manager.list();
+      await server.app.state.manager.wait(run?.sessionId as string);
+      expect(server.app.state.manager.get(run?.sessionId as string)?.status).toBe("cancelled");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a signal while the turn is being prepared still cancels it, with the signal's code", async () => {
+    const server = proxied({ provider: waiting(3000), signalOnPrepare: "SIGINT" });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(130);
+      // первая отмена — до запуска (`false`), вторая — на первом событии
+      expect(server.cancels).toEqual([false, true]);
+      expect(stderr.join("")).toContain("cancelled");
+    } finally {
+      await server.close();
     }
   });
 

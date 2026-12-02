@@ -287,12 +287,22 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   const reading = new AbortController();
   let caught: CancelSignal = "SIGINT";
   let signalled = false;
+  /** Отмена ушла раньше, чем запуск начался (`{cancelled: false}`): повторить на событии. */
+  let resend = false;
+  const sendCancel = () => {
+    client.cancel(sessionId).then(
+      (cancelled) => {
+        if (!cancelled) resend = true;
+      },
+      () => reading.abort(),
+    );
+  };
   const cancelTurn = (signal: CancelSignal) => {
     if (signalled) return;
     signalled = true;
     caught = signal;
     asking.abort();
-    client.cancel(sessionId).catch(() => reading.abort());
+    sendCancel();
   };
   const handlers = CANCEL_SIGNALS.map((signal) => {
     const handler = () => cancelTurn(signal);
@@ -332,6 +342,11 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
         signal: reading.signal,
       });
       for await (const raw of stream) {
+        if (resend) {
+          // сигнал пришёл, пока ход готовился: теперь запуск идёт и отмена дойдёт
+          resend = false;
+          sendCancel();
+        }
         const event = withoutIndex(raw);
         if (event.event === "approval_needed") {
           // в процессе решение принимал approver без события: вывод тот же
@@ -363,6 +378,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   } finally {
     for (const [signal, handler] of handlers) process.off(signal, handler);
     asking.abort();
+    if (!ended) await abandon(client, sessionId);
     await client.close();
   }
   if (!ended && !signalled) {
@@ -370,8 +386,31 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     return 1;
   }
   if (!run.json) deps.err(usageLine(run.model, total, config));
-  if (cancelled || (signalled && !ended)) return SIGNAL_EXIT[caught];
+  // сигнал — всегда код сигнала, даже если ход успел закончиться сам
+  if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
+}
+
+/** Сколько ждать best-effort отмены хода, брошенного без конца потока. */
+const ABANDON_MS = 2000;
+
+/**
+ * Поток кончился без последнего события (обрыв связи, ошибка сервера): ход на сервере
+ * остался бы идти без клиента, который ответит на подтверждения. Best effort: отмена с
+ * коротким ожиданием, ошибки глушатся.
+ */
+async function abandon(client: LunaClient, sessionId: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.cancel(sessionId).catch(() => false),
+      new Promise((done) => {
+        timer = setTimeout(done, ABANDON_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** События, которыми ход заканчивается. */

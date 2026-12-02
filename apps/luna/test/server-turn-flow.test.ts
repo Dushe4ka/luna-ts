@@ -169,6 +169,42 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
     expect(results.map((r) => r.resp.status).sort()).toEqual([200, 409]);
   });
 
+  test("the stream opens before the turn is prepared (a slow start never orphans the turn)", async () => {
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const { s } = start({
+      turnDeps: {
+        beforeTurn: async (state) => {
+          entered.resolve();
+          await gate.promise;
+          await beforeTurn(state);
+        },
+      },
+    });
+    const pending = s.fetch("/sessions/t1/messages", {
+      method: "POST",
+      json: { workdir: project, content: "hi" },
+    });
+    await entered.promise;
+    // подготовка ещё идёт, а заголовки уже пришли
+    const resp = await Promise.race([pending, Bun.sleep(2000).then(() => null)]);
+    gate.resolve();
+    expect(resp?.status).toBe(200);
+    expect(resp?.headers.get("content-type")).toContain("text/event-stream");
+    const events = await readSse((resp ?? (await pending)) as Response);
+    expect(events.at(-1)?.event).toBe("turn_done");
+  });
+
+  test("validation errors stay HTTP errors before the stream opens", async () => {
+    const { s } = start({ trustCheck: () => false });
+    const untrusted = await s.fetch("/sessions/t1/messages", {
+      method: "POST",
+      json: { workdir: project, content: "hi" },
+    });
+    expect(untrusted.status).toBe(403);
+    await untrusted.arrayBuffer();
+  });
+
   test("a failing prepare reports a readable error", async () => {
     const { app, s } = start({
       turnDeps: {

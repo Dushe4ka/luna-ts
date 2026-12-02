@@ -155,7 +155,9 @@ Optional fields (a TS addition, used by `luna run --provider/--model/--yes`):
 `provider` and `model` (non-empty strings) pin the new session's provider and
 model, as `/model` would; `yolo` (boolean) runs the session without approval
 prompts — `deny` and `ask` rules still apply. `yolo` lives in the server's
-memory only (a restarted server forgets it). Any other type is
+memory only, per loaded session runtime: a restarted server forgets it, and
+so does a runtime evicted from the server's LRU or dropped (e.g. on
+`DELETE`) — the session then asks for approvals again. Any other type is
 `400 bad_request`. A Python server ignores these fields.
 
 ```json
@@ -220,7 +222,22 @@ the session (`background_done` of a `task(background=true)`, an
 `approval_needed` asked by a background subagent) are interleaved as they
 happen and carry no `index`. A second message while a turn runs is `409
 session_busy`; a turn that cannot be prepared (e.g. a broken project
-config) streams a single `error` event. When the session's `/undo` journal is
+config) streams a single `error` event.
+
+Order of errors (TS server). Request validation answers with a plain HTTP
+error *before* the stream opens: `400 bad_request` (body or `images`),
+`403 workdir_not_trusted`, `400 workdir_mismatch`, `409 session_busy`. Once
+these pass, the server takes the session lock and opens the stream at once
+(the first bytes are a `: ping` comment, so headers reach the client
+immediately), and only then prepares the turn (project config, `@mentions`,
+`git status`, building the agent). A preparation failure — including a
+project `.luna.toml` / `permissions.toml` that does not parse: the turn
+fails closed instead of running without the project's sandbox, hooks or
+pipeline — is the stream's single `error` event
+(`"Не удалось подготовить ход: <Type>: <message>"`). A Python server
+prepares before answering, so its headers arrive only after preparation;
+clients must not put a header or idle timeout on this stream (the TS client
+has none). When the session's `/undo` journal is
 off (e.g. the state dir is inside the project), the first streamed turn of
 the loaded session starts with a `notice` (level `warn`, no `index`) saying
 why (TS server).
@@ -245,7 +262,7 @@ call). `decision` is the wire form of a `luna_core.policy.Decision` (see
 decision's effect (more events, or the turn finishing) arrives on the
 still-open `/messages` stream (or on `/events`, for a client that
 re-attached). `404` when the session is not loaded or nothing is pending
-for that `call_id`; `400` for a malformed decision.
+for that `call_id`; `400 {"error": "bad decision: <why>"}` for a missing `call_id` or a malformed decision.
 
 ```json
 → POST /sessions/s1/approve {"call_id": "c2", "decision": {"type": "approve"}}
@@ -738,7 +755,7 @@ A decision answers one `approval_needed` request. Wire form (see
 | `type` | Extra fields | Meaning |
 |---|---|---|
 | `"approve"` | `"always"`? (str, a permission rule) | Run the call as proposed. `always`, when given, persists the rule so future matching calls skip approval. |
-| `"edit"` | `"args"` (dict) | Run the call with these arguments instead of the ones proposed. |
+| `"edit"` | `"args"` (dict), `"always"`? (str) | Run the call with these arguments instead of the ones proposed. `always`, when given, persists the rule just like on `approve`. |
 | `"reject"` | `"message"`? (str) | Do not run the call; the model sees `message` as the tool's result (empty string if omitted). |
 
 ```json

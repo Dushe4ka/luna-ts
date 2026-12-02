@@ -71,14 +71,10 @@ export interface AttachOptions {
 
 /** Python: `httpx.Timeout(30.0)` на обычный запрос. */
 const REQUEST_TIMEOUT_MS = 30_000;
-/** Python `_STREAM_TIMEOUT`: connect 10 с, чтение без ограничения. */
-const CONNECT_TIMEOUT_MS = 10_000;
 
 interface Call {
   signal: AbortSignal;
   timedOut(): boolean;
-  /** Заголовки получены: снять таймаут соединения. */
-  connected(): void;
   done(): void;
 }
 
@@ -251,7 +247,10 @@ export class LunaClient {
     signal: AbortSignal | undefined,
   ): AsyncGenerator<IndexedTurnEvent> {
     if (signal?.aborted) return;
-    const call = this.open(CONNECT_TIMEOUT_MS, signal);
+    // Без таймаута: Python `_STREAM_TIMEOUT` (connect 10 с) ограничивает только
+    // TCP-соединение, а `fetch` отдельного таймаута соединения не даёт. Таймаут до заголовков
+    // бросил бы поток, пока сервер готовит ход (ход шёл бы дальше без клиента).
+    const call = this.open(null, signal);
     // отмена потребителем или close() — тихий конец потока, а не ошибка
     const quiet = () => !call.timedOut() && (signal?.aborted === true || this.closed);
     const dropped = (err: unknown) =>
@@ -264,7 +263,6 @@ export class LunaClient {
         if (quiet()) return;
         throw dropped(err);
       }
-      call.connected();
       if (response.status >= 400) {
         let text: string;
         try {
@@ -311,23 +309,18 @@ export class LunaClient {
     let timedOut = false;
     const abort = () => controller.abort();
     external?.addEventListener("abort", abort, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined =
+    const timer: ReturnType<typeof setTimeout> | undefined =
       timeoutMs === null
         ? undefined
         : setTimeout(() => {
             timedOut = true;
             controller.abort();
           }, timeoutMs);
-    const stopTimer = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-    };
     return {
       signal: controller.signal,
       timedOut: () => timedOut,
-      connected: stopTimer,
       done: () => {
-        stopTimer();
+        if (timer !== undefined) clearTimeout(timer);
         external?.removeEventListener("abort", abort);
         this.live.delete(controller);
       },

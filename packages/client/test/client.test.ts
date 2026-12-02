@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { LunaClient, ServerError } from "@luna/client";
@@ -434,6 +434,35 @@ describe("streams", () => {
     const signal = AbortSignal.abort();
     expect(await collect(luna.send("s1", "x", { workdir: "/w", signal }))).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  test("send and attach have no header or idle timeout: a slow turn start never aborts", async () => {
+    // таймаут до заголовков бросил бы поток, пока сервер готовит ход, а ход шёл бы дальше
+    // без клиента (Python `connect=10` ограничивает только TCP-соединение)
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      delays.push(ms ?? 0);
+      return realSetTimeout(fn, ms);
+    }) as typeof setTimeout);
+    const signals: AbortSignal[] = [];
+    const fake = async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return eventStream(sse({ event: "text_delta", text: "a" }));
+    };
+    try {
+      const luna = client("http://127.0.0.1:9", fake as typeof fetch);
+      expect(await collect(luna.send("s1", "x", { workdir: "/w" }))).toHaveLength(1);
+      expect(await collect(luna.attach("s1"))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(delays).toEqual([]);
+    expect(signals.length).toBe(2);
+    expect(signals.every((s) => !s.aborted)).toBe(true);
   });
 
   test("close ends an open stream", async () => {
