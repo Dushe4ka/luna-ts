@@ -3,7 +3,7 @@
  * работал в Bun, браузере и React Native.
  */
 
-import { ProtocolError, parseEvent, parseSse, type TurnEvent } from "@luna/protocol";
+import { ProtocolError, parseEvent, parseSse, pyTruthy, type TurnEvent } from "@luna/protocol";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -29,7 +29,12 @@ export class ServerError extends Error {
   }
 }
 
-/** Python `repr(str)`: кавычки и экранирование, как в сообщениях Python-клиента. */
+/**
+ * Python `repr(str)`: кавычки и экранирование, как в сообщениях Python-клиента. Своя копия, а
+ * не `pyRepr` ядра: тот повторяет `str.isprintable()` по таблицам Unicode Python (сотни КБ),
+ * а клиенту (браузер, React Native) нужно только процитировать тело неверного ответа
+ * сервера; управляющие символы C0/DEL/C1 экранируются одинаково.
+ */
 export function pyRepr(text: string): string {
   const quote = text.includes("'") && !text.includes('"') ? '"' : "'";
   let out = "";
@@ -51,13 +56,6 @@ const head = (text: string, n: number): string => Array.from(text).slice(0, n).j
 
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** Python `bool(value)` для значения из JSON. */
-export function pyTruthy(value: unknown): boolean {
-  if (Array.isArray(value)) return value.length > 0;
-  if (isObject(value)) return Object.keys(value).length > 0;
-  return Boolean(value);
-}
 
 /** JSON-объект от сервера, иначе `ServerError` (Python `_decode`). */
 export function decode(text: string, what: string, status: number | undefined): JsonObject {

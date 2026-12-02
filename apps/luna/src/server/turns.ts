@@ -35,13 +35,12 @@ import {
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
-import { beforeTurn, prepareTurn } from "../turn/engine.ts";
+import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
 import { LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
 import { trustError } from "./trust.ts";
 
-const FINAL: ReadonlySet<string> = new Set(["turn_done", "error", "cancelled"]);
 const MESSAGE_TYPES: ReadonlySet<string> = new Set(["user", "assistant", "tool_results"]);
 /** Запись журнала, которую сервер пишет, когда запуск закончился без клиента. */
 export const RUN_DONE = "run_done";

@@ -2,10 +2,9 @@
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { LunaClient, ServerError, type WireDecision } from "@luna/client";
+import { LunaClient, ServerError } from "@luna/client";
 import {
   cost,
-  decisionToWire,
   EventLog,
   gcUndo,
   lookup,
@@ -27,6 +26,7 @@ import {
   emptyUsage,
   type TurnEvent,
   type Usage,
+  type WireDecision,
 } from "@luna/protocol";
 import pkg from "../package.json" with { type: "json" };
 import { type AgentBundle, buildAgent } from "./agent.ts";
@@ -44,10 +44,11 @@ import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
 import {
   beforeTurn,
+  FINAL,
   makeHooks,
-  noticeLevel,
   type PipelineState,
   prepareTurn,
+  relevel,
 } from "./turn/engine.ts";
 import { ApprovalInterrupted, promptDecision } from "./ui/approve.ts";
 
@@ -363,7 +364,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   const answer = async (request: ApprovalRequest): Promise<WireDecision | null> => {
     if (!tty) {
       // без терминала — как раньше: отказ с подсказкой `--yes`, ход продолжается
-      return decisionToWire(await rejectAll(request, asking.signal)) as WireDecision;
+      return await rejectAll(request, asking.signal);
     }
     try {
       return await promptDecision(request, {
@@ -461,9 +462,6 @@ async function abandon(client: LunaClient, sessionId: string): Promise<void> {
     clearTimeout(timer);
   }
 }
-
-/** События, которыми ход заканчивается. */
-const FINAL: ReadonlySet<string> = new Set(["turn_done", "error", "cancelled"]);
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -660,14 +658,6 @@ function usageLine(model: string, total: Usage, config: LunaConfig): string {
   const price = cost(total, lookup(model, config.pricing));
   const money = price === null ? "" : ` · $${price.toFixed(4)}`;
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
-}
-
-/** Уведомление хука (`info`) получает уровень по своему первому символу (Python `relevel`). */
-function relevel(event: TurnEvent): TurnEvent {
-  if (event.event === "notice" && event.level === "info") {
-    return { ...event, level: noticeLevel(event.text) };
-  }
-  return event;
 }
 
 export function render(event: TurnEvent, deps: CliDeps): void {

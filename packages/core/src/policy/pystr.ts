@@ -174,15 +174,8 @@ function pyValueRepr(value: unknown): string {
   return String(value);
 }
 
-/** Python `bool(value)` для JSON-значений: ложны `None`, `False`, `0`, `""`, `[]`, `{}`. */
-export function pyTruthy(value: unknown): boolean {
-  if (value === null || value === undefined || value === false || value === 0 || value === "") {
-    return false;
-  }
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object") return Object.keys(value).length > 0;
-  return true;
-}
+/** Python `bool(value)` для JSON-значений (общий с клиентом, в `@luna/protocol`). */
+export { pyTruthy } from "@luna/protocol";
 
 /** Разделители строк Python `str.splitlines()` (кроме пары `\r\n`). */
 const LINE_BREAKS = new Set([

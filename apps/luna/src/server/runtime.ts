@@ -29,7 +29,7 @@ import { type AgentBundle, buildAgent } from "../agent.ts";
 import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
-import { makeHooks, noticeLevel } from "../turn/engine.ts";
+import { makeHooks, relevel } from "../turn/engine.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -49,13 +49,7 @@ export class SessionDeleting extends LunaError {
   override name = "SessionDeleting";
 }
 
-/** Уведомление `info` получает уровень по своему первому символу (уведомления хуков). */
-export function relevel(event: TurnEvent): TurnEvent {
-  if (event.event === "notice" && event.level === "info") {
-    return { ...event, level: noticeLevel(event.text) };
-  }
-  return event;
-}
+export { relevel };
 
 /** Асинхронная блокировка без реентерабельности (Python `asyncio.Lock`). */
 export class AsyncLock {

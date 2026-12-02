@@ -16,6 +16,7 @@ import {
   suggestRule,
   unifiedDiff,
 } from "@luna/core";
+import type { WireDecision } from "@luna/protocol";
 
 /** Запрос подтверждения в том виде, в каком его читает диалог (Python `_request_dict`). */
 export interface ApprovalAction {
@@ -25,11 +26,8 @@ export interface ApprovalAction {
   suggested_rules?: readonly string[] | undefined;
 }
 
-/** Решение в форме провода (Python `Decision.to_dict`). */
-export type PromptDecision =
-  | { type: "approve"; always?: string }
-  | { type: "edit"; args: Record<string, unknown> }
-  | { type: "reject"; message: string };
+/** Решение в форме провода (Python `Decision.to_dict`): схема `@luna/protocol`. */
+export type PromptDecision = WireDecision;
 
 /** Ввод и вывод диалога. */
 export interface PromptIO {

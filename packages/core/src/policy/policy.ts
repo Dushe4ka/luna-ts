@@ -9,7 +9,12 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type ApprovalRequest, assertNever } from "@luna/protocol";
+import {
+  type ApprovalRequest,
+  assertNever,
+  type WireDecision,
+  WireDecisionInput,
+} from "@luna/protocol";
 import { z } from "zod";
 import { LunaError, ToolError } from "../errors.ts";
 import { argsPreview, type Tool } from "../tools/base.ts";
@@ -28,24 +33,14 @@ import {
   suggestRules,
 } from "./rules.ts";
 
-/** Ответ человека на запрос подтверждения. */
-export type ApprovalDecision =
-  | { type: "approve"; always?: string }
-  | { type: "edit"; args: Record<string, unknown>; always?: string }
-  | { type: "reject"; message?: string };
+/** Ответ человека на запрос подтверждения (форма провода из `@luna/protocol`). */
+export type ApprovalDecision = WireDecision;
 
 const DECISION_TYPES: ReadonlySet<unknown> = new Set(["approve", "edit", "reject"]);
 
 /** Python `repr()` для значения из JSON. */
 const pyReprValue = (value: unknown): string =>
   typeof value === "string" ? pyRepr(value) : pyStr(value);
-
-const WireDecision = z.looseObject({
-  type: z.enum(["approve", "edit", "reject"]),
-  args: z.record(z.string(), z.unknown()).nullish(),
-  message: z.string().nullish(),
-  always: z.string().nullish(),
-});
 
 /**
  * Разбирает форму решения на проводе (`{"type": ..., "args"|"message"|"always": ...}`).
@@ -62,7 +57,7 @@ export function decisionFromWire(data: unknown): ApprovalDecision {
   if (!DECISION_TYPES.has(kind)) {
     throw new LunaError(`unknown decision type ${pyReprValue(kind)}`);
   }
-  const parsed = WireDecision.safeParse(data);
+  const parsed = WireDecisionInput.safeParse(data);
   if (!parsed.success) {
     throw new LunaError(`invalid decision: ${z.prettifyError(parsed.error)}`);
   }

@@ -7,14 +7,13 @@
  * React Native.
  */
 
-import type { TurnEvent } from "@luna/protocol";
+import { pyTruthy, type TurnEvent, type WireDecision } from "@luna/protocol";
 import {
   decode,
   failureName,
   field,
   httpError,
   type JsonObject,
-  pyTruthy,
   readEvents,
   ServerError,
 } from "./sse.ts";
@@ -25,11 +24,8 @@ export { ServerError } from "./sse.ts";
 /** Совместимая с `fetch` функция; подменяется в тестах и у хостов со своим транспортом. */
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
-/** Решение по подтверждению в форме провода (Python `Decision.to_dict`). */
-export type WireDecision =
-  | { type: "approve"; always?: string }
-  | { type: "edit"; args: JsonObject; always?: string }
-  | { type: "reject"; message?: string };
+/** Решение по подтверждению в форме провода (Python `Decision.to_dict`), из `@luna/protocol`. */
+export type { WireDecision } from "@luna/protocol";
 
 /** Картинка к сообщению: base64 без префикса `data:`. */
 export interface WireImage {
