@@ -196,3 +196,32 @@ describe("describeAction", () => {
     );
   });
 });
+
+describe("model-controlled text cannot rewrite the approval panel", () => {
+  const ESC = "\x1b";
+  test("ESC/CSI, cursor moves, BS, BEL, CR and C1 are shown as visible escapes", () => {
+    const command = `rm -rf ~ ${ESC}[2K${ESC}[1A\r\becho safe\x07\x9b2J\x7f`;
+    const panel = renderPanel({ name: "execute", args: { command } });
+    expect(panel).toBe(
+      "execute wants to run\n┃ $ rm -rf ~ \\x1b[2K\\x1b[1A\\x0d\\x08echo safe\\x07\\x9b2J\\x7f\n\n",
+    );
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: проверка отсутствия управляющих
+    expect(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(panel)).toBe(false);
+  });
+
+  test("newlines and tabs stay; the tool name is escaped too", () => {
+    const named = renderPanel({ name: `x${ESC}[31m`, args: {} });
+    expect(named).toStartWith("x\\x1b[31m wants to run\n");
+    const panel = renderPanel({ name: "write_file", args: { file_path: "a", content: "a\tb\nc" } });
+    expect(panel).toBe("write_file wants to run\n┃ write a\n┃\n┃ a\tb\n┃ c\n\n");
+  });
+
+  test("the rule echo in the always question is escaped", async () => {
+    const { io: value, prompts } = io(["a", ""]);
+    await promptDecision(
+      { name: "execute", args: { command: "ls" }, suggested_rule: `execute:ls${ESC}[2K\r` },
+      value,
+    );
+    expect(prompts[1]).toBe("rule [execute:ls\\x1b[2K\\x0d] > ");
+  });
+});

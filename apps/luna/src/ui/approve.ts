@@ -102,15 +102,32 @@ export function describeAction(request: ApprovalAction): string {
   }
 }
 
+/** Управляющие символы, кроме `\n` и `\t`: C0, DEL и C1 (U+0080–U+009F), в том числе ESC. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: ищем именно управляющие символы
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+/**
+ * Текст модели — видимым: управляющие символы (ESC/CSI, BS, BEL, CR, C1…) показываются как
+ * `\x1b`, `\x08`… Иначе аргументы вызова могли бы стереть или переписать в терминале то, что
+ * пользователь одобряет.
+ */
+export function visible(text: string): string {
+  return text.replace(
+    CONTROL,
+    (ch) => `\\x${(ch.codePointAt(0) as number).toString(16).padStart(2, "0")}`,
+  );
+}
+
 /**
  * Панель действия (Python `_panel`: заголовок `<tool> wants to run` и полоса `┃` слева).
  * Без рамки и подсветки: текстовый терминал.
  */
 export function renderPanel(request: ApprovalAction): string {
-  const body = splitlines(describeAction(request))
+  // до разбиения на строки: иначе CR и прочие разделители Python `splitlines` пропали бы
+  const body = splitlines(visible(describeAction(request)))
     .map((line) => (line ? `┃ ${line}` : "┃"))
     .join("\n");
-  return `${request.name || "tool"} wants to run\n${body}\n\n`;
+  return `${visible(request.name || "tool")} wants to run\n${body}\n\n`;
 }
 
 const CHOICE = "[Enter] approve · [e] edit · [a] always · [n] reject > ";
@@ -162,7 +179,7 @@ export async function promptDecision(
     // составной команде нужно правило на каждую программу; правило без правки агент
     // сохраняет все
     const shown = (request.suggested_rules?.length ? request.suggested_rules : [rule]).join(" + ");
-    const edited = strip(await ask(io, `rule [${shown}] > `));
+    const edited = strip(await ask(io, `rule [${visible(shown)}] > `));
     return { type: "approve", always: edited || rule };
   }
 
