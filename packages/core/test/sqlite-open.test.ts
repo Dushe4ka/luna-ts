@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isBusy, openSqlite, runArgv, toAbsPath } from "@luna/core";
+import { BUSY_TIMEOUT_MS, isBusy, openSqlite, runArgv, toAbsPath } from "@luna/core";
 
 let dir = "";
 afterEach(() => {
@@ -69,4 +69,33 @@ test("openSqlite retries a busy open and rethrows other errors", () => {
   ).toThrow("boom");
   expect(isBusy(Object.assign(new Error("x"), { code: "SQLITE_BUSY_SNAPSHOT" }))).toBe(true);
   expect(isBusy(new Error("no such table"))).toBe(false);
+});
+
+test("the total open deadline is bounded even while another connection holds the lock", () => {
+  dir = mkdtempSync(join(tmpdir(), "sqlite-open-"));
+  const path = join(dir, "luna.db");
+  const holder = openSqlite(path, { wal: true });
+  holder.run("BEGIN IMMEDIATE");
+  try {
+    const started = Date.now();
+    expect(() =>
+      openSqlite(path, { timeoutMs: 300, schema: (d) => d.run("CREATE TABLE t(x)") }),
+    ).toThrow();
+    // прежде последняя попытка ждала полный busy_timeout (30 с)
+    expect(Date.now() - started).toBeLessThan(2000);
+  } finally {
+    holder.run("ROLLBACK");
+    holder.close();
+  }
+});
+
+test("an opened database keeps the full busy_timeout", () => {
+  dir = mkdtempSync(join(tmpdir(), "sqlite-open-"));
+  const db = openSqlite(join(dir, "luna.db"), { timeoutMs: 300 });
+  try {
+    const row = db.query("PRAGMA busy_timeout").get() as Record<string, number>;
+    expect(Object.values(row)[0]).toBe(BUSY_TIMEOUT_MS);
+  } finally {
+    db.close();
+  }
 });

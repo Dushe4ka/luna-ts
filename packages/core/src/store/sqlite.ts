@@ -35,19 +35,28 @@ export function isBusy(err: unknown): boolean {
   );
 }
 
+/** Самая длинная пауза между попытками, мс: синхронный сон держит цикл событий. */
+const MAX_PAUSE_MS = 50;
+
 /**
  * Открыть базу `path` с `busy_timeout`, режимом журнала, схемой и миграцией; на SQLITE_BUSY
- * соединение закрывается и всё повторяется (пауза 5 → 200 мс) до `timeoutMs`. Другие ошибки
+ * соединение закрывается и всё повторяется (пауза 5 → 50 мс) до `timeoutMs`. Другие ошибки
  * пробрасываются сразу.
+ *
+ * Срок общий: `busy_timeout` каждой попытки — не больше оставшегося времени, а открытая база
+ * получает полный {@link BUSY_TIMEOUT_MS}. API синхронное (его зовут конструкторы `EventLog` и
+ * `ProjectIndex`), поэтому пауза — `Bun.sleepSync`, но короткая: ожидание блокировки внутри
+ * SQLite и так синхронно, а сервер открывает свою базу один раз, до того как слушает порт.
  */
 export function openSqlite(path: string, opts: OpenSqliteOptions = {}): Database {
   const deadline = Date.now() + (opts.timeoutMs ?? BUSY_TIMEOUT_MS);
   let pause = 5;
   for (;;) {
+    const remaining = Math.max(1, deadline - Date.now());
     const db = new Database(path, { create: true });
     try {
       // busy_timeout — первым: всё, что ниже, ждёт обычную блокировку, а не падает
-      db.run(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+      db.run(`PRAGMA busy_timeout=${Math.min(BUSY_TIMEOUT_MS, remaining)}`);
       if (opts.wal) {
         db.run("PRAGMA journal_mode=WAL");
         db.run("PRAGMA synchronous=NORMAL");
@@ -67,12 +76,14 @@ export function openSqlite(path: string, opts: OpenSqliteOptions = {}): Database
         }
       }
       opts.after?.(db);
+      db.run(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
       return db;
     } catch (err) {
       db.close();
-      if (!isBusy(err) || Date.now() >= deadline) throw err;
-      Bun.sleepSync(pause);
-      pause = Math.min(pause * 2, 200);
+      const left = deadline - Date.now();
+      if (!isBusy(err) || left <= 0) throw err;
+      Bun.sleepSync(Math.min(pause, left));
+      pause = Math.min(pause * 2, MAX_PAUSE_MS);
     }
   }
 }
