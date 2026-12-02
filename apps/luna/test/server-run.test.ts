@@ -2,11 +2,12 @@
  * Жизненный цикл сервера (порт `PY/tests/test_server_run.py`): переиспользование или запуск,
  * отпечаток кода, проверка «наш ли это сервер» перед kill, `stopServer`, `luna serve`.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { closeSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import {
+  AgentManager,
   DETACHED_SPAWN,
   type DetachedOptions,
   killTree,
@@ -448,6 +449,31 @@ describe("luna serve", () => {
       MY_LOCAL_API_KEY: keyFingerprint("sk-secret-local"),
     });
     expect(keyFingerprint("sk-secret-deepseek")).toMatch(/^[0-9a-f]{8}$/);
+  });
+});
+
+describe("luna serve shutdown", () => {
+  test("stops accepting connections, then shuts the app down, then force-closes", async () => {
+    const order: string[] = [];
+    const spy = spyOn(AgentManager.prototype, "shutdown").mockImplementation(async () => {
+      order.push("shutdown");
+    });
+    try {
+      await runServe(["--port", "4321"], {
+        env,
+        err: quiet,
+        listen: () => ({
+          port: 4321,
+          stop: async (force?: boolean) => {
+            order.push(force ? "force-close" : "stop-accepting");
+          },
+        }),
+        wait: async () => {},
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(order).toEqual(["stop-accepting", "shutdown", "force-close"]);
   });
 });
 

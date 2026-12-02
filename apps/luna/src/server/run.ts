@@ -419,7 +419,11 @@ export async function stopServer(opts: StopServerOptions): Promise<boolean> {
 /** Слушающий HTTP-сервер (`Bun.serve`). */
 export interface Listening {
   readonly port: number | undefined;
-  stop(): Promise<void>;
+  /**
+   * `force` — закрыть и открытые соединения; без него — только перестать принимать новые
+   * (промис тогда ждёт конца открытых, его не ждут).
+   */
+  stop(force?: boolean): Promise<void>;
 }
 
 export interface ServeDeps {
@@ -444,7 +448,7 @@ function defaultListen(
   opts: { hostname: string; port: number },
 ): Listening {
   const server = Bun.serve({ ...opts, fetch, idleTimeout: IDLE_TIMEOUT_S });
-  return { port: server.port, stop: () => server.stop(true) };
+  return { port: server.port, stop: (force) => server.stop(force === true) };
 }
 
 function untilSignal(): Promise<void> {
@@ -535,10 +539,13 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     );
     await (deps.wait ?? untilSignal)();
   } finally {
+    // сначала — ни одного нового соединения (и хода), затем отмена запусков и закрытие
+    // runtime'ов, затем закрыть оставшиеся соединения (потоки SSE)
+    server.stop(false).catch(() => {});
     try {
       await shutdown(app);
     } finally {
-      await server.stop();
+      await server.stop(true);
     }
   }
   return 0;
