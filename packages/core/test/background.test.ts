@@ -458,3 +458,16 @@ describe("AgentManager", () => {
     expect(session.busy).toBe(false);
   });
 });
+
+test("unsubscribing the last listener forgets the session's key", () => {
+  const manager = new AgentManager();
+  const listeners = (manager as unknown as { listeners: Map<string, unknown[]> }).listeners;
+  const one = manager.subscribe("s1", () => {});
+  const two = manager.subscribe("s1", () => {});
+  one();
+  expect(listeners.has("s1")).toBe(true);
+  two();
+  two(); // повторная отписка безопасна
+  expect(listeners.has("s1")).toBe(false);
+  expect(manager.hasListeners("s1")).toBe(false);
+});

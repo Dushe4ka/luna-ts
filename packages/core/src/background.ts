@@ -553,9 +553,12 @@ export class AgentManager {
     }
     listeners.push(fn);
     return () => {
-      const current = this.listeners.get(sessionId) ?? [];
+      const current = this.listeners.get(sessionId);
+      if (current === undefined) return;
       const k = current.indexOf(fn);
       if (k >= 0) current.splice(k, 1);
+      // пустой список не копится: ключ каждой сессии, за которой когда-то следили
+      if (current.length === 0) this.listeners.delete(sessionId);
     };
   }
 
