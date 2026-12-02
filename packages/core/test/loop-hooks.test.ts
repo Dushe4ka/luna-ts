@@ -60,7 +60,8 @@ beforeEach(() => {
   sid = log.create(ws.root);
   session = Session.open(log, sid);
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+// Windows: убитый процесс ещё недолго держит рабочую папку
+afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
 /** Агент для теста; `undo` — журнал /undo сессии теста (`session.undoJournal`). */
 function agent(

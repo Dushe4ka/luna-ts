@@ -67,7 +67,8 @@ beforeEach(() => {
   session = Session.open(log, sid);
 });
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  // Windows: убитый процесс (sleep в Git Bash) ещё недолго держит рабочую папку
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   rmSync(stateDir, { recursive: true, force: true });
 });
 
