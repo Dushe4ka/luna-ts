@@ -217,7 +217,10 @@ The turn runs in the server, not in the request: the stream only
 *follows* it. A client that disconnects merely unsubscribes — the turn
 finishes, is logged, and can be replayed with `GET /sessions/{id}/events`.
 Each event of the run carries an extra `"index"` (see `/events`), so a
-dropped client can resume from the last one it saw. Out-of-turn events of
+dropped client can resume from the last one it saw. A client that stops
+reading is not buffered forever: once its stream has a large backlog
+(TS server: 50 000 events or 64 MiB) the server ends that stream without a
+final event, and the client re-attaches with `/events?after=`. Out-of-turn events of
 the session (`background_done` of a `task(background=true)`, an
 `approval_needed` asked by a background subagent) are interleaved as they
 happen and carry no `index`. A second message while a turn runs is `409

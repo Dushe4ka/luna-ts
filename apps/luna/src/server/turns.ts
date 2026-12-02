@@ -52,6 +52,10 @@ export const LUNA_NOTICE = "luna_notice";
 /** Интервал keep-alive комментариев SSE, как у `sse_starlette` (15 с). */
 export const PING_SECONDS = 15;
 
+/** Очередь потока, который не читает (клиент завис): с запасом на длинный ход. */
+export const FOLLOWER_MAX_EVENTS = 50_000;
+export const FOLLOWER_MAX_BYTES = 64 * 1024 * 1024;
+
 type NoticeLevel = "dim" | "info" | "ok" | "warn" | "error";
 
 /**
@@ -68,6 +72,13 @@ export interface TurnDeps {
   deliverNotices: (emit: (level: NoticeLevel, text: string) => void) => void | Promise<void>;
   /** Интервал keep-alive комментариев SSE, мс. */
   pingMs: number;
+  /**
+   * Сколько событий может ждать в очереди одного потока, который не успевает читать; больше —
+   * поток закрывается (клиент переподключается через `/events?after=`).
+   */
+  followerMaxEvents: number;
+  /** То же в байтах событий на проводе (JSON). */
+  followerMaxBytes: number;
 }
 
 export const defaultTurnDeps = (): TurnDeps => ({
@@ -75,6 +86,8 @@ export const defaultTurnDeps = (): TurnDeps => ({
   beforeTurn,
   deliverNotices: () => {},
   pingMs: PING_SECONDS * 1000,
+  followerMaxEvents: FOLLOWER_MAX_EVENTS,
+  followerMaxBytes: FOLLOWER_MAX_BYTES,
 });
 
 /** Python `type(exc).__name__`. */
@@ -253,6 +266,8 @@ export function closingEvent(info: RunInfo, events: readonly TurnEvent[]): TurnE
 interface Item {
   run: boolean;
   event: TurnEvent;
+  /** Размер события на проводе (для предела очереди). */
+  size: number;
 }
 
 /**
@@ -268,6 +283,8 @@ export class Follower {
   private ended = false;
   /** Запуск, за которым следит поток (`null` — ещё не начат или не известен). */
   private run: RunInfo | null = null;
+  /** Байт событий в очереди. */
+  private queued = 0;
 
   constructor(
     private readonly state: ServerState,
@@ -282,24 +299,39 @@ export class Follower {
     this.unsubscribe.push(state.manager.subscribe(sessionId, (event) => this.runEvent(event)));
   }
 
-  private push(item: Item): void {
+  private push(run: boolean, event: TurnEvent): void {
     if (this.closed) return;
     const waiter = this.waiter;
     if (waiter !== null) {
       this.waiter = null;
-      waiter(item);
-    } else this.items.push(item);
+      waiter({ run, event, size: 0 });
+      return;
+    }
+    const size = JSON.stringify(event).length;
+    const deps = this.state.turnDeps;
+    if (
+      this.items.length + 1 > deps.followerMaxEvents ||
+      this.queued + size > deps.followerMaxBytes
+    ) {
+      // клиент не читает: поток закрывается, а не копит память сервера; ход идёт дальше,
+      // клиент повторит пропущенное через `/events?after=`
+      console.error(`a stream of ${this.sessionId} fell behind; closing it`);
+      this.close();
+      return;
+    }
+    this.queued += size;
+    this.items.push({ run, event, size });
   }
 
   /** Событие запуска сессии. */
   runEvent(event: TurnEvent): void {
-    this.push({ run: true, event });
+    this.push(true, event);
   }
 
   /** Получать и события сессии вне хода. */
   attach(runtime: SessionRuntime): void {
     if (this.closed) return;
-    this.unsubscribe.push(runtime.listen((event) => this.push({ run: false, event })));
+    this.unsubscribe.push(runtime.listen((event) => this.push(false, event)));
   }
 
   /**
@@ -309,7 +341,11 @@ export class Follower {
   follow(info: RunInfo): void {
     this.run = info;
     for (let k = this.items.length - 1; k >= 0; k--) {
-      if ((this.items[k] as Item).run) this.items.splice(k, 1);
+      const item = this.items[k] as Item;
+      if (item.run) {
+        this.queued -= item.size;
+        this.items.splice(k, 1);
+      }
     }
   }
 
@@ -328,7 +364,10 @@ export class Follower {
   /** Следующий элемент; `null` — поток кончился. */
   next(): Promise<Item | null> {
     const item = this.items.shift();
-    if (item !== undefined) return Promise.resolve(item);
+    if (item !== undefined) {
+      this.queued -= item.size;
+      return Promise.resolve(item);
+    }
     if (this.closed || this.ended) return Promise.resolve(null);
     return new Promise((resolve) => {
       this.waiter = resolve;
@@ -345,6 +384,7 @@ export class Follower {
     }
     this.closed = true;
     this.items.length = 0;
+    this.queued = 0;
     const waiter = this.waiter;
     this.waiter = null;
     waiter?.(null);

@@ -1,10 +1,11 @@
 /** Поток хода на сервере (порт `PY/tests/test_server_turn_flow.py`). */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Agent, FakeProvider, type Session } from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
 import { createApp } from "../src/server/app.ts";
+import { Follower } from "../src/server/turns.ts";
 import { beforeTurn, prepareTurn } from "../src/turn/engine.ts";
 import {
   cleanup,
@@ -372,5 +373,33 @@ describe("a broken project config fails closed", () => {
     const { app } = start();
     const runtime = await app.state.runtimes.get("t1", project);
     expect(runtime.pipelineConfig()).toBeNull();
+  });
+});
+
+describe("a follower that does not read is bounded", () => {
+  let mute: ReturnType<typeof spyOn>;
+  beforeEach(() => {
+    mute = spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => mute.mockRestore());
+
+  test("overflowing the per-follower queue closes that follower only", async () => {
+    const { app } = start({ turnDeps: { followerMaxEvents: 3 } });
+    const slow = new Follower(app.state, "t1");
+    const other = new Follower(app.state, "t1");
+    for (let k = 0; k < 4; k++) slow.runEvent({ event: "text_delta", text: `x${k}` });
+    other.runEvent({ event: "text_delta", text: "x0" });
+    expect(await slow.next()).toBeNull(); // переполнение: поток кончается, клиент переподключится
+    expect(app.state.followers.get("t1")?.has(slow)).toBe(false);
+    expect((await other.next())?.event).toEqual({ event: "text_delta", text: "x0" });
+    other.close();
+  });
+
+  test("the byte cap counts the event's wire size", async () => {
+    const { app } = start({ turnDeps: { followerMaxBytes: 100 } });
+    const slow = new Follower(app.state, "t1");
+    slow.runEvent({ event: "text_delta", text: "a".repeat(60) });
+    slow.runEvent({ event: "text_delta", text: "b".repeat(60) });
+    expect(await slow.next()).toBeNull();
   });
 });
