@@ -86,18 +86,28 @@ export type SkillRunner = (argv: readonly string[], opts: RunOptions) => Promise
  * ошибка, а не тихо прочитанная строка.
  */
 export function parseFrontmatter(text: string): { meta: Record<string, unknown>; body: string } {
-  if (!text.startsWith("---")) return { meta: {}, body: text };
-  const cut = text.indexOf("\n---");
-  if (cut < 0) return { meta: {}, body: text };
-  const rest = text.slice(cut + 4);
+  const split = splitFrontmatter(text);
+  if (split === null) return { meta: {}, body: text };
   let meta: unknown;
   try {
-    meta = pyYamlLoad(text.slice(3, cut));
+    meta = pyYamlLoad(split.block);
   } catch {
     return { meta: {}, body: text };
   }
+  return { meta: isDict(meta) ? meta : {}, body: split.body };
+}
+
+/**
+ * Границы frontmatter без разбора YAML: `block` — текст между `---` и `\n---`, `body` — всё
+ * после строки закрывающего `---`. Нет закрытого блока — `null`.
+ */
+export function splitFrontmatter(text: string): { block: string; body: string } | null {
+  if (!text.startsWith("---")) return null;
+  const cut = text.indexOf("\n---");
+  if (cut < 0) return null;
+  const rest = text.slice(cut + 4);
   const nl = rest.indexOf("\n");
-  return { meta: isDict(meta) ? meta : {}, body: nl >= 0 ? rest.slice(nl + 1) : "" };
+  return { block: text.slice(3, cut), body: nl >= 0 ? rest.slice(nl + 1) : "" };
 }
 
 const isDict = (value: unknown): value is Record<string, unknown> =>

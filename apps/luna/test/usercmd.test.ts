@@ -128,9 +128,24 @@ describe("loading", () => {
     expect([...cmds.keys()].sort()).toEqual(["a.b", "q"]);
   });
 
-  test("a non-string description is empty", () => {
-    writeFileSync(join(projectDir(), "n.md"), "---\ndescription: [1, 2]\n---\nx");
-    expect(load().get("n")?.description).toBe("");
+  test("a non-string description is its source text, as Python's line parser read it", () => {
+    const d = projectDir();
+    writeFileSync(join(d, "n.md"), "---\ndescription: 42\n---\nx");
+    writeFileSync(join(d, "y.md"), "---\ndescription: yes\n---\nx");
+    writeFileSync(join(d, "f.md"), "---\ndescription: 1.50\n---\nx");
+    writeFileSync(join(d, "e.md"), "---\ndescription:\n---\nx");
+    const cmds = load();
+    expect(cmds.get("n")?.description).toBe("42");
+    expect(cmds.get("y")?.description).toBe("yes");
+    expect(cmds.get("f")?.description).toBe("1.50");
+    expect(cmds.get("e")?.description).toBe("");
+  });
+
+  test("a closed block with invalid YAML is still stripped from the body", () => {
+    writeFileSync(join(projectDir(), "bad.md"), "---\ndescription: [oops\n---\nbody here\n");
+    const cmd = load().get("bad");
+    expect(cmd?.description).toBe("");
+    expect(cmd?.body).toBe("body here\n");
   });
 
   test("an oversized file is skipped (bounded read)", () => {
@@ -192,6 +207,20 @@ describe("expansion is a security boundary", () => {
     );
     const out = await expandUserCommand(cmd(`!\`${loud}\``), "", project);
     expect(out).toBe("y".repeat(SHELL_CAP));
+  });
+
+  test("an argument the environment cannot hold (NUL) gives empty shell output, no error", async () => {
+    const out = await expandUserCommand(
+      cmd('a[!`echo "$ARGUMENTS"`]b $ARGUMENTS'),
+      "x\0y",
+      project,
+    );
+    expect(out).toBe("a[]b x\0y");
+  });
+
+  test("a shell that cannot start gives empty output", async () => {
+    const out = await expandUserCommand(cmd("a[!`echo hi`]b"), "", join(project, "missing"));
+    expect(out).toBe("a[]b");
   });
 
   test("the shell runs in the project folder", async () => {

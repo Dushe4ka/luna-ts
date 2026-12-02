@@ -324,6 +324,25 @@ describe("command routes", () => {
     });
   });
 
+  test("a session id used with another folder is workdir_mismatch, not run", async () => {
+    let ran = 0;
+    testCommand("/t-count", "read", () => {
+      ran += 1;
+      return commandResult();
+    });
+    const { s } = start();
+    expect((await cmd(s, "/t-count")).status).toBe(200);
+    const other = join(tmp, "другой");
+    mkdirSync(other);
+    const resp = await s.fetch("/sessions/t1/command", {
+      method: "POST",
+      json: { workdir: other, line: "/t-count" },
+    });
+    expect(resp.status).toBe(400);
+    expect(await resp.json()).toEqual({ error: "workdir_mismatch" });
+    expect(ran).toBe(1);
+  });
+
   test("a body without a line is a 400", async () => {
     const { s } = start();
     const resp = await s.fetch("/sessions/t1/command", {

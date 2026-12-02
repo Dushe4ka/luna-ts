@@ -326,6 +326,15 @@ answers `effects: {"session": "<new id>"}` — the client switches to it.
 `/export` writes a project file (refuses existing files without `--force`), so it has kind `"mutate"`. `/background <prompt>` has kind `"ui"`: the client sends the prompt with
 `POST /background` instead.
 
+A project command (`.luna/commands/<name>.md`, kind `"prompt"`, loaded only
+for a trusted folder) answers `prompt`: its template with `$ARGUMENTS`
+replaced by the argument as plain text, and every `` !`cmd` `` of the
+template replaced by that command's stdout (no secret variables, 30 s
+timeout, at most 4000 characters). The argument is never part of a command
+line; inside `` !`cmd` `` it is the environment variable `ARGUMENTS` — write
+`"$ARGUMENTS"` in quotes, since an unquoted value is split into words and
+glob patterns in it are expanded.
+
 ```json
 → POST /sessions/s1/command {"workdir": "/repo", "line": "/plan on"}
 ← 200 {"text": "", "notices": [{"level": "info", "text": "plan mode: on"}], "choice": null,

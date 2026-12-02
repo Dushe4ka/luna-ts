@@ -50,4 +50,5 @@ export * from "./tools/write.ts";
 export * from "./undo.ts";
 export * from "./util/channel.ts";
 export * from "./util/pathlocks.ts";
+export { pyYamlLoad } from "./util/pyyaml.ts";
 export * from "./workspace.ts";

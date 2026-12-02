@@ -8,10 +8,15 @@
  * - `$ARGUMENTS` подставляется только в текст шаблона, *после* того как `` !`cmd` `` найдены в
  *   исходном шаблоне: аргумент никогда не становится командой. Внутри `` !`cmd` `` аргумент
  *   доступен как переменная окружения `$ARGUMENTS` (оболочка раскрывает её как данные, без
- *   подстановки команд); Python вставлял его в саму командную строку;
+ *   подстановки команд); Python вставлял его в саму командную строку. В шаблоне пишите
+ *   `"$ARGUMENTS"` в кавычках: без кавычек значение проходит разбиение на слова и раскрытие
+ *   масок (`*`), хотя и не исполняется. Аргумент с NUL в окружение не передать — команда
+ *   тогда не запускается (вывод пустой);
  * - команда запускается без секретных переменных окружения (`scrubEnv`), с таймаутом и
- *   ограничением вывода;
+ *   ограничением вывода; stderr отбрасывается (Python его тоже не брал);
  * - frontmatter читается как YAML (PyYAML `safe_load`, как у скилов), а не построчно;
+ *   закрытый блок с неверным YAML всё равно снимается с тела, описание не строкой (`42`) —
+ *   его исходный текст, как у построчного разбора Python;
  * - чтение ограничено по размеру; файл проекта, ведущий ссылкой за корень проекта, пропускается.
  */
 import {
@@ -25,12 +30,13 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   comparePy,
-  parseFrontmatter,
   pySlice,
+  pyYamlLoad,
   realpathLoose,
   runCommand,
   ShellNotFound,
   scrubEnv,
+  splitFrontmatter,
   strip,
   toAbsPath,
   userConfigDir,
@@ -107,6 +113,44 @@ function readStrict(path: string): string | null {
   }
 }
 
+/**
+ * Python `_frontmatter`, построчное значение ключа: `key: value` без пробелов и кавычек по
+ * краям; повторный ключ — последний побеждает.
+ */
+function rawField(block: string, key: string): string {
+  let value = "";
+  for (const line of block.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon >= 0 && strip(line.slice(0, colon)) === key) {
+      value = strip(line.slice(colon + 1)).replace(/^["']+|["']+$/g, "");
+    }
+  }
+  return value;
+}
+
+const isDict = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Описание и тело файла команды. Frontmatter — YAML (как у скилов); закрытый блок снимается с
+ * тела, даже если YAML в нём неверный (описание тогда `""`). Описание не строкой (`42`,
+ * `yes`) — исходный текст значения, как у построчного разбора Python.
+ */
+function parseCommandFile(text: string): { description: string; body: string } {
+  const split = splitFrontmatter(text);
+  if (split === null) return { description: "", body: text };
+  let meta: unknown;
+  try {
+    meta = pyYamlLoad(split.block);
+  } catch {
+    return { description: "", body: split.body };
+  }
+  if (!isDict(meta) || !("description" in meta)) return { description: "", body: split.body };
+  const value = meta.description;
+  const description = typeof value === "string" ? value : rawField(split.block, "description");
+  return { description, body: split.body };
+}
+
 /** Python `sorted(d.glob("*.md"))`. */
 function mdFiles(dir: string): string[] {
   let names: string[];
@@ -146,10 +190,8 @@ export function loadUserCommands(workdir: string, opts: LoadOptions): Map<string
       }
       const text = readStrict(path);
       if (text === null) continue;
-      const { meta, body } = parseFrontmatter(text);
       const name = stem(file);
-      const description = typeof meta.description === "string" ? meta.description : "";
-      commands.set(name, { name, description, body });
+      commands.set(name, { name, ...parseCommandFile(text) });
     }
   }
   return commands;
@@ -167,6 +209,8 @@ async function runShell(
   workdir: string,
   timeoutMs: number,
 ): Promise<string> {
+  // переменную окружения с NUL не передать: команда не запускается (Python — без 500)
+  if (arg.includes("\0")) return "";
   let result: Awaited<ReturnType<typeof runCommand>>;
   try {
     result = await runCommand(command, {
@@ -174,7 +218,7 @@ async function runShell(
       timeoutMs,
       // аргумент — данные в окружении, а не текст командной строки
       env: { ...scrubEnv(process.env), ARGUMENTS: arg },
-      stderr: "separate",
+      stderr: "discard",
       maxOutput: SHELL_MAX_OUTPUT,
     });
   } catch (err) {
@@ -182,7 +226,7 @@ async function runShell(
     throw err;
   }
   // Python: `TimeoutExpired` и ошибка запуска — пустая строка; stderr не нужен
-  if (result.timedOut) return "";
+  if (result.timedOut || result.startFailed) return "";
   return pySlice(strip(result.output.replace(/\r\n?/g, "\n")), 0, SHELL_CAP);
 }
 
