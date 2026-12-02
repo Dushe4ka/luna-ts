@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectIndex, toAbsPath } from "@luna/core";
 import { makeTrustCheck, type TrustCheck } from "../src/server/trust.ts";
@@ -45,7 +45,7 @@ const trust = (path: string) => {
   }
 };
 
-// `/command` и `/commands` в 4a — заглушки (команды — фаза 4b), но доверие проверяют уже сейчас.
+// Каждый маршрут с `workdir`, включая slash-команды (`/command`, `/commands`).
 const ROUTES = [
   ["GET", "/sessions", "params"],
   ["POST", "/sessions", "json"],
@@ -93,6 +93,27 @@ describe("server trust", () => {
     expect(events).toEqual([]);
     expect(app.state.runtimes.all()).toEqual([]);
     expect(app.state.log.info("t1")).toBeNull();
+  });
+
+  test("an untrusted folder's user command never runs its shell", async () => {
+    const commands = join(project, ".luna", "commands");
+    mkdirSync(commands, { recursive: true });
+    writeFileSync(join(commands, "p.md"), "!`touch pwned`");
+    const { app, s } = start();
+    const run = await s.fetch("/sessions/t1/command", {
+      method: "POST",
+      json: { workdir: project, line: "/p" },
+    });
+    const list = await s.fetch(`/commands?workdir=${encodeURIComponent(project)}`);
+    expect([run.status, list.status]).toEqual([403, 403]);
+    expect(existsSync(join(project, "pwned"))).toBe(false);
+    expect(app.state.runtimes.all()).toEqual([]);
+    // после доверия команда видна и выполняется
+    trust(project);
+    const listed = (await (
+      await s.fetch(`/commands?workdir=${encodeURIComponent(project)}`)
+    ).json()) as { commands: Array<{ name: string }> };
+    expect(listed.commands.some((c) => c.name === "/p")).toBe(true);
   });
 
   test("a missing workdir is a 400", async () => {
