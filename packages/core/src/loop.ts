@@ -263,6 +263,11 @@ export class Agent implements CompactionHost {
     return this.opts.roles;
   }
 
+  /** Компактор истории (`/compact`); нет — ручная компакция недоступна. */
+  get compactor(): Compactor | undefined {
+    return this.opts.compactor;
+  }
+
   /** Системный промпт для запроса в сессии `session` (Python `Agent.system_prompt`). */
   systemPrompt(session: Session): string {
     const { system } = this.opts;

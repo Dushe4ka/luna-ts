@@ -152,8 +152,16 @@ describe("reference client (PY test_the_reference_client_speaks_to_the_real_serv
     expect((await client.runCommand(sid, "/nope", project)).notices).toEqual([
       { level: "error", text: "неизвестная команда /nope — /help" },
     ]);
+    // PY test_server_background reference client: `/plan on` and /plan in the list
+    expect((await client.runCommand(sid, "/plan on", project)).effects).toEqual({ plan: true });
+    expect((await client.state(sid, project)).plan).toBe(true);
     const listed = await client.commands(project);
     expect(listed).toContainEqual({ name: "/hello", help: "greet", kind: "prompt" });
+    expect(listed).toContainEqual({
+      name: "/plan",
+      help: "toggle plan mode (blocks writes/execute)",
+      kind: "mutate",
+    });
     expect(listed.some((c) => c.name === "/help")).toBe(true);
     const agents = (await client.agents()).runs as Array<Record<string, unknown>>;
     expect(agents[0]?.session_id).toBe(sid);

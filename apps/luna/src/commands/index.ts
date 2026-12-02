@@ -3,6 +3,7 @@
  * Импорт модуля регистрирует встроенные команды.
  */
 import { registerUi } from "./registry.ts";
+import "./session.ts";
 
 // Команды клиента (Python `register_ui` в `builtin.py`): в справке и автодополнении, сервер
 // их не выполняет (`400 client_command`).

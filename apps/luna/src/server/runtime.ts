@@ -285,6 +285,25 @@ export class SessionRuntime {
     return this.switchTo(provider, model);
   }
 
+  /**
+   * Ветка сессии (`/fork`): копия истории в новой сессии. Как Python `Session.fork`, ветка
+   * сессии с журналом /undo получает свой журнал (каталог состояния — этого сервера); не
+   * открылся — ветка без журнала, как сессия, чей журнал выключен.
+   */
+  async fork(): Promise<Session> {
+    const child = this.session.fork();
+    if (this.session.undoJournal === null) return child;
+    let undo: UndoJournal | null = null;
+    try {
+      undo = await UndoJournal.open(this.session.workdir, child.id, {
+        stateDir: userStateDir(this.env),
+      });
+    } catch {
+      undo = null; // fail closed: без журнала (отмена тогда перематывает только разговор)
+    }
+    return Session.open(this.session.log, child.id, { undo });
+  }
+
   /** Включить или выключить режим плана (политика читает его на каждом вызове). */
   setPlan(on: boolean): void {
     this.state.plan = on;

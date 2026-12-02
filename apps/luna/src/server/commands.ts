@@ -5,7 +5,7 @@
  * Каждая команда — обработчик общего реестра (`../commands`), выполняемый над
  * {@link ServerEnv}.
  */
-import type { Agent, AgentManager } from "@luna/core";
+import type { Agent, AgentManager, Session } from "@luna/core";
 import { strip } from "@luna/core";
 import type { Hono } from "hono";
 import type { AgentBundle } from "../agent.ts";
@@ -83,6 +83,10 @@ export class ServerEnv implements CommandEnv {
 
   liveTasks(): boolean {
     return this.rt.hasLiveTasks;
+  }
+
+  fork(): Promise<Session> {
+    return this.rt.fork();
   }
 
   private async afterRebuild(): Promise<void> {

@@ -1,11 +1,10 @@
 /**
  * `POST /sessions/{id}/command` и `GET /commands` (порт `PY/tests/test_server_commands.py`).
- * Встроенных команд сессии ещё нет (задачи 2 и 3), поэтому маршруты проверяются тестовыми
- * командами реестра с теми же видами (`read` / `mutate` / `ui`); тесты, которым нужны сами
- * встроенные команды, переносятся в задачи 2 и 3.
+ * Маршруты проверяются тестовыми командами реестра с теми же видами (`read` / `mutate` /
+ * `ui`); встроенные команды сессии — в конце файла, `/model` и `/provider` — задача 3.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, type ModelRequest, type Provider } from "@luna/core";
 import {
@@ -15,6 +14,7 @@ import {
   REGISTRY,
   register,
 } from "../src/commands/index.ts";
+import { initPrompt } from "../src/extensions/initgen.ts";
 import type { LunaApp } from "../src/server/app.ts";
 import {
   cleanup,
@@ -23,6 +23,7 @@ import {
   makeApp,
   makeEnv,
   type Served,
+  send,
   serve,
 } from "./support/server.ts";
 
@@ -351,5 +352,233 @@ describe("command routes", () => {
     });
     expect(resp.status).toBe(400);
     expect(await resp.json()).toEqual({ error: "bad_request" });
+  });
+});
+
+const json = async (resp: Promise<Response> | Response) =>
+  (await (await resp).json()) as Record<string, unknown>;
+const yolo = () => writeFileSync(join(project, ".luna.toml"), "[agent]\nyolo = true\n");
+const writeA = () => FakeProvider.call("write_file", { file_path: "a.txt", content: "x" });
+
+describe("built-in session commands over HTTP (test_server_commands.py, task 2)", () => {
+  test("test_plan_command_changes_only_that_session (the real /plan)", async () => {
+    const { s } = start();
+    expect((await json(cmd(s, "/plan"))).notices).toEqual([
+      { level: "info", text: "plan mode: on" },
+    ]);
+    expect((await json(cmd(s, "/plan on"))).effects).toEqual({ plan: true });
+    const state = async (sid: string) =>
+      json(s.fetch(`/sessions/${sid}/state?workdir=${encodeURIComponent(project)}`));
+    expect((await state("t1")).plan).toBe(true);
+    expect((await state("t2")).plan).toBe(false);
+  });
+
+  test("test_confirm_round_trip_for_undo", async () => {
+    yolo();
+    const { s } = start({ default: [writeA(), FakeProvider.text("done")] });
+    const nothing = await json(cmd(s, "/undo"));
+    await send(s, "t1", project, "write");
+    expect(existsSync(join(project, "a.txt"))).toBe(true);
+    const asked = await json(cmd(s, "/undo"));
+    const confirm = asked.confirm as Record<string, string>;
+    const second = await json(cmd(s, confirm.resubmit as string));
+    const history = await json(
+      s.fetch(`/sessions/t1/messages?workdir=${encodeURIComponent(project)}`),
+    );
+    expect(nothing.notices).toEqual([{ level: "dim", text: "nothing to undo" }]);
+    expect(confirm.question).toBe("undo the last turn «write» (files + conversation)?");
+    expect((second.notices as Array<Record<string, unknown>>)[0]?.level).toBe("info");
+    expect(second.effects).toEqual({ undo_depth: 0 });
+    expect(existsSync(join(project, "a.txt"))).toBe(false);
+    expect(history.messages).toEqual([]);
+    // /redo возвращает и файл, и разговор
+    const redo = await json(cmd(s, "/redo"));
+    expect((redo.notices as Array<Record<string, unknown>>)[0]?.level).toBe("info");
+    expect(readFileSync(join(project, "a.txt"), "utf8")).toBe("x");
+  });
+
+  test("test_init_command_does_not_arm_a_reload_by_itself", async () => {
+    const { app, s } = start();
+    const result = await json(cmd(s, "/init"));
+    const runtime = await app.state.runtimes.get("t1", project);
+    expect(result.prompt).toBe(initPrompt(runtime.workdir));
+    expect(result.effects).toEqual({ reload_after_turn: true });
+    expect(runtime.reloadAfterTurn).toBe(false);
+  });
+
+  test("test_diff_and_compact_act_on_the_core_session", async () => {
+    const { s } = start({ default: [FakeProvider.text("ok")] });
+    const diff = await json(cmd(s, "/diff"));
+    await send(s, "t1", project, "hi");
+    const compact = await json(cmd(s, "/compact"));
+    expect(diff.notices).toEqual([{ level: "dim", text: "no changes this session" }]);
+    expect(["dim", "info"]).toContain(
+      (compact.notices as Array<Record<string, unknown>>)[0]?.level as string,
+    );
+  });
+
+  test("/diff shows the session's file changes as a diff block", async () => {
+    yolo();
+    const { s } = start({ default: [writeA(), FakeProvider.text("done")] });
+    await send(s, "t1", project, "write");
+    const diff = await json(cmd(s, "/diff"));
+    expect(String(diff.text).startsWith("```diff\n")).toBe(true);
+    expect(String(diff.text)).toContain("+x");
+  });
+
+  test("test_new_core_commands_over_http", async () => {
+    const { s } = start({ default: [FakeProvider.text("ok"), FakeProvider.text("side answer")] });
+    await send(s, "t1", project, "hello");
+    const tools = await json(cmd(s, "/tools"));
+    const btw = await json(cmd(s, "/btw and?"));
+    const asked = await json(cmd(s, "/rewind"));
+    const done = await json(cmd(s, "/rewind 1 --yes"));
+    const history = await json(
+      s.fetch(`/sessions/t1/messages?workdir=${encodeURIComponent(project)}`),
+    );
+    const fork = await json(cmd(s, "/fork"));
+    expect(String(tools.text)).toContain("write_todos");
+    expect(btw.text).toBe("side answer");
+    expect((asked.confirm as Record<string, unknown>).resubmit).toBe("/rewind 1 --yes");
+    expect(done.effects).toEqual({ undo_depth: 0 });
+    expect(history.messages).toEqual([]);
+    expect((fork.effects as Record<string, unknown>).session).not.toBe("t1");
+  });
+
+  test("test_read_command_does_not_save_state (/context)", async () => {
+    const { app, s } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    let saves = 0;
+    const save = runtime.save.bind(runtime);
+    runtime.save = () => {
+      saves += 1;
+      save();
+    };
+    await cmd(s, "/context");
+    expect(saves).toBe(0);
+    // /add пишет закреплённые файлы в состояние сессии сервера
+    expect((await json(cmd(s, "/add a.py"))).effects).toEqual({ pinned: 1 });
+    expect(saves).toBe(1);
+    expect(runtime.state.pinned.paths).toEqual(["a.py"]);
+    const state = await json(s.fetch(`/sessions/t1/state?workdir=${encodeURIComponent(project)}`));
+    expect(state.pinned).toEqual(["a.py"]);
+  });
+
+  test("/plan works with a broken config; /verify reports the config error", async () => {
+    writeFileSync(join(project, ".luna.toml"), "[agent\n");
+    const { s } = start();
+    expect((await cmd(s, "/plan")).status).toBe(200);
+    const verify = await json(cmd(s, "/verify"));
+    const text = String((verify.notices as Array<Record<string, unknown>>)[0]?.text);
+    expect(text.startsWith("/verify failed: ")).toBe(true);
+  });
+
+  test("/steer mid-turn is queued for the next step (a read command)", async () => {
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const { app, s } = start({
+      default: [FakeProvider.text("done"), FakeProvider.text("again")],
+      wrap: (provider) => gated(provider, gate.promise, () => reached.resolve()),
+    });
+    const bg = await s.fetch("/sessions/t1/background", {
+      method: "POST",
+      json: { workdir: project, content: "wait" },
+    });
+    expect(bg.status).toBe(200);
+    await reached.promise;
+    try {
+      const steer = await cmd(s, "/steer check tests");
+      expect(steer.status).toBe(200);
+      expect((await steer.json()) as Record<string, unknown>).toMatchObject({
+        notices: [{ level: "dim", text: "queued — the agent reads it at the next step" }],
+      });
+    } finally {
+      gate.resolve();
+      await app.state.manager.wait("t1");
+    }
+  });
+
+  test("/fork gives the branch its own undo journal", async () => {
+    yolo();
+    const { app, s } = start({ default: [writeA(), FakeProvider.text("done")] });
+    await send(s, "t1", project, "write");
+    const runtime = await app.state.runtimes.get("t1", project);
+    expect(runtime.session.undoJournal).not.toBeNull();
+    const child = await runtime.fork();
+    expect(child.id).not.toBe("t1");
+    expect(child.undoJournal).not.toBeNull();
+    expect(child.undoJournal?.sessionId).toBe(child.id);
+    expect(child.messages().length).toBe(runtime.session.messages().length);
+    const fork = await json(cmd(s, "/fork"));
+    expect(
+      app.state.runtimes.log.info(String((fork.effects as Record<string, unknown>).session)),
+    ).not.toBeNull();
+  });
+
+  test("/export over HTTP writes inside the project and refuses ../", async () => {
+    const { s } = start({ default: [FakeProvider.text("ok")] });
+    await send(s, "t1", project, "hello");
+    const out = await json(cmd(s, "/export notes.md"));
+    expect(out.effects).toEqual({ path: "notes.md" });
+    expect(readFileSync(join(project, "notes.md"), "utf8")).toContain("## You");
+    const outside = await json(cmd(s, "/export ../escape.md"));
+    expect((outside.notices as Array<Record<string, unknown>>)[0]?.level).toBe("error");
+    expect(existsSync(join(tmp, "escape.md"))).toBe(false);
+  });
+});
+
+describe("/reload on the server (PY test_session_reload.py)", () => {
+  test("test_reload_swaps_the_bundle_and_closes_the_old_one", async () => {
+    const built: string[] = [];
+    const { app, s } = start({ built });
+    const runtime = await app.state.runtimes.get("t1", project);
+    const closed: string[] = [];
+    const track = async (tag: string) => {
+      const bundle = await runtime.bundle();
+      const close = bundle.close.bind(bundle);
+      bundle.close = async () => {
+        closed.push(tag);
+        await close();
+      };
+    };
+    await track("first");
+    const reload = await json(cmd(s, "/reload"));
+    await track("second");
+    await json(cmd(s, "/reload"));
+    await track("third");
+    expect(reload.notices).toEqual([{ level: "info", text: "reloaded — capabilities refreshed" }]);
+    expect(reload.effects).toEqual({ agent_rebuilt: true });
+    expect(built).toEqual(["t1", "t1", "t1"]);
+    expect(closed).toEqual(["first", "second"]);
+  });
+
+  test("test_reload_failure_keeps_the_old_bundle", async () => {
+    const { app, s } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    const before = await runtime.bundle();
+    let closed = false;
+    const close = before.close.bind(before);
+    before.close = async () => {
+      closed = true;
+      await close();
+    };
+    writeFileSync(join(project, ".luna.toml"), "[agent\n");
+    const res = await json(cmd(s, "/reload"));
+    const text = String((res.notices as Array<Record<string, unknown>>)[0]?.text);
+    expect(text.startsWith("/reload failed: ")).toBe(true);
+    expect(await runtime.bundle()).toBe(before);
+    expect(closed).toBe(false);
+  });
+
+  test("test_auto_reload_rereads_custom_commands (read per request)", async () => {
+    const { s } = start();
+    expect((await json(cmd(s, "/commands"))).notices).toEqual([
+      { level: "dim", text: "(no custom commands)" },
+    ]);
+    const d = join(project, ".luna", "commands");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "fresh.md"), "fresh $ARGUMENTS\n");
+    expect(String((await json(cmd(s, "/commands"))).text)).toContain("/fresh");
+    expect((await json(cmd(s, "/fresh you"))).prompt).toBe("fresh you");
   });
 });

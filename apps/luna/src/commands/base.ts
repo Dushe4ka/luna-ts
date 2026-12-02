@@ -119,6 +119,11 @@ export interface CommandEnv {
   switchProvider(provider: string): Promise<void>;
   /** Провайдер и модель вместе; при сбое возвращаются оба и бросается исключение. */
   switch(provider: string, model: string | null): Promise<void>;
+  /**
+   * Ветка сессии (`/fork`): новая сессия с копией истории и, если у этой сессии есть журнал
+   * /undo, со своим журналом (Python `Session.fork` открывает его сам; ядро TS — нет).
+   */
+  fork(): Promise<Session>;
 }
 
 /** Обработчик команды: `arg` — текст после имени (без крайних пробелов). */
