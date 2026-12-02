@@ -147,6 +147,8 @@ export class SessionRuntime {
   private readonly listeners: Array<(event: TurnEvent) => void> = [];
   private readonly pending = new Map<string, TurnEvent>();
   private readonly unsubscribe: () => void;
+  /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
+  private lastGood: LunaConfig | null = null;
 
   constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
     this.state = state;
@@ -183,16 +185,53 @@ export class SessionRuntime {
 
   /**
    * Конфиг проекта с провайдером и моделью этой сессии. Проектный конфиг читается здесь, а
-   * runtime создаётся только для доверенной папки.
+   * runtime создаётся только для доверенной папки. Неверный конфиг — {@link LunaConfigError}
+   * (fail closed, как `luna run`: сборка агента и подготовка хода отказывают, а не работают
+   * без песочницы, хуков и pipeline проекта). Отличие от Python: там неверный конфиг молча
+   * заменяется конфигом по умолчанию.
    */
   config(): LunaConfig {
-    let cfg: LunaConfig;
+    const cfg = this.withSession(
+      loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir }),
+    );
+    this.lastGood = cfg;
+    return cfg;
+  }
+
+  /**
+   * Конфиг для pipeline хода (format/diagnose/verify): свежий, а если файл сломали посреди
+   * хода — последний удачный; `null` — удачного не было (pipeline тогда не работает).
+   */
+  pipelineConfig(): LunaConfig | null {
     try {
-      cfg = loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir });
+      return this.config();
     } catch (err) {
       if (!(err instanceof LunaConfigError)) throw err;
-      cfg = defaultConfig(this.workdir);
+      return this.lastGood;
     }
+  }
+
+  /** Читался ли конфиг проекта удачно хоть раз (без чтения файла). */
+  get hadGoodConfig(): boolean {
+    return this.lastGood !== null;
+  }
+
+  /**
+   * Конфиг для показа (строка статуса): неверный проектный конфиг не ломает ответ —
+   * провайдер и модель тогда по умолчанию (или закреплённые за сессией).
+   */
+  displayConfig(): LunaConfig {
+    try {
+      return this.config();
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return this.withSession(defaultConfig(this.workdir));
+    }
+  }
+
+  /** Провайдер, модель и yolo этой сессии поверх конфига проекта. */
+  private withSession(base: LunaConfig): LunaConfig {
+    let cfg = base;
     if (this.yolo) cfg = { ...cfg, yolo: true };
     if (this.state.provider !== null) {
       return { ...cfg, provider: this.state.provider, model: this.state.model };
@@ -584,9 +623,10 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       env,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
+      // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит
       hooks: makeHooks(
-        () => runtime.state,
-        () => runtime.config(),
+        () => (runtime.hadGoodConfig ? runtime.state : null),
+        () => runtime.pipelineConfig() as LunaConfig,
       ),
     });
 }

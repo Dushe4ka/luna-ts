@@ -26,7 +26,7 @@ export function stateRoutes(app: Hono, state: ServerState): void {
     if (error !== null) return error;
     const runtime = await runtimeFor(state.runtimes, sessionId, workdir || ".");
     if (runtime instanceof Response) return runtime;
-    const cfg = runtime.config();
+    const cfg = runtime.displayConfig();
     return c.json({
       provider: cfg.provider,
       model: cfg.model,

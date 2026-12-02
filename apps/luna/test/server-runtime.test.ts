@@ -11,6 +11,7 @@ import {
 } from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
 import type { AgentBundle } from "../src/agent.ts";
+import { LunaConfigError } from "../src/config/credentials.ts";
 import {
   makeSessionBuild,
   RuntimeRegistry,
@@ -323,10 +324,13 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     }
   });
 
-  test("a project config that cannot be read falls back to defaults", async () => {
+  // Отличие от Python (там — конфиг по умолчанию): неверный конфиг — ошибка, fail closed;
+  // для строки статуса — конфиг по умолчанию
+  test("a project config that cannot be read fails closed; display falls back to defaults", async () => {
     mkdirSync(join(wd, ".luna.toml")); // EISDIR
     const rt = await registry().get("t1", wd);
-    const cfg = rt.config();
+    expect(() => rt.config()).toThrow(LunaConfigError);
+    const cfg = rt.displayConfig();
     expect(cfg.provider).toBe("anthropic");
     expect(cfg.workdir).toBe(wd);
   });

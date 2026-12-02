@@ -322,3 +322,55 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
     expect(built).toEqual(["t1", "t1"]);
   });
 });
+
+describe("a broken project config fails closed", () => {
+  const quiet = <T>(fn: () => Promise<T>): Promise<T> => {
+    const original = console.error;
+    console.error = () => {};
+    return fn().finally(() => {
+      console.error = original;
+    });
+  };
+  const broken = () =>
+    writeFileSync(join(project, ".luna.toml"), '[sandbox]\nkind = "docker"\nimage = \n');
+
+  test("a turn with a .luna.toml that does not parse is refused, not run without it", async () => {
+    broken();
+    const built: string[] = [];
+    const { app, s } = start({ built });
+    const { events } = await quiet(() => send(s, "t1", project, "hi"));
+    expect(events).toHaveLength(1);
+    expect(events[0]?.event).toBe("error");
+    expect(String(events[0]?.message)).toStartWith("Не удалось подготовить ход: LunaConfigError: ");
+    expect(built).toEqual([]);
+    expect(app.state.runtimes.running("t1")).toBe(false);
+  });
+
+  test("a config broken after the agent was built still refuses the next turn", async () => {
+    const { s } = start();
+    expect((await send(s, "t1", project, "hi")).events.at(-1)?.event).toBe("turn_done");
+    broken();
+    const { events } = await quiet(() => send(s, "t1", project, "again"));
+    expect(events.map((e) => e.event)).toEqual(["error"]);
+  });
+
+  test("the pipeline keeps the last good config; /state still answers", async () => {
+    projectToml({ verify: "echo hi" });
+    const { app, s } = start();
+    await send(s, "t1", project, "hi");
+    const runtime = app.state.runtimes.peek("t1");
+    broken();
+    expect(() => runtime?.config()).toThrow();
+    expect(runtime?.pipelineConfig()?.verifyCommand).toBe("echo hi");
+    const state = await s.fetch(`/sessions/t1/state?workdir=${encodeURIComponent(project)}`);
+    expect(state.status).toBe(200);
+    await state.arrayBuffer();
+  });
+
+  test("no good config ever: no pipeline config", async () => {
+    broken();
+    const { app } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    expect(runtime.pipelineConfig()).toBeNull();
+  });
+});
