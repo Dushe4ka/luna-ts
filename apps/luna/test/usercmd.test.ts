@@ -144,7 +144,8 @@ describe("loading", () => {
   test("a closed block with invalid YAML is still stripped from the body", () => {
     writeFileSync(join(projectDir(), "bad.md"), "---\ndescription: [oops\n---\nbody here\n");
     const cmd = load().get("bad");
-    expect(cmd?.description).toBe("");
+    // как построчный разбор Python (`_frontmatter` даёт `[oops`)
+    expect(cmd?.description).toBe("[oops");
     expect(cmd?.body).toBe("body here\n");
   });
 

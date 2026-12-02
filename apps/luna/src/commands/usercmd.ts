@@ -143,7 +143,8 @@ function parseCommandFile(text: string): { description: string; body: string } {
   try {
     meta = pyYamlLoad(split.block);
   } catch {
-    return { description: "", body: split.body };
+    // как построчный разбор Python: невалидный YAML не мешает взять описание
+    return { description: rawField(split.block, "description"), body: split.body };
   }
   if (!isDict(meta) || !("description" in meta)) return { description: "", body: split.body };
   const value = meta.description;

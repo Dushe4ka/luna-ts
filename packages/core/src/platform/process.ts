@@ -318,7 +318,8 @@ export class CappedText {
   }
 
   push(chunk: Uint8Array): void {
-    if (this.finished !== null) throw new LunaError("CappedText: push after text()");
+    // после text() поток уже закрыт; запоздавший кусок не должен ронять процесс
+    if (this.finished !== null) return;
     this.add(this.decoder.decode(chunk, { stream: true }));
   }
 
