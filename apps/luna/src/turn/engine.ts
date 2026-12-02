@@ -15,7 +15,7 @@ import {
   renderPinned,
   Workspace,
 } from "@luna/core";
-import { assertNever, type ImageBlock } from "@luna/protocol";
+import { assertNever, type ImageBlock, type TurnEvent } from "@luna/protocol";
 import type { LunaConfig } from "../config/config.ts";
 import * as diagnose from "./diagnose.ts";
 import * as fmt from "./fmt.ts";
@@ -246,6 +246,20 @@ export function noticeLevel(text: string): NoticeLevel {
   if (text.startsWith("⚠") || text.startsWith("verify failed")) return "warn";
   if (text.startsWith("⌁") || text.includes("\n")) return "dim";
   return "info";
+}
+
+/** События, которыми ход заканчивается (одно на ход). */
+export const FINAL: ReadonlySet<string> = new Set(["turn_done", "error", "cancelled"]);
+
+/**
+ * Уведомление `info` получает уровень по своему первому символу (уведомления хуков, Python
+ * `relevel`): одна реализация для `luna run` и сервера.
+ */
+export function relevel(event: TurnEvent): TurnEvent {
+  if (event.event === "notice" && event.level === "info") {
+    return { ...event, level: noticeLevel(event.text) };
+  }
+  return event;
 }
 
 /**

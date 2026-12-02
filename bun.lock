@@ -16,9 +16,21 @@
       "version": "0.0.1",
       "dependencies": {
         "@decimalturn/toml-patch": "3.3.2",
+        "@luna/client": "workspace:*",
         "@luna/core": "workspace:*",
         "@luna/protocol": "workspace:*",
+        "hono": "4.13.19",
         "smol-toml": "1.9.1",
+      },
+    },
+    "packages/client": {
+      "name": "@luna/client",
+      "version": "0.0.0",
+      "dependencies": {
+        "@luna/protocol": "workspace:*",
+      },
+      "devDependencies": {
+        "@luna/core": "workspace:*",
       },
     },
     "packages/core": {
@@ -63,6 +75,8 @@
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.9", "", { "os": "win32", "cpu": "x64" }, "sha512-mwarNc4GEg5JknsRaJDyJDFr4kICD7snsGM8yYFOoIHimSU1ekWNbcZ44QDa6/30fUZC9077wbBpXE8fp03aug=="],
 
     "@decimalturn/toml-patch": ["@decimalturn/toml-patch@3.3.2", "", {}, "sha512-UUsjKkIJWC4JwhAK7IUMZeN4TjjtCWapAkdIuvllT3/fYcNooDQ0HtwgGDV77ew+arh/15hazN9M9/oSNV+PDg=="],
+
+    "@luna/client": ["@luna/client@workspace:packages/client"],
 
     "@luna/core": ["@luna/core@workspace:packages/core"],
 
@@ -113,6 +127,8 @@
     "@typescript/typescript-win32-x64": ["@typescript/typescript-win32-x64@7.0.2", "", { "os": "win32", "cpu": "x64" }, "sha512-0BQ3HkAHHlKLSp1qRvf3SUhGpGsDuhB/jgFw75guyqbxJqEaS0Cw/VFO8i2nHglJUzQCRtMMR/IBAKE3ETMC4g=="],
 
     "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
+
+    "hono": ["hono@4.13.19", "", {}, "sha512-KmXvQAXwcAHV+muzbIwoJ23niEB5nMoDVr9WcRkU8mvjUECm/1+7v4Jgp7P7a+H6MLFrh+vXrGonGrGS+RQfkA=="],
 
     "luna": ["luna@workspace:apps/luna"],
 

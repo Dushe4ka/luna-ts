@@ -1,8 +1,9 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { openSqlite } from "./sqlite.ts";
 
 export const EVENT_SCHEMA_VERSION = 1;
 
@@ -16,7 +17,14 @@ export type RecordType =
   | "cancelled"
   | "approval"
   | "todos"
-  | "compacted";
+  | "compacted"
+  | "rewound"
+  | "restored"
+  | "background_done"
+  /** Сервер: запуск закончился, когда за ним никто не следил (уведомление для истории). */
+  | "run_done"
+  /** Сервер: уведомление Luna (автопрофили), выданное ходу этой сессии. */
+  | "luna_notice";
 
 export interface SessionInfo {
   id: string;
@@ -26,6 +34,7 @@ export interface SessionInfo {
   updated: number;
   parentId: string | null;
   forkSeq: number | null;
+  meta: Record<string, unknown>;
 }
 
 export interface EventRecord {
@@ -54,6 +63,7 @@ interface SessionRow {
   updated: number;
   parent_id: string | null;
   fork_seq: number | null;
+  meta: string | null;
 }
 
 interface EventRow {
@@ -64,6 +74,36 @@ interface EventRow {
 }
 
 const now = () => Date.now() / 1000;
+const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+
+/** Версия схемы БД (`PRAGMA user_version`); база фаз 1-3 имела 0. */
+export const DB_SCHEMA_VERSION = 1;
+
+/** Доводит старую базу до текущей схемы, ничего не теряя (все шаги идемпотентны). */
+function migrate(db: Database): void {
+  const current = () =>
+    db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+  if (current() >= DB_SCHEMA_VERSION) return;
+  // под блокировкой записи: два процесса не должны оба делать ALTER
+  db.run("BEGIN IMMEDIATE");
+  try {
+    if (current() < DB_SCHEMA_VERSION) {
+      const columns = db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all();
+      if (!columns.some((c) => c.name === "meta")) {
+        db.run("ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
+      }
+      db.run(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
+    }
+    db.run("COMMIT");
+  } catch (err) {
+    db.run("ROLLBACK");
+    throw err;
+  }
+}
+
+function parseMeta(raw: string | null): Record<string, unknown> {
+  return JSON.parse(raw || "{}") as Record<string, unknown>;
+}
 
 /** Append-only журнал сессий в SQLite (WAL, одна транзакция IMMEDIATE на запись). */
 export class EventLog {
@@ -71,25 +111,91 @@ export class EventLog {
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path, { create: true });
-    this.db.run("PRAGMA journal_mode=WAL");
-    this.db.run("PRAGMA synchronous=NORMAL");
-    this.db.run("PRAGMA busy_timeout=30000");
-    for (const statement of DDL) this.db.run(statement);
+    // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
+    this.db = openSqlite(path, {
+      wal: true,
+      schema: (db) => {
+        for (const statement of DDL) db.run(statement);
+      },
+      after: migrate,
+    });
   }
 
   create(
     workdir: AbsPath,
-    opts: { title?: string; parentId?: string; forkSeq?: number; id?: string } = {},
+    opts: {
+      title?: string;
+      parentId?: string;
+      forkSeq?: number;
+      id?: string;
+      meta?: Record<string, unknown>;
+    } = {},
   ): string {
-    const id = opts.id ?? crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+    const id = opts.id ?? newId();
     const ts = now();
     this.db
       .query(
-        "INSERT INTO sessions(id, workdir, title, created, updated, parent_id, fork_seq, meta) VALUES (?, ?, ?, ?, ?, ?, ?, '{}')",
+        "INSERT INTO sessions(id, workdir, title, created, updated, parent_id, fork_seq, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(id, workdir, opts.title ?? "", ts, ts, opts.parentId ?? null, opts.forkSeq ?? null);
+      .run(
+        id,
+        workdir,
+        opts.title ?? "",
+        ts,
+        ts,
+        opts.parentId ?? null,
+        opts.forkSeq ?? null,
+        JSON.stringify(opts.meta ?? {}),
+      );
     return id;
+  }
+
+  /**
+   * Копия событий сессии до `atSeq` (`null` — все) в новую сессию-ветку, одной транзакцией.
+   * Рабочий каталог и заголовок по умолчанию — исходной сессии.
+   */
+  fork(
+    sessionId: string,
+    atSeq: number | null,
+    opts: { workdir?: AbsPath; title?: string } = {},
+  ): string {
+    const write = this.db.transaction(() => {
+      const src = this.db
+        .query<SessionRow, [string]>("SELECT * FROM sessions WHERE id = ?")
+        .get(sessionId);
+      if (!src) throw missing(sessionId);
+      const rows = this.db
+        .query<{ type: string; payload: string }, [string, number | null, number | null]>(
+          "SELECT type, payload FROM events WHERE session_id = ? AND (? IS NULL OR seq <= ?) ORDER BY seq",
+        )
+        .all(sessionId, atSeq, atSeq);
+      const childId = newId();
+      const ts = now();
+      this.db
+        .query(
+          "INSERT INTO sessions(id, workdir, title, created, updated, parent_id, fork_seq, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          childId,
+          opts.workdir ?? src.workdir,
+          opts.title ?? src.title,
+          ts,
+          ts,
+          sessionId,
+          atSeq,
+          JSON.stringify({ kind: "fork" }),
+        );
+      const insert = this.db.query(
+        "INSERT INTO events(session_id, seq, ts, type, payload, v) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      let seq = 0;
+      for (const row of rows) {
+        seq += 1;
+        insert.run(childId, seq, ts, row.type, row.payload, EVENT_SCHEMA_VERSION);
+      }
+      return childId;
+    });
+    return write.immediate();
   }
 
   info(id: string): SessionInfo | null {
@@ -97,23 +203,92 @@ export class EventLog {
     return row ? toInfo(row) : null;
   }
 
-  list(workdir: AbsPath): SessionInfo[] {
+  /** Сессии, недавно обновлённые первыми (все каталоги, если `workdir` не задан). */
+  list(workdir?: AbsPath, limit = 100): SessionInfo[] {
+    const where = workdir === undefined ? "" : "WHERE workdir = ? ";
+    const args: (string | number)[] = workdir === undefined ? [limit] : [workdir, limit];
     return this.db
-      .query<SessionRow, [string]>(
-        "SELECT * FROM sessions WHERE workdir = ? ORDER BY updated DESC, created DESC",
+      .query<SessionRow, (string | number)[]>(
+        `SELECT * FROM sessions ${where}ORDER BY updated DESC, created DESC LIMIT ?`,
       )
-      .all(workdir)
+      .all(...args)
       .map(toInfo);
+  }
+
+  /** Сессии с `parent_id = id` (ветки, субагенты, фоновые задачи) в порядке создания. */
+  children(id: string): SessionInfo[] {
+    return this.db
+      .query<SessionRow, [string]>("SELECT * FROM sessions WHERE parent_id = ? ORDER BY created")
+      .all(id)
+      .map(toInfo);
+  }
+
+  /** Слить `values` в метаданные сессии (атомарно); неизвестная сессия — не ошибка. */
+  setMeta(id: string, values: Record<string, unknown>): void {
+    const write = this.db.transaction(() => {
+      const row = this.db
+        .query<{ meta: string | null }, [string]>("SELECT meta FROM sessions WHERE id = ?")
+        .get(id);
+      if (!row) return;
+      const meta = { ...parseMeta(row.meta), ...values };
+      this.db.query("UPDATE sessions SET meta = ? WHERE id = ?").run(JSON.stringify(meta), id);
+    });
+    write.immediate();
+  }
+
+  /**
+   * Удалить сессию, её события, запуски субагентов и строки журнала сборок — атомарно.
+   * Потомки удаляются рекурсивно, кроме веток (`meta.kind == "fork"`): ветка — отдельный
+   * разговор, она остаётся и лишь теряет связь с удалённым родителем (`parent_id = NULL`).
+   * Возвращает, существовала ли сессия.
+   */
+  delete(id: string): boolean {
+    const write = this.db.transaction(() => {
+      if (!this.db.query("SELECT 1 FROM sessions WHERE id = ?").get(id)) return false;
+      const doomed = [id];
+      for (let i = 0; i < doomed.length; i++) {
+        const kids = this.db
+          .query<{ id: string; meta: string | null }, [string]>(
+            "SELECT id, meta FROM sessions WHERE parent_id = ?",
+          )
+          .all(doomed[i] as string);
+        for (const kid of kids) {
+          if (parseMeta(kid.meta).kind === "fork") {
+            this.db.query("UPDATE sessions SET parent_id = NULL WHERE id = ?").run(kid.id);
+          } else if (!doomed.includes(kid.id)) {
+            doomed.push(kid.id);
+          }
+        }
+      }
+      const journal = this.db
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subagent_runs'")
+        .get();
+      for (const sid of doomed.reverse()) {
+        this.db.query("DELETE FROM events WHERE session_id = ?").run(sid);
+        this.db.query("DELETE FROM sessions WHERE id = ?").run(sid);
+        if (journal) {
+          this.db
+            .query("DELETE FROM subagent_runs WHERE parent_session = ? OR child_session = ?")
+            .run(sid, sid);
+        }
+      }
+      return true;
+    });
+    return write.immediate();
+  }
+
+  /** Удалить сессии, не обновлявшиеся `olderThanDays` дней; возвращает сколько. */
+  prune(olderThanDays: number, workdir?: AbsPath): number {
+    const cutoff = now() - olderThanDays * 86400;
+    const old = this.list(workdir, 1_000_000_000).filter((i) => i.updated < cutoff);
+    for (const info of old) this.delete(info.id);
+    return old.length;
   }
 
   append(sessionId: string, type: RecordType, payload: Record<string, unknown>): number {
     const write = this.db.transaction(() => {
       const exists = this.db.query("SELECT 1 FROM sessions WHERE id = ?").get(sessionId);
-      if (!exists) {
-        throw new LunaError(
-          `no session ${JSON.stringify(sessionId)} (it was deleted or never existed)`,
-        );
-      }
+      if (!exists) throw missing(sessionId);
       const row = this.db
         .query<{ next: number }, [string]>(
           "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM events WHERE session_id = ?",
@@ -155,6 +330,10 @@ export class EventLog {
   }
 }
 
+function missing(sessionId: string): LunaError {
+  return new LunaError(`no session ${JSON.stringify(sessionId)} (it was deleted or never existed)`);
+}
+
 function toInfo(row: SessionRow): SessionInfo {
   return {
     id: row.id,
@@ -164,5 +343,6 @@ function toInfo(row: SessionRow): SessionInfo {
     updated: row.updated,
     parentId: row.parent_id,
     forkSeq: row.fork_seq,
+    meta: parseMeta(row.meta),
   };
 }

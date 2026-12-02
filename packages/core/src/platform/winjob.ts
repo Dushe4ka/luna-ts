@@ -19,6 +19,7 @@ function load() {
     AssignProcessToJobObject: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     TerminateJobObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
     CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
+    GetExitCodeProcess: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   });
 }
 
@@ -73,15 +74,45 @@ export class WinJobs {
   }
 }
 
+let symbols: Kernel32 | null | undefined;
+function kernel32(): Kernel32 | null {
+  if (symbols !== undefined) return symbols;
+  symbols = null;
+  if (process.platform !== "win32") return symbols;
+  try {
+    symbols = load().symbols;
+  } catch {
+    symbols = null;
+  }
+  return symbols;
+}
+
 let cached: WinJobs | null | undefined;
 export function winJobs(): WinJobs | null {
   if (cached !== undefined) return cached;
-  cached = null;
-  if (process.platform !== "win32") return cached;
-  try {
-    cached = new WinJobs(load().symbols);
-  } catch {
-    cached = null;
-  }
+  const k32 = kernel32();
+  cached = k32 ? new WinJobs(k32) : null;
   return cached;
+}
+
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const STILL_ACTIVE = 259;
+
+/**
+ * Жив ли процесс (Python `_windows_is_alive`): `OpenProcess` + `GetExitCodeProcess` ==
+ * STILL_ACTIVE; процесс, сам вышедший с кодом 259, читается живым — принято. `null` — kernel32
+ * недоступен (не Windows).
+ */
+export function winProcessAlive(pid: number): boolean | null {
+  const k32 = kernel32();
+  if (!k32) return null;
+  const handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!handle) return false;
+  try {
+    const code = new Uint32Array(1);
+    if (!k32.GetExitCodeProcess(handle, ptr(code))) return false;
+    return code[0] === STILL_ACTIVE;
+  } finally {
+    k32.CloseHandle(handle);
+  }
 }

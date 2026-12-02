@@ -4,11 +4,12 @@
  * Таблица `luna_projects` живёт в том же `luna.db`, что и журнал сессий. Fail closed:
  * недоступная база — папка не доверена, а не доверена молча.
  */
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { LunaError } from "../errors.ts";
 import { type AbsPath, realpathLoose } from "../platform/paths.ts";
+import { openSqlite } from "./sqlite.ts";
 
 const DDL =
   "CREATE TABLE IF NOT EXISTS luna_projects(" +
@@ -32,10 +33,8 @@ export class ProjectIndex {
     let openError: string | null = null;
     try {
       if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
-      db = new Database(dbPath, { create: true });
-      db.run("PRAGMA journal_mode=WAL");
-      db.run("PRAGMA busy_timeout=30000");
-      db.run(DDL);
+      // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
+      db = openSqlite(dbPath, { wal: true, schema: (d) => d.run(DDL) });
     } catch (err) {
       db?.close();
       db = null;

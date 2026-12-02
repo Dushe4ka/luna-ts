@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
+import { LunaClient, ServerError } from "@luna/client";
 import {
   cost,
   EventLog,
@@ -11,26 +12,45 @@ import {
   ProjectIndex,
   type Provider,
   rejectAll,
+  Session,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
-  userConfigDir,
   userStateDir,
   Workspace,
 } from "@luna/core";
-import { addUsage, assertNever, emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
+import {
+  type ApprovalRequest,
+  addUsage,
+  assertNever,
+  emptyUsage,
+  type TurnEvent,
+  type Usage,
+  type WireDecision,
+} from "@luna/protocol";
 import pkg from "../package.json" with { type: "json" };
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
-import { LunaConfigError } from "./config/credentials.ts";
-import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
+import { getApiKey, LunaConfigError } from "./config/credentials.ts";
+import {
+  buildProvider,
+  keyHint,
+  mergeProviders,
+  type ProviderSpec,
+  resolveApiKey,
+} from "./config/providers.ts";
+import { bypassProxyForLocal } from "./noproxy.ts";
+import { fingerprinted, keyFingerprint } from "./server/auth.ts";
+import { dbPath as appDbPath } from "./store.ts";
 import {
   beforeTurn,
+  FINAL,
   makeHooks,
-  noticeLevel,
   type PipelineState,
   prepareTurn,
+  relevel,
 } from "./turn/engine.ts";
+import { ApprovalInterrupted, promptDecision } from "./ui/approve.ts";
 
 export const VERSION: string = pkg.version;
 
@@ -43,8 +63,29 @@ export interface CliDeps {
   makeProvider?: (name: string, apiKey: string | null) => Provider;
   /** stdin и stderr — терминал; по умолчанию — у текущего процесса. */
   isTty?: boolean;
-  /** Задаёт вопрос и читает строку ответа; Ctrl+C и EOF — отказ (reject или пустая строка). */
-  ask?: (question: string) => Promise<string>;
+  /**
+   * Задаёт вопрос и читает строку ответа. Ctrl+C, EOF и отмена `signal` — отклонённый промис
+   * (для доверия — «нет», для подтверждения — отмена хода, но никогда не «да»).
+   */
+  ask?: (question: string, signal?: AbortSignal) => Promise<string>;
+  /**
+   * Адрес и токен локального сервера (тесты); по умолчанию `ensureRunning` — переиспользовать
+   * работающий сервер или запустить его. `onWarn` — предупреждение пользователю.
+   */
+  connect?: (
+    env: Record<string, string | undefined>,
+    onWarn: (text: string) => void,
+  ) => Promise<ServerAddress>;
+}
+
+/** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
+export interface ServerAddress {
+  url: string;
+  token: string;
+  keys?: Record<string, string>;
+  /** База и каталог состояния сервера (`server.json`); нет — сервер старый. */
+  dbPath?: string;
+  stateDir?: string;
 }
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
@@ -53,7 +94,8 @@ const NOT_TRUSTED_MESSAGE =
   "luna: this folder is not trusted yet; open it once with `luna` and confirm";
 const YES = new Set(["y", "yes", "д", "да"]);
 
-const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] "prompt"
+const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
+       luna serve [--port PORT] [--token TOKEN]
        luna --version`;
 
 function parseCliArgs(args: string[]) {
@@ -65,6 +107,7 @@ function parseCliArgs(args: string[]) {
       provider: { type: "string" },
       model: { type: "string" },
       yes: { type: "boolean", default: false },
+      "no-server": { type: "boolean", default: false },
     },
   });
 }
@@ -78,6 +121,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
     deps.out(`luna ${VERSION}\n`);
     return 0;
+  }
+  if (argv[0] === "serve") {
+    // тяжёлый сервер — только для `serve`: `luna --version` остаётся мгновенным
+    const { runServe } = await import("./server/run.ts");
+    return runServe(argv.slice(1), { env: deps.env, err: deps.err });
   }
   if (argv[0] !== "run") {
     deps.err(`${USAGE}\n`);
@@ -99,8 +147,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`, хуки, песочница)
   // не читаются.
-  const configDir = userConfigDir(deps.env);
-  const dbPath = deps.env.LUNA_DB ?? join(configDir, "luna.db");
+  const dbPath = appDbPath(deps.env);
   if (!(await ensureTrusted(deps, dbPath))) return 1;
   let config: LunaConfig;
   try {
@@ -142,9 +189,296 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.err(`error: ${message}\n${keyHint(config.provider)}\n`);
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
-  const { makeProvider } = deps;
   const workspace = new Workspace(deps.cwd);
   config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
+  const run: RunSpec = {
+    prompt,
+    json: values.json,
+    model,
+    config,
+    keyVar: registry[config.provider]?.envVar ?? null,
+    keySpec: registry[config.provider] ?? null,
+  };
+  if (values["no-server"]) return runInProcess(deps, run, provider, dbPath);
+  return runThroughServer(deps, run);
+}
+
+/** Разрешённый запуск `luna run`: что спросить и с какой конфигурацией. */
+interface RunSpec {
+  prompt: string;
+  json: boolean;
+  model: string;
+  /** Конфиг с моделью, папкой проекта и yolo (`--yes`). */
+  config: LunaConfig;
+  /** Переменная окружения с ключом провайдера (`null` — провайдер без ключа). */
+  keyVar: string | null;
+  /** Описание провайдера (разрешение его ключа); `null` — неизвестен. */
+  keySpec: ProviderSpec | null;
+}
+
+/**
+ * Предупреждение, если работающий сервер ходит к провайдеру с другим ключом, чем этот клиент:
+ * общий сервер живёт с окружением того, кто его запустил. Ключ с обеих сторон разрешается
+ * одинаково (`resolveApiKey`): переменная окружения, иначе `credentials.toml`. Окружение
+ * сервера известно по отпечаткам в `server.json`; файл ключей у них общий (каталог настроек —
+ * тот же, где лежит `server.json`).
+ */
+function keyWarning(run: RunSpec, env: CliDeps["env"], server: ServerAddress): string | null {
+  const { keyVar: name, keySpec: spec } = run;
+  // сервер записывает только ключи пресетов и `*_API_KEY`: другие сверить не с чем; ключ
+  // проектного провайдера — только из файла, он у них общий
+  if (name === null || spec === null || spec.project) return null;
+  if (server.keys === undefined || !fingerprinted(name)) return null;
+  const print = (key: string | null | undefined) => (key ? keyFingerprint(key) : undefined);
+  const mine = print(resolveApiKey(run.config.provider, spec, env));
+  let fromFile: string | null = null;
+  try {
+    fromFile = getApiKey(run.config.provider, env);
+  } catch {
+    // нечитаемый файл: сервер его тоже не прочтёт
+  }
+  const theirs = server.keys[name] ?? print(fromFile);
+  if (mine === theirs) return null;
+  return (
+    `warning: the running Luna server has a different ${name} than this shell; ` +
+    "stop the server so that the next luna run starts it with your environment\n"
+  );
+}
+
+/**
+ * Предупреждения, если работающий сервер пишет в другую базу `luna.db` или другой каталог
+ * состояния, чем этот клиент (`LUNA_DB`, `XDG_STATE_HOME` у них разные).
+ */
+function placeWarnings(env: CliDeps["env"], server: ServerAddress): string[] {
+  const out: string[] = [];
+  const differs = (theirs: string | undefined, mine: string) =>
+    theirs !== undefined && resolve(theirs) !== resolve(mine);
+  const checks: Array<[string, string | undefined, string]> = [
+    ["database", server.dbPath, appDbPath(env)],
+    ["state dir", server.stateDir, userStateDir(env)],
+  ];
+  for (const [what, theirs, mine] of checks) {
+    if (differs(theirs, mine)) {
+      out.push(
+        `warning: the running Luna server uses another ${what} (${theirs}) than this shell ` +
+          `(${mine}); stop the server so that the next luna run starts it with your environment\n`,
+      );
+    }
+  }
+  return out;
+}
+
+/** Терминал ли у процесса (stdin и stderr). */
+const isTty = (deps: CliDeps): boolean =>
+  deps.isTty ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
+
+/** Печать события: строка JSON в `--json`, иначе текст. */
+function emitter(deps: CliDeps, json: boolean): (raw: TurnEvent) => void {
+  return (raw) => {
+    const event = relevel(raw);
+    if (json) deps.out(`${JSON.stringify(event)}\n`);
+    else render(event, deps);
+  };
+}
+
+/** Событие запуска без `index` сервера: вывод тот же, что у хода в процессе. */
+function withoutIndex(event: TurnEvent): TurnEvent {
+  if (!("index" in event)) return event;
+  const { index: _index, ...rest } = event as TurnEvent & { index?: number };
+  return rest as TurnEvent;
+}
+
+async function defaultConnect(
+  env: Record<string, string | undefined>,
+  onWarn: (text: string) => void,
+): Promise<ServerAddress> {
+  // сервер — только для хода: `luna --version` остаётся мгновенным
+  const { ensureRunning } = await import("./server/run.ts");
+  return ensureRunning({ env, onWarn });
+}
+
+/**
+ * Ход через локальный сервер (`ensureRunning` → `LunaClient`): новая сессия, `send`, печать
+ * событий. Подтверждения: в терминале — диалог (`ui/approve.ts`), без терминала — отказ с
+ * подсказкой `--yes`; решение уходит через `decide`, ход продолжается. Первый сигнал отменяет
+ * ход через `cancel`, повторный — по умолчанию. Сервер общий для всех клиентов: при выходе он
+ * не останавливается. Журнал /undo и его уборка — в runtime сервера.
+ */
+async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
+  const { config } = run;
+  let server: ServerAddress;
+  try {
+    server = await (deps.connect ?? defaultConnect)(deps.env, (text) => deps.err(`${text}\n`));
+  } catch (err) {
+    deps.err(`luna: cannot start the local server: ${errorText(err)}\n`);
+    return 1;
+  }
+  const warning = keyWarning(run, deps.env, server);
+  if (warning !== null) deps.err(warning);
+  for (const text of placeWarnings(deps.env, server)) deps.err(text);
+  const client = new LunaClient({ baseUrl: server.url, token: server.token });
+  let sessionId: string;
+  try {
+    // провайдер и модель — как их разрешил этот клиент (флаги, его `LUNA_*`, конфиг): строка
+    // расхода и настоящий ход говорят об одной модели
+    sessionId = await client.createSession(config.workdir, {
+      provider: config.provider,
+      model: run.model,
+      yolo: config.yolo,
+    });
+  } catch (err) {
+    await client.close();
+    if (!(err instanceof ServerError)) throw err;
+    deps.err(`luna: ${err.message}\n`);
+    return 1;
+  }
+  // `asking` закрывает открытый вопрос; `reading` бросает поток, если отмена не дошла
+  const asking = new AbortController();
+  const reading = new AbortController();
+  let caught: CancelSignal = "SIGINT";
+  let signalled = false;
+  /** Отмена ушла раньше, чем запуск начался (`{cancelled: false}`): повторить на событии. */
+  let resend = false;
+  const sendCancel = () => {
+    client.cancel(sessionId).then(
+      (cancelled) => {
+        if (!cancelled) resend = true;
+      },
+      () => reading.abort(),
+    );
+  };
+  const cancelTurn = (signal: CancelSignal) => {
+    if (signalled) return;
+    signalled = true;
+    caught = signal;
+    asking.abort();
+    sendCancel();
+  };
+  const handlers = CANCEL_SIGNALS.map((signal) => {
+    const handler = () => cancelTurn(signal);
+    process.once(signal, handler);
+    return [signal, handler] as const;
+  });
+  const tty = isTty(deps);
+  const ask = deps.ask ?? askLine;
+  const answer = async (request: ApprovalRequest): Promise<WireDecision | null> => {
+    if (!tty) {
+      // без терминала — как раньше: отказ с подсказкой `--yes`, ход продолжается
+      return await rejectAll(request, asking.signal);
+    }
+    try {
+      return await promptDecision(request, {
+        ask: (question) => ask(question, asking.signal),
+        print: (text) => deps.err(text),
+        env: deps.env,
+      });
+    } catch (err) {
+      if (!(err instanceof ApprovalInterrupted)) throw err;
+      // Ctrl+C или EOF на вопросе: отвечать некому — ход отменяется
+      if (!signalled) deps.err("\n");
+      cancelTurn("SIGINT");
+      return null;
+    }
+  };
+  const emit = emitter(deps, run.json);
+  let failed = false;
+  let cancelled = false;
+  let ended = false;
+  let total = emptyUsage();
+  try {
+    if (!asking.signal.aborted) {
+      const stream = client.send(sessionId, run.prompt, {
+        workdir: config.workdir,
+        signal: reading.signal,
+      });
+      for await (const raw of stream) {
+        if (resend) {
+          // сигнал пришёл, пока ход готовился: теперь запуск идёт и отмена дойдёт
+          resend = false;
+          sendCancel();
+        }
+        const event = withoutIndex(raw);
+        if (event.event === "approval_needed") {
+          // в процессе решение принимал approver без события: вывод тот же
+          for (const request of event.value.action_requests) {
+            const decision = signalled ? null : await answer(request);
+            // ход отменён, пока спрашивали: поздний ответ не отправляется
+            if (decision === null || signalled) break;
+            try {
+              await client.decide(sessionId, request.call_id, decision);
+            } catch (err) {
+              if (!(err instanceof ServerError)) throw err;
+              deps.err(`approval not delivered: ${err.message}\n`);
+            }
+          }
+          continue;
+        }
+        if (event.event === "error") failed = true;
+        if (event.event === "cancelled") cancelled = true;
+        if (event.event === "usage_delta") total = addUsage(total, event.usage);
+        if (FINAL.has(event.event)) ended = true;
+        emit(event);
+      }
+    }
+  } catch (err) {
+    if (!(err instanceof ServerError)) throw err;
+    deps.err(`luna: ${err.message}\n`);
+    // связь оборвалась после сигнала: выход — по сигналу, как у отменённого хода
+    return signalled ? SIGNAL_EXIT[caught] : 1;
+  } finally {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+    asking.abort();
+    if (!ended) await abandon(client, sessionId);
+    await client.close();
+  }
+  if (!ended && !signalled) {
+    deps.err("luna: connection to the Luna server dropped\n");
+    return 1;
+  }
+  if (!run.json) deps.err(usageLine(run.model, total, config));
+  // сигнал — всегда код сигнала, даже если ход успел закончиться сам
+  if (cancelled || signalled) return SIGNAL_EXIT[caught];
+  return failed ? 1 : 0;
+}
+
+/** Сколько ждать best-effort отмены хода, брошенного без конца потока. */
+const ABANDON_MS = 2000;
+
+/**
+ * Поток кончился без последнего события (обрыв связи, ошибка сервера): ход на сервере
+ * остался бы идти без клиента, который ответит на подтверждения. Best effort: отмена с
+ * коротким ожиданием, ошибки глушатся.
+ */
+async function abandon(client: LunaClient, sessionId: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.cancel(sessionId).catch(() => false),
+      new Promise((done) => {
+        timer = setTimeout(done, ABANDON_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Прежний путь без сервера (`--no-server`, для отладки и CI): агент, журнал /undo и его
+ * уборка — в этом процессе; любой `ask` отклоняется с подсказкой `--yes`.
+ */
+async function runInProcess(
+  deps: CliDeps,
+  run: RunSpec,
+  provider: Provider,
+  dbPath: string,
+): Promise<number> {
+  const { makeProvider } = deps;
+  const { prompt, model } = run;
+  const config = run.config;
+  const workspace = new Workspace(config.workdir);
   const log = new EventLog(dbPath);
   const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
   try {
@@ -185,7 +519,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
-      log,
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,
@@ -193,7 +526,6 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       ),
       // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
       approver: rejectAll,
-      ...(undo ? { undo } : {}),
     });
   } catch (err) {
     log.close();
@@ -215,11 +547,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
-  const emit = (raw: TurnEvent) => {
-    const event = relevel(raw);
-    if (values.json) deps.out(`${JSON.stringify(event)}\n`);
-    else render(event, deps);
-  };
+  const emit = emitter(deps, run.json);
   try {
     if (undoOff) emit(undoOff);
     const prepared = prepareTurn(state, prompt, {
@@ -228,7 +556,8 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     });
     await beforeTurn(state);
     const input = { text: prepared.text, images: prepared.images };
-    for await (const event of bundle.agent.run(sessionId, input, controller.signal)) {
+    const session = Session.open(log, sessionId, { undo: undo ?? null });
+    for await (const event of bundle.agent.run(session, input, controller.signal)) {
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
@@ -242,7 +571,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       log.close();
     }
   }
-  if (!values.json) deps.err(usageLine(model, total, config));
+  if (!run.json) deps.err(usageLine(model, total, config));
   if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
@@ -259,8 +588,7 @@ async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
       index.touch(workdir);
       return true;
     }
-    const tty = deps.isTty ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
-    if (!tty) {
+    if (!isTty(deps)) {
       deps.err(`${NOT_TRUSTED_MESSAGE}\n`);
       return false;
     }
@@ -292,23 +620,35 @@ async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
   }
 }
 
-/** Одна строка из stdin с вопросом в stderr; Ctrl+C и EOF — пустой ответ. */
-function askLine(question: string): Promise<string> {
-  return new Promise((done) => {
+/** Ответа нет: Ctrl+C, EOF или отмена. */
+class NoAnswer extends Error {
+  override name = "NoAnswer";
+}
+
+/**
+ * Одна строка из stdin с вопросом в stderr. Ctrl+C, EOF и отмена `signal` — отклонённый
+ * промис, а не пустая строка: пустой ответ на подтверждение значил бы «одобрить».
+ */
+function askLine(question: string, signal?: AbortSignal): Promise<string> {
+  return new Promise((done, fail) => {
+    if (signal?.aborted) {
+      fail(new NoAnswer("cancelled"));
+      return;
+    }
     const rl = createInterface({ input: process.stdin, output: process.stderr });
     let finished = false;
-    const finish = (answer: string) => {
+    const finish = (settle: () => void) => {
       if (finished) return;
       finished = true;
+      signal?.removeEventListener("abort", onAbort);
       rl.close();
-      done(answer);
+      settle();
     };
-    rl.on("SIGINT", () => {
-      process.stderr.write("\n");
-      finish("");
-    });
-    rl.on("close", () => finish(""));
-    rl.question(question, finish);
+    const onAbort = () => finish(() => fail(new NoAnswer("cancelled")));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    rl.on("SIGINT", () => finish(() => fail(new NoAnswer("interrupted"))));
+    rl.on("close", () => finish(() => fail(new NoAnswer("end of input"))));
+    rl.question(question, (answer) => finish(() => done(answer)));
   });
 }
 
@@ -318,14 +658,6 @@ function usageLine(model: string, total: Usage, config: LunaConfig): string {
   const price = cost(total, lookup(model, config.pricing));
   const money = price === null ? "" : ` · $${price.toFixed(4)}`;
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
-}
-
-/** Уведомление хука (`info`) получает уровень по своему первому символу (Python `relevel`). */
-function relevel(event: TurnEvent): TurnEvent {
-  if (event.event === "notice" && event.level === "info") {
-    return { ...event, level: noticeLevel(event.text) };
-  }
-  return event;
 }
 
 export function render(event: TurnEvent, deps: CliDeps): void {
@@ -369,6 +701,8 @@ export function render(event: TurnEvent, deps: CliDeps): void {
 }
 
 if (import.meta.main) {
+  // до любого `fetch`: локальный сервер и локальные модели — мимо `HTTP_PROXY`
+  bypassProxyForLocal(process.env);
   const code = await main(process.argv.slice(2), {
     env: process.env,
     out: (t) => process.stdout.write(t),

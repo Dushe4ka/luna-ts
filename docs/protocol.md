@@ -70,7 +70,9 @@ Machine-readable codes the app server uses: `unauthorized` (401),
 `workdir_required` / `workdir_not_absolute` / `workdir_mismatch` (400 — the
 session belongs to another project) / `workdir_not_trusted` (403),
 `session_busy` (409 — a turn or a mutating command is running),
-`client_command` (400 — a command the client handles itself).
+`client_command` (400 — a command the client handles itself),
+`bad_request` (400 — a malformed body: not JSON, wrong field types, a malformed
+decision).
 
 `LunaClient` raises `luna_core.client.ServerError` with that message (or the
 raw response text/reason when the body is not JSON) for every non-2xx
@@ -149,9 +151,20 @@ session shows `"(new session)"`.
 Creates a session rooted at `workdir`. The id is opaque — treat it as an
 arbitrary string, not a UUID.
 
+Optional fields (a TS addition, used by `luna run --provider/--model/--yes`):
+`provider` and `model` (non-empty strings) pin the new session's provider and
+model, as `/model` would; `yolo` (boolean) runs the session without approval
+prompts — `deny` and `ask` rules still apply. `yolo` lives in the server's
+memory only, per loaded session runtime: a restarted server forgets it, and
+so does a runtime evicted from the server's LRU or dropped (e.g. on
+`DELETE`) — the session then asks for approvals again. Any other type is
+`400 bad_request`. A Python server ignores these fields.
+
 ```json
 → POST /sessions {"workdir": "/repo"}
 ← 200 {"id": "s1"}
+→ POST /sessions {"workdir": "/repo", "provider": "anthropic", "model": "claude-sonnet-5", "yolo": true}
+← 200 {"id": "s2"}
 ```
 
 ### `DELETE /sessions/{id}`
@@ -204,12 +217,35 @@ The turn runs in the server, not in the request: the stream only
 *follows* it. A client that disconnects merely unsubscribes — the turn
 finishes, is logged, and can be replayed with `GET /sessions/{id}/events`.
 Each event of the run carries an extra `"index"` (see `/events`), so a
-dropped client can resume from the last one it saw. Out-of-turn events of
+dropped client can resume from the last one it saw. A client that stops
+reading is not buffered forever: once its stream has a large backlog (TS
+server: half the replay buffer — 2 500 of its 5 000 events — or 32 Mi
+characters of event JSON) the server ends that stream without a final
+event, and the client re-attaches with `/events?after=`. The cap is kept
+within the replay buffer, so a prompt re-attach loses nothing. Out-of-turn events of
 the session (`background_done` of a `task(background=true)`, an
 `approval_needed` asked by a background subagent) are interleaved as they
 happen and carry no `index`. A second message while a turn runs is `409
 session_busy`; a turn that cannot be prepared (e.g. a broken project
 config) streams a single `error` event.
+
+Order of errors (TS server). Request validation answers with a plain HTTP
+error *before* the stream opens: `400 bad_request` (body or `images`),
+`403 workdir_not_trusted`, `400 workdir_mismatch`, `409 session_busy`. Once
+these pass, the server takes the session lock and opens the stream at once
+(the first bytes are a `: ping` comment, so headers reach the client
+immediately), and only then prepares the turn (project config, `@mentions`,
+`git status`, building the agent). A preparation failure — including a
+project `.luna.toml` / `permissions.toml` that does not parse: the turn
+fails closed instead of running without the project's sandbox, hooks or
+pipeline — is the stream's single `error` event
+(`"Не удалось подготовить ход: <Type>: <message>"`). A Python server
+prepares before answering, so its headers arrive only after preparation;
+clients must not put a header or idle timeout on this stream (the TS client
+has none). When the session's `/undo` journal is
+off (e.g. the state dir is inside the project), the first streamed turn of
+the loaded session starts with a `notice` (level `warn`, no `index`) saying
+why (TS server).
 
 ```json
 → POST /sessions/s1/messages {"workdir": "/repo", "content": "look", "images": [], "reload_after": false}
@@ -231,7 +267,7 @@ call). `decision` is the wire form of a `luna_core.policy.Decision` (see
 decision's effect (more events, or the turn finishing) arrives on the
 still-open `/messages` stream (or on `/events`, for a client that
 re-attached). `404` when the session is not loaded or nothing is pending
-for that `call_id`; `400` for a malformed decision.
+for that `call_id`; `400 {"error": "bad decision: <why>"}` for a missing `call_id` or a malformed decision.
 
 ```json
 → POST /sessions/s1/approve {"call_id": "c2", "decision": {"type": "approve"}}
@@ -417,6 +453,13 @@ no `index`), then — while the run is live — new events, until its final
 one. For a session that is not running the response ends after the replay.
 A run that died without a final event (an unexpected server-side
 exception) is closed with a synthetic `error` (or `cancelled`) event.
+
+The replay buffer holds the last events of the run (TS server: 5 000). When
+events of the run with `index > after` have already left it, the replay
+starts with a `notice` (level `warn`, no `index`) naming them — e.g.
+`"events 0–5 of this run are no longer in the server's replay buffer"` —
+and then continues with the oldest retained event; a gap is never silent.
+(TS server; a Python server replays what it has without the notice.)
 
 ```json
 → GET /sessions/s1/events?after=2
@@ -724,7 +767,7 @@ A decision answers one `approval_needed` request. Wire form (see
 | `type` | Extra fields | Meaning |
 |---|---|---|
 | `"approve"` | `"always"`? (str, a permission rule) | Run the call as proposed. `always`, when given, persists the rule so future matching calls skip approval. |
-| `"edit"` | `"args"` (dict) | Run the call with these arguments instead of the ones proposed. |
+| `"edit"` | `"args"` (dict), `"always"`? (str) | Run the call with these arguments instead of the ones proposed. `always`, when given, persists the rule just like on `approve`. |
 | `"reject"` | `"message"`? (str) | Do not run the call; the model sees `message` as the tool's result (empty string if omitted). |
 
 ```json

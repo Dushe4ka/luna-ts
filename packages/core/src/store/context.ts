@@ -9,7 +9,10 @@ import {
 import type { EventRecord } from "./eventlog.ts";
 
 const MESSAGE_TYPES: ReadonlySet<string> = new Set(["user", "assistant", "tool_results"]);
+/** Результат вызова, прерванного отменой хода (Python `_fill_cancelled`). */
 export const CANCELLED_RESULT_TEXT = "cancelled by the user";
+/** Результат вызова без записи результата в журнале (Python `patch_dangling`). */
+export const DANGLING_RESULT_TEXT = "cancelled: the call did not finish";
 
 /** Видимое сообщение журнала с его позицией и ходом (Python `Entry`). */
 export interface ContextEntry {
@@ -18,43 +21,64 @@ export interface ContextEntry {
   message: Message;
 }
 
-interface Scan {
+/** Разбор журнала (Python `Session._scan`). */
+export interface Scan {
   entries: ContextEntry[];
+  /** Последняя сводка компакции. */
   summary: string | null;
+  /** Сообщения с `seq <= cut` заменены сводкой. */
   cut: number;
+  /** Ходы, скрытые `rewound` (и не возвращённые `restored`). */
+  hidden: Set<string>;
+  /** Отменённые ходы, которые ещё можно вернуть, старые первыми. */
+  redo: string[];
 }
 
-/** Python `Session._scan`: сообщения, последняя сводка и её отсечка. Rewind — в фазе 3c. */
-function scan(records: readonly EventRecord[]): Scan {
+/** Python `Session._scan`: сообщения, сводка, отсечка, скрытые ходы и стек повтора. */
+export function scanRecords(records: readonly EventRecord[]): Scan {
   const entries: ContextEntry[] = [];
   let summary: string | null = null;
   let cut = 0;
+  const hidden = new Set<string>();
+  let redo: string[] = [];
   let turn: string | null = null;
   for (const r of records) {
-    if (r.type === "turn_started") turn = r.payload.turn_id as string;
-    else if (MESSAGE_TYPES.has(r.type)) {
+    if (r.type === "turn_started") {
+      turn = r.payload.turn_id as string;
+      redo = [];
+    } else if (MESSAGE_TYPES.has(r.type)) {
       entries.push({ seq: r.seq, turnId: turn, message: Message.parse(r.payload.message) });
     } else if (r.type === "compacted") {
       summary = r.payload.summary as string;
       cut = Number(r.payload.upto_seq);
+    } else if (r.type === "rewound") {
+      const id = r.payload.turn_id as string;
+      hidden.add(id);
+      redo.push(id);
+    } else if (r.type === "restored") {
+      const id = r.payload.turn_id as string;
+      hidden.delete(id);
+      if (redo.length > 0 && redo.at(-1) === id) redo.pop();
     }
   }
-  return { entries, summary, cut };
+  return { entries, summary, cut, hidden, redo };
 }
 
-/** Видимые сообщения (после компакции) с позициями (Python `Session.entries`). */
+const visible = ({ entries, cut, hidden }: Scan): ContextEntry[] =>
+  entries.filter((e) => e.seq > cut && (e.turnId === null || !hidden.has(e.turnId)));
+
+/** Видимые сообщения (после компакции и отмен) с позициями (Python `Session.entries`). */
 export function contextEntries(records: readonly EventRecord[]): ContextEntry[] {
-  const { entries, cut } = scan(records);
-  return entries.filter((e) => e.seq > cut);
+  return visible(scanRecords(records));
 }
 
 /** Контекст модели: сводка (если была компакция), затем видимые сообщения, вызовы закрыты. */
 export function buildContext(records: readonly EventRecord[]): Message[] {
-  const { entries, summary, cut } = scan(records);
-  const out = summary
-    ? [userMessage(`<summary of the earlier conversation>\n${summary}\n</summary>`)]
+  const scan = scanRecords(records);
+  const out = scan.summary
+    ? [userMessage(`<summary of the earlier conversation>\n${scan.summary}\n</summary>`)]
     : [];
-  for (const e of entries) if (e.seq > cut) out.push(e.message);
+  out.push(...visible(scan).map((e) => e.message));
   return patchDangling(out);
 }
 
@@ -72,7 +96,9 @@ export function patchDangling(messages: readonly Message[]): Message[] {
         ? next.content.flatMap((b) => (b.type === "tool_result" ? [b.call_id] : []))
         : [],
     );
-    const missing = calls.filter((c) => !answered.has(c.id)).map(cancelledResult);
+    const missing = calls
+      .filter((c) => !answered.has(c.id))
+      .map((c) => cancelledResult(c, DANGLING_RESULT_TEXT));
     if (missing.length === 0) continue;
     if (next?.role === "tool") {
       out.push({ ...next, content: [...next.content, ...missing] });
@@ -84,11 +110,15 @@ export function patchDangling(messages: readonly Message[]): Message[] {
   return out;
 }
 
-export function cancelledResult(call: ToolCallBlock): ToolResultBlock {
+/** Результат-ошибка для вызова, который не дошёл до конца. */
+export function cancelledResult(
+  call: ToolCallBlock,
+  text: string = CANCELLED_RESULT_TEXT,
+): ToolResultBlock {
   return {
     type: "tool_result",
     call_id: call.id,
-    content: [{ type: "text", text: CANCELLED_RESULT_TEXT }],
+    content: [{ type: "text", text }],
     is_error: true,
     name: call.name,
   };

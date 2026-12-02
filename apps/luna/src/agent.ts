@@ -13,7 +13,6 @@ import {
   DEFAULT_APPROVAL,
   DockerSandbox,
   discover,
-  type EventLog,
   Hooks,
   LocalSandbox,
   loadCommandHooks,
@@ -27,7 +26,6 @@ import {
   saveSkillTool,
   skillTool,
   type Tool,
-  type UndoJournal,
   userConfigDir,
   Workspace,
 } from "@luna/core";
@@ -61,9 +59,8 @@ export interface BuildAgentOptions {
   onWarn?: (text: string) => void;
   planFlag?: () => boolean;
   hooks?: Hooks;
-  log: EventLog;
+  /** Нет — подтверждения приходят через `session.decide`. */
   approver?: Approver;
-  undo?: UndoJournal;
   /** Окружение для ключей и каталога настроек; по умолчанию `process.env`. */
   env?: Env;
 }
@@ -162,7 +159,6 @@ export async function buildAgent(
         buildSystemPrompt(LUNA_SYSTEM_PROMPT, { root: workdir, skills: discover(dirs()) }),
       policy,
       workspace,
-      log: opts.log,
       sandbox,
       hooks,
       maxTokens: config.maxTokens ?? undefined,
@@ -173,7 +169,6 @@ export async function buildAgent(
       modelOverrides: pricing,
       roles,
       ...(opts.approver ? { approver: opts.approver } : {}),
-      ...(opts.undo ? { undo: opts.undo } : {}),
     });
     return { agent, close: () => agent.sandbox.close() };
   } catch (err) {

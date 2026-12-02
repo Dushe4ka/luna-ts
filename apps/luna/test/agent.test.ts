@@ -19,6 +19,7 @@ import {
   EventLog,
   FakeProvider,
   LocalSandbox,
+  Session,
   toAbsPath,
 } from "@luna/core";
 import type { ApprovalRequest, ToolResultBlock, TurnEvent } from "@luna/protocol";
@@ -33,6 +34,16 @@ let tmp: string;
 let cfgHome: string;
 let env: Record<string, string | undefined>;
 let log: EventLog;
+/** Одна `Session` на id в тесте: состояние инструментов живёт между ходами. */
+const sessions = new Map<string, Session>();
+const sessionFor = (id: string): Session => {
+  let s = sessions.get(id);
+  if (!s) {
+    s = Session.open(log, id);
+    sessions.set(id, s);
+  }
+  return s;
+};
 const bundles: AgentBundle[] = [];
 
 beforeEach(() => {
@@ -40,6 +51,7 @@ beforeEach(() => {
   cfgHome = mkdtempSync(join(tmpdir(), "агент-cfg-"));
   env = { XDG_CONFIG_HOME: cfgHome, HOME: cfgHome };
   log = new EventLog(":memory:");
+  sessions.clear();
 });
 afterEach(async () => {
   for (const b of bundles.splice(0)) await b.close();
@@ -57,14 +69,14 @@ async function build(
   provider: FakeProvider,
   opts: { planFlag?: () => boolean; approver?: Approver; onWarn?: (s: string) => void } = {},
 ): Promise<AgentBundle> {
-  const bundle = await buildAgent(config(over), { provider, log, env, ...opts });
+  const bundle = await buildAgent(config(over), { provider, env, ...opts });
   bundles.push(bundle);
   return bundle;
 }
 
 async function turn(bundle: AgentBundle, sessionId: string, text = "go"): Promise<TurnEvent[]> {
   const events: TurnEvent[] = [];
-  for await (const e of bundle.agent.run(sessionId, { text })) events.push(e);
+  for await (const e of bundle.agent.run(sessionFor(sessionId), { text })) events.push(e);
   return events;
 }
 
@@ -105,7 +117,7 @@ describe("buildAgent", () => {
     ]) {
       expect(names.has(name)).toBe(true);
     }
-    const prompt = bundle.agent.systemPrompt(session());
+    const prompt = bundle.agent.systemPrompt(sessionFor(session()));
     expect(prompt).toContain("You are Luna");
     expect(prompt).toContain("Use uv.");
     for (const name of ["remember", "save_skill", "write_file", "execute"]) {
@@ -247,7 +259,7 @@ describe("buildAgent", () => {
       "Tried pinning httpx 0.26: breaks sse.",
     );
     const bundle = await build({}, new FakeProvider([]));
-    const prompt = bundle.agent.systemPrompt(session());
+    const prompt = bundle.agent.systemPrompt(sessionFor(session()));
     expect(prompt).toContain("Always run uv sync first.");
     expect(prompt).toContain("Tried pinning httpx 0.26: breaks sse.");
   });
@@ -301,7 +313,6 @@ describe("buildAgent", () => {
     writeFileSync(join(tmp, ".luna", "permissions.toml"), 'deny = ["execute:rm *"\n');
     const err = await buildAgent(config(), {
       provider: new FakeProvider([FakeProvider.text("x")]),
-      log,
       env,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(LunaConfigError);
@@ -312,7 +323,7 @@ describe("buildAgent", () => {
     const resolved = config(); // конфиг прочитан раньше, чем файл сломался
     mkdirSync(join(cfgHome, "luna"), { recursive: true });
     writeFileSync(join(cfgHome, "luna", "config.toml"), "[permissions\n");
-    const err = await buildAgent(resolved, { provider: new FakeProvider([]), log, env }).catch(
+    const err = await buildAgent(resolved, { provider: new FakeProvider([]), env }).catch(
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(LunaConfigError);
@@ -323,7 +334,6 @@ describe("buildAgent", () => {
     test(`an unknown model role is a config error (${Object.keys(roles).join(",")})`, async () => {
       const err = await buildAgent(config({ model: "big", roles: roles as LunaConfig["roles"] }), {
         provider: new FakeProvider([]),
-        log,
         env,
       }).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(LunaConfigError);
@@ -336,7 +346,6 @@ describe("buildAgent", () => {
   test("a misspelt provider prefix of a role is an error", async () => {
     const err = await buildAgent(config({ model: "big", roles: { fast: "opnai:gpt-5-mini" } }), {
       provider: new FakeProvider([]),
-      log,
       env,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(LunaConfigError);
@@ -459,7 +468,6 @@ esac
             FakeProvider.call("execute", { command: "echo inside" }),
             FakeProvider.text("ok"),
           ]),
-          log,
           env,
         },
       );

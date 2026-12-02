@@ -1,0 +1,2 @@
+# Пустой конфиг bun для dev-запуска фонового сервера (`bun --config=…`): `bunfig.toml`
+# из рабочего каталога (и его `preload`) не читается. См. `server/run.ts` `serverCommand`.

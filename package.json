@@ -8,14 +8,14 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/client/tsconfig.json",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "bun test",
     "check": "bun run typecheck && bun run lint && bun test",
     "gen:schema": "bun scripts/gen-schema.ts",
     "build": "bun build apps/luna/src/cli.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --outfile dist/luna",
-    "smoke": "bash scripts/ci/smoke-untrusted.sh dist/luna"
+    "smoke": "bash scripts/ci/smoke-untrusted.sh dist/luna && bash scripts/ci/smoke-server.sh dist/luna"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",

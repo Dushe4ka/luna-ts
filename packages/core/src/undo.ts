@@ -502,7 +502,7 @@ function formatRange(start: number, stop: number): string {
 }
 
 /** `difflib.unified_diff(a, b, fromfile, tofile, lineterm="")` (n=3) по LCS строк. */
-function unifiedDiff(a: string[], b: string[], fromfile: string, tofile: string): string[] {
+export function unifiedDiff(a: string[], b: string[], fromfile: string, tofile: string): string[] {
   const out: string[] = [];
   for (const group of groupedOpcodes(opcodes(a, b), 3)) {
     if (!out.length) out.push(`--- ${fromfile}`, `+++ ${tofile}`);

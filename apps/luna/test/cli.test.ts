@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -27,6 +27,11 @@ import {
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
+import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
+import { keyFingerprint } from "../src/server/auth.ts";
+import { makeSessionBuild } from "../src/server/runtime.ts";
+import { makeTrustCheck } from "../src/server/trust.ts";
+import { type Served, serve, until } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
 const HAS_GIT = Bun.which("git") !== null;
@@ -35,6 +40,50 @@ let stdout: string[];
 let stderr: string[];
 let deps: CliDeps;
 let db: string;
+/** Серверы, которые `luna run` получил в этом тесте; закрываются в `afterEach`. */
+let servers: Served[];
+let connects = 0;
+/** Журнал сервера в этом процессе (`could not prepare a turn…`) — не в вывод тестов. */
+let serverLog: Mock<typeof console.error>[];
+
+/**
+ * Вместо `ensureRunning`: настоящий сервер протокола v1 в этом процессе на `127.0.0.1:0`, с
+ * окружением этого запуска и `deps.makeProvider` вместо настроенного провайдера.
+ */
+const connectWith =
+  (
+    opts: {
+      keys?: Record<string, string>;
+      env?: (env: CliDeps["env"]) => CliDeps["env"];
+      extra?: { dbPath?: string; stateDir?: string };
+    } = {},
+  ) =>
+  async (clientEnv: CliDeps["env"]) => {
+    connects++;
+    const env = opts.env ? opts.env(clientEnv) : clientEnv;
+    const app = createApp({
+      token: "t",
+      env,
+      trustCheck: makeTrustCheck(env),
+      build: makeSessionBuild({
+        env,
+        providerFactory: (runtime) => {
+          const make = deps.makeProvider;
+          if (make === undefined) throw new Error("the test gives no provider");
+          return make(runtime.config().provider, null);
+        },
+      }),
+    });
+    const served = serve(app);
+    servers.push(served);
+    return {
+      url: served.base,
+      token: "t",
+      ...(opts.keys ? { keys: opts.keys } : {}),
+      ...opts.extra,
+    };
+  };
+const connect = connectWith();
 
 const trustDir = (path: string) => {
   const index = new ProjectIndex(db);
@@ -50,6 +99,12 @@ beforeEach(() => {
   writeFileSync(join(dir, "README.md"), "# Demo\n");
   stdout = [];
   stderr = [];
+  servers = [];
+  connects = 0;
+  serverLog = [
+    spyOn(console, "error").mockImplementation(() => {}),
+    spyOn(console, "warn").mockImplementation(() => {}),
+  ];
   db = join(dir, "cfg", "luna", "luna.db");
   trustDir(dir);
   deps = {
@@ -65,6 +120,7 @@ beforeEach(() => {
     out: (t) => stdout.push(t),
     err: (t) => stderr.push(t),
     cwd: dir,
+    connect,
     makeProvider: () =>
       new FakeProvider([
         FakeProvider.call("read_file", { file_path: "README.md" }),
@@ -72,9 +128,14 @@ beforeEach(() => {
       ]),
   };
 });
-afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(stateHome, { recursive: true, force: true });
+afterEach(async () => {
+  for (const served of servers) await served.close();
+  for (const spy of serverLog) spy.mockRestore();
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } finally {
+    rmSync(stateHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 describe("luna CLI", () => {
@@ -289,45 +350,37 @@ describe("luna CLI", () => {
     expect(stderr.join("")).not.toContain("ignores the workdir");
   });
 
-  for (const [signal, code] of [
-    ["SIGTERM", 143],
-    ["SIGHUP", 129],
-  ] as const) {
-    test(`${signal} cancels the turn and exits ${code}`, async () => {
-      const interrupting: Provider = {
-        name: "interrupting",
-        stream(request: ModelRequest) {
-          process.emit(signal);
-          return {
-            [Symbol.asyncIterator]: () => ({
-              next: () => Promise.reject(request.signal.reason),
-            }),
-          } as AsyncGenerator<ModelEvent>;
-        },
-      };
-      deps.makeProvider = () => interrupting;
-      expect(await main(["run", "x"], deps)).toBe(code);
-      expect(stderr.join("")).toContain("cancelled");
-      expect(process.listenerCount(signal)).toBe(0);
-    });
-  }
-
-  test("Ctrl+C exits 130", async () => {
-    const interrupting: Provider = {
-      name: "interrupting",
-      stream(request: ModelRequest) {
-        process.emit("SIGINT");
-        return {
-          [Symbol.asyncIterator]: () => ({
-            next: () => Promise.reject(request.signal.reason),
-          }),
-        } as AsyncGenerator<ModelEvent>;
-      },
-    };
-    deps.makeProvider = () => interrupting;
-    expect(await main(["run", "x"], deps)).toBe(130);
-    expect(stderr.join("")).toContain("cancelled");
+  /**
+   * Провайдер, который шлёт процессу `signal` и ждёт отмены хода: через сервер отмена
+   * асинхронна (`POST /cancel`), в процессе — сразу.
+   */
+  const interrupting = (signal: NodeJS.Signals): Provider => ({
+    name: "interrupting",
+    async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+      process.emit(signal);
+      await new Promise<never>((_, reject) => {
+        const fail = () => reject(request.signal.reason);
+        if (request.signal.aborted) fail();
+        else request.signal.addEventListener("abort", fail, { once: true });
+      });
+    },
   });
+
+  for (const path of [[], ["--no-server"]]) {
+    const how = path.length ? " (--no-server)" : "";
+    for (const [signal, code] of [
+      ["SIGINT", 130],
+      ["SIGTERM", 143],
+      ["SIGHUP", 129],
+    ] as const) {
+      test(`${signal} cancels the turn and exits ${code}${how}`, async () => {
+        deps.makeProvider = () => interrupting(signal);
+        expect(await main(["run", ...path, "x"], deps)).toBe(code);
+        expect(stderr.join("")).toContain("cancelled");
+        expect(process.listenerCount(signal)).toBe(0);
+      });
+    }
+  }
 });
 
 const REFUSED = "Luna не запущена: папка не отмечена как доверенная.";
@@ -378,6 +431,7 @@ describe("folder trust", () => {
     expect(stderr.join("")).toBe(`${NO_TTY}\n`);
     expect(made).toBe(0);
     expect(fetched).toBe(0);
+    expect(connects).toBe(0);
     expect(trusted(work)).toBe(false);
   });
 
@@ -393,6 +447,7 @@ describe("folder trust", () => {
     expect(await main(["run", "hi"], deps)).toBe(1);
     expect(stderr.join("")).toBe(`${REFUSED}\n`);
     expect(made).toBe(0);
+    expect(connects).toBe(0);
   });
 
   for (const reply of ["y", "Y", "yes", "д", "да", " Да "]) {
@@ -419,6 +474,7 @@ describe("folder trust", () => {
       expect(stderr.join("")).toContain(REFUSED);
       expect(trusted(work)).toBe(false);
       expect(made).toBe(0);
+      expect(connects).toBe(0);
     });
   }
 
@@ -655,6 +711,351 @@ describe("permission rules and --yes", () => {
   });
 });
 
+describe("luna run through the server", () => {
+  const writeOne = () =>
+    new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "ok.txt", content: "1" }),
+      FakeProvider.text("done"),
+    ]);
+  const answers = (...replies: string[]) => {
+    const asked: string[] = [];
+    deps.isTty = true;
+    deps.ask = (question) => {
+      asked.push(question);
+      const next = replies.shift();
+      return next === undefined ? Promise.reject(new Error("EOF")) : Promise.resolve(next);
+    };
+    return asked;
+  };
+  const events = () =>
+    stdout
+      .join("")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+  test("a turn goes through the server; the shared server keeps running", async () => {
+    expect(await main(["run", "о чём?"], deps)).toBe(0);
+    expect(connects).toBe(1);
+    expect(stdout.join("")).toBe("Это демо.\n");
+    const health = await servers[0]?.fetch("/health");
+    expect(health?.status).toBe(200);
+  });
+
+  test("the provider and model resolved by this client are the ones the turn uses", async () => {
+    deps.env.LUNA_MODEL = "m-from-this-shell";
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => fake;
+    // сервер запущен другим клиентом, без LUNA_MODEL
+    deps.connect = connectWith({ env: ({ LUNA_MODEL: _drop, ...rest }) => rest });
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(fake.requests[0]?.model).toBe("m-from-this-shell");
+    expect(stderr.join("")).toContain("· m-from-this-shell ·");
+  });
+
+  for (const [what, keys, warned] of [
+    ["the same key", { DEEPSEEK_API_KEY: keyFingerprint("test-key") }, false],
+    ["a different key", { DEEPSEEK_API_KEY: keyFingerprint("other-key") }, true],
+    ["no key", {}, true],
+    ["an old server.json without keys", undefined, false],
+  ] as const) {
+    test(`a running server with ${what} ${warned ? "is" : "is not"} reported`, async () => {
+      deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+      deps.connect = connectWith(keys ? { keys } : {});
+      expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+      const warning = stderr.join("").includes("different DEEPSEEK_API_KEY");
+      expect(warning).toBe(warned);
+      expect(stderr.join("")).not.toContain("test-key");
+    });
+  }
+
+  test("a server whose key comes from credentials.toml is not reported", async () => {
+    // сервер без ключа в окружении берёт его из credentials.toml — тот же, что у клиента
+    deps.env.DEEPSEEK_API_KEY = "from-file";
+    mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+    writeFileSync(
+      join(dir, "cfg", "luna", "credentials.toml"),
+      '[deepseek]\napi_key = "from-file"\n',
+    );
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ keys: {} });
+    expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("different DEEPSEEK_API_KEY");
+  });
+
+  test("a server whose environment key differs from this shell's file key is reported", async () => {
+    delete deps.env.DEEPSEEK_API_KEY;
+    mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+    writeFileSync(
+      join(dir, "cfg", "luna", "credentials.toml"),
+      '[deepseek]\napi_key = "from-file"\n',
+    );
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ keys: { DEEPSEEK_API_KEY: keyFingerprint("server-env") } });
+    expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+    expect(stderr.join("")).toContain("different DEEPSEEK_API_KEY");
+    expect(stderr.join("")).not.toContain("from-file");
+  });
+
+  for (const [what, field] of [
+    ["database", "dbPath"],
+    ["state dir", "stateDir"],
+  ] as const) {
+    test(`a running server with another ${what} is reported`, async () => {
+      deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+      deps.connect = connectWith({ extra: { [field]: join(dir, "elsewhere") } });
+      expect(await main(["run", "x"], deps)).toBe(0);
+      expect(stderr.join("")).toContain(`the running Luna server uses another ${what}`);
+    });
+  }
+
+  test("a running server with the same database and state dir is not reported", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ extra: { dbPath: db, stateDir: join(stateHome, "luna") } });
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("the running Luna server uses another");
+  });
+
+  test("a connection lost after a signal still exits with the signal's code", async () => {
+    const app = createApp({
+      token: "t",
+      env: deps.env,
+      trustCheck: () => true,
+      build: makeSessionBuild({
+        env: deps.env,
+        providerFactory: () => ({
+          name: "dropping",
+          async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+            process.emit("SIGTERM");
+            // сервер падает целиком: ни отмена, ни поток хода не доходят
+            listener.stop(true);
+            // ход держится до отмены при `shutdown`, иначе тот не закроет базу (EBUSY на Windows)
+            await new Promise((_, reject) => {
+              request.signal.addEventListener("abort", () => reject(request.signal.reason), {
+                once: true,
+              });
+            });
+          },
+        }),
+      }),
+    });
+    const listener = Bun.serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 });
+    deps.connect = async () => ({ url: `http://127.0.0.1:${listener.port}`, token: "t" });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(143);
+    } finally {
+      listener.stop(true);
+      await shutdown(app);
+    }
+  });
+
+  /** Провайдер, который ждёт отмены хода (или `ms`, после чего отвечает текстом). */
+  const waiting = (ms = 60_000): Provider => ({
+    name: "waiting",
+    async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+      const aborted = Promise.withResolvers<void>();
+      request.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      if (request.signal.aborted) aborted.resolve();
+      const timedOut = await Promise.race([
+        aborted.promise.then(() => false),
+        Bun.sleep(ms).then(() => true),
+      ]);
+      if (!timedOut) throw request.signal.reason;
+      yield* new FakeProvider([FakeProvider.text("late")]).stream(request);
+    },
+  });
+
+  /**
+   * Сервер в этом процессе за прослойкой: она записывает ответы `/cancel` и может оборвать
+   * поток хода сразу после `turn_started` (поток кончается без последнего события).
+   */
+  const proxied = (opts: {
+    provider: Provider;
+    cut?: boolean;
+    signalOnPrepare?: NodeJS.Signals;
+  }) => {
+    const cancels: boolean[] = [];
+    let app: LunaApp;
+    app = createApp({
+      token: "t",
+      env: deps.env,
+      trustCheck: () => true,
+      build: makeSessionBuild({ env: deps.env, providerFactory: () => opts.provider }),
+      turnDeps: {
+        beforeTurn: async () => {
+          if (opts.signalOnPrepare === undefined) return;
+          // сигнал, пока ход готовится: запуска ещё нет, отмена отвечает `false`
+          process.emit(opts.signalOnPrepare);
+          await until(() => cancels.length > 0);
+        },
+      },
+    });
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const resp = await app.fetch(request);
+        if (path.endsWith("/cancel")) {
+          cancels.push(((await resp.clone().json()) as { cancelled: boolean }).cancelled);
+        }
+        if (!opts.cut || !path.endsWith("/messages") || request.method !== "POST") return resp;
+        const reader = (resp.body as ReadableStream<Uint8Array>).getReader();
+        let seen = "";
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const { done, value } = await reader.read();
+            if (done) return controller.close();
+            controller.enqueue(value);
+            seen += new TextDecoder().decode(value);
+            if (seen.includes("turn_started")) {
+              await reader.cancel();
+              controller.close();
+            }
+          },
+        });
+        return new Response(body, { headers: resp.headers });
+      },
+    });
+    deps.connect = async () => ({ url: `http://127.0.0.1:${listener.port}`, token: "t" });
+    return {
+      cancels,
+      get app() {
+        return app;
+      },
+      async close() {
+        try {
+          await shutdown(app);
+        } finally {
+          await listener.stop(true);
+        }
+      },
+    };
+  };
+
+  test("a stream that ends without its final event cancels the turn on the server", async () => {
+    const server = proxied({ provider: waiting(), cut: true });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(1);
+      expect(stderr.join("")).toContain("connection to the Luna server dropped");
+      expect(server.cancels).toEqual([true]);
+      const [run] = server.app.state.manager.list();
+      await server.app.state.manager.wait(run?.sessionId as string);
+      expect(server.app.state.manager.get(run?.sessionId as string)?.status).toBe("cancelled");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a signal while the turn is being prepared still cancels it, with the signal's code", async () => {
+    const server = proxied({ provider: waiting(3000), signalOnPrepare: "SIGINT" });
+    try {
+      expect(await main(["run", "x"], deps)).toBe(130);
+      // первая отмена — до запуска (`false`), вторая — на первом событии
+      expect(server.cancels).toEqual([false, true]);
+      expect(stderr.join("")).toContain("cancelled");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("--no-server runs the turn in this process", async () => {
+    expect(await main(["run", "--no-server", "о чём?"], deps)).toBe(0);
+    expect(connects).toBe(0);
+    expect(stdout.join("")).toBe("Это демо.\n");
+  });
+
+  test("a server that cannot start is a readable error with exit 1", async () => {
+    deps.connect = () => Promise.reject(new Error("no port"));
+    expect(await main(["run", "x"], deps)).toBe(1);
+    expect(stderr.join("")).toBe("luna: cannot start the local server: no port\n");
+  });
+
+  test("a server that refuses the session is reported with exit 1", async () => {
+    deps.connect = async () => {
+      const served = serve(
+        createApp({
+          token: "t",
+          env: deps.env,
+          trustCheck: () => false,
+          build: makeSessionBuild({ env: deps.env }),
+        }),
+      );
+      servers.push(served);
+      return { url: served.base, token: "t" };
+    };
+    expect(await main(["run", "x"], deps)).toBe(1);
+    expect(stderr.join("")).toContain("luna: ");
+    expect(stderr.join("")).toContain("workdir_not_trusted");
+  });
+
+  test("--json output has no approval_needed and no server index", async () => {
+    deps.makeProvider = writeOne;
+    expect(await main(["run", "--json", "x"], deps)).toBe(0);
+    const all = events();
+    expect(all.some((e) => e.event === "approval_needed")).toBe(false);
+    expect(all.some((e) => "index" in e)).toBe(false);
+  });
+
+  test("on a terminal y approves the write", async () => {
+    deps.makeProvider = writeOne;
+    const asked = answers("y");
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(readFileSync(join(dir, "ok.txt"), "utf8")).toBe("1");
+    expect(asked).toEqual(["[Enter] approve · [e] edit · [a] always · [n] reject > "]);
+    expect(stderr.join("")).toContain("write_file wants to run\n┃ write ok.txt\n");
+  });
+
+  test("on a terminal n rejects with the reason given", async () => {
+    deps.makeProvider = writeOne;
+    answers("n", "не тот файл");
+    expect(await main(["run", "--json", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(false);
+    const done = events().find((e) => e.event === "tool_finished");
+    expect(done?.detail).toContain("не тот файл");
+  });
+
+  test("on a terminal a approves and saves the rule", async () => {
+    deps.makeProvider = writeOne;
+    answers("a", "");
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(true);
+    expect(readFileSync(join(dir, ".luna", "permissions.toml"), "utf8")).toContain("write_file");
+  });
+
+  test("on a terminal e replaces the command", async () => {
+    deps.makeProvider = () =>
+      new FakeProvider([
+        FakeProvider.call("execute", { command: "echo first > e.txt" }),
+        FakeProvider.text("ok"),
+      ]);
+    answers("e", "echo edited > e.txt");
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(readFileSync(join(dir, "e.txt"), "utf8").trim()).toBe("edited");
+  });
+
+  test("Ctrl+C or EOF at the approval cancels the turn with 130", async () => {
+    deps.makeProvider = writeOne;
+    answers();
+    expect(await main(["run", "x"], deps)).toBe(130);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(false);
+    expect(stderr.join("")).toContain("cancelled");
+  });
+
+  test("--yes on a terminal still asks about an ask rule", async () => {
+    mkdirSync(join(dir, ".luna"), { recursive: true });
+    writeFileSync(
+      join(dir, ".luna", "permissions.toml"),
+      '[permissions]\nask = ["write:ok.txt"]\n',
+    );
+    deps.makeProvider = writeOne;
+    const asked = answers("n", "");
+    expect(await main(["run", "--yes", "x"], deps)).toBe(0);
+    expect(asked).toHaveLength(2);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(false);
+  });
+});
+
 describe("luna run on the Luna agent", () => {
   const POSIX = process.platform !== "win32";
   const project = (text: string) => writeFileSync(join(dir, ".luna.toml"), text);
@@ -818,7 +1219,9 @@ esac
                     } as AsyncGenerator<ModelEvent>;
                   },
                 };
-          expect(await main(["run", "--yes", "x"], deps)).toBe(code);
+          // песочница через сервер живёт, пока жив runtime сессии на сервере; закрытие при
+          // выходе — свойство пути в процессе
+          expect(await main(["run", "--no-server", "--yes", "x"], deps)).toBe(code);
           expect(existsSync(join(dir, "inside.txt"))).toBe(true);
           const lines = readFileSync(dockerLog, "utf8").split("\n").filter(Boolean);
           expect(lines[0]).toContain("img:3 sleep infinity");

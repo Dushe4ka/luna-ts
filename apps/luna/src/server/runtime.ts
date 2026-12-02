@@ -1,0 +1,626 @@
+/**
+ * Состояние каждой сессии на сервере: сессия ядра, состояние приложения, бандл агента (порт
+ * `PY/luna/server/runtime.py` и `run.py` `make_session_build`).
+ *
+ * Сервер общий для всех проектов и открытых сессий. Каждая сессия получает своего агента
+ * (свой флаг плана, хуки pipeline и фоновые задачи); он пересобирается только для этой
+ * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
+ * здесь — только состояние сессии вокруг них.
+ */
+import { statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  type AbsPath,
+  type AgentManager,
+  BackgroundTasks,
+  type EventLog,
+  gcUndo,
+  LunaError,
+  type Provider,
+  Session,
+  toAbsPath,
+  UndoDisabled,
+  UndoJournal,
+  userConfigDir,
+  userStateDir,
+} from "@luna/core";
+import type { TurnEvent } from "@luna/protocol";
+import { type AgentBundle, buildAgent } from "../agent.ts";
+import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts";
+import { LunaConfigError } from "../config/credentials.ts";
+import { type SessionState, SessionStateStore } from "../session-state.ts";
+import { makeHooks, relevel } from "../turn/engine.ts";
+
+type Env = Record<string, string | undefined>;
+
+/** Состояния запуска, в которых сессия считается идущей. */
+export const LIVE: ReadonlySet<string> = new Set(["queued", "running", "waiting"]);
+
+/** Собирает бандл агента сессии. */
+export type SessionBuild = (runtime: SessionRuntime) => Promise<AgentBundle>;
+
+/** Id сессии использован с другой папкой проекта, чем её собственная. */
+export class WorkdirMismatch extends LunaError {
+  override name = "WorkdirMismatch";
+}
+
+/** Сессия удаляется: runtime для неё пока создавать нельзя. */
+export class SessionDeleting extends LunaError {
+  override name = "SessionDeleting";
+}
+
+export { relevel };
+
+/** Асинхронная блокировка без реентерабельности (Python `asyncio.Lock`). */
+export class AsyncLock {
+  private tail: Promise<void> = Promise.resolve();
+  private held = 0;
+
+  /** Занята ли блокировка (или ждёт ли её кто-то). */
+  get locked(): boolean {
+    return this.held > 0;
+  }
+
+  /** Выполнить `fn` под блокировкой. */
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    this.held += 1;
+    const previous = this.tail;
+    let release!: () => void;
+    this.tail = new Promise<void>((done) => {
+      release = done;
+    });
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      this.held -= 1;
+      release();
+    }
+  }
+}
+
+/** Дешёвый отпечаток файлов субагентов (меняется при сохранении или удалении). */
+export function subagentStamp(workdir: string, env: Env): string {
+  const files = [
+    join(userConfigDir(env), "subagents.toml"),
+    join(workdir, ".luna", "subagents.toml"),
+  ];
+  return JSON.stringify(
+    files.map((path) => {
+      try {
+        const st = statSync(path, { bigint: true });
+        return [String(st.mtimeNs), String(st.size)];
+      } catch {
+        return null;
+      }
+    }),
+  );
+}
+
+export interface SessionRuntimeOptions {
+  store: SessionStateStore;
+  build: SessionBuild;
+  env: Env;
+  /** Почему журнал /undo выключен (`null` — включён или не нужен). */
+  undoOff?: string | null;
+  /** Сессия без подтверждений (`POST /sessions` с `yolo`); запреты и `ask` действуют. */
+  yolo?: boolean;
+}
+
+/**
+ * Живое состояние одной сессии на сервере.
+ *
+ * События вне хода (`session.notify`: завершение фоновых задач, подтверждения фонового
+ * субагента) не входят в буфер повтора ни одного запуска, поэтому runtime подписан на них и
+ * раздаёт их колбэкам `listen`; ожидающее подтверждение вне хода хранится до ответа, чтобы
+ * клиент, подключившийся позже, тоже его увидел.
+ */
+export class SessionRuntime {
+  readonly state: SessionState;
+  readonly session: Session;
+  readonly env: Env;
+  /** Блокировка мутирующих команд сессии. */
+  readonly lock = new AsyncLock();
+  readonly background = new BackgroundTasks();
+  /** Почему журнал /undo этой сессии выключен; `null` — включён. */
+  readonly undoOff: string | null;
+  /** Без подтверждений (как `--yes` у `luna run`); `ask`-правила и запреты действуют. */
+  readonly yolo: boolean;
+  /** Уведомление о выключенном журнале /undo уже показано клиенту. */
+  private undoAnnounced = false;
+  /** `reload_after` у сообщения (`/init`): пересобрать после этого хода. */
+  reloadAfterTurn = false;
+  /** Запуск выдал `reload_requested`: пересобрать после этого хода. */
+  reloadRequested = false;
+  private readonly store: SessionStateStore;
+  private readonly build: SessionBuild;
+  private bundleValue: AgentBundle | null = null;
+  private readonly bundleLock = new AsyncLock();
+  /** Отпечаток файлов субагентов, из которых собран текущий бандл. */
+  private subagentsStamp: string | null = null;
+  private readonly listeners: Array<(event: TurnEvent) => void> = [];
+  private readonly pending = new Map<string, TurnEvent>();
+  private readonly unsubscribe: () => void;
+  /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
+  private lastGood: LunaConfig | null = null;
+
+  constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
+    this.state = state;
+    this.session = session;
+    this.store = opts.store;
+    this.build = opts.build;
+    this.env = opts.env;
+    this.undoOff = opts.undoOff ?? null;
+    this.yolo = opts.yolo ?? false;
+    this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
+  }
+
+  /** Id сессии. */
+  get id(): string {
+    return this.session.id;
+  }
+
+  /** Папка проекта сессии (абсолютная). */
+  get workdir(): string {
+    return this.state.workdir;
+  }
+
+  /** Бандл агента сессии; собирается при первом обращении. */
+  bundle(): Promise<AgentBundle> {
+    return this.bundleLock.run(async () => {
+      if (this.bundleValue === null) {
+        const stamp = this.stamp();
+        this.bundleValue = await this.build(this);
+        this.subagentsStamp = stamp;
+      }
+      return this.bundleValue;
+    });
+  }
+
+  /**
+   * Конфиг проекта с провайдером и моделью этой сессии. Проектный конфиг читается здесь, а
+   * runtime создаётся только для доверенной папки. Неверный конфиг — {@link LunaConfigError}
+   * (fail closed, как `luna run`: сборка агента и подготовка хода отказывают, а не работают
+   * без песочницы, хуков и pipeline проекта). Отличие от Python: там неверный конфиг молча
+   * заменяется конфигом по умолчанию.
+   */
+  config(): LunaConfig {
+    const cfg = this.withSession(
+      loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir }),
+    );
+    this.lastGood = cfg;
+    return cfg;
+  }
+
+  /**
+   * Конфиг для pipeline хода (format/diagnose/verify): свежий, а если файл сломали посреди
+   * хода — последний удачный; `null` — удачного не было (pipeline тогда не работает).
+   */
+  pipelineConfig(): LunaConfig | null {
+    try {
+      return this.config();
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return this.lastGood;
+    }
+  }
+
+  /** Читался ли конфиг проекта удачно хоть раз (без чтения файла). */
+  get hadGoodConfig(): boolean {
+    return this.lastGood !== null;
+  }
+
+  /**
+   * Конфиг для показа (строка статуса): неверный проектный конфиг не ломает ответ —
+   * провайдер и модель тогда по умолчанию (или закреплённые за сессией).
+   */
+  displayConfig(): LunaConfig {
+    try {
+      return this.config();
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return this.withSession(defaultConfig(this.workdir));
+    }
+  }
+
+  /** Провайдер, модель и yolo этой сессии поверх конфига проекта. */
+  private withSession(base: LunaConfig): LunaConfig {
+    let cfg = base;
+    if (this.yolo) cfg = { ...cfg, yolo: true };
+    if (this.state.provider !== null) {
+      return { ...cfg, provider: this.state.provider, model: this.state.model };
+    }
+    if (this.state.model !== null) return { ...cfg, model: this.state.model };
+    return cfg;
+  }
+
+  /**
+   * Почему журнал /undo выключен — один раз за жизнь runtime (первый ход, который стримит
+   * клиент, начинается с этого уведомления); дальше `null`.
+   */
+  takeUndoNotice(): string | null {
+    if (this.undoOff === null || this.undoAnnounced) return null;
+    this.undoAnnounced = true;
+    return this.undoOff;
+  }
+
+  /** Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). */
+  async rebuild(): Promise<void> {
+    const old = await this.bundleLock.run(async () => {
+      const stamp = this.stamp();
+      const fresh = await this.build(this);
+      const previous = this.bundleValue;
+      this.bundleValue = fresh;
+      this.subagentsStamp = stamp;
+      return previous;
+    });
+    if (old !== null) await old.close();
+  }
+
+  private async switchTo(provider: string | null, model: string | null): Promise<void> {
+    const previous = [this.state.provider, this.state.model] as const;
+    this.state.provider = provider;
+    this.state.model = model;
+    try {
+      await this.rebuild();
+    } catch (err) {
+      [this.state.provider, this.state.model] = previous;
+      throw err;
+    }
+    this.save();
+  }
+
+  /** Модель `model` только для этой сессии; при сбое возвращается прежняя. */
+  switchModel(model: string): Promise<void> {
+    return this.switchTo(this.state.provider, model);
+  }
+
+  /** Провайдер `provider` (с его моделью по умолчанию) только для этой сессии. */
+  switchProvider(provider: string): Promise<void> {
+    return this.switchTo(provider, null);
+  }
+
+  /** Провайдер и модель одной пересборкой; при сбое оба возвращаются. */
+  switch(provider: string, model: string | null): Promise<void> {
+    return this.switchTo(provider, model);
+  }
+
+  /** Включить или выключить режим плана (политика читает его на каждом вызове). */
+  setPlan(on: boolean): void {
+    this.state.plan = on;
+    this.save();
+  }
+
+  /** Сохранить состояние сессии приложения. */
+  save(): void {
+    this.store.save(this.state);
+  }
+
+  // -- события вне хода -------------------------------------------------------
+
+  private onNotify(event: TurnEvent): void {
+    const wire = relevel(event);
+    if (wire.event === "approval_needed") {
+      for (const request of wire.value.action_requests) this.pending.set(request.call_id, wire);
+    }
+    for (const fn of [...this.listeners]) {
+      try {
+        fn(wire);
+      } catch {
+        // сломанный клиент не должен останавливать остальных
+      }
+    }
+  }
+
+  /** Получать события вне хода; возвращает отписку. */
+  listen(fn: (event: TurnEvent) => void): () => void {
+    this.listeners.push(fn);
+    return () => {
+      const k = this.listeners.indexOf(fn);
+      if (k >= 0) this.listeners.splice(k, 1);
+    };
+  }
+
+  /** События `approval_needed` фоновых субагентов, всё ещё ждущие решения. */
+  pendingOutOfTurn(): TurnEvent[] {
+    // id дочерних сессий идут с префиксом "<child>:", как в событии на проводе
+    const waiting = new Set(this.session.pendingApprovals());
+    for (const callId of [...this.pending.keys()]) {
+      if (!waiting.has(callId)) this.pending.delete(callId);
+    }
+    return [...new Set(this.pending.values())];
+  }
+
+  /** Забыть подтверждение вне хода, когда по нему решили. */
+  answered(callId: string): void {
+    this.pending.delete(callId);
+  }
+
+  /** Собирается ли сейчас бандл агента (сборка или пересборка идёт). */
+  get building(): boolean {
+    return this.bundleLock.locked;
+  }
+
+  /** Идёт ли `task(background=true)` этой сессии. */
+  get hasLiveTasks(): boolean {
+    return this.background.list().some((t) => t.status === "queued" || t.status === "running");
+  }
+
+  /** После запуска: сохранить состояние и пересобрать агента, если просили. */
+  async afterTurn(): Promise<void> {
+    this.save();
+    if (this.subagentsChanged()) {
+      // профиль сохранён, выключен или отменён (или файл правили руками): список субагентов
+      // инструмента task собирается вместе с агентом
+      this.reloadRequested = true;
+    }
+    if (this.reloadRequested || this.reloadAfterTurn) {
+      this.reloadRequested = false;
+      this.reloadAfterTurn = false;
+      try {
+        await this.rebuild();
+      } catch (err) {
+        const text = err instanceof Error ? err.message : String(err);
+        this.session.notify({
+          event: "notice",
+          level: "error",
+          text: `auto-reload failed: ${text}`,
+        });
+        return;
+      }
+      this.session.notify({
+        event: "notice",
+        level: "info",
+        text: "auto-reloaded — new capabilities are live",
+      });
+    }
+  }
+
+  private stamp(): string {
+    return subagentStamp(this.workdir, this.env);
+  }
+
+  private subagentsChanged(): boolean {
+    if (this.bundleValue === null || this.subagentsStamp === null) return false;
+    return this.stamp() !== this.subagentsStamp;
+  }
+
+  /** Остановить фоновые задачи и закрыть ресурсы агента (песочницу). */
+  async aclose(): Promise<void> {
+    this.unsubscribe();
+    await this.background.shutdown();
+    // под блокировкой: идущая сборка не оставит незакрытую песочницу
+    const bundle = await this.bundleLock.run(async () => {
+      const current = this.bundleValue;
+      this.bundleValue = null;
+      return current;
+    });
+    if (bundle !== null) await bundle.close();
+  }
+}
+
+export interface RuntimeRegistryOptions {
+  log: EventLog;
+  manager: AgentManager;
+  env: Env;
+  capacity?: number;
+}
+
+/** LRU runtime'ов сессий; занятые сессии никогда не выгружаются. */
+export class RuntimeRegistry {
+  readonly log: EventLog;
+  readonly manager: AgentManager;
+  readonly env: Env;
+  /** Сессии, чей законченный запуск ещё должен выполнить `afterTurn`. */
+  readonly finishing = new Set<string>();
+  /** Удаляемые сессии (`get` им отказывает). */
+  readonly deleting = new Set<string>();
+  private readonly build: SessionBuild;
+  private readonly capacity: number;
+  private readonly items = new Map<string, SessionRuntime>();
+  /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
+  private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
+  private readonly store: SessionStateStore;
+  /**
+   * Сессии без подтверждений (`POST /sessions` с `yolo`), чей runtime ещё не создан; только в
+   * памяти.
+   */
+  private readonly yolo = new Set<string>();
+
+  constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
+    this.build = build;
+    this.log = opts.log;
+    this.manager = opts.manager;
+    this.env = opts.env;
+    this.capacity = opts.capacity ?? 8;
+    this.store = new SessionStateStore(opts.env);
+  }
+
+  /**
+   * Настройки новой сессии от клиента (`POST /sessions`): провайдер и модель — в состоянии
+   * сессии (как `/model`), yolo — в памяти сервера.
+   */
+  configure(
+    sessionId: string,
+    workdir: string,
+    opts: { provider: string | null; model: string | null; yolo: boolean },
+  ): void {
+    if (opts.provider !== null || opts.model !== null) {
+      const state = this.store.load(sessionId, workdir);
+      state.provider = opts.provider;
+      state.model = opts.model;
+      this.store.save(state);
+    }
+    if (opts.yolo) this.yolo.add(sessionId);
+  }
+
+  /** Runtime, если он загружен. */
+  peek(sessionId: string): SessionRuntime | null {
+    return this.items.get(sessionId) ?? null;
+  }
+
+  /** Создаётся ли runtime `sessionId` прямо сейчас (удалять такую сессию нельзя). */
+  isLoading(sessionId: string): boolean {
+    return this.loading.has(sessionId);
+  }
+
+  /** Загруженные runtime'ы. */
+  all(): SessionRuntime[] {
+    return [...this.items.values()];
+  }
+
+  /** Идёт ли ход `sessionId` (или ждёт подтверждения). */
+  running(sessionId: string): boolean {
+    const info = this.manager.get(sessionId);
+    const runtime = this.items.get(sessionId);
+    return (info !== null && LIVE.has(info.status)) || (runtime?.session.busy ?? false);
+  }
+
+  private evictable(runtime: SessionRuntime): boolean {
+    return !(
+      this.running(runtime.id) ||
+      this.finishing.has(runtime.id) ||
+      runtime.lock.locked ||
+      // идущая сборка: запрос ждёт этот бандл, его песочницу закрывать нельзя
+      runtime.building ||
+      runtime.hasLiveTasks ||
+      runtime.session.pendingApprovals().length > 0
+    );
+  }
+
+  /**
+   * Runtime сессии `sessionId`; неизвестный id создаёт сессию с этим id. Сессия другой папки —
+   * {@link WorkdirMismatch}, удаляемая — {@link SessionDeleting}.
+   */
+  async get(sessionId: string, workdir: string): Promise<SessionRuntime> {
+    if (this.deleting.has(sessionId)) throw new SessionDeleting(sessionId);
+    const resolved = toAbsPath(resolve(workdir));
+    const loaded = this.items.get(sessionId);
+    if (loaded !== undefined) {
+      if (loaded.workdir !== resolved) throw new WorkdirMismatch(sessionId);
+      // в конец порядка LRU
+      this.items.delete(sessionId);
+      this.items.set(sessionId, loaded);
+      return loaded;
+    }
+    const inFlight = this.loading.get(sessionId);
+    if (inFlight !== undefined) {
+      if (inFlight.workdir !== resolved) throw new WorkdirMismatch(sessionId);
+      return inFlight.ready;
+    }
+    const info = this.log.info(sessionId);
+    if (info === null) this.log.create(resolved, { id: sessionId });
+    else if (info.workdir !== resolved) throw new WorkdirMismatch(sessionId);
+    const ready = this.load(sessionId, resolved);
+    this.loading.set(sessionId, { workdir: resolved, ready });
+    try {
+      return await ready;
+    } finally {
+      this.loading.delete(sessionId);
+    }
+  }
+
+  private async load(sessionId: string, resolved: AbsPath) {
+    const state = this.store.load(sessionId, resolved);
+    const stateDir = userStateDir(this.env);
+    try {
+      // как Python перед запуском: старые журналы (7 дней / 20 сессий) убираются; журнал под
+      // lock'ом (открытая сессия) не трогается
+      await gcUndo(resolved, { keep: sessionId, stateDir });
+    } catch {
+      // best effort: неудачная уборка не мешает работе
+    }
+    let undo: UndoJournal | null = null;
+    let undoOff: string | null = null;
+    try {
+      undo = await UndoJournal.open(resolved, sessionId, { stateDir });
+    } catch (err) {
+      // fail closed: без журнала, но сессия работает (как `luna run`)
+      undoOff = err instanceof Error ? err.message : String(err);
+      if (!(err instanceof UndoDisabled)) console.warn(`undo journal for ${sessionId}: ${undoOff}`);
+    }
+    // пока открывался журнал, сессию могли удалить
+    if (this.deleting.has(sessionId) || this.log.info(sessionId) === null) {
+      throw new SessionDeleting(sessionId);
+    }
+    const runtime = new SessionRuntime(state, Session.open(this.log, sessionId, { undo }), {
+      store: this.store,
+      build: this.build,
+      env: this.env,
+      undoOff,
+      // флаг переходит в runtime: выгрузка или удаление runtime забывает его вместе с ним
+      yolo: this.yolo.delete(sessionId),
+    });
+    if (this.deleting.has(sessionId)) {
+      await runtime.aclose();
+      throw new SessionDeleting(sessionId);
+    }
+    this.items.set(sessionId, runtime);
+    for (const [key, candidate] of [...this.items]) {
+      if (this.items.size <= this.capacity) break;
+      if (key !== sessionId && this.evictable(candidate)) {
+        if (this.items.delete(key)) await candidate.aclose();
+      }
+    }
+    return runtime;
+  }
+
+  /** Забыть и закрыть runtime. */
+  async drop(sessionId: string): Promise<void> {
+    this.yolo.delete(sessionId);
+    const runtime = this.items.get(sessionId);
+    if (runtime === undefined) return;
+    this.items.delete(sessionId);
+    await runtime.aclose();
+  }
+
+  /** Закрыть все runtime'ы. */
+  async aclose(): Promise<void> {
+    const all = [...this.items.values()];
+    this.items.clear();
+    for (const runtime of all) await runtime.aclose();
+    this.store.close();
+  }
+}
+
+/** Runtime запроса или ответ-ошибка (`400 workdir_mismatch`, `409 session_busy`). */
+export async function runtimeFor(
+  registry: RuntimeRegistry,
+  sessionId: string,
+  workdir: string,
+): Promise<SessionRuntime | Response> {
+  try {
+    return await registry.get(sessionId, workdir);
+  } catch (err) {
+    if (err instanceof WorkdirMismatch) {
+      return Response.json({ error: "workdir_mismatch" }, { status: 400 });
+    }
+    if (err instanceof SessionDeleting) {
+      return Response.json({ error: "session_busy" }, { status: 409 });
+    }
+    throw err;
+  }
+}
+
+export interface SessionBuildOptions {
+  env: Env;
+  /** Подменённый провайдер сессии (тесты — `FakeProvider`); нет — настроенный провайдер. */
+  providerFactory?: (runtime: SessionRuntime) => Provider;
+}
+
+/** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
+export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
+  const { env, providerFactory } = opts;
+  return (runtime) =>
+    buildAgent(runtime.config(), {
+      ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
+      env,
+      onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
+      planFlag: () => runtime.state.plan,
+      // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит
+      hooks: makeHooks(
+        () => (runtime.hadGoodConfig ? runtime.state : null),
+        () => runtime.pipelineConfig() as LunaConfig,
+      ),
+    });
+}
