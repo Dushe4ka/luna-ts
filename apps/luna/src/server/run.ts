@@ -14,8 +14,10 @@ import {
   processAlive,
   spawnDetached,
   userConfigDir,
+  userStateDir,
   withFileLockAsync,
 } from "@luna/core";
+import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
 import {
   keyFingerprints,
@@ -525,6 +527,9 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
         fingerprint: codeFingerprint(),
         // клиент с другим ключом в окружении узнает, что сервер ходит с прежним
         keys: keyFingerprints(deps.env, presetKeyVars()),
+        // клиент с другой базой или каталогом состояния узнает, что сервер пишет не туда
+        dbPath: dbPath(deps.env),
+        stateDir: userStateDir(deps.env),
       },
       deps.env,
     );

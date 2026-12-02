@@ -23,6 +23,10 @@ export interface TokenFile {
    * Самих ключей в файле нет. Нет поля — сервер старый, сверять не с чем.
    */
   keys?: Record<string, string>;
+  /** База `luna.db` сервера (клиент с другой предупреждается). Нет — сервер старый. */
+  dbPath?: string;
+  /** Каталог состояния сервера (журналы /undo). Нет — сервер старый. */
+  stateDir?: string;
 }
 
 /**
@@ -74,6 +78,8 @@ export function writeTokenFile(
     pid: number;
     fingerprint?: number | null;
     keys?: Record<string, string>;
+    dbPath?: string;
+    stateDir?: string;
   },
   env: Env,
 ): void {
@@ -82,6 +88,8 @@ export function writeTokenFile(
     out.fingerprint = data.fingerprint;
   }
   if (data.keys !== undefined) out.keys = data.keys;
+  if (data.dbPath !== undefined) out.dbPath = data.dbPath;
+  if (data.stateDir !== undefined) out.stateDir = data.stateDir;
   writePrivate(tokenPath(env), JSON.stringify(out));
 }
 

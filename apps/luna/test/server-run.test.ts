@@ -15,6 +15,7 @@ import {
   spawnDetached,
   toAbsPath,
   userConfigDir,
+  userStateDir,
 } from "@luna/core";
 import { keyFingerprint, readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
 import {
@@ -32,6 +33,7 @@ import {
   stopServer,
   TOKEN_ENV,
 } from "../src/server/run.ts";
+import { dbPath } from "../src/store.ts";
 import { cleanup, type Env, makeEnv } from "./support/server.ts";
 
 const POSIX = process.platform !== "win32";
@@ -446,6 +448,15 @@ describe("luna serve", () => {
       MY_LOCAL_API_KEY: keyFingerprint("sk-secret-local"),
     });
     expect(keyFingerprint("sk-secret-deepseek")).toMatch(/^[0-9a-f]{8}$/);
+  });
+});
+
+describe("server.json records where the server keeps its data", () => {
+  test("the database and the state dir", async () => {
+    await runServe(["--port", "4321"], { env, err: quiet, ...fakeListen({}) });
+    const data = readTokenFile(env);
+    expect(data?.dbPath).toBe(dbPath(env));
+    expect(data?.stateDir).toBe(userStateDir(env));
   });
 });
 

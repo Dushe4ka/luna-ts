@@ -31,8 +31,14 @@ import {
 import pkg from "../package.json" with { type: "json" };
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
-import { LunaConfigError } from "./config/credentials.ts";
-import { buildProvider, keyHint, mergeProviders } from "./config/providers.ts";
+import { getApiKey, LunaConfigError } from "./config/credentials.ts";
+import {
+  buildProvider,
+  keyHint,
+  mergeProviders,
+  type ProviderSpec,
+  resolveApiKey,
+} from "./config/providers.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
@@ -76,6 +82,9 @@ export interface ServerAddress {
   url: string;
   token: string;
   keys?: Record<string, string>;
+  /** База и каталог состояния сервера (`server.json`); нет — сервер старый. */
+  dbPath?: string;
+  stateDir?: string;
 }
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
@@ -187,6 +196,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     model,
     config,
     keyVar: registry[config.provider]?.envVar ?? null,
+    keySpec: registry[config.provider] ?? null,
   };
   if (values["no-server"]) return runInProcess(deps, run, provider, dbPath);
   return runThroughServer(deps, run);
@@ -201,22 +211,60 @@ interface RunSpec {
   config: LunaConfig;
   /** Переменная окружения с ключом провайдера (`null` — провайдер без ключа). */
   keyVar: string | null;
+  /** Описание провайдера (разрешение его ключа); `null` — неизвестен. */
+  keySpec: ProviderSpec | null;
 }
 
 /**
- * Предупреждение, если работающий сервер ходит к провайдеру с другим ключом из окружения, чем
- * у этого клиента: общий сервер живёт с окружением того, кто его запустил.
+ * Предупреждение, если работающий сервер ходит к провайдеру с другим ключом, чем этот клиент:
+ * общий сервер живёт с окружением того, кто его запустил. Ключ с обеих сторон разрешается
+ * одинаково (`resolveApiKey`): переменная окружения, иначе `credentials.toml`. Окружение
+ * сервера известно по отпечаткам в `server.json`; файл ключей у них общий (каталог настроек —
+ * тот же, где лежит `server.json`).
  */
 function keyWarning(run: RunSpec, env: CliDeps["env"], server: ServerAddress): string | null {
-  const name = run.keyVar;
-  // сервер записывает только ключи пресетов и `*_API_KEY`: другие сверить не с чем
-  if (name === null || server.keys === undefined || !fingerprinted(name)) return null;
-  const mine = env[name] ? keyFingerprint(env[name] as string) : undefined;
-  if (mine === server.keys[name]) return null;
+  const { keyVar: name, keySpec: spec } = run;
+  // сервер записывает только ключи пресетов и `*_API_KEY`: другие сверить не с чем; ключ
+  // проектного провайдера — только из файла, он у них общий
+  if (name === null || spec === null || spec.project) return null;
+  if (server.keys === undefined || !fingerprinted(name)) return null;
+  const print = (key: string | null | undefined) => (key ? keyFingerprint(key) : undefined);
+  const mine = print(resolveApiKey(run.config.provider, spec, env));
+  let fromFile: string | null = null;
+  try {
+    fromFile = getApiKey(run.config.provider, env);
+  } catch {
+    // нечитаемый файл: сервер его тоже не прочтёт
+  }
+  const theirs = server.keys[name] ?? print(fromFile);
+  if (mine === theirs) return null;
   return (
     `warning: the running Luna server has a different ${name} than this shell; ` +
     "stop the server so that the next luna run starts it with your environment\n"
   );
+}
+
+/**
+ * Предупреждения, если работающий сервер пишет в другую базу `luna.db` или другой каталог
+ * состояния, чем этот клиент (`LUNA_DB`, `XDG_STATE_HOME` у них разные).
+ */
+function placeWarnings(env: CliDeps["env"], server: ServerAddress): string[] {
+  const out: string[] = [];
+  const differs = (theirs: string | undefined, mine: string) =>
+    theirs !== undefined && resolve(theirs) !== resolve(mine);
+  const checks: Array<[string, string | undefined, string]> = [
+    ["database", server.dbPath, appDbPath(env)],
+    ["state dir", server.stateDir, userStateDir(env)],
+  ];
+  for (const [what, theirs, mine] of checks) {
+    if (differs(theirs, mine)) {
+      out.push(
+        `warning: the running Luna server uses another ${what} (${theirs}) than this shell ` +
+          `(${mine}); stop the server so that the next luna run starts it with your environment\n`,
+      );
+    }
+  }
+  return out;
 }
 
 /** Терминал ли у процесса (stdin и stderr). */
@@ -266,6 +314,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   }
   const warning = keyWarning(run, deps.env, server);
   if (warning !== null) deps.err(warning);
+  for (const text of placeWarnings(deps.env, server)) deps.err(text);
   const client = new LunaClient({ baseUrl: server.url, token: server.token });
   let sessionId: string;
   try {

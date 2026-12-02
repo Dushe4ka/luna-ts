@@ -51,7 +51,13 @@ let serverLog: Mock<typeof console.error>[];
  * окружением этого запуска и `deps.makeProvider` вместо настроенного провайдера.
  */
 const connectWith =
-  (opts: { keys?: Record<string, string>; env?: (env: CliDeps["env"]) => CliDeps["env"] } = {}) =>
+  (
+    opts: {
+      keys?: Record<string, string>;
+      env?: (env: CliDeps["env"]) => CliDeps["env"];
+      extra?: { dbPath?: string; stateDir?: string };
+    } = {},
+  ) =>
   async (clientEnv: CliDeps["env"]) => {
     connects++;
     const env = opts.env ? opts.env(clientEnv) : clientEnv;
@@ -70,7 +76,12 @@ const connectWith =
     });
     const served = serve(app);
     servers.push(served);
-    return { url: served.base, token: "t", ...(opts.keys ? { keys: opts.keys } : {}) };
+    return {
+      url: served.base,
+      token: "t",
+      ...(opts.keys ? { keys: opts.keys } : {}),
+      ...opts.extra,
+    };
   };
 const connect = connectWith();
 
@@ -754,6 +765,53 @@ describe("luna run through the server", () => {
       expect(stderr.join("")).not.toContain("test-key");
     });
   }
+
+  test("a server whose key comes from credentials.toml is not reported", async () => {
+    // сервер без ключа в окружении берёт его из credentials.toml — тот же, что у клиента
+    deps.env.DEEPSEEK_API_KEY = "from-file";
+    mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+    writeFileSync(
+      join(dir, "cfg", "luna", "credentials.toml"),
+      '[deepseek]\napi_key = "from-file"\n',
+    );
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ keys: {} });
+    expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("different DEEPSEEK_API_KEY");
+  });
+
+  test("a server whose environment key differs from this shell's file key is reported", async () => {
+    delete deps.env.DEEPSEEK_API_KEY;
+    mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+    writeFileSync(
+      join(dir, "cfg", "luna", "credentials.toml"),
+      '[deepseek]\napi_key = "from-file"\n',
+    );
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ keys: { DEEPSEEK_API_KEY: keyFingerprint("server-env") } });
+    expect(await main(["run", "--provider", "deepseek", "x"], deps)).toBe(0);
+    expect(stderr.join("")).toContain("different DEEPSEEK_API_KEY");
+    expect(stderr.join("")).not.toContain("from-file");
+  });
+
+  for (const [what, field] of [
+    ["database", "dbPath"],
+    ["state dir", "stateDir"],
+  ] as const) {
+    test(`a running server with another ${what} is reported`, async () => {
+      deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+      deps.connect = connectWith({ extra: { [field]: join(dir, "elsewhere") } });
+      expect(await main(["run", "x"], deps)).toBe(0);
+      expect(stderr.join("")).toContain(`the running Luna server uses another ${what}`);
+    });
+  }
+
+  test("a running server with the same database and state dir is not reported", async () => {
+    deps.makeProvider = () => new FakeProvider([FakeProvider.text("ok")]);
+    deps.connect = connectWith({ extra: { dbPath: db, stateDir: join(stateHome, "luna") } });
+    expect(await main(["run", "x"], deps)).toBe(0);
+    expect(stderr.join("")).not.toContain("the running Luna server uses another");
+  });
 
   test("a connection lost after a signal still exits with the signal's code", async () => {
     const app = createApp({
