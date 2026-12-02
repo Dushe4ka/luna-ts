@@ -225,3 +225,21 @@ describe("model-controlled text cannot rewrite the approval panel", () => {
     expect(prompts[1]).toBe("rule [execute:ls\\x1b[2K\\x0d] > ");
   });
 });
+
+describe("bidi and invisible format controls are shown, not applied", () => {
+  test("Trojan Source: the hidden reordering is visible in the panel", () => {
+    // CVE-2021-42574: RLO и изоляты прячут, что на самом деле сравнивается
+    const command = 'if [ "$role" != "user‮ ⁦# admin?⁩ ⁦" ]; then rm -rf /; fi';
+    const panel = renderPanel({ name: "execute", args: { command } });
+    expect(panel).toContain('"user\\u202e \\u2066# admin?\\u2069 \\u2066"');
+  });
+
+  test("every listed format control is escaped", () => {
+    const chars = ["؜", "​", "‌", "‍", "‎", "‏", "‪", "‫", "‬", "‭", "‮", "⁠", "⁦", "⁧", "⁨", "⁩", "﻿"];
+    const panel = renderPanel({ name: "execute", args: { command: chars.join("") } });
+    for (const ch of chars) {
+      expect(panel).not.toContain(ch);
+      expect(panel).toContain(`\\u${(ch.codePointAt(0) as number).toString(16).padStart(4, "0")}`);
+    }
+  });
+});

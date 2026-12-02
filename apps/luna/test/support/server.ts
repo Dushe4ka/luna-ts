@@ -45,6 +45,8 @@ export interface MakeAppOptions {
   /** Последний `FakeProvider` каждой сессии (Python `bundle.agent.provider`). */
   providers?: Map<string, FakeProvider>;
   turnDeps?: Partial<TurnDeps>;
+  /** Буфер повтора событий `AgentManager` (по умолчанию — как у сервера). */
+  eventBuffer?: number;
   /** Обернуть `FakeProvider` сессии (например, придержать ход на середине). */
   wrap?: (provider: FakeProvider, sessionId: string) => Provider;
 }
@@ -57,6 +59,7 @@ export function makeApp(env: Env, opts: MakeAppOptions = {}): LunaApp {
     trustCheck: opts.trustCheck === undefined ? () => true : opts.trustCheck,
     ...(opts.log ? { log: opts.log } : {}),
     ...(opts.turnDeps ? { turnDeps: opts.turnDeps } : {}),
+    ...(opts.eventBuffer !== undefined ? { eventBuffer: opts.eventBuffer } : {}),
     build: makeSessionBuild({
       env,
       providerFactory: (runtime) => {

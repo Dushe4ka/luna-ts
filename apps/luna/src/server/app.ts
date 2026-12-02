@@ -73,6 +73,8 @@ export interface CreateAppOptions {
   routes?: (app: Hono, state: ServerState) => void;
   /** Подменить зависимости хода (тесты; Python — `monkeypatch`). */
   turnDeps?: Partial<TurnDeps>;
+  /** Буфер повтора событий хода (`AgentManager`); по умолчанию `EVENT_BUFFER`. */
+  eventBuffer?: number;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -82,7 +84,10 @@ const digest = (text: string) => createHash("sha256").update(text, "utf8").diges
 export function createApp(opts: CreateAppOptions): LunaApp {
   const log = opts.log ?? new EventLog(dbPath(opts.env));
   let state: ServerState;
-  const manager = new AgentManager({ onDone: (info) => state.onRunDone?.(info) });
+  const manager = new AgentManager({
+    onDone: (info) => state.onRunDone?.(info),
+    ...(opts.eventBuffer !== undefined ? { buffer: opts.eventBuffer } : {}),
+  });
   state = {
     env: opts.env,
     log,

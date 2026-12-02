@@ -218,9 +218,11 @@ The turn runs in the server, not in the request: the stream only
 finishes, is logged, and can be replayed with `GET /sessions/{id}/events`.
 Each event of the run carries an extra `"index"` (see `/events`), so a
 dropped client can resume from the last one it saw. A client that stops
-reading is not buffered forever: once its stream has a large backlog
-(TS server: 50 000 events or 64 MiB) the server ends that stream without a
-final event, and the client re-attaches with `/events?after=`. Out-of-turn events of
+reading is not buffered forever: once its stream has a large backlog (TS
+server: half the replay buffer — 2 500 of its 5 000 events — or 32 Mi
+characters of event JSON) the server ends that stream without a final
+event, and the client re-attaches with `/events?after=`. The cap is kept
+within the replay buffer, so a prompt re-attach loses nothing. Out-of-turn events of
 the session (`background_done` of a `task(background=true)`, an
 `approval_needed` asked by a background subagent) are interleaved as they
 happen and carry no `index`. A second message while a turn runs is `409
@@ -451,6 +453,13 @@ no `index`), then — while the run is live — new events, until its final
 one. For a session that is not running the response ends after the replay.
 A run that died without a final event (an unexpected server-side
 exception) is closed with a synthetic `error` (or `cancelled`) event.
+
+The replay buffer holds the last events of the run (TS server: 5 000). When
+events of the run with `index > after` have already left it, the replay
+starts with a `notice` (level `warn`, no `index`) naming them — e.g.
+`"events 0–5 of this run are no longer in the server's replay buffer"` —
+and then continues with the oldest retained event; a gap is never silent.
+(TS server; a Python server replays what it has without the notice.)
 
 ```json
 → GET /sessions/s1/events?after=2

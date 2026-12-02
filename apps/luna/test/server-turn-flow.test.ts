@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Agent, FakeProvider, type Session } from "@luna/core";
-import type { TurnEvent } from "@luna/protocol";
+import { emptyUsage, type TurnEvent } from "@luna/protocol";
 import { createApp } from "../src/server/app.ts";
 import { Follower } from "../src/server/turns.ts";
 import { beforeTurn, prepareTurn } from "../src/turn/engine.ts";
@@ -19,6 +19,7 @@ import {
   serve,
   settle,
   stripIndex,
+  until,
 } from "./support/server.ts";
 import { bunScript, posix } from "./support/shellcmd.ts";
 
@@ -395,11 +396,54 @@ describe("a follower that does not read is bounded", () => {
     other.close();
   });
 
-  test("the byte cap counts the event's wire size", async () => {
-    const { app } = start({ turnDeps: { followerMaxBytes: 100 } });
+  test("the size cap counts the event's wire characters", async () => {
+    const { app } = start({ turnDeps: { followerMaxChars: 100 } });
     const slow = new Follower(app.state, "t1");
     slow.runEvent({ event: "text_delta", text: "a".repeat(60) });
     slow.runEvent({ event: "text_delta", text: "b".repeat(60) });
     expect(await slow.next()).toBeNull();
+  });
+
+  /** Агент: `count` событий, затем ждёт `gate` и заканчивает ход. */
+  const burst = (count: number, gate: Promise<void> = Promise.resolve()) => ({
+    async *run(): AsyncGenerator<TurnEvent> {
+      for (let k = 0; k < count; k++) yield { event: "text_delta", text: `e${k}` };
+      await gate;
+      yield { event: "turn_done", usage: emptyUsage(), cost: null, stop_reason: "end" };
+    },
+  });
+
+  test("the event cap stays within the replay buffer: a cut follower resumes losslessly", async () => {
+    const { app, s } = start({ eventBuffer: 10 });
+    const runtime = await app.state.runtimes.get("t1", project);
+    const slow = new Follower(app.state, "t1");
+    const gate = Promise.withResolvers<void>();
+    app.state.manager.start(burst(8, gate.promise), runtime.session, "x");
+    await until(() => app.state.manager.events("t1").length === 8);
+    // предел — половина буфера (5): поток закрыт, не дочитав
+    expect(await slow.next()).toBeNull();
+    const resp = await s.fetch("/sessions/t1/events?after=-1");
+    const reading = readSse(resp);
+    await Bun.sleep(20);
+    gate.resolve();
+    const events = await reading;
+    expect(events.map((e) => e.index)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(events.some((e) => e.event === "notice")).toBe(false);
+  });
+
+  test("attaching after events the buffer no longer has starts with a gap notice", async () => {
+    const { app, s } = start({ eventBuffer: 10 });
+    const runtime = await app.state.runtimes.get("t1", project);
+    app.state.manager.start(burst(15), runtime.session, "x");
+    await app.state.manager.wait("t1");
+    const events = await readSse(await s.fetch("/sessions/t1/events?after=-1"));
+    expect(events[0]).toEqual({
+      event: "notice",
+      level: "warn",
+      text: "events 0–5 of this run are no longer in the server's replay buffer",
+    });
+    expect(events.slice(1).map((e) => e.index)).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    const later = await readSse(await s.fetch("/sessions/t1/events?after=5"));
+    expect(later[0]?.index).toBe(6);
   });
 });

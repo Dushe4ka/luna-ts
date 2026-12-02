@@ -100,20 +100,27 @@ export function describeAction(request: ApprovalAction): string {
   }
 }
 
-/** Управляющие символы, кроме `\n` и `\t`: C0, DEL и C1 (U+0080–U+009F), в том числе ESC. */
-// biome-ignore lint/suspicious/noControlCharactersInRegex: ищем именно управляющие символы
-const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+/**
+ * Управляющие символы, кроме `\n` и `\t`: C0, DEL и C1 (U+0080–U+009F), в том числе ESC; и
+ * невидимые символы формата, меняющие порядок или вид текста (Trojan Source): ALM U+061C,
+ * U+200B–U+200F, U+202A–U+202E, U+2060, изоляты U+2066–U+2069, BOM U+FEFF.
+ */
+const CONTROL =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: ищем именно управляющие символы
+  /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
 
 /**
  * Текст модели — видимым: управляющие символы (ESC/CSI, BS, BEL, CR, C1…) показываются как
- * `\x1b`, `\x08`… Иначе аргументы вызова могли бы стереть или переписать в терминале то, что
- * пользователь одобряет.
+ * `\x1b`, `\x08`…, символы формата — как `\u202e`… Иначе аргументы вызова могли бы стереть,
+ * переписать или переставить в терминале то, что пользователь одобряет.
  */
 export function visible(text: string): string {
-  return text.replace(
-    CONTROL,
-    (ch) => `\\x${(ch.codePointAt(0) as number).toString(16).padStart(2, "0")}`,
-  );
+  return text.replace(CONTROL, (ch) => {
+    const code = ch.codePointAt(0) as number;
+    return code <= 0xff
+      ? `\\x${code.toString(16).padStart(2, "0")}`
+      : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
 }
 
 /**

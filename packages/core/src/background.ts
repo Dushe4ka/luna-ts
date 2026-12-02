@@ -87,16 +87,31 @@ function untilCancelled<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
 class EventBuffer {
   private items: IndexedEvent[] = [];
   private head = 0;
+  /** `index` первого события запуска (`null` — событий ещё не было). */
+  private first: number | null = null;
 
   constructor(private readonly limit: number) {}
 
   push(event: IndexedEvent): void {
+    if (this.first === null) this.first = event.index;
     this.items.push(event);
     if (this.items.length - this.head > this.limit) this.head++;
     if (this.head >= this.limit) {
       this.items = this.items.slice(this.head);
       this.head = 0;
     }
+  }
+
+  /**
+   * Вытесненные из буфера события этого запуска с `index > after`: `[первый, последний]`
+   * или `null`, если повтор с `after` ничего не теряет.
+   */
+  dropped(after: number): [number, number] | null {
+    const oldest = this.items[this.head];
+    if (this.first === null || oldest === undefined) return null;
+    const from = Math.max(this.first, after + 1);
+    const to = oldest.index - 1;
+    return from <= to ? [from, to] : null;
   }
 
   /** События с `index > after`, старые первыми. */
@@ -344,6 +359,9 @@ export type RunListener = (event: IndexedEvent) => void;
 /** То, что умеет запускать `AgentManager`: агент или обёртка над его `run`. */
 export type RunnableAgent = Pick<Agent, "run">;
 
+/** Сколько последних событий хода `AgentManager` хранит для повтора по умолчанию. */
+export const EVENT_BUFFER = 5000;
+
 export interface AgentManagerOptions {
   maxParallel?: number;
   /** Вызывается один раз, когда запуск закончился (любым образом). */
@@ -382,7 +400,7 @@ export class AgentManager {
   constructor(opts: AgentManagerOptions = {}) {
     this.semaphore = new Semaphore(opts.maxParallel ?? 4);
     this.onDone = opts.onDone;
-    this.limit = opts.buffer ?? 5000;
+    this.limit = opts.buffer ?? EVENT_BUFFER;
   }
 
   /** Запустить один ход `session`, не привязанный ни к какому клиенту. */
@@ -532,6 +550,19 @@ export class AgentManager {
   /** Id сессий, чей запуск ещё идёт или ждёт слота. */
   liveSessions(): string[] {
     return [...this.live.keys()];
+  }
+
+  /** Сколько последних событий хода хранится для повтора. */
+  get bufferLimit(): number {
+    return this.limit;
+  }
+
+  /**
+   * События запуска с `index > after`, которых в буфере уже нет: `[первый, последний]` или
+   * `null` — повтор с `after` полный.
+   */
+  dropped(sessionId: string, after = -1): [number, number] | null {
+    return this.buffers.get(sessionId)?.dropped(after) ?? null;
   }
 
   /** События хода из буфера с `index > after` (по умолчанию все). */

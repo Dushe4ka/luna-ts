@@ -12,6 +12,7 @@ import {
   type AgentManager,
   argsPreview,
   decisionFromWire,
+  EVENT_BUFFER,
   type EventRecord,
   type IndexedEvent,
   LunaError,
@@ -51,9 +52,14 @@ export const LUNA_NOTICE = "luna_notice";
 /** Интервал keep-alive комментариев SSE, как у `sse_starlette` (15 с). */
 export const PING_SECONDS = 15;
 
-/** Очередь потока, который не читает (клиент завис): с запасом на длинный ход. */
-export const FOLLOWER_MAX_EVENTS = 50_000;
-export const FOLLOWER_MAX_BYTES = 64 * 1024 * 1024;
+/**
+ * Очередь потока, который не читает (клиент завис). Предел событий — не больше половины
+ * буфера повтора `AgentManager` (см. {@link followerCap}): закрытый поток переподключается с
+ * `after` без потерь, пока не опубликована ещё половина буфера.
+ */
+export const FOLLOWER_MAX_EVENTS = Math.floor(EVENT_BUFFER / 2);
+/** То же в символах JSON событий (UTF-16 единицы `JSON.stringify(...).length`). */
+export const FOLLOWER_MAX_CHARS = 32 * 1024 * 1024;
 
 type NoticeLevel = "dim" | "info" | "ok" | "warn" | "error";
 
@@ -76,8 +82,8 @@ export interface TurnDeps {
    * поток закрывается (клиент переподключается через `/events?after=`).
    */
   followerMaxEvents: number;
-  /** То же в байтах событий на проводе (JSON). */
-  followerMaxBytes: number;
+  /** То же в символах событий на проводе (длина JSON в UTF-16 единицах). */
+  followerMaxChars: number;
 }
 
 export const defaultTurnDeps = (): TurnDeps => ({
@@ -86,7 +92,7 @@ export const defaultTurnDeps = (): TurnDeps => ({
   deliverNotices: () => {},
   pingMs: PING_SECONDS * 1000,
   followerMaxEvents: FOLLOWER_MAX_EVENTS,
-  followerMaxBytes: FOLLOWER_MAX_BYTES,
+  followerMaxChars: FOLLOWER_MAX_CHARS,
 });
 
 /** Python `type(exc).__name__`. */
@@ -261,6 +267,17 @@ export function closingEvent(info: RunInfo, events: readonly TurnEvent[]): TurnE
 
 // -- подписчики --------------------------------------------------------------------
 
+/**
+ * Предел событий в очереди одного потока: заданный, но не больше половины буфера повтора, —
+ * иначе закрытый поток не смог бы повторить пропущенное через `/events?after=`.
+ */
+export function followerCap(state: ServerState): number {
+  return Math.max(
+    1,
+    Math.min(state.turnDeps.followerMaxEvents, Math.floor(state.manager.bufferLimit / 2)),
+  );
+}
+
 /** Элемент очереди: событие запуска (`run`) или событие сессии вне хода. */
 interface Item {
   run: boolean;
@@ -282,7 +299,7 @@ export class Follower {
   private ended = false;
   /** Запуск, за которым следит поток (`null` — ещё не начат или не известен). */
   private run: RunInfo | null = null;
-  /** Байт событий в очереди. */
+  /** Символов JSON событий в очереди. */
   private queued = 0;
 
   constructor(
@@ -307,10 +324,9 @@ export class Follower {
       return;
     }
     const size = JSON.stringify(event).length;
-    const deps = this.state.turnDeps;
     if (
-      this.items.length + 1 > deps.followerMaxEvents ||
-      this.queued + size > deps.followerMaxBytes
+      this.items.length + 1 > followerCap(this.state) ||
+      this.queued + size > this.state.turnDeps.followerMaxChars
     ) {
       // клиент не читает: поток закрывается, а не копит память сервера; ход идёт дальше,
       // клиент повторит пропущенное через `/events?after=`
@@ -465,6 +481,12 @@ export function taskInfoWire(info: TaskInfo): Record<string, unknown> {
     ok: info.ok,
     summary: info.summary,
   };
+}
+
+/** Уведомление `/events` о событиях, которых в буфере повтора уже нет. */
+export function gapText([from, to]: [number, number]): string {
+  const range = from === to ? `event ${from}` : `events ${from}–${to}`;
+  return `${range} of this run are no longer in the server's replay buffer`;
 }
 
 /** Python `int(text)` для строки запроса: `null`, если это не целое. */
@@ -682,6 +704,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     if (runtime !== null) follower.attach(runtime);
     // один синхронный снимок: буфер и был ли запуск жив *тогда*
     const backlog: IndexedEvent[] = manager.events(sessionId, after);
+    const gap = manager.dropped(sessionId, after);
     const info = manager.get(sessionId);
     const live = info !== null && LIVE.has(info.status);
     const pending = runtime !== null ? runtime.pendingOutOfTurn() : [];
@@ -689,6 +712,10 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     if (c.req.raw.signal.aborted) follower.close();
     return sse(c, state.turnDeps.pingMs, follower, async (send) => {
       let last = after;
+      if (gap !== null) {
+        // часть запуска вытеснена из буфера: клиент узнаёт о пропуске, а не теряет его молча
+        await send({ event: "notice", level: "warn", text: gapText(gap) });
+      }
       for (const event of backlog) {
         last = event.index;
         await send(relevel(event));
