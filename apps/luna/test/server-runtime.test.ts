@@ -33,7 +33,7 @@ beforeEach(() => {
   ({ tmp, env } = makeEnv("runtime-"));
   wd = join(tmp, "проект");
   mkdirSync(wd);
-  wd = realpathSync(wd);
+  wd = realpathSync.native(wd);
   log = new EventLog(join(tmp, "log.db"));
 });
 afterEach(async () => {

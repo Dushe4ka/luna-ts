@@ -70,8 +70,8 @@ describe("one agent per session", () => {
     const agentB = (await two.bundle()).agent;
     expect((await one.bundle()).agent).toBe(agentA); // один раз на сессию
     expect(agentA).not.toBe(agentB);
-    expect(agentA.workspace.root).toBe(realpathSync(a) as never);
-    expect(agentB.workspace.root).toBe(realpathSync(b) as never);
+    expect(agentA.workspace.root).toBe(realpathSync.native(a) as never);
+    expect(agentB.workspace.root).toBe(realpathSync.native(b) as never);
   });
 
   test("history survives a server restart", async () => {

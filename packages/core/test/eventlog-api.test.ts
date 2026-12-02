@@ -18,11 +18,17 @@ import { userMessage } from "@luna/protocol";
 const wd = toAbsPath(tmpdir());
 let dirs: string[] = [];
 let logs: EventLog[] = [];
+let indexes: ProjectIndex[] = [];
 afterEach(() => {
   for (const l of logs) l.close();
   logs = [];
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  for (const p of indexes) p.close();
+  indexes = [];
+  const pending = dirs;
   dirs = [];
+  for (const d of pending) {
+    rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 function fileLog(name = "s.db"): { log: EventLog; path: string } {
   const dir = mkdtempSync(join(tmpdir(), "elog-"));
@@ -243,6 +249,7 @@ describe("schema migration", () => {
     ]);
     raw.close();
     const projects = new ProjectIndex(path);
+    indexes.push(projects);
     projects.trust(wd);
     const log = new EventLog(path);
     logs.push(log);

@@ -131,8 +131,11 @@ beforeEach(() => {
 afterEach(async () => {
   for (const served of servers) await served.close();
   for (const spy of serverLog) spy.mockRestore();
-  rmSync(dir, { recursive: true, force: true });
-  rmSync(stateHome, { recursive: true, force: true });
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } finally {
+    rmSync(stateHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
 
 describe("luna CLI", () => {
@@ -822,11 +825,16 @@ describe("luna run through the server", () => {
         env: deps.env,
         providerFactory: () => ({
           name: "dropping",
-          async *stream(): AsyncGenerator<ModelEvent> {
+          async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
             process.emit("SIGTERM");
             // сервер падает целиком: ни отмена, ни поток хода не доходят
             listener.stop(true);
-            await new Promise(() => {});
+            // ход держится до отмены при `shutdown`, иначе тот не закроет базу (EBUSY на Windows)
+            await new Promise((_, reject) => {
+              request.signal.addEventListener("abort", () => reject(request.signal.reason), {
+                once: true,
+              });
+            });
           },
         }),
       }),
@@ -837,6 +845,7 @@ describe("luna run through the server", () => {
       expect(await main(["run", "x"], deps)).toBe(143);
     } finally {
       listener.stop(true);
+      await shutdown(app);
     }
   });
 
