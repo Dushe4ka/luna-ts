@@ -31,6 +31,7 @@ import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunOptions, type RunResult, runArgv } from "./platform/process.ts";
 import { comparePy, pyRepr, pyStr, pyTruthy, rstrip, strip } from "./policy/pystr.ts";
 import { argsPreview, fail, failure, ok, type Tool } from "./tools/base.ts";
+import { isDir, isFile, isWithin } from "./util/fsx.ts";
 import { ensureProjectDir, writeProjectFile } from "./util/projectwrite.ts";
 import { PY_UNPRINTABLE, pyYamlDump, pyYamlLoad } from "./util/pyyaml.ts";
 import { Workspace } from "./workspace.ts";
@@ -124,8 +125,6 @@ function statOrNull(path: string): ReturnType<typeof statSync> | null {
   }
 }
 
-const isDir = (path: string): boolean => statOrNull(path)?.isDirectory() === true;
-const isFile = (path: string): boolean => statOrNull(path)?.isFile() === true;
 const exists = (path: string): boolean => statOrNull(path) !== null;
 
 /** Ссылка на месте каталога скила: удаление или замена стёрли бы её цель. */
@@ -135,12 +134,6 @@ function isLink(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Python `Path.is_relative_to` для уже разрешённых путей. */
-function isWithin(path: string, root: string): boolean {
-  const rel = relative(root, path);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 /** Части `dest.dir` от `dest.root` или `null`, если каталог вне корня уже по пути. */

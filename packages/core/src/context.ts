@@ -8,7 +8,6 @@ import {
   openSync,
   readdirSync,
   readSync,
-  statSync,
 } from "node:fs";
 import { machine, type } from "node:os";
 import { basename, join } from "node:path";
@@ -29,6 +28,7 @@ import {
 } from "./policy/pystr.ts";
 import { ShlexError, shlexSplit } from "./policy/shlex.ts";
 import type { SkillInfo } from "./skills.ts";
+import { isDir, isFile } from "./util/fsx.ts";
 import { Workspace } from "./workspace.ts";
 
 export const MAX_ATTACH = 100_000;
@@ -108,22 +108,6 @@ function inside(workspace: Workspace, rel: string): string | null {
   } catch (err) {
     if (err instanceof ToolError) return null;
     throw err;
-  }
-}
-
-function isFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
   }
 }
 

@@ -27,9 +27,10 @@ import {
   readdirSync,
   readSync,
 } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import {
   comparePy,
+  isWithin,
   pySlice,
   pyYamlLoad,
   realpathLoose,
@@ -66,12 +67,6 @@ export interface LoadOptions {
   env: Env;
   /** Доверена ли папка `workdir`; нет — команд нет совсем (ни проектных, ни пользовательских). */
   trusted: boolean;
-}
-
-/** Python `Path.is_relative_to` для уже разрешённых путей. */
-function isWithin(path: string, root: string): boolean {
-  const rel = relative(root, path);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 /** Python `Path.stem`. */

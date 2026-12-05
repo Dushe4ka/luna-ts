@@ -21,6 +21,7 @@ import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
 import { runGit } from "./platform/git.ts";
 import { type AbsPath, realpathLoose, userStateDir } from "./platform/paths.ts";
 import { comparePy, splitlines } from "./policy/pystr.ts";
+import { isDir, isFile, isWithinReal } from "./util/fsx.ts";
 
 /**
  * Состояние Luna, которое никогда не входит в снимок: worktree субагентов и журналы /undo
@@ -139,21 +140,13 @@ function secureStatePath(stateDir: string, target: string, root: string, create:
         `undo is off: Luna's state path ${current} is a symlink or not a directory; remove it`,
       );
     }
-    if (isWithin(current, root)) {
+    if (isWithinReal(current, root)) {
       throw new UndoDisabled(
         `undo is off: Luna's state directory ${current} is inside the project; ` +
           "set XDG_STATE_HOME outside it",
       );
     }
   }
-}
-
-/** `child` совпадает с `parent` или лежит внутри (без учёта регистра на macOS/Windows). */
-function isWithin(child: string, parent: string): boolean {
-  const norm = (p: string) =>
-    IS_WIN || IS_MAC ? realpathLoose(p).toLowerCase() : realpathLoose(p);
-  const rel = relative(norm(parent), norm(child));
-  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
 }
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -311,22 +304,6 @@ function note(
 function decode(image: Image): string {
   if (image.kind !== "bytes") return "";
   return new TextDecoder().decode(Buffer.from(image.data ?? "", "base64"));
-}
-
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function isFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
 }
 
 function isSymlink(path: string): boolean {
@@ -609,7 +586,7 @@ export class UndoJournal {
   ): Promise<UndoJournal> {
     const resolved = realpathLoose(root) as AbsPath;
     const stateDir = opts.stateDir ?? userStateDir();
-    if (isWithin(stateDir, resolved)) {
+    if (isWithinReal(stateDir, resolved)) {
       throw new UndoDisabled(
         `undo is off: Luna's state directory ${stateDir} is inside the project; ` +
           "set XDG_STATE_HOME outside it",
@@ -1129,7 +1106,7 @@ export async function gcUndo(
   const keepMax = opts.keepMax ?? 20;
   const resolved = realpathLoose(root) as AbsPath;
   const stateDir = opts.stateDir ?? userStateDir();
-  if (isWithin(stateDir, resolved)) return; // undo выключен (см. `UndoDisabled`)
+  if (isWithinReal(stateDir, resolved)) return; // undo выключен (см. `UndoDisabled`)
   const state = undoStateDir(resolved, stateDir);
   try {
     secureStatePath(stateDir, join(state, "sessions"), resolved, false);
@@ -1153,7 +1130,7 @@ export async function gcUndo(
     // ссылка вместо журнала сессии: через неё lock и удаление ушли бы в её цель
     .filter((name) => {
       const path = join(base, name);
-      return name !== opts.keep && !isSymlink(path) && isDir(path) && !isWithin(path, resolved);
+      return name !== opts.keep && !isSymlink(path) && isDir(path) && !isWithinReal(path, resolved);
     })
     .map((name) => ({ name, path: join(base, name), mtime: mtime(join(base, name)) }))
     .sort((x, y) => x.mtime - y.mtime);
