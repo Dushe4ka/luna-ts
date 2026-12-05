@@ -15,9 +15,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AbsPath,
+  EventLog,
   FakeProvider,
   type ModelEvent,
   type ModelRequest,
+  makeTitle,
   ProjectIndex,
   type Provider,
   runArgv,
@@ -32,6 +34,7 @@ import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
 import { keyFingerprint } from "../src/server/auth.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
+import { dbPath as appDbPath } from "../src/store.ts";
 import { type Served, serve, until } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
@@ -1111,6 +1114,21 @@ describe("luna run through the server", () => {
       await server.close();
     }
   });
+
+  for (const path of [[], ["--no-server"]]) {
+    test(`the session title is make_title of the prompt line${path.length ? " (--no-server)" : ""}`, async () => {
+      const prompt = `  fix   the\n\tbug ${"x".repeat(100)}`;
+      expect(await main(["run", ...path, prompt], deps)).toBe(0);
+      const log = new EventLog(appDbPath(deps.env));
+      try {
+        const titles = log.list(undefined, 10).map((i) => i.title);
+        expect(titles).toEqual([makeTitle(prompt)]);
+        expect(titles[0]).toBe(`fix the bug ${"x".repeat(60)}…`);
+      } finally {
+        log.close();
+      }
+    });
+  }
 
   test("--no-server runs the turn in this process", async () => {
     expect(await main(["run", "--no-server", "о чём?"], deps)).toBe(0);

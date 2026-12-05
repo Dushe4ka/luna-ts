@@ -10,6 +10,7 @@ import {
   isPricingCacheStale,
   loadPricingCache,
   lookup,
+  makeTitle,
   PinnedFiles,
   ProjectIndex,
   type Provider,
@@ -572,7 +573,8 @@ async function runInProcess(
   const config = run.config;
   const workspace = new Workspace(config.workdir);
   const log = new EventLog(dbPath);
-  const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
+  // заголовок — после `prepareTurn`, как Python `run_once`: `make_title(title_line)`
+  const sessionId = log.create(workspace.root);
   try {
     // как Python `_run_core`: старые журналы (7 дней / 20 сессий) убираются перед запуском
     await gcUndo(workspace.root, { keep: sessionId, stateDir: userStateDir(deps.env) });
@@ -649,6 +651,7 @@ async function runInProcess(
       workdir: workspace.root,
       subagentNames: new Set(),
     });
+    if (!log.info(sessionId)?.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
     await beforeTurn(state);
     const input = { text: prepared.text, images: prepared.images };
     const session = Session.open(log, sessionId, { undo: undo ?? null });
