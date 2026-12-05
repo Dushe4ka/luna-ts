@@ -319,6 +319,40 @@ directly. The shape mirrors `luna.commands.base.CommandResult.to_json()`:
 `confirm` (yes/no), an optional `prompt` (re-submit as a message) and
 `effects` (side effects the client should reflect, e.g. a plan-mode flip).
 
+#### Command kinds mid-turn
+
+| Kind | Mid-turn | Notes |
+|---|---|---|
+| `read` | allowed | answers at once, writes no session state |
+| `mutate` | `409 session_busy` | changes session state or files |
+| `prompt` | `409 session_busy` | becomes a message to the agent |
+| unknown command | `409 session_busy` | answers the usual `неизвестная команда <name> — /help` notice when idle |
+| `ui` | `400 client_command` | the client runs it itself; never sent here |
+
+`/undo`, `/redo` and `/rewind` additionally answer `409 session_busy` while
+the session has queued or running background tasks (a background run may
+still be writing its files). Other errors: `400 bad_request` (the body is
+not an object or `line` is not a string). A user command file over 256 KiB
+is skipped.
+
+Result fields in short: `text` (markdown to show), `notices` (`{level, text}`),
+`choice` / `confirm` (a question — see below), `prompt` (send as a message),
+`effects` (a dict of what changed).
+
+- `choice`: `{title, options: [[value, label], …], resubmit}`. The client
+  asks the user to pick one option and re-sends `resubmit` with `{value}`
+  replaced by the chosen value. An option whose value is `""` is a group
+  header: shown, never picked. This is the picker of `/model` and
+  `/provider`. It is a field of the result (as in Python), **not** an effect.
+- `confirm`: `{question, resubmit, cancelled}`. On "yes" the client re-sends
+  `resubmit`; on "no" it shows `cancelled`.
+- Known `effects` keys: `plan` (bool, `/plan`), `session` (new id, `/fork`),
+  `model` / `provider` (a switch), `need_key` (see below), `undo_depth`
+  (`/undo`, `/redo`, `/rewind`), `path` (`/export`), `reload_after_turn`
+  (`/init`: rebuild the agent after the turn it asks for), `pinned` (count,
+  `/add`, `/drop`), `agent_rebuilt` (`/reload`). Clients ignore
+  keys they do not know.
+
 Commands of kind `"mutate"` are refused with `409 session_busy` while a
 turn runs; `"read"` commands answer mid-turn (`/steer` queues guidance for the
 running turn, `/btw` answers a side question without logging it). `/fork`

@@ -9,7 +9,6 @@ import {
   gcUndo,
   isPricingCacheStale,
   loadPricingCache,
-  lookup,
   makeTitle,
   PinnedFiles,
   ProjectIndex,
