@@ -84,13 +84,14 @@ function stripUndefined(e: Entry): Entry {
 
 /**
  * Лучшая запись каталога для модели. Цены: overrides пользователя → кэш OpenRouter `cache`
- * (`luna models update`) → встроенная таблица; окно и возможности — из overrides, иначе из
- * встроенной таблицы.
+ * (`luna models update`, только для провайдера `provider` по правилам `matchCachedPrice`) →
+ * встроенная таблица; окно и возможности — из overrides, иначе из встроенной таблицы.
  */
 export function lookup(
   model: string,
   overrides: CatalogEntries = {},
   cache: PricingCache | null = null,
+  provider: string | null = null,
 ): ModelInfo {
   const own = best(overrides, model);
   const hit = best(PACKAGED, model);
@@ -104,7 +105,8 @@ export function lookup(
     }
     return info(own[0], { ...stripUndefined(base), ...mine }, "override");
   }
-  const cached = cache === null ? null : matchCachedPrice(cache, model, hit ? hit[0] : null);
+  const cached =
+    cache === null ? null : matchCachedPrice(cache, provider, model, hit ? hit[0] : null);
   if (cached) {
     // все четыре цены — из кэша: цены кэша промпта другой модели к ним не подмешиваются
     const entry: Entry = {};

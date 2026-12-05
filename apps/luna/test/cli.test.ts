@@ -323,14 +323,18 @@ describe("luna CLI", () => {
   });
 
   describe("prices from the OpenRouter cache", () => {
-    const usageTurn = () =>
-      new FakeProvider([
+    /** Ход с usage 1000/100 от провайдера с ключом `name` (у FakeProvider ключ `fake`). */
+    const usageTurn = (name?: string) => () => {
+      const provider = new FakeProvider([
         [
           { type: "text_delta", text: "ok" },
           { type: "usage", usage: { ...emptyUsage(), input: 1000, output: 100 } },
           { type: "stop", reason: "end" },
         ],
       ]);
+      if (name !== undefined) Object.defineProperty(provider, "name", { value: name });
+      return provider;
+    };
     const writeCache = (daysOld: number) => {
       const fetchedAt = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
       mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
@@ -344,24 +348,42 @@ describe("luna CLI", () => {
       );
       return fetchedAt.slice(0, 10);
     };
+    const runModel = (model: string, ...extra: string[]) =>
+      main(["run", "--provider", "anthropic", "--model", model, ...extra, "x"], deps);
 
     test("a fresh cache wins over models.toml, no mark", async () => {
       writeCache(1);
-      deps.makeProvider = usageTurn;
-      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
       const text = stderr.join("");
       expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
       expect(text).not.toContain("outdated");
     });
 
+    test("the agent in process uses the cache too (--no-server)", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
+      expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+    });
+
     test("a cache older than a month marks the cost as possibly outdated", async () => {
       const day = writeCache(40);
-      deps.makeProvider = usageTurn;
-      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
       expect(stderr.join("")).toContain(
         `· claude-sonnet-4 · 1.0k in / 100 out · $0.0450 (prices from ${day} may be outdated: ` +
           "run luna models update)\n",
       );
+    });
+
+    test("a stale cache without the model: models.toml price, no mark", async () => {
+      writeCache(40);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-opus-4-1")).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-opus-4-1 · 1.0k in / 100 out · $0.0225\n");
+      expect(text).not.toContain("outdated");
     });
 
     test("[model.pricing] wins over the cache and is never marked", async () => {
@@ -370,11 +392,35 @@ describe("luna CLI", () => {
         join(dir, "cfg", "luna", "config.toml"),
         '[model.pricing."claude-sonnet-4"]\ninput = 1.0\noutput = 2.0\n',
       );
-      deps.makeProvider = usageTurn;
-      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
       const text = stderr.join("");
       expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0012\n");
       expect(text).not.toContain("outdated");
+    });
+
+    test("a custom provider never uses the cache", async () => {
+      writeCache(40);
+      writeFileSync(
+        join(dir, ".luna.toml"),
+        '[provider.custom.local]\nbase_url = "http://localhost:9/v1"\n',
+      );
+      deps.makeProvider = usageTurn("local");
+      expect(
+        await main(["run", "--provider", "local", "--model", "claude-sonnet-4", "x"], deps),
+      ).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0045\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    test("the shown cost is the one the agent counted (turn_done), not a local recount", async () => {
+      writeCache(1);
+      // агент на сервере считает для провайдера `fake` (кэш не для него): $0.0045 по
+      // models.toml, хотя локальный кэш для anthropic дал бы $0.0450
+      deps.makeProvider = usageTurn();
+      expect(await runModel("claude-sonnet-4")).toBe(0);
+      expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0045\n");
     });
   });
 

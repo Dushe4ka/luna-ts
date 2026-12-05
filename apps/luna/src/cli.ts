@@ -4,7 +4,6 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import {
-  cost,
   EventLog,
   type FetchLike,
   gcUndo,
@@ -14,6 +13,7 @@ import {
   PinnedFiles,
   ProjectIndex,
   type Provider,
+  pricingCacheDay,
   rejectAll,
   Session,
   type SkillRunner,
@@ -474,6 +474,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   let cancelled = false;
   let ended = false;
   let total = emptyUsage();
+  let spent: number | null = null;
   try {
     if (!asking.signal.aborted) {
       const stream = client.send(sessionId, run.prompt, {
@@ -505,6 +506,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
         if (event.event === "error") failed = true;
         if (event.event === "cancelled") cancelled = true;
         if (event.event === "usage_delta") total = addUsage(total, event.usage);
+        if (event.event === "turn_done") spent = addCost(spent, event.cost);
         if (FINAL.has(event.event)) ended = true;
         emit(event);
       }
@@ -524,7 +526,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     deps.err("luna: connection to the Luna server dropped\n");
     return 1;
   }
-  if (!run.json) deps.err(usageLine(run.model, total, config, deps.env));
+  if (!run.json) deps.err(usageLine(run.model, total, spent, config, deps.env));
   // сигнал — всегда код сигнала, даже если ход успел закончиться сам
   if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
@@ -636,6 +638,7 @@ async function runInProcess(
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
+  let spent: number | null = null;
   const emit = emitter(deps, run.json);
   try {
     if (undoOff) emit(undoOff);
@@ -650,6 +653,7 @@ async function runInProcess(
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
+      if (event.event === "turn_done") spent = addCost(spent, event.cost);
       emit(event);
     }
   } finally {
@@ -660,7 +664,7 @@ async function runInProcess(
       log.close();
     }
   }
-  if (!run.json) deps.err(usageLine(model, total, config, deps.env));
+  if (!run.json) deps.err(usageLine(model, total, spent, config, deps.env));
   if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
@@ -743,24 +747,32 @@ function askLine(question: string, signal?: AbortSignal): Promise<string> {
 
 const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
+/** Сумма стоимостей ходов; `null` — ни один ход не знал цены. */
+const addCost = (sum: number | null, cost: number | null): number | null =>
+  cost === null ? sum : (sum ?? 0) + cost;
+
 /**
- * Строка итога хода: модель, токены, стоимость. Цены — `[model.pricing]` → кэш OpenRouter →
- * `models.toml`; кэш старше месяца — пометка, что цены могли устареть.
+ * Строка итога хода: модель, токены и стоимость `spent` — сумма `cost` событий `turn_done`,
+ * та же, что учёл агент для `max_cost` (сервер держит свой кэш цен). Пометка устаревания —
+ * подсказка по локальному кэшу: цена модели берётся из кэша OpenRouter старше месяца.
  */
-function usageLine(model: string, total: Usage, config: LunaConfig, env: CliDeps["env"]): string {
-  const cache = loadPricingCache(userConfigDir(env));
-  const info = lookup(model, config.pricing, cache);
-  const price = cost(total, info);
-  let money = price === null ? "" : ` · $${price.toFixed(4)}`;
-  if (price !== null && cache !== null && info.priceSource !== "override") {
-    if (isPricingCacheStale(cache)) money += staleMark(cache.fetchedAt);
+function usageLine(
+  model: string,
+  total: Usage,
+  spent: number | null,
+  config: LunaConfig,
+  env: CliDeps["env"],
+): string {
+  let money = spent === null ? "" : ` · $${spent.toFixed(4)}`;
+  if (spent !== null) {
+    const cache = loadPricingCache(userConfigDir(env));
+    const info = lookup(model, config.pricing, cache, config.provider);
+    if (cache !== null && info.priceSource === "cache" && isPricingCacheStale(cache)) {
+      money += ` (prices from ${pricingCacheDay(cache)} may be outdated: run luna models update)`;
+    }
   }
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
 }
-
-/** Пометка устаревших цен: дата кэша и как его обновить. */
-const staleMark = (fetchedAt: string): string =>
-  ` (prices from ${fetchedAt.slice(0, 10)} may be outdated: run luna models update)`;
 
 export function render(event: TurnEvent, deps: CliDeps): void {
   switch (event.event) {

@@ -4,18 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   cost,
+  DEFAULT_WINDOW,
   type FetchLike,
   fetchOpenRouterPrices,
   isPricingCacheStale,
   LunaError,
   loadPricingCache,
   lookup,
+  MAX_CACHE_CHARS,
   MAX_PRICING_ANSWER,
   matchCachedPrice,
   OPENROUTER_MODELS_URL,
   PRICING_CACHE_FILE,
   type PricingCache,
   parseOpenRouterModels,
+  pricingCacheDay,
   serializePricingCache,
 } from "@luna/core";
 import { emptyUsage } from "@luna/protocol";
@@ -72,6 +75,10 @@ describe("parseOpenRouterModels", () => {
         priced("a/words", "cheap", "0.000001"),
         priced("a/empty", "", "0.000001"),
         priced("a/inf", "Infinity", "0.000001"),
+        priced("a/hex", "0x10", "0.000001"),
+        priced("a/bin", "0b1", "0.000001"),
+        priced("a/spaced", " 0.000001", "0.000001"),
+        priced("a/signed", "+0.000001", "0.000001"),
         { id: "a/nopricing" },
         { id: "a/half", pricing: { prompt: "0.000001" } },
         { pricing: { prompt: "0.000001", completion: "0.000001" } },
@@ -81,6 +88,14 @@ describe("parseOpenRouterModels", () => {
     );
     expect(Object.keys(models)).toEqual(["a/ok"]);
     expect(models["a/ok"]).toEqual({ input: 1, output: 2 });
+  });
+
+  test("decimal and exponent notation are accepted", () => {
+    const models = parseOpenRouterModels(
+      answer([priced("a/exp", "3e-6", "1.5E-5"), priced("a/dot", ".000001", "2.")]),
+    );
+    expect(models["a/exp"]).toEqual({ input: 3, output: 15 });
+    expect(models["a/dot"]).toEqual({ input: 1, output: 2_000_000 });
   });
 
   test("an answer without a data list is an error", () => {
@@ -209,6 +224,64 @@ describe("pricing cache file", () => {
     }
   });
 
+  test("fetched_at must be a strict ISO timestamp, else the cache is ignored", () => {
+    const dir = tempDir();
+    try {
+      const write = (fetchedAt: string) =>
+        writeFileSync(
+          join(dir, PRICING_CACHE_FILE),
+          JSON.stringify({ fetched_at: fetchedAt, models: { "a/b": { input: 1, output: 2 } } }),
+        );
+      const now = new Date("2026-12-05T12:00:00.000Z");
+      for (const bad of [
+        "2026-12-01",
+        "12/01/2026",
+        "2026-12-01T10:00:00+03:00",
+        "2026-02-30T10:00:00.000Z",
+        "1",
+      ]) {
+        write(bad);
+        expect(loadPricingCache(dir, now)).toBeNull();
+      }
+      write("2026-12-01T10:00:00.000Z");
+      expect(loadPricingCache(dir, now)?.fetchedAt).toBe("2026-12-01T10:00:00.000Z");
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  test("a date in the future beyond a day of clock skew ignores the cache", () => {
+    const dir = tempDir();
+    try {
+      const now = new Date("2026-12-05T12:00:00.000Z");
+      const write = (date: Date) =>
+        writeFileSync(
+          join(dir, PRICING_CACHE_FILE),
+          serializePricingCache(cacheOf({ "a/b": { input: 1, output: 2 } }, date)),
+        );
+      write(new Date(now.getTime() + 2 * DAY));
+      expect(loadPricingCache(dir, now)).toBeNull();
+      write(new Date(now.getTime() + DAY / 2));
+      expect(loadPricingCache(dir, now)).not.toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  test("the cache day is shown from the parsed date", () => {
+    expect(pricingCacheDay(cacheOf({}, new Date("2026-10-01T23:59:59.000Z")))).toBe("2026-10-01");
+    expect(pricingCacheDay({ fetchedAt: "garbage", models: {} })).toBe("unknown date");
+    expect(isPricingCacheStale({ fetchedAt: "garbage", models: {} })).toBe(true);
+  });
+
+  test("a cache larger than the read limit is refused on write", () => {
+    const models: PricingCache["models"] = {};
+    for (let i = 0; i < 20_000; i++) models[`vendor/model-${i}`] = { input: 1, output: 2 };
+    expect(() => serializePricingCache(cacheOf(models))).toThrow("too large");
+    const ok = serializePricingCache(cacheOf({ "a/b": { input: 1, output: 2 } }));
+    expect(ok.length).toBeLessThan(MAX_CACHE_CHARS);
+  });
+
   test("a cache older than 30 days is stale", () => {
     const now = new Date("2026-12-31T00:00:00Z");
     const fresh = cacheOf({}, new Date(now.getTime() - 29 * DAY));
@@ -224,36 +297,71 @@ describe("matching OpenRouter ids to Luna model ids", () => {
     "anthropic/claude-sonnet-4.5": { input: 3.3, output: 16.5 },
     "openai/gpt-5": { input: 1, output: 9 },
     "openai/gpt-5-mini": { input: 0.25, output: 2 },
+    "openai/gpt-4o": { input: 2.5, output: 10 },
+    "openai/gpt-4o-2024-05-13": { input: 5, output: 15 },
+    "openai/gpt-4o-2024-08-06": { input: 2.5, output: 10 },
+    "openai/o1-2024-12-17": { input: 15, output: 60 },
+    "openai/o1-2025-01-01": { input: 16, output: 61 },
+    "deepseek/deepseek-chat": { input: 0.3, output: 0.9 },
     "deepseek/deepseek-r1": { input: 0.5, output: 2 },
     "deepseek/deepseek-r1:free": { input: 0, output: 0 },
-    "vendor-a/shared-model": { input: 1, output: 1 },
-    "vendor-b/shared-model": { input: 2, output: 2 },
+    "mistralai/mistral-large": { input: 2, output: 6 },
+    "meta-llama/llama-3.3-70b-instruct": { input: 0.1, output: 0.3 },
   });
 
-  test("a full OpenRouter id matches exactly (case-insensitive)", () => {
-    expect(matchCachedPrice(cache, "Anthropic/Claude-Sonnet-4.5", null)?.input).toBe(3.3);
-    expect(matchCachedPrice(cache, "deepseek/deepseek-r1:free", null)?.input).toBe(0);
+  test("openrouter: only the full OpenRouter id, case-insensitive", () => {
+    const or = (m: string) => matchCachedPrice(cache, "openrouter", m, null)?.input;
+    expect(or("Anthropic/Claude-Sonnet-4.5")).toBe(3.3);
+    expect(or("deepseek/deepseek-r1:free")).toBe(0);
+    expect(or("claude-sonnet-4.5")).toBeUndefined();
+    expect(matchCachedPrice(cache, "openrouter", "x/unknown", "gpt-5")).toBeNull();
   });
 
-  test("a native id matches the part after the slash; dots, dashes and dates normalised", () => {
-    expect(matchCachedPrice(cache, "claude-sonnet-4-5-20250929", null)?.input).toBe(3.3);
-    expect(matchCachedPrice(cache, "claude-sonnet-4-20250514", null)?.input).toBe(3);
-    expect(matchCachedPrice(cache, "gpt-5-mini", null)?.input).toBe(0.25);
-    expect(matchCachedPrice(cache, "deepseek-r1", null)?.input).toBe(0.5);
+  test("a direct vendor provider matches only its own vendor's models", () => {
+    expect(matchCachedPrice(cache, "anthropic", "claude-sonnet-4-5-20250929", null)?.input).toBe(
+      3.3,
+    );
+    expect(matchCachedPrice(cache, "anthropic", "claude-sonnet-4-20250514", null)?.input).toBe(3);
+    expect(matchCachedPrice(cache, "openai", "gpt-5-mini", null)?.input).toBe(0.25);
+    expect(matchCachedPrice(cache, "openai_chat", "gpt-5", null)?.input).toBe(1);
+    expect(matchCachedPrice(cache, "deepseek", "deepseek-chat", null)?.input).toBe(0.3);
+    expect(matchCachedPrice(cache, "mistral", "mistral-large", null)?.input).toBe(2);
+    // чужой вендор: модель deepseek у провайдера openai не берёт цену deepseek
+    expect(matchCachedPrice(cache, "openai", "deepseek-chat", null)).toBeNull();
+    expect(matchCachedPrice(cache, "anthropic", "gpt-5", null)).toBeNull();
   });
 
-  test("the same model name under two vendors is ambiguous and not used", () => {
-    expect(matchCachedPrice(cache, "shared-model", null)).toBeNull();
-    expect(matchCachedPrice(cache, "vendor-b/shared-model", null)?.input).toBe(2);
+  test("hosters, local, custom and unknown providers never use the cache", () => {
+    for (const provider of ["groq", "together", "fireworks", "ollama", "my-proxy", "fake"]) {
+      expect(matchCachedPrice(cache, provider, "deepseek-chat", "deepseek")).toBeNull();
+      expect(matchCachedPrice(cache, provider, "llama-3.3-70b-instruct", null)).toBeNull();
+    }
+    expect(matchCachedPrice(cache, null, "gpt-5", "gpt-5")).toBeNull();
   });
 
-  test("otherwise the catalog key from models.toml is matched", () => {
-    expect(matchCachedPrice(cache, "gpt-5-turbo-preview", "gpt-5")?.input).toBe(1);
-    expect(matchCachedPrice(cache, "something-else", null)).toBeNull();
+  test("an exact name wins over date stripping; dated snapshots do not hide the alias", () => {
+    const oa = (m: string) => matchCachedPrice(cache, "openai", m, null)?.input;
+    expect(oa("gpt-4o")).toBe(2.5);
+    expect(oa("gpt-4o-2024-05-13")).toBe(5);
+    // снимка нет в кэше: цена недатированного алиаса
+    expect(oa("gpt-4o-2024-11-20")).toBe(2.5);
+    // два датированных снимка без алиаса — неоднозначно
+    expect(oa("o1")).toBeUndefined();
+    expect(oa("o1-2024-12-17")).toBe(15);
+  });
+
+  test("variants match only themselves", () => {
+    expect(matchCachedPrice(cache, "deepseek", "deepseek-r1", null)?.input).toBe(0.5);
+    expect(matchCachedPrice(cache, "deepseek", "deepseek-r1:free", null)?.input).toBe(0);
+  });
+
+  test("otherwise the catalog key from models.toml is matched within the vendor", () => {
+    expect(matchCachedPrice(cache, "openai", "gpt-5-turbo-preview", "gpt-5")?.input).toBe(1);
+    expect(matchCachedPrice(cache, "openai", "something-else", null)).toBeNull();
   });
 
   test("lookup: user override → cache → models.toml", () => {
-    const viaCache = lookup("claude-sonnet-4-20250514", {}, cache);
+    const viaCache = lookup("claude-sonnet-4-20250514", {}, cache, "anthropic");
     expect(viaCache.priceSource).toBe("cache");
     expect(viaCache.key).toBe("claude-sonnet-4");
     expect(viaCache.contextWindow).toBe(200_000);
@@ -263,19 +371,27 @@ describe("matching OpenRouter ids to Luna model ids", () => {
       "claude-sonnet-4-20250514",
       { "claude-sonnet-4": { input: 7, output: 8 } },
       cache,
+      "anthropic",
     );
     expect(own.priceSource).toBe("override");
     expect([own.inputPrice, own.outputPrice]).toEqual([7, 8]);
 
-    const packaged = lookup("claude-opus-4-1", {}, cache);
+    const packaged = lookup("claude-opus-4-1", {}, cache, "anthropic");
     expect(packaged.priceSource).toBe("catalog");
     expect(packaged.inputPrice).toBe(15);
 
-    expect(lookup("totally-new-model", {}, cache).priceSource).toBeNull();
+    expect(lookup("totally-new-model", {}, cache, "anthropic").priceSource).toBeNull();
+  });
+
+  test("lookup for a hoster goes straight to models.toml", () => {
+    const info = lookup("claude-sonnet-4-20250514", {}, cache, "my-proxy");
+    expect(info.priceSource).toBe("catalog");
+    expect(info.inputPrice).toBe(3);
+    expect(lookup("deepseek-chat", {}, cache, "groq").priceSource).toBe("catalog");
   });
 
   test("cache prices replace all four packaged prices (missing cache prices fall to input)", () => {
-    const info = lookup("claude-sonnet-4-5-20250929", {}, cache);
+    const info = lookup("claude-sonnet-4-5-20250929", {}, cache, "anthropic");
     expect([info.inputPrice, info.outputPrice, info.cacheReadPrice, info.cacheWritePrice]).toEqual([
       3.3,
       16.5,
@@ -287,9 +403,10 @@ describe("matching OpenRouter ids to Luna model ids", () => {
   });
 
   test("a model only known to the cache gets cache prices and default window", () => {
-    const info = lookup("deepseek/deepseek-r1", {}, cache);
+    const info = lookup("meta-llama/llama-3.3-70b-instruct", {}, cache, "openrouter");
     expect(info.priceSource).toBe("cache");
-    expect(info.inputPrice).toBe(0.5);
+    expect(info.inputPrice).toBe(0.1);
+    expect(info.contextWindow).toBe(DEFAULT_WINDOW);
   });
 
   test("without a cache lookup is unchanged", () => {

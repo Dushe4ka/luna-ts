@@ -34,16 +34,18 @@ export async function runModels(argv: string[], deps: CliDeps): Promise<number> 
   }
   const path = join(userConfigDir(deps.env), PRICING_CACHE_FILE);
   let cache: PricingCache;
+  let text: string;
   try {
-    // старый кэш заменяется только целым разобранным ответом
+    // старый кэш заменяется только целым разобранным ответом, который потом прочитается
     cache = await fetchOpenRouterPrices(deps.fetch ? { fetch: deps.fetch } : {});
+    text = serializePricingCache(cache);
   } catch (err) {
     if (!(err instanceof LunaError)) throw err;
     deps.err(`error: ${err.message}\n`);
     return 1;
   }
   try {
-    writeAtomic(path, serializePricingCache(cache));
+    writeAtomic(path, text);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     deps.err(`error: could not save ${path}: ${reason}\n`);

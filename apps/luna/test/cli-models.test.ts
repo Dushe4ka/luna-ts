@@ -110,6 +110,19 @@ describe("luna models update", () => {
     }
   });
 
+  test("a cache too large to read back is not written, the old one stays", async () => {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(cacheFile(), "OLD");
+    const data = Array.from({ length: 20_000 }, (_, i) => ({
+      id: `vendor/model-${i}`,
+      pricing: { prompt: "0.000001", completion: "0.000002" },
+    }));
+    deps.fetch = fakeFetch(JSON.stringify({ data }));
+    expect(await main(["models", "update"], deps)).toBe(1);
+    expect(err()).toStartWith("error: the price cache would be too large (");
+    expect(readFileSync(cacheFile(), "utf8")).toBe("OLD");
+  });
+
   test("a network failure is reported, no cache is created", async () => {
     deps.fetch = async () => {
       throw new TypeError("getaddrinfo ENOTFOUND openrouter.ai");

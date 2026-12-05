@@ -360,7 +360,7 @@ export class Agent implements CompactionHost {
         ...(modelOverrides === undefined ? {} : { overrides: modelOverrides }),
       }));
     }
-    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null);
+    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null, provider.name);
     const notice =
       images.length > 0 && role !== "vision" && !modelInfo.vision
         ? `${model} may not accept images; set a vision model in [roles] if it fails`
@@ -429,7 +429,7 @@ export class Agent implements CompactionHost {
       if (role)
         yield { event: "notice", level: "dim", text: `${role} model for this turn: ${model}` };
     }
-    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null);
+    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null, provider.name);
     if (images.length > 0 && role !== "vision" && !modelInfo.vision) {
       yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
     }
