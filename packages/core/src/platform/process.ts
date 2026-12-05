@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, fchmodSync, mkdirSync, openSync } from "node:fs";
 import { dirname, win32 } from "node:path";
 import { LunaError } from "../errors.ts";
+import { isFile } from "../util/fsx.ts";
 import type { AbsPath } from "./paths.ts";
 import { winJobs, winProcessAlive } from "./winjob.ts";
 
@@ -153,6 +154,268 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       }, PIPE_GRACE_MS);
     });
   });
+}
+
+export interface PipedOptions {
+  cwd: AbsPath;
+  /** Окружение целиком (как у `runArgv`): ничего не добавляется. */
+  env: Record<string, string | undefined>;
+  /** Сколько последних символов stderr хранить (по умолчанию 16 000). */
+  maxStderr?: number;
+}
+
+/** Долгоживущий процесс с pipe: stdin пишется по кускам, stdout читается потоком. */
+export interface PipedProcess {
+  readonly pid: number;
+  readonly stdout: ReadableStream<Uint8Array>;
+  /** Записать в stdin; отказ — stdin закрыт или процесс не запустился. */
+  write(chunk: string): Promise<void>;
+  /** Последние `maxStderr` символов stderr (причина неудачного запуска — тоже здесь). */
+  stderrText(): string;
+  readonly exited: Promise<{ exitCode: number | null; signal?: NodeJS.Signals }>;
+  /** Убить дерево процессов (группа на POSIX, Job Object на Windows); повтор — ничего. */
+  kill(): void;
+}
+
+export const DEFAULT_MAX_STDERR = 16_000;
+
+/** Скользящий хвост потока байтов: последние `limit` единиц UTF-16 текста (UTF-8 потоково). */
+class TailText {
+  private readonly decoder = new TextDecoder();
+  private text = "";
+
+  constructor(private readonly limit: number) {}
+
+  push(chunk: Uint8Array | string): void {
+    this.text += typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
+    if (this.text.length > this.limit * 2) this.text = this.text.slice(-this.limit);
+  }
+
+  value(): string {
+    return this.limit > 0 ? this.text.slice(-this.limit) : "";
+  }
+}
+
+/**
+ * Единственный долгоживущий процесс с pipe (stdio MCP-сервера): stdin и stdout — pipe,
+ * stderr — в ограниченный хвост. Окно скрыто, на POSIX процесс — лидер своей группы, на
+ * Windows — в Job Object; `kill()` убивает всё дерево. Сбой запуска не бросается: `exited`
+ * резолвится с `exitCode: null`, причина — в `stderrText()`. На Windows команда ищется по
+ * `PATH`×`PATHEXT`, `.cmd`/`.bat` идут через `cmd.exe` с экранированием аргументов.
+ */
+export function spawnPiped(argv: readonly string[], opts: PipedOptions): PipedProcess {
+  const [command, ...rest] = argv;
+  if (command === undefined) throw new LunaError("empty argv");
+  const line: WindowsCommandLine = IS_WIN
+    ? windowsCommandLine(argv, opts.env)
+    : { file: command, args: rest, verbatim: false };
+  const stderr = new TailText(opts.maxStderr ?? DEFAULT_MAX_STDERR);
+
+  let resolveExit!: (value: { exitCode: number | null; signal?: NodeJS.Signals }) => void;
+  const exited = new Promise<{ exitCode: number | null; signal?: NodeJS.Signals }>((resolve) => {
+    resolveExit = resolve;
+  });
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let streamClosed = false;
+  const closeStream = () => {
+    if (streamClosed) return;
+    streamClosed = true;
+    try {
+      streamController?.close();
+    } catch {
+      // читатель уже отменил поток
+    }
+  };
+
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    child = spawn(line.file, line.args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: !IS_WIN,
+      windowsHide: true,
+      windowsVerbatimArguments: line.verbatim,
+    });
+  } catch (err) {
+    child = undefined;
+    stderr.push(`failed to start ${command}: ${(err as Error).message}`);
+  }
+  const proc = child;
+  const pid = proc?.pid;
+  if (IS_WIN && pid !== undefined) winJobs()?.track(pid);
+
+  let settled = false;
+  let killed = false;
+  const finish = (exitCode: number | null, signal: NodeJS.Signals | null = null) => {
+    if (settled) return;
+    settled = true;
+    if (IS_WIN && pid !== undefined) winJobs()?.forget(pid);
+    closeStream();
+    resolveExit(signal ? { exitCode, signal } : { exitCode });
+  };
+  const kill = () => {
+    if (killed || settled) return;
+    killed = true;
+    if (pid !== undefined) killTree(pid);
+  };
+
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streamController = controller;
+      if (!proc?.stdout) {
+        closeStream();
+        return;
+      }
+      const out = proc.stdout;
+      out.on("data", (chunk: Buffer) => {
+        if (streamClosed) return;
+        controller.enqueue(new Uint8Array(chunk));
+        if ((controller.desiredSize ?? 1) <= 0) out.pause();
+      });
+      out.on("end", closeStream);
+      out.on("error", () => closeStream());
+    },
+    pull() {
+      proc?.stdout?.resume();
+    },
+    cancel() {
+      streamClosed = true;
+      proc?.stdout?.destroy();
+    },
+  });
+
+  if (!proc) {
+    finish(null);
+  } else {
+    proc.stdin?.on("error", () => {}); // EPIPE: процесс вышел, не дочитав; видно по `write`
+    proc.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+    proc.on("error", (err) => {
+      // без pid — процесс не запустился; иначе ошибка `kill` и т. п. — только в stderr
+      stderr.push(`failed to start ${command}: ${err.message}`);
+      if (pid === undefined) finish(null);
+    });
+    proc.on("close", (code, signal) => finish(code, signal));
+    proc.on("exit", (code, signal) => {
+      // внук мог унести pipe с собой: не ждать его вечно
+      setTimeout(() => {
+        if (settled) return;
+        if (pid !== undefined) killTree(pid);
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        finish(code, signal);
+      }, PIPE_GRACE_MS);
+    });
+  }
+
+  return {
+    pid: pid ?? 0,
+    stdout,
+    exited,
+    stderrText: () => stderr.value(),
+    kill,
+    write(chunk: string): Promise<void> {
+      const stdin = proc?.stdin;
+      if (!stdin || settled || stdin.destroyed || stdin.writableEnded) {
+        return Promise.reject(new LunaError("process stdin is closed"));
+      }
+      return new Promise((resolve, reject) => {
+        stdin.write(chunk, "utf8", (err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+}
+
+export interface WindowsCommandLine {
+  file: string;
+  args: string[];
+  /** Аргументы уже экранированы для `cmd.exe`: libuv не должен их перекавычивать. */
+  verbatim: boolean;
+}
+
+/** Значение переменной окружения без учёта регистра имени (как в Windows). */
+function winEnvGet(env: Record<string, string | undefined>, name: string): string | undefined {
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() === upper && v) return v;
+  return undefined;
+}
+
+const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
+
+/**
+ * Полный путь команды Windows: `PATH`×`PATHEXT` (имена переменных без учёта регистра); путь с
+ * каталогом — только по нему. Текущий каталог не просматривается (команда из проекта не
+ * подменит системную). Не найдено — `null`.
+ */
+export function resolveWindowsCommand(
+  command: string,
+  env: Record<string, string | undefined>,
+  exists: (path: string) => boolean = isFile,
+): string | null {
+  const exts = (winEnvGet(env, "PATHEXT") ?? DEFAULT_PATHEXT)
+    .split(";")
+    .map((e) => e.trim())
+    .filter(Boolean);
+  const lower = command.toLowerCase();
+  const hasExt = exts.some((e) => lower.endsWith(e.toLowerCase()));
+  const names = [...(hasExt ? [command] : []), ...exts.map((e) => command + e)];
+  const dirs = /[\\/]/.test(command)
+    ? [""]
+    : (winEnvGet(env, "PATH") ?? "")
+        .split(";")
+        .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+        .filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = dir ? win32.join(dir, name) : name;
+      if (exists(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/** Метасимволы `cmd.exe` (как `cross-spawn`): экранируются `^`. */
+const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+
+/** Путь команды для строки `cmd.exe` (`cross-spawn` `escapeCommand`). */
+export function escapeCmdCommand(command: string): string {
+  return command.replace(CMD_META, "^$1");
+}
+
+/**
+ * Аргумент для строки `cmd.exe` (`cross-spawn` `escapeArgument`): обратные слэши перед `"` и
+ * в конце удваиваются, `"` — `\"`, всё в кавычках, затем каждый метасимвол — `^`. `double` —
+ * второй проход: `.cmd`/`.bat` разбирает строку ещё раз (`%*` пересылает её дальше).
+ */
+export function escapeCmdArgument(arg: string, double: boolean): string {
+  let out = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
+  out = `"${out}"`.replace(CMD_META, "^$1");
+  return double ? out.replace(CMD_META, "^$1") : out;
+}
+
+/**
+ * Как запустить `argv` на Windows: `.exe`/`.com` — напрямую; остальное найденное (`.cmd`,
+ * `.bat`) — через `cmd.exe /d /s /c "<строка>"` с экранированными аргументами; не найдено —
+ * как есть (ошибку запуска покажет `spawn`).
+ */
+export function windowsCommandLine(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  exists: (path: string) => boolean = isFile,
+): WindowsCommandLine {
+  const [command = "", ...args] = argv;
+  const resolved = resolveWindowsCommand(command, env, exists);
+  if (resolved === null) return { file: command, args: [...args], verbatim: false };
+  if (/\.(?:com|exe)$/i.test(resolved)) return { file: resolved, args: [...args], verbatim: false };
+  const shell = [escapeCmdCommand(win32.normalize(resolved))]
+    .concat(args.map((a) => escapeCmdArgument(a, true)))
+    .join(" ");
+  const root = winEnvGet(env, "SYSTEMROOT");
+  return {
+    file: root ? win32.join(root, "System32", "cmd.exe") : "cmd.exe",
+    args: ["/d", "/s", "/c", `"${shell}"`],
+    verbatim: true,
+  };
 }
 
 /**
