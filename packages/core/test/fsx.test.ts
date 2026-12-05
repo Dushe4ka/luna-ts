@@ -6,6 +6,7 @@ import { isDir, isFile, isWithin, isWithinReal } from "@luna/core";
 
 const repo = join(import.meta.dir, "../../..");
 const HOME = "packages/core/src/util/fsx.ts";
+const BODY = /startsWith\(`\.\.\$\{sep\}`\)/;
 
 describe("fsx", () => {
   test("isWithin is lexical: the root itself and paths below, not siblings", () => {
@@ -47,6 +48,10 @@ describe("fsx", () => {
     }
   });
 
+  test("the copy detector sees a method body too", () => {
+    expect(BODY.test("return rel === '' || !rel.startsWith(`..${sep}`);")).toBe(true);
+  });
+
   test("isWithin / isDir / isFile live only in util/fsx.ts", () => {
     const copy =
       /\b(?:function\s+(?:isWithin|isDir|isFile)\b|const\s+(?:isWithin|isDir|isFile)\s*=\s*(?:\(|function))/;
@@ -55,7 +60,9 @@ describe("fsx", () => {
       cwd: repo,
     })) {
       const rel = file.replaceAll("\\", "/");
-      if (rel !== HOME && copy.test(readFileSync(join(repo, file), "utf8"))) offenders.push(rel);
+      const text = readFileSync(join(repo, file), "utf8");
+      // и копия тела (метод `under`, лямбда): проверка «не выходит через `..`»
+      if (rel !== HOME && (copy.test(text) || BODY.test(text))) offenders.push(rel);
     }
     expect(offenders).toEqual([]);
   });

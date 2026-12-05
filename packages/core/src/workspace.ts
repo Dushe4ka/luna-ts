@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { LunaError, ToolError } from "./errors.ts";
 import { type AbsPath, type RelPath, realpathLoose } from "./platform/paths.ts";
+import { isWithin } from "./util/fsx.ts";
 
 const IS_WIN = process.platform === "win32";
 const DRIVE_LETTER = /^[A-Za-z]:[\\/]/;
@@ -119,8 +120,7 @@ export class Workspace {
   }
 
   private under(path: string): boolean {
-    const rel = relative(this.root, path);
-    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+    return isWithin(path, this.root);
   }
 
   private outside(raw: string): ToolError {

@@ -138,8 +138,10 @@ function isLink(path: string): boolean {
 
 /** Части `dest.dir` от `dest.root` или `null`, если каталог вне корня уже по пути. */
 function dirParts(dest: SkillDest): string[] | null {
-  const rel = relative(resolve(dest.root), resolve(dest.dir));
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  const root = resolve(dest.root);
+  const dir = resolve(dest.dir);
+  if (!isWithin(dir, root)) return null;
+  const rel = relative(root, dir);
   return rel === "" ? [] : rel.split(sep);
 }
 

@@ -15,13 +15,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { LunaError } from "./errors.ts";
 import { tryFileLock, withFileLockAsync } from "./platform/filelock.ts";
 import { runGit } from "./platform/git.ts";
 import { type AbsPath, realpathLoose, userStateDir } from "./platform/paths.ts";
 import { comparePy, splitlines } from "./policy/pystr.ts";
-import { isDir, isFile, isWithinReal } from "./util/fsx.ts";
+import { isDir, isFile, isWithin, isWithinReal } from "./util/fsx.ts";
 
 /**
  * Состояние Luna, которое никогда не входит в снимок: worktree субагентов и журналы /undo
@@ -118,7 +118,7 @@ function realDir(path: string): boolean {
  */
 function secureStatePath(stateDir: string, target: string, root: string, create: boolean): void {
   const rel = relative(stateDir, target);
-  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (rel === "" || !isWithin(target, stateDir)) {
     throw new UndoDisabled(`undo is off: ${target} is outside Luna's state directory`);
   }
   let current = stateDir;
