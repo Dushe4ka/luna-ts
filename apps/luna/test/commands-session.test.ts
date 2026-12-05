@@ -722,7 +722,8 @@ describe("ported from test_commands.py (commands on the core)", () => {
   });
 });
 
-describe("fork opens the branch's own undo journal", () => {
+// Свой журнал /undo ветка получает, когда её открывает реестр (server-runtime.test.ts)
+describe("/fork", () => {
   test("/fork answers the child id; its history is the parent's", async () => {
     const env = await makeEnv();
     turn(env.session, "t1", "q", "a");

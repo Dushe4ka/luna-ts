@@ -493,7 +493,7 @@ describe("built-in session commands over HTTP (test_server_commands.py, task 2)"
     }
   });
 
-  test("/fork gives the branch its own undo journal", async () => {
+  test("/fork: the branch opened through the registry has its own undo journal", async () => {
     yolo();
     const { app, s } = start({ default: [writeA(), FakeProvider.text("done")] });
     await send(s, "t1", project, "write");
@@ -501,9 +501,12 @@ describe("built-in session commands over HTTP (test_server_commands.py, task 2)"
     expect(runtime.session.undoJournal).not.toBeNull();
     const child = await runtime.fork();
     expect(child.id).not.toBe("t1");
-    expect(child.undoJournal).not.toBeNull();
-    expect(child.undoJournal?.sessionId).toBe(child.id);
     expect(child.messages().length).toBe(runtime.session.messages().length);
+    // свой журнал ветка получает, когда клиент её открывает: через реестр runtime'ов
+    const branch = await app.state.runtimes.get(child.id, project);
+    expect(branch.session.undoJournal).not.toBeNull();
+    expect(branch.session.undoJournal?.sessionId).toBe(child.id);
+    expect(branch.session.undoJournal?.dir).not.toBe(runtime.session.undoJournal?.dir);
     const fork = await json(cmd(s, "/fork"));
     expect(
       app.state.runtimes.log.info(String((fork.effects as Record<string, unknown>).session)),
