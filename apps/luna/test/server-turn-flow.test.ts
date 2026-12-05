@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Agent, FakeProvider, type Session } from "@luna/core";
 import { emptyUsage, type TurnEvent } from "@luna/protocol";
+import type { AgentBundle } from "../src/agent.ts";
 import { createApp } from "../src/server/app.ts";
 import { Follower } from "../src/server/turns.ts";
 import { beforeTurn, prepareTurn } from "../src/turn/engine.ts";
@@ -314,7 +315,7 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
       trustCheck: () => true,
       build: async (runtime) => {
         built.push(runtime.id);
-        return { agent, close: async () => {} };
+        return { agent, close: async () => {} } as unknown as AgentBundle;
       },
     });
     served = serve(app);

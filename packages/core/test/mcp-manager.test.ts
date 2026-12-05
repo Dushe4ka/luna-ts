@@ -1,5 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServerSpec, Tool, ToolContext } from "@luna/core";
@@ -525,5 +532,87 @@ describe("safeFetch", () => {
     const res = await safeFetch(base)("http://127.0.0.1:1/x");
     expect(await res.text()).toBe("fake");
     expect(calls).toEqual(["http://127.0.0.1:1/x"]);
+  });
+});
+
+describe("McpManager.connect / disconnect", () => {
+  const pidOf = (file: string) => Number(readFileSync(file, "utf8"));
+
+  test("connect adds one server's tools; disconnect removes them and kills the process", async () => {
+    const pidFile = join(cwd, "hot.pid");
+    const m = manager({});
+    try {
+      expect(await m.start()).toEqual([]);
+      const added = await m.connect("echo", {
+        command: BUN,
+        args: [SERVER],
+        env: { MCP_PID_FILE: pidFile },
+      });
+      expect(added.map((t) => t.name)).toContain("echo_echo");
+      expect(m.tools.map((t) => t.name)).toEqual(added.map((t) => t.name));
+      expect(m.status()).toEqual({ echo: "connected" });
+      expect(m.specs()).toEqual({
+        echo: { command: BUN, args: [SERVER], env: { MCP_PID_FILE: pidFile } },
+      });
+      const out = await byName(added).get("echo_echo")?.invoke(ctx(), { text: "hi" });
+      expect(textOf(out as never)).toBe("hi");
+      const pid = pidOf(pidFile);
+      expect(processAlive(pid)).toBe(true);
+      const removed = await m.disconnect("echo");
+      expect(removed).toEqual(added.map((t) => t.name));
+      expect(m.tools).toEqual([]);
+      expect(m.status()).toEqual({});
+      expect(m.specs()).toEqual({});
+      await until(() => !processAlive(pid));
+      expect(await m.disconnect("echo")).toEqual([]);
+    } finally {
+      await m.close();
+    }
+  });
+
+  test("connecting a connected name replaces the old server", async () => {
+    const first = join(cwd, "first.pid");
+    const second = join(cwd, "second.pid");
+    const m = manager({ echo: { command: BUN, args: [SERVER], env: { MCP_PID_FILE: first } } });
+    try {
+      await m.start();
+      const oldPid = pidOf(first);
+      const tools = await m.connect("echo", {
+        command: BUN,
+        args: [SERVER],
+        env: { MCP_PID_FILE: second },
+      });
+      await until(() => !processAlive(oldPid));
+      expect(processAlive(pidOf(second))).toBe(true);
+      // инструменты не задваиваются
+      expect(m.tools.map((t) => t.name)).toEqual(tools.map((t) => t.name));
+    } finally {
+      await m.close();
+    }
+  });
+
+  test("a failed connect warns like start, records the status and returns []", async () => {
+    const warnings: string[] = [];
+    const m = manager({}, { onWarn: (t) => warnings.push(t) });
+    try {
+      expect(await m.connect("ghost", { command: join(cwd, "no-such-binary") })).toEqual([]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toStartWith("MCP server 'ghost' did not start: ");
+      expect(m.status().ghost).toStartWith("failed: ");
+      expect(m.tools).toEqual([]);
+    } finally {
+      await m.close();
+    }
+  });
+
+  test("connect after close does not leave a process running", async () => {
+    const pidFile = join(cwd, "late.pid");
+    const m = manager({});
+    await m.close();
+    expect(
+      await m.connect("echo", { command: BUN, args: [SERVER], env: { MCP_PID_FILE: pidFile } }),
+    ).toEqual([]);
+    if (existsSync(pidFile)) await until(() => !processAlive(pidOf(pidFile)));
+    expect(m.tools).toEqual([]);
   });
 });

@@ -1,6 +1,49 @@
-# Курируемый реестр скилов: имя → репозиторий GitHub и путь скила в нём
-# (порт `SKILL_REGISTRY` из PY/luna/extensions/registry.py). Пользователь дополняет и
-# перекрывает его своим `registry.toml` в каталоге настроек Luna.
+# Курируемый реестр MCP-серверов и скилов (порт `MCP_REGISTRY` и `SKILL_REGISTRY` из
+# PY/luna/extensions/registry.py). Пользователь дополняет и перекрывает его своим
+# `registry.toml` в каталоге настроек Luna.
+#
+# MCP-сервер: имя → описание в формате `mcpServers` (`command`, `args`, `env`; `${VAR}`
+# разворачивается при запуске). Скил: имя → репозиторий GitHub и путь скила в нём.
+
+[mcp.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+[mcp.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }
+
+[mcp.git]
+command = "uvx"
+args = ["mcp-server-git"]
+
+[mcp.fetch]
+command = "uvx"
+args = ["mcp-server-fetch"]
+
+[mcp.sequential-thinking]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-sequential-thinking"]
+
+[mcp.memory]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-memory"]
+
+[mcp.time]
+command = "uvx"
+args = ["mcp-server-time"]
+
+[mcp.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+
+# Веб-поиск: официальный MCP-сервер Tavily (github.com/tavily-ai/tavily-mcp) — как у
+# сравнимых терминальных агентов (OpenCode); ключ — через `${TAVILY_API_KEY}`.
+[mcp.tavily]
+command = "npx"
+args = ["-y", "tavily-mcp"]
+env = { TAVILY_API_KEY = "${TAVILY_API_KEY}" }
 
 [skills.pdf]
 repo = "anthropics/skills"

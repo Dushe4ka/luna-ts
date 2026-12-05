@@ -111,7 +111,8 @@ export interface ServerAddress {
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
 export const REFUSED_MESSAGE = "Luna не запущена: папка не отмечена как доверенная.";
-const NOT_TRUSTED_MESSAGE =
+/** Папка не доверенная, а спросить нельзя (Python `luna run --background`). */
+export const NOT_TRUSTED_MESSAGE =
   "luna: this folder is not trusted yet; open it once with `luna` and confirm";
 const YES = new Set(["y", "yes", "д", "да"]);
 
@@ -120,6 +121,7 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
        luna skills {list,add,remove} ...
+       luna mcp {list,add,remove,test} ...
        luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
@@ -195,6 +197,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     config: async () => (await import("./cli/config.ts")).runConfig,
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
+    mcp: async () => (await import("./cli/mcp.ts")).runMcp,
     models: async () => (await import("./cli/models.ts")).runModels,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
@@ -204,7 +207,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
 );
 
 /**
- * Подкоманда `config` / `sessions` / `skills`; как Python `_main`: ошибка настроек —
+ * Подкоманда `config` / `sessions` / `skills` / `mcp` / …; как Python `_main`: ошибка настроек —
  * `luna: …` и выход 2, прерванный ввод — выход 130.
  */
 async function runSubcommand(

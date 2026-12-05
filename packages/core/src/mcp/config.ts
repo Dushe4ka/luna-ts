@@ -84,6 +84,15 @@ function referencedVars(value: unknown, into: Set<string>): Set<string> {
 export function envRedactions(files: readonly string[], environ: Environ): Map<string, string> {
   const names = new Set<string>();
   for (const path of files) referencedVars(readServers(path), names);
+  return redactionsFor(names, environ);
+}
+
+/** Как {@link envRedactions}, но для одного описания (ещё не развёрнутого) сервера. */
+export function specRedactions(spec: unknown, environ: Environ): Map<string, string> {
+  return redactionsFor(referencedVars(spec, new Set()), environ);
+}
+
+function redactionsFor(names: ReadonlySet<string>, environ: Environ): Map<string, string> {
   const out = new Map<string, string>();
   for (const name of [...names].sort()) {
     const value = environ[name] ?? "";

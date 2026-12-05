@@ -107,7 +107,11 @@ export class McpManager {
   private readonly connections = new Map<string, Connection>();
   private readonly statuses = new Map<string, string>();
   private readonly redactions: [string, string][];
-  private toolList: Tool[] = [];
+  /** Инструменты по серверам, в порядке подключения. */
+  private readonly serverTools = new Map<string, Tool[]>();
+  /** Последнее подключение каждого имени: устаревшее (заменённое) не публикует инструменты. */
+  private readonly attempts = new Map<string, symbol>();
+  private closed = false;
 
   constructor(
     servers: Record<string, McpServerSpec>,
@@ -126,8 +130,34 @@ export class McpManager {
     );
   }
 
+  /** Инструменты всех подключённых серверов. */
   get tools(): readonly Tool[] {
-    return this.toolList;
+    return [...this.serverTools.values()].flat();
+  }
+
+  /** Описания серверов менеджера (после `${VAR}`): с ними его можно переиспользовать. */
+  specs(): Record<string, McpServerSpec> {
+    return { ...this.servers };
+  }
+
+  /** Инструменты одного сервера (не подключён — `[]`). */
+  toolsOf(name: string): readonly Tool[] {
+    return this.serverTools.get(name) ?? [];
+  }
+
+  /**
+   * Добавить замены развёрнутых значений (`envRedactions`/`specRedactions`) — для сервера,
+   * подключаемого на ходу.
+   */
+  addRedactions(redactions: ReadonlyMap<string, string>): void {
+    const known = new Set(this.redactions.map(([value]) => value));
+    for (const pair of redactions) if (!known.has(pair[0])) this.redactions.push(pair);
+    this.redactions.sort((a, b) => b[0].length - a[0].length);
+  }
+
+  /** `close` уже вызван: менеджер больше ничего не подключит. */
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   /** `connected` или `failed: …` для каждого сервера. */
@@ -137,17 +167,57 @@ export class McpManager {
 
   /** Подключить все серверы параллельно и собрать их инструменты. */
   async start(): Promise<Tool[]> {
-    const results = await Promise.all(
-      Object.entries(this.servers).map(([name, spec]) => this.connectServer(name, spec)),
-    );
-    this.toolList = results.flat();
-    return this.toolList;
+    // порядок инструментов — порядок серверов в конфиге, а не порядок готовности
+    for (const name of Object.keys(this.servers)) this.serverTools.set(name, []);
+    await Promise.all(Object.entries(this.servers).map(([name, spec]) => this.attach(name, spec)));
+    return [...this.tools];
+  }
+
+  /**
+   * Подключить один сервер (горячее подключение) с теми же таймаутами, статусом, редакцией
+   * и предупреждениями, что у {@link start}. Уже подключённое имя сначала отключается.
+   * Сбой — `[]`, статус `failed: …` и предупреждение.
+   */
+  async connect(name: string, spec: McpServerSpec): Promise<Tool[]> {
+    if (this.closed) return [];
+    if (Object.hasOwn(this.servers, name)) await this.disconnect(name);
+    if (this.closed) return [];
+    this.servers[name] = spec;
+    return this.attach(name, spec);
+  }
+
+  /** Отключить один сервер; имена убранных инструментов (не было — `[]`). */
+  async disconnect(name: string): Promise<string[]> {
+    const removed = (this.serverTools.get(name) ?? []).map((t) => t.name);
+    this.serverTools.delete(name);
+    this.attempts.delete(name);
+    this.statuses.delete(name);
+    delete this.servers[name];
+    await this.disconnectServer(name);
+    return removed;
   }
 
   /** Отключить все серверы; через `closeTimeoutMs` оставшиеся бросаются. */
   async close(): Promise<void> {
+    this.closed = true;
+    this.serverTools.clear();
+    this.attempts.clear();
     const names = [...this.connections.keys()];
     await Promise.all(names.map((name) => this.disconnectServer(name)));
+  }
+
+  /**
+   * Подключить и опубликовать инструменты, если за время подключения имя не отключили, не
+   * переподключили и менеджер не закрыли (иначе соединение закрывается).
+   */
+  private async attach(name: string, spec: McpServerSpec): Promise<Tool[]> {
+    const attempt = Symbol(name);
+    this.attempts.set(name, attempt);
+    const current = () => !this.closed && this.attempts.get(name) === attempt;
+    const tools = await this.connectServer(name, spec, current);
+    if (!current()) return [];
+    this.serverTools.set(name, tools);
+    return tools;
   }
 
   private redact(text: string): string {
@@ -156,8 +226,16 @@ export class McpManager {
     return out;
   }
 
-  /** Подключить один сервер; сбой — статус `failed: …` и предупреждение, не исключение. */
-  private async connectServer(name: string, spec: McpServerSpec): Promise<Tool[]> {
+  /**
+   * Подключить один сервер; сбой — статус `failed: …` и предупреждение, не исключение.
+   * Подключение, ставшее неактуальным (`live()` — нет: имя отключили или переподключили,
+   * менеджер закрыли), закрывается молча и ничего не публикует.
+   */
+  private async connectServer(
+    name: string,
+    spec: McpServerSpec,
+    live: () => boolean,
+  ): Promise<Tool[]> {
     let conn: Connection | undefined;
     let transportError: Error | undefined;
     let listener: CallbackListener | undefined;
@@ -200,16 +278,22 @@ export class McpManager {
       const tools = await withTimeout(ready, this.connectTimeoutMs).finally(() =>
         listener?.close(),
       );
+      if (!live()) {
+        await this.closeConnection(name, current);
+        return [];
+      }
       this.statuses.set(name, "connected");
       return tools.map((tool) => this.makeTool(name, client, tool));
     } catch (err) {
-      let error = errorOf(err);
-      if (transportError && /connection closed/i.test(error.message)) error = transportError;
-      const message = this.redact(error.message || error.name);
-      this.statuses.set(name, `failed: ${message}`);
-      this.onWarn(`MCP server ${pyRepr(name)} did not start: ${message}`);
       listener?.close();
-      if (conn) await this.disconnectServer(name);
+      if (live()) {
+        let error = errorOf(err);
+        if (transportError && /connection closed/i.test(error.message)) error = transportError;
+        const message = this.redact(error.message || error.name);
+        this.statuses.set(name, `failed: ${message}`);
+        this.onWarn(`MCP server ${pyRepr(name)} did not start: ${message}`);
+      }
+      if (conn) await this.closeConnection(name, conn);
       return [];
     }
   }
@@ -238,8 +322,12 @@ export class McpManager {
   /** Закрыть один сервер не дольше `closeTimeoutMs` (stdio-процесс убивается сразу). */
   private async disconnectServer(name: string): Promise<void> {
     const conn = this.connections.get(name);
-    if (!conn) return;
-    this.connections.delete(name);
+    if (conn) await this.closeConnection(name, conn);
+  }
+
+  /** Закрыть именно `conn` (запись имени убирается, только если это она). */
+  private async closeConnection(name: string, conn: Connection): Promise<void> {
+    if (this.connections.get(name) === conn) this.connections.delete(name);
     const closing = (async () => {
       await conn.client.close().catch(() => {});
       await conn.transport.close().catch(() => {});
