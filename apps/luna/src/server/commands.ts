@@ -32,6 +32,7 @@ export class ServerEnv implements CommandEnv {
   readonly workdir: string;
   readonly userCommands: ReadonlyMap<string, UserCommand>;
   readonly manager: AgentManager | null;
+  readonly signal?: AbortSignal;
   bundle: AgentBundle | null;
   private readonly rt: SessionRuntime;
   private cached: LunaConfig | null = null;
@@ -41,12 +42,14 @@ export class ServerEnv implements CommandEnv {
     manager: AgentManager | null,
     bundle: AgentBundle | null,
     userCommands: ReadonlyMap<string, UserCommand>,
+    signal?: AbortSignal,
   ) {
     this.rt = runtime;
     this.manager = manager;
     this.bundle = bundle;
     this.workdir = runtime.workdir;
     this.userCommands = userCommands;
+    if (signal !== undefined) this.signal = signal;
   }
 
   get env() {
@@ -129,6 +132,7 @@ export async function envFor(
   manager: AgentManager | null,
   name: string,
   userCommands: ReadonlyMap<string, UserCommand>,
+  signal?: AbortSignal,
 ): Promise<ServerEnv> {
   let bundle: AgentBundle | null = null;
   if (needsAgent(name)) {
@@ -138,7 +142,7 @@ export async function envFor(
       bundle = null; // об этом скажет команда, которой нужен агент
     }
   }
-  return new ServerEnv(runtime, manager, bundle, userCommands);
+  return new ServerEnv(runtime, manager, bundle, userCommands, signal);
 }
 
 /** `GET /commands` и `POST /sessions/{id}/command`. */
@@ -169,13 +173,15 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     }
     if (kind === "read") {
       // только чтение: можно посреди хода, состояние не пишется
-      const env = await envFor(runtime, state.manager, name, userCommands);
+      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
       return c.json(toJson(await dispatch(env, line)));
     }
     // Под блокировкой сессии: /compact, /undo, /verify… никогда не идут вместе с ходом
     // этой же сессии (они переписывают историю и файлы).
     const result = await runtime.lock.run(async () => {
-      const env = await envFor(runtime, state.manager, name, userCommands);
+      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
       const done = await dispatch(env, line);
       runtime.save();
       return done;

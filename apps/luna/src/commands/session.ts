@@ -297,7 +297,11 @@ register(
     const agent = env.agent();
     let answer: Awaited<ReturnType<typeof agent.sideQuestion>>;
     try {
-      answer = await agent.sideQuestion(env.session, arg);
+      answer = await agent.sideQuestion(
+        env.session,
+        arg,
+        env.signal === undefined ? {} : { signal: env.signal },
+      );
     } catch (err) {
       if (err instanceof ProviderError) {
         return notices("error", readableError(err, agent.provider.name));

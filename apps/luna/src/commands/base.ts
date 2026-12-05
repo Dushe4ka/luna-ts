@@ -106,6 +106,11 @@ export interface CommandEnv {
   readonly manager: AgentManager | null;
   /** Может ли эта поверхность пересобрать агента. */
   readonly canRebuild: boolean;
+  /**
+   * Отмена команды (у сервера — отключение клиента, `c.req.raw.signal`): `/btw` с ней не
+   * ждёт паузу rate gate (до 300 с) и запрос к модели впустую.
+   */
+  readonly signal?: AbortSignal;
   /** Действующий конфиг (с настройками сессии); неверный конфиг — исключение. */
   config(): LunaConfig;
   /** Текущий агент сессии (`bundle.agent`); не собран — исключение. */

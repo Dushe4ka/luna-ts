@@ -22,6 +22,7 @@ import {
   FakeProvider,
   type PinnedFiles,
   ProviderError,
+  RateGate,
   type ScriptItem,
   Session,
   toAbsPath,
@@ -90,6 +91,7 @@ class FakeEnv implements CommandEnv {
   live = false;
   forkError: Error | null = null;
   forks: Session[] = [];
+  signal?: AbortSignal;
 
   constructor(workdir: string, session: Session, bundle: AgentBundle | null, cfg?: LunaConfig) {
     this.workdir = workdir;
@@ -471,6 +473,29 @@ describe("ported from test_commands.py (commands on the core)", () => {
     const res = await run(env, "/btw hi");
     expect(first(res).level).toBe("error");
     expect(first(res).text).toContain("rejected the API key");
+  });
+
+  test("/btw ends promptly when its signal aborts during the gate backoff", async () => {
+    const gate = new RateGate(null);
+    gate.penalize(300); // 429: пауза на MAX_BACKOFF_S
+    const log = new EventLog(join(tmp, "s.db"));
+    logs.push(log);
+    const session = Session.create(log, toAbsPath(project));
+    const cfg = { ...defaultConfig(project), model: "m" };
+    const provider = new FakeProvider([FakeProvider.text("side")]);
+    const bundle = await buildAgent(cfg, { provider, env, gate });
+    bundles.push(bundle);
+    const fake = new FakeEnv(project, session, bundle, cfg);
+    const controller = new AbortController();
+    fake.signal = controller.signal;
+    const started = Date.now();
+    const pending = run(fake, "/btw hi");
+    setTimeout(() => controller.abort(), 50);
+    const res = await pending; // ошибку отмены dispatch превращает в уведомление
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(first(res).level).toBe("error");
+    expect(first(res).text).toStartWith("/btw failed: ");
+    expect(provider.requests).toEqual([]);
   });
 
   test("/btw without a question shows its usage", async () => {
