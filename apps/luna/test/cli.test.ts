@@ -417,6 +417,26 @@ describe("luna CLI", () => {
       expect(text).not.toContain("outdated");
     });
 
+    for (const path of [[], ["--no-server"]]) {
+      test(`the mark follows the model that ran the turn after a role switch${path.length ? " (--no-server)" : ""}`, async () => {
+        const day = writeCache(40);
+        // основная модель без цены и без зрения; картинка уводит ход на роль vision,
+        // чья цена — из устаревшего кэша
+        writeFileSync(
+          join(dir, "cfg", "luna", "config.toml"),
+          '[model]\nvision = "claude-sonnet-4"\n',
+        );
+        writeFileSync(join(dir, "pic.png"), "\x89PNG\r\n\x1a\n");
+        deps.makeProvider = usageTurn("anthropic");
+        const argv = ["run", ...path, "--provider", "anthropic", "--model", "text-only-model"];
+        expect(await main([...argv, "look at @pic.png"], deps)).toBe(0);
+        expect(stderr.join("")).toContain(
+          `· text-only-model · 1.0k in / 100 out · $0.0450 (prices from ${day} may be outdated: ` +
+            "run luna models update)\n",
+        );
+      });
+    }
+
     test("the shown cost is the one the agent counted (turn_done), not a local recount", async () => {
       writeCache(1);
       // агент на сервере считает для провайдера `fake` (кэш не для него): $0.0045 по

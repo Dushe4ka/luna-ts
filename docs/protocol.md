@@ -676,7 +676,11 @@ The turn finished normally — the last event of a successful stream.
 Fields: `usage` (dict, the turn's total, same shape as `usage_delta`),
 `cost` (number or `null` — `null` when no price is known for the model),
 `stop_reason` (str, one of `"end"`, `"tool_use"`, `"max_tokens"`,
-`"refusal"`).
+`"refusal"`), and, optionally, `price_source` (str — where the price of the
+model that actually ran the turn, after role switches, came from:
+`"override"` for `[model.pricing]`, `"cache"` for the OpenRouter price
+cache, `"catalog"` for the built-in `models.toml`; absent when no price is
+known; TS server only — clients must tolerate its absence).
 
 ```json
 {"event": "turn_done", "usage": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": 0.01, "stop_reason": "end"}

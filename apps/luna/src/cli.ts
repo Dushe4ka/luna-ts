@@ -478,6 +478,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   let ended = false;
   let total = emptyUsage();
   let spent: number | null = null;
+  let fromCache = false;
   try {
     if (!asking.signal.aborted) {
       const stream = client.send(sessionId, run.prompt, {
@@ -509,7 +510,10 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
         if (event.event === "error") failed = true;
         if (event.event === "cancelled") cancelled = true;
         if (event.event === "usage_delta") total = addUsage(total, event.usage);
-        if (event.event === "turn_done") spent = addCost(spent, event.cost);
+        if (event.event === "turn_done") {
+          spent = addCost(spent, event.cost);
+          fromCache ||= event.price_source === "cache";
+        }
         if (FINAL.has(event.event)) ended = true;
         emit(event);
       }
@@ -529,7 +533,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     deps.err("luna: connection to the Luna server dropped\n");
     return 1;
   }
-  if (!run.json) deps.err(usageLine(run.model, total, spent, config, deps.env));
+  if (!run.json) deps.err(usageLine(run.model, total, spent, fromCache, deps.env));
   // сигнал — всегда код сигнала, даже если ход успел закончиться сам
   if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
@@ -645,6 +649,7 @@ async function runInProcess(
   let cancelled = false;
   let total = emptyUsage();
   let spent: number | null = null;
+  let fromCache = false;
   const emit = emitter(deps, run.json);
   try {
     if (undoOff) emit(undoOff);
@@ -660,7 +665,10 @@ async function runInProcess(
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
-      if (event.event === "turn_done") spent = addCost(spent, event.cost);
+      if (event.event === "turn_done") {
+        spent = addCost(spent, event.cost);
+        fromCache ||= event.price_source === "cache";
+      }
       emit(event);
     }
   } finally {
@@ -671,7 +679,7 @@ async function runInProcess(
       log.close();
     }
   }
-  if (!run.json) deps.err(usageLine(model, total, spent, config, deps.env));
+  if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));
   if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
@@ -761,20 +769,20 @@ const addCost = (sum: number | null, cost: number | null): number | null =>
 /**
  * Строка итога хода: модель, токены и стоимость `spent` — сумма `cost` событий `turn_done`,
  * та же, что учёл агент для `max_cost` (сервер держит свой кэш цен). Пометка устаревания —
- * подсказка по локальному кэшу: цена модели берётся из кэша OpenRouter старше месяца.
+ * когда цену хотя бы одного хода агент взял из кэша OpenRouter (`price_source` события: модель
+ * хода после ролей, а не модель запуска), а локальный кэш старше месяца.
  */
 function usageLine(
   model: string,
   total: Usage,
   spent: number | null,
-  config: LunaConfig,
+  fromCache: boolean,
   env: CliDeps["env"],
 ): string {
   let money = spent === null ? "" : ` · $${pyFixed(spent, 4)}`;
-  if (spent !== null) {
+  if (spent !== null && fromCache) {
     const cache = loadPricingCache(userConfigDir(env));
-    const info = lookup(model, config.pricing, cache, config.provider);
-    if (cache !== null && info.priceSource === "cache" && isPricingCacheStale(cache)) {
+    if (cache !== null && isPricingCacheStale(cache)) {
       money += ` (prices from ${pricingCacheDay(cache)} may be outdated: run luna models update)`;
     }
   }

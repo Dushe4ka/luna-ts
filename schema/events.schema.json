@@ -414,6 +414,14 @@
         },
         "stop_reason": {
           "type": "string"
+        },
+        "price_source": {
+          "type": "string",
+          "enum": [
+            "override",
+            "cache",
+            "catalog"
+          ]
         }
       },
       "required": [

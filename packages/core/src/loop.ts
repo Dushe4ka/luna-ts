@@ -556,7 +556,14 @@ export class Agent implements CompactionHost {
       stop_reason: stopReason,
     });
     st.terminated = true;
-    yield { event: "turn_done", usage: total, cost: price, stop_reason: stopReason };
+    yield {
+      event: "turn_done",
+      usage: total,
+      cost: price,
+      stop_reason: stopReason,
+      // клиенту — откуда цена модели этого хода (роль могла сменить модель)
+      ...(modelInfo.priceSource === null ? {} : { price_source: modelInfo.priceSource }),
+    };
   }
 
   /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
