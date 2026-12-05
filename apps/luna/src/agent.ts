@@ -13,12 +13,14 @@ import {
   DEFAULT_APPROVAL,
   DockerSandbox,
   discover,
+  gated,
   Hooks,
   LocalSandbox,
   loadCommandHooks,
   loadPricingCache,
   Policy,
   type Provider,
+  type RateGate,
   Rules,
   RulesFileError,
   remember,
@@ -64,6 +66,11 @@ export interface BuildAgentOptions {
   approver?: Approver;
   /** Окружение для ключей и каталога настроек; по умолчанию `process.env`. */
   env?: Env;
+  /**
+   * Общий для процесса rate gate: все провайдеры агента (основной, ролей, компакции) идут
+   * через него. Приложение создаёт один на процесс и передаёт каждому `buildAgent`.
+   */
+  gate?: RateGate;
 }
 
 /** Каталоги скилов: пользовательский, затем проектный (проектный перекрывает). */
@@ -129,7 +136,9 @@ export async function buildAgent(
       return { dir, root };
     }),
   ];
-  const roles = rolesFromConfig(config, registry, env);
+  const { gate } = opts;
+  const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
+  const roles = rolesFromConfig(config, registry, env, wrap);
   let provider: Provider;
   let model: string;
   if (opts.provider === undefined) {
@@ -138,6 +147,7 @@ export async function buildAgent(
     provider = typeof opts.provider === "function" ? opts.provider() : opts.provider;
     model = config.model || "fake-model";
   }
+  provider = wrap(provider);
   const hooks = new Hooks();
   if (opts.hooks !== undefined) hooks.extend(opts.hooks);
   hooks.extend(loadCommandHooks(config.hooks, workdir, { envPassthrough: config.executePassEnv }));

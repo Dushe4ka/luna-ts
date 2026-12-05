@@ -5,6 +5,7 @@ import {
   AgentManager,
   EventLog,
   FakeProvider,
+  GatedProvider,
   type ModelEvent,
   type Provider,
   UndoJournal,
@@ -204,6 +205,17 @@ describe("RuntimeRegistry / SessionRuntime", () => {
       gate.release();
       await reg.manager.wait("t1");
     }
+  });
+
+  test("sessions of one server share one rate gate", async () => {
+    const reg = registry({
+      build: makeSessionBuild({ env, providerFactory: () => new FakeProvider([]) }),
+    });
+    const one = (await (await reg.get("t1", wd)).bundle()).agent.provider;
+    const two = (await (await reg.get("t2", wd)).bundle()).agent.provider;
+    expect(one).toBeInstanceOf(GatedProvider);
+    expect(two).toBeInstanceOf(GatedProvider);
+    expect((one as GatedProvider).gate).toBe((two as GatedProvider).gate);
   });
 
   test("a runtime whose bundle is being built is never evicted", async () => {

@@ -17,6 +17,7 @@ import {
   gcUndo,
   LunaError,
   type Provider,
+  RateGate,
   Session,
   toAbsPath,
   UndoDisabled,
@@ -625,15 +626,20 @@ export interface SessionBuildOptions {
   env: Env;
   /** Подменённый провайдер сессии (тесты — `FakeProvider`); нет — настроенный провайдер. */
   providerFactory?: (runtime: SessionRuntime) => Provider;
+  /** Rate gate сервера; нет — один новый на все сессии этой сборки. */
+  gate?: RateGate;
 }
 
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
 export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
   const { env, providerFactory } = opts;
+  // один gate на процесс сервера: все сессии делят темп запросов к моделям
+  const gate = opts.gate ?? new RateGate();
   return (runtime) =>
     buildAgent(runtime.config(), {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
+      gate,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит

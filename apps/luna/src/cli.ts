@@ -14,6 +14,7 @@ import {
   ProjectIndex,
   type Provider,
   pricingCacheDay,
+  RateGate,
   rejectAll,
   Session,
   type SkillRunner,
@@ -610,6 +611,8 @@ async function runInProcess(
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
+      // одиночный ход — один процесс: свой gate на его запросы к моделям
+      gate: new RateGate(),
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,

@@ -1,4 +1,4 @@
-import { ModelRoles, ROLES, type Role, type RoleTarget } from "@luna/core";
+import { ModelRoles, type Provider, ROLES, type Role, type RoleTarget } from "@luna/core";
 import type { LunaConfig } from "./config.ts";
 import { LunaConfigError } from "./credentials.ts";
 import { buildProvider, type ProviderSpec } from "./providers.ts";
@@ -60,12 +60,13 @@ function closeMatch(word: string, candidates: string[], cutoff: number): string 
 /**
  * Роли моделей из конфига: "model" (тот же провайдер) или "provider:model". Неизвестная
  * роль или префикс, похожий на известного провайдера (`opnai:gpt-5`), — LunaConfigError,
- * а не молчаливый id модели.
+ * а не молчаливый id модели. `wrap` оборачивает провайдеры ролей (общий rate gate).
  */
 export function rolesFromConfig(
   config: Pick<LunaConfig, "roles" | "fastModel">,
   registry: Readonly<Record<string, ProviderSpec>>,
   env: Record<string, string | undefined>,
+  wrap: (provider: Provider) => Provider = (provider) => provider,
 ): ModelRoles {
   const targets: Record<string, string> = { ...config.roles };
   if (config.fastModel) targets.fast = config.fastModel; // fastModel — псевдоним roles.fast
@@ -80,7 +81,8 @@ export function rolesFromConfig(
     const name = sep < 0 ? target : target.slice(0, sep);
     const rest = sep < 0 ? "" : target.slice(sep + 1);
     if (sep >= 0 && Object.hasOwn(registry, name)) {
-      values[role as Role] = buildProvider(name, rest || null, { env, registry });
+      const built = buildProvider(name, rest || null, { env, registry });
+      values[role as Role] = { provider: wrap(built.provider), model: built.model };
       continue;
     }
     const close =
