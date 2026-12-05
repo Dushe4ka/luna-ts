@@ -1,9 +1,9 @@
 /** Проверка типов / линтер проекта после правок. Перенос `PY/luna/turn/diagnose.py`. */
 
 import { join } from "node:path";
-import { ShlexError, shlexSplit, splitlines, strip } from "@luna/core";
+import { isFile, ShlexError, shlexSplit, splitlines, strip } from "@luna/core";
 import { type ProjectCommandOptions, runProjectCommand } from "./command.ts";
-import { isFile, which, withPaths } from "./fmt.ts";
+import { which, withPaths } from "./fmt.ts";
 
 const TIMEOUT_MS = 120_000;
 const MAX_LINES = 40;

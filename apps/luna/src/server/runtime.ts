@@ -17,6 +17,7 @@ import {
   gcUndo,
   LunaError,
   type Provider,
+  RateGate,
   Session,
   toAbsPath,
   UndoDisabled,
@@ -283,6 +284,16 @@ export class SessionRuntime {
   /** Провайдер и модель одной пересборкой; при сбое оба возвращаются. */
   switch(provider: string, model: string | null): Promise<void> {
     return this.switchTo(provider, model);
+  }
+
+  /**
+   * Ветка сессии (`/fork`): копия истории в новой сессии. Python `Session.fork` отмечает, что
+   * у ветки будет журнал /undo; здесь свой журнал ветка получает, когда клиент её откроет:
+   * `RuntimeRegistry.load` открывает его с каталогом состояния этого сервера (не открылся —
+   * ветка без журнала, ошибка кроме `UndoDisabled` пишется в лог).
+   */
+  async fork(): Promise<Session> {
+    return this.session.fork();
   }
 
   /** Включить или выключить режим плана (политика читает его на каждом вызове). */
@@ -606,15 +617,23 @@ export interface SessionBuildOptions {
   env: Env;
   /** Подменённый провайдер сессии (тесты — `FakeProvider`); нет — настроенный провайдер. */
   providerFactory?: (runtime: SessionRuntime) => Provider;
+  /**
+   * Rate gate сервера; нет — один новый на все сессии этой сборки, без бакета (R7: как в
+   * Python, обычные сессии темпом не ограничены; 429 ставит на паузу все сессии сервера).
+   */
+  gate?: RateGate;
 }
 
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
 export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
   const { env, providerFactory } = opts;
+  // один gate на процесс сервера: все сессии делят темп запросов к моделям
+  const gate = opts.gate ?? new RateGate(null);
   return (runtime) =>
     buildAgent(runtime.config(), {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
+      gate,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит

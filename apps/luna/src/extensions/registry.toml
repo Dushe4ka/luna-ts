@@ -1,0 +1,19 @@
+# Курируемый реестр скилов: имя → репозиторий GitHub и путь скила в нём
+# (порт `SKILL_REGISTRY` из PY/luna/extensions/registry.py). Пользователь дополняет и
+# перекрывает его своим `registry.toml` в каталоге настроек Luna.
+
+[skills.pdf]
+repo = "anthropics/skills"
+path = "document-skills/pdf"
+
+[skills.docx]
+repo = "anthropics/skills"
+path = "document-skills/docx"
+
+[skills.xlsx]
+repo = "anthropics/skills"
+path = "document-skills/xlsx"
+
+[skills.pptx]
+repo = "anthropics/skills"
+path = "document-skills/pptx"

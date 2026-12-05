@@ -1,0 +1,200 @@
+/**
+ * Slash-команды по HTTP: одна точка входа, как `/session/:id/command` у opencode (порт
+ * `PY/luna/server/commands.py`: `_ServerEnv`, `_env_for`, `post_command`, `get_commands`).
+ *
+ * Каждая команда — обработчик общего реестра (`../commands`), выполняемый над
+ * {@link ServerEnv}.
+ */
+import type { Agent, AgentManager, Session } from "@luna/core";
+import { strip } from "@luna/core";
+import type { Hono } from "hono";
+import type { AgentBundle } from "../agent.ts";
+import {
+  type CommandEnv,
+  commandKind,
+  dispatch,
+  HISTORY_COMMANDS,
+  listCommands,
+  loadUserCommands,
+  needsAgent,
+  toJson,
+  type UserCommand,
+} from "../commands/index.ts";
+import type { LunaConfig } from "../config/config.ts";
+import type { ServerState } from "./app.ts";
+import { runtimeFor, type SessionRuntime } from "./runtime.ts";
+import { jsonObject } from "./sessions.ts";
+import { trustError } from "./trust.ts";
+
+/** {@link CommandEnv} поверх {@link SessionRuntime} (Python `_ServerEnv`). */
+export class ServerEnv implements CommandEnv {
+  readonly canRebuild = true;
+  readonly workdir: string;
+  readonly userCommands: ReadonlyMap<string, UserCommand>;
+  readonly manager: AgentManager | null;
+  readonly signal?: AbortSignal;
+  bundle: AgentBundle | null;
+  private readonly rt: SessionRuntime;
+  private cached: LunaConfig | null = null;
+
+  constructor(
+    runtime: SessionRuntime,
+    manager: AgentManager | null,
+    bundle: AgentBundle | null,
+    userCommands: ReadonlyMap<string, UserCommand>,
+    signal?: AbortSignal,
+  ) {
+    this.rt = runtime;
+    this.manager = manager;
+    this.bundle = bundle;
+    this.workdir = runtime.workdir;
+    this.userCommands = userCommands;
+    if (signal !== undefined) this.signal = signal;
+  }
+
+  get env() {
+    return this.rt.env;
+  }
+
+  get session() {
+    return this.rt.session;
+  }
+
+  get state() {
+    return this.rt.state;
+  }
+
+  get pinned() {
+    return this.rt.state.pinned;
+  }
+
+  config(): LunaConfig {
+    this.cached ??= this.rt.config();
+    return this.cached;
+  }
+
+  agent(): Agent {
+    if (this.bundle === null) {
+      throw new Error("the agent could not be built; fix the config and /reload");
+    }
+    return this.bundle.agent;
+  }
+
+  getPlan(): boolean | null {
+    return this.rt.state.plan;
+  }
+
+  setPlan(on: boolean): void {
+    this.rt.setPlan(on);
+  }
+
+  liveTasks(): boolean {
+    return this.rt.hasLiveTasks;
+  }
+
+  fork(): Promise<Session> {
+    return this.rt.fork();
+  }
+
+  private async afterRebuild(): Promise<void> {
+    this.cached = null;
+    this.bundle = await this.rt.bundle();
+  }
+
+  async rebuild(): Promise<void> {
+    await this.rt.rebuild();
+    await this.afterRebuild();
+  }
+
+  async switchModel(model: string): Promise<void> {
+    await this.rt.switchModel(model);
+    await this.afterRebuild();
+  }
+
+  async switchProvider(provider: string): Promise<void> {
+    await this.rt.switchProvider(provider);
+    await this.afterRebuild();
+  }
+
+  async switch(provider: string, model: string | null): Promise<void> {
+    await this.rt.switch(provider, model);
+    await this.afterRebuild();
+  }
+}
+
+/**
+ * Окружение команды; агент собирается только для команд, которые его читают. Неудачная
+ * сборка оставляет `bundle = null`: об этом скажет команда, которой нужен агент, а команды
+ * без агента (`/plan`, `/reload`…) работают и при сломанном конфиге.
+ */
+export async function envFor(
+  runtime: SessionRuntime,
+  manager: AgentManager | null,
+  name: string,
+  userCommands: ReadonlyMap<string, UserCommand>,
+  signal?: AbortSignal,
+): Promise<ServerEnv> {
+  let bundle: AgentBundle | null = null;
+  if (needsAgent(name)) {
+    try {
+      bundle = await runtime.bundle();
+    } catch {
+      bundle = null; // об этом скажет команда, которой нужен агент
+    }
+  }
+  return new ServerEnv(runtime, manager, bundle, userCommands, signal);
+}
+
+/** `GET /commands` и `POST /sessions/{id}/command`. */
+export function commandRoutes(app: Hono, state: ServerState): void {
+  /** Выполнить одну slash-команду сессии и вернуть её структурный результат. */
+  app.post("/sessions/:id/command", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    if (body === null) return c.json({ error: "bad_request" }, 400);
+    const error = trustError(state.trustCheck, body.workdir);
+    if (error !== null) return error;
+    const workdir = typeof body.workdir === "string" ? body.workdir : ".";
+    const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
+    if (runtime instanceof Response) return runtime;
+    if (typeof body.line !== "string") return c.json({ error: "bad_request" }, 400);
+    const line = strip(body.line);
+    const space = line.indexOf(" ");
+    const name = space < 0 ? line : line.slice(0, space);
+    // сюда доходит только доверенная папка (или сервер без проверки доверия)
+    const userCommands = loadUserCommands(runtime.workdir, { env: state.env, trusted: true });
+    const kind = commandKind(name, userCommands);
+    if (kind === "ui") return c.json({ error: "client_command" }, 400);
+    const busy = runtime.lock.locked || state.runtimes.running(sessionId);
+    if (kind !== "read" && busy) return c.json({ error: "session_busy" }, 409);
+    if (HISTORY_COMMANDS.has(name) && runtime.hasLiveTasks) {
+      // фоновый субагент может ещё писать файлы этой сессии
+      return c.json({ error: "session_busy" }, 409);
+    }
+    if (kind === "read") {
+      // только чтение: можно посреди хода, состояние не пишется
+      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
+      return c.json(toJson(await dispatch(env, line)));
+    }
+    // Под блокировкой сессии: /compact, /undo, /verify… никогда не идут вместе с ходом
+    // этой же сессии (они переписывают историю и файлы).
+    const result = await runtime.lock.run(async () => {
+      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
+      const done = await dispatch(env, line);
+      runtime.save();
+      return done;
+    });
+    return c.json(toJson(result));
+  });
+
+  /** Встроенные и проектные команды — для справки и автодополнения клиента. */
+  app.get("/commands", (c) => {
+    const workdir = c.req.query("workdir");
+    const error = trustError(state.trustCheck, workdir);
+    if (error !== null) return error;
+    const userCommands = loadUserCommands(workdir || ".", { env: state.env, trusted: true });
+    return c.json({ commands: listCommands(userCommands) });
+  });
+}

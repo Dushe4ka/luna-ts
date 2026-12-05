@@ -26,8 +26,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type AbsPath, realpathLoose, runGit } from "@luna/core";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { type AbsPath, isDir, isWithin, realpathLoose, runGit } from "@luna/core";
 
 /** Python `timeout=5` у `git status`. */
 const GIT_TIMEOUT_MS = 5_000;
@@ -397,14 +397,6 @@ async function readHead(dirs: RepoDirs, settings: RepoSettings): Promise<Head> {
   throw new Unreadable("symbolic ref chain is too long");
 }
 
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 /** Конфиг временного репозитория целиком: только то, что Luna проверила. */
 function statusConfig(settings: RepoSettings): string {
   const core: Record<string, string> = {
@@ -419,11 +411,6 @@ function statusConfig(settings: RepoSettings): string {
   const lines = ["[core]", ...Object.entries(core).map(([k, v]) => `\t${k} = ${v}`)];
   if (settings.objectFormat === "sha256") lines.push("[extensions]", "\tobjectformat = sha256");
   return `${lines.join("\n")}\n`;
-}
-
-function isWithin(child: string, parent: string): boolean {
-  const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
 }
 
 /**

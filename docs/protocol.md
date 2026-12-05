@@ -274,6 +274,15 @@ for that `call_id`; `400 {"error": "bad decision: <why>"}` for a missing `call_i
 ← 200 {"ok": true}
 ```
 
+An approval nobody can answer is not kept forever (TS server only): when a
+run has been waiting for an approval for 30 minutes with no client watching
+it (no open `/messages` stream and no `/events` listener), the server ends
+the run `cancelled`. Before the `cancelled` event the run's stream gets a
+`notice` (level `warn`) with the text
+`cancelled: an approval waited 30 minutes with no client watching`;
+the same text is the run's `error` in `GET /agents`. A client that re-attaches with `/events` in
+time (or answers on `/approve`) stops the countdown.
+
 ### `POST /sessions/{id}/cancel`
 
 Asks the running turn to stop. Returns `false` when the session was not
@@ -308,7 +317,7 @@ autocomplete. `kind` is one of `"ui"` (handled entirely by the client),
 
 ```json
 → GET /commands?workdir=/repo
-← 200 {"commands": [{"name": "/plan", "help": "toggle plan mode", "kind": "mutate"}]}
+← 200 {"commands": [{"name": "/plan", "help": "toggle plan mode (blocks writes/execute)", "kind": "mutate"}]}
 ```
 
 ### `POST /sessions/{id}/command`
@@ -319,12 +328,55 @@ directly. The shape mirrors `luna.commands.base.CommandResult.to_json()`:
 `confirm` (yes/no), an optional `prompt` (re-submit as a message) and
 `effects` (side effects the client should reflect, e.g. a plan-mode flip).
 
+#### Command kinds mid-turn
+
+| Kind | Mid-turn | Notes |
+|---|---|---|
+| `read` | allowed | answers at once, writes no session state |
+| `mutate` | `409 session_busy` | changes session state or files |
+| `prompt` | `409 session_busy` | becomes a message to the agent |
+| unknown command | `409 session_busy` | answers the usual `неизвестная команда <name> — /help` notice when idle |
+| `ui` | `400 client_command` | the client runs it itself; never sent here |
+
+`/undo`, `/redo` and `/rewind` additionally answer `409 session_busy` while
+the session has queued or running background tasks (a background run may
+still be writing its files). Other errors: `400 bad_request` (the body is
+not an object or `line` is not a string). A user command file over 256 KiB
+is skipped.
+
+Result fields in short: `text` (markdown to show), `notices` (`{level, text}`),
+`choice` / `confirm` (a question — see below), `prompt` (send as a message),
+`effects` (a dict of what changed).
+
+- `choice`: `{title, options: [[value, label], …], resubmit}`. The client
+  asks the user to pick one option and re-sends `resubmit` with `{value}`
+  replaced by the chosen value. An option whose value is `""` is a group
+  header: shown, never picked. This is the picker of `/model` and
+  `/provider`. It is a field of the result (as in Python), **not** an effect.
+- `confirm`: `{question, resubmit, cancelled}`. On "yes" the client re-sends
+  `resubmit`; on "no" it shows `cancelled`.
+- Known `effects` keys: `plan` (bool, `/plan`), `session` (new id, `/fork`),
+  `model` / `provider` (a switch), `need_key` (see below), `undo_depth`
+  (`/undo`, `/redo`, `/rewind`), `path` (`/export`), `reload_after_turn`
+  (`/init`: rebuild the agent after the turn it asks for), `pinned` (count,
+  `/add`, `/drop`), `agent_rebuilt` (`/reload`). Clients ignore
+  keys they do not know.
+
 Commands of kind `"mutate"` are refused with `409 session_busy` while a
 turn runs; `"read"` commands answer mid-turn (`/steer` queues guidance for the
 running turn, `/btw` answers a side question without logging it). `/fork`
 answers `effects: {"session": "<new id>"}` — the client switches to it.
 `/export` writes a project file (refuses existing files without `--force`), so it has kind `"mutate"`. `/background <prompt>` has kind `"ui"`: the client sends the prompt with
 `POST /background` instead.
+
+A project command (`.luna/commands/<name>.md`, kind `"prompt"`, loaded only
+for a trusted folder) answers `prompt`: its template with `$ARGUMENTS`
+replaced by the argument as plain text, and every `` !`cmd` `` of the
+template replaced by that command's stdout (no secret variables, 30 s
+timeout, at most 4000 characters). The argument is never part of a command
+line; inside `` !`cmd` `` it is the environment variable `ARGUMENTS` — write
+`"$ARGUMENTS"` in quotes, since an unquoted value is split into words and
+glob patterns in it are expanded.
 
 ```json
 → POST /sessions/s1/command {"workdir": "/repo", "line": "/plan on"}
@@ -452,7 +504,10 @@ out-of-turn approvals still waiting for a decision (background subagents;
 no `index`), then — while the run is live — new events, until its final
 one. For a session that is not running the response ends after the replay.
 A run that died without a final event (an unexpected server-side
-exception) is closed with a synthetic `error` (or `cancelled`) event.
+exception) is closed with a synthetic `error` (or `cancelled`) event. A
+listener here keeps a run that waits for an approval alive; with no
+listener for 30 minutes the run ends `cancelled` (see
+`POST /sessions/{id}/approve`).
 
 The replay buffer holds the last events of the run (TS server: 5 000). When
 events of the run with `index > after` have already left it, the replay
@@ -667,7 +722,12 @@ The turn finished normally — the last event of a successful stream.
 Fields: `usage` (dict, the turn's total, same shape as `usage_delta`),
 `cost` (number or `null` — `null` when no price is known for the model),
 `stop_reason` (str, one of `"end"`, `"tool_use"`, `"max_tokens"`,
-`"refusal"`).
+`"refusal"`), and, optionally, `price_source` (str — where the price of the
+model that actually ran the turn, after role switches, came from:
+`"override"` for `[model.pricing]`, `"cache"` for the OpenRouter price
+cache, `"catalog"` for the built-in `models.toml`; absent when no price is
+known; TS server only — clients must tolerate its absence and ignore values
+they do not know).
 
 ```json
 {"event": "turn_done", "usage": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": 0.01, "stop_reason": "end"}

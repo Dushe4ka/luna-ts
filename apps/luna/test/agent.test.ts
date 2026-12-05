@@ -18,7 +18,9 @@ import {
   DockerSandbox,
   EventLog,
   FakeProvider,
+  GatedProvider,
   LocalSandbox,
+  RateGate,
   Session,
   toAbsPath,
 } from "@luna/core";
@@ -482,5 +484,46 @@ esac
       process.env.PATH = savedPath;
       rmSync(bin, { recursive: true, force: true });
     }
+  });
+});
+
+describe("buildAgent: process rate gate", () => {
+  test("the main, role and summarize providers go through the shared gate", async () => {
+    const gate = new RateGate();
+    const provider = new FakeProvider([FakeProvider.text("hi")]);
+    const bundle = await buildAgent(config({ roles: { fast: "ollama:llama3" } }), {
+      provider,
+      env,
+      gate,
+    });
+    bundles.push(bundle);
+    const { agent } = bundle;
+    expect(agent.provider).toBeInstanceOf(GatedProvider);
+    expect((agent.provider as GatedProvider).gate).toBe(gate);
+    expect(agent.provider.name).toBe(provider.name); // цены и скоуп кэша — по имени
+    const fast = agent.roles?.get("fast", agent.provider, agent.model).provider;
+    expect(fast).toBeInstanceOf(GatedProvider);
+    expect((fast as GatedProvider).gate).toBe(gate);
+    expect(fast?.name).toBe("ollama");
+    const summarize = agent.roles?.get("summarize", agent.provider, agent.model).provider;
+    expect(summarize).toBe(agent.provider);
+    const events = await turn(bundle, session());
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(provider.requests).toHaveLength(1);
+  });
+
+  test("two agents built with one gate share it", async () => {
+    const gate = new RateGate();
+    const one = await buildAgent(config(), { provider: new FakeProvider([]), env, gate });
+    const two = await buildAgent(config(), { provider: new FakeProvider([]), env, gate });
+    bundles.push(one, two);
+    expect((one.agent.provider as GatedProvider).gate).toBe(gate);
+    expect((two.agent.provider as GatedProvider).gate).toBe(gate);
+  });
+
+  test("without a gate the provider is used as is", async () => {
+    const provider = new FakeProvider([]);
+    const bundle = await build({}, provider);
+    expect(bundle.agent.provider).toBe(provider);
   });
 });

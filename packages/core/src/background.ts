@@ -362,8 +362,16 @@ export type RunnableAgent = Pick<Agent, "run">;
 /** Сколько последних событий хода `AgentManager` хранит для повтора по умолчанию. */
 export const EVENT_BUFFER = 5000;
 
+/**
+ * Сколько запуск может ждать подтверждения, пока за ним не следит ни один клиент, прежде чем
+ * его отменят (в Python такой константы нет: там ждущий ход держит слот бесконечно), мс.
+ */
+export const UNATTENDED_APPROVAL_MS = 30 * 60_000;
+
 export interface AgentManagerOptions {
   maxParallel?: number;
+  /** Срок неотвеченного подтверждения без клиентов (по умолчанию `UNATTENDED_APPROVAL_MS`). */
+  unattendedMs?: number;
   /** Вызывается один раз, когда запуск закончился (любым образом). */
   onDone?: ((info: RunInfo) => void) | undefined;
   /** Сколько последних событий хода хранится для повтора. */
@@ -396,11 +404,55 @@ export class AgentManager {
   private readonly listeners = new Map<string, RunListener[]>();
   /** Законченные id сессий, старые первыми. */
   private readonly done = new Map<string, null>();
+  private readonly unattendedMs: number;
+  /** Таймеры отмены запусков, ждущих подтверждения без клиентов. */
+  private readonly unattended = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(opts: AgentManagerOptions = {}) {
     this.semaphore = new Semaphore(opts.maxParallel ?? 4);
     this.onDone = opts.onDone;
     this.limit = opts.buffer ?? EVENT_BUFFER;
+    this.unattendedMs = opts.unattendedMs ?? UNATTENDED_APPROVAL_MS;
+  }
+
+  /**
+   * Запуск ждёт подтверждения, а клиентов нет: через `unattendedMs` он отменяется (слот
+   * освобождается), иначе забытый фоновый ход держал бы его вечно. Клиент подписался или
+   * решение принято — таймер снимается.
+   */
+  private watchUnattended(sessionId: string): void {
+    const info = this.runs.get(sessionId);
+    const waiting = this.live.has(sessionId) && info?.status === "waiting";
+    if (!waiting || this.hasListeners(sessionId)) {
+      this.stopWatching(sessionId);
+      return;
+    }
+    if (this.unattended.has(sessionId)) return;
+    const timer = setTimeout(() => {
+      this.unattended.delete(sessionId);
+      if (this.runs.get(sessionId) !== info || info.finished !== null) return;
+      // решение могло прийти только что, а ход ещё не увидел его: статус ещё «waiting»,
+      // но ждущих подтверждений уже нет — такой ход не отменяется
+      const live = this.live.get(sessionId);
+      if (live === undefined || live.session.pendingApprovals().length === 0) return;
+      if (this.hasListeners(sessionId)) return;
+      const minutes = Math.max(1, Math.round(this.unattendedMs / 60_000));
+      info.error =
+        `cancelled: an approval waited ${minutes} minute${minutes === 1 ? "" : "s"} ` +
+        "with no client watching";
+      this.publish(sessionId, { event: "notice", level: "warn", text: info.error });
+      this.cancel(sessionId);
+    }, this.unattendedMs);
+    // таймер не держит процесс живым
+    (timer as { unref?: () => void }).unref?.();
+    this.unattended.set(sessionId, timer);
+  }
+
+  private stopWatching(sessionId: string): void {
+    const timer = this.unattended.get(sessionId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.unattended.delete(sessionId);
   }
 
   /** Запустить один ход `session`, не привязанный ни к какому клиенту. */
@@ -462,6 +514,7 @@ export class AgentManager {
         for await (const event of agent.run(session, { text, images }, signal)) {
           AgentManager.track(session, info, event);
           this.publish(session.id, event);
+          this.watchUnattended(session.id);
         }
       } finally {
         this.semaphore.release();
@@ -507,6 +560,7 @@ export class AgentManager {
   /** Закрыть запуск: `onDone` и `background_done` — ровно один раз на запуск. */
   private finish(session: Session, info: RunInfo): void {
     if (info.finished !== null) return;
+    if (this.runs.get(session.id) === info) this.stopWatching(session.id);
     if (info.status === "queued" || info.status === "running" || info.status === "waiting") {
       info.status = "cancelled";
     }
@@ -583,6 +637,7 @@ export class AgentManager {
       this.listeners.set(sessionId, listeners);
     }
     listeners.push(fn);
+    this.stopWatching(sessionId);
     return () => {
       const current = this.listeners.get(sessionId);
       if (current === undefined) return;
@@ -590,6 +645,7 @@ export class AgentManager {
       if (k >= 0) current.splice(k, 1);
       // пустой список не копится: ключ каждой сессии, за которой когда-то следили
       if (current.length === 0) this.listeners.delete(sessionId);
+      this.watchUnattended(sessionId);
     };
   }
 

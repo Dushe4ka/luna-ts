@@ -1,7 +1,8 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ProjectIndex, toAbsPath } from "@luna/core";
+import { ProjectIndex, runArgv, scrubEnv, toAbsPath } from "@luna/core";
 import { makeTrustCheck, type TrustCheck } from "../src/server/trust.ts";
 import { dbPath } from "../src/store.ts";
 import {
@@ -45,7 +46,7 @@ const trust = (path: string) => {
   }
 };
 
-// `/command` и `/commands` в 4a — заглушки (команды — фаза 4b), но доверие проверяют уже сейчас.
+// Каждый маршрут с `workdir`, включая slash-команды (`/command`, `/commands`).
 const ROUTES = [
   ["GET", "/sessions", "params"],
   ["POST", "/sessions", "json"],
@@ -95,6 +96,27 @@ describe("server trust", () => {
     expect(app.state.log.info("t1")).toBeNull();
   });
 
+  test("an untrusted folder's user command never runs its shell", async () => {
+    const commands = join(project, ".luna", "commands");
+    mkdirSync(commands, { recursive: true });
+    writeFileSync(join(commands, "p.md"), "!`touch pwned`");
+    const { app, s } = start();
+    const run = await s.fetch("/sessions/t1/command", {
+      method: "POST",
+      json: { workdir: project, line: "/p" },
+    });
+    const list = await s.fetch(`/commands?workdir=${encodeURIComponent(project)}`);
+    expect([run.status, list.status]).toEqual([403, 403]);
+    expect(existsSync(join(project, "pwned"))).toBe(false);
+    expect(app.state.runtimes.all()).toEqual([]);
+    // после доверия команда видна и выполняется
+    trust(project);
+    const listed = (await (
+      await s.fetch(`/commands?workdir=${encodeURIComponent(project)}`)
+    ).json()) as { commands: Array<{ name: string }> };
+    expect(listed.commands.some((c) => c.name === "/p")).toBe(true);
+  });
+
   test("a missing workdir is a 400", async () => {
     const resp = await start().s.fetch("/sessions");
     expect(resp.status).toBe(400);
@@ -117,10 +139,51 @@ describe("server trust", () => {
 
   test("the real trust check reads luna_projects on every call", () => {
     const check = makeTrustCheck(env);
-    expect(check(project)).toBe(false);
-    trust(project);
-    expect(check(project)).toBe(true);
+    try {
+      expect(check(project)).toBe(false);
+      trust(project);
+      expect(check(project)).toBe(true);
+    } finally {
+      check.close?.();
+    }
   });
+
+  test("trust granted by another process is seen at once by the open check", async () => {
+    trust(join(tmp, "другая")); // база и таблица уже есть: проверка держит соединение
+    const check = makeTrustCheck(env);
+    try {
+      expect(check(project)).toBe(false);
+      const script = join(import.meta.dir, "fixtures", "trust-folder.ts");
+      const run = await runArgv([process.execPath, script, dbPath(env), project], {
+        cwd: toAbsPath(tmp),
+        timeoutMs: 60_000,
+        env: scrubEnv(process.env),
+      });
+      expect(run).toMatchObject({ exitCode: 0, output: "" });
+      expect(check(project)).toBe(true);
+    } finally {
+      check.close?.();
+    }
+  });
+
+  test("a check does not wait for a writer: reads take no write lock", () => {
+    trust(project);
+    const check = makeTrustCheck(env);
+    const writer = new Database(dbPath(env));
+    try {
+      expect(check(project)).toBe(true);
+      writer.run("PRAGMA busy_timeout=0");
+      writer.run("BEGIN IMMEDIATE"); // другой процесс пишет журнал или доверие
+      const started = Date.now();
+      expect(check(project)).toBe(true);
+      expect(check(join(tmp, "нет"))).toBe(false);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      writer.run("ROLLBACK");
+    } finally {
+      writer.close();
+      check.close?.();
+    }
+  }, 60_000);
 
   test("a relative workdir is rejected, not resolved against the server's cwd", async () => {
     // Сервер общий для всех проектов: "." значило бы *его* cwd — смешение проектов.

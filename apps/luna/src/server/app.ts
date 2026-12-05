@@ -1,8 +1,8 @@
 /**
  * Приложение Hono локального сервера Luna (протокол v1 поверх `luna-core`). Порт
  * `PY/luna/server/app.py`: авторизация, `/health`, маршруты сессий, ключей, хода (SSE),
- * истории, подтверждений, отмены, фона, `/events`, `/agents`, `/state`; обработчик конца
- * запуска (`on_done`) и остановка (`shutdown`).
+ * истории, подтверждений, отмены, фона, `/events`, `/agents`, `/state`, slash-команд;
+ * обработчик конца запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { AgentManager, EventLog, type RunInfo } from "@luna/core";
@@ -10,6 +10,7 @@ import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
 import { dbPath } from "../store.ts";
+import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
@@ -122,6 +123,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   credentialRoutes(app, state);
   turnRoutes(app, state);
   stateRoutes(app, state);
+  commandRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {
@@ -187,5 +189,6 @@ export async function shutdown(app: LunaApp): Promise<void> {
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();
+  state.trustCheck?.close?.();
   if (state.ownsLog) state.log.close();
 }

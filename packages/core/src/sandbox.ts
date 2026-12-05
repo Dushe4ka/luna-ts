@@ -1,11 +1,12 @@
 /** Где идут команды `execute`: на этой машине или в Docker-контейнере сессии. */
 
-import { isAbsolute, relative, sep } from "node:path";
+import { relative, sep } from "node:path";
 import { LunaError } from "./errors.ts";
 import { scrubEnv } from "./platform/env.ts";
 import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunResult, runArgv, runCommand, ShellNotFound } from "./platform/process.ts";
 import { pyRepr, splitlines, strip } from "./policy/pystr.ts";
+import { isWithin } from "./util/fsx.ts";
 
 /** Итог одной команды; вывод — stdout и stderr вместе, уже обрезанный по `maxOutput`. */
 export interface SandboxResult {
@@ -214,10 +215,9 @@ export class DockerSandbox implements Sandbox {
 
   /** Каталог в контейнере, соответствующий `cwd`; вне проекта — `/workspace`. */
   private workdir(cwd: AbsPath): string {
-    const rel = relative(this.root, realpathLoose(cwd));
-    if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-      return "/workspace";
-    }
+    const real = realpathLoose(cwd);
+    const rel = relative(this.root, real);
+    if (rel === "" || !isWithin(real, this.root)) return "/workspace";
     return `/workspace/${rel.split(sep).join("/")}`;
   }
 

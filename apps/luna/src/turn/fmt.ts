@@ -1,20 +1,10 @@
 /** Автоформатирование тронутых файлов после мутирующего хода. Перенос `PY/luna/turn/fmt.py`. */
 
-import { statSync } from "node:fs";
 import { join } from "node:path";
-import { shlexQuote, strip } from "@luna/core";
+import { isFile, shlexQuote, strip } from "@luna/core";
 import { type ProjectCommandOptions, runProjectCommand } from "./command.ts";
 
 const TIMEOUT_MS = 60_000;
-
-/** Python `Path.is_file()`. */
-export function isFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
 
 /** Python `shutil.which(...)` — есть ли программа в PATH. */
 export const which = (bin: string): boolean => Bun.which(bin) !== null;

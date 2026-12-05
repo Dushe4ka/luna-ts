@@ -35,6 +35,11 @@ function waitOrAbort(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
  * Токен-бакет на все запросы к моделям процесса. 429 ставит всех на паузу по Retry-After
  * и вдвое снижает темп; после 10 спокойных минут темп растёт на 10% цели в минуту.
  * Один экземпляр на процесс создаёт приложение и передаёт явно.
+ *
+ * `rpm = null` — без бакета (как Python для обычных сессий: там gate только у команды): темп
+ * не ограничен, но 429 по-прежнему ставит на общую паузу по Retry-After всех, кто идёт через
+ * этот gate. Фаза 6: запуск команды получит свой бакет (`DEFAULT_RPM`), разделяющий паузы с
+ * gate процесса (например, необязательный родительский gate, которому передаётся `penalize`).
  */
 export class RateGate {
   private targetRpm: number;
@@ -47,23 +52,30 @@ export class RateGate {
   private readonly listeners = new Set<(rpm: number) => void>();
   private readonly clock: () => number;
   private readonly sleep: Sleep;
+  /** Без бакета: ждём только паузу после 429. */
+  private unlimited: boolean;
 
-  constructor(rpm: number = DEFAULT_RPM, deps: { clock?: () => number; sleep?: Sleep } = {}) {
-    this.targetRpm = positive(rpm);
-    this.rate = rpm;
+  constructor(
+    rpm: number | null = DEFAULT_RPM,
+    deps: { clock?: () => number; sleep?: Sleep } = {},
+  ) {
+    this.unlimited = rpm === null;
+    this.targetRpm = rpm === null ? DEFAULT_RPM : positive(rpm);
+    this.rate = this.targetRpm;
     this.clock = deps.clock ?? (() => performance.now() / 1000);
     this.sleep = deps.sleep ?? defaultSleep;
     this.stamp = this.clock();
     this.tokens = this.capacity();
   }
 
-  get rpm(): number {
-    return this.rate;
+  /** Текущий темп; `null` — без ограничения. */
+  get rpm(): number | null {
+    return this.unlimited ? null : this.rate;
   }
 
-  /** Целевой темп; меняется только через `setTarget` (с проверкой). */
-  get target(): number {
-    return this.targetRpm;
+  /** Целевой темп (`null` — без ограничения); меняется только через `setTarget`. */
+  get target(): number | null {
+    return this.unlimited ? null : this.targetRpm;
   }
 
   onRate(listener: (rpm: number) => void): () => void {
@@ -71,7 +83,9 @@ export class RateGate {
     return () => this.listeners.delete(listener);
   }
 
-  setTarget(rpm: number): void {
+  setTarget(rpm: number | null): void {
+    this.unlimited = rpm === null;
+    if (rpm === null) return;
     this.targetRpm = positive(rpm);
     if (this.recoverFrom === null || this.rate > this.targetRpm) this.setRate(this.targetRpm);
   }
@@ -127,6 +141,7 @@ export class RateGate {
         await this.sleep((this.blockedUntil - now) * 1000, signal);
         continue;
       }
+      if (this.unlimited) return;
       this.refill(now);
       if (this.tokens >= 1) {
         this.tokens -= 1;
@@ -136,15 +151,19 @@ export class RateGate {
     }
   }
 
-  /** 429: пауза на retryAfter (или по умолчанию, не больше 300 с) и темп вдвое ниже. */
+  /**
+   * 429: пауза на retryAfter (или по умолчанию, не больше 300 с) и темп вдвое ниже (без
+   * бакета — только пауза).
+   */
   penalize(retryAfterS: number | null = null): void {
     const now = this.clock();
-    this.refill(now);
     const wait = Math.min(
       retryAfterS && retryAfterS > 0 ? retryAfterS : DEFAULT_BACKOFF_S,
       MAX_BACKOFF_S,
     );
     this.blockedUntil = Math.max(this.blockedUntil, now + wait);
+    if (this.unlimited) return;
+    this.refill(now);
     this.recoverFrom = now + RECOVER_AFTER_S;
     this.setRate(Math.max(MIN_RPM, this.rate / 2));
   }

@@ -14,7 +14,7 @@ import {
   ShellNotFound,
   toAbsPath,
 } from "@luna/core";
-import { pyFormatG, pyJsonDumps } from "../src/policy/pystr.ts";
+import { pyFixed, pyFormatG, pyJsonDumps } from "../src/policy/pystr.ts";
 
 const POSIX = process.platform !== "win32";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -283,4 +283,36 @@ test("pyJsonDumps matches Python json.dumps(ensure_ascii=False)", () => {
   expect(pyJsonDumps(value)).toBe(
     '{"a": [1, 2.5, 1e+21, "é\\n\\u0001\u2028", null, true, {}], "b": {}}',
   );
+});
+
+test("pyFixed matches Python f'{x:.Nf}' (round half to even on the exact double)", () => {
+  const big =
+    "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0";
+  const cases: Array<[number, number, string]> = [
+    [0.03125, 4, "0.0312"],
+    [0.00015, 4, "0.0001"],
+    [2.5, 0, "2"],
+    [0.125, 2, "0.12"],
+    [1.005, 2, "1.00"],
+    [-0.00001, 4, "-0.0000"],
+    [1234.5678, 4, "1234.5678"],
+    [0.5, 0, "0"],
+    [1.5, 0, "2"],
+    [1e21, 2, "1000000000000000000000.00"],
+    [0, 4, "0.0000"],
+    [-0, 4, "-0.0000"],
+    [12345.65, 1, "12345.6"],
+    [0.45, 1, "0.5"],
+    [3, 2, "3.00"],
+    [123456789.12345679, 4, "123456789.1235"],
+    [5e-324, 4, "0.0000"],
+    [Number.MAX_VALUE, 1, big],
+    [-2.5, 0, "-2"],
+    [0.0625, 3, "0.062"],
+    [1999.95, 1, "2000.0"],
+    [Number.NaN, 4, "nan"],
+    [Number.POSITIVE_INFINITY, 4, "inf"],
+    [Number.NEGATIVE_INFINITY, 2, "-inf"],
+  ];
+  for (const [x, digits, want] of cases) expect(pyFixed(x, digits)).toBe(want);
 });

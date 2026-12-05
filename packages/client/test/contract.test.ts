@@ -8,7 +8,7 @@
  * сервер выставляет сам (отписка после разрыва, подписка нового потока).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, ProjectIndex, Rules, Session, toAbsPath } from "@luna/core";
 import { parseEvent } from "@luna/protocol";
@@ -137,7 +137,32 @@ describe("reference client (PY test_the_reference_client_speaks_to_the_real_serv
     const state = await client.state(sid, project);
     expect(state.undo_depth).toBe(1);
     expect(state.running).toBe(false);
-    // `run_command("/plan on")` и `commands()` — slash-команды, фаза 4b
+    // slash-команды: пользовательская команда проекта становится промптом
+    const commands = join(project, ".luna", "commands");
+    mkdirSync(commands, { recursive: true });
+    writeFileSync(join(commands, "hello.md"), "---\ndescription: greet\n---\nhello $ARGUMENTS\n");
+    expect(await client.runCommand(sid, "/hello world", project)).toEqual({
+      text: "",
+      notices: [],
+      choice: null,
+      confirm: null,
+      prompt: "hello world",
+      effects: {},
+    });
+    expect((await client.runCommand(sid, "/nope", project)).notices).toEqual([
+      { level: "error", text: "неизвестная команда /nope — /help" },
+    ]);
+    // PY test_server_background reference client: `/plan on` and /plan in the list
+    expect((await client.runCommand(sid, "/plan on", project)).effects).toEqual({ plan: true });
+    expect((await client.state(sid, project)).plan).toBe(true);
+    const listed = await client.commands(project);
+    expect(listed).toContainEqual({ name: "/hello", help: "greet", kind: "prompt" });
+    expect(listed).toContainEqual({
+      name: "/plan",
+      help: "toggle plan mode (blocks writes/execute)",
+      kind: "mutate",
+    });
+    expect(listed.some((c) => c.name === "/help")).toBe(true);
     const agents = (await client.agents()).runs as Array<Record<string, unknown>>;
     expect(agents[0]?.session_id).toBe(sid);
     expect(await collect(client.attach(sid))).toEqual(events);

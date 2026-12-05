@@ -8,7 +8,6 @@ import {
   openSync,
   readdirSync,
   readSync,
-  statSync,
 } from "node:fs";
 import { machine, type } from "node:os";
 import { basename, join } from "node:path";
@@ -20,6 +19,7 @@ import { describeShell } from "./platform/process.ts";
 import {
   comparePy,
   localIsoDate,
+  pyFixed,
   pyLen,
   pyLower,
   pySlice,
@@ -29,6 +29,7 @@ import {
 } from "./policy/pystr.ts";
 import { ShlexError, shlexSplit } from "./policy/shlex.ts";
 import type { SkillInfo } from "./skills.ts";
+import { isDir, isFile } from "./util/fsx.ts";
 import { Workspace } from "./workspace.ts";
 
 export const MAX_ATTACH = 100_000;
@@ -108,22 +109,6 @@ function inside(workspace: Workspace, rel: string): string | null {
   } catch (err) {
     if (err instanceof ToolError) return null;
     throw err;
-  }
-}
-
-function isFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isDir(path: string): boolean {
-  try {
-    return statSync(path).isDirectory();
-  } catch {
-    return false;
   }
 }
 
@@ -284,7 +269,7 @@ export function expandMentions(
       if ("error" in image) {
         extra += `\n(@${rel}: cannot be read: ${image.error})`;
       } else if (image.data === undefined) {
-        extra += `\n(@${rel}: image too large, ${(image.size / 1_048_576).toFixed(1)} MB)`;
+        extra += `\n(@${rel}: image too large, ${pyFixed(image.size / 1_048_576, 1)} MB)`;
       } else {
         images.push({ type: "image", media_type: media, data: image.data.toString("base64") });
         extra += `\n<image: ${rel}>`;

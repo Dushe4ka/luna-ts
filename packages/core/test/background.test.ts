@@ -19,6 +19,7 @@ import {
   Session,
   type Tool,
   toAbsPath,
+  UNATTENDED_APPROVAL_MS,
   Workspace,
 } from "@luna/core";
 import { messageText, TurnEvent } from "@luna/protocol";
@@ -274,6 +275,84 @@ describe("AgentManager", () => {
     expect((await manager.wait(session.id)).status).toBe("cancelled");
     expect(manager.cancel(session.id)).toBe(false);
     await manager.shutdown();
+  });
+
+  test("an approval nobody watches is cancelled after the timeout; the slot is freed", async () => {
+    const asking = agent(
+      new FakeProvider([FakeProvider.call("execute", { command: "echo hi" }, "c1")]),
+    );
+    const session = newSession();
+    const manager = new AgentManager({ maxParallel: 1, unattendedMs: 50 });
+    manager.start(asking, session, "go", { origin: "background" });
+    await until(() => manager.get(session.id)?.status === "waiting");
+    // второй запуск ждёт слота, который держит ждущий подтверждения
+    const other = newSession();
+    manager.start(agent(new FakeProvider([FakeProvider.text("next")])), other, "go");
+    expect(manager.get(other.id)?.status).toBe("queued");
+    const info = await manager.wait(session.id);
+    expect(info.status).toBe("cancelled");
+    expect(info.error).toBe("cancelled: an approval waited 1 minute with no client watching");
+    const notices = manager.events(session.id).filter((e) => e.event === "notice");
+    expect(notices.at(-1)).toMatchObject({ level: "warn", text: info.error });
+    expect((await manager.wait(other.id)).status).toBe("done");
+    await manager.shutdown();
+  });
+
+  test("a watched approval is not cancelled; the timeout starts when the last client leaves", async () => {
+    const asking = agent(
+      new FakeProvider([FakeProvider.call("execute", { command: "echo hi" }, "c1")]),
+    );
+    const session = newSession();
+    const manager = new AgentManager({ unattendedMs: 60 });
+    const unsubscribe = manager.subscribe(session.id, () => {});
+    manager.start(asking, session, "go");
+    await until(() => manager.get(session.id)?.status === "waiting");
+    await sleep(200);
+    expect(manager.get(session.id)?.status).toBe("waiting");
+    unsubscribe();
+    expect((await manager.wait(session.id)).status).toBe("cancelled");
+    await manager.shutdown();
+  });
+
+  test("an approval answered just as the timeout fires is not cancelled", async () => {
+    const asking = agent(
+      new FakeProvider([
+        FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+        FakeProvider.text("done"),
+      ]),
+    );
+    const session = newSession();
+    const manager = new AgentManager({ unattendedMs: 60_000 });
+    // таймер ловится, чтобы сработать ровно после решения, но до того, как ход его увидел
+    const fire: Array<() => void> = [];
+    const real = globalThis.setTimeout;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      if (ms === 60_000) {
+        fire.push(fn);
+        return real(() => {}, 0);
+      }
+      return real(fn, ms);
+    }) as typeof setTimeout);
+    try {
+      manager.start(asking, session, "go");
+      await until(() => manager.get(session.id)?.status === "waiting" && fire.length === 1);
+      session.decide("c1", { type: "approve" });
+      expect(manager.get(session.id)?.status).toBe("waiting"); // ход ещё не увидел решение
+      (fire[0] as () => void)();
+    } finally {
+      timers.mockRestore();
+    }
+    const info = await manager.wait(session.id);
+    expect(info.status).toBe("done");
+    expect(info.error).toBe("");
+    await manager.shutdown();
+  });
+
+  test("the default unattended timeout is 30 minutes", () => {
+    expect(UNATTENDED_APPROVAL_MS).toBe(30 * 60_000);
   });
 
   test("at most 200 finished runs are retained", async () => {

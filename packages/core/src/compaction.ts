@@ -148,14 +148,16 @@ export class Compactor {
    * ролей); без него — окно модели агента по умолчанию. Неудачная или пустая автоматическая
    * попытка не повторяется, пока сессия не вырастет на `BACKOFF_ENTRIES` записей; хук
    * `pre_compact`, заблокировавший попытку, не спрашивается `BLOCKED_BACKOFF_ENTRIES` записей.
+   * `request` — уже собранный запрос шага (цикл не строит промпт и контекст дважды); нет —
+   * собирается здесь.
    */
   async *maybeCompact(
     agent: CompactionHost,
     session: Session,
-    opts: { window?: number; signal?: AbortSignal } = {},
+    opts: { window?: number; signal?: AbortSignal; request?: ModelRequest } = {},
   ): AsyncGenerator<TurnEvent> {
     const window = opts.window ?? lookup(agent.model, agent.modelOverrides).contextWindow;
-    const estimated = estimateTokens(agent.request(session));
+    const estimated = estimateTokens(opts.request ?? agent.request(session));
     if (estimated < this.threshold * window) return;
     const { state } = session;
     const size = session.entries().length;

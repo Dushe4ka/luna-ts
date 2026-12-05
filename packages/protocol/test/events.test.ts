@@ -56,6 +56,12 @@ describe("parseEvent", () => {
     } as unknown as TurnEvent);
   });
 
+  test("an unknown price_source value parses (the field is additive)", () => {
+    const usage = { input: 1, output: 2, cache_read: 0, cache_write: 0, reasoning: 0 };
+    const ev = { event: "turn_done", usage, cost: 0.01, stop_reason: "end", price_source: "x" };
+    expect(parseEvent(ev)).toEqual(ev as unknown as TurnEvent);
+  });
+
   test("notice level is validated", () => {
     expect(() => parseEvent({ event: "notice", level: "loud", text: "x" })).toThrow(ProtocolError);
   });

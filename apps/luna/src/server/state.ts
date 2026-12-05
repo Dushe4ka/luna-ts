@@ -2,7 +2,7 @@
  * Состояние сессии для строки статуса: `GET /sessions/{id}/state` (порт `get_state` и
  * `usage_summary` из `PY/luna/server/commands.py`).
  */
-import type { Session } from "@luna/core";
+import { pyFixed, type Session } from "@luna/core";
 import type { Hono } from "hono";
 import type { ServerState } from "./app.ts";
 import { runtimeFor } from "./runtime.ts";
@@ -14,7 +14,7 @@ export function usageSummary(session: Session): string {
   if (!(usage.input || usage.output)) return "";
   const cost = session.cost();
   const line = `${Math.floor(usage.input / 1000)}k in · ${Math.floor(usage.output / 1000)}k out`;
-  return line + (cost ? ` · $${cost.toFixed(2)}` : "");
+  return line + (cost ? ` · $${pyFixed(cost, 2)}` : "");
 }
 
 /** `GET /sessions/{id}/state`. */

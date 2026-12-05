@@ -242,6 +242,43 @@ export function pyFormatG(n: number): string {
 }
 
 /**
+ * Python `f"{x:.{digits}f}"`. `toFixed` округляет середину вверх, Python — к чётному по
+ * точному значению double (`0.03125` → `0.0312`, не `0.0313`), поэтому значение раскладывается
+ * в точную дробь `m / 2^k` и округляется в целых BigInt. Знак минус у отрицательного нуля и у
+ * отрицательных чисел, округлившихся до нуля, сохраняется, как в Python.
+ */
+export function pyFixed(x: number, digits: number): string {
+  if (!Number.isFinite(x)) return Number.isNaN(x) ? "nan" : x > 0 ? "inf" : "-inf";
+  if (!Number.isInteger(digits) || digits < 0) throw new RangeError(`bad digits: ${digits}`);
+  const negative = x < 0 || Object.is(x, -0);
+  // |x| = mantissa * 2^exponent точно (IEEE 754 binary64)
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, Math.abs(x));
+  const bits = view.getBigUint64(0);
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  const fraction = bits & ((1n << 52n) - 1n);
+  const mantissa = biased === 0 ? fraction : fraction | (1n << 52n);
+  const exponent = (biased === 0 ? 1 : biased) - 1075;
+  const scaled = mantissa * 10n ** BigInt(digits);
+  let q: bigint;
+  if (exponent >= 0) {
+    q = scaled << BigInt(exponent);
+  } else {
+    const shift = BigInt(-exponent);
+    const den = 1n << shift;
+    q = scaled >> shift;
+    const twice = (scaled - (q << shift)) * 2n;
+    if (twice > den || (twice === den && q % 2n === 1n)) q += 1n;
+  }
+  let body = q.toString();
+  if (digits > 0) {
+    body = body.padStart(digits + 1, "0");
+    body = `${body.slice(0, -digits)}.${body.slice(-digits)}`;
+  }
+  return `${negative ? "-" : ""}${body}`;
+}
+
+/**
  * Python `json.dumps(value, ensure_ascii=False)`: разделители `", "` и `": "`, не-ASCII как
  * есть. Числа — как в {@link pyStr}: безопасное целое как `int`, остальное как `float`.
  */

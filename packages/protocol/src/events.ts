@@ -56,6 +56,13 @@ export const TurnDone = wireEvent("turn_done", {
   usage: Usage,
   cost: z.number().nullable(),
   stop_reason: z.string(),
+  /**
+   * Откуда цена модели, на которой шёл ход (после ролей): `[model.pricing]`, кэш OpenRouter
+   * или встроенный каталог (`"override"` / `"cache"` / `"catalog"`; на проводе — строка:
+   * новые значения добавляются без поломки клиентов). Нет — цена неизвестна (и у событий
+   * старых серверов).
+   */
+  price_source: z.string().optional(),
 });
 export const ErrorEvent = wireEvent("error", { message: z.string(), kind: z.string() });
 export const CancelledEvent = wireEvent("cancelled", {});

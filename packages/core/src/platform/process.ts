@@ -40,6 +40,8 @@ export interface RunResult {
   stderrText?: string;
   /** Процесс убит сигналом (`exitCode` тогда `null`): имя сигнала, напр. `"SIGKILL"`. */
   signal?: NodeJS.Signals;
+  /** Процесс не запустился (ошибка `spawn`): вывод — сообщение об ошибке запуска. */
+  startFailed?: true;
 }
 
 export class ShellNotFound extends LunaError {
@@ -74,10 +76,13 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       child.stdin.end(opts.input);
     }
     const separate = opts.stderr === "separate";
-    const chunks: Buffer[] = [];
-    const errChunks: Buffer[] = separate ? [] : chunks;
-    child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    const limit = opts.maxOutput ?? DEFAULT_MAX_OUTPUT;
+    // по мере чтения хранится только то, что останется после `capOutput`: процесс, который
+    // пишет гигабайты (`yes`), не раздувает память сервера; читать продолжаем до конца
+    const out = new CappedText(limit);
+    const err = separate ? new CappedText(limit) : out;
+    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
 
     let timedOut = false;
     let aborted = false;
@@ -104,30 +109,32 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
       clearTimeout(timer);
       if (IS_WIN && child.pid !== undefined) winJobs()?.forget(child.pid);
       opts.signal?.removeEventListener("abort", onAbort);
-      const decode = (parts: Buffer[]) => new TextDecoder().decode(Buffer.concat(parts));
-      const limit = opts.maxOutput ?? DEFAULT_MAX_OUTPUT;
+      const started = override === undefined ? {} : { startFailed: true as const };
       if (separate) {
-        const text = override === undefined ? decode(chunks) : "";
-        const errText = override ?? decode(errChunks);
+        const text = override === undefined ? out.text() : "";
+        const errText = override ?? err.text();
         resolve({
           exitCode,
-          output: capOutput(text, limit),
+          output: text,
           timedOut,
           aborted,
-          truncated: text.length > limit || errText.length > limit,
-          stderrText: capOutput(errText, limit),
+          truncated:
+            override === undefined ? out.truncated || err.truncated : override.length > limit,
+          stderrText: override === undefined ? errText : capOutput(errText, limit),
           ...(signal ? { signal } : {}),
+          ...started,
         });
         return;
       }
-      const text = override ?? decode(chunks);
+      const text = override === undefined ? out.text() : capOutput(override, limit);
       resolve({
         exitCode,
-        output: capOutput(text, limit),
+        output: text,
         timedOut,
         aborted,
-        truncated: text.length > limit,
+        truncated: override === undefined ? out.truncated : override.length > limit,
         ...(signal ? { signal } : {}),
+        ...started,
       });
     };
 
@@ -150,7 +157,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
 
 /**
  * Командная строка через sh (POSIX) или Git Bash (Windows); stderr слит в stdout
- * (при `stderr: "separate"` — отдельно, в `stderrText`).
+ * (при `stderr: "separate"` — отдельно, в `stderrText`; при `"discard"` — отброшен).
  * `shell` — префикс argv оболочки (по умолчанию `findShell()`); бросает `ShellNotFound`.
  */
 export function runCommand(
@@ -158,7 +165,8 @@ export function runCommand(
   opts: RunOptions,
   shell: () => readonly string[] = defaultShell,
 ): Promise<RunResult> {
-  const merge = opts.stderr === "separate" ? "" : "exec 2>&1\n";
+  // слить stderr в stdout нужно только в режиме "merge": "discard" его отбрасывает
+  const merge = (opts.stderr ?? "merge") === "merge" ? "exec 2>&1\n" : "";
   return runArgv([...shell(), `${merge}${command}`], opts);
 }
 
@@ -277,10 +285,90 @@ export function killTree(pid: number): void {
   }
 }
 
+/**
+ * Текст потока байтов, ограниченный как {@link capOutput}, без накопления всего потока:
+ * UTF-8 декодируется потоково (результат — как у декодирования целиком), хранятся первые
+ * `floor(limit / 2)` единиц UTF-16 и скользящий хвост не короче `limit - floor(limit / 2)`.
+ * `text()` равен `capOutput(весь текст, limit)`.
+ */
+export class CappedText {
+  private readonly decoder = new TextDecoder();
+  private readonly half: number;
+  private readonly keepTail: number;
+  private head = "";
+  private readonly tail: string[] = [];
+  private tailLength = 0;
+  private total = 0;
+  private finished: string | null = null;
+
+  constructor(private readonly limit: number) {
+    this.half = Math.floor(limit / 2);
+    this.keepTail = limit - this.half;
+  }
+
+  /** Сколько единиц UTF-16 хранится сейчас (для тестов: память ограничена). */
+  get buffered(): number {
+    return this.head.length + this.tailLength;
+  }
+
+  /** Весь текст длиннее `limit` (середина будет вырезана). */
+  get truncated(): boolean {
+    this.text();
+    return this.total > this.limit;
+  }
+
+  push(chunk: Uint8Array): void {
+    // после text() поток уже закрыт; запоздавший кусок не должен ронять процесс
+    if (this.finished !== null) return;
+    this.add(this.decoder.decode(chunk, { stream: true }));
+  }
+
+  private add(piece: string): void {
+    if (!piece) return;
+    this.total += piece.length;
+    let rest = piece;
+    if (this.head.length < this.half) {
+      const room = this.half - this.head.length;
+      this.head += rest.slice(0, room);
+      rest = rest.slice(room);
+      if (!rest) return;
+    }
+    this.tail.push(rest);
+    this.tailLength += rest.length;
+    // хвост не короче `keepTail`: при `total <= limit` весь текст после головы остаётся
+    while (this.tail.length > 1 && this.tailLength - (this.tail[0]?.length ?? 0) >= this.keepTail) {
+      this.tailLength -= this.tail.shift()?.length ?? 0;
+    }
+    const first = this.tail[0];
+    if (first !== undefined && this.tailLength > this.keepTail) {
+      // длинный первый кусок: отрезать лишнее слева
+      const cut = Math.min(first.length, this.tailLength - this.keepTail);
+      this.tail[0] = first.slice(cut);
+      this.tailLength -= cut;
+    }
+  }
+
+  /** Итоговый текст (после него `push` нельзя). */
+  text(): string {
+    if (this.finished !== null) return this.finished;
+    this.add(this.decoder.decode());
+    const tail = this.tail.join("");
+    if (this.total <= this.limit) {
+      this.finished = this.head + tail;
+    } else {
+      const end = this.half > 0 ? tail.slice(-this.half) : "";
+      this.finished = `${this.head}\n… [${this.total - this.limit} characters truncated] …\n${end}`;
+    }
+    return this.finished;
+  }
+}
+
 export function capOutput(text: string, limit: number): string {
   if (text.length <= limit) return text;
   const half = Math.floor(limit / 2);
-  return `${text.slice(0, half)}\n… [${text.length - limit} characters truncated] …\n${text.slice(-half)}`;
+  // `slice(-0)` — весь текст: при `limit < 2` хвоста нет
+  const end = half > 0 ? text.slice(-half) : "";
+  return `${text.slice(0, half)}\n… [${text.length - limit} characters truncated] …\n${end}`;
 }
 
 type Which = (bin: string) => string | null;

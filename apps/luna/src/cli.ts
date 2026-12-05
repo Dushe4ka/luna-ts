@@ -4,18 +4,25 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import {
-  cost,
   EventLog,
+  type FetchLike,
   gcUndo,
-  lookup,
+  isPricingCacheStale,
+  loadPricingCache,
+  makeTitle,
   PinnedFiles,
   ProjectIndex,
   type Provider,
+  pricingCacheDay,
+  pyFixed,
+  RateGate,
   rejectAll,
   Session,
+  type SkillRunner,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
+  userConfigDir,
   userStateDir,
   Workspace,
 } from "@luna/core";
@@ -76,6 +83,20 @@ export interface CliDeps {
     env: Record<string, string | undefined>,
     onWarn: (text: string) => void,
   ) => Promise<ServerAddress>;
+  /**
+   * Скрытый ввод секрета для `luna config set-key` (тесты); по умолчанию — без эха из
+   * терминала или строка из stdin. Ctrl+C / EOF — отклонённый промис.
+   */
+  readSecret?: (prompt: string) => Promise<string>;
+  /**
+   * Работающий локальный сервер для `luna sessions` (тесты); по умолчанию — `server.json` с
+   * живым pid. Сервер не запускается.
+   */
+  liveServer?: (env: Record<string, string | undefined>) => ServerAddress | null;
+  /** `git clone` для `luna skills add` (тесты); по умолчанию — `runArgv` ядра. */
+  skillRunner?: SkillRunner;
+  /** `fetch` для `luna models update` (тесты); по умолчанию — глобальный. */
+  fetch?: FetchLike;
 }
 
 /** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
@@ -95,6 +116,12 @@ const NOT_TRUSTED_MESSAGE =
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
+       luna init [--json] [--provider NAME] [--model ID] [--yes] [--no-server]
+       luna config {path,show,set,set-key,unset-key} ...
+       luna sessions [{list,rm,prune} ...]
+       luna skills {list,add,remove} ...
+       luna models update
+       luna doctor
        luna serve [--port PORT] [--token TOKEN]
        luna --version`;
 
@@ -127,7 +154,9 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     const { runServe } = await import("./server/run.ts");
     return runServe(argv.slice(1), { env: deps.env, err: deps.err });
   }
-  if (argv[0] !== "run") {
+  const subcommand = SUBCOMMANDS[argv[0] ?? ""];
+  if (subcommand !== undefined) return runSubcommand(subcommand, argv.slice(1), deps);
+  if (argv[0] !== "run" && argv[0] !== "init") {
     deps.err(`${USAGE}\n`);
     return 2;
   }
@@ -140,11 +169,72 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 2;
   }
   const { values, positionals } = parsed;
+  if (argv[0] === "init") {
+    if (positionals.length > 0) {
+      deps.err(`${USAGE}\n`);
+      return 2;
+    }
+    // промпт — после проверки доверия: создать AGENTS.md или обновить существующий
+    const { initPrompt } = await import("./extensions/initgen.ts");
+    return runPrompt(deps, values, () => initPrompt(resolve(deps.cwd)));
+  }
   const prompt = positionals.join(" ").trim();
   if (!prompt) {
     deps.err(`${USAGE}\n`);
     return 2;
   }
+  return runPrompt(deps, values, () => prompt);
+}
+
+type Subcommand = (argv: string[], deps: CliDeps) => Promise<number>;
+
+/** Подкоманды с ленивым импортом: `luna --version` их не грузит. */
+const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
+  Object.create(null) as Record<string, () => Promise<Subcommand>>,
+  {
+    config: async () => (await import("./cli/config.ts")).runConfig,
+    sessions: async () => (await import("./cli/sessions.ts")).runSessions,
+    skills: async () => (await import("./cli/skills.ts")).runSkills,
+    models: async () => (await import("./cli/models.ts")).runModels,
+    doctor: async () => async (argv: string[], deps: CliDeps) => {
+      const { runDoctor } = await import("./doctor.ts");
+      return runDoctor(argv, { env: deps.env, out: deps.out });
+    },
+  },
+);
+
+/**
+ * Подкоманда `config` / `sessions` / `skills`; как Python `_main`: ошибка настроек —
+ * `luna: …` и выход 2, прерванный ввод — выход 130.
+ */
+async function runSubcommand(
+  load: () => Promise<Subcommand>,
+  argv: string[],
+  deps: CliDeps,
+): Promise<number> {
+  const run = await load();
+  try {
+    return await run(argv, deps);
+  } catch (err) {
+    if (err instanceof LunaConfigError) {
+      deps.err(`luna: ${err.message}\n`);
+      return 2;
+    }
+    const { SecretInterrupted } = await import("./cli/secret.ts");
+    if (err instanceof SecretInterrupted) {
+      deps.out("\n");
+      return 130;
+    }
+    throw err;
+  }
+}
+
+/** `luna run` / `luna init`: проверка доверия, настройки и ход с промптом `makePrompt()`. */
+async function runPrompt(
+  deps: CliDeps,
+  values: ReturnType<typeof parseCliArgs>["values"],
+  makePrompt: () => string,
+): Promise<number> {
   // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`, хуки, песочница)
   // не читаются.
   const dbPath = appDbPath(deps.env);
@@ -191,6 +281,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const workspace = new Workspace(deps.cwd);
   config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
+  const prompt = makePrompt();
   const run: RunSpec = {
     prompt,
     json: values.json,
@@ -385,6 +476,8 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   let cancelled = false;
   let ended = false;
   let total = emptyUsage();
+  let spent: number | null = null;
+  let fromCache = false;
   try {
     if (!asking.signal.aborted) {
       const stream = client.send(sessionId, run.prompt, {
@@ -416,6 +509,10 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
         if (event.event === "error") failed = true;
         if (event.event === "cancelled") cancelled = true;
         if (event.event === "usage_delta") total = addUsage(total, event.usage);
+        if (event.event === "turn_done") {
+          spent = addCost(spent, event.cost);
+          fromCache ||= event.price_source === "cache";
+        }
         if (FINAL.has(event.event)) ended = true;
         emit(event);
       }
@@ -435,7 +532,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     deps.err("luna: connection to the Luna server dropped\n");
     return 1;
   }
-  if (!run.json) deps.err(usageLine(run.model, total, config));
+  if (!run.json) deps.err(usageLine(run.model, total, spent, fromCache, deps.env));
   // сигнал — всегда код сигнала, даже если ход успел закончиться сам
   if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
@@ -480,7 +577,8 @@ async function runInProcess(
   const config = run.config;
   const workspace = new Workspace(config.workdir);
   const log = new EventLog(dbPath);
-  const sessionId = log.create(workspace.root, { title: prompt.slice(0, 80) });
+  // заголовок — после `prepareTurn`, как Python `run_once`: `make_title(title_line)`
+  const sessionId = log.create(workspace.root);
   try {
     // как Python `_run_core`: старые журналы (7 дней / 20 сессий) убираются перед запуском
     await gcUndo(workspace.root, { keep: sessionId, stateDir: userStateDir(deps.env) });
@@ -519,6 +617,9 @@ async function runInProcess(
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
+      // одиночный ход — один процесс: свой gate без бакета (R7: темп ограничивает только
+      // команда, как в Python), общая пауза по Retry-After после 429
+      gate: new RateGate(null),
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,
@@ -547,6 +648,8 @@ async function runInProcess(
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
+  let spent: number | null = null;
+  let fromCache = false;
   const emit = emitter(deps, run.json);
   try {
     if (undoOff) emit(undoOff);
@@ -554,6 +657,7 @@ async function runInProcess(
       workdir: workspace.root,
       subagentNames: new Set(),
     });
+    if (!log.info(sessionId)?.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
     await beforeTurn(state);
     const input = { text: prepared.text, images: prepared.images };
     const session = Session.open(log, sessionId, { undo: undo ?? null });
@@ -561,6 +665,10 @@ async function runInProcess(
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
+      if (event.event === "turn_done") {
+        spent = addCost(spent, event.cost);
+        fromCache ||= event.price_source === "cache";
+      }
       emit(event);
     }
   } finally {
@@ -571,7 +679,7 @@ async function runInProcess(
       log.close();
     }
   }
-  if (!run.json) deps.err(usageLine(model, total, config));
+  if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));
   if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
@@ -652,11 +760,32 @@ function askLine(question: string, signal?: AbortSignal): Promise<string> {
   });
 }
 
-const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+const compact = (n: number) => (n >= 1000 ? `${pyFixed(n / 1000, 1)}k` : String(n));
 
-function usageLine(model: string, total: Usage, config: LunaConfig): string {
-  const price = cost(total, lookup(model, config.pricing));
-  const money = price === null ? "" : ` · $${price.toFixed(4)}`;
+/** Сумма стоимостей ходов; `null` — ни один ход не знал цены. */
+const addCost = (sum: number | null, cost: number | null): number | null =>
+  cost === null ? sum : (sum ?? 0) + cost;
+
+/**
+ * Строка итога хода: модель, токены и стоимость `spent` — сумма `cost` событий `turn_done`,
+ * та же, что учёл агент для `max_cost` (сервер держит свой кэш цен). Пометка устаревания —
+ * когда цену хотя бы одного хода агент взял из кэша OpenRouter (`price_source` события: модель
+ * хода после ролей, а не модель запуска), а локальный кэш старше месяца.
+ */
+function usageLine(
+  model: string,
+  total: Usage,
+  spent: number | null,
+  fromCache: boolean,
+  env: CliDeps["env"],
+): string {
+  let money = spent === null ? "" : ` · $${pyFixed(spent, 4)}`;
+  if (spent !== null && fromCache) {
+    const cache = loadPricingCache(userConfigDir(env));
+    if (cache !== null && isPricingCacheStale(cache)) {
+      money += ` (prices from ${pricingCacheDay(cache)} may be outdated: run luna models update)`;
+    }
+  }
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
 }
 

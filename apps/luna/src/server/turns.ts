@@ -596,18 +596,6 @@ export function completionNotice(info: RunInfo): [NoticeLevel, string] {
   return ["dim", `фоновая сессия «${label}» прервана`];
 }
 
-/** Ответ `POST /command` для неизвестной команды (`CommandResult.to_json`). */
-function unknownCommand(name: string): Record<string, unknown> {
-  return {
-    text: "",
-    notices: [{ level: "error", text: `неизвестная команда ${name} — /help` }],
-    choice: null,
-    confirm: null,
-    prompt: null,
-    effects: {},
-  };
-}
-
 /** Маршруты хода, истории, подтверждений, отмены, фона, `/events`, `/agents`. */
 export function turnRoutes(app: Hono, state: ServerState): void {
   const manager: AgentManager = state.manager;
@@ -791,29 +779,4 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       tasks: state.runtimes.all().flatMap((r) => r.background.list().map(taskInfoWire)),
     }),
   );
-
-  // Slash-команды — фаза 4b: список пуст, любая команда — неизвестная.
-  app.get("/commands", (c) => {
-    const error = trustError(state.trustCheck, c.req.query("workdir"));
-    if (error !== null) return error;
-    return c.json({ commands: [] });
-  });
-
-  app.post("/sessions/:id/command", async (c) => {
-    const sessionId = c.req.param("id");
-    const body = await jsonObject(c.req.raw);
-    if (body === null) return c.json({ error: "bad_request" }, 400);
-    const error = trustError(state.trustCheck, body.workdir);
-    if (error !== null) return error;
-    const workdir = typeof body.workdir === "string" ? body.workdir : ".";
-    const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
-    if (runtime instanceof Response) return runtime;
-    if (typeof body.line !== "string") return c.json({ error: "bad_request" }, 400);
-    const name = strip(body.line).split(" ")[0] ?? "";
-    // неизвестная команда считается мутирующей (Python `command_kind`)
-    if (runtime.lock.locked || state.runtimes.running(sessionId)) {
-      return c.json({ error: "session_busy" }, 409);
-    }
-    return c.json(unknownCommand(name));
-  });
 }

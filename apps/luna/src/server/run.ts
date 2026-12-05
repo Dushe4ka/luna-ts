@@ -12,6 +12,7 @@ import {
   killTree,
   LunaError,
   processAlive,
+  RateGate,
   spawnDetached,
   userConfigDir,
   userStateDir,
@@ -511,7 +512,8 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   const app = createApp({
     token,
     env: deps.env,
-    build: makeSessionBuild({ env: deps.env }),
+    // один gate процесса на все сессии: без бакета, общая пауза после 429
+    build: makeSessionBuild({ env: deps.env, gate: new RateGate(null) }),
     trustCheck: makeTrustCheck(deps.env),
   });
   let server: Listening;

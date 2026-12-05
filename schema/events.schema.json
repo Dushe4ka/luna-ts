@@ -414,6 +414,9 @@
         },
         "stop_reason": {
           "type": "string"
+        },
+        "price_source": {
+          "type": "string"
         }
       },
       "required": [

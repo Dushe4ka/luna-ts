@@ -5,8 +5,10 @@ import {
   AgentManager,
   EventLog,
   FakeProvider,
+  GatedProvider,
   type ModelEvent,
   type Provider,
+  type Session,
   UndoJournal,
 } from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
@@ -206,6 +208,19 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     }
   });
 
+  test("sessions of one server share one rate gate", async () => {
+    const reg = registry({
+      build: makeSessionBuild({ env, providerFactory: () => new FakeProvider([]) }),
+    });
+    const one = (await (await reg.get("t1", wd)).bundle()).agent.provider;
+    const two = (await (await reg.get("t2", wd)).bundle()).agent.provider;
+    expect(one).toBeInstanceOf(GatedProvider);
+    expect(two).toBeInstanceOf(GatedProvider);
+    expect((one as GatedProvider).gate).toBe((two as GatedProvider).gate);
+    // R7: как Python, обычные сессии темпом не ограничены — только общая пауза после 429
+    expect((one as GatedProvider).gate.rpm).toBeNull();
+  });
+
   test("a runtime whose bundle is being built is never evicted", async () => {
     const gate = Promise.withResolvers<void>();
     const build: SessionBuild = async (runtime) => {
@@ -303,6 +318,23 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     rt.session.notify({ event: "notice", level: "info", text: "late" });
     expect(seen).toEqual([]);
   });
+  test("a fork gets its own undo journal when the registry loads it, not at fork time", async () => {
+    const reg = registry();
+    const parent = await reg.get("t1", wd);
+    expect(parent.session.undoJournal?.sessionId).toBe("t1");
+    const open = spyOn(UndoJournal, "open");
+    let child: Session;
+    try {
+      child = await parent.fork();
+      expect(open).not.toHaveBeenCalled(); // журнал, который никто не использует, не открывается
+    } finally {
+      open.mockRestore();
+    }
+    const loaded = await reg.get(child.id, wd);
+    expect(loaded.session.undoJournal?.sessionId).toBe(child.id);
+    expect(loaded.session.undoJournal?.dir).not.toBe(parent.session.undoJournal?.dir);
+  });
+
   test("a session deleted while its runtime loads is refused, not half-loaded", async () => {
     const gate = Promise.withResolvers<void>();
     const real = UndoJournal.open.bind(UndoJournal);

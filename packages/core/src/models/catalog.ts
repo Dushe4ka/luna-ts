@@ -1,8 +1,12 @@
 import type { Usage } from "@luna/protocol";
 import { z } from "zod";
 import packaged from "./models.toml";
+import { matchCachedPrice, type PricingCache } from "./pricing-cache.ts";
 
 export const DEFAULT_WINDOW = 128_000;
+
+/** Откуда цены: `[model.pricing]` пользователя, кэш OpenRouter или встроенный `models.toml`. */
+export type PriceSource = "override" | "cache" | "catalog";
 
 export interface ModelInfo {
   key: string;
@@ -15,6 +19,8 @@ export interface ModelInfo {
   cacheWritePrice: number | null;
   vision: boolean;
   reasoning: boolean;
+  /** `null` — цен нет. */
+  priceSource: PriceSource | null;
 }
 
 export type CatalogEntries = Record<string, Record<string, unknown>>;
@@ -56,7 +62,8 @@ function best<T>(entries: Record<string, T>, model: string): [string, T] | null 
   return hit;
 }
 
-function info(key: string, e: Entry): ModelInfo {
+function info(key: string, e: Entry, source: PriceSource): ModelInfo {
+  const priced = e.input !== undefined && e.output !== undefined;
   return {
     key,
     contextWindow: e.window ?? DEFAULT_WINDOW,
@@ -67,6 +74,7 @@ function info(key: string, e: Entry): ModelInfo {
     cacheWritePrice: e.cache_write ?? null,
     vision: e.vision ?? false,
     reasoning: e.reasoning ?? false,
+    priceSource: priced ? source : null,
   };
 }
 
@@ -74,8 +82,17 @@ function stripUndefined(e: Entry): Entry {
   return Object.fromEntries(Object.entries(e).filter(([, v]) => v !== undefined)) as Entry;
 }
 
-/** Лучшая запись каталога для модели: сначала overrides, потом встроенная таблица. */
-export function lookup(model: string, overrides: CatalogEntries = {}): ModelInfo {
+/**
+ * Лучшая запись каталога для модели. Цены: overrides пользователя → кэш OpenRouter `cache`
+ * (`luna models update`, только для провайдера `provider` по правилам `matchCachedPrice`) →
+ * встроенная таблица; окно и возможности — из overrides, иначе из встроенной таблицы.
+ */
+export function lookup(
+  model: string,
+  overrides: CatalogEntries = {},
+  cache: PricingCache | null = null,
+  provider: string | null = null,
+): ModelInfo {
   const own = best(overrides, model);
   const hit = best(PACKAGED, model);
   if (own) {
@@ -86,10 +103,22 @@ export function lookup(model: string, overrides: CatalogEntries = {}): ModelInfo
       const { window, max_output, vision, reasoning } = hit[1];
       Object.assign(base, { window, max_output, vision, reasoning });
     }
-    return info(own[0], { ...stripUndefined(base), ...mine });
+    return info(own[0], { ...stripUndefined(base), ...mine }, "override");
   }
-  if (hit) return info(hit[0], hit[1]);
-  return info(model, {});
+  const cached =
+    cache === null ? null : matchCachedPrice(cache, provider, model, hit ? hit[0] : null);
+  if (cached) {
+    // все четыре цены — из кэша: цены кэша промпта другой модели к ним не подмешиваются
+    const entry: Entry = {};
+    if (hit) {
+      const { window, max_output, vision, reasoning } = hit[1];
+      Object.assign(entry, stripUndefined({ window, max_output, vision, reasoning }));
+    }
+    Object.assign(entry, cached);
+    return info(hit ? hit[0] : model, entry, "cache");
+  }
+  if (hit) return info(hit[0], hit[1], "catalog");
+  return info(model, {}, "catalog");
 }
 
 /** Стоимость usage в USD или null, если цены модели неизвестны. */

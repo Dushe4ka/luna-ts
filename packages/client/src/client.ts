@@ -7,7 +7,16 @@
  * React Native.
  */
 
-import { pyTruthy, type TurnEvent, type WireDecision } from "@luna/protocol";
+import {
+  type CommandInfo,
+  type CommandResultWire,
+  ProtocolError,
+  parseCommandList,
+  parseCommandResult,
+  pyTruthy,
+  type TurnEvent,
+  type WireDecision,
+} from "@luna/protocol";
 import {
   decode,
   failureName,
@@ -18,6 +27,7 @@ import {
   ServerError,
 } from "./sse.ts";
 
+export type { CommandInfo, CommandResultWire } from "@luna/protocol";
 export type { JsonObject } from "./sse.ts";
 export { ServerError } from "./sse.ts";
 
@@ -77,6 +87,16 @@ interface Call {
 interface RequestSpec {
   query?: Record<string, string>;
   body?: JsonObject;
+}
+
+/** Ответ, проверенный схемой: кривой — `ServerError` «malformed». */
+function checked<T>(parse: () => T, what: string): T {
+  try {
+    return parse();
+  } catch (err) {
+    if (!(err instanceof ProtocolError)) throw err;
+    throw new ServerError(`malformed ${what} from the Luna server: ${err.message}`, { cause: err });
+  }
 }
 
 /** Сегмент пути: id сессии не может уйти в соседний маршрут. */
@@ -168,15 +188,19 @@ export class LunaClient {
   }
 
   /** Доступные slash-команды. */
-  async commands(workdir: string): Promise<JsonObject[]> {
+  async commands(workdir: string): Promise<CommandInfo[]> {
     const data = await this.json("GET", "/commands", { query: { workdir } });
-    return field(data, "commands") as JsonObject[];
+    return checked(() => parseCommandList(field(data, "commands")), "answer");
   }
 
-  /** Выполнить slash-команду (без таймаута чтения: команда может идти долго). */
-  runCommand(sessionId: string, line: string, workdir: string): Promise<JsonObject> {
+  /**
+   * Выполнить slash-команду (без таймаута чтения: команда может идти долго). Ответ
+   * проверяется схемой `@luna/protocol`, как события хода.
+   */
+  async runCommand(sessionId: string, line: string, workdir: string): Promise<CommandResultWire> {
     const path = `/sessions/${seg(sessionId)}/command`;
-    return this.json("POST", path, { body: { line, workdir } }, null);
+    const data = await this.json("POST", path, { body: { line, workdir } }, null);
+    return checked(() => parseCommandResult(data), "command result");
   }
 
   /**

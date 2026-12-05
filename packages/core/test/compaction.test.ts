@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -459,6 +459,32 @@ describe("compaction in the loop", () => {
     expect(events.some((e) => e.event === "compacted")).toBe(true);
     expect(events.at(-1)?.event).toBe("turn_done");
     expect(sentText(main, 1)).toContain("SUMMARY");
+  });
+
+  test("the system prompt is built once per turn and the context once per step", async () => {
+    let built = 0;
+    const main = new FakeProvider([
+      FakeProvider.call("no_such_tool", {}),
+      FakeProvider.text("done"),
+      FakeProvider.text("second turn"),
+    ]);
+    const a = makeAgent(
+      main,
+      {},
+      {
+        system: () => `sys ${++built}`,
+        compactor: new Compactor({ threshold: 0.8, keepTurns: 2 }),
+      },
+    );
+    const contexts = spyOn(session, "messages");
+    await all(a.run(session, { text: "go" }));
+    expect(built).toBe(1);
+    expect(contexts).toHaveBeenCalledTimes(2); // два шага, а не компакция + запрос на каждом
+    expect(main.requests.map((r) => r.system)).toEqual(["sys 1", "sys 1"]);
+    await all(a.run(session, { text: "again" }));
+    expect(built).toBe(2); // следующий ход видит изменения
+    expect(main.requests[2]?.system).toBe("sys 2");
+    contexts.mockRestore();
   });
 
   // test_cancel_during_compaction_is_observed

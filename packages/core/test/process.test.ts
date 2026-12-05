@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CappedText,
   capOutput,
   findShell,
   gitBashCandidates,
@@ -155,6 +156,28 @@ describe("runArgv input", () => {
   });
 });
 
+describe("runCommand stderr modes", () => {
+  test("discard drops the shell's stderr instead of merging it", async () => {
+    const r = await runCommand("echo out; echo err >&2", {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+      stderr: "discard",
+    });
+    expect(r.output).toBe("out\n");
+  });
+
+  test("a process that cannot start is marked", async () => {
+    const r = await runArgv([join(cwd, "no-such-binary")], {
+      cwd,
+      timeoutMs: 10_000,
+      env: process.env,
+    });
+    expect(r.startFailed).toBe(true);
+    expect(r.exitCode).toBe(127);
+  });
+});
+
 describe("capOutput", () => {
   test("keeps head and tail", () => {
     const out = capOutput("a".repeat(50) + "b".repeat(50), 20);
@@ -166,6 +189,81 @@ describe("capOutput", () => {
   test("short text untouched", () => {
     expect(capOutput("abc", 20)).toBe("abc");
   });
+
+  test("a limit below 2 keeps no tail (slice(-0) is not the whole text)", () => {
+    expect(capOutput("abcdef", 1)).toBe("\n… [5 characters truncated] …\n");
+  });
+});
+
+describe("CappedText (bounded collection, same text as capOutput)", () => {
+  /** Детерминированный «случайный» генератор. */
+  const rng = (seed: number) => () => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return seed / 2 ** 31;
+  };
+  const ALPHABET = ["a", "ж", "€", "😀", "\n", "\uFEFF"];
+
+  for (const limit of [1, 7, 20, 101]) {
+    test(`chunked UTF-8 decodes to capOutput(full) — limit ${limit}`, () => {
+      const rand = rng(limit);
+      for (let round = 0; round < 60; round++) {
+        let text = "";
+        const n = Math.floor(rand() * 300);
+        for (let k = 0; k < n; k++) text += ALPHABET[Math.floor(rand() * ALPHABET.length)];
+        const bytes = Buffer.from(text, "utf8");
+        // битый байт посреди потока: U+FFFD, как у декодирования целиком
+        const raw = round % 5 === 0 ? Buffer.concat([bytes, Buffer.from([0xff, 0xe2])]) : bytes;
+        const capped = new CappedText(limit);
+        let at = 0;
+        while (at < raw.length) {
+          const step = 1 + Math.floor(rand() * 9);
+          capped.push(raw.subarray(at, at + step));
+          at += step;
+        }
+        const whole = new TextDecoder().decode(raw);
+        expect(capped.text()).toBe(capOutput(whole, limit));
+        expect(capped.truncated).toBe(whole.length > limit);
+      }
+    });
+  }
+
+  test("keeps a bounded amount however much is pushed", () => {
+    const capped = new CappedText(1000);
+    const chunk = Buffer.alloc(64 * 1024, "a");
+    for (let k = 0; k < 2000; k++) capped.push(chunk);
+    expect(capped.buffered).toBeLessThan(1000 + 2 * chunk.length);
+    expect(capped.text()).toContain(`${2000 * chunk.length - 1000} characters truncated`);
+  });
+});
+
+describe("runArgv output is bounded while the process runs", () => {
+  test("300 MB of output does not grow memory; exit code and truncation kept", async () => {
+    const script = join(cwd, "flood.js");
+    await Bun.write(
+      script,
+      "const b = Buffer.alloc(1 << 20, 97); let n = 300;" +
+        "const w = () => { while (n > 0) { n--; if (!process.stdout.write(b)) return process.stdout.once('drain', w); } process.exitCode = 3; }; w();",
+    );
+    Bun.gc(true);
+    const before = process.memoryUsage().rss;
+    const r = await runArgv([process.execPath, script], {
+      cwd,
+      timeoutMs: 120_000,
+      env: process.env,
+      maxOutput: 1000,
+    });
+    const grown = process.memoryUsage().rss - before;
+    expect(r.exitCode).toBe(3);
+    expect(r.truncated).toBe(true);
+    expect(r.output).toBe(
+      capOutput("a".repeat(2000), 1000).replace(
+        "1000 characters",
+        `${300 * 2 ** 20 - 1000} characters`,
+      ),
+    );
+    // накопление всего вывода держало бы ≥ 300 МБ; запас — на шум GC остальных тестов процесса
+    expect(grown).toBeLessThan(150 * 2 ** 20);
+  }, 120_000);
 });
 
 describe("findShell", () => {

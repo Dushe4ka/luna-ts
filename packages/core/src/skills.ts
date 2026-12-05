@@ -31,6 +31,7 @@ import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunOptions, type RunResult, runArgv } from "./platform/process.ts";
 import { comparePy, pyRepr, pyStr, pyTruthy, rstrip, strip } from "./policy/pystr.ts";
 import { argsPreview, fail, failure, ok, type Tool } from "./tools/base.ts";
+import { isDir, isFile, isWithin } from "./util/fsx.ts";
 import { ensureProjectDir, writeProjectFile } from "./util/projectwrite.ts";
 import { PY_UNPRINTABLE, pyYamlDump, pyYamlLoad } from "./util/pyyaml.ts";
 import { Workspace } from "./workspace.ts";
@@ -86,18 +87,28 @@ export type SkillRunner = (argv: readonly string[], opts: RunOptions) => Promise
  * ошибка, а не тихо прочитанная строка.
  */
 export function parseFrontmatter(text: string): { meta: Record<string, unknown>; body: string } {
-  if (!text.startsWith("---")) return { meta: {}, body: text };
-  const cut = text.indexOf("\n---");
-  if (cut < 0) return { meta: {}, body: text };
-  const rest = text.slice(cut + 4);
+  const split = splitFrontmatter(text);
+  if (split === null) return { meta: {}, body: text };
   let meta: unknown;
   try {
-    meta = pyYamlLoad(text.slice(3, cut));
+    meta = pyYamlLoad(split.block);
   } catch {
     return { meta: {}, body: text };
   }
+  return { meta: isDict(meta) ? meta : {}, body: split.body };
+}
+
+/**
+ * Границы frontmatter без разбора YAML: `block` — текст между `---` и `\n---`, `body` — всё
+ * после строки закрывающего `---`. Нет закрытого блока — `null`.
+ */
+export function splitFrontmatter(text: string): { block: string; body: string } | null {
+  if (!text.startsWith("---")) return null;
+  const cut = text.indexOf("\n---");
+  if (cut < 0) return null;
+  const rest = text.slice(cut + 4);
   const nl = rest.indexOf("\n");
-  return { meta: isDict(meta) ? meta : {}, body: nl >= 0 ? rest.slice(nl + 1) : "" };
+  return { block: text.slice(3, cut), body: nl >= 0 ? rest.slice(nl + 1) : "" };
 }
 
 const isDict = (value: unknown): value is Record<string, unknown> =>
@@ -114,8 +125,6 @@ function statOrNull(path: string): ReturnType<typeof statSync> | null {
   }
 }
 
-const isDir = (path: string): boolean => statOrNull(path)?.isDirectory() === true;
-const isFile = (path: string): boolean => statOrNull(path)?.isFile() === true;
 const exists = (path: string): boolean => statOrNull(path) !== null;
 
 /** Ссылка на месте каталога скила: удаление или замена стёрли бы её цель. */
@@ -127,16 +136,12 @@ function isLink(path: string): boolean {
   }
 }
 
-/** Python `Path.is_relative_to` для уже разрешённых путей. */
-function isWithin(path: string, root: string): boolean {
-  const rel = relative(root, path);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
 /** Части `dest.dir` от `dest.root` или `null`, если каталог вне корня уже по пути. */
 function dirParts(dest: SkillDest): string[] | null {
-  const rel = relative(resolve(dest.root), resolve(dest.dir));
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  const root = resolve(dest.root);
+  const dir = resolve(dest.dir);
+  if (!isWithin(dir, root)) return null;
+  const rel = relative(root, dir);
   return rel === "" ? [] : rel.split(sep);
 }
 

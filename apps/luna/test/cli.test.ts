@@ -15,9 +15,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AbsPath,
+  EventLog,
   FakeProvider,
   type ModelEvent,
   type ModelRequest,
+  makeTitle,
   ProjectIndex,
   type Provider,
   runArgv,
@@ -27,10 +29,12 @@ import {
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
+import { existingAction, initPrompt } from "../src/extensions/initgen.ts";
 import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
 import { keyFingerprint } from "../src/server/auth.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
+import { dbPath as appDbPath } from "../src/store.ts";
 import { type Served, serve, until } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
@@ -321,6 +325,128 @@ describe("luna CLI", () => {
     expect(text).toContain("$");
   });
 
+  describe("prices from the OpenRouter cache", () => {
+    /** Ход с usage 1000/100 от провайдера с ключом `name` (у FakeProvider ключ `fake`). */
+    const usageTurn = (name?: string) => () => {
+      const provider = new FakeProvider([
+        [
+          { type: "text_delta", text: "ok" },
+          { type: "usage", usage: { ...emptyUsage(), input: 1000, output: 100 } },
+          { type: "stop", reason: "end" },
+        ],
+      ]);
+      if (name !== undefined) Object.defineProperty(provider, "name", { value: name });
+      return provider;
+    };
+    const writeCache = (daysOld: number) => {
+      const fetchedAt = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
+      mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+      writeFileSync(
+        join(dir, "cfg", "luna", "models-cache.json"),
+        JSON.stringify({
+          version: 1,
+          fetched_at: fetchedAt,
+          models: { "anthropic/claude-sonnet-4": { input: 30, output: 150 } },
+        }),
+      );
+      return fetchedAt.slice(0, 10);
+    };
+    const runModel = (model: string, ...extra: string[]) =>
+      main(["run", "--provider", "anthropic", "--model", model, ...extra, "x"], deps);
+
+    test("a fresh cache wins over models.toml, no mark", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    test("the agent in process uses the cache too (--no-server)", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
+      expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+    });
+
+    test("a cache older than a month marks the cost as possibly outdated", async () => {
+      const day = writeCache(40);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
+      expect(stderr.join("")).toContain(
+        `· claude-sonnet-4 · 1.0k in / 100 out · $0.0450 (prices from ${day} may be outdated: ` +
+          "run luna models update)\n",
+      );
+    });
+
+    test("a stale cache without the model: models.toml price, no mark", async () => {
+      writeCache(40);
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-opus-4-1")).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-opus-4-1 · 1.0k in / 100 out · $0.0225\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    test("[model.pricing] wins over the cache and is never marked", async () => {
+      writeCache(40);
+      writeFileSync(
+        join(dir, "cfg", "luna", "config.toml"),
+        '[model.pricing."claude-sonnet-4"]\ninput = 1.0\noutput = 2.0\n',
+      );
+      deps.makeProvider = usageTurn("anthropic");
+      expect(await runModel("claude-sonnet-4")).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0012\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    test("a custom provider never uses the cache", async () => {
+      writeCache(40);
+      writeFileSync(
+        join(dir, ".luna.toml"),
+        '[provider.custom.local]\nbase_url = "http://localhost:9/v1"\n',
+      );
+      deps.makeProvider = usageTurn("local");
+      expect(
+        await main(["run", "--provider", "local", "--model", "claude-sonnet-4", "x"], deps),
+      ).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0045\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    for (const path of [[], ["--no-server"]]) {
+      test(`the mark follows the model that ran the turn after a role switch${path.length ? " (--no-server)" : ""}`, async () => {
+        const day = writeCache(40);
+        // основная модель без цены и без зрения; картинка уводит ход на роль vision,
+        // чья цена — из устаревшего кэша
+        writeFileSync(
+          join(dir, "cfg", "luna", "config.toml"),
+          '[model]\nvision = "claude-sonnet-4"\n',
+        );
+        writeFileSync(join(dir, "pic.png"), "\x89PNG\r\n\x1a\n");
+        deps.makeProvider = usageTurn("anthropic");
+        const argv = ["run", ...path, "--provider", "anthropic", "--model", "text-only-model"];
+        expect(await main([...argv, "look at @pic.png"], deps)).toBe(0);
+        expect(stderr.join("")).toContain(
+          `· text-only-model · 1.0k in / 100 out · $0.0450 (prices from ${day} may be outdated: ` +
+            "run luna models update)\n",
+        );
+      });
+    }
+
+    test("the shown cost is the one the agent counted (turn_done), not a local recount", async () => {
+      writeCache(1);
+      // агент на сервере считает для провайдера `fake` (кэш не для него): $0.0045 по
+      // models.toml, хотя локальный кэш для anthropic дал бы $0.0450
+      deps.makeProvider = usageTurn();
+      expect(await runModel("claude-sonnet-4")).toBe(0);
+      expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0045\n");
+    });
+  });
+
   test("no usage line with --json", async () => {
     expect(await main(["run", "--json", "x"], deps)).toBe(0);
     expect(stderr.join("")).not.toContain(" in / ");
@@ -381,6 +507,56 @@ describe("luna CLI", () => {
       });
     }
   }
+});
+
+describe("luna init (PY test_initgen)", () => {
+  const lastUserText = (provider: FakeProvider): string => {
+    const messages = provider.requests[0]?.messages ?? [];
+    return JSON.stringify(messages.at(-1));
+  };
+
+  test("existing_action: create without AGENTS.md, update with it", () => {
+    expect(existingAction(dir)).toBe("create");
+    writeFileSync(join(dir, "AGENTS.md"), "# x\n");
+    expect(existingAction(dir)).toBe("update");
+  });
+
+  test("the init prompt mentions AGENTS.md and the build/test commands", () => {
+    const p = initPrompt(dir);
+    expect(p).toContain("AGENTS.md");
+    expect(p.toLowerCase()).toContain("build");
+  });
+
+  test("init runs one agent turn with the init prompt", async () => {
+    const provider = new FakeProvider([FakeProvider.text("wrote AGENTS.md")]);
+    deps.makeProvider = () => provider;
+    expect(await main(["init"], deps)).toBe(0);
+    expect(lastUserText(provider)).toContain("and create an AGENTS.md at its root");
+  });
+
+  test("init revises an existing AGENTS.md, also without the server", async () => {
+    writeFileSync(join(dir, "AGENTS.md"), "# old\n");
+    const provider = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => provider;
+    expect(await main(["init", "--no-server"], deps)).toBe(0);
+    expect(lastUserText(provider)).toContain("revise the existing an AGENTS.md");
+    expect(connects).toBe(0);
+  });
+
+  test("init takes no prompt", async () => {
+    expect(await main(["init", "write it"], deps)).toBe(2);
+    expect(stderr.join("")).toContain("usage:");
+    expect(connects).toBe(0);
+  });
+
+  test("init in an untrusted folder exits 1 without a turn", async () => {
+    const work = join(dir, "untrusted");
+    mkdirSync(work);
+    deps.cwd = work;
+    expect(await main(["init"], deps)).toBe(1);
+    expect(stderr.join("")).toBe(`${NO_TTY}\n`);
+    expect(connects).toBe(0);
+  });
 });
 
 const REFUSED = "Luna не запущена: папка не отмечена как доверенная.";
@@ -958,6 +1134,21 @@ describe("luna run through the server", () => {
       await server.close();
     }
   });
+
+  for (const path of [[], ["--no-server"]]) {
+    test(`the session title is make_title of the prompt line${path.length ? " (--no-server)" : ""}`, async () => {
+      const prompt = `  fix   the\n\tbug ${"x".repeat(100)}`;
+      expect(await main(["run", ...path, prompt], deps)).toBe(0);
+      const log = new EventLog(appDbPath(deps.env));
+      try {
+        const titles = log.list(undefined, 10).map((i) => i.title);
+        expect(titles).toEqual([makeTitle(prompt)]);
+        expect(titles[0]).toBe(`fix the bug ${"x".repeat(60)}…`);
+      } finally {
+        log.close();
+      }
+    });
+  }
 
   test("--no-server runs the turn in this process", async () => {
     expect(await main(["run", "--no-server", "о чём?"], deps)).toBe(0);

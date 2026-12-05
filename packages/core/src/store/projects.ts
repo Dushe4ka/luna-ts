@@ -4,12 +4,12 @@
  * Таблица `luna_projects` живёт в том же `luna.db`, что и журнал сессий. Fail closed:
  * недоступная база — папка не доверена, а не доверена молча.
  */
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { LunaError } from "../errors.ts";
 import { type AbsPath, realpathLoose } from "../platform/paths.ts";
-import { openSqlite } from "./sqlite.ts";
+import { BUSY_TIMEOUT_MS, openSqlite } from "./sqlite.ts";
 
 const DDL =
   "CREATE TABLE IF NOT EXISTS luna_projects(" +
@@ -28,13 +28,26 @@ export class ProjectIndex {
   private readonly db: Database | null;
   private readonly openError: string | null;
 
-  constructor(readonly dbPath: string) {
+  /**
+   * `readonly` — только чтение (проверка доверия сервера): без создания базы, режима журнала
+   * и схемы под `BEGIN IMMEDIATE`, поэтому соединение не ждёт пишущих (WAL) и его можно
+   * держать открытым; чужие записи видны на следующем запросе. Нет базы — индекс закрыт.
+   */
+  constructor(
+    readonly dbPath: string,
+    opts: { readonly?: boolean } = {},
+  ) {
     let db: Database | null = null;
     let openError: string | null = null;
     try {
-      if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
-      // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
-      db = openSqlite(dbPath, { wal: true, schema: (d) => d.run(DDL) });
+      if (opts.readonly) {
+        db = new Database(dbPath, { readonly: true });
+        db.run(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+      } else {
+        if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
+        // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
+        db = openSqlite(dbPath, { wal: true, schema: (d) => d.run(DDL) });
+      }
     } catch (err) {
       db?.close();
       db = null;
@@ -87,6 +100,11 @@ export class ProjectIndex {
     } catch {
       // best-effort, как в Python
     }
+  }
+
+  /** Открыта ли база (иначе любой ответ — fail closed). */
+  get isOpen(): boolean {
+    return this.db !== null;
   }
 
   close(): void {

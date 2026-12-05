@@ -208,6 +208,30 @@ describe("ported from test_client.py", () => {
     expect(err.message).toContain("malformed");
   });
 
+  test("a command result is checked against the protocol schema", async () => {
+    const good = {
+      text: "",
+      notices: [{ level: "info" as const, text: "plan mode: on" }],
+      choice: null,
+      confirm: null,
+      prompt: null,
+      effects: { plan: true },
+    };
+    const ok = client(serve(() => Response.json(good)));
+    expect(await ok.runCommand("s1", "/plan on", "/w")).toEqual(good);
+    const bad = client(serve(() => Response.json({ ...good, notices: [{ level: "loud" }] })));
+    const err = await caught(bad.runCommand("s1", "/plan on", "/w"));
+    expect(err.message).toContain("malformed command result");
+  });
+
+  test("a commands list is checked against the protocol schema", async () => {
+    const listed = [{ name: "/plan", help: "toggle", kind: "mutate" }];
+    const ok = client(serve(() => Response.json({ commands: listed })));
+    expect(await ok.commands("/w")).toEqual(listed);
+    const bad = client(serve(() => Response.json({ commands: [{ name: 1 }] })));
+    expect((await caught(bad.commands("/w"))).message).toContain("malformed");
+  });
+
   test("setKey posts the key in the body only", async () => {
     const { calls, luna } = pair();
     expect(await luna.setKey("anthropic", "sk-x", "/w")).toEqual({
