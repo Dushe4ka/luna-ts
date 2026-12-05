@@ -618,8 +618,9 @@ async function runInProcess(
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
-      // одиночный ход — один процесс: свой gate на его запросы к моделям
-      gate: new RateGate(),
+      // одиночный ход — один процесс: свой gate без бакета (R7: темп ограничивает только
+      // команда, как в Python), общая пауза по Retry-After после 429
+      gate: new RateGate(null),
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,

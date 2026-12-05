@@ -217,6 +217,8 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     expect(one).toBeInstanceOf(GatedProvider);
     expect(two).toBeInstanceOf(GatedProvider);
     expect((one as GatedProvider).gate).toBe((two as GatedProvider).gate);
+    // R7: как Python, обычные сессии темпом не ограничены — только общая пауза после 429
+    expect((one as GatedProvider).gate.rpm).toBeNull();
   });
 
   test("a runtime whose bundle is being built is never evicted", async () => {

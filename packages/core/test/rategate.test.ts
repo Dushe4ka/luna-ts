@@ -55,6 +55,29 @@ class Scripted implements Provider {
 
 const r429 = (after: number | null = null) => new ProviderError("slow", "rate_limit", 429, after);
 
+describe("RateGate without a bucket (rpm null)", () => {
+  test("any number of acquires go through at once", async () => {
+    const t = virtualTime();
+    const gate = new RateGate(null, t);
+    await Promise.all(Array.from({ length: 50 }, () => gate.acquire()));
+    expect(t.sleeps).toEqual([]);
+    expect(gate.rpm).toBeNull();
+    expect(gate.target).toBeNull();
+  });
+
+  test("a 429 still pauses everybody for Retry-After, the rate stays unlimited", async () => {
+    const t = virtualTime();
+    const gate = new RateGate(null, t);
+    gate.penalize(5);
+    await Promise.all([gate.acquire(), gate.acquire(), gate.acquire()]);
+    expect(t.clock()).toBe(5);
+    expect(t.sleeps).toEqual([5000]);
+    expect(gate.rpm).toBeNull();
+    await Promise.all(Array.from({ length: 20 }, () => gate.acquire()));
+    expect(t.sleeps).toEqual([5000]);
+  });
+});
+
 describe("RateGate", () => {
   test("tokens space requests at the rate", async () => {
     const t = virtualTime();

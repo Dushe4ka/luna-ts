@@ -617,7 +617,10 @@ export interface SessionBuildOptions {
   env: Env;
   /** Подменённый провайдер сессии (тесты — `FakeProvider`); нет — настроенный провайдер. */
   providerFactory?: (runtime: SessionRuntime) => Provider;
-  /** Rate gate сервера; нет — один новый на все сессии этой сборки. */
+  /**
+   * Rate gate сервера; нет — один новый на все сессии этой сборки, без бакета (R7: как в
+   * Python, обычные сессии темпом не ограничены; 429 ставит на паузу все сессии сервера).
+   */
   gate?: RateGate;
 }
 
@@ -625,7 +628,7 @@ export interface SessionBuildOptions {
 export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
   const { env, providerFactory } = opts;
   // один gate на процесс сервера: все сессии делят темп запросов к моделям
-  const gate = opts.gate ?? new RateGate();
+  const gate = opts.gate ?? new RateGate(null);
   return (runtime) =>
     buildAgent(runtime.config(), {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
