@@ -112,6 +112,7 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
        luna skills {list,add,remove} ...
+       luna doctor
        luna serve [--port PORT] [--token TOKEN]
        luna --version`;
 
@@ -185,6 +186,10 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     config: async () => (await import("./cli/config.ts")).runConfig,
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
+    doctor: async () => async (argv: string[], deps: CliDeps) => {
+      const { runDoctor } = await import("./doctor.ts");
+      return runDoctor(argv, { env: deps.env, out: deps.out });
+    },
   },
 );
 
