@@ -215,7 +215,7 @@ describe("stale takeover across processes", () => {
     );
     try {
       const has = (prefix: string) => () =>
-        readdirSync(dir).filter((f) => f.startsWith(prefix)).length === n;
+        readdirSync(dir).filter((f) => f.startsWith(prefix) && !f.endsWith(".tmp")).length === n;
       await waitFor(has("ready-"), "workers to start");
       writeFileSync(join(dir, "go"), "");
       await waitFor(has("result-"), "workers to try the lock");
@@ -295,5 +295,43 @@ describe("release and failing renames", () => {
       renames.mockRestore();
     }
     expect(existsSync(lock)).toBe(false);
+  });
+
+  const failingRm = () =>
+    spyOn(fs, "rmSync").mockImplementation(() => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    });
+
+  test("a failing cleanup never masks the result of fn", () => {
+    const renames = failing("EPERM");
+    const rms = failingRm();
+    try {
+      expect(withFileLock(lock, () => 42)).toBe(42);
+      expect(rms).toHaveBeenCalled();
+    } finally {
+      rms.mockRestore();
+      renames.mockRestore();
+    }
+  });
+
+  test("a failing cleanup never masks the result of the async variant", async () => {
+    const renames = failing("EPERM");
+    const rms = failingRm();
+    try {
+      await expect(withFileLockAsync(lock, async () => 42)).resolves.toBe(42);
+      expect(rms).toHaveBeenCalled();
+    } finally {
+      rms.mockRestore();
+      renames.mockRestore();
+    }
+  });
+
+  test("a failing grave cleanup in settle never masks the result", () => {
+    const rms = failingRm();
+    try {
+      expect(withFileLock(lock, () => 42)).toBe(42);
+    } finally {
+      rms.mockRestore();
+    }
   });
 });

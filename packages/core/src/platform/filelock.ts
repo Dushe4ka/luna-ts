@@ -37,6 +37,19 @@ const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuf
 
 const errCode = (err: unknown) => (err as NodeJS.ErrnoException).code;
 
+/**
+ * Удаление-уборка, которое не бросает: ошибка в `finally` не должна подменять результат или
+ * ошибку `fn`. Оставшийся файл подберёт следующий `settle` или перехват по мёртвому pid /
+ * `staleMs`.
+ */
+function tryRm(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // см. выше: восстановление — перехват брошенного lock'а
+  }
+}
+
 /** Жив ли процесс-владелец; при неопределённости считаем живым. */
 function pidAlive(pid: number): boolean {
   try {
@@ -86,7 +99,7 @@ function createExclusive(path: string, content: string): boolean {
     if (errCode(err) === "EEXIST") return false;
     throw err;
   } finally {
-    rmSync(tmp, { force: true });
+    tryRm(tmp);
   }
   try {
     const fd = openSync(path, "wx", 0o600);
@@ -133,7 +146,7 @@ function settle(path: string, grave: string, observed: string): void {
       }
     }
   } finally {
-    rmSync(grave, { force: true });
+    tryRm(grave);
   }
 }
 
@@ -234,7 +247,8 @@ const RELEASE_PAUSE_MS = 10;
 /**
  * Снять свой lock. Чужой (наш перехватили как устаревший) не трогается вовсе: даже краткое
  * переименование оставило бы окно, в котором его займёт третий процесс. Временную ошибку
- * переименования повторяем, затем — прямое удаление (его ошибка пробрасывается).
+ * переименования повторяем, затем — прямое удаление; его ошибка проглатывается (lock тогда
+ * заберут по мёртвому pid или `staleMs`), чтобы не подменить результат `fn`.
  */
 function release(lockPath: string, token: string): void {
   if (readLock(lockPath) !== token) return;
@@ -248,7 +262,7 @@ function release(lockPath: string, token: string): void {
     if (!TRANSIENT.has(moved.error.code ?? "") || tries >= RELEASE_TRIES) break;
     sleepSync(RELEASE_PAUSE_MS);
   }
-  if (readLock(lockPath) === token) rmSync(lockPath, { force: true });
+  if (readLock(lockPath) === token) tryRm(lockPath);
 }
 
 function timeoutError(lockPath: string, opts: FileLockOptions): Error {
