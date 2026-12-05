@@ -96,6 +96,10 @@ describe("ProcessStdioTransport against the echo fixture", () => {
         "slow",
         "readonly_echo",
         "env_var",
+        "structured",
+        "empty",
+        "resource",
+        "rpc_error",
       ]);
       expect(tools.find((x) => x.name === "readonly_echo")?.annotations?.readOnlyHint).toBe(true);
       const echo = await client.callTool({ name: "echo", arguments: { text: "привет" } });
@@ -186,6 +190,27 @@ describe("ProcessStdioTransport against the echo fixture", () => {
     await closed;
     expect(errors[0]?.message).toContain("failed to start");
   });
+
+  // на Windows ошибка запуска может прийти после записи — тогда причину несёт onerror
+  test.skipIf(IS_WIN)(
+    "send to a process that failed to start rejects with the reason",
+    async () => {
+      const t = new ProcessStdioTransport(
+        { command: join(cwd, "нет-сервера-2") },
+        { cwd, parentEnv: process.env },
+      );
+      t.onerror = () => {};
+      t.onclose = () => {};
+      await t.start();
+      try {
+        await expect(t.send({ jsonrpc: "2.0", id: 1, method: "ping" })).rejects.toThrow(
+          "failed to start",
+        );
+      } finally {
+        await t.close();
+      }
+    },
+  );
 
   test("a line over 4 MiB is an error and closes the transport", async () => {
     const script = `process.stdout.write("x".repeat(5 * 1024 * 1024)); setInterval(()=>{},1000)`;

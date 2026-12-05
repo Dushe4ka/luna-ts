@@ -47,6 +47,9 @@ export const SAFE_ENV_VARS: readonly string[] = Object.freeze(
 /** Строка stdout длиннее этого (без `\n`) — ошибка, транспорт закрывается. */
 export const MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024;
 
+/** Сколько `send` после отказа записи ждёт выхода процесса ради причины из stderr. */
+const SEND_FAILURE_GRACE_MS = 1000;
+
 /**
  * Окружение stdio-сервера: безопасные переменные родителя (на Windows имя без учёта
  * регистра; значения, начинающиеся с `()` — функции bash — пропускаются, как в SDK), поверх —
@@ -124,7 +127,22 @@ export class ProcessStdioTransport implements Transport {
 
   async send(message: JSONRPCMessage): Promise<void> {
     if (!this.proc || this.closed) throw new Error("Not connected");
-    await this.proc.write(serializeMessage(message));
+    const proc = this.proc;
+    try {
+      await proc.write(serializeMessage(message));
+    } catch (err) {
+      // процесс не запустился или вышел: причина (`failed to start …`, падение) — в stderr
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        proc.exited,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, SEND_FAILURE_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      const tail = proc.stderrText().trim();
+      throw tail ? new Error(tail) : err;
+    }
   }
 
   async close(): Promise<void> {

@@ -1,0 +1,341 @@
+/**
+ * Клиент MCP (Python `luna_core.mcp.MCPManager`): подключение к серверам (stdio / streamable
+ * HTTP / SSE), их инструменты как инструменты Luna, редактирование секретов, таймауты и
+ * ограниченное по времени закрытие.
+ */
+import { join } from "node:path";
+import type { ResultPart } from "@luna/protocol";
+import { pyTruthy } from "@luna/protocol";
+import {
+  type CallToolResult,
+  Client,
+  type Tool as McpTool,
+  SSEClientTransport,
+  StreamableHTTPClientTransport,
+  type Transport,
+} from "@modelcontextprotocol/client";
+import { type AbsPath, userConfigDir } from "../platform/paths.ts";
+import { pyFormatG, pyJsonDumps, pyRepr, pySlice } from "../policy/pystr.ts";
+import { argsPreview, fail, type Tool, type ToolOutput } from "../tools/base.ts";
+import { type McpServerSpec, transportOf } from "./config.ts";
+import { ProcessStdioTransport } from "./stdio.ts";
+
+export interface McpManagerOptions {
+  onWarn?: (text: string) => void;
+  /** Ожидание подключения и списка инструментов, мс (30 000). */
+  connectTimeoutMs?: number;
+  /** Ожидание одного вызова инструмента, мс (120 000). */
+  callTimeoutMs?: number;
+  /** Сколько `close` ждёт серверы, прежде чем бросить их, мс (5 000). */
+  closeTimeoutMs?: number;
+  /** Каталог OAuth-токенов; по умолчанию `join(userConfigDir(env), "mcp-tokens")`. */
+  tokenDir?: string;
+  openBrowser?: (url: string) => void;
+  /** Развёрнутое значение `${VAR}` → `"${VAR}"` (см. `envRedactions`). */
+  redactions?: ReadonlyMap<string, string>;
+  /** Рабочий каталог stdio-серверов без своего `cwd`. */
+  cwd: AbsPath;
+  env: Record<string, string | undefined>;
+  /** Для тестов; по умолчанию — {@link safeFetch}. */
+  fetch?: typeof fetch;
+}
+
+const NAME = /[^A-Za-z0-9_-]/gu;
+const MAX_NAME = 64;
+const MAX_DESCRIPTION = 1024;
+const MAX_ITEM = 5000;
+const MAX_REDIRECTS = 5;
+const CLIENT_INFO = { name: "luna", version: "0.0.0" };
+
+/** Подключённый (или подключающийся) сервер. */
+interface Connection {
+  client: Client;
+  transport: Transport;
+}
+
+/** Ожидание истекло (Python `TimeoutError`: пустой текст — имя типа). */
+class McpTimeoutError extends Error {
+  override name = "TimeoutError";
+}
+
+function errorOf(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+/** `promise` или `McpTimeoutError` через `ms`; таймер не держит процесс. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new McpTimeoutError("")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Закрыть, не дольше `ms`; ошибки и зависания проглатываются. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  await withTimeout(
+    work.catch(() => {}),
+    ms,
+  ).catch(() => {});
+}
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) out[k] = String(v);
+  return out;
+}
+
+export class McpManager {
+  readonly closeTimeoutMs: number;
+  readonly connectTimeoutMs: number;
+  readonly callTimeoutMs: number;
+  readonly tokenDir: string;
+  private readonly onWarn: (text: string) => void;
+  private readonly servers: Record<string, McpServerSpec>;
+  private readonly connections = new Map<string, Connection>();
+  private readonly statuses = new Map<string, string>();
+  private readonly redactions: [string, string][];
+  private toolList: Tool[] = [];
+
+  constructor(
+    servers: Record<string, McpServerSpec>,
+    private readonly opts: McpManagerOptions,
+  ) {
+    this.servers = { ...servers };
+    this.onWarn = opts.onWarn ?? ((text) => console.warn(text));
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? 30_000;
+    this.callTimeoutMs = opts.callTimeoutMs ?? 120_000;
+    this.closeTimeoutMs = opts.closeTimeoutMs ?? 5_000;
+    this.tokenDir = opts.tokenDir ?? join(userConfigDir(opts.env), "mcp-tokens");
+    // длинные значения — первыми: короткое могло бы оказаться частью длинного
+    this.redactions = [...(opts.redactions ?? new Map<string, string>())].sort(
+      (a, b) => b[0].length - a[0].length,
+    );
+  }
+
+  get tools(): readonly Tool[] {
+    return this.toolList;
+  }
+
+  /** `connected` или `failed: …` для каждого сервера. */
+  status(): Record<string, string> {
+    return Object.fromEntries(this.statuses);
+  }
+
+  /** Подключить все серверы параллельно и собрать их инструменты. */
+  async start(): Promise<Tool[]> {
+    const results = await Promise.all(
+      Object.entries(this.servers).map(([name, spec]) => this.connectServer(name, spec)),
+    );
+    this.toolList = results.flat();
+    return this.toolList;
+  }
+
+  /** Отключить все серверы; через `closeTimeoutMs` оставшиеся бросаются. */
+  async close(): Promise<void> {
+    const names = [...this.connections.keys()];
+    await Promise.all(names.map((name) => this.disconnectServer(name)));
+  }
+
+  private redact(text: string): string {
+    let out = text;
+    for (const [value, placeholder] of this.redactions) out = out.split(value).join(placeholder);
+    return out;
+  }
+
+  /** Подключить один сервер; сбой — статус `failed: …` и предупреждение, не исключение. */
+  private async connectServer(name: string, spec: McpServerSpec): Promise<Tool[]> {
+    let conn: Connection | undefined;
+    let transportError: Error | undefined;
+    try {
+      const transport = this.makeTransport(name, spec);
+      const client = new Client(CLIENT_INFO, { listMaxPages: 0 });
+      // ошибка транспорта (процесс не запустился, упал) объясняет «Connection closed» SDK
+      client.onerror = (err) => {
+        transportError ??= err;
+      };
+      conn = { client, transport };
+      this.connections.set(name, conn);
+      const ready = (async () => {
+        await client.connect(transport, { timeout: this.connectTimeoutMs + 60_000 });
+        // без курсора SDK проходит все страницы (`listMaxPages: 0` — без предела)
+        return (await client.listTools(undefined, { timeout: this.connectTimeoutMs + 60_000 }))
+          .tools;
+      })();
+      ready.catch(() => {});
+      const tools = await withTimeout(ready, this.connectTimeoutMs);
+      this.statuses.set(name, "connected");
+      return tools.map((tool) => this.makeTool(name, client, tool));
+    } catch (err) {
+      let error = errorOf(err);
+      if (transportError && /connection closed/i.test(error.message)) error = transportError;
+      const message = this.redact(error.message || error.name);
+      this.statuses.set(name, `failed: ${message}`);
+      this.onWarn(`MCP server ${pyRepr(name)} did not start: ${message}`);
+      if (conn) await this.disconnectServer(name);
+      return [];
+    }
+  }
+
+  /** Закрыть один сервер не дольше `closeTimeoutMs` (stdio-процесс убивается сразу). */
+  private async disconnectServer(name: string): Promise<void> {
+    const conn = this.connections.get(name);
+    if (!conn) return;
+    this.connections.delete(name);
+    const closing = (async () => {
+      await conn.client.close().catch(() => {});
+      await conn.transport.close().catch(() => {});
+    })();
+    await settleWithin(closing, this.closeTimeoutMs);
+  }
+
+  private makeTransport(name: string, spec: McpServerSpec): Transport {
+    const kind = transportOf(name, spec);
+    if (kind === "stdio") {
+      const env = stringRecord(spec.env);
+      const args = Array.isArray(spec.args) ? spec.args.map(String) : [];
+      return new ProcessStdioTransport(
+        {
+          command: String(spec.command),
+          args,
+          ...(env ? { env } : {}),
+          ...(typeof spec.cwd === "string" && spec.cwd ? { cwd: spec.cwd } : {}),
+        },
+        { cwd: this.opts.cwd, parentEnv: this.opts.env },
+      );
+    }
+    const url = new URL(String(spec.url));
+    const headers = stringRecord(spec.headers);
+    const fetchImpl = this.opts.fetch ?? safeFetch();
+    const requestInit: RequestInit = headers ? { headers } : {};
+    if (kind === "http") {
+      return new StreamableHTTPClientTransport(url, { requestInit, fetch: fetchImpl });
+    }
+    return new SSEClientTransport(url, { requestInit, fetch: fetchImpl });
+  }
+
+  private makeTool(server: string, client: Client, tool: McpTool): Tool {
+    const label = `${server}.${tool.name}`;
+    const name = pySlice(`${server}_${tool.name}`.replace(NAME, "_"), 0, MAX_NAME);
+    const description = pySlice(tool.description || tool.name, 0, MAX_DESCRIPTION);
+    const parameters = pyTruthy(tool.inputSchema)
+      ? (tool.inputSchema as Record<string, unknown>)
+      : { type: "object", properties: {} };
+    const callTimeoutMs = this.callTimeoutMs;
+    const invoke = async (
+      signal: AbortSignal,
+      args: Record<string, unknown>,
+    ): Promise<ToolOutput> => {
+      if (signal.aborted) return fail(`${name} cancelled by the user`);
+      const timer = new AbortController();
+      const timeout = setTimeout(() => timer.abort(), callTimeoutMs);
+      const call = AbortSignal.any([signal, timer.signal]);
+      let result: CallToolResult;
+      try {
+        // таймаут SDK — с запасом: срабатывает наш, с текстом как в Python
+        result = await client.callTool(
+          { name: tool.name, arguments: args },
+          { signal: call, timeout: callTimeoutMs + 60_000 },
+        );
+      } catch (err) {
+        if (signal.aborted) return fail(`${name} cancelled by the user`);
+        if (timer.signal.aborted) {
+          return fail(`${label} timed out after ${pyFormatG(callTimeoutMs / 1000)}s`);
+        }
+        const error = errorOf(err);
+        return fail(`${label} failed: ${this.redact(`${error.name}: ${error.message}`)}`);
+      } finally {
+        clearTimeout(timeout);
+      }
+      return this.toOutput(label, result);
+    };
+    return {
+      name,
+      description,
+      mutating: tool.annotations?.readOnlyHint !== true,
+      spec: { name, description, parameters },
+      describe: (args) => `${label} ${argsPreview(args)}`,
+      async invoke(ctx, args) {
+        try {
+          return await invoke(ctx.signal, args);
+        } catch (err) {
+          const error = errorOf(err);
+          return fail(`${label} failed: ${error.name}: ${error.message}`);
+        }
+      },
+    };
+  }
+
+  private toOutput(label: string, result: CallToolResult): ToolOutput {
+    const isError = result.isError === true;
+    const parts: ResultPart[] = [];
+    for (const item of result.content ?? []) {
+      if (item.type === "text") {
+        parts.push({ type: "text", text: isError ? this.redact(item.text) : item.text });
+      } else if (item.type === "image") {
+        parts.push({ type: "image", media_type: item.mimeType, data: item.data });
+      } else {
+        parts.push({ type: "text", text: pySlice(pyJsonDumps(item), 0, MAX_ITEM) });
+      }
+    }
+    if (!parts.length && pyTruthy(result.structuredContent)) {
+      parts.push({ type: "text", text: pyJsonDumps(result.structuredContent) });
+    }
+    if (!parts.length) parts.push({ type: "text", text: "(no output)" });
+    return { content: parts, isError, detail: label };
+  }
+}
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * `fetch` без межоригинных переадресаций: `redirect: "manual"`; переадресация в тот же
+ * origin — следовать (не больше 5), в другой — ошибка, заголовки (ключи) туда не уходят.
+ */
+export function safeFetch(base: typeof fetch = fetch): typeof fetch {
+  const wrapped = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const first =
+      input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+    let url = first.url;
+    let method = first.method;
+    const headers = new Headers(first.headers);
+    let body: ArrayBuffer | undefined = first.body === null ? undefined : await first.arrayBuffer();
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    for (let hop = 0; ; hop++) {
+      const res = await base(url, {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        ...(signal ? { signal } : {}),
+        redirect: "manual",
+      });
+      const location = res.headers.get("location");
+      if (!REDIRECTS.has(res.status) || location === null) return res;
+      const target = new URL(location, url);
+      if (target.origin !== new URL(url).origin) {
+        await res.body?.cancel().catch(() => {});
+        throw new TypeError(
+          `refusing a cross-origin redirect from ${new URL(url).origin} to ${target.origin}`,
+        );
+      }
+      if (hop >= MAX_REDIRECTS) {
+        await res.body?.cancel().catch(() => {});
+        throw new TypeError(`too many redirects (more than ${MAX_REDIRECTS})`);
+      }
+      await res.body?.cancel().catch(() => {});
+      // как fetch: 303 — всегда GET (кроме HEAD), 301/302 после POST — GET без тела
+      if (
+        (res.status === 303 && method !== "HEAD") ||
+        ((res.status === 301 || res.status === 302) && method === "POST")
+      ) {
+        method = "GET";
+        body = undefined;
+        headers.delete("content-type");
+        headers.delete("content-length");
+      }
+      url = target.href;
+    }
+  };
+  return Object.assign(wrapped, { preconnect: base.preconnect }) as typeof fetch;
+}
