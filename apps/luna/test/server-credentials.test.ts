@@ -144,6 +144,58 @@ describe("POST /credentials", () => {
     }
   });
 
+  test("test_key_then_switch_never_leaks_into_logs_events_or_history", async () => {
+    const warn = spyOn(console, "warn");
+    const error = spyOn(console, "error");
+    const log = spyOn(console, "log");
+    const command = (line: string) =>
+      s.fetch("/sessions/t1/command", { method: "POST", json: { workdir: wd, line } });
+    const { app, s } = start();
+    try {
+      // провайдер по умолчанию — anthropic, ключа ещё нет
+      const first = (await (await command("/provider anthropic")).json()) as {
+        effects: { need_key?: { provider: string } };
+      };
+      expect(first.effects.need_key?.provider).toBe("anthropic");
+      expect((await set(s)).status).toBe(200);
+      const second = (await (await command("/provider anthropic")).json()) as {
+        effects: unknown;
+      };
+      expect(second.effects).toEqual({ provider: "anthropic" });
+      const state = (await (
+        await s.fetch(`/sessions/t1/state?workdir=${encodeURIComponent(wd)}`)
+      ).json()) as { provider: string };
+      const messages = await s.fetch(`/sessions/t1/messages?workdir=${encodeURIComponent(wd)}`);
+      expect(messages.status).toBe(200);
+      const history = await messages.text();
+      expect(state.provider).toBe("anthropic");
+      expect(history).not.toContain(SECRET);
+      expect(JSON.stringify(app.state.log.records("t1"))).not.toContain(SECRET);
+      const printed = [...warn.mock.calls, ...error.mock.calls, ...log.mock.calls]
+        .flat()
+        .map(String)
+        .join("\n");
+      expect(printed).not.toContain(SECRET);
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      log.mockRestore();
+    }
+    await served?.close();
+    // выбор запомнен в config.toml, ключ — только в credentials.toml
+    expect(readFileSync(join(env.XDG_CONFIG_HOME as string, "luna", "config.toml"), "utf8")).toBe(
+      '[model]\nprovider = "anthropic"\n',
+    );
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)],
+      );
+    for (const path of [...walk(env.HOME as string), ...walk(wd)]) {
+      if (path === credentialsPath(env)) continue;
+      expect(readFileSync(path).includes(Buffer.from(SECRET)), path).toBe(false);
+    }
+  });
+
   test("an oversized body is refused unread", async () => {
     const { s } = start();
     const resp = await set(s, { key: "k".repeat(9000) });

@@ -49,6 +49,10 @@ export class ServerEnv implements CommandEnv {
     this.userCommands = userCommands;
   }
 
+  get env() {
+    return this.rt.env;
+  }
+
   get session() {
     return this.rt.session;
   }

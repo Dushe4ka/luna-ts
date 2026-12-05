@@ -16,6 +16,9 @@ import type { UserCommand } from "./usercmd.ts";
 
 export type { CommandKind } from "@luna/protocol";
 
+/** Окружение процесса (ключи провайдеров, пути настроек). */
+export type Env = Record<string, string | undefined>;
+
 /** Виды команд (Python `KINDS`). */
 export const KINDS: readonly CommandKind[] = ["ui", "read", "mutate", "prompt"];
 
@@ -93,6 +96,8 @@ export function toJson(result: CommandResult): CommandResultWire {
 /** Что доступно обработчику (Python `CommandEnv`); реализации — сервер, позже TUI. */
 export interface CommandEnv {
   readonly workdir: string;
+  /** Окружение процесса: ключи провайдеров и пользовательский `config.toml` (Python `os.environ`). */
+  readonly env: Env;
   readonly userCommands: ReadonlyMap<string, UserCommand>;
   readonly pinned: PinnedFiles;
   readonly session: Session;

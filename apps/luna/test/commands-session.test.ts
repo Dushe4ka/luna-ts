@@ -76,6 +76,7 @@ afterEach(async () => {
 /** Голый {@link CommandEnv} над сессией ядра (Python `Env` / `FakeEnv`). */
 class FakeEnv implements CommandEnv {
   readonly workdir: string;
+  readonly env = env;
   userCommands: ReadonlyMap<string, UserCommand> = new Map();
   readonly state: SessionState;
   session: Session;
@@ -193,8 +194,8 @@ const first = (r: CommandResult) => r.notices[0] ?? { level: "", text: "" };
 
 describe("ported from test_command_registry.py", () => {
   test("test_all_24_repl_commands_are_registered", () => {
-    // /theme — фаза 5, /agents и /subagents — фаза 6, /model и /provider — задача 3
-    const later = new Set(["/theme", "/agents", "/subagents", "/model", "/provider"]);
+    // /theme — фаза 5, /agents и /subagents — фаза 6
+    const later = new Set(["/theme", "/agents", "/subagents"]);
     for (const name of BUILTIN_ORDER) {
       if (!later.has(name)) expect(REGISTRY.has(name)).toBe(true);
     }

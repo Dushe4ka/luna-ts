@@ -1,7 +1,7 @@
 /**
  * `POST /sessions/{id}/command` и `GET /commands` (порт `PY/tests/test_server_commands.py`).
  * Маршруты проверяются тестовыми командами реестра с теми же видами (`read` / `mutate` /
- * `ui`); встроенные команды сессии — в конце файла, `/model` и `/provider` — задача 3.
+ * `ui`); встроенные команды сессии — в конце файла.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,6 +14,7 @@ import {
   REGISTRY,
   register,
 } from "../src/commands/index.ts";
+import { loadConfig } from "../src/config/config.ts";
 import { initPrompt } from "../src/extensions/initgen.ts";
 import type { LunaApp } from "../src/server/app.ts";
 import {
@@ -213,27 +214,21 @@ describe("ported from test_server_commands.py", () => {
       await env.rebuild();
       return commandResult({ effects: { agent_rebuilt: true } });
     });
-    testCommand("/t-model", "mutate", async (env, arg) => {
-      await env.switchModel(arg);
-      return commandResult({
-        notices: [{ level: "info", text: `model → ${env.config().model}` }],
-      });
-    });
     const built: string[] = [];
     const { s } = start({ built });
     const reload = (await (await cmd(s, "/t-reload")).json()) as Record<string, unknown>;
-    const switched = (await (await cmd(s, "/t-model other-model")).json()) as Record<
-      string,
-      unknown
-    >;
+    const switched = (await (await cmd(s, "/model other-model")).json()) as Record<string, unknown>;
     const state = (await (
       await s.fetch(`/sessions/t1/state?workdir=${encodeURIComponent(project)}`)
     ).json()) as Record<string, unknown>;
     expect(reload.effects).toEqual({ agent_rebuilt: true });
-    // `config()` после переключения — уже новая модель (кэш конфига сброшен)
     expect(switched.notices).toEqual([{ level: "info", text: "model → other-model" }]);
+    expect(switched.effects).toEqual({ model: "other-model" });
     expect(state.model).toBe("other-model");
     expect(built).toEqual(["t1", "t1"]);
+    // выбор запомнен для следующего запуска (`luna run` возьмёт ту же модель)
+    const next = loadConfig({ env, cwd: project });
+    expect([next.provider, next.model]).toEqual(["anthropic", "other-model"]);
   });
 
   test("test_commands_that_need_no_agent_work_with_a_broken_config", async () => {
