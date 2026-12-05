@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AbsPath, EventLog } from "@luna/core";
@@ -219,6 +219,18 @@ describe("luna sessions (PY test_cli)", () => {
     deps.liveServer = () => ({ ...fake.address, dbPath: join(tmp, "other.db") });
     expect(await main(["sessions", "rm", sid], deps)).toBe(0);
     expect(exists(sid)).toBe(false);
+  });
+
+  test("the same database through a symlinked path still goes through the server", async () => {
+    const sid = logSession("busy via link");
+    const link = join(tmp, "cfg-link");
+    // `junction` — каталог-ссылка без прав администратора на Windows; на POSIX тип не важен
+    symlinkSync(join(tmp, "cfg"), link, "junction");
+    const fake = fakeServer({ deleteStatus: 409 });
+    deps.liveServer = () => ({ ...fake.address, dbPath: join(link, "luna", "luna.db") });
+    expect(await main(["sessions", "rm", sid], deps)).toBe(1);
+    expect(err()).toBe(`luna: ${sid} is running; stop it first\n`);
+    expect(exists(sid)).toBe(true);
   });
 
   test("prune removes old conversations and their children", async () => {

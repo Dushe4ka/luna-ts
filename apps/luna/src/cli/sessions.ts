@@ -8,6 +8,7 @@
  * нет (или он не отвечает) — удаление прямо в журнале: ходов тогда некому вести. Сервер ради
  * `sessions` не запускается (как у Python).
  */
+import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { LunaClient, ServerError } from "@luna/client";
 import {
@@ -19,6 +20,7 @@ import {
   processAlive,
   pyRepr,
   pyStr,
+  realpathLoose,
   toAbsPath,
 } from "@luna/core";
 import type { CliDeps, ServerAddress } from "../cli.ts";
@@ -84,10 +86,33 @@ export function liveServer(env: Env): ServerAddress | null {
 function serverFor(deps: CliDeps): ServerAddress | null {
   const server = (deps.liveServer ?? liveServer)(deps.env);
   if (server === null) return null;
-  if (server.dbPath !== undefined && resolve(server.dbPath) !== resolve(appDbPath(deps.env))) {
-    return null;
-  }
+  if (server.dbPath !== undefined && !sameFile(server.dbPath, appDbPath(deps.env))) return null;
   return server;
+}
+
+/** Канонический путь: `realpath`, для несуществующего — с раскрытыми ссылками родителей. */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return realpathLoose(resolve(path));
+  }
+}
+
+/**
+ * Один ли это файл базы (`/tmp` и `/private/tmp` — один). Сомнение — «один»: тогда решает
+ * сервер, а прямое удаление в обход живого хода не случится.
+ */
+function sameFile(a: string, b: string): boolean {
+  try {
+    if (canonical(a) === canonical(b)) return true;
+    const sa = statSync(a, { throwIfNoEntry: false });
+    const sb = statSync(b, { throwIfNoEntry: false });
+    if (sa !== undefined && sb !== undefined) return sa.dev === sb.dev && sa.ino === sb.ino;
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 async function withClient<T>(server: ServerAddress, use: (c: LunaClient) => Promise<T>) {

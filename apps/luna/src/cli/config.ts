@@ -60,16 +60,27 @@ const pyBool = (value: boolean): string => (value ? "True" : "False");
  * (без вопроса); иначе каталог настроек вместо папки, как у сервера без проверки доверия.
  */
 function effectiveConfig(deps: CliDeps): LunaConfig {
-  const workdir = toAbsPath(resolve(deps.cwd));
-  const index = new ProjectIndex(dbPath(deps.env));
-  let trusted: boolean;
+  const db = dbPath(deps.env);
+  let trusted: { workdir: string } | null;
   try {
-    trusted = index.isTrusted(workdir);
-  } finally {
-    index.close();
+    const workdir = toAbsPath(resolve(deps.cwd));
+    const index = new ProjectIndex(db);
+    try {
+      trusted = index.isTrusted(workdir) ? { workdir } : null;
+    } finally {
+      index.close();
+    }
+  } catch (err) {
+    // база доверия или путь папки недоступны: `luna: …` и выход 2, а не трассировка
+    throw new LunaConfigError(
+      `cannot check folder trust (${db}): ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-  return loadConfig({ env: deps.env, cwd: trusted ? workdir : userConfigDir(deps.env) });
+  return loadConfig({ env: deps.env, cwd: trusted?.workdir ?? userConfigDir(deps.env) });
 }
+
+/** Похоже на API-ключ, а не на имя провайдера: такое значение не печатается. */
+const looksLikeKey = (value: string): boolean => value.startsWith("sk-") || value.length > 40;
 
 export async function runConfig(argv: string[], deps: CliDeps): Promise<number> {
   let parsed: ReturnType<typeof parseGroup>;
@@ -77,11 +88,9 @@ export async function runConfig(argv: string[], deps: CliDeps): Promise<number> 
     try {
       parsed = parseGroup(CONFIG, argv);
     } catch (err) {
-      if (
-        argv[0] === "set-key" &&
-        err instanceof UsageError &&
-        err.detail.startsWith("unrecognized arguments")
-      ) {
+      // решает разобранная подкоманда (`luna config -- set-key p KEY` тоже): лишние
+      // аргументы `set-key` не печатаются никогда — среди них может быть ключ
+      if (err instanceof UsageError && err.cmd === "set-key") {
         const sub = CONFIG.subs["set-key"] as SubSpec;
         throw new UsageError(sub.usage, sub.prog, KEY_IN_ARGV);
       }
@@ -122,6 +131,17 @@ export async function runConfig(argv: string[], deps: CliDeps): Promise<number> 
     }
     case "set-key": {
       const registry = mergeProviders(effectiveConfig(deps).customProviders);
+      if (!Object.hasOwn(registry, provider)) {
+        // до вопроса: `set-key sk-…` без провайдера не должен показать ключ ни в вопросе,
+        // ни в ошибке
+        const shown = looksLikeKey(provider)
+          ? "(the value looks like an API key and is not shown)"
+          : `'${provider}'`;
+        // текст — как у `setApiKey` (Python `set_api_key`)
+        const names = Object.keys(registry).sort().join(", ");
+        deps.err(`luna: Unknown provider ${shown}. Choose one of: ${names}.\n`);
+        return 1;
+      }
       const read = deps.readSecret ?? (await import("./secret.ts")).readSecret;
       const key = await read(`${provider} API key: `);
       let path: string;

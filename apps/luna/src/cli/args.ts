@@ -45,6 +45,8 @@ export class UsageError extends Error {
     readonly usage: string,
     readonly prog: string,
     readonly detail: string,
+    /** Разобранная подкоманда (для «unrecognized arguments»), если до неё дошли. */
+    readonly cmd?: string,
   ) {
     super(detail);
   }
@@ -215,7 +217,12 @@ export function parseGroup(group: GroupSpec, argv: readonly string[]): Parsed {
   }
   extras.push(...parsed.extras);
   if (extras.length > 0) {
-    throw new UsageError(group.usage, group.prog, `unrecognized arguments: ${extras.join(" ")}`);
+    throw new UsageError(
+      group.usage,
+      group.prog,
+      `unrecognized arguments: ${extras.join(" ")}`,
+      name === undefined ? undefined : cmd,
+    );
   }
   return { cmd, args: parsed.args, options: parsed.options };
 }

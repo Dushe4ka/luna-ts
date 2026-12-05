@@ -1,10 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type AbsPath, ProjectIndex } from "@luna/core";
-import { MAX_SECRET, readLine, readSecret } from "../src/cli/secret.ts";
+import {
+  HiddenKeys,
+  MAX_SECRET,
+  readLine,
+  readSecret,
+  SecretInterrupted,
+} from "../src/cli/secret.ts";
 import { type CliDeps, main } from "../src/cli.ts";
 import { loadConfig } from "../src/config/config.ts";
 import { getApiKey } from "../src/config/credentials.ts";
@@ -105,8 +119,40 @@ describe("luna config (PY test_cli)", () => {
     expect(getApiKey("deepseek", deps.env)).toBeNull();
   });
 
+  test("a key after -- is refused without echo too", async () => {
+    expect(await run("config", "--", "set-key", "deepseek", "sk-SECRET-123")).toBe(2);
+    expect(err()).toContain("never taken from the command line");
+    expect(err()).not.toContain("sk-SECRET");
+    expect(asked).toEqual([]);
+  });
+
+  test("a key in place of the provider is neither prompted with nor echoed", async () => {
+    const key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789";
+    expect(await run("config", "set-key", key)).toBe(1);
+    expect(asked).toEqual([]);
+    expect(err()).toStartWith(
+      "luna: Unknown provider (the value looks like an API key and is not shown). " +
+        "Choose one of: anthropic, ",
+    );
+    expect(err()).not.toContain("abcdefghij");
+    stderr.length = 0;
+    expect(await run("config", "set-key", "nope")).toBe(1);
+    expect(asked).toEqual([]);
+    expect(err()).toStartWith("luna: Unknown provider 'nope'. Choose one of: anthropic, ");
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "a folder path that cannot be resolved exits 2 without a stack trace",
+    async () => {
+      symlinkSync(join(tmp, "b"), join(tmp, "a"));
+      symlinkSync(join(tmp, "a"), join(tmp, "b"));
+      deps.cwd = join(tmp, "a");
+      expect(await run("config", "show")).toBe(2);
+      expect(err()).toStartWith("luna: cannot check folder trust (");
+    },
+  );
+
   test("an interrupted key prompt exits 130 and stores nothing", async () => {
-    const { SecretInterrupted } = await import("../src/cli/secret.ts");
     deps.readSecret = () => Promise.reject(new SecretInterrupted("interrupted"));
     expect(await run("config", "set-key", "deepseek")).toBe(130);
     expect(getApiKey("deepseek", deps.env)).toBeNull();
@@ -239,6 +285,68 @@ describe("secret input", () => {
     (stdin as unknown as PassThrough).write("k-1\n");
     expect(await got).toBe("k-1");
     expect(written).toEqual(["p: "]);
+  });
+
+  test("hidden keys: enter, backspace, interrupts and escape sequences", () => {
+    const feed = (...chunks: string[]) => {
+      const keys = new HiddenKeys();
+      let last = null as ReturnType<HiddenKeys["feed"]>;
+      for (const c of chunks) last = keys.feed(c);
+      return last;
+    };
+    expect(feed("abc\x7fd\r")).toEqual({ done: "abd" });
+    // стрелки, F5, Alt+x, SS3 F1 — целиком, в том числе разрезанные между порциями
+    expect(feed("k\x1b[D\x1b[15~\x1bx\x1bOPey\r")).toEqual({ done: "key" });
+    expect(feed("k\x1b[", "1;5", "Cey\n")).toEqual({ done: "key" });
+    expect(feed("\x03")).toEqual({ interrupted: true });
+    expect(feed("\x04")).toEqual({ interrupted: true });
+    expect(feed("a\x04\r")).toEqual({ done: "a" });
+    expect(feed("x".repeat(MAX_SECRET + 1))).toEqual({ tooLong: true });
+    expect(feed("partial")).toBeNull();
+  });
+
+  /** Поддельный терминал: `isTTY`, учёт сырого режима. */
+  function fakeTty(opts: { rawFails?: boolean } = {}) {
+    const stream = new PassThrough() as PassThrough & { isTTY: boolean; raw: boolean[] };
+    stream.isTTY = true;
+    stream.raw = [];
+    (stream as unknown as { setRawMode(on: boolean): void }).setRawMode = (on: boolean) => {
+      if (opts.rawFails && on) throw new Error("not a tty");
+      stream.raw.push(on);
+    };
+    return stream;
+  }
+  const silent = { write: () => true };
+
+  test("hidden read restores the terminal on enter", async () => {
+    const tty = fakeTty();
+    const got = readSecret("p: ", { stdin: tty as unknown as NodeJS.ReadStream, stderr: silent });
+    tty.write("sk-1\r");
+    expect(await got).toBe("sk-1");
+    expect(tty.raw).toEqual([true, false]);
+  });
+
+  test("hidden read: end of the stream interrupts and restores the terminal", async () => {
+    const tty = fakeTty();
+    const got = readSecret("p: ", { stdin: tty as unknown as NodeJS.ReadStream, stderr: silent });
+    tty.write("sk-");
+    tty.end();
+    await expect(got).rejects.toBeInstanceOf(SecretInterrupted);
+    expect(tty.raw).toEqual([true, false]);
+  });
+
+  test("hidden read: a stream error rejects and restores the terminal", async () => {
+    const tty = fakeTty();
+    const got = readSecret("p: ", { stdin: tty as unknown as NodeJS.ReadStream, stderr: silent });
+    tty.destroy(new Error("boom"));
+    await expect(got).rejects.toThrow("boom");
+    expect(tty.raw).toEqual([true, false]);
+  });
+
+  test("hidden read refuses when raw mode cannot be enabled", async () => {
+    const tty = fakeTty({ rawFails: true });
+    const got = readSecret("p: ", { stdin: tty as unknown as NodeJS.ReadStream, stderr: silent });
+    await expect(got).rejects.toThrow("cannot read the API key without echo: not a tty");
   });
 
   test("set-key reads a piped key from stdin in a real process", async () => {
