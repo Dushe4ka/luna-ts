@@ -6,10 +6,9 @@
  * должны ни вешать, ни ронять вызывающего — только вернуть запасной вариант.
  */
 import type { FetchLike } from "@luna/core";
+import type { Env } from "../commands/base.ts";
 import packaged from "./known-models.toml";
 import type { ProviderSpec } from "./providers.ts";
-
-type Env = Record<string, string | undefined>;
 
 /** Ответ больше этого — не список моделей (чтение ограничено). */
 export const MAX_ANSWER = 4 * 1024 * 1024;
@@ -78,7 +77,9 @@ async function safeGetJson(
     const response = await fetchFn(url, {
       method: "GET",
       headers,
-      redirect: "follow",
+      // спискам моделей переадресация не нужна: ответ 3xx — не список (иначе `x-api-key` ушёл
+      // бы на чужой хост — `fetch` снимает при смене origin только `Authorization`)
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {

@@ -148,9 +148,9 @@ describe("POST /credentials", () => {
     const warn = spyOn(console, "warn");
     const error = spyOn(console, "error");
     const log = spyOn(console, "log");
+    const { app, s } = start();
     const command = (line: string) =>
       s.fetch("/sessions/t1/command", { method: "POST", json: { workdir: wd, line } });
-    const { app, s } = start();
     try {
       // провайдер по умолчанию — anthropic, ключа ещё нет
       const first = (await (await command("/provider anthropic")).json()) as {

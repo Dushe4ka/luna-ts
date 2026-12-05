@@ -24,7 +24,7 @@ import {
   GROUP_HEADER,
   type UserCommand,
 } from "../src/commands/index.ts";
-import { discovery, modelGroups } from "../src/commands/model.ts";
+import { discovery, MAX_DISCOVERY, modelGroups } from "../src/commands/model.ts";
 import {
   configPath,
   defaultConfig,
@@ -453,5 +453,30 @@ describe("ported from test_model_picker.py", () => {
     expect(asked).toContain("openai:k");
     expect(asked).toContain("ollama:-");
     expect(asked.some((a) => a.startsWith("anthropic"))).toBe(false);
+  });
+
+  test("at most MAX_DISCOVERY lists are fetched at once (Python max_workers=min(8, n))", async () => {
+    for (const spec of Object.values(PROVIDERS)) if (spec.envVar) env[spec.envVar] = "k";
+    let running = 0;
+    let peak = 0;
+    const asked: string[] = [];
+    discovery.listModels = async (key) => {
+      asked.push(key);
+      running += 1;
+      peak = Math.max(peak, running);
+      await Bun.sleep(5);
+      running -= 1;
+      return [`${key}-m`];
+    };
+    const groups = await modelGroups({ ...defaultConfig(project), provider: "deepseek" }, env);
+    expect(Object.keys(PROVIDERS).length).toBeGreaterThan(MAX_DISCOVERY);
+    expect(MAX_DISCOVERY).toBe(8);
+    expect(peak).toBe(MAX_DISCOVERY);
+    expect(asked).toHaveLength(Object.keys(PROVIDERS).length);
+    // порядок групп — порядок ключей, не порядок ответов
+    expect(groups[0]).toEqual(["deepseek", ["deepseek-m"]]);
+    expect(groups.map(([k]) => k).slice(1)).toEqual(
+      Object.keys(PROVIDERS).filter((k) => k !== "deepseek"),
+    );
   });
 });

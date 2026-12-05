@@ -23,6 +23,9 @@ import {
 } from "./base.ts";
 import { register } from "./registry.ts";
 
+/** Сколько списков моделей запрашивается одновременно. */
+export const MAX_DISCOVERY = 8;
+
 /** Источники списков моделей (подменяются в тестах, как Python `monkeypatch`). */
 export const discovery = { listModels, knownModels };
 
@@ -59,7 +62,16 @@ export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[str
     if (live === null && (key === current || spec.envVar)) return discovery.knownModels(key);
     return live ?? [];
   };
-  const lists = await Promise.all(keys.map(fetchOne));
+  // не больше MAX_DISCOVERY запросов сразу (Python `ThreadPoolExecutor(max_workers=min(8, …))`)
+  const lists: string[][] = new Array(keys.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < keys.length) {
+      const i = next++;
+      lists[i] = await fetchOne(keys[i] as string);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_DISCOVERY, keys.length) }, worker));
   return keys
     .map((key, i) => [key, lists[i] ?? []] as [string, string[]])
     .filter(([, models]) => models.length > 0);

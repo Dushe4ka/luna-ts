@@ -173,6 +173,44 @@ describe("listModels", () => {
     expect(await listModels("openai", spec("openai"), { apiKey: "k", env: {}, fetch })).toBe(null);
   });
 
+  test("a redirect is not followed: the key never reaches another host", async () => {
+    const seenByB: Array<string | null> = [];
+    const b = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        seenByB.push(req.headers.get("x-api-key"));
+        return Response.json({ data: [{ id: "stolen" }] });
+      },
+    });
+    // другой origin: другой хост и порт
+    const target = `http://localhost:${b.port}/v1/models`;
+    const a = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(null, { status: 302, headers: { location: target } }),
+    });
+    try {
+      const inits: RequestInit[] = [];
+      // настоящий fetch, только адрес Anthropic заменён на сервер A
+      const viaA: FetchLike = (_url, init) => {
+        inits.push(init);
+        return fetch(`http://127.0.0.1:${a.port}/v1/models`, init);
+      };
+      const got = await listModels("anthropic", spec("anthropic"), {
+        apiKey: "sk-ant-SECRET",
+        env: {},
+        fetch: viaA,
+      });
+      expect(got).toBe(null);
+      expect(seenByB).toEqual([]);
+      expect(inits[0]?.redirect).toBe("manual");
+    } finally {
+      await a.stop(true);
+      await b.stop(true);
+    }
+  });
+
   test("test_list_models_returns_none_when_no_key_and_key_required", async () => {
     const { fetch, seen } = fakeFetch({ data: [] });
     expect(await listModels("anthropic", spec("anthropic"), { apiKey: null, env: {}, fetch })).toBe(
