@@ -13,11 +13,20 @@ import {
   SSEClientTransport,
   StreamableHTTPClientTransport,
   type Transport,
+  UnauthorizedError,
 } from "@modelcontextprotocol/client";
 import { type AbsPath, userConfigDir } from "../platform/paths.ts";
 import { pyFormatG, pyJsonDumps, pyRepr, pySlice } from "../policy/pystr.ts";
 import { argsPreview, fail, type Tool, type ToolOutput } from "../tools/base.ts";
 import { type McpServerSpec, transportOf } from "./config.ts";
+import {
+  type CallbackListener,
+  callbackListener,
+  FileTokenStorage,
+  LunaOAuthProvider,
+  openBrowser,
+  tokenFile,
+} from "./oauth.ts";
 import { ProcessStdioTransport } from "./stdio.ts";
 
 export interface McpManagerOptions {
@@ -30,6 +39,7 @@ export interface McpManagerOptions {
   closeTimeoutMs?: number;
   /** Каталог OAuth-токенов; по умолчанию `join(userConfigDir(env), "mcp-tokens")`. */
   tokenDir?: string;
+  /** Открыть ссылку авторизации; по умолчанию — {@link openBrowser}. */
   openBrowser?: (url: string) => void;
   /** Развёрнутое значение `${VAR}` → `"${VAR}"` (см. `envRedactions`). */
   redactions?: ReadonlyMap<string, string>;
@@ -91,6 +101,7 @@ export class McpManager {
   readonly connectTimeoutMs: number;
   readonly callTimeoutMs: number;
   readonly tokenDir: string;
+  private readonly openBrowser: (url: string) => void;
   private readonly onWarn: (text: string) => void;
   private readonly servers: Record<string, McpServerSpec>;
   private readonly connections = new Map<string, Connection>();
@@ -108,6 +119,7 @@ export class McpManager {
     this.callTimeoutMs = opts.callTimeoutMs ?? 120_000;
     this.closeTimeoutMs = opts.closeTimeoutMs ?? 5_000;
     this.tokenDir = opts.tokenDir ?? join(userConfigDir(opts.env), "mcp-tokens");
+    this.openBrowser = opts.openBrowser ?? ((url) => openBrowser(url));
     // длинные значения — первыми: короткое могло бы оказаться частью длинного
     this.redactions = [...(opts.redactions ?? new Map<string, string>())].sort(
       (a, b) => b[0].length - a[0].length,
@@ -148,23 +160,46 @@ export class McpManager {
   private async connectServer(name: string, spec: McpServerSpec): Promise<Tool[]> {
     let conn: Connection | undefined;
     let transportError: Error | undefined;
+    let listener: CallbackListener | undefined;
     try {
-      const transport = this.makeTransport(name, spec);
+      let provider: LunaOAuthProvider | undefined;
+      if (transportOf(name, spec) === "http" && pyTruthy(spec.oauth)) {
+        const storage = new FileTokenStorage(tokenFile(this.tokenDir, name));
+        listener = await callbackListener();
+        provider = this.oauthProvider(name, spec, listener.redirectUri, storage);
+      }
+      const transport = this.makeTransport(name, spec, provider);
       const client = new Client(CLIENT_INFO, { listMaxPages: 0 });
       // ошибка транспорта (процесс не запустился, упал) объясняет «Connection closed» SDK
       client.onerror = (err) => {
         transportError ??= err;
       };
-      conn = { client, transport };
-      this.connections.set(name, conn);
+      const current: Connection = { client, transport };
+      conn = current;
+      this.connections.set(name, current);
+      const timeout = this.connectTimeoutMs + 60_000;
       const ready = (async () => {
-        await client.connect(transport, { timeout: this.connectTimeoutMs + 60_000 });
+        try {
+          await client.connect(current.transport, { timeout });
+        } catch (err) {
+          if (!provider || !listener || !(err instanceof UnauthorizedError)) throw err;
+          // браузер открыт (`redirectToAuthorization`): ждать callback, обменять код,
+          // переподключиться новым транспортом — начатый транспорт не перезапускается
+          const params = await listener.result;
+          provider.checkCallback(params);
+          await (current.transport as StreamableHTTPClientTransport).finishAuth(params);
+          await current.transport.close().catch(() => {});
+          current.transport = this.makeTransport(name, spec, provider);
+          transportError = undefined;
+          await client.connect(current.transport, { timeout });
+        }
         // без курсора SDK проходит все страницы (`listMaxPages: 0` — без предела)
-        return (await client.listTools(undefined, { timeout: this.connectTimeoutMs + 60_000 }))
-          .tools;
+        return (await client.listTools(undefined, { timeout })).tools;
       })();
       ready.catch(() => {});
-      const tools = await withTimeout(ready, this.connectTimeoutMs);
+      const tools = await withTimeout(ready, this.connectTimeoutMs).finally(() =>
+        listener?.close(),
+      );
       this.statuses.set(name, "connected");
       return tools.map((tool) => this.makeTool(name, client, tool));
     } catch (err) {
@@ -173,9 +208,31 @@ export class McpManager {
       const message = this.redact(error.message || error.name);
       this.statuses.set(name, `failed: ${message}`);
       this.onWarn(`MCP server ${pyRepr(name)} did not start: ${message}`);
+      listener?.close();
       if (conn) await this.disconnectServer(name);
       return [];
     }
+  }
+
+  /** Python `_oauth`: провайдер с файлом токенов, предупреждением и браузером. */
+  private oauthProvider(
+    name: string,
+    spec: McpServerSpec,
+    redirectUri: string,
+    storage: FileTokenStorage,
+  ): LunaOAuthProvider {
+    return new LunaOAuthProvider({
+      serverUrl: String(spec.url),
+      redirectUri,
+      scope: typeof spec.scope === "string" ? spec.scope : undefined,
+      storage,
+      redirect: (url) => {
+        this.onWarn(
+          `MCP server ${pyRepr(name)} needs authorisation; opening ${this.redact(url.href)}`,
+        );
+        this.openBrowser(url.href);
+      },
+    });
   }
 
   /** Закрыть один сервер не дольше `closeTimeoutMs` (stdio-процесс убивается сразу). */
@@ -190,7 +247,11 @@ export class McpManager {
     await settleWithin(closing, this.closeTimeoutMs);
   }
 
-  private makeTransport(name: string, spec: McpServerSpec): Transport {
+  private makeTransport(
+    name: string,
+    spec: McpServerSpec,
+    authProvider?: LunaOAuthProvider,
+  ): Transport {
     const kind = transportOf(name, spec);
     if (kind === "stdio") {
       const env = stringRecord(spec.env);
@@ -210,7 +271,11 @@ export class McpManager {
     const fetchImpl = this.opts.fetch ?? safeFetch();
     const requestInit: RequestInit = headers ? { headers } : {};
     if (kind === "http") {
-      return new StreamableHTTPClientTransport(url, { requestInit, fetch: fetchImpl });
+      return new StreamableHTTPClientTransport(url, {
+        requestInit,
+        fetch: fetchImpl,
+        ...(authProvider ? { authProvider } : {}),
+      });
     }
     return new SSEClientTransport(url, { requestInit, fetch: fetchImpl });
   }
