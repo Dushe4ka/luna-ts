@@ -50,8 +50,22 @@ export interface DoctorDeps {
   shell?: ShellLookup;
 }
 
-const defaultWhich = (bin: string, env: Env): string | null =>
-  Bun.which(bin, env.PATH === undefined ? {} : { PATH: env.PATH });
+/** Значение PATH: на Windows ключ может быть `Path` (копия `process.env`), ищем без регистра. */
+export function pathOf(env: Env, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "win32") return env.PATH;
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+  return key === undefined ? undefined : env[key];
+}
+
+const defaultWhich = (bin: string, env: Env): string | null => {
+  const path = pathOf(env);
+  return Bun.which(bin, path === undefined ? {} : { PATH: path });
+};
+
+/** Подсказка Python `INSTALL_HINT`. */
+const INSTALL_HINT =
+  "Для команд на Windows нужен Git for Windows (Git Bash): https://git-scm.com/download/win " +
+  "— или укажите путь к bash.exe в LUNA_GIT_BASH_PATH";
 
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -106,11 +120,15 @@ export async function collect(deps: DoctorDeps): Promise<Check[]> {
     checks.push({ name: "shell", ok: true, detail: describeShell(lookup) });
   } catch (err) {
     if (!(err instanceof ShellNotFound)) throw err;
+    // как Python: заданный, но негодный LUNA_GIT_BASH_PATH объясняется отдельно
+    const explicit = (lookup.env ?? env).LUNA_GIT_BASH_PATH;
     checks.push({
       name: "shell",
       ok: false,
       detail: "оболочка для команд не найдена",
-      hint: "нужен Git Bash: https://git-scm.com/download/win (или задайте LUNA_GIT_BASH_PATH)",
+      hint: explicit
+        ? `LUNA_GIT_BASH_PATH=${explicit}: файл не найден или это не Git Bash`
+        : INSTALL_HINT,
     });
   }
   const git = which("git", env);
@@ -150,7 +168,12 @@ export async function serverCheck(deps: DoctorDeps): Promise<Check> {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return { name: "server", ok: true, detail: "не запущен" };
     }
-    return corrupt(env);
+    return {
+      name: "server",
+      ok: false,
+      detail: `server.json не читается: ${message(err)}`,
+      hint: `проверьте права на ${tokenPath(env)}`,
+    };
   }
   let data: unknown;
   try {

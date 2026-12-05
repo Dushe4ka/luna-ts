@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src/cli.ts";
-import { collect, type DoctorDeps, render, runDoctor } from "../src/doctor.ts";
+import { collect, type DoctorDeps, pathOf, render, runDoctor } from "../src/doctor.ts";
 import { tokenPath, writeTokenFile } from "../src/server/auth.ts";
 
 let tmp: string;
@@ -53,7 +53,39 @@ describe("luna doctor (PY test_doctor)", () => {
       shell: { platform: "win32", env: {}, which: () => null, exists: () => false },
     });
     expect(check?.ok).toBe(false);
-    expect(check?.hint).toContain("git-scm.com");
+    expect(check?.hint).toBe(
+      "Для команд на Windows нужен Git for Windows (Git Bash): https://git-scm.com/download/win " +
+        "— или укажите путь к bash.exe в LUNA_GIT_BASH_PATH",
+    );
+  });
+
+  test("an invalid LUNA_GIT_BASH_PATH is explained separately", async () => {
+    const check = await find("shell", {
+      shell: {
+        platform: "win32",
+        env: { LUNA_GIT_BASH_PATH: "C:\\nope\\bash.exe" },
+        which: () => null,
+        exists: () => false,
+      },
+    });
+    expect(check?.hint).toBe(
+      "LUNA_GIT_BASH_PATH=C:\\nope\\bash.exe: файл не найден или это не Git Bash",
+    );
+  });
+
+  test("PATH key is found case-insensitively on win32 only", () => {
+    expect(pathOf({ Path: "C:\\x" }, "win32")).toBe("C:\\x");
+    expect(pathOf({ Path: "/x" }, "linux")).toBeUndefined();
+    expect(pathOf({ PATH: "/y" }, "linux")).toBe("/y");
+  });
+
+  test("unreadable server.json is not called corrupt", async () => {
+    // каталог вместо файла: чтение даёт EISDIR (не ENOENT и не ошибка разбора)
+    mkdirSync(tokenPath(env), { recursive: true });
+    const check = await find("server");
+    expect(check?.ok).toBe(false);
+    expect(check?.detail).toContain("не читается");
+    expect(check?.hint).not.toContain("удалите");
   });
 
   test("exit code follows the checks and the hint is printed", async () => {
@@ -74,6 +106,7 @@ describe("luna doctor (PY test_doctor)", () => {
       env: { ...env, ANTHROPIC_API_KEY: "sk-secret-value" },
       out: (t) => out.push(t),
       which: (b) => `/usr/bin/${b}`,
+      shell: { platform: "linux" },
     });
     expect(code).toBe(0);
     expect(out.join("")).not.toContain("sk-secret-value");
