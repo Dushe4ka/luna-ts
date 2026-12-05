@@ -274,6 +274,15 @@ for that `call_id`; `400 {"error": "bad decision: <why>"}` for a missing `call_i
 ← 200 {"ok": true}
 ```
 
+An approval nobody can answer is not kept forever (TS server only): when a
+run has been waiting for an approval for 30 minutes with no client watching
+it (no open `/messages` stream and no `/events` listener), the server ends
+the run `cancelled`. Before the `cancelled` event the run's stream gets a
+`notice` (level `warn`) with the text
+`cancelled: an approval waited 30 minutes with no client watching`;
+the same text is the run's `error` in `GET /agents`. A client that re-attaches with `/events` in
+time (or answers on `/approve`) stops the countdown.
+
 ### `POST /sessions/{id}/cancel`
 
 Asks the running turn to stop. Returns `false` when the session was not
@@ -308,7 +317,7 @@ autocomplete. `kind` is one of `"ui"` (handled entirely by the client),
 
 ```json
 → GET /commands?workdir=/repo
-← 200 {"commands": [{"name": "/plan", "help": "toggle plan mode", "kind": "mutate"}]}
+← 200 {"commands": [{"name": "/plan", "help": "toggle plan mode (blocks writes/execute)", "kind": "mutate"}]}
 ```
 
 ### `POST /sessions/{id}/command`
@@ -495,7 +504,10 @@ out-of-turn approvals still waiting for a decision (background subagents;
 no `index`), then — while the run is live — new events, until its final
 one. For a session that is not running the response ends after the replay.
 A run that died without a final event (an unexpected server-side
-exception) is closed with a synthetic `error` (or `cancelled`) event.
+exception) is closed with a synthetic `error` (or `cancelled`) event. A
+listener here keeps a run that waits for an approval alive; with no
+listener for 30 minutes the run ends `cancelled` (see
+`POST /sessions/{id}/approve`).
 
 The replay buffer holds the last events of the run (TS server: 5 000). When
 events of the run with `index > after` have already left it, the replay
