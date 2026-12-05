@@ -598,6 +598,21 @@ describe("ported from test_commands.py (commands on the core)", () => {
     expect(readFileSync(join(project, "src.md"), "utf8")).toBe("keep\n");
   });
 
+  test("/export without --force does not overwrite a file created after the check", async () => {
+    const env = await makeEnv();
+    const exportText = env.session.export.bind(env.session);
+    // фоновый субагент создаёт файл между проверкой и записью
+    env.session.export = (fmt) => {
+      writeFileSync(join(project, "late.md"), "theirs\n");
+      return exportText(fmt);
+    };
+    const res = await run(env, "/export late.md");
+    expect(res.notices).toEqual([
+      { level: "error", text: "/export: late.md exists; add --force to overwrite" },
+    ]);
+    expect(readFileSync(join(project, "late.md"), "utf8")).toBe("theirs\n");
+  });
+
   test("test_export_stays_inside_the_workspace_and_handles_spaces", async () => {
     const env = await makeEnv();
     const outside = await run(env, "/export ../escape.md");

@@ -264,14 +264,19 @@ register(
       shown = workspace.rel(target);
       const parts = shown.split("/");
       if (parts.includes(".git")) return notices("error", "/export: refusing to write into .git");
-      if (existsSync(target) && !force) {
-        return notices("error", `/export: ${shown} exists; add --force to overwrite`);
-      }
+      const exists = () => notices("error", `/export: ${shown} exists; add --force to overwrite`);
+      if (existsSync(target) && !force) return exists();
       const text = env.session.export(fmt);
       // безопасный писатель: каталоги по одному через Workspace, файл без следования по
-      // ссылке и только обычный (не жёсткая ссылка на чужой файл)
+      // ссылке и только обычный (не жёсткая ссылка на чужой файл); без --force — только
+      // новый файл (O_EXCL): появившийся после проверки файл не перезаписывается
       const name = parts.pop() as string;
-      await writeProjectFileAsync(workspace, parts, name, text, "replace");
+      try {
+        await writeProjectFileAsync(workspace, parts, name, text, force ? "replace" : "create");
+      } catch (err) {
+        if (!force && (err as NodeJS.ErrnoException).code === "EEXIST") return exists();
+        throw err;
+      }
     } catch (err) {
       return notices("error", `/export failed: ${errorText(err)}`);
     }

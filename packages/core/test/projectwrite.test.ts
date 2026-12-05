@@ -47,6 +47,18 @@ describe("writeProjectFileAsync", () => {
     expect(readFileSync(join(dir, "o", "f"), "utf8")).toBe("abc");
   });
 
+  test("create makes a new file and never touches an existing one", async () => {
+    const ws = new Workspace(dir);
+    await writeProjectFileAsync(ws, ["o"], "new", "fresh", "create");
+    expect(readFileSync(join(dir, "o", "new"), "utf8")).toBe("fresh");
+    writeFileSync(join(dir, "o", "old"), "keep");
+    await expect(writeProjectFileAsync(ws, ["o"], "old", "x", "create")).rejects.toMatchObject({
+      code: "EEXIST",
+    });
+    expect(() => writeProjectFile(ws, ["o"], "old", "x", "create")).toThrow();
+    expect(readFileSync(join(dir, "o", "old"), "utf8")).toBe("keep");
+  });
+
   test.if(posix)("refuses symlinks and hard links like the sync variant", async () => {
     const ws = new Workspace(dir);
     mkdirSync(join(dir, "o"));

@@ -27,7 +27,9 @@ const NOFOLLOW: number | undefined = fsConstants.O_NOFOLLOW;
  * читателя) и без `O_TRUNC`: пишется, только если это обычный файл без других жёстких
  * ссылок, иначе запись пошла бы в чужой файл проекта мимо политики и /undo.
  *
- * `append` — дописать в конец, иначе файл заменяется целиком. Возвращает путь от корня.
+ * `append` — дописать в конец; `create` — только новый файл (`O_EXCL`: существующий — ошибка
+ * `EEXIST`, даже если он появился мгновение назад); `replace` — заменить целиком. Возвращает
+ * путь от корня.
  * Синхронный вариант — для `appendNote` (как Python); цикл агента берёт `writeProjectFileAsync`.
  */
 export function writeProjectFile(
@@ -70,7 +72,7 @@ export async function writeProjectFileAsync(
   return rel;
 }
 
-export type WriteMode = "replace" | "append";
+export type WriteMode = "replace" | "append" | "create";
 
 /**
  * Создать каталоги `dirParts` под корнем по одному: каждый после `mkdir` разрешается через
@@ -117,6 +119,7 @@ const openFlags = (mode: WriteMode): number =>
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
   (mode === "append" ? fsConstants.O_APPEND : 0) |
+  (mode === "create" ? fsConstants.O_EXCL : 0) |
   (NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
 
