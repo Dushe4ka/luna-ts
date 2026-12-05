@@ -19,6 +19,7 @@ import {
   McpConfigError,
   McpManager,
   openBrowser,
+  originHeaders,
   pyRepr,
   toAbsPath,
   tokenFile,
@@ -245,6 +246,35 @@ describe("LunaOAuthProvider", () => {
   });
 });
 
+describe("originHeaders", () => {
+  test("mcp.json headers stay on the server origin; an SDK header of the same name stays", async () => {
+    const seen: Headers[] = [];
+    const base = (async (_input: string | URL | Request, init?: RequestInit) => {
+      seen.push(new Headers(init?.headers));
+      return new Response("ok");
+    }) as typeof fetch;
+    const wrapped = originHeaders(base, "https://mcp.example", {
+      "X-Api-Key": "k",
+      Authorization: "Bearer mine",
+    });
+    const both = { "x-api-key": "k", authorization: "Bearer mine" };
+    await wrapped("https://mcp.example/mcp", { headers: both });
+    await wrapped("https://as.example/token", { headers: both });
+    await wrapped(new Request("https://as.example/token", { headers: both }));
+    await wrapped("https://as.example/token", {
+      headers: { "x-api-key": "k", authorization: "Basic sdk-client" },
+    });
+    expect(seen[0]?.get("x-api-key")).toBe("k");
+    expect(seen[0]?.get("authorization")).toBe("Bearer mine");
+    for (const h of [seen[1], seen[2]]) {
+      expect(h?.get("x-api-key")).toBeNull();
+      expect(h?.get("authorization")).toBeNull();
+    }
+    expect(seen[3]?.get("x-api-key")).toBeNull();
+    expect(seen[3]?.get("authorization")).toBe("Basic sdk-client");
+  });
+});
+
 describe("McpManager with OAuth", () => {
   test("first login via the browser, then tokens from the 0600 file without it", async () => {
     const as = startOAuthServer();
@@ -295,6 +325,40 @@ describe("McpManager with OAuth", () => {
       expect(as.grants).toEqual(["authorization_code", "refresh_token"]);
       expect(as.authorizeCount()).toBe(1);
       await third.close();
+    } finally {
+      await as.stop();
+    }
+  });
+
+  test("mcp.json headers never reach an authorization server on another origin", async () => {
+    const as = startOAuthServer({ separateAs: true });
+    const browser = fakeBrowser();
+    try {
+      expect(as.asOrigin).not.toBe(as.origin);
+      const mgr = manager(
+        {
+          srv: {
+            type: "http",
+            url: as.url,
+            oauth: true,
+            headers: { "X-Api-Key": "s3cr3t", "x-other": "two" },
+          },
+        },
+        { tokenDir: freshDir(), openBrowser: browser.open },
+      );
+      expect((await mgr.start()).map((t) => t.name)).toContain("srv_echo");
+      expect(browser.errors).toEqual([]);
+      expect(as.asHeaders.length).toBeGreaterThan(0);
+      for (const h of as.asHeaders) {
+        expect(h.get("x-api-key")).toBeNull();
+        expect(h.get("x-other")).toBeNull();
+      }
+      expect(as.mcpHeaders.length).toBeGreaterThan(0);
+      for (const h of as.mcpHeaders) {
+        expect(h.get("x-api-key")).toBe("s3cr3t");
+        expect(h.get("x-other")).toBe("two");
+      }
+      await mgr.close();
     } finally {
       await as.stop();
     }

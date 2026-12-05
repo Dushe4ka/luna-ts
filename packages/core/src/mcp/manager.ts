@@ -268,7 +268,9 @@ export class McpManager {
     }
     const url = new URL(String(spec.url));
     const headers = stringRecord(spec.headers);
-    const fetchImpl = this.opts.fetch ?? safeFetch();
+    // SDK подмешивает `requestInit.headers` и в запросы OAuth (PRM, AS, /register, /token):
+    // ключи из mcp.json уходят только на origin самого сервера
+    const fetchImpl = originHeaders(this.opts.fetch ?? safeFetch(), url.origin, headers ?? {});
     const requestInit: RequestInit = headers ? { headers } : {};
     if (kind === "http") {
       return new StreamableHTTPClientTransport(url, {
@@ -350,6 +352,38 @@ export class McpManager {
     if (!parts.length) parts.push({ type: "text", text: "(no output)" });
     return { content: parts, isError, detail: label };
   }
+}
+
+/**
+ * `fetch`, который на любой origin, кроме `origin`, не отправляет заголовки `secret` (имя без
+ * учёта регистра, с тем же значением): заголовки mcp.json не уходят на authorization server
+ * другого origin. Свой заголовок SDK с тем же именем (например, `Authorization` клиента у
+ * `/token`) остаётся.
+ */
+export function originHeaders(
+  base: typeof fetch,
+  origin: string,
+  secret: Readonly<Record<string, string>>,
+): typeof fetch {
+  const pairs = Object.entries(secret);
+  if (!pairs.length) return base;
+  const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const target = input instanceof Request ? input.url : String(input);
+    let same = false;
+    try {
+      same = new URL(target).origin === origin;
+    } catch {
+      // не разобрать — как чужой origin
+    }
+    if (same) return base(input, init);
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    for (const [key, value] of new Headers(init?.headers)) headers.set(key, value);
+    for (const [name, value] of pairs) {
+      if (headers.get(name) === new Headers({ [name]: value }).get(name)) headers.delete(name);
+    }
+    return base(input, { ...init, headers });
+  };
+  return Object.assign(wrapped, { preconnect: base.preconnect }) as typeof fetch;
 }
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);

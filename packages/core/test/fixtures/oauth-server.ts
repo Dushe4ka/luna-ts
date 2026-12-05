@@ -23,12 +23,19 @@ export interface OAuthFixture {
   authorizeCount(): number;
   /** Отозвать все access-токены (refresh-токены остаются). */
   revokeAccess(): void;
+  /** Origin authorization server (`separateAs` — второй порт). */
+  asOrigin: string;
+  /** Заголовки запросов к MCP-серверу (`origin`) и к отдельному AS (`asOrigin`). */
+  mcpHeaders: Headers[];
+  asHeaders: Headers[];
   stop(): Promise<void>;
 }
 
 export interface OAuthFixtureOptions {
   /** `/authorize` отказывает: `error=access_denied`. */
   deny?: boolean;
+  /** Authorization server — на втором порту (другой origin). */
+  separateAs?: boolean;
 }
 
 const b64url = (data: Buffer) => data.toString("base64url");
@@ -54,105 +61,115 @@ export function startOAuthServer(opts: OAuthFixtureOptions = {}): OAuthFixture {
     };
   };
 
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    idleTimeout: 0,
-    async fetch(req): Promise<Response> {
-      const url = new URL(req.url);
-      const path = url.pathname;
-      if (path === "/mcp") {
-        const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
-        if (!access.has(bearer)) {
-          return new Response("unauthorised", {
-            status: 401,
-            headers: {
-              "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
-            },
-          });
-        }
-        if (req.method === "GET") return new Response(null, { status: 405 });
-        if (req.method === "DELETE") return new Response(null, { status: 200 });
-        const msg = (await req.json()) as Json;
-        const out = await handleRpc(msg, { noInitialize: false });
-        if (msg.id === undefined || msg.method === undefined) {
-          return new Response(null, { status: 202 });
-        }
-        return Response.json(out);
-      }
-      if (path.startsWith("/.well-known/oauth-protected-resource")) {
-        return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
-      }
-      if (path.startsWith("/.well-known/oauth-authorization-server")) {
-        return Response.json({
-          issuer: origin,
-          authorization_endpoint: `${origin}/authorize`,
-          token_endpoint: `${origin}/token`,
-          registration_endpoint: `${origin}/register`,
-          response_types_supported: ["code"],
-          grant_types_supported: ["authorization_code", "refresh_token"],
-          code_challenge_methods_supported: ["S256"],
-          token_endpoint_auth_methods_supported: ["none"],
+  const mcpHeaders: Headers[] = [];
+  const asHeaders: Headers[] = [];
+  const handle = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    if (path === "/mcp") {
+      const bearer = req.headers.get("authorization")?.replace(/^Bearer\s+/iu, "") ?? "";
+      if (!access.has(bearer)) {
+        return new Response("unauthorised", {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+          },
         });
       }
-      if (path === "/register" && req.method === "POST") {
-        const body = (await req.json()) as Json;
-        registrations.push(body);
-        return Response.json(
-          {
-            ...body,
-            client_id: `client-${registrations.length}`,
-            token_endpoint_auth_method: "none",
-          },
-          { status: 201 },
-        );
+      if (req.method === "GET") return new Response(null, { status: 405 });
+      if (req.method === "DELETE") return new Response(null, { status: 200 });
+      const msg = (await req.json()) as Json;
+      const out = await handleRpc(msg, { noInitialize: false });
+      if (msg.id === undefined || msg.method === undefined) {
+        return new Response(null, { status: 202 });
       }
-      if (path === "/authorize") {
-        authorizations++;
-        const redirect = new URL(url.searchParams.get("redirect_uri") ?? "");
-        const state = url.searchParams.get("state");
-        if (opts.deny) {
-          redirect.searchParams.set("error", "access_denied");
-          redirect.searchParams.set("error_description", "the user said no");
-        } else {
-          const code = randomUUID();
-          codes.set(code, {
-            challenge: url.searchParams.get("code_challenge") ?? "",
-            redirectUri: redirect.href,
-          });
-          redirect.searchParams.set("code", code);
-        }
-        if (state !== null) redirect.searchParams.set("state", state);
-        return new Response(null, { status: 302, headers: { Location: redirect.href } });
+      return Response.json(out);
+    }
+    if (path.startsWith("/.well-known/oauth-protected-resource")) {
+      return Response.json({ resource: `${origin}/mcp`, authorization_servers: [asOrigin] });
+    }
+    if (path.startsWith("/.well-known/oauth-authorization-server")) {
+      return Response.json({
+        issuer: asOrigin,
+        authorization_endpoint: `${asOrigin}/authorize`,
+        token_endpoint: `${asOrigin}/token`,
+        registration_endpoint: `${asOrigin}/register`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+    }
+    if (path === "/register" && req.method === "POST") {
+      const body = (await req.json()) as Json;
+      registrations.push(body);
+      return Response.json(
+        {
+          ...body,
+          client_id: `client-${registrations.length}`,
+          token_endpoint_auth_method: "none",
+        },
+        { status: 201 },
+      );
+    }
+    if (path === "/authorize") {
+      authorizations++;
+      const redirect = new URL(url.searchParams.get("redirect_uri") ?? "");
+      const state = url.searchParams.get("state");
+      if (opts.deny) {
+        redirect.searchParams.set("error", "access_denied");
+        redirect.searchParams.set("error_description", "the user said no");
+      } else {
+        const code = randomUUID();
+        codes.set(code, {
+          challenge: url.searchParams.get("code_challenge") ?? "",
+          redirectUri: redirect.href,
+        });
+        redirect.searchParams.set("code", code);
       }
-      if (path === "/token" && req.method === "POST") {
-        const form = new URLSearchParams(await req.text());
-        const grant = form.get("grant_type") ?? "";
-        if (grant === "authorization_code") {
-          const entry = codes.get(form.get("code") ?? "");
-          const verifier = form.get("code_verifier") ?? "";
-          const challenge = b64url(createHash("sha256").update(verifier).digest());
-          if (!entry || entry.challenge !== challenge) {
-            return Response.json({ error: "invalid_grant" }, { status: 400 });
-          }
-          codes.delete(form.get("code") ?? "");
-          grants.push(grant);
-          return Response.json(issue());
+      if (state !== null) redirect.searchParams.set("state", state);
+      return new Response(null, { status: 302, headers: { Location: redirect.href } });
+    }
+    if (path === "/token" && req.method === "POST") {
+      const form = new URLSearchParams(await req.text());
+      const grant = form.get("grant_type") ?? "";
+      if (grant === "authorization_code") {
+        const entry = codes.get(form.get("code") ?? "");
+        const verifier = form.get("code_verifier") ?? "";
+        const challenge = b64url(createHash("sha256").update(verifier).digest());
+        if (!entry || entry.challenge !== challenge) {
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
         }
-        if (grant === "refresh_token") {
-          const token = form.get("refresh_token") ?? "";
-          if (!refresh.delete(token)) {
-            return Response.json({ error: "invalid_grant" }, { status: 400 });
-          }
-          grants.push(grant);
-          return Response.json(issue());
-        }
-        return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+        codes.delete(form.get("code") ?? "");
+        grants.push(grant);
+        return Response.json(issue());
       }
-      return new Response("not found", { status: 404 });
-    },
-  });
-  const origin: string = `http://127.0.0.1:${server.port}`;
+      if (grant === "refresh_token") {
+        const token = form.get("refresh_token") ?? "";
+        if (!refresh.delete(token)) {
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        grants.push(grant);
+        return Response.json(issue());
+      }
+      return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const serve = (log: Headers[]) =>
+    Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(req) {
+        log.push(req.headers);
+        return handle(req);
+      },
+    });
+  const server = serve(mcpHeaders);
+  const asServer = opts.separateAs ? serve(asHeaders) : undefined;
+  const origin = `http://127.0.0.1:${server.port}`;
+  const asOrigin = asServer ? `http://127.0.0.1:${asServer.port}` : origin;
   return {
     url: `${origin}/mcp`,
     origin,
@@ -160,8 +177,12 @@ export function startOAuthServer(opts: OAuthFixtureOptions = {}): OAuthFixture {
     grants,
     authorizeCount: () => authorizations,
     revokeAccess: () => access.clear(),
+    asOrigin,
+    mcpHeaders,
+    asHeaders,
     async stop() {
       await server.stop(true);
+      await asServer?.stop(true);
     },
   };
 }
