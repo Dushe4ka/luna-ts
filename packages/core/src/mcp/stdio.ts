@@ -15,22 +15,31 @@ import { type PipedProcess, spawnPiped } from "../platform/process.ts";
 
 const IS_WIN = process.platform === "win32";
 
-/** Переменные родителя, которые получает stdio-сервер (остальное — только из `spec.env`). */
+/**
+ * Переменные родителя, которые получает stdio-сервер (остальное — только из `spec.env`):
+ * списки SDK 2.4.0 `DEFAULT_INHERITED_ENV_VARS` дословно.
+ */
 export const SAFE_ENV_VARS: readonly string[] = Object.freeze(
   IS_WIN
     ? [
         "APPDATA",
+        "COMSPEC",
         "HOMEDRIVE",
         "HOMEPATH",
         "LOCALAPPDATA",
         "PATH",
+        "PATHEXT",
         "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
         "SYSTEMDRIVE",
         "SYSTEMROOT",
         "TEMP",
         "USERNAME",
         "USERPROFILE",
-        "PROGRAMFILES",
+        "WINDIR",
       ]
     : ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"],
 );

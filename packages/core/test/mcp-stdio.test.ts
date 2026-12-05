@@ -23,22 +23,28 @@ function transport(
 }
 
 describe("stdioEnv", () => {
-  test("the safe list is the brief's, per OS", () => {
+  test("the safe list is the SDK DEFAULT_INHERITED_ENV_VARS, per OS", () => {
     expect([...SAFE_ENV_VARS]).toEqual(
       IS_WIN
         ? [
             "APPDATA",
+            "COMSPEC",
             "HOMEDRIVE",
             "HOMEPATH",
             "LOCALAPPDATA",
             "PATH",
+            "PATHEXT",
             "PROCESSOR_ARCHITECTURE",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PROGRAMW6432",
             "SYSTEMDRIVE",
             "SYSTEMROOT",
             "TEMP",
             "USERNAME",
             "USERPROFILE",
-            "PROGRAMFILES",
+            "WINDIR",
           ]
         : ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"],
     );
