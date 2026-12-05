@@ -525,6 +525,18 @@ describe("ported from test_commands.py (commands on the core)", () => {
     );
   });
 
+  test("/usage rounds an exact tie like Python (half to even)", async () => {
+    const env = await makeEnv();
+    env.session.append("turn_started", { turn_id: "t1" });
+    env.session.append("user", { message: userMessage("q") });
+    env.session.append("assistant", {
+      message: assistantMessage([{ type: "text", text: "a" }]),
+      usage: usage(3, 4),
+    });
+    env.session.append("turn_done", { turn_id: "t1", usage: usage(3, 4), cost: 0.03125 });
+    expect((await run(env, "/usage")).text).toEndWith("cost: $0.0312");
+  });
+
   test("test_a_crashing_handler_becomes_an_error_notice", async () => {
     const env = await makeEnv();
     env.forkError = new Error("division by zero");

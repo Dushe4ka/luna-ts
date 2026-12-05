@@ -19,6 +19,7 @@ import { describeShell } from "./platform/process.ts";
 import {
   comparePy,
   localIsoDate,
+  pyFixed,
   pyLen,
   pyLower,
   pySlice,
@@ -268,7 +269,7 @@ export function expandMentions(
       if ("error" in image) {
         extra += `\n(@${rel}: cannot be read: ${image.error})`;
       } else if (image.data === undefined) {
-        extra += `\n(@${rel}: image too large, ${(image.size / 1_048_576).toFixed(1)} MB)`;
+        extra += `\n(@${rel}: image too large, ${pyFixed(image.size / 1_048_576, 1)} MB)`;
       } else {
         images.push({ type: "image", media_type: media, data: image.data.toString("base64") });
         extra += `\n<image: ${rel}>`;

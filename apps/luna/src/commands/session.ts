@@ -8,6 +8,7 @@ import {
   comparePy,
   LunaError,
   ProviderError,
+  pyFixed,
   pyRepr,
   pySlice,
   readableError,
@@ -50,7 +51,7 @@ register("/usage", "show token usage and cost this session", "read", (env) => {
       `cached: ${usage.cache_read}  total: ${total}`,
   ];
   const cost = env.session.cost();
-  if (cost) lines.push(`cost: $${cost.toFixed(4)}`);
+  if (cost) lines.push(`cost: $${pyFixed(cost, 4)}`);
   return commandResult({ text: lines.join("\n") });
 });
 

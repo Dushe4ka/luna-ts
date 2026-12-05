@@ -15,6 +15,7 @@ import {
   ProjectIndex,
   type Provider,
   pricingCacheDay,
+  pyFixed,
   RateGate,
   rejectAll,
   Session,
@@ -751,7 +752,7 @@ function askLine(question: string, signal?: AbortSignal): Promise<string> {
   });
 }
 
-const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+const compact = (n: number) => (n >= 1000 ? `${pyFixed(n / 1000, 1)}k` : String(n));
 
 /** Сумма стоимостей ходов; `null` — ни один ход не знал цены. */
 const addCost = (sum: number | null, cost: number | null): number | null =>
@@ -769,7 +770,7 @@ function usageLine(
   config: LunaConfig,
   env: CliDeps["env"],
 ): string {
-  let money = spent === null ? "" : ` · $${spent.toFixed(4)}`;
+  let money = spent === null ? "" : ` · $${pyFixed(spent, 4)}`;
   if (spent !== null) {
     const cache = loadPricingCache(userConfigDir(env));
     const info = lookup(model, config.pricing, cache, config.provider);
