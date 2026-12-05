@@ -69,7 +69,10 @@ export const approveAll: Approver = async () => ({ type: "approve" });
 export interface AgentOptions {
   provider: Provider;
   model: string;
-  /** Системный промпт; функция вызывается на каждый запрос модели (Python `system(session)`). */
+  /**
+   * Системный промпт; функция вызывается один раз за ход (Python `system(session)` — на
+   * каждый запрос) и для отдельных запросов вне хода.
+   */
   system: string | ((session: Session) => string);
   tools: Tool[];
   workspace: Workspace;
@@ -434,6 +437,9 @@ export class Agent implements CompactionHost {
       yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
     }
     session.append("user", { message: user });
+    // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
+    // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения
+    const system = this.systemPrompt(session);
 
     let total = emptyUsage();
     let steps = 0;
@@ -447,15 +453,23 @@ export class Agent implements CompactionHost {
       for (const queued of session.drainQueue()) {
         session.append("user", { message: userMessage(queued) });
       }
+      // контекст шага собирается один раз: его оценивает компакция и он же уходит модели
+      let request = this.request(session, { model, signal, system });
       if (this.opts.compactor !== undefined) {
-        yield* this.opts.compactor.maybeCompact(this, session, {
+        let compacted = false;
+        for await (const event of this.opts.compactor.maybeCompact(this, session, {
           window: modelInfo.contextWindow,
           signal,
-        });
+          request,
+        })) {
+          if (event.event === "compacted") compacted = true;
+          yield event;
+        }
         if (signal.aborted) {
           yield this.cancelled(session, turnId, st);
           return;
         }
+        if (compacted) request = { ...request, messages: session.messages() };
       }
       if (steps >= this.maxSteps) {
         yield {
@@ -477,7 +491,7 @@ export class Agent implements CompactionHost {
       const acc = new StreamAccumulator(provider.name);
       st.acc = acc;
       try {
-        for await (const event of provider.stream(this.request(session, { model, signal }))) {
+        for await (const event of provider.stream(request)) {
           acc.feed(event);
           if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
           else if (event.type === "thinking_delta" && event.text)
@@ -548,12 +562,12 @@ export class Agent implements CompactionHost {
   /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
   request(
     session: Session,
-    opts: { model?: string; messages?: Message[]; signal?: AbortSignal } = {},
+    opts: { model?: string; messages?: Message[]; signal?: AbortSignal; system?: string } = {},
   ): ModelRequest {
     const { maxTokens, temperature, reasoning } = this.opts;
     return {
       model: opts.model || this.opts.model,
-      system: this.systemPrompt(session),
+      system: opts.system ?? this.systemPrompt(session),
       messages: opts.messages ?? session.messages(),
       tools: [...this.tools.values()].map((t) => t.spec),
       maxTokens,
