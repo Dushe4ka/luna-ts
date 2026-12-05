@@ -624,6 +624,15 @@ describe("ported from test_commands.py (commands on the core)", () => {
     expect(spaced.effects).toEqual({ path: "my notes.md" });
   });
 
+  test("/export to an absolute path outside the project is refused, nothing written", async () => {
+    const env = await makeEnv();
+    const target = join(tmp, "outside.md");
+    const res = await run(env, `/export "${target}"`);
+    expect(first(res).level).toBe("error");
+    expect(first(res).text.startsWith("/export failed: outside the project")).toBe(true);
+    expect(existsSync(target)).toBe(false);
+  });
+
   test("/export refuses to write into .git", async () => {
     const env = await makeEnv();
     mkdirSync(join(project, ".git"));
