@@ -1,12 +1,14 @@
 import {
   closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -14,19 +16,26 @@ import { dirname, resolve } from "node:path";
 export interface FileLockOptions {
   /** Сколько ждать чужой lock, мс (по умолчанию 10 000). */
   timeoutMs?: number;
-  /** Lock старше этого (по mtime) считается брошенным, мс (по умолчанию 30 000). */
+  /**
+   * Lock старше этого считается брошенным, мс (по умолчанию 30 000). Возраст считается по
+   * времени создания, записанному в самом файле (у lock'а старого формата — по mtime).
+   */
   staleMs?: number;
   /** Ошибка по истечении `timeoutMs`. */
   onTimeout?: (lockPath: string) => Error;
 }
 
-/** Сколько пустой lock считается «ещё пишется», прежде чем его заберут. */
+/** Сколько пустой или чужого формата lock считается «ещё пишется», прежде чем его заберут. */
 const FOREIGN_GRACE_MS = 300;
+/** Маркер перехвата держится микросекунды; старше этого — его владелец завис или упал. */
+const BREAK_STALE_MS = 5_000;
 const POLL_MS = 25;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_STALE_MS = 30_000;
 
 const sleepSync = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+const errCode = (err: unknown) => (err as NodeJS.ErrnoException).code;
 
 /** Жив ли процесс-владелец; при неопределённости считаем живым. */
 function pidAlive(pid: number): boolean {
@@ -34,7 +43,7 @@ function pidAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+    return errCode(err) !== "ESRCH";
   }
 }
 
@@ -46,75 +55,156 @@ function readLock(lockPath: string): string | null {
   }
 }
 
+const uniqueSuffix = () => `${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
+
+/** Содержимое lock-файла: pid владельца, его токен и время создания (мс эпохи). */
+function newContent(): string {
+  return `${process.pid}\n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}\n${Date.now()}`;
+}
+
 /**
- * Забирает брошенный lock: переименование в уникальное имя выигрывает ровно один процесс,
- * затем файл удаляется. Если под именем оказался уже чужой (свежий) lock — возвращаем его.
+ * Атомарно создаёт `path` сразу с содержимым: временный файл рядом + `link` (не заменяет
+ * существующий). Чужой процесс никогда не видит пустой lock. `false` — файл уже есть. Где
+ * жёстких ссылок нет (FAT, некоторые сетевые ФС) — `open("wx")` и запись.
  */
-function takeOver(lockPath: string, observed: string): void {
-  const grave = `${lockPath}.stale.${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
+function createExclusive(path: string, content: string): boolean {
+  const tmp = `${path}.${uniqueSuffix()}.tmp`;
   try {
-    renameSync(lockPath, grave);
-  } catch {
-    return; // другой процесс успел раньше
-  }
-  if (readLock(grave) !== observed && !existsSync(lockPath)) {
+    writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
     try {
-      renameSync(grave, lockPath);
-      return;
-    } catch {
-      // уже занят — просто удаляем
+      linkSync(tmp, path);
+      return true;
+    } catch (err) {
+      if (errCode(err) === "EEXIST") return false;
     }
+  } catch (err) {
+    if (errCode(err) === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(tmp, { force: true });
   }
-  rmSync(grave, { force: true });
-}
-
-function newToken(): string {
-  return `${process.pid}\n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
-}
-
-/**
- * Одна попытка захвата: `"acquired"` — lock наш; `"retry"` — брошенный lock забран, можно
- * сразу пробовать снова; `"busy"` — lock держит живой владелец.
- */
-function attempt(lockPath: string, token: string, stale: number): "acquired" | "retry" | "busy" {
-  // Каталог lock'а мог исчезнуть, пока мы ждали (gc удаляет журнал целиком).
-  mkdirSync(dirname(lockPath), { recursive: true });
   try {
-    const fd = openSync(lockPath, "wx", 0o600);
+    const fd = openSync(path, "wx", 0o600);
     try {
-      writeSync(fd, token);
+      writeSync(fd, content);
     } finally {
       closeSync(fd);
     }
-    return "acquired";
+    return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const content = readLock(lockPath);
-    if (content !== null) {
-      const [first = "", owner = ""] = content.split("\n");
-      const pid = Number.parseInt(first, 10);
-      let age = 0;
-      try {
-        age = Date.now() - statSync(lockPath).mtimeMs;
-      } catch {
-        // lock уже сняли
-      }
-      const old = age > stale;
-      const dead = Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
-      // Пустой или чужого формата lock (например, оставленный flock-версией на Python) —
-      // брошенный. Короткая отсрочка: наш же lock между открытием и записью токена пуст.
-      const foreign = !(Number.isInteger(pid) && pid > 0 && owner) && age > FOREIGN_GRACE_MS;
-      if (old || dead || foreign) {
-        takeOver(lockPath, content);
-        return "retry";
-      }
-    }
-    return "busy";
+    if (errCode(err) === "EEXIST") return false;
+    throw err;
   }
 }
 
+/**
+ * Удаляет `path`, только если в нём всё ещё `observed`: переименование в уникальное имя,
+ * сверка и, если под именем оказался чужой (новый) lock, возврат его на место без замены.
+ */
+function removeIfUnchanged(path: string, observed: string): void {
+  const grave = `${path}.stale.${uniqueSuffix()}`;
+  try {
+    renameSync(path, grave);
+  } catch {
+    return; // файл уже снят или переименован другим процессом
+  }
+  try {
+    if (readLock(grave) !== observed) {
+      try {
+        linkSync(grave, path);
+      } catch (err) {
+        if (errCode(err) !== "EEXIST" && !existsSync(path)) {
+          try {
+            renameSync(grave, path);
+          } catch {
+            // уже занят — новый владелец есть
+          }
+        }
+      }
+    }
+  } finally {
+    rmSync(grave, { force: true });
+  }
+}
+
+interface LockInfo {
+  pid: number;
+  /** pid и токен на месте; иначе lock пустой или чужого формата. */
+  wellFormed: boolean;
+  ageMs: number;
+}
+
+function inspect(path: string, content: string): LockInfo {
+  const [first = "", owner = "", created = ""] = content.split("\n");
+  const pid = Number.parseInt(first, 10);
+  const createdMs = Number(created);
+  let ageMs = 0;
+  if (created !== "" && Number.isFinite(createdMs)) {
+    ageMs = Date.now() - createdMs;
+  } else {
+    try {
+      ageMs = Date.now() - statSync(path).mtimeMs;
+    } catch {
+      // lock уже сняли
+    }
+  }
+  return { pid, wellFormed: Number.isInteger(pid) && pid > 0 && owner !== "", ageMs };
+}
+
+const isDead = (pid: number) =>
+  Number.isInteger(pid) && pid > 0 && pid !== process.pid && !pidAlive(pid);
+
+/**
+ * Забирает брошенный lock. Удаляет его только держатель маркера `<lock>.break` (создаётся
+ * атомарно, как сам lock) и только если в lock'е всё ещё то, что видели: два процесса,
+ * увидевшие один брошенный lock, не снимут lock, который тем временем занял третий.
+ * `true` — брошенный lock снят; `false` — его перехватывает другой процесс.
+ */
+function takeOver(lockPath: string, observed: string): boolean {
+  const breakPath = `${lockPath}.break`;
+  const mine = newContent();
+  if (!createExclusive(breakPath, mine)) {
+    const held = readLock(breakPath);
+    if (held !== null) {
+      const info = inspect(breakPath, held);
+      const abandoned = isDead(info.pid) || info.ageMs > BREAK_STALE_MS;
+      if (abandoned || (!info.wellFormed && info.ageMs > FOREIGN_GRACE_MS)) {
+        removeIfUnchanged(breakPath, held);
+      }
+    }
+    return false;
+  }
+  try {
+    if (readLock(lockPath) !== observed) return true; // уже сняли — пробуем захватить снова
+    removeIfUnchanged(lockPath, observed);
+    return true;
+  } finally {
+    removeIfUnchanged(breakPath, mine);
+  }
+}
+
+/**
+ * Одна попытка захвата: `"acquired"` — lock наш; `"retry"` — брошенный lock снят, можно
+ * сразу пробовать снова; `"busy"` — lock держит живой владелец (или его сейчас перехватывает
+ * другой процесс).
+ */
+function attempt(lockPath: string, content: string, stale: number): "acquired" | "retry" | "busy" {
+  // Каталог lock'а мог исчезнуть, пока мы ждали (gc удаляет журнал целиком).
+  mkdirSync(dirname(lockPath), { recursive: true });
+  if (createExclusive(lockPath, content)) return "acquired";
+  const held = readLock(lockPath);
+  if (held === null) return "retry"; // сняли между попытками
+  const info = inspect(lockPath, held);
+  const old = info.ageMs > stale;
+  // Пустой или чужого формата lock (например, оставленный flock-версией на Python) —
+  // брошенный, после короткой отсрочки на случай записи без жёстких ссылок.
+  const foreign = !info.wellFormed && info.ageMs > FOREIGN_GRACE_MS;
+  if (old || isDead(info.pid) || foreign) return takeOver(lockPath, held) ? "retry" : "busy";
+  return "busy";
+}
+
 function release(lockPath: string, token: string): void {
-  if (readLock(lockPath) === token) rmSync(lockPath, { force: true });
+  removeIfUnchanged(lockPath, token);
 }
 
 function timeoutError(lockPath: string, opts: FileLockOptions): Error {
@@ -122,9 +212,10 @@ function timeoutError(lockPath: string, opts: FileLockOptions): Error {
 }
 
 /**
- * Межпроцессная блокировка на файле-маркере (в Bun нет flock). В файле — pid и токен
- * владельца: чужой lock забирается, только если владелец мёртв или lock старше `staleMs`;
- * снимается lock только со своим токеном. Ожидание блокирует поток (`Atomics.wait`).
+ * Межпроцессная блокировка на файле-маркере (в Bun нет flock). Файл создаётся атомарно
+ * (`link` готового временного файла), в нём — pid, токен владельца и время создания: чужой
+ * lock забирается, только если владелец мёртв или lock старше `staleMs`, и только одним
+ * процессом (маркер `<lock>.break`); снимается lock только со своим токеном. Ожидание блокирует поток (`Atomics.wait`).
  *
  * Не реентерабелен. Не смешивайте с `withFileLockAsync` на одном пути в одном процессе:
  * синхронное ожидание блокирует event loop, async-держатель не может отпустить lock, и оба
@@ -133,7 +224,7 @@ function timeoutError(lockPath: string, opts: FileLockOptions): Error {
 export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOptions = {}): T {
   const stale = opts.staleMs ?? DEFAULT_STALE_MS;
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const token = newToken();
+  const token = newContent();
   for (;;) {
     const state = attempt(lockPath, token, stale);
     if (state === "acquired") break;
@@ -177,7 +268,7 @@ export async function withFileLockAsync<T>(
   try {
     const stale = opts.staleMs ?? DEFAULT_STALE_MS;
     const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    const token = newToken();
+    const token = newContent();
     for (;;) {
       const state = attempt(lockPath, token, stale);
       if (state === "acquired") break;
@@ -208,7 +299,7 @@ export function tryFileLock(
   opts: { staleMs?: number } = {},
 ): (() => void) | null {
   const stale = opts.staleMs ?? DEFAULT_STALE_MS;
-  const token = newToken();
+  const token = newContent();
   for (let round = 0; round < TRY_ROUNDS; round++) {
     const state = attempt(lockPath, token, stale);
     if (state === "busy") return null;
