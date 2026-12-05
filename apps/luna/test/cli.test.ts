@@ -322,6 +322,62 @@ describe("luna CLI", () => {
     expect(text).toContain("$");
   });
 
+  describe("prices from the OpenRouter cache", () => {
+    const usageTurn = () =>
+      new FakeProvider([
+        [
+          { type: "text_delta", text: "ok" },
+          { type: "usage", usage: { ...emptyUsage(), input: 1000, output: 100 } },
+          { type: "stop", reason: "end" },
+        ],
+      ]);
+    const writeCache = (daysOld: number) => {
+      const fetchedAt = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000).toISOString();
+      mkdirSync(join(dir, "cfg", "luna"), { recursive: true });
+      writeFileSync(
+        join(dir, "cfg", "luna", "models-cache.json"),
+        JSON.stringify({
+          version: 1,
+          fetched_at: fetchedAt,
+          models: { "anthropic/claude-sonnet-4": { input: 30, output: 150 } },
+        }),
+      );
+      return fetchedAt.slice(0, 10);
+    };
+
+    test("a fresh cache wins over models.toml, no mark", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn;
+      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+      expect(text).not.toContain("outdated");
+    });
+
+    test("a cache older than a month marks the cost as possibly outdated", async () => {
+      const day = writeCache(40);
+      deps.makeProvider = usageTurn;
+      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      expect(stderr.join("")).toContain(
+        `· claude-sonnet-4 · 1.0k in / 100 out · $0.0450 (prices from ${day} may be outdated: ` +
+          "run luna models update)\n",
+      );
+    });
+
+    test("[model.pricing] wins over the cache and is never marked", async () => {
+      writeCache(40);
+      writeFileSync(
+        join(dir, "cfg", "luna", "config.toml"),
+        '[model.pricing."claude-sonnet-4"]\ninput = 1.0\noutput = 2.0\n',
+      );
+      deps.makeProvider = usageTurn;
+      expect(await main(["run", "--model", "claude-sonnet-4", "x"], deps)).toBe(0);
+      const text = stderr.join("");
+      expect(text).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0012\n");
+      expect(text).not.toContain("outdated");
+    });
+  });
+
   test("no usage line with --json", async () => {
     expect(await main(["run", "--json", "x"], deps)).toBe(0);
     expect(stderr.join("")).not.toContain(" in / ");

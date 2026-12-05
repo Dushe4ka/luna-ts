@@ -20,6 +20,7 @@ import type { CompactionHost, Compactor } from "./compaction.ts";
 import { ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
 import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
+import type { PricingCache } from "./models/pricing-cache.ts";
 import {
   type ApprovalDecision,
   decisionFromWire,
@@ -97,6 +98,8 @@ export interface AgentOptions {
   roles?: ModelRoles | undefined;
   /** Пользовательские записи каталога моделей (окно, цены, vision). */
   modelOverrides?: CatalogEntries | undefined;
+  /** Цены из кэша OpenRouter (`luna models update`): между overrides и `models.toml`. */
+  priceCache?: PricingCache | null | undefined;
   /** Сводка старой истории перед вызовом модели, когда контекст заполняется. */
   compactor?: Compactor | undefined;
 }
@@ -357,7 +360,7 @@ export class Agent implements CompactionHost {
         ...(modelOverrides === undefined ? {} : { overrides: modelOverrides }),
       }));
     }
-    const modelInfo = lookup(model, modelOverrides);
+    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null);
     const notice =
       images.length > 0 && role !== "vision" && !modelInfo.vision
         ? `${model} may not accept images; set a vision model in [roles] if it fails`
@@ -426,7 +429,7 @@ export class Agent implements CompactionHost {
       if (role)
         yield { event: "notice", level: "dim", text: `${role} model for this turn: ${model}` };
     }
-    const modelInfo = lookup(model, modelOverrides);
+    const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null);
     if (images.length > 0 && role !== "vision" && !modelInfo.vision) {
       yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
     }

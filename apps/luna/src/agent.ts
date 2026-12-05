@@ -16,6 +16,7 @@ import {
   Hooks,
   LocalSandbox,
   loadCommandHooks,
+  loadPricingCache,
   Policy,
   type Provider,
   Rules,
@@ -167,6 +168,7 @@ export async function buildAgent(
       maxCost: config.maxCost ?? undefined,
       compactor: new Compactor({ provider: summarize.provider, model: summarize.model }),
       modelOverrides: pricing,
+      priceCache: loadPricingCache(configDir),
       roles,
       ...(opts.approver ? { approver: opts.approver } : {}),
     });

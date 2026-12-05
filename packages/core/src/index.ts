@@ -6,6 +6,7 @@ export * from "./hooks.ts";
 export * from "./loop.ts";
 export * from "./memory.ts";
 export * from "./models/catalog.ts";
+export * from "./models/pricing-cache.ts";
 export * from "./platform/env.ts";
 export * from "./platform/filelock.ts";
 export * from "./platform/git.ts";

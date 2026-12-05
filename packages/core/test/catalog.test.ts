@@ -77,6 +77,7 @@ describe("catalog", () => {
       cacheWritePrice: 1.25,
       vision: false,
       reasoning: false,
+      priceSource: "catalog",
     };
     const usage = {
       input: 1_000_000,

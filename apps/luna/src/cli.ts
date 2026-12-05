@@ -6,7 +6,10 @@ import { LunaClient, ServerError } from "@luna/client";
 import {
   cost,
   EventLog,
+  type FetchLike,
   gcUndo,
+  isPricingCacheStale,
+  loadPricingCache,
   lookup,
   PinnedFiles,
   ProjectIndex,
@@ -17,6 +20,7 @@ import {
   toAbsPath,
   UndoDisabled,
   UndoJournal,
+  userConfigDir,
   userStateDir,
   Workspace,
 } from "@luna/core";
@@ -89,6 +93,8 @@ export interface CliDeps {
   liveServer?: (env: Record<string, string | undefined>) => ServerAddress | null;
   /** `git clone` для `luna skills add` (тесты); по умолчанию — `runArgv` ядра. */
   skillRunner?: SkillRunner;
+  /** `fetch` для `luna models update` (тесты); по умолчанию — глобальный. */
+  fetch?: FetchLike;
 }
 
 /** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
@@ -112,6 +118,7 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
        luna skills {list,add,remove} ...
+       luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
        luna --version`;
@@ -186,6 +193,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     config: async () => (await import("./cli/config.ts")).runConfig,
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
+    models: async () => (await import("./cli/models.ts")).runModels,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
       return runDoctor(argv, { env: deps.env, out: deps.out });
@@ -516,7 +524,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     deps.err("luna: connection to the Luna server dropped\n");
     return 1;
   }
-  if (!run.json) deps.err(usageLine(run.model, total, config));
+  if (!run.json) deps.err(usageLine(run.model, total, config, deps.env));
   // сигнал — всегда код сигнала, даже если ход успел закончиться сам
   if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
@@ -652,7 +660,7 @@ async function runInProcess(
       log.close();
     }
   }
-  if (!run.json) deps.err(usageLine(model, total, config));
+  if (!run.json) deps.err(usageLine(model, total, config, deps.env));
   if (cancelled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
 }
@@ -735,11 +743,24 @@ function askLine(question: string, signal?: AbortSignal): Promise<string> {
 
 const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
-function usageLine(model: string, total: Usage, config: LunaConfig): string {
-  const price = cost(total, lookup(model, config.pricing));
-  const money = price === null ? "" : ` · $${price.toFixed(4)}`;
+/**
+ * Строка итога хода: модель, токены, стоимость. Цены — `[model.pricing]` → кэш OpenRouter →
+ * `models.toml`; кэш старше месяца — пометка, что цены могли устареть.
+ */
+function usageLine(model: string, total: Usage, config: LunaConfig, env: CliDeps["env"]): string {
+  const cache = loadPricingCache(userConfigDir(env));
+  const info = lookup(model, config.pricing, cache);
+  const price = cost(total, info);
+  let money = price === null ? "" : ` · $${price.toFixed(4)}`;
+  if (price !== null && cache !== null && info.priceSource !== "override") {
+    if (isPricingCacheStale(cache)) money += staleMark(cache.fetchedAt);
+  }
   return `· ${model} · ${compact(total.input)} in / ${compact(total.output)} out${money}\n`;
 }
+
+/** Пометка устаревших цен: дата кэша и как его обновить. */
+const staleMark = (fetchedAt: string): string =>
+  ` (prices from ${fetchedAt.slice(0, 10)} may be outdated: run luna models update)`;
 
 export function render(event: TurnEvent, deps: CliDeps): void {
   switch (event.event) {
