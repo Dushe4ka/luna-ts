@@ -2,7 +2,7 @@
  * Участник гонки для filelock.test.ts: ждёт общего старта, один раз пробует `tryFileLock`,
  * пишет результат и, если lock достался, держит его до сигнала `done`.
  */
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryFileLock } from "../../src/platform/filelock.ts";
 
@@ -18,6 +18,8 @@ const waitFile = async (name: string) => {
 writeFileSync(join(dir, `ready-${id}`), "");
 await waitFile("go");
 const release = tryFileLock(lock, { staleMs: 600_000 });
-writeFileSync(join(dir, `result-${id}`), release ? "got" : "busy");
+// Атомарно: родитель видит `result-<id>` только с готовым содержимым, не пустым.
+writeFileSync(join(dir, `result-${id}.tmp`), release ? "got" : "busy");
+renameSync(join(dir, `result-${id}.tmp`), join(dir, `result-${id}`));
 await waitFile("done");
 release?.();
