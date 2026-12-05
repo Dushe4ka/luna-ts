@@ -314,6 +314,43 @@ describe("AgentManager", () => {
     await manager.shutdown();
   });
 
+  test("an approval answered just as the timeout fires is not cancelled", async () => {
+    const asking = agent(
+      new FakeProvider([
+        FakeProvider.call("execute", { command: "echo hi" }, "c1"),
+        FakeProvider.text("done"),
+      ]),
+    );
+    const session = newSession();
+    const manager = new AgentManager({ unattendedMs: 60_000 });
+    // таймер ловится, чтобы сработать ровно после решения, но до того, как ход его увидел
+    const fire: Array<() => void> = [];
+    const real = globalThis.setTimeout;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      if (ms === 60_000) {
+        fire.push(fn);
+        return real(() => {}, 0);
+      }
+      return real(fn, ms);
+    }) as typeof setTimeout);
+    try {
+      manager.start(asking, session, "go");
+      await until(() => manager.get(session.id)?.status === "waiting" && fire.length === 1);
+      session.decide("c1", { type: "approve" });
+      expect(manager.get(session.id)?.status).toBe("waiting"); // ход ещё не увидел решение
+      (fire[0] as () => void)();
+    } finally {
+      timers.mockRestore();
+    }
+    const info = await manager.wait(session.id);
+    expect(info.status).toBe("done");
+    expect(info.error).toBe("");
+    await manager.shutdown();
+  });
+
   test("the default unattended timeout is 30 minutes", () => {
     expect(UNATTENDED_APPROVAL_MS).toBe(30 * 60_000);
   });

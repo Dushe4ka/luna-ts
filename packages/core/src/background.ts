@@ -430,7 +430,11 @@ export class AgentManager {
     if (this.unattended.has(sessionId)) return;
     const timer = setTimeout(() => {
       this.unattended.delete(sessionId);
-      if (this.runs.get(sessionId) !== info || info.status !== "waiting") return;
+      if (this.runs.get(sessionId) !== info || info.finished !== null) return;
+      // решение могло прийти только что, а ход ещё не увидел его: статус ещё «waiting»,
+      // но ждущих подтверждений уже нет — такой ход не отменяется
+      const live = this.live.get(sessionId);
+      if (live === undefined || live.session.pendingApprovals().length === 0) return;
       if (this.hasListeners(sessionId)) return;
       const minutes = Math.max(1, Math.round(this.unattendedMs / 60_000));
       info.error =
