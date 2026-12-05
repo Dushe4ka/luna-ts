@@ -714,7 +714,8 @@ Fields: `usage` (dict, the turn's total, same shape as `usage_delta`),
 model that actually ran the turn, after role switches, came from:
 `"override"` for `[model.pricing]`, `"cache"` for the OpenRouter price
 cache, `"catalog"` for the built-in `models.toml`; absent when no price is
-known; TS server only — clients must tolerate its absence).
+known; TS server only — clients must tolerate its absence and ignore values
+they do not know).
 
 ```json
 {"event": "turn_done", "usage": {"input": 1, "output": 2, "cache_read": 0, "cache_write": 0, "reasoning": 0}, "cost": 0.01, "stop_reason": "end"}

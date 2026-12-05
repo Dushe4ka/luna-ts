@@ -58,9 +58,11 @@ export const TurnDone = wireEvent("turn_done", {
   stop_reason: z.string(),
   /**
    * Откуда цена модели, на которой шёл ход (после ролей): `[model.pricing]`, кэш OpenRouter
-   * или встроенный каталог. Нет — цена неизвестна (и у событий старых серверов).
+   * или встроенный каталог (`"override"` / `"cache"` / `"catalog"`; на проводе — строка:
+   * новые значения добавляются без поломки клиентов). Нет — цена неизвестна (и у событий
+   * старых серверов).
    */
-  price_source: z.enum(["override", "cache", "catalog"]).optional(),
+  price_source: z.string().optional(),
 });
 export const ErrorEvent = wireEvent("error", { message: z.string(), kind: z.string() });
 export const CancelledEvent = wireEvent("cancelled", {});

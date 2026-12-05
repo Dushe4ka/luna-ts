@@ -416,12 +416,7 @@
           "type": "string"
         },
         "price_source": {
-          "type": "string",
-          "enum": [
-            "override",
-            "cache",
-            "catalog"
-          ]
+          "type": "string"
         }
       },
       "required": [
