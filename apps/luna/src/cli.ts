@@ -13,6 +13,7 @@ import {
   type Provider,
   rejectAll,
   Session,
+  type SkillRunner,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
@@ -76,6 +77,18 @@ export interface CliDeps {
     env: Record<string, string | undefined>,
     onWarn: (text: string) => void,
   ) => Promise<ServerAddress>;
+  /**
+   * Скрытый ввод секрета для `luna config set-key` (тесты); по умолчанию — без эха из
+   * терминала или строка из stdin. Ctrl+C / EOF — отклонённый промис.
+   */
+  readSecret?: (prompt: string) => Promise<string>;
+  /**
+   * Работающий локальный сервер для `luna sessions` (тесты); по умолчанию — `server.json` с
+   * живым pid. Сервер не запускается.
+   */
+  liveServer?: (env: Record<string, string | undefined>) => ServerAddress | null;
+  /** `git clone` для `luna skills add` (тесты); по умолчанию — `runArgv` ядра. */
+  skillRunner?: SkillRunner;
 }
 
 /** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
@@ -95,6 +108,10 @@ const NOT_TRUSTED_MESSAGE =
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
+       luna init [--json] [--provider NAME] [--model ID] [--yes] [--no-server]
+       luna config {path,show,set,set-key,unset-key} ...
+       luna sessions [{list,rm,prune} ...]
+       luna skills {list,add,remove} ...
        luna serve [--port PORT] [--token TOKEN]
        luna --version`;
 
@@ -127,7 +144,9 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     const { runServe } = await import("./server/run.ts");
     return runServe(argv.slice(1), { env: deps.env, err: deps.err });
   }
-  if (argv[0] !== "run") {
+  const subcommand = SUBCOMMANDS[argv[0] ?? ""];
+  if (subcommand !== undefined) return runSubcommand(subcommand, argv.slice(1), deps);
+  if (argv[0] !== "run" && argv[0] !== "init") {
     deps.err(`${USAGE}\n`);
     return 2;
   }
@@ -140,11 +159,67 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 2;
   }
   const { values, positionals } = parsed;
+  if (argv[0] === "init") {
+    if (positionals.length > 0) {
+      deps.err(`${USAGE}\n`);
+      return 2;
+    }
+    // промпт — после проверки доверия: создать AGENTS.md или обновить существующий
+    const { initPrompt } = await import("./extensions/initgen.ts");
+    return runPrompt(deps, values, () => initPrompt(resolve(deps.cwd)));
+  }
   const prompt = positionals.join(" ").trim();
   if (!prompt) {
     deps.err(`${USAGE}\n`);
     return 2;
   }
+  return runPrompt(deps, values, () => prompt);
+}
+
+type Subcommand = (argv: string[], deps: CliDeps) => Promise<number>;
+
+/** Подкоманды с ленивым импортом: `luna --version` их не грузит. */
+const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
+  Object.create(null) as Record<string, () => Promise<Subcommand>>,
+  {
+    config: async () => (await import("./cli/config.ts")).runConfig,
+    sessions: async () => (await import("./cli/sessions.ts")).runSessions,
+    skills: async () => (await import("./cli/skills.ts")).runSkills,
+  },
+);
+
+/**
+ * Подкоманда `config` / `sessions` / `skills`; как Python `_main`: ошибка настроек —
+ * `luna: …` и выход 2, прерванный ввод — выход 130.
+ */
+async function runSubcommand(
+  load: () => Promise<Subcommand>,
+  argv: string[],
+  deps: CliDeps,
+): Promise<number> {
+  const run = await load();
+  try {
+    return await run(argv, deps);
+  } catch (err) {
+    if (err instanceof LunaConfigError) {
+      deps.err(`luna: ${err.message}\n`);
+      return 2;
+    }
+    const { SecretInterrupted } = await import("./cli/secret.ts");
+    if (err instanceof SecretInterrupted) {
+      deps.out("\n");
+      return 130;
+    }
+    throw err;
+  }
+}
+
+/** `luna run` / `luna init`: проверка доверия, настройки и ход с промптом `makePrompt()`. */
+async function runPrompt(
+  deps: CliDeps,
+  values: ReturnType<typeof parseCliArgs>["values"],
+  makePrompt: () => string,
+): Promise<number> {
   // До доверия проектные файлы (`.luna.toml`, `.luna/permissions.toml`, хуки, песочница)
   // не читаются.
   const dbPath = appDbPath(deps.env);
@@ -191,6 +266,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const workspace = new Workspace(deps.cwd);
   config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
+  const prompt = makePrompt();
   const run: RunSpec = {
     prompt,
     json: values.json,

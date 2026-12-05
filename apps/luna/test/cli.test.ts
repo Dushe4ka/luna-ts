@@ -27,6 +27,7 @@ import {
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
+import { existingAction, initPrompt } from "../src/extensions/initgen.ts";
 import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
 import { keyFingerprint } from "../src/server/auth.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
@@ -381,6 +382,56 @@ describe("luna CLI", () => {
       });
     }
   }
+});
+
+describe("luna init (PY test_initgen)", () => {
+  const lastUserText = (provider: FakeProvider): string => {
+    const messages = provider.requests[0]?.messages ?? [];
+    return JSON.stringify(messages.at(-1));
+  };
+
+  test("existing_action: create without AGENTS.md, update with it", () => {
+    expect(existingAction(dir)).toBe("create");
+    writeFileSync(join(dir, "AGENTS.md"), "# x\n");
+    expect(existingAction(dir)).toBe("update");
+  });
+
+  test("the init prompt mentions AGENTS.md and the build/test commands", () => {
+    const p = initPrompt(dir);
+    expect(p).toContain("AGENTS.md");
+    expect(p.toLowerCase()).toContain("build");
+  });
+
+  test("init runs one agent turn with the init prompt", async () => {
+    const provider = new FakeProvider([FakeProvider.text("wrote AGENTS.md")]);
+    deps.makeProvider = () => provider;
+    expect(await main(["init"], deps)).toBe(0);
+    expect(lastUserText(provider)).toContain("and create an AGENTS.md at its root");
+  });
+
+  test("init revises an existing AGENTS.md, also without the server", async () => {
+    writeFileSync(join(dir, "AGENTS.md"), "# old\n");
+    const provider = new FakeProvider([FakeProvider.text("ok")]);
+    deps.makeProvider = () => provider;
+    expect(await main(["init", "--no-server"], deps)).toBe(0);
+    expect(lastUserText(provider)).toContain("revise the existing an AGENTS.md");
+    expect(connects).toBe(0);
+  });
+
+  test("init takes no prompt", async () => {
+    expect(await main(["init", "write it"], deps)).toBe(2);
+    expect(stderr.join("")).toContain("usage:");
+    expect(connects).toBe(0);
+  });
+
+  test("init in an untrusted folder exits 1 without a turn", async () => {
+    const work = join(dir, "untrusted");
+    mkdirSync(work);
+    deps.cwd = work;
+    expect(await main(["init"], deps)).toBe(1);
+    expect(stderr.join("")).toBe(`${NO_TTY}\n`);
+    expect(connects).toBe(0);
+  });
 });
 
 const REFUSED = "Luna не запущена: папка не отмечена как доверенная.";
