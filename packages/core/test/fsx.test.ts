@@ -49,7 +49,9 @@ describe("fsx", () => {
   });
 
   test("the copy detector sees a method body too", () => {
-    expect(BODY.test("return rel === '' || !rel.startsWith(`..${sep}`);")).toBe(true);
+    // склейкой: шаблон `${…}` в обычной строке — предупреждение biome noTemplateCurlyInString
+    const body = "return rel === '' || !rel.startsWith(`..$" + "{sep}`);";
+    expect(BODY.test(body)).toBe(true);
   });
 
   test("isWithin / isDir / isFile live only in util/fsx.ts", () => {
