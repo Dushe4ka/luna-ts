@@ -57,7 +57,12 @@ function readLock(lockPath: string): string | null {
 
 const uniqueSuffix = () => `${process.pid}.${Math.random().toString(36).slice(2, 10)}`;
 
-/** Содержимое lock-файла: pid владельца, его токен и время создания (мс эпохи). */
+/**
+ * Содержимое lock-файла: pid владельца, его токен и время создания — стенные часы
+ * (`Date.now()`, мс эпохи), а не монотонные: время сравнивают разные процессы. Скачок часов
+ * вперёд может состарить живой lock раньше `staleMs`, назад — продлить брошенный (его тогда
+ * всё равно забирают по мёртвому pid).
+ */
 function newContent(): string {
   return `${process.pid}\n${Math.random().toString(36).slice(2)}${Date.now().toString(36)}\n${Date.now()}`;
 }
@@ -97,17 +102,22 @@ function createExclusive(path: string, content: string): boolean {
   }
 }
 
-/**
- * Удаляет `path`, только если в нём всё ещё `observed`: переименование в уникальное имя,
- * сверка и, если под именем оказался чужой (новый) lock, возврат его на место без замены.
- */
-function removeIfUnchanged(path: string, observed: string): void {
+type Moved = { grave: string } | { gone: true } | { error: NodeJS.ErrnoException };
+
+/** Переименовать `path` в уникальное имя рядом; `gone` — файла уже нет. */
+function moveAway(path: string): Moved {
   const grave = `${path}.stale.${uniqueSuffix()}`;
   try {
     renameSync(path, grave);
-  } catch {
-    return; // файл уже снят или переименован другим процессом
+    return { grave };
+  } catch (err) {
+    if (errCode(err) === "ENOENT") return { gone: true };
+    return { error: err as NodeJS.ErrnoException };
   }
+}
+
+/** Отодвинутый файл: если под именем оказался чужой (новый) lock — вернуть без замены. */
+function settle(path: string, grave: string, observed: string): void {
   try {
     if (readLock(grave) !== observed) {
       try {
@@ -125,6 +135,19 @@ function removeIfUnchanged(path: string, observed: string): void {
   } finally {
     rmSync(grave, { force: true });
   }
+}
+
+/**
+ * Удаляет `path`, только если в нём всё ещё `observed`: переименование в уникальное имя,
+ * сверка и, если под именем оказался чужой (новый) lock, возврат его на место без замены.
+ * `true` — `observed` под этим именем больше нет (снят или уже сменился); `false` —
+ * переименование не удалось (например, EPERM на Windows): lock на месте.
+ */
+function removeIfUnchanged(path: string, observed: string): boolean {
+  const moved = moveAway(path);
+  if ("error" in moved) return false;
+  if ("grave" in moved) settle(path, moved.grave, observed);
+  return true;
 }
 
 interface LockInfo {
@@ -158,7 +181,8 @@ const isDead = (pid: number) =>
  * Забирает брошенный lock. Удаляет его только держатель маркера `<lock>.break` (создаётся
  * атомарно, как сам lock) и только если в lock'е всё ещё то, что видели: два процесса,
  * увидевшие один брошенный lock, не снимут lock, который тем временем занял третий.
- * `true` — брошенный lock снят; `false` — его перехватывает другой процесс.
+ * `true` — брошенный lock снят (или уже сменился); `false` — его перехватывает другой
+ * процесс или снять его не удалось.
  */
 function takeOver(lockPath: string, observed: string): boolean {
   const breakPath = `${lockPath}.break`;
@@ -176,8 +200,7 @@ function takeOver(lockPath: string, observed: string): boolean {
   }
   try {
     if (readLock(lockPath) !== observed) return true; // уже сняли — пробуем захватить снова
-    removeIfUnchanged(lockPath, observed);
-    return true;
+    return removeIfUnchanged(lockPath, observed);
   } finally {
     removeIfUnchanged(breakPath, mine);
   }
@@ -203,8 +226,29 @@ function attempt(lockPath: string, content: string, stale: number): "acquired" |
   return "busy";
 }
 
+/** Ошибки переименования, которые на Windows бывают от чужого открытого дескриптора. */
+const TRANSIENT = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RELEASE_TRIES = 5;
+const RELEASE_PAUSE_MS = 10;
+
+/**
+ * Снять свой lock. Чужой (наш перехватили как устаревший) не трогается вовсе: даже краткое
+ * переименование оставило бы окно, в котором его займёт третий процесс. Временную ошибку
+ * переименования повторяем, затем — прямое удаление (его ошибка пробрасывается).
+ */
 function release(lockPath: string, token: string): void {
-  removeIfUnchanged(lockPath, token);
+  if (readLock(lockPath) !== token) return;
+  for (let tries = 1; ; tries++) {
+    const moved = moveAway(lockPath);
+    if ("gone" in moved) return;
+    if ("grave" in moved) {
+      settle(lockPath, moved.grave, token);
+      return;
+    }
+    if (!TRANSIENT.has(moved.error.code ?? "") || tries >= RELEASE_TRIES) break;
+    sleepSync(RELEASE_PAUSE_MS);
+  }
+  if (readLock(lockPath) === token) rmSync(lockPath, { force: true });
 }
 
 function timeoutError(lockPath: string, opts: FileLockOptions): Error {
@@ -225,11 +269,17 @@ export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOpt
   const stale = opts.staleMs ?? DEFAULT_STALE_MS;
   const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const token = newContent();
+  let retried = false;
   for (;;) {
     const state = attempt(lockPath, token, stale);
     if (state === "acquired") break;
-    if (state === "retry") continue;
     if (Date.now() > deadline) throw timeoutError(lockPath, opts);
+    // снятый брошенный lock — сразу ещё раз; повтор подряд — уже с паузой (без горячего цикла)
+    if (state === "retry" && !retried) {
+      retried = true;
+      continue;
+    }
+    retried = false;
     sleepSync(POLL_MS);
   }
   try {
@@ -269,11 +319,16 @@ export async function withFileLockAsync<T>(
     const stale = opts.staleMs ?? DEFAULT_STALE_MS;
     const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     const token = newContent();
+    let retried = false;
     for (;;) {
       const state = attempt(lockPath, token, stale);
       if (state === "acquired") break;
-      if (state === "retry") continue;
       if (Date.now() > deadline) throw timeoutError(lockPath, opts);
+      if (state === "retry" && !retried) {
+        retried = true;
+        continue;
+      }
+      retried = false;
       await Bun.sleep(POLL_MS);
     }
     try {

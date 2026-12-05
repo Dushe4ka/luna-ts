@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
@@ -230,4 +231,69 @@ describe("stale takeover across processes", () => {
     expect(existsSync(lock)).toBe(false);
     expect(readdirSync(dir).filter((f) => f.includes(".lock"))).toEqual([]);
   }, 180_000);
+});
+
+describe("release and failing renames", () => {
+  const failing = (code: string) =>
+    spyOn(fs, "renameSync").mockImplementation(() => {
+      throw Object.assign(new Error(code), { code });
+    });
+
+  test("releasing a lock that was taken over never touches the new owner's lock", () => {
+    const releaseA = tryFileLock(lock);
+    expect(releaseA).not.toBeNull();
+    rmSync(lock); // A считали брошенным, его lock сняли
+    const releaseB = tryFileLock(lock);
+    expect(releaseB).not.toBeNull();
+    const owner = readFileSync(lock, "utf8");
+    const renames = spyOn(fs, "renameSync");
+    try {
+      releaseA?.();
+      expect(renames).not.toHaveBeenCalled(); // lock B ни на миг не исчезал
+    } finally {
+      renames.mockRestore();
+    }
+    expect(readFileSync(lock, "utf8")).toBe(owner);
+    expect(tryFileLock(lock)).toBeNull(); // третий процесс — занято
+    releaseB?.();
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("a takeover whose rename keeps failing times out instead of spinning", () => {
+    writeFileSync(lock, `99999999\nghost\n${Date.now()}`);
+    const renames = failing("EPERM");
+    const started = Date.now();
+    try {
+      expect(() => withFileLock(lock, () => 1, { timeoutMs: 300 })).toThrow("timed out");
+    } finally {
+      renames.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(readFileSync(lock, "utf8")).toContain("ghost");
+  });
+
+  test("the async variant times out too", async () => {
+    writeFileSync(lock, `99999999\nghost\n${Date.now()}`);
+    const renames = failing("EPERM");
+    try {
+      await expect(withFileLockAsync(lock, async () => 1, { timeoutMs: 300 })).rejects.toThrow(
+        "timed out",
+      );
+    } finally {
+      renames.mockRestore();
+    }
+  });
+
+  test("release retries a busy rename, then falls back to removing the file", () => {
+    const release = tryFileLock(lock);
+    expect(release).not.toBeNull();
+    const renames = failing("EBUSY");
+    try {
+      release?.();
+      expect(renames.mock.calls.length).toBeGreaterThan(1);
+    } finally {
+      renames.mockRestore();
+    }
+    expect(existsSync(lock)).toBe(false);
+  });
 });
