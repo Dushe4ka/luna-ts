@@ -12,8 +12,11 @@ import { dbPath } from "../store.ts";
 
 type Env = Record<string, string | undefined>;
 
-/** Можно ли работать в абсолютной папке `workdir`. */
-export type TrustCheck = (workdir: string) => boolean;
+/**
+ * Можно ли работать в абсолютной папке `workdir`. `close` (если есть) освобождает ресурсы
+ * проверки; его зовёт `shutdown` сервера.
+ */
+export type TrustCheck = ((workdir: string) => boolean) & { close?: () => void };
 
 /** Python `Path.is_absolute()`: на Windows нужен диск или UNC, `\\x` — не абсолютный. */
 function absolute(path: string): boolean {
@@ -42,19 +45,30 @@ export function trustError(check: TrustCheck | null, workdir: unknown): Response
 }
 
 /**
- * Проверка доверия сервера по `luna_projects`. Индекс открывается заново на каждый вызов:
- * доверие пишет отдельный процесс CLI, возможно, много позже запуска сервера, и оно должно
- * действовать сразу. Ошибка базы — не доверена (fail closed).
+ * Проверка доверия сервера по `luna_projects`. Одно соединение только для чтения на всё время
+ * работы сервера: запрос не открывает базу и не берёт блокировку записи (`BEGIN IMMEDIATE`
+ * схемы), а доверие, которое позже записал отдельный процесс CLI, видно на следующем же
+ * запросе (каждый SELECT читает свежий снимок). Базы ещё нет — открытие повторяется на
+ * следующем вызове. Ошибка базы — не доверена (fail closed).
  */
-export function makeTrustCheck(env: Env): TrustCheck {
-  return (workdir) => {
-    const index = new ProjectIndex(dbPath(env));
+export function makeTrustCheck(env: Env): TrustCheck & { close: () => void } {
+  let index: ProjectIndex | null = null;
+  const check = (workdir: string): boolean => {
+    if (index === null) {
+      const opened = new ProjectIndex(dbPath(env), { readonly: true });
+      if (!opened.isOpen) return false;
+      index = opened;
+    }
     try {
       return index.isTrusted(toAbsPath(workdir));
     } catch {
       return false;
-    } finally {
-      index.close();
     }
   };
+  return Object.assign(check, {
+    close: () => {
+      index?.close();
+      index = null;
+    },
+  });
 }

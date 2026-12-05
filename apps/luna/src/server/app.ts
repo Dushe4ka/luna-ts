@@ -189,5 +189,6 @@ export async function shutdown(app: LunaApp): Promise<void> {
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();
+  state.trustCheck?.close?.();
   if (state.ownsLog) state.log.close();
 }
