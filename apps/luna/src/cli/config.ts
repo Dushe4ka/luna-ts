@@ -80,7 +80,11 @@ function effectiveConfig(deps: CliDeps): LunaConfig {
 }
 
 /** Похоже на API-ключ, а не на имя провайдера: такое значение не печатается. */
-const looksLikeKey = (value: string): boolean => value.startsWith("sk-") || value.length > 40;
+/**
+ * Похоже ли значение на имя провайдера: только такое можно показать в ошибке. Список
+ * разрешённого, а не признаки ключа: ключи бывают короткими и без `sk-` (`AIza…`, `gsk_…`).
+ */
+const PROVIDER_NAME = /^[a-z0-9_-]{1,32}$/;
 
 export async function runConfig(argv: string[], deps: CliDeps): Promise<number> {
   let parsed: ReturnType<typeof parseGroup>;
@@ -134,9 +138,9 @@ export async function runConfig(argv: string[], deps: CliDeps): Promise<number> 
       if (!Object.hasOwn(registry, provider)) {
         // до вопроса: `set-key sk-…` без провайдера не должен показать ключ ни в вопросе,
         // ни в ошибке
-        const shown = looksLikeKey(provider)
-          ? "(the value looks like an API key and is not shown)"
-          : `'${provider}'`;
+        const shown = PROVIDER_NAME.test(provider)
+          ? `'${provider}'`
+          : "(the value looks like an API key and is not shown)";
         // текст — как у `setApiKey` (Python `set_api_key`)
         const names = Object.keys(registry).sort().join(", ");
         deps.err(`luna: Unknown provider ${shown}. Choose one of: ${names}.\n`);

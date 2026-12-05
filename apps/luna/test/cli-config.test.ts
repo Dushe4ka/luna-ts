@@ -141,6 +141,28 @@ describe("luna config (PY test_cli)", () => {
     expect(err()).toStartWith("luna: Unknown provider 'nope'. Choose one of: anthropic, ");
   });
 
+  test("only a short provider-like name is echoed; any other value is hidden", async () => {
+    const hidden = "luna: Unknown provider (the value looks like an API key and is not shown). ";
+    for (const value of [
+      "AIzaSyD-0123456789abcdefghijklmnopqrstu", // ключ Google: 39 символов
+      `gsk_${"a1".repeat(26)}`, // ключ Groq
+      "Nope", // заглавные — не имя провайдера
+      "x".repeat(33),
+      "a b",
+    ]) {
+      stderr.length = 0;
+      expect(await run("config", "set-key", value)).toBe(1);
+      expect(err()).toStartWith(hidden);
+      expect(err()).not.toContain(value);
+    }
+    for (const value of ["my-proxy_2", "x".repeat(32)]) {
+      stderr.length = 0;
+      expect(await run("config", "set-key", value)).toBe(1);
+      expect(err()).toStartWith(`luna: Unknown provider '${value}'. Choose one of: `);
+    }
+    expect(asked).toEqual([]);
+  });
+
   test.skipIf(process.platform === "win32")(
     "a folder path that cannot be resolved exits 2 without a stack trace",
     async () => {
