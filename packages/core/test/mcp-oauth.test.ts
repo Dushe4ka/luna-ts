@@ -24,6 +24,7 @@ import {
   toAbsPath,
   tokenFile,
 } from "@luna/core";
+import { startMcpHttpServer } from "./fixtures/mcp-http-server.ts";
 import { fakeBrowser, startOAuthServer } from "./fixtures/oauth-server.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "mcp-oauth-")));
@@ -247,31 +248,37 @@ describe("LunaOAuthProvider", () => {
 });
 
 describe("originHeaders", () => {
-  test("mcp.json headers stay on the server origin; an SDK header of the same name stays", async () => {
+  function recorder() {
     const seen: Headers[] = [];
-    const base = (async (_input: string | URL | Request, init?: RequestInit) => {
-      seen.push(new Headers(init?.headers));
+    const base = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(input instanceof Request ? input.headers : undefined);
+      for (const [k, v] of new Headers(init?.headers)) headers.set(k, v);
+      seen.push(headers);
       return new Response("ok");
     }) as typeof fetch;
-    const wrapped = originHeaders(base, "https://mcp.example", {
-      "X-Api-Key": "k",
-      Authorization: "Bearer mine",
-    });
-    const both = { "x-api-key": "k", authorization: "Bearer mine" };
-    await wrapped("https://mcp.example/mcp", { headers: both });
-    await wrapped("https://as.example/token", { headers: both });
-    await wrapped(new Request("https://as.example/token", { headers: both }));
-    await wrapped("https://as.example/token", {
-      headers: { "x-api-key": "k", authorization: "Basic sdk-client" },
-    });
-    expect(seen[0]?.get("x-api-key")).toBe("k");
+    return { seen, base };
+  }
+
+  test("added only on the server origin, over same-named headers; foreign untouched", async () => {
+    const { seen, base } = recorder();
+    const wrapped = originHeaders(base, "https://mcp.example", { Authorization: "Bearer mine" });
+    await wrapped("https://mcp.example/mcp", { headers: { authorization: "Bearer sdk" } });
+    await wrapped(new Request("https://mcp.example/mcp"));
+    await wrapped("https://as.example/token", { headers: { authorization: "Basic sdk" } });
+    await wrapped(new Request("https://as.example/token"));
     expect(seen[0]?.get("authorization")).toBe("Bearer mine");
-    for (const h of [seen[1], seen[2]]) {
-      expect(h?.get("x-api-key")).toBeNull();
-      expect(h?.get("authorization")).toBeNull();
-    }
-    expect(seen[3]?.get("x-api-key")).toBeNull();
-    expect(seen[3]?.get("authorization")).toBe("Basic sdk-client");
+    expect(seen[1]?.get("authorization")).toBe("Bearer mine");
+    expect(seen[2]?.get("authorization")).toBe("Basic sdk");
+    expect(seen[3]?.get("authorization")).toBeNull();
+  });
+
+  test("case-variant duplicates: one deterministic value on the server, nothing elsewhere", async () => {
+    const { seen, base } = recorder();
+    const wrapped = originHeaders(base, "https://mcp.example", { "X-Key": "a", "x-key": "b" });
+    await wrapped("https://mcp.example/mcp", { headers: { "X-KEY": "sdk" } });
+    await wrapped("https://as.example/token", {});
+    expect(seen[0]?.get("x-key")).toBe("b");
+    expect(seen[1]?.get("x-key")).toBeNull();
   });
 });
 
@@ -361,6 +368,28 @@ describe("McpManager with OAuth", () => {
       await mgr.close();
     } finally {
       await as.stop();
+    }
+  });
+
+  test("sse: mcp.json headers reach the GET event stream and the POSTs", async () => {
+    // OAuth у SSE нет (как в Python): чужих origin здесь нет, проверяется, что без
+    // `requestInit` заголовки всё равно доходят до сервера, включая GET-поток
+    const http = startMcpHttpServer();
+    try {
+      const mgr = manager({
+        srv: {
+          type: "sse",
+          url: http.sseUrl,
+          headers: { "X-Api-Key": "s3cr3t", "x-api-KEY": "last" },
+        },
+      });
+      expect((await mgr.start()).map((t) => t.name)).toContain("srv_echo");
+      expect(http.headers.length).toBeGreaterThan(1);
+      expect(http.headers[0]?.get("accept")).toContain("text/event-stream");
+      for (const h of http.headers) expect(h.get("x-api-key")).toBe("last");
+      await mgr.close();
+    } finally {
+      await http.stop();
     }
   });
 

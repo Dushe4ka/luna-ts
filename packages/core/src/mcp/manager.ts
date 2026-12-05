@@ -268,18 +268,16 @@ export class McpManager {
     }
     const url = new URL(String(spec.url));
     const headers = stringRecord(spec.headers);
-    // SDK подмешивает `requestInit.headers` и в запросы OAuth (PRM, AS, /register, /token):
-    // ключи из mcp.json уходят только на origin самого сервера
+    // не `requestInit`: SDK подмешал бы его заголовки и в запросы OAuth на чужие origin;
+    // заголовки mcp.json добавляет обёртка — только на origin самого сервера
     const fetchImpl = originHeaders(this.opts.fetch ?? safeFetch(), url.origin, headers ?? {});
-    const requestInit: RequestInit = headers ? { headers } : {};
     if (kind === "http") {
       return new StreamableHTTPClientTransport(url, {
-        requestInit,
         fetch: fetchImpl,
         ...(authProvider ? { authProvider } : {}),
       });
     }
-    return new SSEClientTransport(url, { requestInit, fetch: fetchImpl });
+    return new SSEClientTransport(url, { fetch: fetchImpl });
   }
 
   private makeTool(server: string, client: Client, tool: McpTool): Tool {
@@ -355,17 +353,17 @@ export class McpManager {
 }
 
 /**
- * `fetch`, который на любой origin, кроме `origin`, не отправляет заголовки `secret` (имя без
- * учёта регистра, с тем же значением): заголовки mcp.json не уходят на authorization server
- * другого origin. Свой заголовок SDK с тем же именем (например, `Authorization` клиента у
- * `/token`) остаётся.
+ * `fetch`, который добавляет заголовки mcp.json (`configured`) только к запросам на `origin`
+ * самого MCP-сервера, поверх одноимённых (имена без учёта регистра; из вариантов одного имени
+ * в разном регистре побеждает последний). Запросы на другие origin (OAuth: PRM, AS,
+ * `/register`, `/token`) не получают из mcp.json ничего и уходят без изменений.
  */
 export function originHeaders(
   base: typeof fetch,
   origin: string,
-  secret: Readonly<Record<string, string>>,
+  configured: Readonly<Record<string, string>>,
 ): typeof fetch {
-  const pairs = Object.entries(secret);
+  const pairs = Object.entries(configured);
   if (!pairs.length) return base;
   const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const target = input instanceof Request ? input.url : String(input);
@@ -375,12 +373,10 @@ export function originHeaders(
     } catch {
       // не разобрать — как чужой origin
     }
-    if (same) return base(input, init);
+    if (!same) return base(input, init);
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     for (const [key, value] of new Headers(init?.headers)) headers.set(key, value);
-    for (const [name, value] of pairs) {
-      if (headers.get(name) === new Headers({ [name]: value }).get(name)) headers.delete(name);
-    }
+    for (const [name, value] of pairs) headers.set(name, value);
     return base(input, { ...init, headers });
   };
   return Object.assign(wrapped, { preconnect: base.preconnect }) as typeof fetch;
