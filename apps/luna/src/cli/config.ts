@@ -79,12 +79,12 @@ function effectiveConfig(deps: CliDeps): LunaConfig {
   return loadConfig({ env: deps.env, cwd: trusted?.workdir ?? userConfigDir(deps.env) });
 }
 
-/** Похоже на API-ключ, а не на имя провайдера: такое значение не печатается. */
 /**
  * Похоже ли значение на имя провайдера: только такое можно показать в ошибке. Список
  * разрешённого, а не признаки ключа: ключи бывают короткими и без `sk-` (`AIza…`, `gsk_…`).
  */
 const PROVIDER_NAME = /^[a-z0-9_-]{1,32}$/;
+const KEY_HIDDEN = "(the value looks like an API key and is not shown)";
 
 export async function runConfig(argv: string[], deps: CliDeps): Promise<number> {
   let parsed: ReturnType<typeof parseGroup>;
@@ -138,9 +138,7 @@ export async function runConfig(argv: string[], deps: CliDeps): Promise<number> 
       if (!Object.hasOwn(registry, provider)) {
         // до вопроса: `set-key sk-…` без провайдера не должен показать ключ ни в вопросе,
         // ни в ошибке
-        const shown = PROVIDER_NAME.test(provider)
-          ? `'${provider}'`
-          : "(the value looks like an API key and is not shown)";
+        const shown = PROVIDER_NAME.test(provider) ? `'${provider}'` : KEY_HIDDEN;
         // текст — как у `setApiKey` (Python `set_api_key`)
         const names = Object.keys(registry).sort().join(", ");
         deps.err(`luna: Unknown provider ${shown}. Choose one of: ${names}.\n`);
@@ -161,7 +159,10 @@ export async function runConfig(argv: string[], deps: CliDeps): Promise<number> 
     }
     default: {
       const removed = unsetApiKey(provider, { env });
-      deps.out(removed ? `removed key for ${provider}\n` : `no stored key for ${provider}\n`);
+      // снятый ключ — значит, это имя провайдера; иначе ключ, ошибочно набранный вместо
+      // имени, не печатается
+      const shown = removed || PROVIDER_NAME.test(provider) ? provider : KEY_HIDDEN;
+      deps.out(removed ? `removed key for ${shown}\n` : `no stored key for ${shown}\n`);
       return 0;
     }
   }

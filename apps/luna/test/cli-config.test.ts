@@ -217,6 +217,12 @@ describe("luna config (PY test_cli)", () => {
     expect(getApiKey("deepseek", deps.env)).toBeNull();
   });
 
+  test("unset-key never echoes a key-like argument", async () => {
+    expect(await run("config", "unset-key", "sk-SECRET-123")).toBe(0);
+    expect(out()).toBe("no stored key for (the value looks like an API key and is not shown)\n");
+    expect(out() + err()).not.toContain("SECRET");
+  });
+
   test("usage errors carry Python's argparse text and exit 2", async () => {
     const cases: Array<[string[], string]> = [
       [
