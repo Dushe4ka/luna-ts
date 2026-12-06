@@ -11,6 +11,8 @@ const DA1_RE = /\x1b\[\?[\d;]*c/;
 const DARK_INDEXES = new Set([0, 1, 2, 3, 4, 5, 6, 8]);
 const LIGHT_INDEXES = new Set([7, 15]);
 const QUERY = "\x1b]11;?\x07\x1b[c";
+/** Окно, в течение которого адаптер отбрасывает ввод при сбросе. */
+const FLUSH_WINDOW_MS = 30;
 
 /** Тёмный фон — `true`, светлый — `false`, не разобрать — `null`. */
 export function parseOsc11(reply: string): boolean | null {
@@ -47,7 +49,7 @@ export interface TtyIo {
   write(bytes: string): void;
   read(timeoutMs: number): Promise<Uint8Array | null>;
   /** Сбросить непрочитанный ввод (поздний ответ терминала не должен попасть в ввод). */
-  flushInput(): void;
+  flushInput(): void | Promise<void>;
   /** Вернуть в ввод байты, прочитанные после ответа (набор пользователя наперёд). */
   unread?(bytes: Uint8Array): void;
 }
@@ -56,14 +58,21 @@ export interface TtyIo {
 function processTty(): TtyIo {
   const stdin = process.stdin;
   let wasRaw = false;
+  let wasFlowing: boolean | null = null;
   return {
     isTty: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
     setRaw(on) {
       if (on) {
         wasRaw = stdin.isRaw;
+        wasFlowing = stdin.readableFlowing;
         stdin.setRawMode(true);
       } else {
         stdin.setRawMode(wasRaw);
+        // Поток остаётся в том режиме, в каком был до запроса. Вернуть `null` API не даёт,
+        // но `pause()` после нашего `resume()` даёт тот же эффект: поток не читает и не
+        // держит процесс живым.
+        if (wasFlowing === true) stdin.resume();
+        else stdin.pause();
       }
     },
     write: (data) => {
@@ -99,12 +108,20 @@ function processTty(): TtyIo {
         stdin.on("error", onError);
         stdin.resume();
       }),
-    flushInput() {
-      // Аналога `tcflush` в Node нет: выбрасываем то, что уже буферизовано в потоке.
-      while (stdin.read() !== null) {
-        // отбрасываем
-      }
-    },
+    flushInput: () =>
+      // Аналога `tcflush` в Node нет: короткое окно, в котором всё пришедшее отбрасывается.
+      // Не `stdin.read()`: в Bun 1.4.2 он после цикла resume/pause оставляет ожидающее
+      // чтение, и процесс не завершается.
+      new Promise<void>((resolve) => {
+        const discard = () => {};
+        stdin.on("data", discard);
+        stdin.resume();
+        setTimeout(() => {
+          stdin.off("data", discard);
+          stdin.pause();
+          resolve();
+        }, FLUSH_WINDOW_MS);
+      }),
     unread: (bytes) => {
       stdin.unshift(Buffer.from(bytes));
     },
@@ -168,7 +185,7 @@ export async function queryOsc11(
   } finally {
     if (!complete) {
       try {
-        io.flushInput();
+        await io.flushInput();
       } catch {
         // терминал уже недоступен
       }
@@ -182,23 +199,26 @@ export async function queryOsc11(
   return complete ? buf : null;
 }
 
-let cached: boolean | null = null;
+let cached: Promise<boolean> | null = null;
 
 /**
- * Тёмный ли фон: OSC 11, затем `COLORFGBG`, затем «тёмный». Результат кэшируется на процесс.
- * `query` по умолчанию — {@link queryOsc11}.
+ * Тёмный ли фон: OSC 11, затем `COLORFGBG`, затем «тёмный». Кэшируется на процесс сам
+ * промис, поэтому одновременные вызовы отправляют в терминал один запрос.
+ * `query` по умолчанию — {@link queryOsc11}; его ошибка считается отсутствием ответа.
  */
-export async function detectDark(
+export function detectDark(
   opts: { env?: Env; query?: () => Promise<string | null> } = {},
 ): Promise<boolean> {
-  if (cached !== null) return cached;
-  const env = opts.env ?? process.env;
+  cached ??= detect(opts.env ?? process.env, opts.query ?? (() => queryOsc11()));
+  return cached;
+}
+
+async function detect(env: Env, query: () => Promise<string | null>): Promise<boolean> {
   let result: boolean | null = null;
-  const reply = await (opts.query ?? (() => queryOsc11()))();
+  const reply = await query().catch(() => null);
   if (reply) result = parseOsc11(reply);
   if (result === null) result = parseColorfgbg(env.COLORFGBG);
-  cached = result ?? true;
-  return cached;
+  return result ?? true;
 }
 
 /** Забыть закэшированный результат (для тестов). */

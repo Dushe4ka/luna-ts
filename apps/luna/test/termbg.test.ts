@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import {
   detectDark,
   parseColorfgbg,
@@ -101,6 +102,28 @@ describe("detectDark", () => {
   });
 });
 
+test("concurrent calls share one query", async () => {
+  let calls = 0;
+  const query = async () => {
+    calls += 1;
+    await Bun.sleep(5);
+    return "\x1b]11;rgb:0/0/0\x07";
+  };
+  const results = await Promise.all([
+    detectDark({ env: {}, query }),
+    detectDark({ env: {}, query }),
+  ]);
+  expect(results).toEqual([true, true]);
+  expect(calls).toBe(1);
+});
+
+test("a failing query falls back to COLORFGBG", async () => {
+  const query = async (): Promise<string | null> => {
+    throw new Error("tty gone");
+  };
+  expect(await detectDark({ env: { COLORFGBG: "0;15" }, query })).toBe(false);
+});
+
 describe("queryOsc11", () => {
   test("no TTY gives null without touching the terminal", async () => {
     const { io, log } = fakeTty([], false);
@@ -171,4 +194,53 @@ describe("queryOsc11", () => {
     await queryOsc11({ io: short.io, timeoutMs: 10 });
     expect(short.log.timeouts[0]).toBeLessThanOrEqual(10);
   });
+});
+
+const PROBE = join(import.meta.dir, "fixtures", "termbg-probe.ts");
+
+/**
+ * Запустить пробу под pty (`Bun.Terminal`): `answer` — что «терминал» пишет в ввод,
+ * увидев запрос. Возвращает код выхода (или `null`, если процесс не вышел за `ms`) и вывод.
+ */
+async function runProbe(answer: string | null, ms = 5000) {
+  let out = "";
+  let answered = false;
+  const terminal = new Bun.Terminal({
+    data(term, data) {
+      out += Buffer.from(data).toString("latin1");
+      if (!answered && out.includes("\x1b]11;?")) {
+        answered = true;
+        if (answer !== null) term.write(answer);
+      }
+    },
+  });
+  const proc = Bun.spawn([process.execPath, "--no-env-file", PROBE, "300"], { terminal });
+  try {
+    const code = await Promise.race([proc.exited, Bun.sleep(ms).then(() => null)]);
+    const line = out.split(/\r?\n/).find((l) => l.startsWith("RESULT "));
+    return { code, result: line ? JSON.parse(line.slice("RESULT ".length)) : null };
+  } finally {
+    proc.kill(9);
+    terminal.close();
+  }
+}
+
+describe.skipIf(process.platform === "win32")("queryOsc11 over a real pty", () => {
+  test("a timed-out query after a stray chunk lets the process exit", async () => {
+    const { code, result } = await runProbe("x");
+    expect(code).toBe(0);
+    expect(result).toEqual({ reply: null, flowing: false });
+  }, 15000);
+
+  test("a silent terminal: timeout, then a clean exit", async () => {
+    const { code, result } = await runProbe(null);
+    expect(code).toBe(0);
+    expect(result).toEqual({ reply: null, flowing: false });
+  }, 15000);
+
+  test("a full reply is returned and the process exits", async () => {
+    const { code, result } = await runProbe("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?62;22c");
+    expect(code).toBe(0);
+    expect(result?.reply).toBe("\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?62;22c");
+  }, 15000);
 });

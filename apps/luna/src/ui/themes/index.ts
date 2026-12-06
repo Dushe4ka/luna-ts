@@ -8,7 +8,7 @@
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { comparePy, pyRepr, userConfigDir } from "@luna/core";
+import { comparePy, pyFixed, pyRepr, pyStr, userConfigDir } from "@luna/core";
 import { parse, TomlError } from "smol-toml";
 import { hexToRgb, lerpRgb, rgbToHex } from "../colors.ts";
 import ansiDark from "./ansi-dark.toml";
@@ -184,11 +184,24 @@ function build(themeId: string, raw: Table, base: ReadonlyMap<string, ThemeSpec>
   if (missing.length) throw new ThemeError(`не заданы токены: ${missing.join(", ")}`);
   return {
     id: themeId,
-    title: has(raw, "title") ? String(raw.title) : themeId,
+    title: has(raw, "title") ? titleText(raw.title) : themeId,
     dark,
     ansi,
     tokens: Object.freeze(orderedTokens((name) => tokens.get(name) as string)),
   };
+}
+
+/**
+ * Python `str()` для значения `title`: строка как есть, таблицы и массивы — как их `repr`,
+ * дата TOML — в её текстовой записи. Никогда не бросает (таблица smol-toml без прототипа
+ * ломает `String()`).
+ */
+function titleText(value: unknown): string {
+  try {
+    return value instanceof Date ? value.toString() : pyStr(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
 }
 
 /** Токены в порядке `TOKENS`. */
@@ -227,7 +240,7 @@ export function contrastIssues(spec: ThemeSpec): string[] {
   for (const token of READABLE) {
     for (const surface of SURFACES) {
       const ratio = contrast(spec.tokens[token], spec.tokens[surface]);
-      if (ratio < MIN_CONTRAST) issues.push(`${token}/${surface} ${ratio.toFixed(2)}`);
+      if (ratio < MIN_CONTRAST) issues.push(`${token}/${surface} ${pyFixed(ratio, 2)}`);
     }
   }
   return issues;
@@ -250,11 +263,7 @@ function liftContrast(spec: ThemeSpec, warnings: string[]): ThemeSpec {
 }
 
 /** Сообщение ошибки ввода-вывода (аналог `str(OSError)`). */
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-/** Ошибка файловой системы (аналог `OSError`): у неё есть `code`. */
-const isOsError = (err: unknown) =>
-  err instanceof Error && typeof (err as { code?: unknown }).code === "string";
+const errText = (err: unknown) => (err instanceof Error ? err.message : titleText(err));
 
 /** Пути `*.toml` каталога в порядке Python `sorted(glob)`; `null` — каталога нет. */
 function listThemeFiles(dir: string): string[] | null {
@@ -297,7 +306,7 @@ export function loadThemes(env: Env): ThemeSet {
       spec = build(id, readTheme(join(userDir, name)), themes);
       if (!spec.ansi) spec = liftContrast(spec, warnings);
     } catch (err) {
-      if (!(err instanceof ThemeError) && !isOsError(err)) throw err;
+      // Любая ошибка одной темы — пропуск с предупреждением: битая тема не роняет TUI.
       warnings.push(`тема ${id}: ${errText(err)} — пропущена`);
       continue;
     }

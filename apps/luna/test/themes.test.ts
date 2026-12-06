@@ -163,10 +163,16 @@ describe("built-in themes", () => {
 
   test("contrastIssues lists pairs below the minimum; empty for ANSI", () => {
     const base = theme("moonlight");
-    const dim = { ...base, tokens: { ...base.tokens, muted: "#20242c" } };
-    const issues = contrastIssues(dim);
-    expect(issues.length).toBeGreaterThan(0);
-    expect(issues.every((i) => /^muted\/(bg|panel|element) \d+\.\d\d$/.test(i))).toBe(true);
+    const dim = { ...base, tokens: { ...base.tokens, muted: "#20242c", code: "#5a6070" } };
+    // Значения — вывод Python `contrast_issues` для тех же токенов.
+    expect(contrastIssues(dim)).toEqual([
+      "muted/bg 1.21",
+      "muted/panel 1.12",
+      "muted/element 1.01",
+      "code/bg 3.01",
+      "code/panel 2.78",
+      "code/element 2.45",
+    ]);
     expect(contrastIssues(theme("ansi-dark"))).toEqual([]);
   });
 });
@@ -218,7 +224,7 @@ describe("user themes", () => {
     const spec = set.themes.find((t) => t.id === "dim");
     if (!spec) throw new Error("нет dim");
     expect(contrast(spec.tokens.muted, spec.tokens.element)).toBeGreaterThanOrEqual(4.5);
-    expect(spec.tokens.muted).not.toBe("#20242c");
+    expect(spec.tokens.muted).toBe("#909296"); // как у Python
     expect(set.warnings).toEqual(["тема dim: muted подтянут до контраста 4.5:1"]);
   });
 
@@ -226,7 +232,7 @@ describe("user themes", () => {
     userTheme("pale", 'extends = "daymoon"\n[tokens]\nmuted = "#e0e0e0"\n');
     const spec = theme("pale");
     expect(contrast(spec.tokens.muted, spec.tokens.element)).toBeGreaterThanOrEqual(4.5);
-    expect(Number.parseInt(spec.tokens.muted.slice(1, 3), 16)).toBeLessThan(0xe0);
+    expect(spec.tokens.muted).toBe("#5a5a5a"); // как у Python
   });
 
   test("ANSI user theme is not lifted", () => {
@@ -303,10 +309,15 @@ describe("user themes", () => {
     userTheme("daymoon", 'extends = "moonlight"\n');
     userTheme("ghost", 'extends = "nowhere"\n');
     userTheme("good", 'title = "Хорошая"\nextends = "moonlight-cb"\n');
+    // Таблица smol-toml без прототипа: `String()` на ней бросает — заголовок как Python `str()`.
+    userTheme("tabled", 'title = { a = 1 }\nextends = "moonlight"\n');
+    userTheme("listed", 'title = [1, "x"]\nextends = "moonlight"\n');
     mkdirSync(join(themesDir(), "folder.toml"));
     writeFileSync(join(themesDir(), "notes.txt"), "не тема");
     const set = loadThemes(env);
-    expect(set.themes.map((t) => t.id)).toEqual([...BUILTIN_ORDER, "good"]);
+    expect(set.themes.map((t) => t.id)).toEqual([...BUILTIN_ORDER, "good", "listed", "tabled"]);
+    expect(set.themes.find((t) => t.id === "tabled")?.title).toBe("{'a': 1}");
+    expect(set.themes.find((t) => t.id === "listed")?.title).toBe("[1, 'x']");
     expect(set.themes.find((t) => t.id === "daymoon")?.title).toBe("Дневная луна");
     const byTheme = set.warnings.map((w) => w.split(":")[0]);
     expect(byTheme).toEqual([
