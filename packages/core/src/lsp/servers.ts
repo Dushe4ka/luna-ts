@@ -55,7 +55,9 @@ export function findServer(
   language: string,
   env: Record<string, string | undefined>,
 ): string[] | null {
-  for (const [program, ...args] of LSP_SERVERS[language] ?? []) {
+  // `[agent] language` задаёт пользователь: `constructor` и т.п. не должны браться из прототипа
+  const candidates = Object.hasOwn(LSP_SERVERS, language) ? LSP_SERVERS[language] : undefined;
+  for (const [program, ...args] of candidates ?? []) {
     if (program === undefined) continue;
     const found = IS_WIN
       ? resolveWindowsCommand(program, env)

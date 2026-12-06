@@ -17,6 +17,7 @@ import {
   type AbsPath,
   EventLog,
   FakeProvider,
+  LspPool,
   type ModelEvent,
   type ModelRequest,
   makeTitle,
@@ -368,6 +369,18 @@ describe("luna CLI", () => {
       deps.makeProvider = usageTurn("anthropic");
       expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
       expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+    });
+
+    test("--no-server closes the language-server pool after the turn", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn("anthropic");
+      const close = spyOn(LspPool.prototype, "closeAll");
+      try {
+        expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
+        expect(close).toHaveBeenCalledTimes(1);
+      } finally {
+        close.mockRestore();
+      }
     });
 
     test("a cache older than a month marks the cost as possibly outdated", async () => {

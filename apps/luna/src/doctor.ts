@@ -11,7 +11,10 @@ import { dirname } from "node:path";
 import { LunaClient } from "@luna/client";
 import {
   describeShell,
+  detectLanguage,
+  findServer,
   findShell,
+  LSP_SERVERS,
   processAlive,
   type ShellLookup,
   ShellNotFound,
@@ -34,6 +37,8 @@ export interface Check {
   ok: boolean;
   detail: string;
   hint?: string;
+  /** Информационная строка: на код выхода не влияет, неудача помечается `--`, а не `ОШ`. */
+  info?: boolean;
 }
 
 /** Зависимости проверок (тесты подменяют; по умолчанию — настоящая среда). */
@@ -48,6 +53,10 @@ export interface DoctorDeps {
   fetch?: (input: string, init: RequestInit) => Promise<Response>;
   healthTimeoutMs?: number;
   shell?: ShellLookup;
+  /** Папка проекта для строки LSP; по умолчанию `process.cwd()`. */
+  cwd?: string;
+  /** Поиск языкового сервера; по умолчанию `findServer` (только `PATH`). */
+  lspFind?: (language: string, env: Env) => string[] | null;
 }
 
 /** Значение PATH: на Windows ключ может быть `Path` (копия `process.env`), ищем без регистра. */
@@ -144,7 +153,44 @@ export async function collect(deps: DoctorDeps): Promise<Check[]> {
   );
   checks.push(await serverCheck(deps));
   checks.push(keyCheck(env));
+  checks.push(lspCheck(deps));
   return checks;
+}
+
+/**
+ * Язык проекта и его языковой сервер (информационно). Язык — как у агента: `[agent] language`
+ * (`.luna.toml` только читается, код проекта не запускается), иначе по маркерам.
+ */
+export function lspCheck(deps: DoctorDeps): Check {
+  const cwd = deps.cwd ?? process.cwd();
+  let language = "";
+  try {
+    language = loadConfig({ env: deps.env, cwd }).language;
+  } catch {
+    // битый конфиг — язык по маркерам
+  }
+  language ||= detectLanguage(cwd) ?? "";
+  if (!language) {
+    return {
+      name: "LSP",
+      ok: true,
+      info: true,
+      detail: "язык проекта не определён ([agent] language)",
+    };
+  }
+  const argv = (deps.lspFind ?? findServer)(language, deps.env);
+  if (argv !== null) {
+    return { name: "LSP", ok: true, info: true, detail: `${language} → ${argv[0] ?? ""}` };
+  }
+  const known = Object.hasOwn(LSP_SERVERS, language) ? LSP_SERVERS[language] : undefined;
+  const candidates = [...new Set((known ?? []).map((c) => c[0]))];
+  const hint = candidates.length > 0 ? `; установите один из: ${candidates.join(", ")}` : "";
+  return {
+    name: "LSP",
+    ok: false,
+    info: true,
+    detail: `${language} — сервер не найден${hint}`,
+  };
 }
 
 function corrupt(env: Env): Check {
@@ -253,18 +299,19 @@ export function keyCheck(env: Env): Check {
 export function render(checks: readonly Check[]): string {
   const lines: string[] = [];
   for (const check of checks) {
-    lines.push(`${check.ok ? "ок " : "ОШ "} ${check.name.padEnd(7)} ${check.detail}`);
+    const mark = check.ok ? "ок " : check.info ? "-- " : "ОШ ";
+    lines.push(`${mark} ${check.name.padEnd(7)} ${check.detail}`);
     if (check.hint) lines.push(`            → ${check.hint}`);
   }
   return lines.join("\n");
 }
 
-/** `luna doctor`: код выхода 0, если все проверки прошли, иначе 1. */
+/** `luna doctor`: код выхода 0, если прошли все проверки, кроме информационных, иначе 1. */
 export async function runDoctor(
   _argv: readonly string[],
   deps: DoctorDeps & { out: (text: string) => void },
 ): Promise<number> {
   const checks = await collect(deps);
   deps.out(`${render(checks)}\n`);
-  return checks.every((c) => c.ok) ? 0 : 1;
+  return checks.every((c) => c.ok || c.info) ? 0 : 1;
 }

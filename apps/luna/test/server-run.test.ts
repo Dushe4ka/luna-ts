@@ -11,6 +11,7 @@ import {
   DETACHED_SPAWN,
   type DetachedOptions,
   killTree,
+  LspPool,
   openPrivateLog,
   runArgv,
   spawnDetached,
@@ -474,6 +475,35 @@ describe("luna serve shutdown", () => {
       spy.mockRestore();
     }
     expect(order).toEqual(["stop-accepting", "shutdown", "force-close"]);
+  });
+
+  test("closes the language-server pool last", async () => {
+    const order: string[] = [];
+    const spy = spyOn(AgentManager.prototype, "shutdown").mockImplementation(async () => {
+      order.push("shutdown");
+    });
+    const lspPool = new LspPool();
+    const close = spyOn(lspPool, "closeAll").mockImplementation(async () => {
+      order.push("lsp-close");
+    });
+    try {
+      await runServe(["--port", "4321"], {
+        env,
+        err: quiet,
+        listen: () => ({
+          port: 4321,
+          stop: async (force?: boolean) => {
+            if (force) order.push("force-close");
+          },
+        }),
+        wait: async () => {},
+        lspPool,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["shutdown", "force-close", "lsp-close"]);
   });
 });
 

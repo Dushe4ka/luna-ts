@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import {
+  defaultLspPool,
   EventLog,
   type FetchLike,
   gcUndo,
@@ -212,7 +213,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     models: async () => (await import("./cli/models.ts")).runModels,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
-      return runDoctor(argv, { env: deps.env, out: deps.out });
+      return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });
     },
   },
 );
@@ -734,6 +735,8 @@ async function runInProcess(
       // фоновый анализ, начатый этим ходом, не переживает процесс (как `asyncio.run`)
       await stopBackground();
       closeJournals();
+      // языковые серверы этого хода — своя группа процессов: не оставлять их сиротами
+      await defaultLspPool().closeAll();
     }
   }
   if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));

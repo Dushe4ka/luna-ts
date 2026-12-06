@@ -1,6 +1,6 @@
 /**
  * Сборка агента Luna на `luna-core` из разрешённого `LunaConfig`. Перенос
- * `PY/luna/core/agent.py` `build_agent` (LSP — фаза 6c). Отличия от Python (решение
+ * `PY/luna/core/agent.py` `build_agent`. Отличия от Python (решение
  * пользователя 2026-12-06): MCP-серверы и скилы, добавленные во время хода, подключаются сразу
  * ({@link LiveExtensions}), без `/reload`; профили субагентов живые ({@link SubagentCatalog},
  * R1 фазы 6b): правка `subagents.toml` видна инструменту `task` со следующего шага.
@@ -17,14 +17,19 @@ import {
   Compactor,
   DEFAULT_APPROVAL,
   DockerSandbox,
+  defaultLspPool,
+  detectLanguage,
   discover,
   expandEnv,
+  findServer,
   gated,
   Hooks,
   LocalSandbox,
+  type LspPool,
   loadBody,
   loadCommandHooks,
   loadPricingCache,
+  lspTools,
   McpManager,
   type McpManagerOptions,
   type McpServerSpec,
@@ -169,6 +174,10 @@ export interface BuildAgentOptions {
    * Приложение их не задаёт.
    */
   extraTools?: Tool[];
+  /** Пул языковых серверов (тесты); по умолчанию — общий пул процесса `defaultLspPool()`. */
+  lspPool?: LspPool;
+  /** Поиск языкового сервера (тесты); по умолчанию `findServer` (только `PATH`, R5). */
+  lspFind?: (language: string, env: Env) => string[] | null;
 }
 
 /** JSON с ключами по порядку: равенство описаний серверов без учёта порядка ключей. */
@@ -349,6 +358,18 @@ export async function buildAgent(
   });
   // субагенты — после инструментов расширений и до MCP (как Python)
   tools.push(taskTool(runner), taskStatusTool(), taskCancelTool());
+  // LSP-навигация — после встроенных и до MCP (как Python). Нет языка или сервера —
+  // инструментов нет и предупреждений нет (паритет). Пул общий на процесс: `close()`
+  // бандла его не закрывает, серверы живут до простоя или выхода процесса.
+  const language = config.language || detectLanguage(workdir);
+  if (language) {
+    const argv = (opts.lspFind ?? findServer)(language, env);
+    if (argv !== null) {
+      tools.push(
+        ...lspTools({ workspace, language, argv, pool: opts.lspPool ?? defaultLspPool(), env }),
+      );
+    }
+  }
   let provider: Provider;
   let model: string;
   if (opts.provider === undefined) {

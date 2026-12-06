@@ -9,7 +9,9 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type DetachedOptions,
+  defaultLspPool,
   killTree,
+  type LspPool,
   LunaError,
   processAlive,
   RateGate,
@@ -442,6 +444,8 @@ export interface ServeDeps {
   wait?: () => Promise<void>;
   isAlive?: (pid: number) => boolean;
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
+  /** Пул языковых серверов, закрываемый при остановке (тесты); по умолчанию — пул процесса. */
+  lspPool?: LspPool;
 }
 
 /**
@@ -568,7 +572,12 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     try {
       await shutdown(app);
     } finally {
-      await server.stop(true);
+      try {
+        await server.stop(true);
+      } finally {
+        // языковые серверы — свои группы процессов: закрываются явно, а не сиротами
+        await (deps.lspPool ?? defaultLspPool()).closeAll();
+      }
     }
   }
   return 0;

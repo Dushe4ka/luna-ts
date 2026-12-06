@@ -279,6 +279,9 @@ describe("findServer / languageIdFor", () => {
     expect(findServer("python", { PATH: "" })).toBeNull();
     expect(findServer("python", {})).toBeNull();
     expect(findServer("cobol", { PATH: process.env.PATH })).toBeNull();
+    // `[agent] language` от пользователя: имена из прототипа объекта — не языки
+    expect(findServer("constructor", { PATH: "" })).toBeNull();
+    expect(findServer("__proto__", { PATH: "" })).toBeNull();
   });
 
   test("languageIdFor: по расширению, иначе язык проекта", () => {
