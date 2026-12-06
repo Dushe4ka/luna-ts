@@ -34,6 +34,7 @@ import {
   serverCommand,
   stopServer,
   TOKEN_ENV,
+  untilSignal,
 } from "../src/server/run.ts";
 import { dbPath } from "../src/store.ts";
 import { cleanup, type Env, makeEnv } from "./support/server.ts";
@@ -929,3 +930,15 @@ function spawnSleeper(ms: number): { pid: number } {
   spawned.push(pid);
   return { pid };
 }
+
+describe("untilSignal", () => {
+  test("SIGHUP (closed terminal) also stops luna serve, and every handler is removed", async () => {
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+    const before = signals.map((s) => process.listenerCount(s));
+    const waiting = untilSignal();
+    expect(signals.map((s) => process.listenerCount(s))).toEqual(before.map((n) => n + 1));
+    process.emit("SIGHUP");
+    await waiting;
+    expect(signals.map((s) => process.listenerCount(s))).toEqual(before);
+  });
+});

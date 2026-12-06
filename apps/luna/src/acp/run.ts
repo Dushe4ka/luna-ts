@@ -43,17 +43,69 @@ function stdoutStream(): WritableStream<Uint8Array> {
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** Перехват сигналов отмены на время `luna acp`. */
+export interface SignalTrap {
+  /** Первый пойманный сигнал или `null`. */
+  readonly caught: CancelSignal | null;
+  /** Снять обработчики. */
+  remove(): void;
+}
+
+/**
+ * Поставить обработчики {@link CANCEL_SIGNALS}: первый сигнал запоминается и вызывает
+ * `onFirst` (штатная остановка), второй — `exit(128 + n)` сразу: остановка могла зависнуть
+ * (например, `registry.aclose()`), а обработчик `exit` пула всё равно убьёт языковые серверы.
+ */
+export function trapSignals(
+  onFirst: (signal: CancelSignal) => void,
+  exit: (code: number) => void = (code) => process.exit(code),
+): SignalTrap {
+  let caught: CancelSignal | null = null;
+  const handlers = CANCEL_SIGNALS.map((signal) => {
+    const handler = () => {
+      if (caught !== null) {
+        exit(SIGNAL_EXIT[signal]);
+        return;
+      }
+      caught = signal;
+      onFirst(signal);
+    };
+    process.on(signal, handler);
+    return [signal, handler] as const;
+  });
+  return {
+    get caught() {
+      return caught;
+    },
+    remove() {
+      for (const [signal, handler] of handlers) process.off(signal, handler);
+    },
+  };
+}
+
+/** Точки подмены для тестов `runAcp`. */
+export interface AcpRunHooks {
+  /** Выход по второму сигналу; по умолчанию `process.exit`. */
+  exit?: (code: number) => void;
+  /** Вызывается, когда обработчики сигналов уже стоят, а соединения ещё нет. */
+  beforeConnect?: () => void;
+}
+
 /**
  * `luna acp`: обслуживать ACP по stdio, пока редактор не закроет соединение. Выход 0; лишние
  * аргументы или stdout-терминал — 2; база или реестр не открылись — 1; SIGINT / SIGTERM /
  * SIGHUP — 130 / 143 / 129 (соединение закрывается, `finally` закрывает реестр и языковые
- * серверы — без этого SIGTERM оставил бы их сиротами). Пустой stdin (редактор уже ушёл) сразу
- * закрывает соединение — это заменяет Python-проверку `_stdin_is_readable_stream`.
+ * серверы — без этого SIGTERM оставил бы их сиротами). Обработчики сигналов ставятся до
+ * соединения и снимаются только после очистки: сигнал до соединения просто завершает запуск
+ * с нужным кодом, второй сигнал во время зависшей очистки выходит сразу. Пустой stdin
+ * (редактор уже ушёл) сразу закрывает соединение — это заменяет Python-проверку
+ * `_stdin_is_readable_stream`.
  */
 export async function runAcp(
   argv: string[],
   deps: CliDeps,
   stdout: MaybeTty = process.stdout,
+  hooks: AcpRunHooks = {},
 ): Promise<number> {
   if (argv.length > 0) {
     deps.err("luna acp: unexpected arguments\n");
@@ -95,32 +147,33 @@ export async function runAcp(
     deps.err(`luna acp: ${errorText(err)}\n`);
     return 1;
   }
-  let caught: CancelSignal | null = null;
-  const handlers: Array<[CancelSignal, () => void]> = [];
+  let connection: { close(): void; closed: Promise<unknown> } | null = null;
+  const trap = trapSignals(() => connection?.close(), hooks.exit);
   try {
-    const stream = ndJsonStream(stdoutStream(), Bun.stdin.stream());
-    const connection = createAcpApp({ log, registry, env }).connect(stream);
-    for (const signal of CANCEL_SIGNALS) {
-      const handler = () => {
-        caught ??= signal;
-        connection.close();
-      };
-      handlers.push([signal, handler]);
-      process.on(signal, handler);
-    }
-    await connection.closed;
-  } finally {
-    for (const [signal, handler] of handlers) process.off(signal, handler);
     try {
-      await registry.aclose();
+      hooks.beforeConnect?.();
+      // сигнал до соединения: соединяться незачем, сразу очистка и код сигнала
+      if (trap.caught === null) {
+        const stream = ndJsonStream(stdoutStream(), Bun.stdin.stream());
+        connection = createAcpApp({ log, registry, env }).connect(stream);
+        await connection.closed;
+      }
     } finally {
       try {
-        // языковые серверы — свои группы процессов: закрываются явно, а не сиротами
-        await core.defaultLspPool().closeAll();
+        await registry.aclose();
       } finally {
-        log.close();
+        try {
+          // языковые серверы — свои группы процессов: закрываются явно, а не сиротами
+          await core.defaultLspPool().closeAll();
+        } finally {
+          log.close();
+        }
       }
     }
+  } finally {
+    // снимаются только после очистки: второй сигнал во время зависшей очистки — выход сразу
+    trap.remove();
   }
+  const caught = trap.caught;
   return caught === null ? 0 : SIGNAL_EXIT[caught];
 }

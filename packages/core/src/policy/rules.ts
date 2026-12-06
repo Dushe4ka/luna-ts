@@ -91,7 +91,8 @@ function argOr(args: Record<string, unknown>, key: string, fallback: unknown): u
 
 function subjectOf(tool: string, args: Record<string, unknown>, platform: PolicyPlatform): string {
   if (tool === "execute") return strip(pyStr(argOr(args, "command", "")));
-  const raw = argOr(args, "file_path", argOr(args, "path", ""));
+  // `file` — аргумент LSP-инструментов: правила с путём применяются и к ним
+  const raw = argOr(args, "file_path", argOr(args, "path", argOr(args, "file", "")));
   // Python: `if not raw: return ""`, затем `str(raw)`
   if (!pyTruthy(raw)) return "";
   return relPath(pyStr(raw), platform);

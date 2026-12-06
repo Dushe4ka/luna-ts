@@ -231,6 +231,57 @@ describe("luna CLI", () => {
     }
   });
 
+  test("luna acp: a signal before the connection exists ends the run with its code", async () => {
+    const { runAcp } = await import("../src/acp/run.ts");
+    const saved = { log: console.log, info: console.info, debug: console.debug };
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+    const before = signals.map((sig) => process.listenerCount(sig));
+    const exits: number[] = [];
+    try {
+      const code = await runAcp(
+        [],
+        deps,
+        { isTTY: false },
+        {
+          exit: (c) => exits.push(c),
+          beforeConnect: () => {
+            expect(signals.map((sig) => process.listenerCount(sig))).toEqual(
+              before.map((n) => n + 1),
+            );
+            process.emit("SIGHUP");
+          },
+        },
+      );
+      expect(code).toBe(129);
+      expect(exits).toEqual([]); // один сигнал — штатная остановка, без принудительного выхода
+      expect(signals.map((sig) => process.listenerCount(sig))).toEqual(before);
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
+  test("luna acp: a second signal forces exit with its code", async () => {
+    const { trapSignals } = await import("../src/acp/run.ts");
+    const first: string[] = [];
+    const exits: number[] = [];
+    const trap = trapSignals(
+      (sig) => first.push(sig),
+      (c) => exits.push(c),
+    );
+    try {
+      process.emit("SIGTERM");
+      expect(trap.caught).toBe("SIGTERM");
+      expect(first).toEqual(["SIGTERM"]);
+      expect(exits).toEqual([]);
+      process.emit("SIGINT"); // остановка зависла — пользователь жмёт Ctrl+C ещё раз
+      expect(exits).toEqual([130]);
+      expect(trap.caught).toBe("SIGTERM");
+      expect(first).toEqual(["SIGTERM"]);
+    } finally {
+      trap.remove();
+    }
+  });
+
   test("usage lists luna acp", async () => {
     expect(await main(["fly"], deps)).toBe(2);
     expect(stderr.join("")).toContain("luna acp\n");

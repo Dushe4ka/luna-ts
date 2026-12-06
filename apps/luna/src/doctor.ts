@@ -14,6 +14,7 @@ import {
   detectLanguage,
   findServer,
   findShell,
+  LSP_SERVERS,
   processAlive,
   type ShellLookup,
   ShellNotFound,
@@ -178,6 +179,17 @@ export function lspCheck(deps: DoctorDeps): Check {
       ok: true,
       info: true,
       detail: "язык проекта не определён ([agent] language)",
+    };
+  }
+  if (serverCandidates(language).length === 0) {
+    // язык вне таблицы (`ruby`, опечатка) — сервер не найдётся никогда, «что поставить» нет
+    return {
+      name: "LSP",
+      ok: false,
+      info: true,
+      detail:
+        `язык '${language}' не поддерживается; ` +
+        `поддерживаются: ${Object.keys(LSP_SERVERS).join(", ")}`,
     };
   }
   const argv = (deps.lspFind ?? findServer)(language, deps.env);

@@ -6,10 +6,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   LocalSandbox,
   LSP_TOOL_NAMES,
@@ -190,6 +191,59 @@ describe("lspTools", () => {
     expect(outside).toContain("outside the project");
     const missing = await call(t.symbol_range, { file: "missing.ts", symbol: "x" });
     expect(missing.startsWith("LSP unavailable: ")).toBe(true);
+  });
+
+  test("симлинк-лист, ведущий из проекта, — LSP unavailable, файл не читается", async () => {
+    const secret = join(base, "secret.ts");
+    writeFileSync(secret, "function leaked() {\n}\n");
+    try {
+      symlinkSync(secret, join(root, "link.ts"), "file");
+    } catch {
+      return; // Windows без прав на симлинки
+    }
+    try {
+      const t = tools();
+      const out = await call(t.symbol_range, { file: "link.ts", symbol: "leaked" });
+      expect(out).toStartWith("LSP unavailable: ");
+      expect(out).toContain("outside the project");
+      expect(out).not.toContain("leaked()");
+      // до сервера дело не дошло: документ не открывался
+      expect(readLog().some((m) => m.method === "textDocument/didOpen")).toBe(false);
+    } finally {
+      rmSync(join(root, "link.ts"), { force: true });
+    }
+  });
+
+  test("симлинк наружу отсекается и тогда, когда resolve его не раскрыл", async () => {
+    const secret = join(base, "secret2.ts");
+    writeFileSync(secret, "function leaked() {\n}\n");
+    try {
+      symlinkSync(secret, join(root, "link2.ts"), "file");
+    } catch {
+      return; // Windows без прав на симлинки
+    }
+    // Workspace, чей resolve не раскрывает последний компонент (как resolveEntry)
+    class LeafWorkspace extends Workspace {
+      override resolve(path: string) {
+        return toAbsPath(join(super.resolve(dirname(path)), basename(path)));
+      }
+    }
+    pool = new LspPool();
+    try {
+      const list = lspTools({
+        workspace: new LeafWorkspace(root),
+        language: "typescript",
+        argv: [process.execPath, FIXTURE],
+        pool,
+        env: { ...process.env, FAKE_LSP_MODE: "ok", FAKE_LSP_LOG: logPath },
+      });
+      const symbolRange = list.find((t) => t.name === "symbol_range");
+      const out = await call(symbolRange, { file: "link2.ts", symbol: "leaked" });
+      expect(out).toBe(`LSP unavailable: outside the project: link2.ts (project root is ${root})`);
+      expect(readLog().some((m) => m.method === "textDocument/didOpen")).toBe(false);
+    } finally {
+      rmSync(join(root, "link2.ts"), { force: true });
+    }
   });
 
   test("путь файла нормализуется: результат — путь относительно корня", async () => {

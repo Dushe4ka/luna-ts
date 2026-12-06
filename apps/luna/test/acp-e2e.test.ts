@@ -181,6 +181,7 @@ function connectTo(p: Bun.Subprocess<"pipe", "pipe", "pipe">): ClientConnection 
 for (const [signal, code] of [
   ["SIGINT", 130],
   ["SIGTERM", 143],
+  ["SIGHUP", 129],
 ] as const) {
   test.skipIf(process.platform === "win32")(
     `${signal} after initialize: exit ${code}`,

@@ -22,6 +22,7 @@ import {
 } from "@luna/core";
 import { loadConfig } from "../config/config.ts";
 import { weeklyDistill } from "../extensions/autoprofiles.ts";
+import { CANCEL_SIGNALS } from "../signals.ts";
 import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
 import {
@@ -474,15 +475,17 @@ function defaultListen(
   return { port: server.port, stop: (force) => server.stop(force === true) };
 }
 
-function untilSignal(): Promise<void> {
+/**
+ * Дождаться SIGINT / SIGTERM / SIGHUP ({@link CANCEL_SIGNALS}). SIGHUP — закрытый терминал:
+ * без него сервер умирал бы без штатной остановки (языковые серверы остались бы сиротами).
+ */
+export function untilSignal(): Promise<void> {
   return new Promise((resolve) => {
     const stop = () => {
-      process.off("SIGTERM", stop);
-      process.off("SIGINT", stop);
+      for (const signal of CANCEL_SIGNALS) process.off(signal, stop);
       resolve();
     };
-    process.on("SIGTERM", stop);
-    process.on("SIGINT", stop);
+    for (const signal of CANCEL_SIGNALS) process.on(signal, stop);
   });
 }
 

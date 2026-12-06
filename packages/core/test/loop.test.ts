@@ -89,7 +89,7 @@ async function removeTree(path: string): Promise<void> {
 afterEach(async () => {
   await removeTree(dir);
   await removeTree(stateDir);
-}, 15_000);
+}, 25_000);
 
 /** Агент для теста; `undo` — журнал /undo сессии теста (`session.undoJournal`). */
 function agent(

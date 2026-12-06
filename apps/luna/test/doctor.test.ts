@@ -273,6 +273,27 @@ describe("luna doctor: LSP", () => {
     expect(out.join("")).toContain("--  LSP     python — сервер не найден");
   });
 
+  test("неизвестный [agent] language — не поддерживается, со списком языков", async () => {
+    const dir = project();
+    writeFileSync(join(dir, ".luna.toml"), '[agent]\nlanguage = "ruby"\n');
+    const asked: string[] = [];
+    const check = await find("LSP", {
+      cwd: dir,
+      lspFind: (language) => {
+        asked.push(language);
+        return null;
+      },
+    });
+    expect(check).toEqual({
+      name: "LSP",
+      ok: false,
+      info: true,
+      detail:
+        "язык 'ruby' не поддерживается; поддерживаются: python, typescript, javascript, go, rust",
+    });
+    expect(asked).toEqual([]);
+  });
+
   test("[agent] language проекта важнее маркеров", async () => {
     const dir = project();
     writeFileSync(join(dir, "tsconfig.json"), "{}");

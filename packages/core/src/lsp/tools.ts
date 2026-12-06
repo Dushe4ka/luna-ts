@@ -8,11 +8,12 @@
  * окружение без секретов (R6), колонка считается в UTF-16 по строкам, разделённым `\n` без
  * хвостового `\r`.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { scrubEnv } from "../platform/env.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { argsPreview, ok, type Tool } from "../tools/base.ts";
 import { type ArgSchema, jsonTool } from "../tools/json.ts";
+import { isWithin } from "../util/fsx.ts";
 import { PathLocks } from "../util/pathlocks.ts";
 import type { Workspace } from "../workspace.ts";
 import type { LspClient, LspDocument, LspLocation, LspSymbol } from "./client.ts";
@@ -93,6 +94,20 @@ function findColumn(lines: readonly string[], line: number, symbol: string): num
   return target === undefined ? 0 : Math.max(0, target.indexOf(symbol));
 }
 
+/**
+ * Путь `file` внутри проекта, канонический (все симлинки раскрыты, включая последний
+ * компонент), иначе ошибка с текстом `Workspace`. `Workspace.resolve` не меняется для других
+ * инструментов; здесь — отдельная проверка прямо перед чтением: файл, подменённый симлинком
+ * наружу, не уходит языковому серверу.
+ */
+function canonicalInside(workspace: Workspace, file: string): AbsPath {
+  const real = realpathSync.native(workspace.resolve(file));
+  if (!isWithin(real, workspace.root)) {
+    throw new Error(`outside the project: ${file} (project root is ${workspace.root})`);
+  }
+  return real as AbsPath;
+}
+
 export function lspTools(opts: LspToolsOptions): Tool[] {
   const { workspace, language, argv } = opts;
   const pool = opts.pool ?? defaultLspPool();
@@ -120,7 +135,7 @@ export function lspTools(opts: LspToolsOptions): Tool[] {
     let path: AbsPath;
     let text: string;
     try {
-      path = workspace.resolve(file);
+      path = canonicalInside(workspace, file);
       text = UTF8.decode(readFileSync(path));
     } catch (err) {
       throw unavailable(err);
