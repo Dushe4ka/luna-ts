@@ -13,6 +13,10 @@ import { dbPath } from "./store.ts";
 
 type Env = Record<string, string | undefined>;
 
+/** Папка не доверенная, а спросить нельзя (Python `luna run --background`). */
+export const NOT_TRUSTED_MESSAGE =
+  "luna: this folder is not trusted yet; open it once with `luna` and confirm";
+
 /** Доверенная ли папка (без вопроса); база или путь папки недоступны — `LunaConfigError`. */
 export function isTrusted(workdir: string, env: Env): boolean {
   const db = dbPath(env);

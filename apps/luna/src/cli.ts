@@ -56,6 +56,7 @@ import {
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
+import { NOT_TRUSTED_MESSAGE } from "./trust.ts";
 import {
   beforeTurn,
   FINAL,
@@ -119,9 +120,9 @@ export interface ServerAddress {
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
 export const REFUSED_MESSAGE = "Luna не запущена: папка не отмечена как доверенная.";
-/** Папка не доверенная, а спросить нельзя (Python `luna run --background`). */
-export const NOT_TRUSTED_MESSAGE =
-  "luna: this folder is not trusted yet; open it once with `luna` and confirm";
+// текст живёт в лёгком `trust.ts`: его берёт и ACP, не подтягивая весь CLI
+export { NOT_TRUSTED_MESSAGE };
+
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
