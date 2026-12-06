@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { ModelRequest } from "@luna/core";
 import {
   AgentManager,
+  type Approver,
   approveAll,
   EventLog,
   FakeProvider,
@@ -21,11 +22,12 @@ import {
   type McpServerSpec,
   ok,
   processAlive,
+  rejectAll,
   Session,
   type Tool,
   toAbsPath,
 } from "@luna/core";
-import type { TurnEvent } from "@luna/protocol";
+import type { ApprovalRequest, TurnEvent } from "@luna/protocol";
 import { type AgentBundle, type BuildAgentOptions, buildAgent } from "../src/agent.ts";
 import { type LunaConfig, loadConfig } from "../src/config/config.ts";
 import { makeSessionBuild, RuntimeRegistry } from "../src/server/runtime.ts";
@@ -469,6 +471,107 @@ describe("manage_mcp hot-add (decision 2026-12-06)", () => {
       "added MCP server 'bad', but it did not start: ",
     );
     expect(events.some((e) => e.event === "reload_requested")).toBe(true);
+  });
+});
+
+describe("approval of mutating MCP tools (decision 2026-12-06)", () => {
+  /** Имена инструментов, для которых в ходе пришёл `approval_needed`. */
+  const asked = (events: TurnEvent[]): string[] =>
+    events.flatMap((e) =>
+      e.event === "approval_needed" ? e.value.action_requests.map((r) => r.name) : [],
+    );
+  /** Подтверждает всё; с `always` — каждый раз эхом `suggested_rule` (кнопка «всегда»). */
+  const recording = (always = false) => {
+    const requests: ApprovalRequest[] = [];
+    const approver: Approver = async (request) => {
+      requests.push(request);
+      return always && request.name !== "manage_mcp"
+        ? { type: "approve", always: request.suggested_rule as string }
+        : { type: "approve" };
+    };
+    return { requests, approver };
+  };
+
+  test("a hot-added mutating tool asks in the same turn; readOnlyHint does not", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call(
+        "manage_mcp",
+        { action: "add", name: "echo", command: BUN, command_args: [SERVER] },
+        "c1",
+      ),
+      FakeProvider.call("echo_echo", { text: "сразу" }, "c2"),
+      FakeProvider.call("echo_readonly_echo", { text: "читаю" }, "c3"),
+      FakeProvider.call("manage_mcp", { action: "remove", name: "echo" }, "c4"),
+      FakeProvider.text("done"),
+    ]);
+    const { requests, approver } = recording();
+    const bundle = await build(fake, { approver });
+    const events = await turn(bundle);
+    expect(requests.map((r) => r.name)).toEqual(["manage_mcp", "echo_echo", "manage_mcp"]);
+    expect(asked(events)).toEqual(["manage_mcp", "echo_echo", "manage_mcp"]);
+    expect(toolResults(events).every((r) => r.ok)).toBe(true);
+  });
+
+  test("always saves a rule: the next call of the same MCP tool runs without asking", async () => {
+    projectMcp({ echo: echoSpec("always") });
+    const fake = new FakeProvider([
+      FakeProvider.call("echo_echo", { text: "первый" }, "c1"),
+      FakeProvider.call("echo_echo", { text: "второй" }, "c2"),
+      FakeProvider.text("done"),
+      FakeProvider.call("echo_echo", { text: "после пересборки" }, "c3"),
+      FakeProvider.text("done"),
+    ]);
+    const { requests, approver } = recording(true);
+    const bundle = await build(fake, { approver });
+    pidOf("always");
+    const events = await turn(bundle);
+    expect(requests.map((r) => r.suggested_rule)).toEqual(["echo_echo:"]);
+    expect(toolResults(events)).toEqual([
+      { name: "echo_echo", ok: true },
+      { name: "echo_echo", ok: true },
+    ]);
+    expect(events.some((e) => e.event === "notice" && e.level === "warn")).toBe(false);
+    const saved = readFileSync(join(tmp, ".luna", "permissions.toml"), "utf8");
+    expect(saved.replaceAll("\r\n", "\n")).toContain('allow = [\n    "echo_echo:",\n]');
+    // правило из файла действует и в новой сборке агента
+    const again = await build(fake, { approver, previous: bundle });
+    const next = await turn(again);
+    expect(requests).toHaveLength(1);
+    expect(toolResults(next)).toEqual([{ name: "echo_echo", ok: true }]);
+  });
+
+  test("without an approver (luna run without --yes) a mutating MCP call is refused", async () => {
+    projectMcp({ echo: echoSpec("headless") });
+    const fake = new FakeProvider([
+      FakeProvider.call("echo_echo", { text: "нельзя" }, "c1"),
+      FakeProvider.call("echo_readonly_echo", { text: "можно" }, "c2"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(fake, { approver: rejectAll });
+    pidOf("headless");
+    const events = await turn(bundle);
+    expect(toolResults(events)).toEqual([
+      { name: "echo_echo", ok: false },
+      { name: "echo_readonly_echo", ok: true },
+    ]);
+    expect(JSON.stringify(fake.requests[1]?.messages.at(-1))).toContain(
+      "echo_echo needs approval; rerun with --yes to allow changes",
+    );
+  });
+
+  test("--yes (yolo) runs a mutating MCP tool without asking", async () => {
+    projectMcp({ echo: echoSpec("yolo") });
+    const fake = new FakeProvider([
+      FakeProvider.call("echo_echo", { text: "да" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const { requests, approver } = recording();
+    const bundle = await buildAgent(config({ yolo: true }), { provider: fake, env, approver });
+    bundles.push(bundle);
+    pidOf("yolo");
+    const events = await turn(bundle);
+    expect(requests).toEqual([]);
+    expect(toolResults(events)).toEqual([{ name: "echo_echo", ok: true }]);
   });
 });
 

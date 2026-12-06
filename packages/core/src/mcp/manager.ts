@@ -416,10 +416,13 @@ export class McpManager {
       }
       return this.toOutput(label, result);
     };
+    const mutating = tool.annotations?.readOnlyHint !== true;
     return {
       name,
       description,
-      mutating: tool.annotations?.readOnlyHint !== true,
+      mutating,
+      // мутирующий MCP-инструмент по умолчанию спрашивает (в Python — нет; решение 2026-12-06)
+      requiresApproval: mutating,
       spec: { name, description, parameters },
       describe: (args) => `${label} ${argsPreview(args)}`,
       async invoke(ctx, args) {

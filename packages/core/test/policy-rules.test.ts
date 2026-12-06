@@ -697,6 +697,26 @@ describe("Rules (test_policy.py)", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  test("a whole-tool rule is saved only for tools that ask by requiresApproval", () => {
+    const whole = new Set(["srv_write"]);
+    for (const rule of ["srv_write:", "srv_write:*"]) {
+      expect(() => checkRuleSafe(rule, POSIX)).toThrow(UnsafeRule);
+      expect(() => checkRuleSafe(rule, POSIX, whole)).not.toThrow();
+    }
+    // остальные проверки не ослабляются
+    for (const rule of ["write_file:*", "manage_mcp:", "*:*", "execute:*", "execute:bash *"]) {
+      expect(() => checkRuleSafe(rule, POSIX, whole)).toThrow(UnsafeRule);
+    }
+    const path = join(dir, "permissions.toml");
+    expect(() => appendRule(path, "srv_write:")).toThrow(UnsafeRule);
+    appendRule(path, "srv_write:", "allow", POSIX, whole);
+    const loaded = Rules.load([path], POSIX);
+    expect(loaded.allow).toEqual(["srv_write:"]);
+    // пустой шаблон совпадает с вызовом без пути
+    expect(loaded.match("srv_write", { text: "x" })).toBe("allow");
+    expect(loaded.match("srv_write", { path: "a.txt" })).toBeNull();
+  });
+
   test("UnsafeRule messages match Python", () => {
     expect(() => checkRuleSafe("execute:$X *", POSIX)).toThrow(
       "refusing to save 'execute:$X *': '$X' is not a plain program name",
