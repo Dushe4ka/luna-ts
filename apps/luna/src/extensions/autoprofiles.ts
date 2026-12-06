@@ -796,16 +796,24 @@ export function makeOnRecorded(
   };
 }
 
-/** Провайдер и модель роли `fast` через `gate` (нет ключа — `LunaConfigError`). */
+/**
+ * Провайдер и модель роли `fast` через `gate` (нет ключа — `LunaConfigError`). `base` —
+ * подменённый основной адаптер (тесты CLI, `CliDeps.makeProvider`); модель тогда —
+ * `config.model` или `"fake-model"`, как у `buildAgent`.
+ */
 export function fastTarget(
   config: LunaConfig,
   env: Env,
   gate: RateGate,
+  opts: { base?: Provider } = {},
 ): { provider: Provider; model: string } {
   const registry = mergeProviders(config.customProviders);
   const wrap = (p: Provider): Provider => gated(p, gate);
   const roles = rolesFromConfig(config, registry, env, wrap);
-  const { provider, model } = buildProvider(config.provider, config.model, { env, registry });
+  const { provider, model } =
+    opts.base !== undefined
+      ? { provider: opts.base, model: config.model || "fake-model" }
+      : buildProvider(config.provider, config.model, { env, registry });
   return roles.get("fast", wrap(provider), model);
 }
 

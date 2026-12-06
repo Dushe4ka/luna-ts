@@ -88,12 +88,19 @@ export function loadSubagentsFor(
   return specsOf(readAll(workdir, env), onWarn);
 }
 
-/** `(name, description)` каждого доступного субагента. */
-export function subagentSummaries(workdir: string, env: Env): Array<[string, string]> {
-  return Object.values(loadSubagentsFor(workdir, env)).map((s): [string, string] => [
-    s.name,
-    s.description,
-  ]);
+/**
+ * `(name, description)` каждого доступного субагента. `project: false` — без проектного
+ * файла (`luna agents` в недоверенной папке).
+ */
+export function subagentSummaries(
+  workdir: string,
+  env: Env,
+  opts: { project?: boolean } = {},
+): Array<[string, string]> {
+  const paths = subagentFiles(workdir, env);
+  // недоверенная папка: проектный файл не открывается вовсе
+  const specs = specsOf((opts.project === false ? paths.slice(0, 1) : paths).map(readFile));
+  return Object.values(specs).map((s): [string, string] => [s.name, s.description]);
 }
 
 export interface SubagentCatalogOptions {
