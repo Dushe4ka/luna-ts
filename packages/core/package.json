@@ -10,6 +10,8 @@
     "@luna/protocol": "workspace:*",
     "@modelcontextprotocol/client": "2.4.0",
     "smol-toml": "1.9.1",
+    "vscode-jsonrpc": "10.0.2",
+    "vscode-languageserver-protocol": "3.18.7",
     "yaml": "2.8.1",
     "zod": "4.6.7"
   }

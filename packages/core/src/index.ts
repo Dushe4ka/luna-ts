@@ -4,6 +4,7 @@ export * from "./context.ts";
 export * from "./errors.ts";
 export * from "./hooks.ts";
 export * from "./loop.ts";
+export * from "./lsp/index.ts";
 export * from "./mcp/index.ts";
 export * from "./memory.ts";
 export * from "./models/catalog.ts";
