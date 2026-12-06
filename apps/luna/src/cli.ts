@@ -218,6 +218,8 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
       const { runDoctor } = await import("./doctor.ts");
       return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });
     },
+    // скрытая (нет в USAGE): смоук собранного бинарника проверяет, что OpenTUI встроен
+    "__tui-selfcheck": async () => (await import("./tui/selfcheck.tsx")).runTuiSelfcheck,
   },
 );
 

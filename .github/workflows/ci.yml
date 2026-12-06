@@ -23,3 +23,8 @@ jobs:
         if: hashFiles('apps/luna/src/cli.ts') != ''
       - run: bun run smoke
         if: runner.os != 'Windows' && hashFiles('apps/luna/src/cli.ts') != ''
+      # остальные смоуки на Windows не идут, а встроенную нативную библиотеку OpenTUI нужно
+      # проверить на всех трёх ОС
+      - run: bash scripts/ci/smoke-tui.sh dist/luna
+        if: runner.os == 'Windows' && hashFiles('apps/luna/src/cli.ts') != ''
+        shell: bash

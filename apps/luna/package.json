@@ -9,7 +9,13 @@
     "@luna/client": "workspace:*",
     "@luna/core": "workspace:*",
     "@luna/protocol": "workspace:*",
+    "@opentui/core": "0.9.13",
+    "@opentui/react": "0.9.13",
     "hono": "4.13.19",
+    "react": "19.2.9",
     "smol-toml": "1.9.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18"
   }
 }
