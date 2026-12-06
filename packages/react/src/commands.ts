@@ -4,7 +4,7 @@
  * В `@luna/protocol` таблицы справки нет, а импорт реестра приложения (`apps/luna`) отсюда
  * запрещён, поэтому `HELP` — статическая таблица. Источник — Python `HELP`
  * (`luna/repl/commands.py`, порядок `builtin.py`): с TS-реестром `apps/luna/src/commands`
- * совпадает дословно, кроме `/theme`, которую TS-реестр пока не регистрирует.
+ * совпадает дословно.
  */
 import type { CommandInfo } from "@luna/protocol";
 

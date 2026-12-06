@@ -74,6 +74,30 @@ export interface SessionStoreOptions {
   timers?: WatchTimers;
   /** Часы для длительности инструментов, мс; по умолчанию — `timers.now()`. */
   now?: () => number;
+  /**
+   * Не транспортная ошибка наблюдателя вне хода (сбой редьюсера и т. п., R6): по умолчанию —
+   * `console.error`. `ServerError` (сеть, ответ сервера) сюда не идёт: следующий проход
+   * наблюдателя попробует снова, как в Python.
+   */
+  onError?: (err: unknown) => void;
+}
+
+/** Запись ленты от клиента: эхо команды, её ответ или уведомление (Python `transcript.mount`). */
+export type FeedEntry =
+  | { kind: "user"; text: string }
+  | { kind: "system"; text: string }
+  | { kind: "notice"; level: NoticeLevel; text: string };
+
+/** Настройки `send`. */
+export interface SendTurnOptions {
+  images?: WireImage[];
+  /** Перечитать конфигурацию агента после хода (эффект `reload_after_turn`, `/init`). */
+  reloadAfter?: boolean;
+  /**
+   * Показать текст сообщением пользователя (по умолчанию да). `false` — промпт команды: строка
+   * команды уже показана (Python `_send(..., echo=None)`).
+   */
+  echo?: boolean;
 }
 
 /** Часы и сон цикла наблюдателя; тесты подставляют поддельные. */
@@ -154,6 +178,7 @@ export class SessionStore {
   private readonly scheduler: Scheduler;
   private readonly timers: WatchTimers;
   private readonly now: () => number;
+  private readonly onError: (err: unknown) => void;
   private readonly listeners = new Set<() => void>();
 
   private items: Item[] = [];
@@ -205,6 +230,7 @@ export class SessionStore {
     this.timers = opts.timers ?? realWatchTimers;
     const timers = this.timers;
     this.now = opts.now ?? (() => timers.now());
+    this.onError = opts.onError ?? ((err) => console.error("luna: наблюдатель сессии:", err));
     this.snapshot = this.build();
   }
 
@@ -249,8 +275,24 @@ export class SessionStore {
     this.changed();
   }
 
+  /**
+   * Добавить запись клиента в ленту (эхо slash-команды, её ответ, уведомление). После
+   * `dispose` ничего не делает.
+   */
+  append(entry: FeedEntry): void {
+    if (this.disposed) return;
+    this.push({ ...entry, id: this.id() });
+  }
+
+  /** Очистить ленту (`/clear`). Во время хода ничего не делает: стёрся бы живой ответ. */
+  clear(): void {
+    if (this.disposed || this.turnActive()) return;
+    this.resetFeed();
+    this.changed();
+  }
+
   /** Отправить сообщение и стримить ход в ленту. */
-  async send(text: string, opts: { images?: WireImage[] } = {}): Promise<void> {
+  async send(text: string, opts: SendTurnOptions = {}): Promise<void> {
     if (this.disposed) return;
     if (this.turnActive()) {
       this.push({
@@ -264,7 +306,7 @@ export class SessionStore {
     // один поток на сессию: наблюдатель вне хода закрывается на время хода (Python
     // `stop_watching` в `_send`) и снова запускается после него
     this.stopWatching();
-    this.push({ kind: "user", id: this.id(), text });
+    if (opts.echo !== false) this.push({ kind: "user", id: this.id(), text });
     this.busy = true;
     this.error = null;
     this.turnUsage = emptyUsage();
@@ -275,6 +317,7 @@ export class SessionStore {
         workdir: this.workdir,
         signal: abort.signal,
         ...(opts.images ? { images: opts.images } : {}),
+        ...(opts.reloadAfter ? { reloadAfter: true } : {}),
       });
       for await (const event of stream) {
         if (this.disposed) break;
@@ -377,8 +420,10 @@ export class SessionStore {
         this.track(event);
         this.applyOutOfTurn(event);
       }
-    } catch {
-      // Python тоже глотает ServerError наблюдателя: следующий attach попробует снова
+    } catch (err) {
+      // Python тоже глотает ServerError наблюдателя: следующий attach попробует снова. Прочее
+      // (сбой редьюсера) не теряется молча (R6)
+      if (!(err instanceof ServerError)) this.onError(err);
     } finally {
       signal.removeEventListener("abort", stop);
       if (this.watchAbort === watch) this.watchAbort = null;

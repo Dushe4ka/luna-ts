@@ -1,0 +1,401 @@
+/**
+ * Приложение TUI (перенос `LunaApp` из `PY/luna/tui/app.py` и управляющей части `ChatPane` из
+ * `PY/luna/tui/chat.py`): раскладка, фокус, клавиши, slash-команды и их эффекты, опрос
+ * `/agents`, тосты, смена сессии.
+ *
+ * Раскладка (`luna.tcss`): сайдбар сессий слева (ширина 30, фон `panel`) и колонка чата на всю
+ * оставшуюся ширину — лента, поле ввода, строка статуса; внизу во всю ширину — подсказка клавиш
+ * (Textual `Footer`). Тосты — справа сверху, модалки — поверх всего.
+ *
+ * Клавиши: Ctrl+B — сайдбар, Ctrl+N — новая сессия, Ctrl+G — текст поля в фон, Esc — отмена
+ * хода, Tab — фокус между сайдбаром и полем, Ctrl+C — отмена хода или подсказка (второе
+ * нажатие в течение секунды — выход с кодом 130), Ctrl+Q — выход.
+ *
+ * Узкий терминал (Review Focus 1): в Python сайдбар не прячется сам. Колонка чата не уже
+ * {@link CHAT_MIN_WIDTH}; если рядом с сайдбаром ей не хватает места, сайдбар не рисуется
+ * (Ctrl+B его не вернёт, пока терминал не станет шире).
+ */
+import type { LunaClient } from "@luna/client";
+import { ServerError } from "@luna/client";
+import {
+  readable,
+  SessionStore,
+  SessionsStore,
+  useCommands,
+  useLunaSession,
+  useSessions,
+} from "@luna/react";
+import { TextAttributes } from "@opentui/core";
+import { useKeyboard, useTerminalDimensions } from "@opentui/react";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import type { Env } from "../commands/base.ts";
+import { resolveTheme, type ThemeSpec } from "../ui/themes/index.ts";
+import { AgentsPoller } from "./agents-poll.ts";
+import {
+  type ChatController,
+  createChatController,
+  type StatusFields,
+} from "./chat-controller.tsx";
+import { ChatInput, type ChatInputHandle } from "./input.tsx";
+import { ApprovalModal } from "./modals/approval.tsx";
+import { ModalLayer } from "./modals/layer.tsx";
+import { motionEnabled } from "./motion.ts";
+import { PulseProvider } from "./pulse.tsx";
+import { SessionsSidebar, SIDEBAR_WIDTH } from "./sidebar.tsx";
+import { StatusBar } from "./status-bar.tsx";
+import { buildTuiTheme, SyntaxStyleProvider, ThemeContext, useTheme } from "./theme.ts";
+import { ToastStore, Toasts } from "./toasts.tsx";
+import { Transcript } from "./transcript.tsx";
+
+/** Минимальная ширина колонки чата. */
+export const CHAT_MIN_WIDTH = 30;
+/** Период опроса `/agents`, мс (Python `set_interval(3.0, self._tick)`). */
+export const POLL_MS = 3_000;
+/** Окно второго Ctrl+C для выхода, мс. */
+export const CTRL_C_WINDOW_MS = 1_000;
+/** Код выхода по двойному Ctrl+C (как у прерванного процесса). */
+export const EXIT_INTERRUPTED = 130;
+
+/** Подсказка Ctrl+C без хода (Python `action_cancel_turn`, дословно). */
+export const EXIT_HINT = "Ctrl+Q или /exit — выйти.";
+/** Смена сессии во время хода (Python `_turn_running`). */
+export const SWITCH_REFUSAL = "Дождитесь окончания ответа, затем переключайте сессию.";
+
+export interface LunaAppProps {
+  client: LunaClient;
+  workdir: string;
+  sessionId: string;
+  provider: string;
+  model: string | null;
+  /** Настройка темы: `auto` или id темы. */
+  themeChoice: string;
+  /** Тёмный ли фон терминала (во что разрешается `auto`), R3. */
+  darkTerminal: boolean;
+  /** `ui.motion`; `NO_MOTION` и `TEXTUAL_ANIMATIONS=none` из `env` тоже выключают анимацию. */
+  motion: boolean;
+  env: Env;
+  /** Предупреждения загрузки тем — тостами после монтирования (R3). */
+  themeWarnings?: readonly string[];
+  /** Выход из приложения (`/exit`, Ctrl+Q — 0, двойной Ctrl+C — 130). */
+  onExit?(code: number): void;
+  /** Период опроса `/agents`, мс (тесты укорачивают); по умолчанию {@link POLL_MS}. */
+  pollMs?: number;
+}
+
+/** Приложение TUI; тема и анимация — свои провайдеры контекста внутри. */
+export function LunaApp(props: LunaAppProps): ReactNode {
+  const [spec, setSpec] = useState<ThemeSpec>(
+    () =>
+      resolveTheme(props.themeChoice, { darkTerminal: props.darkTerminal, env: props.env }).theme,
+  );
+  const theme = buildTuiTheme(spec);
+  return (
+    <ThemeContext.Provider value={theme}>
+      <PulseProvider enabled={motionEnabled(props.env, props.motion)}>
+        <SyntaxStyleProvider>
+          <AppShell {...props} onTheme={setSpec} />
+        </SyntaxStyleProvider>
+      </PulseProvider>
+    </ThemeContext.Provider>
+  );
+}
+
+/** Подсказка клавиш внизу (Textual `Footer` по `BINDINGS` Python). */
+function Footer(): ReactNode {
+  const { color } = useTheme();
+  const keys: ReadonlyArray<readonly [string, string]> = [
+    ["^b", "Панель"],
+    ["^n", "Новая сессия"],
+    ["^g", "В фон"],
+  ];
+  return (
+    <box
+      height={1}
+      flexShrink={0}
+      flexDirection="row"
+      backgroundColor={color.panel}
+      overflow="hidden"
+    >
+      <text wrapMode="none">
+        {keys.map(([key, label]) => (
+          <span key={key}>
+            <span fg={color.accent} attributes={TextAttributes.BOLD}>{` ${key} `}</span>
+            <span fg={color.text}>{`${label} `}</span>
+          </span>
+        ))}
+      </text>
+    </box>
+  );
+}
+
+function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): ReactNode {
+  const { client, workdir } = props;
+  const { color } = useTheme();
+  const { width } = useTerminalDimensions();
+
+  const toasts = useMemo(() => new ToastStore(), []);
+  useEffect(() => () => toasts.dispose(), [toasts]);
+
+  const [sessionId, setSessionId] = useState(props.sessionId);
+  // баннер — один раз, на сессии, с которой TUI открылся (Python `on_mount`); смена сессии и
+  // `/clear` его убирают
+  const [banner, setBanner] = useState(true);
+  const store = useMemo(
+    () => new SessionStore({ client, sessionId, workdir }),
+    [client, sessionId, workdir],
+  );
+  const view = useLunaSession(store);
+  const sessions = useMemo(() => new SessionsStore({ client, workdir }), [client, workdir]);
+  useEffect(() => () => sessions.dispose(), [sessions]);
+  const sessionsView = useSessions(sessions);
+  const commands = useCommands(client, workdir);
+
+  const [sidebarOn, setSidebarOn] = useState(true);
+  const [focus, setFocus] = useState<"input" | "sidebar">("input");
+  const [modals, setModals] = useState<ReadonlyArray<{ key: string; node: ReactNode }>>([]);
+  const [deciding, setDeciding] = useState<string | null>(null);
+  const [lines, setLines] = useState(0);
+  const [status, setStatus] = useState<StatusFields>({
+    provider: props.provider,
+    model: props.model ?? "",
+    plan: false,
+    usageSummary: "",
+    pinned: 0,
+    undoDepth: 0,
+  });
+
+  const input = useRef<ChatInputHandle>(null);
+  const busy = view.busy || lines > 0;
+  const live = useRef({ store, sessionId, busy, commands, sessionsView });
+  live.current = { store, sessionId, busy, commands, sessionsView };
+
+  // контроллер команд и хода: один на приложение, состояние читает из `live`
+  const [chat] = useState<ChatController>(() =>
+    createChatController({
+      client,
+      workdir,
+      env: props.env,
+      darkTerminal: props.darkTerminal,
+      themeChoice: props.themeChoice,
+      live: () => live.current,
+      input: () => input.current,
+      toast: (text, opts) => toasts.push(text, opts),
+      setLines,
+      setModals,
+      setStatus,
+      onTheme: props.onTheme,
+      openSession: (id, checkBusy) => openSession(id, checkBusy),
+      newSession: (checkBusy) => newSession(checkBusy),
+      refreshSessions: () => sessions.refresh(),
+      hideBanner: () => setBanner(false),
+      exit: (code) => props.onExit?.(code),
+    }),
+  );
+
+  const poller = useMemo(
+    () =>
+      new AgentsPoller({
+        agents: () => client.agents(),
+        openSessionId: () => live.current.sessionId,
+        isBusy: () => chat.isBusy(),
+        sessionsRunning: () => live.current.sessionsView.anyRunning,
+        toast: (text, level) => toasts.push(text, { level }),
+        refreshSessions: () => sessions.refresh(),
+        reloadHistory: () => chat.reloadHistory(live.current.store, true),
+        watch: () => live.current.store.startWatching(),
+      }),
+    [client, sessions, toasts, chat],
+  );
+  chat.setPoller(poller);
+  useEffect(() => {
+    const id = setInterval(() => void poller.tick(), props.pollMs ?? POLL_MS);
+    return () => clearInterval(id);
+  }, [poller, props.pollMs]);
+
+  // открытие сессии: история, строка статуса, наблюдение вне хода (R6); старое хранилище — dispose
+  useEffect(() => {
+    void (async () => {
+      await chat.reloadHistory(store);
+      store.startWatching();
+    })();
+    return () => store.dispose();
+  }, [store, chat]);
+
+  // предупреждения тем — тостами после монтирования (R3)
+  const warnings = props.themeWarnings;
+  useEffect(() => {
+    for (const w of warnings ?? []) toasts.push(w, { level: "warn" });
+  }, [warnings, toasts]);
+
+  // ошибки списка сессий — тостом (Python показывал их в сайдбаре)
+  const shownError = useRef<string | null>(null);
+  useEffect(() => {
+    const error = sessionsView.error;
+    if (error !== null && error !== shownError.current) toasts.push(error, { level: "error" });
+    shownError.current = error;
+  }, [sessionsView.error, toasts]);
+
+  /** Открыть сессию (Python `_open_thread`); во время хода — отказ тостом. */
+  function openSession(id: string, checkBusy = true): void {
+    if (checkBusy && chat.isBusy()) {
+      toasts.push(SWITCH_REFUSAL);
+      return;
+    }
+    setFocus("input");
+    if (id === live.current.sessionId) {
+      // та же сессия — только перечитать (Python перечитывает всегда)
+      live.current.store.stopWatching();
+      void chat.reloadHistory().then(() => live.current.store.startWatching());
+      return;
+    }
+    setBanner(false);
+    setSessionId(id);
+  }
+
+  /** Новая сессия в папке (Ctrl+N, «+ новая сессия», `/new`). */
+  async function newSession(checkBusy = true): Promise<void> {
+    if (checkBusy && chat.isBusy()) {
+      toasts.push(SWITCH_REFUSAL);
+      return;
+    }
+    let id: string;
+    try {
+      id = await client.createSession(workdir);
+    } catch (err) {
+      toasts.push(err instanceof ServerError ? readable(err) : String(err), { level: "error" });
+      return;
+    }
+    openSession(id, false);
+  }
+
+  const lastCtrlC = useRef(Number.NEGATIVE_INFINITY);
+  const fitsSidebar = width >= SIDEBAR_WIDTH + CHAT_MIN_WIDTH;
+  const showSidebar = sidebarOn && fitsSidebar;
+  const sidebarFocused = focus === "sidebar" && showSidebar;
+  const latestKeys = useRef({ showSidebar, sidebarFocused });
+  latestKeys.current = { showSidebar, sidebarFocused };
+
+  useKeyboard((key) => {
+    const { showSidebar: shown, sidebarFocused: inSidebar } = latestKeys.current;
+    if (key.ctrl && !key.meta) {
+      switch (key.name) {
+        case "c": {
+          key.preventDefault();
+          const now = performance.now();
+          if (now - lastCtrlC.current < CTRL_C_WINDOW_MS) {
+            props.onExit?.(EXIT_INTERRUPTED);
+            return;
+          }
+          lastCtrlC.current = now;
+          if (chat.isBusy()) void chat.cancel();
+          else toasts.push(EXIT_HINT, { timeoutMs: 3_000 });
+          return;
+        }
+        case "q":
+          key.preventDefault();
+          props.onExit?.(0);
+          return;
+        case "b":
+          key.preventDefault();
+          setSidebarOn((on) => !on);
+          if (inSidebar) setFocus("input");
+          return;
+        case "n":
+          key.preventDefault();
+          void newSession();
+          return;
+        case "g":
+          key.preventDefault();
+          void chat.sendBackgroundFromInput();
+          return;
+        default:
+          return;
+      }
+    }
+    if (key.meta) return;
+    if (key.name === "escape") {
+      // поле ввода отменяет ход само (обработчики глобальные идут раньше поля): здесь — только
+      // когда фокус на сайдбаре; `preventDefault` не нужен
+      if (inSidebar && chat.isBusy()) void chat.cancel();
+      return;
+    }
+    if (key.name === "tab") {
+      if (inSidebar) {
+        key.preventDefault();
+        setFocus("input");
+        return;
+      }
+      if (!shown) return;
+      // Tab в поле подставляет команду из открытого списка (поле зовёт `preventDefault`);
+      // поле разбирает клавишу после глобальных обработчиков, поэтому решение — после него
+      queueMicrotask(() => {
+        if (!key.defaultPrevented) setFocus("sidebar");
+      });
+    }
+  });
+
+  const approval = view.approvals.find((a) => a.call_id !== deciding);
+  const layer: ReactNode[] = modals.map((m) => <Fragment key={m.key}>{m.node}</Fragment>);
+  if (approval !== undefined) {
+    layer.push(
+      <ApprovalModal
+        key={`approval-${approval.call_id}`}
+        request={approval}
+        onDecide={(decision) => {
+          setDeciding(approval.call_id);
+          void store.decide(approval.call_id, decision).finally(() => setDeciding(null));
+        }}
+      />,
+    );
+  }
+
+  return (
+    <box width="100%" height="100%" flexDirection="column" backgroundColor={color.bg}>
+      <box flexDirection="row" flexGrow={1} minHeight={0}>
+        {showSidebar ? (
+          <SessionsSidebar
+            store={sessions}
+            workdir={workdir}
+            currentId={sessionId}
+            focused={sidebarFocused && modals.length === 0 && approval === undefined}
+            onSelect={(id) => openSession(id)}
+            onNew={() => void newSession()}
+          />
+        ) : null}
+        <box
+          flexDirection="column"
+          flexGrow={1}
+          flexShrink={1}
+          minWidth={CHAT_MIN_WIDTH}
+          backgroundColor={color.bg}
+        >
+          <Transcript key={sessionId} view={view} banner={banner} />
+          <ChatInput
+            workdir={workdir}
+            commands={commands}
+            busy={busy}
+            focused={!sidebarFocused}
+            planMode={status.plan}
+            onSubmit={(text) => chat.submit(text)}
+            onCancel={() => void chat.cancel()}
+            onRefused={(text) => toasts.push(text, { level: "warn" })}
+            handleRef={input}
+          />
+          <StatusBar
+            model={status.model}
+            provider={status.provider}
+            costUsd={view.cost ?? 0}
+            usageSummary={status.usageSummary}
+            contextFile={null}
+            planMode={status.plan}
+            undoDepth={status.undoDepth}
+            pinned={status.pinned}
+          />
+        </box>
+      </box>
+      <Footer />
+      <Toasts store={toasts} />
+      <ModalLayer>{layer}</ModalLayer>
+    </box>
+  );
+}

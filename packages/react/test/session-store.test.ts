@@ -983,3 +983,105 @@ describe("SessionStore: цикл наблюдателя", () => {
     store.dispose();
   });
 });
+
+describe("SessionStore: команды TUI (задача 5b-5)", () => {
+  test("append: эхо строки, ответ команды и уведомление идут в ленту по порядку", () => {
+    const { store, scheduler } = makeStore();
+    store.append({ kind: "user", text: "/usage" });
+    store.append({ kind: "system", text: "turns: 1" });
+    store.append({ kind: "notice", level: "warn", text: "осторожно" });
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "user", text: "/usage" },
+      { kind: "system", text: "turns: 1" },
+      { kind: "notice", level: "warn", text: "осторожно" },
+    ]);
+  });
+
+  test("clear очищает ленту; во время хода ничего не делает", async () => {
+    const hold = gate();
+    const { store, scheduler } = makeStore({ hold: hold.wait });
+    store.append({ kind: "system", text: "старое" });
+    store.clear();
+    scheduler.flush();
+    expect(store.getSnapshot().items).toEqual([]);
+    const turn = store.send("ход");
+    store.clear();
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([{ kind: "user", text: "ход" }]);
+    hold.open();
+    await turn;
+  });
+
+  test("send с echo: false не добавляет сообщение пользователя; reloadAfter уходит клиенту", async () => {
+    const { store, calls, scheduler } = makeStore({
+      events: [{ event: "text_delta", text: "ок" }],
+    });
+    await store.send("промпт /init", { echo: false, reloadAfter: true });
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "assistant", text: "ок", done: true },
+    ]);
+    expect(calls.send[0]?.options).toMatchObject({ workdir: "/w", reloadAfter: true });
+  });
+
+  test("send без reloadAfter не передаёт флаг", async () => {
+    const { store, calls } = makeStore();
+    await store.send("привет");
+    expect(calls.send[0]?.options).not.toHaveProperty("reloadAfter");
+  });
+});
+
+describe("SessionStore: ошибки наблюдателя (R6)", () => {
+  test("не транспортная ошибка уходит в onError, ServerError — нет", async () => {
+    const { client } = fakeClient();
+    let pass = 0;
+    client.attach = async function* () {
+      pass += 1;
+      yield* [];
+      if (pass === 1) throw new ServerError("connection to the Luna server dropped: x");
+      throw new TypeError("сломался редьюсер");
+    };
+    const errors: unknown[] = [];
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+      onError: (err) => errors.push(err),
+    });
+    const signal = new AbortController().signal;
+    expect(await store.watchOutOfTurn(signal)).toBe(false);
+    expect(errors).toEqual([]);
+    expect(await store.watchOutOfTurn(signal)).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain("сломался редьюсер");
+    store.dispose();
+  });
+
+  test("по умолчанию — console.error", async () => {
+    const { client } = fakeClient();
+    client.attach = async function* () {
+      yield* [];
+      throw new Error("бум");
+    };
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    const original = console.error;
+    const logged: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
+    };
+    try {
+      await store.watchOutOfTurn(new AbortController().signal);
+    } finally {
+      console.error = original;
+    }
+    expect(logged).toHaveLength(1);
+    store.dispose();
+  });
+});

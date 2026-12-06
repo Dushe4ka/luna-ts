@@ -196,11 +196,7 @@ const first = (r: CommandResult) => r.notices[0] ?? { level: "", text: "" };
 
 describe("ported from test_command_registry.py", () => {
   test("test_all_24_repl_commands_are_registered", () => {
-    // /theme — фаза 5
-    const later = new Set(["/theme"]);
-    for (const name of BUILTIN_ORDER) {
-      if (!later.has(name)) expect(REGISTRY.has(name)).toBe(true);
-    }
+    for (const name of BUILTIN_ORDER) expect(REGISTRY.has(name)).toBe(true);
     expect(new Set(listCommands(new Map()).map((c) => c.kind))).toEqual(
       new Set(["ui", "read", "mutate", "prompt"]),
     );
@@ -765,5 +761,41 @@ describe("/fork", () => {
     const child = env.forks[0];
     expect(child?.id).toBe(String(res.effects.session));
     expect(child ? texts(child) : []).toEqual(["q", "a"]);
+  });
+});
+
+describe("/theme (PY builtin.py `_theme`, R7)", () => {
+  test("без аргумента — эффект pick_theme с текущей темой, без уведомлений", async () => {
+    const env = bareEnv();
+    env.cfg = { ...env.cfg, theme: "daymoon" };
+    expect(await run(env, "/theme")).toEqual(
+      commandResult({ effects: { pick_theme: { current: "daymoon" } } }),
+    );
+  });
+
+  test("тема по id сохраняется в ui.theme и приходит эффектом theme", async () => {
+    const env = bareEnv();
+    const result = await run(env, "/theme daymoon-cb");
+    expect(result.effects).toEqual({ theme: "daymoon-cb" });
+    expect(result.notices).toEqual([
+      { level: "info", text: "тема → Дневная луна · для дальтоников" },
+    ]);
+    const saved = readFileSync(join(env.env.XDG_CONFIG_HOME ?? "", "luna", "config.toml"), "utf8");
+    expect(saved).toContain('theme = "daymoon-cb"');
+  });
+
+  test("auto — «Авто (по фону терминала)»", async () => {
+    const result = await run(bareEnv(), "/theme auto");
+    expect(result.notices).toEqual([{ level: "info", text: "тема → Авто (по фону терминала)" }]);
+    expect(result.effects).toEqual({ theme: "auto" });
+  });
+
+  test("неизвестная тема — ошибка со списком, без эффектов и без записи", async () => {
+    const env = bareEnv();
+    const result = await run(env, "/theme nope");
+    expect(result.effects).toEqual({});
+    expect(result.notices[0]?.level).toBe("error");
+    expect(result.notices[0]?.text).toStartWith("нет темы 'nope'; есть: auto, moonlight, daymoon");
+    expect(existsSync(join(env.env.XDG_CONFIG_HOME ?? "", "luna", "config.toml"))).toBe(false);
   });
 });

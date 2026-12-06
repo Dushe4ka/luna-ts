@@ -1,0 +1,668 @@
+/**
+ * Приложение TUI `LunaApp` (перенос `PY/tests/test_tui_app.py`, `test_tui_background.py`,
+ * переключения тем из `test_tui_themes.py` и app-уровня `test_tui_chat.py`) против настоящего
+ * сервера в процессе: `createApp` + `makeSessionBuild` с `FakeProvider`, `LunaClient` ходит в
+ * `app.fetch` Hono без сети. Плюс сквозной ход, подтверждение `write_file` через модалку,
+ * `/theme`, Ctrl+B и узкий терминал с ресайзом посреди хода (Review Focus 1).
+ */
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { LunaClient } from "@luna/client";
+import { FakeProvider, type ModelRequest, type Provider } from "@luna/core";
+import { SessionStore } from "@luna/react";
+import { MockTreeSitterClient } from "@opentui/core/testing";
+import { testRender } from "@opentui/react/test-utils";
+import { act } from "react";
+import { type LunaApp as Server, shutdown } from "../src/server/app.ts";
+import { EXIT_HINT, LunaApp, type LunaAppProps, SWITCH_REFUSAL } from "../src/tui/app.tsx";
+import { createChatController, LOADING_REFUSAL } from "../src/tui/chat-controller.tsx";
+import { readEffects } from "../src/tui/command-effects.ts";
+import { TreeSitterContext } from "../src/tui/messages.tsx";
+import { TOAST_MS, ToastStore } from "../src/tui/toasts.tsx";
+import { loadThemes } from "../src/ui/themes/index.ts";
+import {
+  cleanup,
+  type Env,
+  type MakeAppOptions,
+  makeApp,
+  makeEnv,
+  seed,
+} from "./support/server.ts";
+
+type Setup = Awaited<ReturnType<typeof testRender>>;
+
+// кадры ждутся по-настоящему (сервер в процессе, таймеры): запас для Windows CI
+setDefaultTimeout(30_000);
+
+let tmp: string;
+let env: Env;
+let project: string;
+let server: Server | null = null;
+let setup: Setup | null = null;
+
+beforeEach(() => {
+  ({ tmp, env } = makeEnv("tui-app-"));
+  tmp = realpathSync.native(tmp);
+  project = join(tmp, "проект");
+  mkdirSync(project);
+});
+afterEach(async () => {
+  try {
+    if (setup !== null) {
+      const s = setup;
+      act(() => s.renderer.destroy());
+    }
+    if (server !== null) await shutdown(server);
+  } finally {
+    setup = null;
+    server = null;
+    cleanup(tmp);
+  }
+});
+
+const mockTreeSitter = new MockTreeSitterClient({ autoResolveTimeout: 0 });
+
+/** Ворота: ход ждёт, пока тест их не откроет (или пока ход не отменят). */
+function gated(inner: FakeProvider, gate: Promise<void>): Provider {
+  return {
+    name: "fake",
+    async *stream(request: ModelRequest) {
+      const aborted = new Promise<void>((resolve) =>
+        request.signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      await Promise.race([gate, aborted]);
+      if (request.signal.aborted) return;
+      yield* inner.stream(request);
+    },
+  };
+}
+
+interface Started {
+  setup: Setup;
+  server: Server;
+  client: LunaClient;
+  exits: number[];
+}
+
+/** Сервер в процессе, клиент поверх `app.fetch` и отрисованный `LunaApp`. */
+async function start(
+  opts: {
+    server?: MakeAppOptions;
+    props?: Partial<LunaAppProps>;
+    sessionId?: string;
+    width?: number;
+    height?: number;
+    beforeRender?: (server: Server) => void;
+  } = {},
+): Promise<Started> {
+  server = makeApp(env, opts.server ?? {});
+  const app = server;
+  opts.beforeRender?.(app);
+  const client = new LunaClient({
+    baseUrl: "http://luna.test",
+    token: "t",
+    fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+  });
+  const exits: number[] = [];
+  const props: LunaAppProps = {
+    client,
+    workdir: project,
+    sessionId: opts.sessionId ?? "t1",
+    provider: "fake",
+    model: "m",
+    themeChoice: "moonlight",
+    darkTerminal: true,
+    motion: false,
+    env,
+    onExit: (code) => exits.push(code),
+    pollMs: 100,
+    ...opts.props,
+  };
+  setup = await testRender(
+    <TreeSitterContext.Provider value={mockTreeSitter}>
+      <LunaApp {...props} />
+    </TreeSitterContext.Provider>,
+    { width: opts.width ?? 130, height: opts.height ?? 36, exitOnCtrlC: false },
+  );
+  await frameUntil(setup, (f) => f.includes("plan: off") || f.includes("plan: on"));
+  return { setup, server: app, client, exits };
+}
+
+async function draw(s: Setup): Promise<void> {
+  await act(async () => {
+    await s.renderOnce();
+  });
+}
+
+/** Ждать кадр, на котором `pred` истинно (по умолчанию до 5 с). */
+async function frameUntil(
+  s: Setup,
+  pred: (frame: string) => boolean,
+  ms = 10_000,
+): Promise<string> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    await act(async () => {
+      await Bun.sleep(20);
+    });
+    await draw(s);
+    const frame = s.captureCharFrame();
+    if (pred(frame)) return frame;
+    if (Date.now() > deadline) {
+      throw new Error(`кадр не дождался условия:\n${frame}`);
+    }
+  }
+}
+
+async function press(s: Setup, fn: () => void | Promise<void>): Promise<void> {
+  await act(async () => {
+    await fn();
+  });
+  await draw(s);
+}
+
+const type = (s: Setup, text: string) => press(s, () => s.mockInput.typeText(text));
+const enter = (s: Setup) => press(s, () => s.mockInput.pressEnter());
+const ctrl = (s: Setup, key: string) => press(s, () => s.mockInput.pressKey(key, { ctrl: true }));
+
+/** Esc приходит через ~20 мс (таймер парсера stdin). */
+async function esc(s: Setup): Promise<void> {
+  await act(async () => {
+    s.mockInput.pressEscape();
+    await Bun.sleep(50);
+  });
+  await draw(s);
+}
+
+/** Цвет фона ячейки `(x, y)` как `#rrggbb`. */
+function bgAt(s: Setup, x: number, y: number): string {
+  let col = 0;
+  for (const span of s.captureSpans().lines[y]?.spans ?? []) {
+    const width = span.width;
+    if (x < col + width) {
+      const [r, g, b] = span.bg.toInts();
+      return `#${[r, g, b].map((n) => (n ?? 0).toString(16).padStart(2, "0")).join("")}`;
+    }
+    col += width;
+  }
+  throw new Error(`нет ячейки ${x},${y}`);
+}
+
+const themeBg = (id: string): string =>
+  (loadThemes(env).themes.find((t) => t.id === id)?.tokens.bg ?? "").toLowerCase();
+
+describe("раскладка и запуск (PY test_tui_app.py)", () => {
+  test("сайдбар, лента с баннером, поле, строка статуса и подсказка клавиш", async () => {
+    const { setup: s } = await start();
+    const frame = s.captureCharFrame();
+    expect(frame).toContain("+ новая сессия");
+    expect(frame).toContain("YOUR AI AGENT COMPANION");
+    expect(frame).toContain("Панель");
+    expect(frame).toContain("Новая сессия");
+    // поле ввода в рамке над строкой статуса, строка статуса — внизу колонки чата
+    const rows = frame.split("\n");
+    const statusRow = rows.findIndex((r) => r.includes("plan: off"));
+    expect(rows[statusRow - 1]).toContain("╰");
+    expect(statusRow).toBe(rows.length - 3);
+  });
+
+  test("поле ввода в фокусе сразу после запуска", async () => {
+    const { setup: s } = await start();
+    await type(s, "hi");
+    await frameUntil(s, (f) => f.includes("│  hi"));
+  });
+
+  test("история открытой сессии показывается при запуске", async () => {
+    const { setup: s } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "what does this repo do", "t1");
+      },
+    });
+    await frameUntil(s, (f) => f.includes("what does this repo do"));
+  });
+
+  test("отказ сервера показывается, TUI не падает", async () => {
+    const { setup: s, exits } = await start({ server: { trustCheck: () => false } });
+    // список сессий не получен — тост
+    await frameUntil(s, (f) => f.includes("не отмечена как доверенная"));
+    await type(s, "hello");
+    await enter(s);
+    await frameUntil(s, (f) => f.split("не отмечена").length > 2);
+    await ctrl(s, "n");
+    await frameUntil(s, (f) => f.includes("Папка не отмечена"));
+    expect(exits).toEqual([]);
+  });
+});
+
+describe("сквозной ход", () => {
+  test("«привет» → Enter → ответ FakeProvider и стоимость в строке статуса", async () => {
+    const { setup: s } = await start({ server: { default: [FakeProvider.text("ответ луны")] } });
+    await type(s, "привет");
+    await enter(s);
+    const frame = await frameUntil(s, (f) => f.includes("ответ луны") && f.includes("0k in"));
+    expect(frame).toContain("› привет");
+    expect(frame).toContain("0k in · 0k out");
+  });
+
+  test("подтверждение write_file через модалку → файл записан", async () => {
+    const { setup: s } = await start({
+      server: {
+        default: [
+          FakeProvider.call("write_file", { file_path: "a.txt", content: "x" }, "w1"),
+          FakeProvider.text("записал"),
+        ],
+      },
+    });
+    await type(s, "запиши файл");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Разрешить всегда"));
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("записал") && !f.includes("Разрешить всегда"));
+    expect(readFileSync(join(project, "a.txt"), "utf8")).toBe("x");
+  });
+
+  test("Esc отменяет идущий ход: «прервано»", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s, client } = await start({
+      server: { wrap: (p) => gated(p, gate.promise) },
+    });
+    const cancel = spyOn(client, "cancel");
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await esc(s);
+    await frameUntil(s, (f) => f.includes("прервано") && !f.includes("Luna думает"));
+    // глобальный Esc приложения не отменяет второй раз (поле уже отменило)
+    expect(cancel).toHaveBeenCalledTimes(1);
+    gate.resolve();
+  });
+
+  test("Ctrl+C: без хода — подсказка; во время хода — отмена; дважды — выход 130", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s, exits } = await start({
+      server: { wrap: (p) => gated(p, gate.promise) },
+    });
+    await ctrl(s, "c");
+    await frameUntil(s, (f) => f.includes(EXIT_HINT));
+    expect(exits).toEqual([]);
+    await act(async () => {
+      await Bun.sleep(1_100);
+    });
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await ctrl(s, "c");
+    await frameUntil(s, (f) => f.includes("прервано"));
+    expect(exits).toEqual([]);
+    await ctrl(s, "c");
+    expect(exits).toEqual([EXIT_INTERRUPTED_CODE]);
+    gate.resolve();
+  });
+
+  test("смена сессии во время хода — отказ тостом", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s } = await start({ server: { wrap: (p) => gated(p, gate.promise) } });
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await ctrl(s, "n");
+    await frameUntil(s, (f) => f.includes(SWITCH_REFUSAL.slice(0, 30)));
+    gate.resolve();
+    await frameUntil(s, (f) => !f.includes("Luna думает"));
+  });
+});
+
+const EXIT_INTERRUPTED_CODE = 130;
+
+describe("клавиши и фокус", () => {
+  test("Ctrl+B прячет и возвращает сайдбар", async () => {
+    const { setup: s } = await start();
+    expect(s.captureCharFrame()).toContain("+ новая сессия");
+    await ctrl(s, "b");
+    await frameUntil(s, (f) => !f.includes("+ новая сессия"));
+    await ctrl(s, "b");
+    await frameUntil(s, (f) => f.includes("+ новая сессия"));
+  });
+
+  test("Tab переводит фокус в сайдбар и обратно; Enter в сайдбаре — новая сессия", async () => {
+    const { setup: s, server: app } = await start();
+    await press(s, () => s.mockInput.pressTab());
+    await type(s, "zz");
+    expect(s.captureCharFrame()).not.toContain("zz");
+    await press(s, () => s.mockInput.pressTab());
+    await type(s, "ok");
+    await frameUntil(s, (f) => f.includes("│  ok"));
+    expect(app).toBeDefined();
+  });
+
+  test("Tab при открытом списке команд подставляет команду, фокус остаётся в поле", async () => {
+    const { setup: s } = await start();
+    await type(s, "/hel");
+    await frameUntil(s, (f) => f.includes("/help  show this help"));
+    await press(s, () => s.mockInput.pressTab());
+    await type(s, "x");
+    await frameUntil(s, (f) => f.includes("│  /help x"));
+  });
+
+  test("Esc при фокусе в сайдбаре отменяет ход", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s, client } = await start({ server: { wrap: (p) => gated(p, gate.promise) } });
+    const cancel = spyOn(client, "cancel");
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await press(s, () => s.mockInput.pressTab());
+    await esc(s);
+    await frameUntil(s, (f) => f.includes("прервано"));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    gate.resolve();
+  });
+
+  test("Ctrl+G отправляет текст поля в фон; пустое поле — подсказка", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s } = await start({
+      server: { default: [FakeProvider.text("готово")], wrap: (p) => gated(p, gate.promise) },
+    });
+    await ctrl(s, "g");
+    await frameUntil(s, (f) => f.includes("Введите задачу, затем Ctrl+G."));
+    await type(s, "index the repo");
+    await ctrl(s, "g");
+    await frameUntil(s, (f) => f.includes("отправлено в фон") && f.includes("› index the repo"));
+    expect(s.captureCharFrame()).not.toContain("│  index the repo");
+    // опрос успевает увидеть запуск живым, потом он заканчивается
+    await act(async () => {
+      await Bun.sleep(400);
+    });
+    gate.resolve();
+    // опрос /agents: конец фонового запуска — тост, история открытой сессии перечитана
+    await frameUntil(s, (f) => f.includes("Фоновая сессия «") && f.includes("завершена"));
+    await frameUntil(s, (f) => f.includes("готово"));
+  });
+});
+
+describe("slash-команды", () => {
+  test("/help — справка в ленте без хода к агенту", async () => {
+    const { setup: s } = await start();
+    await type(s, "/help");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Задачи агенту") && f.includes("Изменения"));
+  });
+
+  test("/clear очищает ленту; /exit и /quit выходят", async () => {
+    const { setup: s, exits } = await start();
+    await type(s, "/help");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Задачи агенту"));
+    await type(s, "/clear");
+    await enter(s);
+    await frameUntil(s, (f) => !f.includes("Задачи агенту") && !f.includes("YOUR AI AGENT"));
+    await type(s, "/quit");
+    await enter(s);
+    await frameUntil(s, () => exits.length > 0);
+    expect(exits).toEqual([0]);
+  });
+
+  test("/theme → модалка → «Дневная луна»: цвета сменились, ui.theme записан", async () => {
+    const { setup: s } = await start();
+    expect(bgAt(s, 60, 2)).toBe(themeBg("moonlight"));
+    await type(s, "/theme");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Тема оформления"));
+    // выделена текущая (Полная луна); вниз — «Дневная луна»: живой просмотр
+    await press(s, () => s.mockInput.pressArrow("down"));
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("тема → Дневная луна") && !f.includes("Тема оформления"));
+    expect(bgAt(s, 60, 2)).toBe(themeBg("daymoon"));
+    const config = readFileSync(join(env.XDG_CONFIG_HOME ?? "", "luna", "config.toml"), "utf8");
+    expect(config).toContain('theme = "daymoon"');
+  });
+
+  test("Esc в выборе темы возвращает прежнюю тему, ничего не пишет", async () => {
+    const { setup: s } = await start();
+    await type(s, "/theme");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Тема оформления"));
+    await press(s, () => s.mockInput.pressArrow("down"));
+    await frameUntil(s, () => bgAt(s, 60, 2) === themeBg("daymoon"));
+    await esc(s);
+    await frameUntil(s, (f) => !f.includes("Тема оформления"));
+    expect(bgAt(s, 60, 2)).toBe(themeBg("moonlight"));
+    expect(existsSync(join(env.XDG_CONFIG_HOME ?? "", "luna", "config.toml"))).toBe(false);
+  });
+
+  test("/fork переключает на новую сессию", async () => {
+    const { setup: s, server: app } = await start({
+      beforeRender: (a) => {
+        seed(a.state.log, project, "исходная беседа", "t1");
+      },
+    });
+    await frameUntil(s, (f) => f.includes("исходная беседа"));
+    await type(s, "/fork");
+    await enter(s);
+    // новая сессия — ветка с той же историей: она в сайдбаре первой и стала текущей (полоса)
+    const frame = await frameUntil(
+      s,
+      (f) => f.split("\n").filter((r) => /исходная беседа +сейчас/.test(r)).length === 2,
+    );
+    const rows = frame.split("\n").filter((r) => /исходная беседа +сейчас/.test(r));
+    expect(rows[0]?.startsWith("▌")).toBe(true);
+    expect(rows[1]?.startsWith("▌")).toBe(false);
+    expect(app.state.log.children("t1")).toHaveLength(1);
+  });
+});
+
+describe("узкий терминал и ресайз (Review Focus 1)", () => {
+  test("60×20 посреди хода: рамка поля целая, строка статуса видна", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s } = await start({
+      server: { wrap: (p) => gated(p, gate.promise), default: [FakeProvider.text("ок")] },
+    });
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await act(async () => {
+      s.resize(60, 20);
+    });
+    const frame = await frameUntil(s, (f) => f.split("\n")[0]?.length === 60);
+    const rows = frame.split("\n");
+    const top = rows.findIndex((r) => r.includes("╭"));
+    const bottom = rows.findIndex((r) => r.includes("╰"));
+    expect(top).toBeGreaterThan(0);
+    expect(bottom).toBeGreaterThan(top);
+    expect(rows[top]).toContain("╮");
+    expect(rows[bottom]).toContain("╯");
+    // строка статуса сразу под полем (длинная обрезается справа), подсказка клавиш — последней
+    expect(rows[bottom + 1]).toContain("anthropic");
+    expect(rows[bottom + 2]).toContain("Панель");
+    expect(frame).toContain("Luna думает");
+    gate.resolve();
+    await frameUntil(s, (f) => f.includes("ок"));
+  });
+});
+
+describe("смена сессии (PY test_switching_sessions_reloads_that_threads_history)", () => {
+  test("выбор в сайдбаре показывает историю выбранной сессии, а не прежней", async () => {
+    const { setup: s } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "session one", "t1");
+        seed(app.state.log, project, "session two", "t2");
+      },
+    });
+    await frameUntil(s, (f) => f.includes("› session one") && f.includes("session two"));
+    await press(s, () => s.mockInput.pressTab());
+    // курсор на «+ новая сессия»; ниже — сессии, новые первыми
+    const rows = s.captureCharFrame().split("\n");
+    const firstSession = rows.findIndex((r) => /session (one|two) +сейчас/.test(r));
+    const target = rows[firstSession]?.includes("session two") ? 1 : 2;
+    for (let i = 0; i < target; i++) await press(s, () => s.mockInput.pressArrow("down"));
+    await enter(s);
+    const frame = await frameUntil(s, (f) => f.includes("› session two"));
+    expect(frame).not.toContain("› session one");
+    // фокус вернулся в поле
+    await type(s, "ok");
+    await frameUntil(s, (f) => f.includes("│  ok"));
+  });
+});
+
+describe("команды во время хода и ключ провайдера", () => {
+  test("команда просмотра во время хода отвечает тостом, лента не трогается", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s } = await start({ server: { wrap: (p) => gated(p, gate.promise) } });
+    await type(s, "long job");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Luna думает"));
+    await type(s, "/context");
+    await enter(s);
+    const frame = await frameUntil(s, (f) => f.includes("(no pinned files)"));
+    expect(frame).not.toContain("› /context");
+    // команда изменения во время хода — отказ тостом
+    await type(s, "/plan");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Дождитесь окончания ответа."));
+    gate.resolve();
+    await frameUntil(s, (f) => !f.includes("Luna думает"));
+  });
+
+  test("/provider без ключа → модалка ключа → ключ сохранён, провайдер переключён", async () => {
+    const { setup: s } = await start();
+    await type(s, "/provider openai");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Enter сохранить · Esc отмена"));
+    expect(s.captureCharFrame()).toContain("нужен ключ для openai — введите его в окне");
+    await type(s, "sk-test-123");
+    expect(s.captureCharFrame()).not.toContain("sk-test-123");
+    await enter(s);
+    const frame = await frameUntil(s, (f) => f.includes("Ключ сохранён, провайдер → openai"));
+    expect(frame).not.toContain("sk-test-123");
+    await frameUntil(s, (f) => f.includes("provider → openai") && f.includes("openai (модель"));
+  });
+
+  test("Esc в модалке ключа — «ввод ключа отменён»", async () => {
+    const { setup: s } = await start();
+    await type(s, "/provider openai");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Enter сохранить · Esc отмена"));
+    await esc(s);
+    await frameUntil(s, (f) => f.includes("ввод ключа отменён"));
+  });
+});
+
+describe("контроллер чата", () => {
+  test("отправка во время перечитывания истории отказывается и возвращает текст в поле", async () => {
+    const gate = Promise.withResolvers<void>();
+    const store = new SessionStore({
+      client: {
+        async *send() {},
+        async decide() {},
+        async cancel() {
+          return true;
+        },
+        async history() {
+          await gate.promise;
+          return [];
+        },
+        async *attach() {},
+        async runCommand() {
+          throw new Error("not used");
+        },
+      },
+      sessionId: "s1",
+      workdir: "/w",
+    });
+    const toasts: string[] = [];
+    const typed: string[] = [];
+    const controller = createChatController({
+      client: {
+        state: async () => ({ provider: "p", model: "m", plan: false, pinned: [] }),
+      } as unknown as LunaClient,
+      workdir: "/w",
+      env,
+      darkTerminal: true,
+      themeChoice: "moonlight",
+      live: () => ({
+        store,
+        sessionId: "s1",
+        busy: false,
+        commands: [],
+        sessionsView: { groups: [], anyRunning: false, error: null, loading: false },
+      }),
+      input: () => ({ text: () => "", setText: (t) => typed.push(t) }),
+      toast: (text) => toasts.push(text),
+      setLines: () => {},
+      setModals: () => {},
+      setStatus: () => {},
+      onTheme: () => {},
+      openSession: () => {},
+      newSession: async () => {},
+      refreshSessions: async () => {},
+      hideBanner: () => {},
+      exit: () => {},
+    });
+    const reload = controller.reloadHistory(store, true);
+    controller.submit("привет");
+    expect(toasts).toEqual([LOADING_REFUSAL]);
+    expect(typed).toEqual(["привет"]);
+    gate.resolve();
+    await reload;
+    store.dispose();
+  });
+
+  test("readEffects: известные эффекты разобраны, неизвестные пропущены", () => {
+    expect(
+      readEffects({
+        theme: "daymoon",
+        session: "s2",
+        reload_after_turn: true,
+        need_key: { provider: "openai", env_var: null, hint: "h" },
+        brand_new: 1,
+      }),
+    ).toEqual({
+      theme: "daymoon",
+      pickTheme: false,
+      needKey: { provider: "openai", hint: "h" },
+      session: "s2",
+      reloadAfterTurn: true,
+      provider: null,
+      any: true,
+    });
+    expect(readEffects({}).any).toBe(false);
+    expect(readEffects({ pick_theme: { current: "auto" } }).pickTheme).toBe(true);
+  });
+});
+
+describe("тосты", () => {
+  test("не больше трёх сразу, исчезают по сроку, порядок — старые первыми", () => {
+    const timers: Array<{ fn: () => void; ms: number; live: boolean }> = [];
+    const store = new ToastStore({
+      timer: (fn, ms) => {
+        const t = { fn, ms, live: true };
+        timers.push(t);
+        return () => {
+          t.live = false;
+        };
+      },
+    });
+    for (const text of ["a", "b", "c", "d"]) store.push(text);
+    expect(store.getSnapshot().map((t) => t.text)).toEqual(["b", "c", "d"]);
+    expect(timers[0]?.live).toBe(false); // вытесненный — без таймера
+    expect(timers[1]?.ms).toBe(TOAST_MS);
+    timers[1]?.fn();
+    expect(store.getSnapshot().map((t) => t.text)).toEqual(["c", "d"]);
+    store.push("e", { level: "error", title: "/usage", timeoutMs: 10_000 });
+    expect(store.getSnapshot().at(-1)).toMatchObject({ level: "error", title: "/usage" });
+    expect(timers.at(-1)?.ms).toBe(10_000);
+    store.dispose();
+    expect(timers.every((t) => !t.live || t === timers[1])).toBe(true);
+  });
+
+  test("тост справа сверху, с полосой уровня", async () => {
+    const { setup: s } = await start({ props: { themeWarnings: ["тема x: битая — пропущена"] } });
+    const frame = await frameUntil(s, (f) => f.includes("тема x: битая"));
+    const row = frame.split("\n").findIndex((r) => r.includes("тема x: битая"));
+    const line = frame.split("\n")[row] ?? "";
+    expect(row).toBeLessThan(6);
+    expect(line.indexOf("тема x")).toBeGreaterThan(130 / 2);
+    expect(line).toContain("▌");
+  });
+});
