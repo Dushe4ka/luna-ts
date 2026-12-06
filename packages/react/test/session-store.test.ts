@@ -224,11 +224,11 @@ describe("SessionStore: лента хода", () => {
     });
     await store.send("x");
     const view = store.getSnapshot();
-    expect(view.error).toBe("connection to the Luna server dropped: TypeError");
+    expect(view.error).toBe("Связь с сервером Luna прервалась: TypeError");
     expect(view.items.at(-1)).toMatchObject({
       kind: "notice",
       level: "error",
-      text: "connection to the Luna server dropped: TypeError",
+      text: "Связь с сервером Luna прервалась: TypeError",
     });
     expect(view.busy).toBe(false);
   });
@@ -315,7 +315,7 @@ describe("SessionStore: история", () => {
     const store = new SessionStore({ client, sessionId: "s1", workdir: "/w" });
     await store.loadHistory();
     expect(shape(store.getSnapshot().items)).toEqual([
-      { kind: "system", text: "⚠ HTTP 404: not found" },
+      { kind: "system", text: "⚠ Сервер Luna ответил 404: not found" },
     ]);
     store.dispose();
   });
@@ -544,7 +544,7 @@ describe("SessionStore: правки ревью", () => {
     expect(view.items.at(-1)).toMatchObject({
       kind: "notice",
       level: "error",
-      text: "HTTP 500: boom",
+      text: "Сервер Luna ответил 500: boom",
     });
     await store.send("два");
     expect(calls.send).toHaveLength(1);
@@ -691,5 +691,62 @@ describe("SessionStore: правки ревью", () => {
     expect(calls.send).toEqual([]);
     expect(calls.attach).toEqual([]);
     expect(store.getSnapshot().items).toEqual([]);
+  });
+});
+
+describe("SessionStore: правки ревью задачи 3", () => {
+  const approval = (id: string) => ({
+    call_id: id,
+    name: "execute",
+    args: {},
+    description: "",
+    suggested_rule: "",
+  });
+
+  test("после dispose decide и cancel клиента не зовут и ленту не трогают", async () => {
+    const hold = gate();
+    const { store, calls } = makeStore({
+      hold: hold.wait,
+      events: [{ event: "approval_needed", value: { action_requests: [approval("c1")] } }],
+    });
+    const turn = store.send("x");
+    await Promise.resolve();
+    await Promise.resolve();
+    const before = store.getSnapshot().items.length;
+    store.dispose();
+    await store.decide("c1", { type: "approve" });
+    await store.cancel();
+    expect(calls.decide).toEqual([]);
+    expect(calls.cancel).toEqual([]);
+    expect(store.getSnapshot().items.length).toBe(before);
+    hold.open();
+    await turn;
+  });
+
+  test("ход оборвался без финала: подтверждения хода сняты, пришедшие вне хода остаются", async () => {
+    const { client } = fakeClient({
+      attach: [{ event: "approval_needed", value: { action_requests: [approval("w1")] } }],
+      events: [{ event: "approval_needed", value: { action_requests: [approval("t1")] } }],
+      throwAfter: new ServerError("connection to the Luna server dropped: TypeError"),
+    });
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    await store.watchOutOfTurn(new AbortController().signal);
+    await store.send("ход");
+    expect(store.getSnapshot().approvals.map((a) => a.call_id)).toEqual(["w1"]);
+  });
+
+  test("поток хода кончился без финала и без ошибки — подтверждения хода сняты", async () => {
+    const { store } = makeStore({
+      events: [{ event: "approval_needed", value: { action_requests: [approval("t1")] } }],
+    });
+    await store.send("ход");
+    const view = store.getSnapshot();
+    expect(view.approvals).toEqual([]);
+    expect(view.busy).toBe(false);
   });
 });

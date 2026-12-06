@@ -18,6 +18,7 @@ import {
   type TurnEvent,
   type Usage,
 } from "@luna/protocol";
+import { readable } from "./errors.ts";
 import { frameScheduler, type Scheduler } from "./scheduler.ts";
 
 /** Элемент ленты. */
@@ -74,9 +75,9 @@ export function messagesWord(n: number): string {
   return "сообщений";
 }
 
-/** Текст ошибки для пользователя. */
+/** Текст ошибки для пользователя: `ServerError` — по-русски, как Python `readable`. */
 function errorText(err: unknown): string {
-  if (err instanceof ServerError) return err.message;
+  if (err instanceof ServerError) return readable(err);
   if (err instanceof Error) return `${err.name}: ${err.message}`;
   return String(err);
 }
@@ -234,9 +235,10 @@ export class SessionStore {
   /**
    * Отменить идущий ход. Без хода ничего не делает. Ошибка отмены — только уведомление:
    * поток хода ещё идёт, поэтому `busy` и `error` не трогаются (Python `action_cancel_turn`).
+   * После `dispose` ничего не делает.
    */
   async cancel(): Promise<void> {
-    if (!this.turnActive()) return;
+    if (this.disposed || !this.turnActive()) return;
     try {
       await this.client.cancel(this.sessionId);
     } catch (err) {
@@ -244,11 +246,13 @@ export class SessionStore {
     }
   }
 
-  /** Ответить на подтверждение; решённый запрос уходит из `approvals`. */
+  /** Ответить на подтверждение; решённый запрос уходит из `approvals`. После `dispose` — no-op. */
   async decide(callId: string, decision: WireDecision): Promise<void> {
+    if (this.disposed) return;
     try {
       await this.client.decide(this.sessionId, callId, decision);
     } catch (err) {
+      if (this.disposed) return;
       // не доставлено: запрос остаётся, его можно решить снова
       this.push({
         kind: "notice",
@@ -567,11 +571,14 @@ export class SessionStore {
 
   /**
    * Конец потока хода (Python `_LiveReply.stop`): мысли и открытый блок закрываются, а
-   * инструменты без `tool_finished` становятся `failed` с деталью «прервано».
+   * инструменты без `tool_finished` становятся `failed` с деталью «прервано». Подтверждения
+   * хода снимаются и без финального события (решать их уже некому); пришедшие вне хода
+   * остаются.
    */
   private finishTurn(): void {
     this.dropThought();
     this.closeAssistant();
+    this.clearApprovals("turn");
     for (const callId of [...this.running.keys()]) this.finishTool(callId, false, INTERRUPTED);
     this.turnAbort = null;
     this.busy = false;
