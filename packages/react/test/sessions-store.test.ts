@@ -261,3 +261,60 @@ describe("SessionsStore: создание и удаление", () => {
     expect(view.groups[0]?.rows.map((r) => r.id)).toEqual(["a"]);
   });
 });
+
+describe("SessionsStore: правки финального ревью", () => {
+  test("успешный refresh не снимает ошибку remove, закончившегося после его начала", async () => {
+    const { store, client } = makeStore([row("a", "today")]);
+    let release = () => {};
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    client.listSessions = async () => {
+      await slow;
+      return [row("a", "today")] as never;
+    };
+    client.deleteSession = async () => {
+      throw new ServerError("HTTP 409: session_busy");
+    };
+    const refreshing = store.refresh();
+    await store.remove("a");
+    expect(store.getSnapshot().error).toBe("Дождитесь окончания ответа, затем повторите.");
+    release();
+    await refreshing;
+    const view = store.getSnapshot();
+    expect(view.error).toBe("Дождитесь окончания ответа, затем повторите.");
+    expect(view.groups[0]?.rows.map((r) => r.id)).toEqual(["a"]);
+  });
+
+  test("то же для create; а refresh, начатый после ошибки, её снимает", async () => {
+    const { store, client } = makeStore([row("a", "today")]);
+    let release = () => {};
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = client.listSessions;
+    client.listSessions = async (workdir) => {
+      await slow;
+      return list(workdir);
+    };
+    client.createSession = async () => {
+      throw new ServerError("HTTP 400: bad_request");
+    };
+    const refreshing = store.refresh();
+    await expect(store.create()).rejects.toBeInstanceOf(ServerError);
+    release();
+    await refreshing;
+    expect(store.getSnapshot().error).toBe("Сервер не понял запрос.");
+    await store.refresh();
+    expect(store.getSnapshot().error).toBeNull();
+  });
+
+  test("массивы строк и сами строки в снимке заморожены", async () => {
+    const { store } = makeStore([row("a", "today")]);
+    await store.refresh();
+    const group = store.getSnapshot().groups[0];
+    expect(Object.isFrozen(group)).toBe(true);
+    expect(Object.isFrozen(group?.rows)).toBe(true);
+    expect(Object.isFrozen(group?.rows[0])).toBe(true);
+  });
+});

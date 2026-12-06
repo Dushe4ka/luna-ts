@@ -63,7 +63,47 @@ export interface SessionStoreOptions {
   workdir: string;
   /** По умолчанию — таймер на ~33 мс ({@link frameScheduler}). */
   scheduler?: Scheduler;
+  /** Часы и сон наблюдателя вне хода; по умолчанию — {@link realWatchTimers}. */
+  timers?: WatchTimers;
 }
+
+/** Часы и сон цикла наблюдателя; тесты подставляют поддельные. */
+export interface WatchTimers {
+  /** Монотонное время, мс. */
+  now(): number;
+  /** Пауза на `ms` мс; по `signal` заканчивается сразу (без исключения). */
+  sleep(ms: number, signal: AbortSignal): Promise<void>;
+}
+
+/** Сколько живёт желание наблюдать после последнего `startWatching`, мс (Python `WATCH_GRACE`). */
+export const WATCH_GRACE_MS = 8_000;
+
+/** Пауза между подключениями наблюдателя: от и до, мс (Python `WATCH_BACKOFF`). */
+export const WATCH_BACKOFF_MS = [1_000, 5_000] as const;
+
+/**
+ * Настоящие часы и сон. Таймер сна `unref`-ится, чтобы наблюдатель не держал процесс; в
+ * браузере `unref` нет.
+ */
+export const realWatchTimers: WatchTimers = {
+  now: () => performance.now(),
+  sleep(ms, signal) {
+    return new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      signal.addEventListener("abort", done, { once: true });
+    });
+  },
+};
 
 /** Деталь инструмента, оставшегося незаконченным, когда ход оборвался. */
 const INTERRUPTED = "прервано";
@@ -103,6 +143,7 @@ export class SessionStore {
   private readonly client: SessionClient;
   private readonly workdir: string;
   private readonly scheduler: Scheduler;
+  private readonly timers: WatchTimers;
   private readonly listeners = new Set<() => void>();
 
   private items: Item[] = [];
@@ -138,6 +179,10 @@ export class SessionStore {
   private watchAbort: AbortController | null = null;
   /** Откуда пришло применяемое событие: ход (`send`, прямой `apply`) или наблюдатель. */
   private origin: "turn" | "watch" = "turn";
+  /** Цикл наблюдателя (`startWatching`); не `null`, пока цикл идёт. */
+  private loopAbort: AbortController | null = null;
+  /** До какого момента (`timers.now()`) цикл наблюдателя ещё нужен (Python `_watch_until`). */
+  private watchUntil = 0;
   /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
   private readonly watchApprovals = new Set<string>();
   private disposed = false;
@@ -147,6 +192,7 @@ export class SessionStore {
     this.sessionId = opts.sessionId;
     this.workdir = opts.workdir;
     this.scheduler = opts.scheduler ?? frameScheduler;
+    this.timers = opts.timers ?? realWatchTimers;
     this.snapshot = this.build();
   }
 
@@ -203,10 +249,9 @@ export class SessionStore {
       });
       return;
     }
-    // один поток на сессию: наблюдатель вне хода закрывается, вызывающий снова запускает
-    // его после хода (Python `stop_watching` в `_send`)
-    this.watchAbort?.abort();
-    this.watchAbort = null;
+    // один поток на сессию: наблюдатель вне хода закрывается на время хода (Python
+    // `stop_watching` в `_send`) и снова запускается после него
+    this.stopWatching();
     this.push({ kind: "user", id: this.id(), text });
     this.busy = true;
     this.error = null;
@@ -230,6 +275,8 @@ export class SessionStore {
     } finally {
       this.finishTurn();
     }
+    // Python снова включает наблюдателя опросом; здесь — само хранилище
+    this.startWatching();
   }
 
   /**
@@ -266,14 +313,42 @@ export class SessionStore {
   }
 
   /**
-   * Следить за событиями сессии вне хода (`attach`): подтверждения фоновых субагентов и
-   * запусков, конец фоновых задач. Текст и инструменты чужого запуска в ленту не идут
-   * (как `ChatPane._watch`). Заканчивается с концом потока, по `signal`, при `send` (ход
-   * закрывает наблюдателя, как Python `stop_watching`; после хода вызывающий запускает его
-   * снова) и при `dispose`. Одновременно идёт один наблюдатель: новый вызов закрывает прежний.
+   * Наблюдать за сессией вне хода (Python `watch_out_of_turn`): продлевает желание на
+   * {@link WATCH_GRACE_MS} и, если цикл ещё не идёт и хода нет, запускает один цикл
+   * (Python `_watch_loop`): подключение → пауза (сброс до нижней границы после событий,
+   * иначе удвоение до верхней) → снова, пока желание не истекло и не начался ход. Повторный
+   * вызов второго цикла не запускает. `send` останавливает цикл и запускает его после хода.
    */
-  async watchOutOfTurn(signal: AbortSignal): Promise<void> {
-    if (this.disposed || this.turnActive() || signal.aborted) return;
+  startWatching(): void {
+    if (this.disposed) return;
+    this.watchUntil = this.timers.now() + WATCH_GRACE_MS;
+    if (this.turnActive() || this.loopAbort !== null) return;
+    const loop = new AbortController();
+    this.loopAbort = loop;
+    void this.watchLoop(loop.signal).finally(() => {
+      if (this.loopAbort === loop) this.loopAbort = null;
+    });
+  }
+
+  /** Остановить цикл наблюдателя и закрыть его поток (Python `stop_watching`). */
+  stopWatching(): void {
+    this.loopAbort?.abort();
+    this.loopAbort = null;
+    this.watchAbort?.abort();
+    this.watchAbort = null;
+  }
+
+  /**
+   * Один проход наблюдателя (Python `_watch`): следить за событиями сессии вне хода
+   * (`attach`) — подтверждения фоновых субагентов и запусков, конец фоновых задач. Текст и
+   * инструменты чужого запуска в ленту не идут. Заканчивается с концом потока, по `signal`,
+   * при `send` и при `dispose`. Одновременно идёт один поток: новый вызов закрывает прежний.
+   * Возвращает, пришло ли хоть одно событие; ошибка потока (`ServerError`) глотается, как в
+   * Python: следующий проход попробует снова.
+   */
+  async watchOutOfTurn(signal: AbortSignal): Promise<boolean> {
+    if (this.disposed || this.turnActive() || signal.aborted) return false;
+    let received = false;
     this.watchAbort?.abort();
     const watch = new AbortController();
     this.watchAbort = watch;
@@ -286,6 +361,7 @@ export class SessionStore {
       });
       for await (const event of stream) {
         if (this.disposed || watch.signal.aborted) break;
+        received = true;
         this.track(event);
         this.applyOutOfTurn(event);
       }
@@ -295,6 +371,7 @@ export class SessionStore {
       signal.removeEventListener("abort", stop);
       if (this.watchAbort === watch) this.watchAbort = null;
     }
+    return received;
   }
 
   /** Применить одно событие хода к состоянию (редьюсер). */
@@ -385,11 +462,23 @@ export class SessionStore {
     this.cancelFrame = null;
     this.framePending = false;
     this.turnAbort?.abort();
-    this.watchAbort?.abort();
-    this.watchAbort = null;
+    this.stopWatching();
   }
 
   // --- внутреннее -----------------------------------------------------------------
+
+  /** Цикл наблюдателя (Python `_watch_loop`); `signal` — его остановка. */
+  private async watchLoop(signal: AbortSignal): Promise<void> {
+    const [low, high] = WATCH_BACKOFF_MS;
+    let delay: number = low;
+    while (!signal.aborted && !this.disposed) {
+      const gotEvents = await this.watchOutOfTurn(signal);
+      delay = gotEvents ? low : Math.min(delay * 2, high);
+      await this.timers.sleep(delay, signal);
+      if (signal.aborted || this.disposed) return;
+      if (this.timers.now() >= this.watchUntil || this.turnActive()) return;
+    }
+  }
 
   /** Событие вне хода: только подтверждения и фоновые задачи (Python `_watch`). */
   private applyOutOfTurn(event: TurnEvent): void {

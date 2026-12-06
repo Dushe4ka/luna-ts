@@ -17,7 +17,7 @@ import {
   useSessions,
 } from "@luna/react";
 import { testRender } from "@opentui/react/test-utils";
-import { act } from "react";
+import { act, useState } from "react";
 
 /** Ручной планировщик: «кадр» наступает, только когда тест вызывает `flush`. */
 class ManualScheduler implements Scheduler {
@@ -66,6 +66,42 @@ type CommandsClient = { commands(workdir: string): Promise<CommandInfo[]> };
 function CommandCount({ client }: { client: CommandsClient }) {
   const commands = useCommands(client, "/w");
   return <text>{`команд: ${commands.length} первая: ${commands[0]?.name ?? "-"}`}</text>;
+}
+
+/** Ответ `commands` по запросу: тест сам решает, когда и чем ответить. */
+function deferredCommands() {
+  const pending = new Map<string, (value: CommandInfo[]) => void>();
+  const client: CommandsClient = {
+    commands(workdir) {
+      return new Promise((r) => {
+        pending.set(workdir, r);
+      });
+    },
+  };
+  const answer = (workdir: string, name: string) =>
+    pending.get(workdir)?.([{ name, help: "", kind: "prompt" }]);
+  return { client, answer };
+}
+
+/** Переключатели снаружи теста: папка и показ дочернего компонента. */
+const controls = {
+  setWorkdir: (_: string) => {},
+  setShown: (_: boolean) => {},
+  renders: 0,
+};
+
+function SwitchingCommands({ client }: { client: CommandsClient }) {
+  const [workdir, setWorkdir] = useState("/a");
+  controls.setWorkdir = setWorkdir;
+  const commands = useCommands(client, workdir);
+  controls.renders += 1;
+  return <text>{`${workdir}: ${commands.length} ${commands[0]?.name ?? "-"}`}</text>;
+}
+
+function Toggle({ client }: { client: CommandsClient }) {
+  const [shown, setShown] = useState(true);
+  controls.setShown = setShown;
+  return shown ? <SwitchingCommands client={client} /> : <text>скрыто</text>;
 }
 
 function Sessions({ store }: { store: SessionsStore }) {
@@ -137,6 +173,49 @@ describe("хуки @luna/react в OpenTUI", () => {
       await act(async () => {});
       await setup.renderOnce();
       expect(setup.captureCharFrame()).toContain(`команд: ${FALLBACK_COMMANDS.length}`);
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("useCommands: поздний ответ для прежней папки отбрасывается", async () => {
+    const { client, answer } = deferredCommands();
+    const setup = await testRender(<SwitchingCommands client={client} />, {
+      width: 40,
+      height: 3,
+    });
+    try {
+      await setup.renderOnce();
+      act(() => controls.setWorkdir("/b"));
+      await act(async () => {
+        answer("/a", "/old");
+      });
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain(`/b: ${FALLBACK_COMMANDS.length} /help`);
+      await act(async () => {
+        answer("/b", "/new");
+      });
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain("/b: 1 /new");
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("useCommands: ответ после размонтирования отбрасывается", async () => {
+    const { client, answer } = deferredCommands();
+    const setup = await testRender(<Toggle client={client} />, { width: 40, height: 3 });
+    try {
+      await setup.renderOnce();
+      act(() => controls.setShown(false));
+      await setup.renderOnce();
+      const renders = controls.renders;
+      await act(async () => {
+        answer("/a", "/late");
+      });
+      await setup.renderOnce();
+      expect(controls.renders).toBe(renders);
+      expect(setup.captureCharFrame()).toContain("скрыто");
     } finally {
       act(() => setup.renderer.destroy());
     }

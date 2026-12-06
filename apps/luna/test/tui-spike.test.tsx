@@ -4,6 +4,9 @@
  * Ответы и выводы — в `docs/superpowers/notes/2026-12-06-opentui-spike.md`.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type InputRenderable,
   type KeyEvent,
@@ -266,21 +269,26 @@ describe("спайк OpenTUI", () => {
     expect(frame).toContain("日本語");
   });
 
-  test("runTuiSelfcheck печатает размер кадра и выходит с 0", async () => {
+  test("runTuiSelfcheck печатает размер кадра и число встроенных тем и выходит с 0", async () => {
+    const home = mkdtempSync(join(tmpdir(), "luna-selfcheck-"));
     let out = "";
     let err = "";
-    const code = await runTuiSelfcheck([], {
-      env: {},
-      cwd: ".",
-      out: (text) => {
-        out += text;
-      },
-      err: (text) => {
-        err += text;
-      },
-    });
-    expect(err).toBe("");
-    expect(code).toBe(0);
-    expect(out).toBe("tui-selfcheck ok 60x12\n");
+    try {
+      const code = await runTuiSelfcheck([], {
+        env: { HOME: home, XDG_CONFIG_HOME: join(home, "cfg") },
+        cwd: ".",
+        out: (text) => {
+          out += text;
+        },
+        err: (text) => {
+          err += text;
+        },
+      });
+      expect(err).toBe("");
+      expect(code).toBe(0);
+      expect(out).toBe("tui-selfcheck ok 60x12 themes=6\n");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

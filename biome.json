@@ -43,8 +43,15 @@
                 },
                 "patterns": [
                   {
-                    "group": ["@luna/core/*", "@opentui/*", "node:*", "bun:*"],
-                    "message": "@luna/react \u0440\u0435\u043d\u0434\u0435\u0440\u0435\u0440- \u0438 \u0440\u0430\u043d\u0442\u0430\u0439\u043c-\u043d\u0435\u0437\u0430\u0432\u0438\u0441\u0438\u043c: \u0431\u0435\u0437 @opentui, @luna/core, node:* \u0438 bun:*."
+                    "group": [
+                      "@luna/core/*",
+                      "@opentui/*",
+                      "node:*",
+                      "bun:*",
+                      "../../**",
+                      "../../*"
+                    ],
+                    "message": "@luna/react \u0440\u0435\u043d\u0434\u0435\u0440\u0435\u0440- \u0438 \u0440\u0430\u043d\u0442\u0430\u0439\u043c-\u043d\u0435\u0437\u0430\u0432\u0438\u0441\u0438\u043c: \u0431\u0435\u0437 @opentui, @luna/core, node:*, bun:* \u0438 \u043e\u0442\u043d\u043e\u0441\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0445 \u0438\u043c\u043f\u043e\u0440\u0442\u043e\u0432 \u0437\u0430 \u043f\u0440\u0435\u0434\u0435\u043b\u044b \u043f\u0430\u043a\u0435\u0442\u0430 (../../)."
                   }
                 ]
               }
@@ -66,8 +73,8 @@
                 },
                 "patterns": [
                   {
-                    "group": ["@luna/core/*", "@opentui/*", "node:*"],
-                    "message": "\u0422\u0435\u0441\u0442\u044b @luna/react \u0440\u0435\u043d\u0434\u0435\u0440\u0435\u0440-\u043d\u0435\u0437\u0430\u0432\u0438\u0441\u0438\u043c\u044b: \u0431\u0435\u0437 @opentui, @luna/core \u0438 node:* (bun:test \u0440\u0430\u0437\u0440\u0435\u0448\u0451\u043d)."
+                    "group": ["@luna/core/*", "@opentui/*", "node:*", "../../**", "../../*"],
+                    "message": "\u0422\u0435\u0441\u0442\u044b @luna/react \u0440\u0435\u043d\u0434\u0435\u0440\u0435\u0440-\u043d\u0435\u0437\u0430\u0432\u0438\u0441\u0438\u043c\u044b: \u0431\u0435\u0437 @opentui, @luna/core, node:* \u0438 \u0438\u043c\u043f\u043e\u0440\u0442\u043e\u0432 \u0437\u0430 \u043f\u0440\u0435\u0434\u0435\u043b\u044b \u043f\u0430\u043a\u0435\u0442\u0430 (bun:test \u0440\u0430\u0437\u0440\u0435\u0448\u0451\u043d)."
                   }
                 ]
               }

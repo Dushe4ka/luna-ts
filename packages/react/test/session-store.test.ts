@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { IndexedTurnEvent, WireDecision } from "@luna/client";
 import { ServerError } from "@luna/client";
 import { emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
-import { type Item, type Scheduler, type SessionClient, SessionStore } from "../src/index.ts";
+import {
+  type Item,
+  type Scheduler,
+  type SessionClient,
+  SessionStore,
+  type WatchTimers,
+} from "../src/index.ts";
 
 /** Ручной планировщик: «кадр» наступает, только когда тест вызывает `flush`. */
 class ManualScheduler implements Scheduler {
@@ -748,5 +754,138 @@ describe("SessionStore: правки ревью задачи 3", () => {
     const view = store.getSnapshot();
     expect(view.approvals).toEqual([]);
     expect(view.busy).toBe(false);
+  });
+});
+
+/** Поддельные часы и сон: сон сразу продвигает часы и записывает паузу. */
+class FakeTimers implements WatchTimers {
+  t = 0;
+  sleeps: number[] = [];
+  /** Вызывается в начале каждого сна (до продвижения часов). */
+  onSleep: (n: number) => void = () => {};
+
+  now(): number {
+    return this.t;
+  }
+
+  async sleep(ms: number, _signal: AbortSignal): Promise<void> {
+    this.sleeps.push(ms);
+    this.onSleep(this.sleeps.length);
+    this.t += ms;
+  }
+}
+
+/** Дождаться, пока цикл наблюдателя с мгновенным сном дойдёт до конца. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+describe("SessionStore: цикл наблюдателя", () => {
+  /** Клиент, чей `attach` на проходе `n` (с 1) отдаёт события, если `withEvents(n)`. */
+  function watchStore(withEvents: (n: number) => boolean | "error") {
+    const { client, calls } = fakeClient();
+    let pass = 0;
+    client.attach = async function* (sessionId, options) {
+      pass += 1;
+      calls.attach.push({ sessionId, after: options?.after });
+      const mode = withEvents(pass);
+      if (mode === "error") throw new ServerError("HTTP 500: boom");
+      if (mode) yield { event: "background_done", handle: `bg${pass}`, ok: true, summary: "" };
+    };
+    const timers = new FakeTimers();
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+      timers,
+    });
+    return { store, calls, timers };
+  }
+
+  test("пауза растёт 1→2→4→5→5 с, пока желание продлевается", async () => {
+    const { store, timers } = watchStore((n) => n === 1);
+    // опрос продлевает желание на первых четырёх паузах, на пятой — нет
+    timers.onSleep = (n) => {
+      if (n < 5) store.startWatching();
+    };
+    store.startWatching();
+    await settle();
+    expect(timers.sleeps).toEqual([1000, 2000, 4000, 5000, 5000]);
+  });
+
+  test("после событий пауза снова 1 с; ServerError — как проход без событий", async () => {
+    const { store, timers } = watchStore((n) => (n === 2 ? "error" : n === 1 || n === 3));
+    store.startWatching();
+    await settle();
+    // 1 + 2 + 1 = 4 с < 8 с, ещё проход; после 2 с — 6 с, ещё; после 4 с — 10 с, конец
+    expect(timers.sleeps).toEqual([1000, 2000, 1000, 2000, 4000]);
+  });
+
+  test("без продления цикл заканчивается, когда желание истекло", async () => {
+    const { store, timers, calls } = watchStore(() => false);
+    store.startWatching();
+    await settle();
+    // 2 + 4 = 6 с < 8 с, ещё проход; после 5 с — 11 с ≥ 8 с, конец
+    expect(timers.sleeps).toEqual([2000, 4000, 5000]);
+    expect(calls.attach).toHaveLength(3);
+  });
+
+  test("повторный startWatching второго цикла не запускает", async () => {
+    const { store, calls } = watchStore(() => false);
+    store.startWatching();
+    store.startWatching();
+    store.startWatching();
+    await Promise.resolve();
+    expect(calls.attach).toHaveLength(1);
+    await settle();
+    expect(calls.attach).toHaveLength(3);
+  });
+
+  test("stopWatching и dispose останавливают цикл", async () => {
+    const { store, calls, timers } = watchStore(() => false);
+    timers.onSleep = () => store.stopWatching();
+    store.startWatching();
+    await settle();
+    expect(calls.attach).toHaveLength(1);
+    const other = watchStore(() => false);
+    other.timers.onSleep = () => other.store.dispose();
+    other.store.startWatching();
+    await settle();
+    expect(other.calls.attach).toHaveLength(1);
+  });
+
+  test("send останавливает цикл на время хода и запускает его после", async () => {
+    const hold = gate();
+    const { client, calls } = fakeClient({ hold: hold.wait });
+    const timers = new FakeTimers();
+    let sleepRelease = gate();
+    timers.sleep = async (ms, signal) => {
+      timers.sleeps.push(ms);
+      await Promise.race([
+        sleepRelease.wait,
+        new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve())),
+      ]);
+      timers.t += ms;
+    };
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+      timers,
+    });
+    store.startWatching();
+    await settle();
+    expect(calls.attach).toHaveLength(1);
+    const turn = store.send("ход");
+    sleepRelease.open();
+    await settle();
+    // цикл остановлен ходом: новых подключений нет
+    expect(calls.attach).toHaveLength(1);
+    sleepRelease = gate();
+    hold.open();
+    await turn;
+    await settle();
+    expect(calls.attach).toHaveLength(2);
+    store.dispose();
   });
 });

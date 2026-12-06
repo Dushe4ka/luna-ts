@@ -22,6 +22,10 @@ export function useSessions(store: SessionsStore): SessionsView {
 /**
  * Команды для автодополнения: {@link FALLBACK_COMMANDS}, пока не пришёл список сервера
  * (`client.commands(workdir)`, один запрос на пару клиент/папка), и при ошибке запроса.
+ * Поздний ответ (после смены `client`/`workdir` или размонтирования) отбрасывается.
+ *
+ * `client` должен быть стабильным (один объект на всё время жизни компонента, например из
+ * контекста или `useMemo`): новый объект на каждый рендер — это новый запрос на каждый рендер.
  */
 export function useCommands(
   client: Pick<LunaClient, "commands">,

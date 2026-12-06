@@ -39,7 +39,7 @@ export interface SessionRow {
 /** Непустая группа строк с подписью. */
 export interface SessionGroup {
   label: string;
-  rows: SessionRow[];
+  rows: readonly SessionRow[];
 }
 
 /** Снимок списка сессий для рендера. */
@@ -106,6 +106,10 @@ export class SessionsStore {
   /** Номер последнего начатого `refresh`; ответы прежних отбрасываются. */
   private generation = 0;
   private pending = 0;
+  /** Логические часы операций: тик на начало `refresh` и на каждую запись ошибки. */
+  private tick = 0;
+  /** Тик, на котором записана текущая `error`. */
+  private errorAt = 0;
 
   private snapshot: SessionsView;
   private dirty = false;
@@ -139,11 +143,13 @@ export class SessionsStore {
 
   /**
    * Перечитать список. Ошибка уходит в `error` (текст `readable`), прежний список остаётся,
-   * как в Python. Побеждает последний вызов: ответ более раннего отбрасывается.
+   * как в Python. Побеждает последний вызов: ответ более раннего отбрасывается. Успех снимает
+   * `error`, только если она записана до начала этого запроса.
    */
   async refresh(): Promise<void> {
     if (this.disposed) return;
     const generation = ++this.generation;
+    const startedAt = ++this.tick;
     this.pending += 1;
     this.changed();
     try {
@@ -152,10 +158,11 @@ export class SessionsStore {
       const rows = sessions.map(toRow);
       this.groups = groupRows(rows);
       this.anyRunning = rows.some((r) => r.running);
-      this.error = null;
+      // ошибку `remove`/`create`, записанную уже после начала этого запроса, успех не снимает
+      if (this.errorAt < startedAt) this.error = null;
     } catch (err) {
       if (generation !== this.generation) return;
-      this.error = errorText(err);
+      this.setError(err);
     } finally {
       this.pending -= 1;
       this.changed();
@@ -171,7 +178,7 @@ export class SessionsStore {
     try {
       return await this.client.createSession(this.workdir, opts);
     } catch (err) {
-      this.error = errorText(err);
+      this.setError(err);
       this.changed();
       throw err;
     }
@@ -185,7 +192,7 @@ export class SessionsStore {
     try {
       await this.client.deleteSession(id);
     } catch (err) {
-      this.error = errorText(err);
+      this.setError(err);
       this.changed();
       return;
     }
@@ -199,6 +206,12 @@ export class SessionsStore {
     this.cancelFrame?.();
     this.cancelFrame = null;
     this.framePending = false;
+  }
+
+  /** Записать ошибку последней завершившейся операции. */
+  private setError(err: unknown): void {
+    this.error = errorText(err);
+    this.errorAt = ++this.tick;
   }
 
   /** Отметить изменение и запланировать одно уведомление на «кадр». */
@@ -218,7 +231,12 @@ export class SessionsStore {
   private build(): SessionsView {
     return Object.freeze({
       groups: Object.freeze(
-        this.groups.map((g) => Object.freeze({ label: g.label, rows: [...g.rows] })),
+        this.groups.map((g) =>
+          Object.freeze({
+            label: g.label,
+            rows: Object.freeze(g.rows.map((r) => Object.freeze({ ...r }))),
+          }),
+        ),
       ),
       anyRunning: this.anyRunning,
       error: this.error,
