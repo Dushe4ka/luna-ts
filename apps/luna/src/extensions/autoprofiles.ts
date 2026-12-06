@@ -33,6 +33,7 @@ import {
   DistillError,
   type DistillVerdict,
   gated,
+  isWithin,
   LunaError,
   MAX_SUBAGENTS_TOML_BYTES,
   type ProfileVersion,
@@ -44,6 +45,7 @@ import {
   readTextBounded,
   type Session,
   shouldDisable,
+  tryFileLock,
   userConfigDir,
   withFileLock,
 } from "@luna/core";
@@ -140,13 +142,32 @@ export class ProfileFileError extends LunaError {
   override name = "ProfileFileError";
 }
 
-/** Межпроцессная блокировка одного чтения-правки-записи файла. */
-export type ProfileLock = <T>(lockPath: string, fn: () => T) => T;
+/**
+ * Межпроцессная блокировка одного чтения-правки-записи файла. `wait: false` — не ждать:
+ * lock занят — `null`, `fn` не вызывается.
+ */
+export type ProfileLock = <T>(
+  lockPath: string,
+  fn: () => T,
+  opts: { wait: boolean },
+) => { value: T } | null;
 
-const defaultLock: ProfileLock = (lockPath, fn) =>
-  withFileLock(lockPath, fn, {
-    onTimeout: (path) => new ProfileFileError(`timed out waiting for ${path}`),
-  });
+const defaultLock: ProfileLock = (lockPath, fn, { wait }) => {
+  if (wait) {
+    return {
+      value: withFileLock(lockPath, fn, {
+        onTimeout: (path) => new ProfileFileError(`timed out waiting for ${path}`),
+      }),
+    };
+  }
+  const release = tryFileLock(lockPath);
+  if (release === null) return null;
+  try {
+    return { value: fn() };
+  } finally {
+    release();
+  }
+};
 
 const isTable = (v: unknown): v is Table =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -159,12 +180,15 @@ interface Doc {
   data: Table;
 }
 
-/** Python `_read_doc`: текст и документ; нет файла — пустой документ. */
-function readDoc(path: string): Doc {
+/**
+ * Python `_read_doc`: текст и документ; нет файла — пустой документ. `real` — проверенный
+ * путь, откуда читать (`path` — для текстов ошибок).
+ */
+function readDoc(path: string, real: string = path): Doc {
   let text = "";
   let data: Table;
   try {
-    if (existsSync(path)) text = readTextBounded(path, MAX_SUBAGENTS_TOML_BYTES);
+    if (existsSync(real)) text = readTextBounded(real, MAX_SUBAGENTS_TOML_BYTES);
     data = smolParse(text) as Table;
   } catch (err) {
     throw new ProfileFileError(`cannot read ${path}: ${errText(err)}`);
@@ -187,13 +211,23 @@ function appendable(text: string): boolean {
 }
 
 /** Python `_target`: настоящий файл за `path` (симлинк dotfiles правится по цели). */
-function target(path: string): string {
+function userTarget(path: string): string {
   try {
     if (lstatSync(path).isSymbolicLink()) return realpathSync(path);
   } catch {
     // файла ещё нет
   }
   return path;
+}
+
+/** Путь существует (сам симлинк, даже висячий, тоже считается). */
+function lexists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const profilesOf = (data: Table): Table => (isTable(data.subagent) ? data.subagent : {});
@@ -438,7 +472,8 @@ export class AutoProfiles {
     const layers = [this.userFile()];
     if (path !== this.userFile()) layers.push(path);
     for (const layer of layers) {
-      for (const [name, cfg] of Object.entries(profilesOf(readDoc(layer).data))) {
+      const doc = readDoc(layer, this.resolve(layer));
+      for (const [name, cfg] of Object.entries(profilesOf(doc.data))) {
         const auto = isTable(cfg) && cfg.auto === true;
         taken.set(name, (taken.get(name) ?? true) && auto);
       }
@@ -446,29 +481,64 @@ export class AutoProfiles {
     return taken;
   }
 
-  /** Python `_editing`: межпроцессный lock `.<имя>.lock` рядом с настоящим файлом. */
-  private editing<T>(path: string, fn: () => T): T {
-    const real = target(path);
-    mkdirSync(dirname(real), { recursive: true });
-    return this.lock(join(dirname(real), `.${basename(real)}.lock`), fn);
+  /**
+   * Настоящий файл, который можно читать и править. Пользовательский файл идёт по симлинку
+   * (dotfiles, как Python). Проектный — только если его настоящий путь внутри проекта:
+   * симлинк из клонированного репозитория или от `execute` модели иначе дал бы дописать
+   * `[subagent.*]` в любой TOML вне проекта (отличие от Python).
+   */
+  private resolve(path: string): string {
+    if (path === this.userFile()) return userTarget(path);
+    const workdir = dirname(dirname(path));
+    const outside = () => new ProfileFileError(`${path} links outside the project`);
+    let root: string;
+    let real: string;
+    try {
+      root = realpathSync(workdir);
+      const dir = dirname(path);
+      if (lexists(path)) real = realpathSync(path);
+      else if (lexists(dir)) real = join(realpathSync(dir), basename(path));
+      else real = join(root, basename(dir), basename(path));
+    } catch (err) {
+      // висячий симлинк: цель не проверить — не трогаем
+      if (lexists(path)) throw outside();
+      throw new ProfileFileError(`cannot read ${path}: ${errText(err)}`);
+    }
+    if (!isWithin(real, root)) throw outside();
+    return real;
   }
 
-  /** Python `_write_doc`: атомарно, права файла сохраняются, симлинк остаётся симлинком. */
-  private writeDoc(path: string, text: string): void {
-    writeAtomic(target(path), text);
+  /**
+   * Python `_editing`: межпроцессный lock `.<имя>.lock` рядом с настоящим файлом; `fn`
+   * получает проверенный путь. `wait: false` — lock занят — `null`.
+   */
+  private editing<T>(path: string, fn: (real: string) => T, wait = true): { value: T } | null {
+    const real = this.resolve(path);
+    mkdirSync(dirname(real), { recursive: true });
+    return this.lock(join(dirname(real), `.${basename(real)}.lock`), () => fn(real), { wait });
+  }
+
+  /** То же с ожиданием lock. */
+  private edit<T>(path: string, fn: (real: string) => T): T {
+    return (this.editing(path, fn) as { value: T }).value;
+  }
+
+  /** Python `_write_doc`: атомарно, права файла сохраняются. */
+  private writeDoc(real: string, text: string): void {
+    writeAtomic(real, text);
   }
 
   private save(verdict: DistillVerdict, path: string, runs: ReadonlyMap<number, RunRecord>): void {
     const name = verdict.candidate.name;
-    const { prev, data } = this.editing(path, () => {
-      const doc = readDoc(path);
+    const { prev, data } = this.edit(path, (real) => {
+      const doc = readDoc(path, real);
       const prev = plain(profilesOf(doc.data)[name]);
       if (prev !== null && !(isTable(prev) && prev.auto === true)) {
         throw new ProfileFileError(`${pyRepr(name)} became a hand-written profile in ${path}`);
       }
       const version = isTable(prev) ? versionOf(prev) + 1 : 1;
       const data = profileData(verdict, version, runs);
-      this.writeDoc(path, withProfile(path, doc, name, data));
+      this.writeDoc(real, withProfile(path, doc, name, data));
       return { prev: prev as Table | null, data };
     });
     this.journal.addVersion({
@@ -493,20 +563,28 @@ export class AutoProfiles {
     const path = latest.path;
     const recent = this.recentRuns(name, path);
     if (!shouldDisable(recent)) return null;
-    const changed = this.editing(path, () => {
-      let doc: Doc;
-      try {
-        doc = readDoc(path);
-      } catch (err) {
-        if (err instanceof ProfileFileError) return null;
-        throw err;
-      }
-      const current = plain(profilesOf(doc.data)[name]);
-      if (!isTable(current) || current.auto !== true || current.disabled === true) return null;
-      const data = { ...current, disabled: true };
-      this.writeDoc(path, withProfile(path, doc, name, data));
-      return { current, data };
-    });
+    // зовётся из `onRecorded` на пути хода: lock не ждём — занят, проверит следующий запуск
+    let locked: { value: { current: Table; data: Table } | null } | null;
+    try {
+      locked = this.editing(
+        path,
+        (real) => {
+          const doc = readDoc(path, real);
+          const current = plain(profilesOf(doc.data)[name]);
+          if (!isTable(current) || current.auto !== true || current.disabled === true) {
+            return null;
+          }
+          const data = { ...current, disabled: true };
+          this.writeDoc(real, withProfile(path, doc, name, data));
+          return { current, data };
+        },
+        false,
+      );
+    } catch (err) {
+      if (err instanceof ProfileFileError) return null;
+      throw err;
+    }
+    const changed = locked?.value ?? null;
     if (changed === null) return null;
     const window = recent.slice(0, 10);
     this.journal.addVersion({
@@ -549,10 +627,10 @@ export class AutoProfiles {
       if (!existsSync(path)) continue;
       let outcome: { current: Table; data: Table } | string | null;
       try {
-        outcome = this.editing(path, () => {
+        outcome = this.edit(path, (real) => {
           let doc: Doc;
           try {
-            doc = readDoc(path);
+            doc = readDoc(path, real);
           } catch (err) {
             if (err instanceof ProfileFileError) return err.message;
             throw err;
@@ -562,7 +640,7 @@ export class AutoProfiles {
           const data: Table = { ...current };
           if (disabled) data.disabled = true;
           else delete data.disabled;
-          this.writeDoc(path, withProfile(path, doc, name, data));
+          this.writeDoc(real, withProfile(path, doc, name, data));
           return { current, data };
         });
       } catch (err) {
@@ -597,10 +675,10 @@ export class AutoProfiles {
     const path = found.path;
     let outcome: string | null;
     try {
-      outcome = this.editing(path, () => {
+      outcome = this.edit(path, (real) => {
         let doc: Doc;
         try {
-          doc = readDoc(path);
+          doc = readDoc(path, real);
         } catch (err) {
           if (err instanceof ProfileFileError) return err.message;
           throw err;
@@ -609,7 +687,7 @@ export class AutoProfiles {
         if (!sameValue(current, found.spec)) {
           return `${name} was edited by hand after that change; nothing was undone`;
         }
-        this.writeDoc(path, withProfile(path, doc, name, found.prev));
+        this.writeDoc(real, withProfile(path, doc, name, found.prev));
         return null;
       });
     } catch (err) {

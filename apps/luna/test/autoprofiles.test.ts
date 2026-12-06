@@ -8,6 +8,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -21,6 +22,7 @@ import {
   ProviderError,
   parseSubagentsToml,
   type RunRecord,
+  tryFileLock,
   userConfigDir,
 } from "@luna/core";
 import { parse } from "smol-toml";
@@ -521,18 +523,64 @@ test("an update starts a fresh window", async () => {
   expect(auto.checkDisable("migration-writer")).toBeNull();
 });
 
-test.if(POSIX)("a symlinked file stays a symlink and keeps its mode", () => {
+test.if(POSIX)("a symlinked user file stays a symlink and keeps its mode", () => {
   const real = join(tmp, "dotfiles", "subagents.toml");
   mkdirSync(dirname(real));
   writeFileSync(real, '[subagent.mine]\nprompt = "p"\n');
   chmodSync(real, 0o640);
-  mkdirSync(dirname(projectFile()));
-  symlinkSync(real, projectFile());
-  expect(auto.setDisabled("mine", true, { workdir: wd })).toContain("disabled");
-  expect(lstatSync(projectFile()).isSymbolicLink()).toBe(true);
+  mkdirSync(dirname(userFile()), { recursive: true });
+  symlinkSync(real, userFile());
+  expect(auto.setDisabled("mine", true, { workdir: wd })).toBe(`mine: disabled (${userFile()})`);
+  expect(lstatSync(userFile()).isSymbolicLink()).toBe(true);
   expect(table(real, "mine").disabled).toBe(true);
   expect(statSync(real).mode & 0o777).toBe(0o640);
   expect(existsSync(join(dirname(real), ".subagents.toml.lock"))).toBe(false);
+});
+
+for (const via of ["file", "directory"] as const) {
+  test.if(POSIX)(`a project ${via} symlink leading outside the project is refused`, async () => {
+    const outside = join(tmp, "чужой", "Cargo.toml");
+    mkdirSync(dirname(outside));
+    const original = '# not ours\n[package]\nname = "x"\n[subagent.mine]\nprompt = "p"\n';
+    writeFileSync(outside, original);
+    if (via === "file") {
+      mkdirSync(dirname(projectFile()));
+      symlinkSync(outside, projectFile());
+    } else {
+      // `.luna` целиком ведёт наружу; файл внутри называется как надо
+      writeFileSync(join(dirname(outside), "subagents.toml"), original);
+      symlinkSync(dirname(outside), dirname(projectFile()));
+    }
+    const target = via === "file" ? outside : join(dirname(outside), "subagents.toml");
+    const report = await distill(new FakeProvider([reply(addRuns(5, { workdir: wd }))]));
+    expect(report.saved).toEqual([]);
+    expect(report.rejected).toEqual([
+      ["migration-writer", `${projectFile()} links outside the project`],
+    ]);
+    expect(auto.setDisabled("mine", true, { workdir: wd })).toBe(
+      `${projectFile()} links outside the project`,
+    );
+    expect(readFileSync(target, "utf8")).toBe(original);
+    expect(readdirSync(dirname(outside)).filter((n) => n.endsWith(".lock"))).toEqual([]);
+  });
+}
+
+test("checkDisable does not wait for a busy lock", async () => {
+  await distill(new FakeProvider([reply(addRuns(5, { workdir: wd }))]));
+  staticRuns(5, { workdir: wd, ok: () => false });
+  const release = tryFileLock(join(dirname(projectFile()), ".subagents.toml.lock"));
+  expect(release).not.toBeNull();
+  const before = readFileSync(projectFile(), "utf8");
+  const started = Date.now();
+  try {
+    expect(auto.checkDisable("migration-writer")).toBeNull();
+  } finally {
+    release?.();
+  }
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(readFileSync(projectFile(), "utf8")).toBe(before);
+  // lock свободен: следующий запуск выключает профиль
+  expect(auto.checkDisable("migration-writer")).not.toBeNull();
 });
 
 test("every file edit holds the cross-process lock", () => {
@@ -543,7 +591,7 @@ test("every file edit holds the cross-process lock", () => {
     held.push(lockPath);
     const before = readFileSync(projectFile(), "utf8");
     try {
-      return fn();
+      return { value: fn() };
     } finally {
       changes.push(readFileSync(projectFile(), "utf8") !== before);
     }
