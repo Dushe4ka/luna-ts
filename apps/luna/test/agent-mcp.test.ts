@@ -297,6 +297,24 @@ describe("live extensions (same-turn hot add)", () => {
     expect(bundle.mcp).toBeDefined();
   });
 
+  test("after close() hot add/remove report `the agent is closed` and create no manager", async () => {
+    let made = 0;
+    const bundle = await build(undefined, {
+      mcpManager: (servers, options) => {
+        made++;
+        return new McpManager(servers, options);
+      },
+    });
+    await bundle.close();
+    expect(await bundle.live.mcpAdded("echo", echoSpec("late"))).toEqual({
+      error: "the agent is closed",
+    });
+    expect(await bundle.live.mcpRemoved("echo")).toEqual({ error: "the agent is closed" });
+    expect(made).toBe(0);
+    expect(bundle.mcp).toBeUndefined();
+    expect(existsSync(join(tmp, "late.pid"))).toBe(false);
+  });
+
   test("mcpAdded of a broken server reports the redacted reason and adds nothing", async () => {
     const warnings: string[] = [];
     const bundle = await build(undefined, { onWarn: (t) => warnings.push(t) });
@@ -500,6 +518,27 @@ describe("rebuilds reuse running MCP servers", () => {
     const first = await build(undefined, { onWarn: () => {} });
     const second = await build(undefined, { previous: first, onWarn: () => {} });
     expect(second.mcp).not.toBe(first.mcp as McpManager);
+  });
+
+  test("a server that died after connecting is restarted by a rebuild", async () => {
+    projectMcp({ echo: echoSpec("dies") });
+    const warnings: string[] = [];
+    const first = await build(undefined, { onWarn: (w) => warnings.push(w) });
+    const pid = pidOf("dies");
+    process.kill(pid, "SIGKILL");
+    await until(() => first.mcp?.status().echo !== "connected");
+    expect(warnings).toEqual(["MCP server 'echo' stopped: connection closed"]);
+    const fake = new FakeProvider([
+      FakeProvider.call("echo_echo", { text: "снова" }, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    const second = await build(fake, { previous: first });
+    expect(second.mcp).not.toBe(first.mcp as McpManager);
+    const fresh = pidOf("dies");
+    expect(fresh).not.toBe(pid);
+    expect(processAlive(fresh)).toBe(true);
+    expect(toolResults(await turn(second))).toEqual([{ name: "echo_echo", ok: true }]);
+    expect(JSON.stringify(fake.requests[1]?.messages.at(-1))).toContain("снова");
   });
 
   test("a failed rebuild leaves the borrowed manager running for the old bundle", async () => {

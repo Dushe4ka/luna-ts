@@ -206,7 +206,9 @@ class TailText {
 export function spawnPiped(argv: readonly string[], opts: PipedOptions): PipedProcess {
   const [command, ...rest] = argv;
   if (command === undefined) throw new LunaError("empty argv");
-  const line: WindowsCommandLine = IS_WIN
+  // Windows: не найденная по PATH команда не передаётся `spawn` — libuv искал бы её и в
+  // cwd (папке проекта), а там могла лежать подменённая программа
+  const line: WindowsCommandLine | null = IS_WIN
     ? windowsCommandLine(argv, opts.env)
     : { file: command, args: rest, verbatim: false };
   const stderr = new TailText(opts.maxStderr ?? DEFAULT_MAX_STDERR);
@@ -229,6 +231,7 @@ export function spawnPiped(argv: readonly string[], opts: PipedOptions): PipedPr
 
   let child: ReturnType<typeof spawn> | undefined;
   try {
+    if (line === null) throw new Error("not found on PATH");
     child = spawn(line.file, line.args, {
       cwd: opts.cwd,
       env: opts.env,
@@ -396,16 +399,16 @@ export function escapeCmdArgument(arg: string, double: boolean): string {
 /**
  * Как запустить `argv` на Windows: `.exe`/`.com` — напрямую; остальное найденное (`.cmd`,
  * `.bat`) — через `cmd.exe /d /s /c "<строка>"` с экранированными аргументами; не найдено —
- * как есть (ошибку запуска покажет `spawn`).
+ * `null`: такую команду не запускают вовсе (`spawn` искал бы её и в текущем каталоге).
  */
 export function windowsCommandLine(
   argv: readonly string[],
   env: Record<string, string | undefined>,
   exists: (path: string) => boolean = isFile,
-): WindowsCommandLine {
+): WindowsCommandLine | null {
   const [command = "", ...args] = argv;
   const resolved = resolveWindowsCommand(command, env, exists);
-  if (resolved === null) return { file: command, args: [...args], verbatim: false };
+  if (resolved === null) return null;
   if (/\.(?:com|exe)$/i.test(resolved)) return { file: resolved, args: [...args], verbatim: false };
   const shell = [escapeCmdCommand(win32.normalize(resolved))]
     .concat(args.map((a) => escapeCmdArgument(a, true)))

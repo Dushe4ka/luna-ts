@@ -166,6 +166,7 @@ describe("Windows command resolution (pure, every OS)", () => {
       verbatim: false,
     });
     const line = windowsCommandLine(["srv", ...TRICKY], winEnv, exists);
+    if (line === null) throw new Error("srv must resolve");
     expect(line.file).toBe(win32.join("C:\\Windows", "System32", "cmd.exe"));
     expect(line.verbatim).toBe(true);
     expect(line.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
@@ -180,12 +181,12 @@ describe("Windows command resolution (pure, every OS)", () => {
     );
   });
 
-  test("an unresolved command is passed through as is", () => {
-    expect(windowsCommandLine(["ghost", "a"], winEnv, exists)).toEqual({
-      file: "ghost",
-      args: ["a"],
-      verbatim: false,
-    });
+  test("an unresolved command is not run at all (no search of the current directory)", () => {
+    expect(windowsCommandLine(["ghost", "a"], winEnv, exists)).toBeNull();
+    // одноимённый файл в текущем каталоге не находится: ищется только PATH
+    const planted = (p: string) => exists(p) || p.toLowerCase() === "ghost.exe";
+    expect(resolveWindowsCommand("ghost", winEnv, planted)).toBeNull();
+    expect(windowsCommandLine(["ghost"], winEnv, planted)).toBeNull();
   });
 
   test("cmd escaping: every metacharacter is caret-escaped, quotes and backslashes as in cross-spawn", () => {
@@ -206,6 +207,15 @@ describe("Windows command resolution (pure, every OS)", () => {
 });
 
 describe.skipIf(process.platform !== "win32")("Windows .cmd through spawnPiped", () => {
+  test("a command found only in cwd is not started: `failed to start <cmd>: not found on PATH`", async () => {
+    // libuv сам нашёл бы `planted.exe` в cwd; файл не программа — запуск дал бы другую ошибку
+    writeFileSync(join(cwd, "planted.exe"), "not a program");
+    const p = spawnPiped(["planted"], { cwd, env });
+    const out = await p.exited;
+    expect(out.exitCode).toBeNull();
+    expect(p.stderrText()).toBe("failed to start planted: not found on PATH");
+  });
+
   test("tricky arguments reach the program literally; no injected command runs", async () => {
     const script = join(cwd, "printargs.ts");
     writeFileSync(script, "console.log(JSON.stringify(process.argv.slice(2)));\n");

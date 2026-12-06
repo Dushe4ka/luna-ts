@@ -76,8 +76,11 @@ export interface LiveExtensions {
     name: string,
     spec: McpServerSpec,
   ): Promise<{ tools: string[]; skipped: string[] } | { error: string }>;
-  /** Отключить MCP-сервер и убрать его инструменты у агента. */
-  mcpRemoved(name: string): Promise<void>;
+  /**
+   * Отключить MCP-сервер и убрать его инструменты у агента. Бандл уже закрыт — `error`
+   * (как и у `mcpAdded`).
+   */
+  mcpRemoved(name: string): Promise<{ error: string } | undefined>;
   /** Скилы изменились: системный промпт пересобирается перед следующим шагом. */
   skillsChanged(): void;
 }
@@ -98,6 +101,8 @@ export interface AgentBundle {
 /** Владение MCP-менеджером бандла: при пересборке передаётся новому бандлу. */
 interface McpSlot {
   manager: McpManager | undefined;
+  /** Бандл закрыт: горячее подключение больше не создаёт менеджер. */
+  closed: boolean;
 }
 const MCP_SLOTS = new WeakMap<AgentBundle, McpSlot>();
 
@@ -125,7 +130,7 @@ export interface BuildAgentOptions {
    * бандл его больше не закрывает) вместо перезапуска серверов.
    */
   previous?: AgentBundle | null | undefined;
-  /** Создание MCP-менеджера (тесты); по умолчанию — `new McpManager`. */
+  /** Создание MCP-менеджера (тесты, `--no-server`: закрыть его по сигналу во время сборки); по умолчанию — `new McpManager`. */
   mcpManager?: (servers: Record<string, McpServerSpec>, options: McpManagerOptions) => McpManager;
 }
 
@@ -285,7 +290,7 @@ export async function buildAgent(
   const makeManager = (specs: Record<string, McpServerSpec>) =>
     opts.mcpManager ? opts.mcpManager(specs, mcpOptions) : new McpManager(specs, mcpOptions);
   const reused = reusableManager(opts.previous, servers);
-  const slot: McpSlot = { manager: undefined };
+  const slot: McpSlot = { manager: undefined, closed: false };
   /** MCP-инструменты, добавленные агенту (не пропущенные из-за занятого имени). */
   const mcpTools = new Set<Tool>();
   const hooks = new Hooks();
@@ -379,6 +384,7 @@ export async function buildAgent(
 async function closeBundle(slot: McpSlot, sandbox: Sandbox): Promise<void> {
   const manager = slot.manager;
   slot.manager = undefined;
+  slot.closed = true;
   const errors: unknown[] = [];
   if (manager !== undefined) await manager.close().catch((err: unknown) => errors.push(err));
   await sandbox.close().catch((err: unknown) => errors.push(err));
@@ -394,6 +400,8 @@ interface LiveDeps {
   env: Env;
 }
 
+const CLOSED = "the agent is closed";
+
 /** {@link LiveExtensions} поверх агента и MCP-слота бандла (менеджер создаётся лениво). */
 function liveExtensions(deps: LiveDeps): LiveExtensions {
   const { agent, slot, mcpTools, onWarn, env } = deps;
@@ -406,6 +414,7 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
   };
   return {
     async mcpAdded(name, spec) {
+      if (slot.closed) return { error: CLOSED };
       if (slot.manager === undefined) slot.manager = deps.makeManager({});
       const manager = slot.manager;
       if (Object.hasOwn(manager.specs(), name)) await detach(manager, name);
@@ -426,6 +435,7 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
       return { tools: usable.map((tool) => tool.name), skipped };
     },
     async mcpRemoved(name) {
+      if (slot.closed) return { error: CLOSED };
       if (slot.manager !== undefined) await detach(slot.manager, name);
     },
     skillsChanged() {

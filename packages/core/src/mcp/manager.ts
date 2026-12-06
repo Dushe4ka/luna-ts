@@ -244,6 +244,11 @@ export class McpManager {
       if (transportOf(name, spec) === "http" && pyTruthy(spec.oauth)) {
         const storage = new FileTokenStorage(tokenFile(this.tokenDir, name));
         listener = await callbackListener();
+        // за время запуска слушателя менеджер закрыли или имя переподключили: браузер не открывать
+        if (!live()) {
+          listener.close();
+          return [];
+        }
         provider = this.oauthProvider(name, spec, listener.redirectUri, storage);
       }
       const transport = this.makeTransport(name, spec, provider);
@@ -283,6 +288,13 @@ export class McpManager {
         return [];
       }
       this.statuses.set(name, "connected");
+      // сервер умер после подключения: статус `failed`, пересборка его не переиспользует
+      client.onclose = () => {
+        if (!live() || this.connections.get(name) !== current) return;
+        const message = "connection closed";
+        this.statuses.set(name, `failed: ${message}`);
+        this.onWarn(`MCP server ${pyRepr(name)} stopped: ${message}`);
+      };
       return tools.map((tool) => this.makeTool(name, client, tool));
     } catch (err) {
       listener?.close();
@@ -376,6 +388,7 @@ export class McpManager {
       ? (tool.inputSchema as Record<string, unknown>)
       : { type: "object", properties: {} };
     const callTimeoutMs = this.callTimeoutMs;
+    const redact = (text: string) => this.redact(text);
     const invoke = async (
       signal: AbortSignal,
       args: Record<string, unknown>,
@@ -414,7 +427,7 @@ export class McpManager {
           return await invoke(ctx.signal, args);
         } catch (err) {
           const error = errorOf(err);
-          return fail(`${label} failed: ${error.name}: ${error.message}`);
+          return fail(`${label} failed: ${redact(`${error.name}: ${error.message}`)}`);
         }
       },
     };
@@ -442,17 +455,20 @@ export class McpManager {
 
 /**
  * `fetch`, который добавляет заголовки mcp.json (`configured`) только к запросам на `origin`
- * самого MCP-сервера, поверх одноимённых (имена без учёта регистра; из вариантов одного имени
- * в разном регистре побеждает последний). Запросы на другие origin (OAuth: PRM, AS,
- * `/register`, `/token`) не получают из mcp.json ничего и уходят без изменений.
+ * самого MCP-сервера и только те, которых в запросе ещё нет (имена без учёта регистра;
+ * заголовки SDK — `Accept`, `Content-Type`, OAuth `Authorization` — побеждают, как в Python;
+ * из вариантов одного имени в разном регистре побеждает последний). Запросы на другие origin
+ * (OAuth: PRM, AS, `/register`, `/token`) не получают из mcp.json ничего и уходят без изменений.
  */
 export function originHeaders(
   base: typeof fetch,
   origin: string,
   configured: Readonly<Record<string, string>>,
 ): typeof fetch {
-  const pairs = Object.entries(configured);
-  if (!pairs.length) return base;
+  if (!Object.keys(configured).length) return base;
+  // варианты одного имени в разном регистре: побеждает последний
+  const own = new Headers();
+  for (const [name, value] of Object.entries(configured)) own.set(name, value);
   const wrapped = (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const target = input instanceof Request ? input.url : String(input);
     let same = false;
@@ -464,7 +480,7 @@ export function originHeaders(
     if (!same) return base(input, init);
     const headers = new Headers(input instanceof Request ? input.headers : undefined);
     for (const [key, value] of new Headers(init?.headers)) headers.set(key, value);
-    for (const [name, value] of pairs) headers.set(name, value);
+    for (const [name, value] of own) if (!headers.has(name)) headers.set(name, value);
     return base(input, { ...init, headers });
   };
   return Object.assign(wrapped, { preconnect: base.preconnect }) as typeof fetch;

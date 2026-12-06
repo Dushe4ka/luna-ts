@@ -24,7 +24,7 @@ import {
   toAbsPath,
 } from "@luna/core";
 import { pyTruthy } from "@luna/protocol";
-import { type CliDeps, NOT_TRUSTED_MESSAGE } from "../cli.ts";
+import { type CliDeps, NOT_TRUSTED_MESSAGE, SIGNAL_EXIT } from "../cli.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "../extensions/mcp.ts";
 import { knownMcp, resolveMcp } from "../extensions/registry.ts";
@@ -86,12 +86,19 @@ function configured(workdir: string, env: Env, trusted: boolean): Record<string,
   }
 }
 
-/** Подключиться к одному серверу, получить его инструменты, отключиться. */
+/** Сигналы, на которые `luna mcp test` закрывает сервер, прежде чем выйти. */
+const PROBE_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+
+/**
+ * Подключиться к одному серверу, получить его инструменты, отключиться. SIGINT/SIGTERM во
+ * время проверки закрывает сервер (он в своей группе процессов и иначе пережил бы Luna);
+ * тогда `signal` — пришедший сигнал.
+ */
 async function probe(
   name: string,
   spec: McpServerSpec,
   opts: { workdir: string; env: Env; redactions: Map<string, string>; warn: (t: string) => void },
-): Promise<string[]> {
+): Promise<{ tools: string[]; signal?: (typeof PROBE_SIGNALS)[number] }> {
   const manager = new McpManager(
     { [name]: spec },
     {
@@ -101,9 +108,20 @@ async function probe(
       env: opts.env,
     },
   );
+  let caught: (typeof PROBE_SIGNALS)[number] | undefined;
+  const handlers = PROBE_SIGNALS.map((signal) => {
+    const handler = () => {
+      caught ??= signal;
+      void manager.close();
+    };
+    process.once(signal, handler);
+    return [signal, handler] as const;
+  });
   try {
-    return (await manager.start()).map((tool) => tool.name);
+    const tools = (await manager.start()).map((tool) => tool.name);
+    return caught ? { tools, signal: caught } : { tools };
   } finally {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
     await manager.close();
   }
 }
@@ -173,12 +191,13 @@ export async function runMcp(argv: string[], deps: CliDeps): Promise<number> {
         redactions = specRedactions(entry, env);
         spec = expandEnv(entry, env) as McpServerSpec;
       }
-      const tools = await probe(name, spec as McpServerSpec, {
+      const { tools, signal } = await probe(name, spec as McpServerSpec, {
         workdir,
         env,
         redactions,
         warn: (text) => deps.out(`${text}\n`),
       });
+      if (signal) return SIGNAL_EXIT[signal];
       if (tools.length === 0) return 1;
       deps.out(`${name}: ${tools.join(", ")}\n`);
       return 0;

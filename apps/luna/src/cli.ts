@@ -9,6 +9,7 @@ import {
   gcUndo,
   isPricingCacheStale,
   loadPricingCache,
+  McpManager,
   makeTitle,
   PinnedFiles,
   ProjectIndex,
@@ -142,7 +143,7 @@ function parseCliArgs(args: string[]) {
 }
 
 /** Сигналы, отменяющие ход, и коды выхода (128 + номер сигнала). */
-const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+export const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
 type CancelSignal = keyof typeof SIGNAL_EXIT;
 const CANCEL_SIGNALS = Object.keys(SIGNAL_EXIT) as CancelSignal[];
 
@@ -614,9 +615,35 @@ async function runInProcess(
     dirtyBefore: [],
   };
   const pipelineConfig = config;
+  // Первый сигнал отменяет ход (песочница закрывается в `finally`), повторный — по умолчанию.
+  // Обработчики ставятся до сборки агента: MCP-серверы запускаются в своей группе процессов,
+  // и Ctrl+C во время их запуска (до 30 с) иначе оставил бы их сиротами.
+  const controller = new AbortController();
+  let caught: CancelSignal = "SIGINT";
+  /** Менеджеры MCP, созданные сборкой: сигнал во время сборки закрывает их сразу. */
+  const starting: McpManager[] = [];
+  let building = true;
+  const handlers = CANCEL_SIGNALS.map((signal) => {
+    const handler = () => {
+      if (!controller.signal.aborted) caught = signal;
+      controller.abort();
+      if (building) for (const manager of starting) void manager.close();
+    };
+    process.once(signal, handler);
+    return [signal, handler] as const;
+  });
+  const dropHandlers = () => {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+  };
   let bundle: AgentBundle;
   try {
     bundle = await buildAgent(config, {
+      mcpManager: (servers, options) => {
+        const manager = new McpManager(servers, options);
+        starting.push(manager);
+        if (controller.signal.aborted) void manager.close();
+        return manager;
+      },
       // подменённый адаптер создаётся только после проверки правил и ролей
       provider: makeProvider ? () => makeProvider(pipelineConfig.provider, null) : provider,
       env: deps.env,
@@ -632,22 +659,25 @@ async function runInProcess(
       approver: rejectAll,
     });
   } catch (err) {
+    dropHandlers();
     log.close();
+    if (controller.signal.aborted) return SIGNAL_EXIT[caught];
     if (!(err instanceof LunaConfigError)) throw err;
     deps.err(`error: ${err.message}\n`);
     return 1;
+  } finally {
+    building = false;
   }
-  // Первый сигнал отменяет ход (песочница закрывается в `finally`), повторный — по умолчанию.
-  const controller = new AbortController();
-  let caught: CancelSignal = "SIGINT";
-  const handlers = CANCEL_SIGNALS.map((signal) => {
-    const handler = () => {
-      if (!controller.signal.aborted) caught = signal;
-      controller.abort();
-    };
-    process.once(signal, handler);
-    return [signal, handler] as const;
-  });
+  if (controller.signal.aborted) {
+    // сигнал пришёл во время сборки: хода не было, серверы и песочница закрываются
+    dropHandlers();
+    try {
+      await bundle.close();
+    } finally {
+      log.close();
+    }
+    return SIGNAL_EXIT[caught];
+  }
   let failed = false;
   let cancelled = false;
   let total = emptyUsage();
@@ -675,7 +705,7 @@ async function runInProcess(
       emit(event);
     }
   } finally {
-    for (const [signal, handler] of handlers) process.off(signal, handler);
+    dropHandlers();
     try {
       await bundle.close();
     } finally {

@@ -142,15 +142,15 @@ describe("buildAgent", () => {
     expect(LUNA_SYSTEM_PROMPT.startsWith("You are Luna, a calm CLI coding companion.")).toBe(true);
     expect(LUNA_SYSTEM_PROMPT.endsWith("substring that might match more than once.\n")).toBe(true);
     expect(LUNA_SYSTEM_PROMPT.split("\n")).toHaveLength(37);
-    // sha256 строки Python `LUNA_SYSTEM_PROMPT` с одной заменой (решение 2026-12-06): «then
-    // tell them to run `/reload` to activate what you added» → «what you add is available
+    // sha256 строки Python `LUNA_SYSTEM_PROMPT` с одной заменой (решение 2026-12-06): «, then
+    // tell them to run `/reload` to activate what you added» → «; what you add is available
     // right away, in this same turn»
     expect(LUNA_SYSTEM_PROMPT).toContain(
-      "`manage_mcp`, what you add is available right away, in this same turn.",
+      "`manage_mcp`; what you add is available right away, in this same turn.",
     );
     expect(LUNA_SYSTEM_PROMPT).not.toContain("/reload");
     expect(createHash("sha256").update(LUNA_SYSTEM_PROMPT).digest("hex")).toBe(
-      "4e1c1d31e611c3ae35458a3846be85104c6394e3bf62dfef66d2391a6699b9b0",
+      "c858e0cc9c6d67dc85266e9093c5383a1a518e53b4cfff1e1a89ccc979954f55",
     );
   });
 

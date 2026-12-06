@@ -73,7 +73,7 @@ describe("memory", () => {
     expect(out.content).toEqual([
       {
         type: "text",
-        text: "noted in .luna/memory/failures.md; it is loaded into context from the next session (or /reload)",
+        text: "noted in .luna/memory/failures.md; it is loaded into context right away",
       },
     ]);
     expect(out.detail).toBe("noted failures");

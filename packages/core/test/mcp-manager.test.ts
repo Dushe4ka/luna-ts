@@ -401,6 +401,28 @@ describe("McpManager", () => {
     expect(m.status().ghost).not.toContain(secret);
   });
 
+  test("an unexpected error outside the call is redacted too", async () => {
+    const secret = "s3cr3t-token-value";
+    const m = manager(
+      { echo: { command: BUN, args: [SERVER] } },
+      { redactions: new Map([[secret, `\${TOKEN}`]]) },
+    );
+    try {
+      const tools = byName(await m.start());
+      const broken = {
+        ...ctx(),
+        get signal(): AbortSignal {
+          throw new Error(`boom ${secret}`);
+        },
+      } as ToolContext;
+      const out = await tools.get("echo_echo")?.invoke(broken, { text: "x" });
+      expect(out?.isError).toBe(true);
+      expect(textOf(out as never)).toBe(`echo.echo failed: Error: boom \${TOKEN}`);
+    } finally {
+      await m.close();
+    }
+  });
+
   test("close kills stdio servers; tools after close fail without throwing", async () => {
     const pidFile = join(cwd, "close.pid");
     const m = manager({ echo: { command: BUN, args: [SERVER], env: { MCP_PID_FILE: pidFile } } });
@@ -603,6 +625,33 @@ describe("McpManager.connect / disconnect", () => {
     } finally {
       await m.close();
     }
+  });
+
+  test("a server that dies after connecting is `failed: connection closed`, with a warning", async () => {
+    const pidFile = join(cwd, "dies.pid");
+    const warnings: string[] = [];
+    const m = manager(
+      { echo: { command: BUN, args: [SERVER], env: { MCP_PID_FILE: pidFile } } },
+      { onWarn: (w) => warnings.push(w) },
+    );
+    try {
+      await m.start();
+      expect(m.status()).toEqual({ echo: "connected" });
+      process.kill(pidOf(pidFile), "SIGKILL");
+      await until(() => m.status().echo !== "connected");
+      expect(m.status()).toEqual({ echo: "failed: connection closed" });
+      expect(warnings).toEqual(["MCP server 'echo' stopped: connection closed"]);
+    } finally {
+      await m.close();
+    }
+    // плановое закрытие и отключение не считаются падением
+    const quiet = manager({ echo: { command: BUN, args: [SERVER] } });
+    await quiet.start();
+    await quiet.connect("echo", { command: BUN, args: [SERVER] });
+    await quiet.disconnect("echo");
+    await quiet.connect("two", { command: BUN, args: [SERVER] });
+    await quiet.close();
+    await Bun.sleep(100);
   });
 
   test("connect after close does not leave a process running", async () => {

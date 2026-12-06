@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AbsPath, ProjectIndex, processAlive } from "@luna/core";
+import { type AbsPath, FakeProvider, ProjectIndex, processAlive } from "@luna/core";
 import { type CliDeps, main } from "../src/cli.ts";
 import { loadMcp } from "../src/extensions/mcp.ts";
 
@@ -205,5 +213,64 @@ describe("luna mcp", () => {
     stdout = [];
     expect(await main(["mcp", "test", "proj"], deps)).toBe(0);
     expect(out()).toStartWith("proj: proj_echo");
+  });
+});
+
+/** Ждать, пока `check` станет истинным (не дольше `ms`). */
+async function until(check: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("condition not reached");
+    await Bun.sleep(20);
+  }
+}
+
+describe("a signal while an MCP server is starting leaves no orphan", () => {
+  /** Сервер, который не отвечает на `initialize` (подключение ждало бы 30 с). */
+  const hung = (pidFile: string) => ({
+    command: BUN,
+    args: [SERVER, "--no-initialize"],
+    env: { MCP_PID_FILE: pidFile },
+  });
+
+  for (const [signal, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+  ] as const) {
+    test(`luna mcp test: ${signal} stops the server and exits ${code}`, async () => {
+      const pidFile = join(tmp, "hung.pid");
+      write(userFile(), { hung: hung(pidFile) });
+      const started = performance.now();
+      const done = main(["mcp", "test", "hung"], deps);
+      await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      process.emit(signal);
+      expect(await done).toBe(code);
+      expect(performance.now() - started).toBeLessThan(10_000);
+      await until(() => !processAlive(pid));
+      expect(process.listenerCount(signal)).toBe(0);
+    });
+  }
+
+  test("luna run --no-server: SIGINT during the agent build stops the server, exit 130", async () => {
+    trust();
+    env.ANTHROPIC_API_KEY = "test-key";
+    const provider = new FakeProvider([FakeProvider.text("never")]);
+    deps.makeProvider = () => provider;
+    const pidFile = join(tmp, "run.pid");
+    write(projectFile(), { hung: hung(pidFile) });
+    const started = performance.now();
+    const done = main(["run", "--no-server", "x"], deps);
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    process.emit("SIGINT");
+    expect(await done).toBe(130);
+    expect(performance.now() - started).toBeLessThan(10_000);
+    await until(() => !processAlive(pid));
+    // хода не было
+    expect(provider.requests).toEqual([]);
+    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      expect(process.listenerCount(s)).toBe(0);
+    }
   });
 });

@@ -40,6 +40,12 @@ function commandLine(spec: Record<string, unknown>): string {
   return typeof spec.url === "string" ? spec.url : "";
 }
 
+/** `${` в команде или её аргументах (Ruling R6: модель не ссылается на окружение). */
+function referencesEnv(command: string, commandArgs: unknown): boolean {
+  const args = Array.isArray(commandArgs) ? commandArgs : [];
+  return [command, ...args].some((part) => String(part).includes("${"));
+}
+
 /** Текст результата горячего подключения (решение пользователя 2026-12-06). */
 function addedText(name: string, tools: string[], skipped: string[]): string {
   let text = `added MCP server ${pyRepr(name)}; its tools are available now: ${
@@ -97,6 +103,13 @@ function manageMcp(live: LiveExtensions, env: Env): Tool {
         return ok(removed ? `removed ${pyRepr(name)}` : `${pyRepr(name)} was not configured`);
       }
       const command = optStr(args, "command");
+      // `${VAR}` от модели раскрылся бы в argv: любой секрет окружения ушёл бы процессу
+      if (command && referencesEnv(command, args.command_args)) {
+        return fail(
+          `command and command_args must not reference environment variables (\${...}); ` +
+            "put secrets in mcp.json env yourself",
+        );
+      }
       let spec: McpServerSpec;
       try {
         spec = command

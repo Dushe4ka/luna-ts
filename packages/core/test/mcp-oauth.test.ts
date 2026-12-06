@@ -156,7 +156,7 @@ describe("callbackListener", () => {
     const listener = await callbackListener();
     const res = await fetch(`${listener.redirectUri}?error=access_denied`);
     expect(await res.text()).toBe("Luna: authorisation failed.");
-    expect(listener.result).rejects.toThrow(
+    await expect(listener.result).rejects.toThrow(
       new McpConfigError("authorisation denied: access_denied"),
     );
     await listener.result.catch(() => {});
@@ -164,7 +164,7 @@ describe("callbackListener", () => {
 
     const second = await callbackListener();
     await (await fetch(`${second.redirectUri}?error=x&error_description=no%20way`)).text();
-    expect(second.result).rejects.toThrow("authorisation denied: no way");
+    await expect(second.result).rejects.toThrow("authorisation denied: no way");
     await second.result.catch(() => {});
   });
 
@@ -259,15 +259,29 @@ describe("originHeaders", () => {
     return { seen, base };
   }
 
-  test("added only on the server origin, over same-named headers; foreign untouched", async () => {
+  test("added only on the server origin, never over the SDK's own headers; foreign untouched", async () => {
     const { seen, base } = recorder();
-    const wrapped = originHeaders(base, "https://mcp.example", { Authorization: "Bearer mine" });
-    await wrapped("https://mcp.example/mcp", { headers: { authorization: "Bearer sdk" } });
+    const wrapped = originHeaders(base, "https://mcp.example", {
+      Authorization: "Bearer mine",
+      Accept: "text/plain",
+      "Content-Type": "text/plain",
+    });
+    await wrapped("https://mcp.example/mcp", {
+      headers: {
+        authorization: "Bearer sdk",
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+    });
     await wrapped(new Request("https://mcp.example/mcp"));
     await wrapped("https://as.example/token", { headers: { authorization: "Basic sdk" } });
     await wrapped(new Request("https://as.example/token"));
-    expect(seen[0]?.get("authorization")).toBe("Bearer mine");
+    // заголовки SDK (OAuth Authorization, Accept, Content-Type) побеждают — как в Python
+    expect(seen[0]?.get("authorization")).toBe("Bearer sdk");
+    expect(seen[0]?.get("accept")).toBe("application/json, text/event-stream");
+    expect(seen[0]?.get("content-type")).toBe("application/json");
     expect(seen[1]?.get("authorization")).toBe("Bearer mine");
+    expect(seen[1]?.get("accept")).toBe("text/plain");
     expect(seen[2]?.get("authorization")).toBe("Basic sdk");
     expect(seen[3]?.get("authorization")).toBeNull();
   });
@@ -276,9 +290,11 @@ describe("originHeaders", () => {
     const { seen, base } = recorder();
     const wrapped = originHeaders(base, "https://mcp.example", { "X-Key": "a", "x-key": "b" });
     await wrapped("https://mcp.example/mcp", { headers: { "X-KEY": "sdk" } });
+    await wrapped("https://mcp.example/mcp", {});
     await wrapped("https://as.example/token", {});
-    expect(seen[0]?.get("x-key")).toBe("b");
-    expect(seen[1]?.get("x-key")).toBeNull();
+    expect(seen[0]?.get("x-key")).toBe("sdk");
+    expect(seen[1]?.get("x-key")).toBe("b");
+    expect(seen[2]?.get("x-key")).toBeNull();
   });
 });
 
@@ -366,6 +382,27 @@ describe("McpManager with OAuth", () => {
         expect(h.get("x-other")).toBe("two");
       }
       await mgr.close();
+    } finally {
+      await as.stop();
+    }
+  });
+
+  test("close() during the callback listener start: no browser, no authorisation", async () => {
+    const as = startOAuthServer();
+    const browser = fakeBrowser();
+    const warnings: string[] = [];
+    try {
+      const m = manager(
+        { srv: { type: "http", url: as.url, oauth: true } },
+        { tokenDir: freshDir(), openBrowser: browser.open, onWarn: (t) => warnings.push(t) },
+      );
+      const starting = m.start();
+      await m.close();
+      expect(await starting).toEqual([]);
+      await Bun.sleep(200);
+      expect(browser.opened).toEqual([]);
+      expect(warnings).toEqual([]);
+      expect(as.registrations).toEqual([]);
     } finally {
       await as.stop();
     }
