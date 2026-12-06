@@ -3,13 +3,15 @@
  * `tests/mcp_echo_server.py` без SDK. Инструменты — `mcp-tools.ts`.
  *
  * Аргументы: `--no-initialize` — не отвечать на `initialize` (проверка таймаута подключения).
- * Переменная `MCP_PID_FILE` — записать туда свой pid.
+ * `--pid-file=<путь>` или переменная `MCP_PID_FILE` — записать туда свой pid.
  */
 import { writeFileSync } from "node:fs";
 import { handleRpc, type Json } from "./mcp-tools.ts";
 
 const NO_INIT = process.argv.includes("--no-initialize");
-if (process.env.MCP_PID_FILE) writeFileSync(process.env.MCP_PID_FILE, String(process.pid));
+const PID_ARG = process.argv.find((a) => a.startsWith("--pid-file="))?.slice("--pid-file=".length);
+const PID_FILE = PID_ARG || process.env.MCP_PID_FILE;
+if (PID_FILE) writeFileSync(PID_FILE, String(process.pid));
 
 async function handle(msg: Json): Promise<void> {
   const out = await handleRpc(msg, { noInitialize: NO_INIT });
