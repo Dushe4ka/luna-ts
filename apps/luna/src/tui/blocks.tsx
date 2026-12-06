@@ -11,7 +11,7 @@ import type { ThemeToken } from "../ui/themes/index.ts";
 import { useTheme } from "./theme.ts";
 
 /** Символы рамки: используется только `vertical` (рисуется лишь левая сторона). */
-const STRIPE_CHARS: BorderCharacters = {
+export const STRIPE_CHARS: BorderCharacters = {
   topLeft: "▌",
   topRight: " ",
   bottomLeft: "▌",
