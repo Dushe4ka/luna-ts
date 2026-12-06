@@ -78,7 +78,21 @@ afterEach(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
 /** git самого теста (над его временными каталогами), без глобального конфига пользователя. */
 async function runTestGit(cwd: string, args: string[], input?: string) {
   return runArgv(
-    ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgSign=false", ...args],
+    // без фонового обслуживания: его `maintenance.lock` в `.git` ломал побайтную сверку дерева
+    [
+      "git",
+      "-c",
+      "user.email=t@t",
+      "-c",
+      "user.name=t",
+      "-c",
+      "commit.gpgSign=false",
+      "-c",
+      "maintenance.auto=false",
+      "-c",
+      "gc.auto=0",
+      ...args,
+    ],
     {
       cwd: cwd as AbsPath,
       timeoutMs: 60_000,
@@ -119,7 +133,14 @@ function treeState(root: string, opts: { skip?: string } = {}): Map<string, stri
       const path = join(dir, name);
       const rel = relative(root, path).split(sep).join("/");
       if (opts.skip && (rel === opts.skip || rel.startsWith(`${opts.skip}/`))) continue;
-      const st = lstatSync(path);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(path);
+      } catch (err) {
+        // временный lock-файл git может исчезнуть между readdir и lstat
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
+      }
       if (st.isDirectory()) {
         // каталоги-предки пропускаемого пути (`.luna/`) создаёт сама Luna
         if (!opts.skip?.startsWith(`${rel}/`)) out.set(`${rel}/`, "dir");
