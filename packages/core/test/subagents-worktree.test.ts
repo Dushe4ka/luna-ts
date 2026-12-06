@@ -2,7 +2,16 @@
  * Изоляция пишущих субагентов: worktree в собственном репозитории Luna (задача 4 фазы 6b).
  * Сценарии — по `test_subagents.py` Python-версии; репозиторий пользователя не используется.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -38,6 +47,8 @@ import {
 
 const HAS_GIT = Bun.which("git") !== null;
 const gitTest = test.skipIf(!HAS_GIT);
+// git на Windows-раннерах CI медленный: сценарии с несколькими worktree не укладываются в 5 с
+setDefaultTimeout(30_000);
 const IS_WIN = process.platform === "win32";
 const DAY = 86_400_000;
 
@@ -73,7 +84,11 @@ beforeEach(() => {
   base = realpathSync.native(mkdtempSync(join(tmpdir(), "luna-wt-")));
   stateDir = join(base, "state");
 });
-afterEach(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+// Windows: процессы git могут ещё держать файлы (EBUSY) — повторы с паузой
+afterEach(
+  () => rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }),
+  15_000,
+);
 
 /** git самого теста (над его временными каталогами), без глобального конфига пользователя. */
 async function runTestGit(cwd: string, args: string[], input?: string) {
