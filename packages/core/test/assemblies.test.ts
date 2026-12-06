@@ -179,6 +179,16 @@ test("claim is atomic across connections", async () => {
   }
 });
 
+// без SYSTEMROOT/TEMP/TMP/USERPROFILE bun на Windows может не запуститься; остальное — не передаём
+function childEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of ["PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE"]) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 // настоящая гонка: четыре процесса одновременно делают `claimMeta` с одним `expect`
 test("claim is atomic across processes", async () => {
   const core = join(import.meta.dir, "..", "src", "index.ts");
@@ -200,7 +210,7 @@ log.close();
     runArgv([process.execPath, script, path, start, String(i)], {
       cwd: toAbsPath(dir),
       timeoutMs: 60_000,
-      env: { PATH: process.env.PATH },
+      env: childEnv(),
     }),
   );
   const outputs = (await Promise.all(runs)).map((r) => {
