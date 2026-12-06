@@ -58,6 +58,7 @@ import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { CANCEL_SIGNALS, type CancelSignal, SIGNAL_EXIT } from "./signals.ts";
 import { dbPath as appDbPath } from "./store.ts";
 import { NOT_TRUSTED_MESSAGE } from "./trust.ts";
+import type { TuiLaunch } from "./tui/run.tsx";
 import {
   beforeTurn,
   FINAL,
@@ -107,6 +108,10 @@ export interface CliDeps {
   skillRunner?: SkillRunner;
   /** `fetch` для `luna models update` (тесты); по умолчанию — глобальный. */
   fetch?: FetchLike;
+  /** Рендерер TUI (тесты); по умолчанию — настоящий `launchTui` на OpenTUI. */
+  tuiLaunch?: (launch: TuiLaunch) => Promise<number>;
+  /** Тёмный ли фон терминала для TUI (тесты); по умолчанию — `detectDark` (OSC 11). */
+  detectDark?: () => Promise<boolean>;
 }
 
 /** Работающий сервер: адрес, токен и отпечатки ключей его окружения (`server.json`). */
@@ -126,7 +131,8 @@ export { NOT_TRUSTED_MESSAGE };
 
 const YES = new Set(["y", "yes", "д", "да"]);
 
-const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
+const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model ID]
+       luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
        luna init [--json] [--provider NAME] [--model ID] [--yes] [--no-server]
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
@@ -169,6 +175,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   const subcommand = SUBCOMMANDS[argv[0] ?? ""];
   if (subcommand !== undefined) return runSubcommand(subcommand, argv.slice(1), deps);
+  if (argv.length === 0 || argv[0]?.startsWith("-")) {
+    // TUI (OpenTUI, React) — только здесь: `luna --version` остаётся мгновенным
+    const { runTui } = await import("./tui/run.tsx");
+    return runSubcommand(async () => (a, d) => runTui(a, d, USAGE), argv, deps);
+  }
   if (argv[0] !== "run" && argv[0] !== "init") {
     deps.err(`${USAGE}\n`);
     return 2;
@@ -334,7 +345,11 @@ interface RunSpec {
  * сервера известно по отпечаткам в `server.json`; файл ключей у них общий (каталог настроек —
  * тот же, где лежит `server.json`).
  */
-function keyWarning(run: RunSpec, env: CliDeps["env"], server: ServerAddress): string | null {
+export function keyWarning(
+  run: Pick<RunSpec, "config" | "keyVar" | "keySpec">,
+  env: CliDeps["env"],
+  server: ServerAddress,
+): string | null {
   const { keyVar: name, keySpec: spec } = run;
   // сервер записывает только ключи пресетов и `*_API_KEY`: другие сверить не с чем; ключ
   // проектного провайдера — только из файла, он у них общий
@@ -360,7 +375,7 @@ function keyWarning(run: RunSpec, env: CliDeps["env"], server: ServerAddress): s
  * Предупреждения, если работающий сервер пишет в другую базу `luna.db` или другой каталог
  * состояния, чем этот клиент (`LUNA_DB`, `XDG_STATE_HOME` у них разные).
  */
-function placeWarnings(env: CliDeps["env"], server: ServerAddress): string[] {
+export function placeWarnings(env: CliDeps["env"], server: ServerAddress): string[] {
   const out: string[] = [];
   const differs = (theirs: string | undefined, mine: string) =>
     theirs !== undefined && resolve(theirs) !== resolve(mine);
@@ -399,7 +414,7 @@ function withoutIndex(event: TurnEvent): TurnEvent {
   return rest as TurnEvent;
 }
 
-async function defaultConnect(
+export async function defaultConnect(
   env: Record<string, string | undefined>,
   onWarn: (text: string) => void,
 ): Promise<ServerAddress> {
@@ -580,7 +595,8 @@ async function abandon(client: LunaClient, sessionId: string): Promise<void> {
   }
 }
 
-const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+export const errorText = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 /**
  * Прежний путь без сервера (`--no-server`, для отладки и CI): агент, журнал /undo и его
@@ -753,7 +769,7 @@ async function runInProcess(
  * Пускает ли пользователь Luna в `deps.cwd` (порт `ensure_trusted` Python). Доверенная папка
  * только отмечается открытой; неизвестная — вопрос в терминале, без терминала — отказ.
  */
-async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
+export async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
   const workdir = toAbsPath(resolve(deps.cwd));
   const index = new ProjectIndex(dbPath);
   try {
