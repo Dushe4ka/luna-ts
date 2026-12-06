@@ -816,6 +816,10 @@ Ctrl+C или конец ввода на любом вопросе отменя�
 - `packages/core` — ядро: пути и процессы, журнал, инструменты, провайдеры, цикл агента,
   песочница, хуки, контекст, память, скилы, компакция
 - `packages/client` — `@luna/client`: клиент протокола v1 (REST + SSE поверх `fetch`)
+- `packages/react` — `@luna/react`: состояние клиентов без привязки к рендереру — лента сессии
+  (`SessionStore`), список сессий по дням (`SessionsStore`), slash-команды для автодополнения,
+  русские тексты ошибок сервера и хуки (`useLunaSession`, `useSessions`, `useCommands`);
+  зависит только от `@luna/client`, `@luna/protocol` и `react`
 - `packages/core/src/subagents/` — профили, динамические сборки, журнал сборок и `distill`,
   worktree в репозитории Luna, `SubagentRunner`, инструменты `task`/`task_status`/`task_cancel`
 - `apps/luna` — CLI (`luna run`, `luna serve`, `luna acp`), сборка агента (`agent.ts`),

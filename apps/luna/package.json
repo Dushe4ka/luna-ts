@@ -9,6 +9,7 @@
     "@luna/client": "workspace:*",
     "@luna/core": "workspace:*",
     "@luna/protocol": "workspace:*",
+    "@luna/react": "workspace:*",
     "@opentui/core": "0.9.13",
     "@opentui/react": "0.9.13",
     "hono": "4.13.19",
