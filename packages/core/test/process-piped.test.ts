@@ -219,7 +219,9 @@ describe.skipIf(process.platform !== "win32")("Windows .cmd through spawnPiped",
   test("tricky arguments reach the program literally; no injected command runs", async () => {
     const script = join(cwd, "printargs.ts");
     writeFileSync(script, "console.log(JSON.stringify(process.argv.slice(2)));\n");
-    writeFileSync(join(cwd, "printargs.cmd"), `@"${BUN}" "${script}" %*\r\n`);
+    // cmd.exe читает .cmd в OEM-кодировке: кириллический путь скрипта в тексте файла
+    // испортился бы, поэтому скрипт берётся через %~dp0 (каталог .cmd, без перекодирования)
+    writeFileSync(join(cwd, "printargs.cmd"), `@"${BUN}" "%~dp0printargs.ts" %*\r\n`);
     const p = spawnPiped(["printargs", ...TRICKY], {
       cwd,
       env: { PATH: `${cwd};${process.env.PATH ?? ""}`, SYSTEMROOT: process.env.SYSTEMROOT },
@@ -228,6 +230,7 @@ describe.skipIf(process.platform !== "win32")("Windows .cmd through spawnPiped",
     await p.exited;
     const lines = out.split(/\r?\n/).filter(Boolean);
     expect(lines.map((l) => l.trim())).not.toContain("PWNED");
+    expect(p.stderrText()).toBe("");
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0] ?? "null")).toEqual(TRICKY);
   });
