@@ -175,8 +175,15 @@ function realDir(path: string): void {
 function writeAtomic(path: string, text: string): void {
   const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
   writeFileSync(tmp, text, "utf8");
-  renameSync(tmp, path);
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
+
+const isEnoent = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === "ENOENT";
 
 /**
  * Приводит служебные файлы репозитория Luna ровно к её содержимому (как `resetShadow` у
@@ -202,13 +209,18 @@ function resetRepo(gitDir: string): void {
   }
   for (const name of readdirSync(admin)) {
     const dir = join(admin, name);
-    if (!isRealDir(dir)) {
-      rmSync(dir, { force: true });
-      continue;
+    try {
+      if (!isRealDir(dir)) {
+        rmSync(dir, { force: true });
+        continue;
+      }
+      rmSync(join(dir, "config.worktree"), { force: true });
+      rmSync(join(dir, "hooks"), { recursive: true, force: true });
+      writeAtomic(join(dir, "commondir"), "../..\n");
+    } catch (err) {
+      // админ-каталог удалили посреди обхода (`git worktree remove`/`prune`) — его больше нет
+      if (!isEnoent(err)) throw err;
     }
-    rmSync(join(dir, "config.worktree"), { force: true });
-    rmSync(join(dir, "hooks"), { recursive: true, force: true });
-    writeAtomic(join(dir, "commondir"), "../..\n");
   }
 }
 
@@ -398,6 +410,12 @@ export class SubagentRepo {
    * результат пустой. Сбой коммита — `WorktreeCommitError` (worktree и ветка остаются).
    */
   async finish(wt: Worktree, message: string): Promise<FinishResult> {
+    // значения из записи раннера никогда не становятся опциями git
+    if (!BRANCH_RE.test(wt.branch)) {
+      throw new LunaError(`not a subagent branch: ${JSON.stringify(wt.branch)}`);
+    }
+    if (!COMMIT_RE.test(wt.base))
+      throw new LunaError(`not a commit id: ${JSON.stringify(wt.base)}`);
     return this.locked(async () => {
       const admin = this.adminDir(wt);
       if (admin === null) {
@@ -450,18 +468,19 @@ export class SubagentRepo {
     for (const rev of [from, to]) {
       if (!REV_RE.test(rev)) throw new LunaError(`not a revision: ${JSON.stringify(rev)}`);
     }
-    await this.ensure();
-    const r = await this.git(["diff", "--binary", from, to], { maxOutput: DIFF_MAX_OUTPUT });
-    if (r.exitCode !== 0) throw new LunaError(`git diff failed: ${detail(r)}`);
-    if (r.truncated) throw new LunaError("the subagent's diff is larger than 64 MiB");
-    return r.output;
+    // под блокировкой: `resetRepo` переписывает админ-каталоги, которые `finish` удаляет
+    return this.locked(async () => {
+      const r = await this.git(["diff", "--binary", from, to], { maxOutput: DIFF_MAX_OUTPUT });
+      if (r.exitCode !== 0) throw new LunaError(`git diff failed: ${detail(r)}`);
+      if (r.truncated) throw new LunaError("the subagent's diff is larger than 64 MiB");
+      return r.output;
+    });
   }
 
   /** Коммит, на который указывает ветка, или `null`, если её нет. */
   async branchTip(branch: string): Promise<string | null> {
     if (!BRANCH_RE.test(branch)) return null;
-    await this.ensure();
-    return this.tip(branch);
+    return this.locked(() => this.tip(branch));
   }
 
   private async tip(branch: string): Promise<string | null> {
@@ -485,6 +504,9 @@ export class SubagentRepo {
       const path = join(this.holder, name);
       if (!isRealDir(path)) continue; // ссылки и patch-файлы не трогаются
       if (registered.paths.some((p) => sameDir(p, path))) continue;
+      // сравнение путей могло не сработать (регистр, 8.3-имена): каталог, чья ветка
+      // `luna/sub/<имя>` занята worktree, не удаляется никогда
+      if (registered.branches.has(`refs/heads/${BRANCH_PREFIX}${name}`)) continue;
       rmSync(path, { recursive: true, force: true, maxRetries: 3 });
     }
   }

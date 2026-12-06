@@ -599,3 +599,57 @@ describe("cleanup", () => {
     await repo.finish(again, "m");
   });
 });
+
+describe("fix round 1", () => {
+  gitTest("diff and branchTip run safely while another worktree is finished", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const repo = await SubagentRepo.open(root, { stateDir });
+    const kept = await repo.create("keep1");
+    writeFileSync(join(kept.path, "k.txt"), "k\n");
+    const { diffstat } = await repo.finish(kept, "m");
+    expect(diffstat).toContain("k.txt");
+    const wts = await Promise.all(["g1", "g2", "g3"].map((id) => repo.create(id)));
+    for (const wt of wts) writeFileSync(join(wt.path, `${wt.subId}.txt`), "x\n");
+    const readers = Array.from({ length: 12 }, (_, i) =>
+      i % 2 === 0 ? repo.branchTip(kept.branch) : repo.diff(kept.base, kept.branch),
+    );
+    const results = await Promise.all([...wts.map((wt) => repo.finish(wt, "m")), ...readers]);
+    for (const [i, wt] of wts.entries()) {
+      expect((results[i] as { diffstat: string }).diffstat).toContain(`${wt.subId}.txt`);
+      expect(existsSync(wt.path)).toBe(false);
+      expect(existsSync(join(repo.gitDir, "worktrees", wt.subId))).toBe(false);
+    }
+    for (const r of results.slice(wts.length)) expect(r).not.toBeNull();
+    // без забытых временных файлов в админ-каталогах
+    const admin = join(repo.gitDir, "worktrees");
+    expect(existsSync(admin) ? readdirSync(admin) : []).toEqual([]);
+  });
+
+  gitTest("finish refuses a base or branch that would be a git option", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const repo = await SubagentRepo.open(root, { stateDir });
+    const wt = await repo.create("opt1");
+    writeFileSync(join(wt.path, "w.txt"), "w\n");
+    await expect(repo.finish({ ...wt, base: "--output=x" }, "m")).rejects.toThrow(LunaError);
+    await expect(repo.finish({ ...wt, branch: "--output=x" }, "m")).rejects.toThrow(LunaError);
+    expect(existsSync(join(root, "x"))).toBe(false);
+    expect(existsSync(wt.path)).toBe(true);
+    expect((await repo.finish(wt, "m")).diffstat).toContain("w.txt");
+  });
+
+  gitTest("prune keeps a dir whose branch is checked out even if paths do not match", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    // `worktree list` с путями, которые не совпадают с каталогами (как при другом регистре)
+    const run: typeof runGit = async (args, opts) => {
+      const r = await runGit(args, opts);
+      if (!args.includes("list")) return r;
+      return { ...r, output: r.output.replaceAll("worktree ", "worktree /elsewhere") };
+    };
+    const repo = await SubagentRepo.open(root, { stateDir, run });
+    const wt = await repo.create("live1");
+    writeFileSync(join(wt.path, "w.txt"), "w\n");
+    await repo.prune();
+    expect(readFileSync(join(wt.path, "w.txt"), "utf8")).toBe("w\n");
+    expect((await repo.finish(wt, "m")).diffstat).toContain("w.txt");
+  });
+});
