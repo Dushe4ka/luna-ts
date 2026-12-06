@@ -16,15 +16,18 @@ import {
   AgentManager,
   EventLog,
   FakeProvider,
+  type ModelRequest,
+  type Provider,
   type ScriptItem,
   Session,
   toAbsPath,
 } from "@luna/core";
 import { type ApprovalRequest, assistantMessage, messageText, userMessage } from "@luna/protocol";
-import { askPermission, createAcpApp } from "../src/acp/agent.ts";
+import { type AcpAgentOptions, askPermission, createAcpApp } from "../src/acp/agent.ts";
 import { makeSessionBuild, RuntimeRegistry } from "../src/server/runtime.ts";
+import { defaultTurnDeps } from "../src/server/turns.ts";
 import { NOT_TRUSTED_MESSAGE } from "../src/trust.ts";
-import { cleanup, type Env, makeEnv } from "./support/server.ts";
+import { cleanup, type Env, makeEnv, until } from "./support/server.ts";
 
 let tmp: string;
 let env: Env;
@@ -33,6 +36,8 @@ let log: EventLog;
 let registry: RuntimeRegistry;
 let providers: FakeProvider[];
 let script: ScriptItem[];
+/** Обёртка провайдера сессии (маршрутизация ребёнку в тесте фоновой задачи). */
+let wrap: ((provider: FakeProvider) => Provider) | null;
 const connections: ClientConnection[] = [];
 
 beforeEach(() => {
@@ -43,13 +48,14 @@ beforeEach(() => {
   log = new EventLog(join(tmp, "log.db"));
   providers = [];
   script = [FakeProvider.text("ok")];
+  wrap = null;
   registry = new RuntimeRegistry(
     makeSessionBuild({
       env,
       providerFactory: () => {
         const provider = new FakeProvider([...script]);
         providers.push(provider);
-        return provider;
+        return wrap === null ? provider : wrap(provider);
       },
     }),
     { log, manager: new AgentManager(), env },
@@ -76,7 +82,11 @@ interface Harness {
 
 /** Клиент SDK, соединённый с ACP-агентом; ответ на подтверждения задаёт `answer`. */
 async function connect(
-  opts: { answer?: Answer; trusted?: (cwd: string) => boolean } = {},
+  opts: {
+    answer?: Answer;
+    trusted?: (cwd: string) => boolean;
+    turnDeps?: AcpAgentOptions["turnDeps"];
+  } = {},
 ): Promise<Harness> {
   const updates: SessionUpdate[] = [];
   const permissions: RequestPermissionRequest[] = [];
@@ -90,7 +100,13 @@ async function connect(
       permissions.push(ctx.params);
       return answer(ctx.params, ctx.signal);
     });
-  const app = createAcpApp({ log, registry, env, trusted: opts.trusted ?? (() => true) });
+  const app = createAcpApp({
+    log,
+    registry,
+    env,
+    trusted: opts.trusted ?? (() => true),
+    ...(opts.turnDeps ? { turnDeps: opts.turnDeps } : {}),
+  });
   const conn = clientApp.connect(app);
   connections.push(conn);
   await conn.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -386,3 +402,173 @@ test("подтверждение субагента <child>:<call> доходи�
   expect(await decided).toEqual({ type: "approve" });
   expect(parent.pendingApprovals()).toEqual([]);
 });
+
+describe("review follow-ups", () => {
+  test("закрытие соединения отменяет идущий ход", async () => {
+    script = [writeCall(), FakeProvider.text("не должно")];
+    const asked = Promise.withResolvers<void>();
+    const h = await connect({
+      answer: () => {
+        asked.resolve();
+        return new Promise<RequestPermissionResponse>(() => {});
+      },
+    });
+    const sid = await newSession(h);
+    const pending = prompt(h, sid, "запиши").catch(() => null);
+    await asked.promise;
+    const runtime = await registry.get(sid, project);
+    expect(runtime.session.busy).toBe(true);
+    h.conn.close();
+    await until(() => !runtime.session.busy, 5000);
+    await pending;
+    expect(existsSync(join(project, "a.txt"))).toBe(false);
+    expect(runtime.session.pendingApprovals()).toEqual([]);
+  });
+
+  test("второй prompt во время подготовки — session is busy (R12)", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const base = defaultTurnDeps(env);
+    const h = await connect({
+      turnDeps: {
+        prepareTurn: base.prepareTurn,
+        deliverNotices: base.deliverNotices,
+        beforeTurn: async (state) => {
+          entered.resolve();
+          await release.promise;
+          await base.beforeTurn(state);
+        },
+      },
+    });
+    const sid = await newSession(h);
+    const first = prompt(h, sid, "привет");
+    await entered.promise;
+    const err = await failure(prompt(h, sid, "ещё"));
+    expect(err.code).toBe(-32600);
+    expect(err.data).toEqual({ sessionId: sid, reason: "session is busy" });
+    release.resolve();
+    expect((await first).stopReason).toBe("end_turn");
+  });
+
+  test("session/cancel во время подготовки не теряется", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const base = defaultTurnDeps(env);
+    const h = await connect({
+      turnDeps: {
+        prepareTurn: base.prepareTurn,
+        deliverNotices: base.deliverNotices,
+        beforeTurn: async (state) => {
+          entered.resolve();
+          await release.promise;
+          await base.beforeTurn(state);
+        },
+      },
+    });
+    const sid = await newSession(h);
+    const first = prompt(h, sid, "привет");
+    await entered.promise;
+    await h.conn.agent.notify("session/cancel", { sessionId: sid });
+    await Bun.sleep(50);
+    release.resolve();
+    expect((await first).stopReason).toBe("cancelled");
+    expect(providers.at(-1)?.requests ?? []).toEqual([]);
+  });
+
+  test("no such directory: session/new и session/load", async () => {
+    const h = await connect();
+    const missing = join(tmp, "нет-такой");
+    const err = await failure(newSession(h, missing));
+    expect(err.code).toBe(-32602);
+    expect(err.data).toEqual({ cwd: missing, reason: "no such directory" });
+    const sid = log.create(toAbsPath(missing));
+    const load = await failure(
+      h.conn.agent.request("session/load", { sessionId: sid, cwd: project, mcpServers: [] }),
+    );
+    expect(load.code).toBe(-32602);
+    expect(load.data).toEqual({ cwd: log.info(sid)?.workdir, reason: "no such directory" });
+  });
+});
+
+const HAS_GIT = Bun.which("git") !== null;
+
+/** git самого теста над временным проектом. */
+function git(...args: string[]): void {
+  const r = Bun.spawnSync(
+    [
+      "git",
+      "-c",
+      "user.email=t@t",
+      "-c",
+      "user.name=t",
+      "-c",
+      "commit.gpgSign=false",
+      "-c",
+      "gc.auto=0",
+      ...args,
+    ],
+    { cwd: project, env: { ...process.env } },
+  );
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+}
+
+/** Провайдер: ребёнку с меткой `ROUTE-WRITE` в задаче — его сценарий, иначе — родителю. */
+class Router implements Provider {
+  readonly name = "fake";
+  private readonly child = new FakeProvider([
+    FakeProvider.call("write_file", { file_path: "bg.txt", content: "фон" }, "w1"),
+    FakeProvider.text("wrote bg.txt"),
+  ]);
+
+  constructor(private readonly parent: FakeProvider) {}
+
+  async *stream(request: ModelRequest) {
+    const first = request.messages[0];
+    const routed = first !== undefined && messageText(first).includes("ROUTE-WRITE");
+    yield* (routed ? this.child : this.parent).stream(request);
+  }
+}
+
+test.skipIf(!HAS_GIT)(
+  "фоновый task: подтверждение вне хода доходит до редактора, background_done — обновлением",
+  async () => {
+    git("init", "-q");
+    writeFileSync(join(project, "README.md"), "# проект\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+    script = [
+      FakeProvider.call(
+        "task",
+        {
+          description: "ROUTE-WRITE: create bg.txt",
+          subagent_type: "general-purpose",
+          background: true,
+        },
+        "t1",
+      ),
+      FakeProvider.text("запустил"),
+    ];
+    wrap = (provider) => new Router(provider);
+    const h = await connect();
+    const sid = await newSession(h);
+    expect((await prompt(h, sid, "в фоне")).stopReason).toBe("end_turn");
+    const done = () =>
+      h.updates.find(
+        (u) =>
+          u.sessionUpdate === "agent_message_chunk" &&
+          u.content.type === "text" &&
+          u.content.text.includes("background task"),
+      );
+    await until(() => done() !== undefined, 30_000);
+    expect(h.permissions).toHaveLength(1);
+    const callId = h.permissions[0]?.toolCall.toolCallId ?? "";
+    expect(callId).toMatch(/^[^:]+:w1$/);
+    const [childId] = callId.split(":");
+    expect(JSON.stringify(done())).toContain("finished");
+    // пишущий ребёнок работает в worktree: его изменения — patch-файл проекта
+    expect(existsSync(join(project, ".luna", "worktrees", `${childId}.patch`))).toBe(true);
+    const runtime = await registry.get(sid, project);
+    expect(runtime.pendingOutOfTurn()).toEqual([]);
+  },
+  60_000,
+);

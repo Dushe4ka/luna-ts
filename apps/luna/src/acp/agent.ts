@@ -13,12 +13,14 @@
 import { realpathSync } from "node:fs";
 import {
   type AgentApp,
+  type AgentConnection,
   type AgentContext,
   agent,
   PROTOCOL_VERSION,
   RequestError,
   type RequestPermissionOutcome,
   type SessionUpdate,
+  type StopReason,
 } from "@agentclientprotocol/sdk";
 import {
   type ApprovalDecision,
@@ -29,6 +31,7 @@ import {
   toAbsPath,
 } from "@luna/core";
 import { type ApprovalRequest, messageText, type TurnEvent } from "@luna/protocol";
+import type { AgentBundle } from "../agent.ts";
 import type { RuntimeRegistry, SessionRuntime } from "../server/runtime.ts";
 import { defaultTurnDeps, type TurnDeps, WithNotices } from "../server/turns.ts";
 import { isTrusted, NOT_TRUSTED_MESSAGE } from "../trust.ts";
@@ -143,6 +146,31 @@ function canonical(cwd: string): string | null {
   }
 }
 
+/** Окно контекста модели бандла рантайма; бандла ещё нет — `null` (расход не шлётся). */
+function windowOf(bundle: AgentBundle | null): number | null {
+  if (bundle === null) return null;
+  const { agent: model } = bundle;
+  // тот же поиск по каталогу, что `Agent.run` делает для `modelInfo`
+  return lookup(model.model, model.modelOverrides, null, model.provider.name).contextWindow;
+}
+
+/**
+ * Обновления для события вне хода (`session.notify`). `background_done` в Python ACP не было:
+ * итог фоновой задачи показывается в редакторе отдельным сообщением, остальное — как в ходе.
+ */
+export function outOfTurnUpdates(event: TurnEvent, window: number | null): SessionUpdate[] {
+  if (event.event === "background_done") {
+    const status = event.ok ? "finished" : "failed";
+    return [
+      textChunk(
+        "agent_message_chunk",
+        `\n_background task ${event.handle} ${status}_\n${event.summary}\n`,
+      ),
+    ];
+  }
+  return updatesFor(event, window);
+}
+
 /** Приложение ACP-агента Luna поверх реестра рантаймов сервера. */
 export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   const { log, registry, env } = opts;
@@ -152,14 +180,67 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   const known = new Set<string>();
   /** Идущие ходы: сигнал хода и висящих запросов разрешения сессии. */
   const turns = new Map<string, AbortController>();
+  /** Соединение (для событий вне хода, у которых нет контекста запроса). */
+  let connection: AgentConnection | null = null;
+  /**
+   * Подписки на события вне хода: по рантайму сессии. Выгруженный реестром рантайм
+   * заменяется новым при следующем `registry.get`, и подписка переходит на него.
+   */
+  const watched = new Map<string, { runtime: SessionRuntime; off: () => void }>();
+  /** Подтверждения вне хода, о которых редактор уже спрошен (`<session>\0<call>`). */
+  const asking = new Set<string>();
 
   const notTrusted = (cwd: string) =>
     RequestError.invalidParams({ cwd, reason: NOT_TRUSTED_MESSAGE });
+  const noDirectory = (cwd: string) =>
+    RequestError.invalidParams({ cwd, reason: "no such directory" });
 
   /** Отменить ход сессии и её висящие запросы разрешения (R11). */
   const cancel = (sessionId: string): void => {
     registry.peek(sessionId)?.session.cancelTurn();
     turns.get(sessionId)?.abort();
+  };
+
+  /**
+   * Спросить редактор о подтверждении вне хода (фоновый субагент) — по одному разу на вызов;
+   * после ответа рантайм его забывает, как `POST /approve` сервера.
+   */
+  const askOutOfTurn = (runtime: SessionRuntime, request: ApprovalRequest): void => {
+    if (connection === null || connection.signal.aborted) return;
+    const key = `${runtime.id}\0${request.call_id}`;
+    if (asking.has(key)) return;
+    asking.add(key);
+    void askPermission(
+      connection.client,
+      runtime.id,
+      runtime.session,
+      request,
+      connection.signal,
+    ).finally(() => {
+      asking.delete(key);
+      runtime.answered(request.call_id);
+    });
+  };
+
+  /** Событие вне хода → редактор. События хода идут только потоком `run`, сюда не попадают. */
+  const outOfTurn = (runtime: SessionRuntime, event: TurnEvent): void => {
+    if (connection === null || connection.signal.aborted) return;
+    if (event.event === "approval_needed") {
+      for (const request of event.value.action_requests) askOutOfTurn(runtime, request);
+      return;
+    }
+    for (const update of outOfTurnUpdates(event, windowOf(runtime.currentBundle))) {
+      void send(connection.client, runtime.id, update);
+    }
+  };
+
+  /** Подписаться на события вне хода рантайма сессии (один раз на рантайм). */
+  const watch = (runtime: SessionRuntime): void => {
+    const current = watched.get(runtime.id);
+    if (current?.runtime === runtime) return;
+    current?.off();
+    const off = runtime.listen((event) => outOfTurn(runtime, event));
+    watched.set(runtime.id, { runtime, off });
   };
 
   /**
@@ -169,13 +250,7 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   const prepare = (
     runtime: SessionRuntime,
     text: string,
-  ): Promise<
-    | {
-        prepared: ReturnType<typeof prepareTurn>;
-        bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
-      }
-    | string
-  > =>
+  ): Promise<{ prepared: ReturnType<typeof prepareTurn>; bundle: AgentBundle } | string> =>
     runtime.lock.run(async () => {
       try {
         // неверный проектный конфиг — отказ хода (fail closed, как `luna run`)
@@ -198,12 +273,69 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
       }
     });
 
+  /** Ход сессии; `controller` уже зарегистрирован в `turns`. */
+  const runTurn = async (
+    client: AgentContext,
+    runtime: SessionRuntime,
+    prompt: Parameters<typeof promptToInput>[0],
+    controller: AbortController,
+  ): Promise<StopReason> => {
+    const sessionId = runtime.id;
+    const seen: TurnEvent[] = [];
+    try {
+      const { text, images } = promptToInput(prompt);
+      const ready = await prepare(runtime, text);
+      if (typeof ready === "string") {
+        await send(client, sessionId, textChunk("agent_message_chunk", ready));
+        return "end_turn";
+      }
+      // отмена пришла, пока ход готовился: модель не вызывается
+      if (controller.signal.aborted) return "cancelled";
+      const { prepared, bundle } = ready;
+      const window = windowOf(bundle);
+      // уведомления автопрофилей — перед последним событием хода, как поток сервера
+      const run = new WithNotices(bundle.agent, deps).run(
+        runtime.session,
+        { text: prepared.text, images: [...prepared.images, ...images] },
+        controller.signal,
+      );
+      for await (const event of run) {
+        seen.push(event);
+        for (const update of updatesFor(event, window)) await send(client, sessionId, update);
+        if (event.event === "approval_needed") {
+          // не ждать: ход сам ждёт `session.decide`
+          for (const request of event.value.action_requests) {
+            void askPermission(client, sessionId, runtime.session, request, controller.signal);
+          }
+        }
+      }
+      return stopReasonFor(seen);
+    } finally {
+      // ход кончился (в том числе ошибкой): висящие запросы разрешения снимаются
+      controller.abort();
+      if (seen.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
+      // занята, пока идёт `afterTurn`: реестр её не выгрузит
+      registry.finishing.add(sessionId);
+      try {
+        await runtime.afterTurn();
+      } catch (err) {
+        console.error(`after_turn failed for ${sessionId}: ${errorName(err)}`);
+      } finally {
+        registry.finishing.delete(sessionId);
+      }
+    }
+  };
+
   return (
     agent({ name: "luna" })
-      .onConnect((connection) => {
-        // редактор закрыл соединение: все ходы отменяются, реестр закрывает вызывающий
-        connection.signal.addEventListener("abort", () => {
+      .onConnect((conn) => {
+        connection = conn;
+        // редактор закрыл соединение: ходы отменяются, подписки снимаются; реестр закрывает
+        // вызывающий
+        conn.signal.addEventListener("abort", () => {
           for (const sessionId of turns.keys()) cancel(sessionId);
+          for (const { off } of watched.values()) off();
+          watched.clear();
         });
       })
       .onRequest("initialize", () => ({
@@ -217,13 +349,11 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
       // `mcpServers` клиента не используются (R4), как в Python
       .onRequest("session/new", async ({ params }) => {
         const cwd = canonical(params.cwd);
-        if (cwd === null) {
-          throw RequestError.invalidParams({ cwd: params.cwd, reason: "no such directory" });
-        }
+        if (cwd === null) throw noDirectory(params.cwd);
         if (!trusted(cwd)) throw notTrusted(cwd);
         const sessionId = log.create(toAbsPath(cwd), { meta: { kind: "acp" } });
         // бандл собирается лениво при первом ходе, как на сервере
-        await registry.get(sessionId, cwd);
+        watch(await registry.get(sessionId, cwd));
         known.add(sessionId);
         return { sessionId };
       })
@@ -232,8 +362,10 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
         const info = log.info(sessionId);
         if (info === null) throw unknownSession(sessionId);
         // папка — из журнала сессии, а не `cwd` клиента (Python `test_load_session_uses_session_workdir`)
+        if (canonical(info.workdir) === null) throw noDirectory(info.workdir);
         if (!trusted(info.workdir)) throw notTrusted(info.workdir);
         const runtime = await registry.get(sessionId, info.workdir);
+        watch(runtime);
         known.add(sessionId);
         for (const message of runtime.session.messages()) {
           if (message.role !== "user" && message.role !== "assistant") continue;
@@ -242,68 +374,35 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
           const kind = message.role === "user" ? "user_message_chunk" : "agent_message_chunk";
           await send(client, sessionId, textChunk(kind, text));
         }
+        // подтверждения фоновых субагентов, ждущие с прошлого раза, — как `/events` сервера
+        for (const event of runtime.pendingOutOfTurn()) {
+          if (event.event !== "approval_needed") continue;
+          for (const request of event.value.action_requests) askOutOfTurn(runtime, request);
+        }
         return {};
       })
       .onRequest("session/prompt", async ({ params, client, signal }) => {
         const { sessionId } = params;
         if (!known.has(sessionId)) throw unknownSession(sessionId);
-        const runtime = await registry.get(sessionId, log.info(sessionId)?.workdir ?? ".");
-        if (turns.has(sessionId) || runtime.lock.locked || registry.running(sessionId)) {
-          throw RequestError.invalidRequest({ sessionId, reason: "session is busy" });
-        }
-        // синхронно с проверкой занятости: второй prompt увидит ход, даже пока идёт подготовка
+        const busy = () => RequestError.invalidRequest({ sessionId, reason: "session is busy" });
+        if (turns.has(sessionId)) throw busy();
+        // ход регистрируется до первого `await`: второй prompt и `session/cancel`, пришедшие
+        // пока грузится рантайм или идёт подготовка, его видят
         const controller = new AbortController();
         turns.set(sessionId, controller);
         const onAbort = () => cancel(sessionId);
         signal.addEventListener("abort", onAbort);
-        const seen: TurnEvent[] = [];
         try {
-          const { text, images } = promptToInput(params.prompt);
-          const ready = await prepare(runtime, text);
-          if (typeof ready === "string") {
-            await send(client, sessionId, textChunk("agent_message_chunk", ready));
-            return { stopReason: "end_turn" as const };
-          }
-          const { prepared, bundle } = ready;
-          const model = bundle.agent;
-          // окно контекста — тот же поиск по каталогу, что `Agent.run` делает для `modelInfo`
-          const window = lookup(
-            model.model,
-            model.modelOverrides,
-            null,
-            model.provider.name,
-          ).contextWindow;
-          // уведомления автопрофилей — перед последним событием хода, как поток сервера
-          const run = new WithNotices(model, deps).run(
-            runtime.session,
-            { text: prepared.text, images: [...prepared.images, ...images] },
-            controller.signal,
-          );
-          for await (const event of run) {
-            seen.push(event);
-            for (const update of updatesFor(event, window)) await send(client, sessionId, update);
-            if (event.event === "approval_needed") {
-              // не ждать: ход сам ждёт `session.decide`
-              for (const request of event.value.action_requests) {
-                void askPermission(client, sessionId, runtime.session, request, controller.signal);
-              }
-            }
-          }
+          const workdir = log.info(sessionId)?.workdir;
+          if (workdir === undefined) throw unknownSession(sessionId);
+          const runtime = await registry.get(sessionId, workdir);
+          watch(runtime);
+          if (runtime.lock.locked || registry.running(sessionId)) throw busy();
+          return { stopReason: await runTurn(client, runtime, params.prompt, controller) };
         } finally {
           signal.removeEventListener("abort", onAbort);
-          turns.delete(sessionId);
-          if (seen.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
-          // занята, пока идёт `afterTurn`: реестр её не выгрузит
-          registry.finishing.add(sessionId);
-          try {
-            await runtime.afterTurn();
-          } catch (err) {
-            console.error(`after_turn failed for ${sessionId}: ${errorName(err)}`);
-          } finally {
-            registry.finishing.delete(sessionId);
-          }
+          if (turns.get(sessionId) === controller) turns.delete(sessionId);
         }
-        return { stopReason: stopReasonFor(seen) };
       })
       .onNotification("session/cancel", ({ params }) => {
         if (known.has(params.sessionId)) cancel(params.sessionId);
