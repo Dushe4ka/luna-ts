@@ -12,7 +12,7 @@ import { FALLBACK_COMMANDS } from "@luna/react";
 import type { CapturedSpan } from "@opentui/core";
 import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
-import { ChatInput, imagePaste } from "../src/tui/input.tsx";
+import { ChatInput, INPUT_PLACEHOLDER, imagePaste } from "../src/tui/input.tsx";
 import { StatusBar } from "../src/tui/status-bar.tsx";
 import { buildTuiTheme, ThemeContext, type TuiTheme } from "../src/tui/theme.ts";
 import { loadThemes } from "../src/ui/themes/index.ts";
@@ -516,5 +516,23 @@ describe("StatusBar", () => {
     } finally {
       act(() => setup.renderer.destroy());
     }
+  });
+});
+
+describe("подсказка пустого поля (решение пользователя B7)", () => {
+  test("пустое поле — приглушённая подсказка; при вводе исчезает, после отправки — снова", async () => {
+    await withInput({}, async (setup) => {
+      const frame = setup.captureCharFrame();
+      expect(frame).toContain(INPUT_PLACEHOLDER);
+      const span = setup
+        .captureSpans()
+        .lines.flatMap((l) => l.spans)
+        .find((s) => s.text.includes("Напишите"));
+      expect(span?.fg.toInts()).toEqual(DARK.color.muted.toInts());
+      await type(setup, "x");
+      expect(setup.captureCharFrame()).not.toContain("Напишите");
+      await press(setup, () => setup.mockInput.pressEnter());
+      expect(setup.captureCharFrame()).toContain(INPUT_PLACEHOLDER);
+    });
   });
 });

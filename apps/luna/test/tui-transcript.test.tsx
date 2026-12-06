@@ -14,6 +14,7 @@ import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
 import { TreeSitterContext } from "../src/tui/messages.tsx";
 import { PulseProvider } from "../src/tui/pulse.tsx";
+import { THUMB_CHAR, thumbRange } from "../src/tui/scroll.tsx";
 import { literal } from "../src/tui/text.ts";
 import {
   buildTuiTheme,
@@ -23,6 +24,7 @@ import {
 } from "../src/tui/theme.ts";
 import { ToolRow } from "../src/tui/tool-row.tsx";
 import { ItemRenderProbe, Transcript } from "../src/tui/transcript.tsx";
+import { wrapWords } from "../src/tui/wrap.tsx";
 import { loadThemes, type ThemeSpec } from "../src/ui/themes/index.ts";
 
 const home = mkdtempSync(join(tmpdir(), "luna-tui-transcript-"));
@@ -585,5 +587,86 @@ describe("баннер в ленте", () => {
     const { frame } = await frameOf(<Transcript view={viewOf([])} banner />, { height: 40 });
     expect(frame).toContain("YOUR AI AGENT COMPANION");
     expect(frame).toContain("AI AGENT HARNESS");
+  });
+});
+
+describe("тихая полоса прокрутки (критика B3)", () => {
+  test("thumbRange: доля видимого и доля прокрутки; без переполнения — нет полосы", () => {
+    expect(thumbRange(10, 10, 10, 0)).toBeNull();
+    expect(thumbRange(10, 10, 5, 0)).toBeNull();
+    expect(thumbRange(10, 10, 100, 0)).toEqual([0, 1]);
+    expect(thumbRange(10, 10, 100, 90)).toEqual([9, 1]);
+    expect(thumbRange(20, 20, 40, 10)).toEqual([5, 10]);
+    expect(thumbRange(0, 10, 100, 0)).toBeNull();
+  });
+
+  test("ползунок — тонкий «▐» цвета muted, дорожка — фон ленты; сплошного «█» нет", async () => {
+    const answer = Array.from({ length: 200 }, (_, k) => `строка ${k}`).join("\n\n");
+    const { frame, spans } = await frameOf(
+      <Transcript view={viewOf([user("много"), luna(answer)])} />,
+      { width: 80, height: 24 },
+    );
+    const column = linesOf(frame).map((l) => [...l.padEnd(80)][79]);
+    expect(column).toContain(THUMB_CHAR);
+    expect(frame).not.toContain("█");
+    expect(frame).not.toContain("▄");
+    const row = column.indexOf(THUMB_CHAR);
+    const thumb = cellAt(spans, row, 79);
+    expect(thumb.fg.toInts()).toEqual(DARK.color.muted.toInts());
+    expect(thumb.bg.toInts()).toEqual(DARK.color.bg.toInts());
+    const track = column.findIndex((ch) => ch !== THUMB_CHAR);
+    expect(cellAt(spans, track, 79).bg.toInts()).toEqual(DARK.color.bg.toInts());
+  });
+
+  test("ползунок следует за прокруткой", async () => {
+    const answer = Array.from({ length: 200 }, (_, k) => `строка ${k}`).join("\n\n");
+    const setup = await testRender(
+      <Shell>
+        <Transcript view={viewOf([user("много"), luna(answer)])} />
+      </Shell>,
+      { width: 80, height: 24 },
+    );
+    try {
+      await settle(setup);
+      const thumbRows = () =>
+        linesOf(setup.captureCharFrame())
+          .map((l, i) => ([...l.padEnd(80)][79] === THUMB_CHAR ? i : -1))
+          .filter((i) => i >= 0);
+      const bottom = thumbRows();
+      expect(bottom.at(-1)).toBe(23);
+      for (let i = 0; i < 40; i++) await setup.mockMouse.scroll(10, 10, "up");
+      await settle(setup);
+      const up = thumbRows();
+      expect(up.length).toBe(bottom.length);
+      expect(up[0] ?? 99).toBeLessThan(bottom[0] ?? 0);
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+});
+
+describe("перенос уведомлений по пробелам (критика B5)", () => {
+  const TEXT = "нужен ключ для openai — введите его в окне (или: luna config set-key openai)";
+
+  for (const level of ["info", "error"] as const) {
+    test(`${level}: «set-key» и «(или:» не рвутся на узком экране`, async () => {
+      const { frame } = await frameOf(<Transcript view={viewOf([notice(level, TEXT)])} />, {
+        width: 50,
+      });
+      const lines = linesOf(frame);
+      expect(lines.some((l) => l.includes("luna config set-key openai)"))).toBe(true);
+      expect(lines.some((l) => l.endsWith("(") || l.endsWith("set-"))).toBe(false);
+      // перенос был: текст не влез в одну строку
+      expect(lines.filter((l) => l.trim() !== "").length).toBeGreaterThan(1);
+    });
+  }
+
+  test("wrapWords: по пробелам; слово длиннее строки режется по ширине", () => {
+    expect(wrapWords("a bb ccc dddd", 6)).toBe("a bb\nccc\ndddd");
+    expect(wrapWords("~/.config/luna/credentials.toml, права", 16)).toBe(
+      "~/.config/luna/c\nredentials.toml,\nправа",
+    );
+    expect(wrapWords("строка\nвторая строка", 8)).toBe("строка\nвторая\nстрока");
+    expect(wrapWords("ключ", 0)).toBe("ключ");
   });
 });

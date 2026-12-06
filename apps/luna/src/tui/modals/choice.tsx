@@ -16,6 +16,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { FILTER_FROM, GROUP_HEADER } from "../../commands/base.ts";
 import { AUTO, AUTO_TITLE, loadThemes, type ThemeSpec } from "../../ui/themes/index.ts";
 import { STRIPE_CHARS } from "../blocks.tsx";
+import { QuietScrollbox } from "../scroll.tsx";
 import { literal } from "../text.ts";
 import { useTheme } from "../theme.ts";
 import { useModalKeys } from "./layer.tsx";
@@ -196,7 +197,12 @@ export function ChoiceModal(props: {
         </box>
       ) : null}
       {rows.length > 0 ? (
-        <scrollbox ref={scroll} height={listHeight} backgroundColor={color.panel} scrollY>
+        <QuietScrollbox
+          scrollRef={scroll}
+          frame={{ height: listHeight }}
+          background="panel"
+          scrollY
+        >
           {rows.map((row, i) => {
             const lit = i === index;
             return (
@@ -218,7 +224,7 @@ export function ChoiceModal(props: {
               </box>
             );
           })}
-        </scrollbox>
+        </QuietScrollbox>
       ) : (
         <box paddingTop={1} flexShrink={0}>
           <text fg={color.muted}>{NOTHING_FOUND}</text>

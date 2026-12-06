@@ -16,6 +16,7 @@ import { useKeyboard } from "@opentui/react";
 import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
 import { GROUP_HEADER } from "../src/commands/base.ts";
+import { LunaBanner } from "../src/tui/banner.tsx";
 import { diffRoles } from "../src/tui/diff.tsx";
 import { ChatInput } from "../src/tui/input.tsx";
 import { ApprovalModal } from "../src/tui/modals/approval.tsx";
@@ -23,6 +24,7 @@ import { ChoiceModal, ThemeModal } from "../src/tui/modals/choice.tsx";
 import { ConfirmModal } from "../src/tui/modals/confirm.tsx";
 import { KeyModal } from "../src/tui/modals/key.tsx";
 import { ModalLayer } from "../src/tui/modals/layer.tsx";
+import { THUMB_CHAR } from "../src/tui/scroll.tsx";
 import { buildTuiTheme, ThemeContext, type TuiTheme } from "../src/tui/theme.ts";
 import { AUTO, loadThemes, type ThemeSpec } from "../src/ui/themes/index.ts";
 
@@ -1017,5 +1019,201 @@ describe("ModalLayer", () => {
       expect(calls.submitted).toEqual(["hi"]);
       expect(calls.appEsc).toBe(1);
     });
+  });
+});
+
+/** Прямоугольник узла `id` на экране. */
+function rectOf(setup: Setup, id: string): { x: number; y: number; width: number; height: number } {
+  const node = setup.renderer.root.findDescendantById(id);
+  if (node === undefined) throw new Error(`нет узла ${id}`);
+  return { x: node.x, y: node.y, width: node.width, height: node.height };
+}
+
+/** Символы кадра внутри прямоугольника, по строкам. */
+function inside(setup: Setup, r: { x: number; y: number; width: number; height: number }) {
+  return frame(setup)
+    .split("\n")
+    .slice(r.y, r.y + r.height)
+    .map((row) => [...row].slice(r.x, r.x + r.width).join(""));
+}
+
+const LONG_EXECUTE = req("execute", {
+  command:
+    'find . -name "*.py" | xargs grep -n "TODO" | sort | uniq -c | sort -rn | head -50 && ' +
+    // `$` отдельно: литерал shell-команды, а не шаблон JS
+    'echo "[/]" $' +
+    "{arr[$i]} **готово** > отчёт.txt; echo ещё одна длинная часть команды",
+});
+
+const DIFF_EDIT = req("edit_file", {
+  file_path: "README.md",
+  old_string: Array.from({ length: 40 }, (_, i) => `строка ${i}`).join("\n"),
+  new_string: "одна строка",
+});
+
+/** Все модалки для проверок слоя: подпись, id узла и сама модалка. */
+const MODALS: ReadonlyArray<readonly [string, string, () => ReactNode]> = [
+  [
+    "approval (execute)",
+    "approval-modal",
+    () => <ApprovalModal request={LONG_EXECUTE} onDecide={() => {}} />,
+  ],
+  [
+    "approval (дифф)",
+    "approval-modal",
+    () => <ApprovalModal request={DIFF_EDIT} onDecide={() => {}} />,
+  ],
+  [
+    "key",
+    "key-modal",
+    () => (
+      <KeyModal
+        need={{ provider: "openai", env_var: "OPENAI_API_KEY" }}
+        save={async () => {}}
+        onDone={() => {}}
+      />
+    ),
+  ],
+  [
+    "choice",
+    "choice-modal",
+    () => (
+      <ChoiceModal
+        title="Модель"
+        items={Array.from({ length: 30 }, (_, i) => ({ value: `m${i}`, label: `модель ${i}` }))}
+        filter={false}
+        onPick={() => {}}
+      />
+    ),
+  ],
+  [
+    "confirm",
+    "confirm-modal",
+    () => <ConfirmModal question="Удалить сессию?" onAnswer={() => {}} />,
+  ],
+];
+
+describe("критика дизайна: модалки", () => {
+  for (const [label, id, modal] of MODALS) {
+    test(`B1: ${label} непрозрачна — внутри нет символов баннера под ней`, async () => {
+      await withRender(
+        <Frame beneath={<LunaBanner version="0.0.1" />}>{modal()}</Frame>,
+        async (setup) => {
+          await draw(setup);
+          const rect = rectOf(setup, id);
+          expect(rect.width).toBeGreaterThan(0);
+          const rows = inside(setup, rect);
+          expect(rows).toHaveLength(rect.height);
+          for (const row of rows) expect(row).not.toMatch(/[░▒▓█▀▄]/);
+          // фон модалки — по всей площади, без «дыр» с затемнённым фоном экрана
+          const spansIn = setup
+            .captureSpans()
+            .lines.slice(rect.y, rect.y + rect.height)
+            .map((line) => {
+              let col = 0;
+              const bgs: number[][] = [];
+              for (const span of line.spans) {
+                for (const _ of span.text) {
+                  if (col > rect.x && col < rect.x + rect.width) bgs.push(span.bg.toInts());
+                  col += 1;
+                }
+              }
+              return bgs;
+            });
+          const first = spansIn[0]?.[0];
+          for (const bgs of spansIn) for (const bg of bgs) expect(bg[3]).toBe(255);
+          expect(first).toBeDefined();
+        },
+        { width: 100, height: 30 },
+      );
+    });
+
+    test(`B6: ${label} — по центру экрана по вертикали (одно правило для всех)`, async () => {
+      await withRender(
+        <Frame>{modal()}</Frame>,
+        async (setup) => {
+          await draw(setup);
+          const rect = rectOf(setup, id);
+          const above = rect.y;
+          const below = 30 - rect.y - rect.height;
+          expect(Math.abs(above - below)).toBeLessThanOrEqual(1);
+          const left = rect.x;
+          const right = 100 - rect.x - rect.width;
+          expect(Math.abs(left - right)).toBeLessThanOrEqual(1);
+        },
+        { width: 100, height: 30 },
+      );
+    });
+  }
+
+  test("B2: короткая команда — модалка по содержимому, без пустого тела", async () => {
+    const command = "echo один\necho два\necho три";
+    await withApproval(
+      req("execute", { command }),
+      async (setup) => {
+        await draw(setup);
+        const rect = rectOf(setup, "approval-modal");
+        // отступ 1 + 3 строки команды + (1 + подсказка) + (1 + кнопки) + отступ 1
+        expect(rect.height).toBeLessThanOrEqual(3 + 2 + 2 + 2);
+        const rows = inside(setup, rect).map((r) => r.slice(1).trim());
+        expect(rows[0]).toBe("");
+        expect(rows[1]).toBe("$ echo один");
+        expect(rows[3]).toBe("echo три");
+        // подсказка и кнопки — сразу после тела
+        expect(rows[4]).toBe("");
+        expect(rows[5]).toStartWith("Будет сохранено:");
+        expect(rows[7]).toContain("Разрешить");
+      },
+      { width: 100, height: 30 },
+    );
+  });
+
+  test("B2: длинный дифф — тело до предела, кнопки видны", async () => {
+    const old = Array.from({ length: 80 }, (_, i) => `line_${i} = ${i}`).join("\n");
+    await withApproval(
+      req("edit_file", { file_path: "a.py", old_string: old, new_string: "x = 1" }),
+      async (setup) => {
+        await draw(setup);
+        const rect = rectOf(setup, "approval-modal");
+        expect(rect.height).toBeLessThanOrEqual(Math.floor(30 * 0.8));
+        expect(frame(setup)).toContain("Отклонить");
+      },
+      { width: 100, height: 30 },
+    );
+  });
+
+  test("B5: путь ключа не рвётся посреди слова на узком экране", async () => {
+    await withRender(
+      <Frame>
+        <KeyModal
+          need={{ provider: "openai", env_var: "OPENAI_API_KEY" }}
+          save={async () => {}}
+          onDone={() => {}}
+        />
+      </Frame>,
+      async (setup) => {
+        await draw(setup);
+        const rows = frame(setup).split("\n");
+        expect(rows.some((r) => r.includes("~/.config/luna/credentials.toml"))).toBe(true);
+        expect(rows.some((r) => /credentials\.\s*$/.test(r) || /luna\/\s*$/.test(r))).toBe(false);
+      },
+      { width: 70, height: 30 },
+    );
+  });
+
+  test("B3: тонкая полоса в списке выбора — «▐» цвета muted", async () => {
+    await withRender(
+      <Frame>{MODALS[3]?.[2]()}</Frame>,
+      async (setup) => {
+        await draw(setup);
+        expect(frame(setup)).toContain(THUMB_CHAR);
+        expect(frame(setup)).not.toMatch(/[█▀▄]/);
+        const at = find(setup, THUMB_CHAR);
+        const cell = cellAt(setup, at.x, at.y);
+        expect(sameColor(cell.span.fg, DARK.color.muted)).toBe(true);
+        expect(sameColor(cell.span.bg, DARK.color.panel)).toBe(true);
+      },
+      { width: 100, height: 30 },
+    );
   });
 });

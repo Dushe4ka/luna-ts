@@ -39,6 +39,12 @@ const MAX_ROWS = 10;
 /** Высота поля ввода без рамки, строк: дальше текст прокручивается внутри поля. */
 const MAX_INPUT_LINES = 8;
 
+/**
+ * Подсказка пустого поля (решение пользователя B7, отступление от Python, где было `> `):
+ * приглушённым цветом, исчезает при вводе.
+ */
+export const INPUT_PLACEHOLDER = "Напишите задачу или / для команд";
+
 /** Тексты отказов и предупреждений — дословно Python. */
 export const BUSY_REFUSAL = "Дождитесь окончания ответа.";
 export const CLEAR_REFUSAL = "Очистка недоступна во время ответа.";
@@ -347,7 +353,7 @@ export function ChatInput(props: ChatInputProps): ReactNode {
           focused={props.focused}
           minHeight={1}
           maxHeight={MAX_INPUT_LINES}
-          placeholder="> "
+          placeholder={INPUT_PLACEHOLDER}
           placeholderColor={color.muted}
           textColor={color.text}
           focusedTextColor={color.text}

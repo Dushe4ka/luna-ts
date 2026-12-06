@@ -24,6 +24,7 @@ import {
   ThoughtLine,
   UserMessage,
 } from "./messages.tsx";
+import { QuietScrollbox } from "./scroll.tsx";
 import { ToolRow } from "./tool-row.tsx";
 
 /**
@@ -90,13 +91,19 @@ export function Transcript(props: { view: SessionView; banner?: boolean }): Reac
   const thinking = isThinking(view);
   const thought = view.thought.trim();
   return (
-    <scrollbox ref={scroll} flexGrow={1} stickyScroll stickyStart="bottom">
+    <QuietScrollbox
+      scrollRef={scroll}
+      frame={{ flexGrow: 1 }}
+      background="bg"
+      stickyScroll
+      stickyStart="bottom"
+    >
       {props.banner ? <LunaBanner version={VERSION} /> : null}
       {view.items.map((item, i) => (
         <ItemView key={item.id} item={item} first={i === 0} />
       ))}
       {thinking ? <ThinkingRow withThought={thought !== ""} /> : null}
       {thought !== "" ? <ThoughtLine text={thought} /> : null}
-    </scrollbox>
+    </QuietScrollbox>
   );
 }

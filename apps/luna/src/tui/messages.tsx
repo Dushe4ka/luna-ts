@@ -16,6 +16,7 @@ import { StripeBlock } from "./blocks.tsx";
 import { PulseGlyph } from "./pulse.tsx";
 import { literal } from "./text.ts";
 import { type TuiTheme, useAppSyntaxStyle, useTheme } from "./theme.ts";
+import { WordWrapText } from "./wrap.tsx";
 
 /**
  * Клиент tree-sitter для подсветки кода в markdown; `null` — глобальный клиент OpenTUI.
@@ -108,7 +109,8 @@ const NOTICE_COLOR = {
 export function NoticeRow(props: { level: NoticeLevel; text: string }): ReactNode {
   const { color } = useTheme();
   const token = NOTICE_COLOR[props.level];
-  const text = <text fg={color[token]}>{literal(props.text)}</text>;
+  // команды и пути в уведомлении не рвутся посреди слова (B5)
+  const text = <WordWrapText fg={color[token]} text={literal(props.text)} />;
   const striped = props.level === "warn" || props.level === "error";
   return (
     <box flexShrink={0} flexDirection="column" marginLeft={3} marginRight={1} marginBottom={1}>

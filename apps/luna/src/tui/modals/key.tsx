@@ -18,6 +18,7 @@ import { type ReactNode, useRef, useState } from "react";
 import { STRIPE_CHARS } from "../blocks.tsx";
 import { literal } from "../text.ts";
 import { useTheme } from "../theme.ts";
+import { WordWrapText } from "../wrap.tsx";
 import { useModalKeys } from "./layer.tsx";
 
 /** Тексты — дословно Python. */
@@ -138,13 +139,15 @@ export function KeyModal(props: {
           <strong>{literal(`Ключ для ${need.provider}`)}</strong>
         </text>
       </box>
-      <text fg={color.muted}>
-        {literal(
+      {/* путь и ссылка не рвутся посреди слова (B5) */}
+      <WordWrapText
+        fg={color.muted}
+        text={literal(
           `${need.env_var || "API-ключ"} · хранится в ` +
             `${need.path || "~/.config/luna/credentials.toml"}, права 0600`,
         )}
-      </text>
-      {need.hint ? <text fg={color.muted}>{literal(need.hint)}</text> : null}
+      />
+      {need.hint ? <WordWrapText fg={color.muted} text={literal(need.hint)} /> : null}
       <box
         border
         borderStyle="rounded"
@@ -166,7 +169,7 @@ export function KeyModal(props: {
           </text>
         )}
       </box>
-      {error !== "" ? <text fg={color.err}>{literal(error)}</text> : null}
+      {error !== "" ? <WordWrapText fg={color.err} text={literal(error)} /> : null}
       <box paddingTop={1} flexShrink={0}>
         <text fg={color.muted}>{KEY_HINT}</text>
       </box>

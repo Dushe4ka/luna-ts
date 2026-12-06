@@ -483,6 +483,41 @@ describe("узкий терминал и ресайз (Review Focus 1)", () => {
   });
 });
 
+describe("автоскрытие сайдбара (решение пользователя B4)", () => {
+  test("79 колонок — сайдбар скрыт, чату не меньше 50; Ctrl+B показывает его вручную", async () => {
+    const { setup: s } = await start({ width: 79, height: 30 });
+    const frame = s.captureCharFrame();
+    expect(frame).not.toContain("+ новая сессия");
+    // рамка поля ввода — во всю ширину чата: от первой колонки
+    const top = frame.split("\n").find((r) => r.includes("╭")) ?? "";
+    expect(top.indexOf("╭")).toBe(0);
+    await ctrl(s, "b");
+    await frameUntil(s, (f) => f.includes("+ новая сессия"));
+    await ctrl(s, "b");
+    await frameUntil(s, (f) => !f.includes("+ новая сессия"));
+  });
+
+  test("80 колонок — сайдбар виден, чату 50 колонок; ресайз до 79 прячет его", async () => {
+    // старт пошире: на 80 колонках строка статуса обрезается до «plan: off», которого ждёт `start`
+    const { setup: s } = await start({ width: 100, height: 30 });
+    await act(async () => {
+      s.resize(80, 30);
+    });
+    const frame = await frameUntil(s, (f) => f.split("\n")[0]?.length === 80);
+    expect(frame).toContain("+ новая сессия");
+    const top = frame.split("\n").find((r) => r.includes("╭")) ?? "";
+    expect([...top].length - [...top].indexOf("╭")).toBe(50);
+    await act(async () => {
+      s.resize(79, 30);
+    });
+    await frameUntil(s, (f) => !f.includes("+ новая сессия"));
+    await act(async () => {
+      s.resize(80, 30);
+    });
+    await frameUntil(s, (f) => f.includes("+ новая сессия"));
+  });
+});
+
 describe("смена сессии (PY test_switching_sessions_reloads_that_threads_history)", () => {
   test("выбор в сайдбаре показывает историю выбранной сессии, а не прежней", async () => {
     const { setup: s } = await start({

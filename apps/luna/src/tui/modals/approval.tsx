@@ -9,12 +9,13 @@
  */
 import { checkRuleSafe, pyStr, suggestRule, UnsafeRule } from "@luna/core";
 import type { ApprovalRequest, WireDecision } from "@luna/protocol";
-import type { InputRenderable, KeyEvent } from "@opentui/core";
+import type { InputRenderable, KeyEvent, ScrollBoxRenderable } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { describeAction } from "../../ui/approve.ts";
 import { STRIPE_CHARS } from "../blocks.tsx";
 import { DiffView } from "../diff.tsx";
+import { QuietScrollbox } from "../scroll.tsx";
 import { literal } from "../text.ts";
 import { useTheme } from "../theme.ts";
 import { type DecisionButton, DecisionRow, handleButtonKey } from "./buttons.tsx";
@@ -64,6 +65,17 @@ function modalWidth(
   const content = Math.max(row, Bun.stringWidth(hint), ...lines.map((l) => Bun.stringWidth(l)));
   const scrollbar = lines.length > scrollCap ? 1 : 0;
   return Math.max(50, Math.min(content + 1 + 4 + scrollbar, Math.floor(columns * 0.8)));
+}
+
+/**
+ * Оценка строк описания до первого замера: строки текста с переносом по ширине содержимого
+ * (модалка без полосы, отступов и отступов по бокам).
+ */
+function estimateRows(body: string, width: number): number {
+  const inner = Math.max(1, width - 1 - 4);
+  return body
+    .split("\n")
+    .reduce((n, line) => n + Math.max(1, Math.ceil(Bun.stringWidth(line) / inner)), 0);
 }
 
 /** Модалка подтверждения; `onDecide` получает решение в форме провода. */
@@ -146,10 +158,30 @@ export function ApprovalModal(props: {
     if (editing) field.current?.gotoBufferEnd();
   }, [editing]);
 
-  const body = literal(describeAction({ name: request.name, args: request.args }));
+  // пустые строки в начале описания не показываются: модалка начинается с сути
+  const body = literal(describeAction({ name: request.name, args: request.args })).replace(
+    /^(?:[ \t]*\n)+/,
+    "",
+  );
   const hint = literal(alwaysHint(request));
   const scrollCap = Math.max(1, Math.floor(height * 0.6));
   const width = modalWidth(body, hint, buttons, columns, scrollCap);
+  // высота описания — по содержимому (B2): сначала оценка по тексту, затем замер раскладки
+  const [measured, setMeasured] = useState<number | null>(null);
+  const scroll = useRef<ScrollBoxRenderable>(null);
+  useEffect(() => {
+    const box = scroll.current;
+    if (box === null) return;
+    const update = (): void => {
+      if (!box.isDestroyed && box.scrollHeight > 0) setMeasured(box.scrollHeight);
+    };
+    box.content.onSizeChange = update;
+    update();
+    return () => {
+      box.content.onSizeChange = undefined;
+    };
+  }, []);
+  const bodyRows = Math.max(1, Math.min(scrollCap, measured ?? estimateRows(body, width)));
   // Python `str(args.get("command", ""))`
   const command = pyStr(Object.hasOwn(request.args, "command") ? request.args.command : "");
 
@@ -169,9 +201,14 @@ export function ApprovalModal(props: {
       maxHeight="80%"
     >
       {/* длинный дифф прокручивается здесь, кнопки ниже остаются на экране */}
-      <scrollbox maxHeight={scrollCap} flexShrink={1} backgroundColor={color.element} scrollY>
+      <QuietScrollbox
+        scrollRef={scroll}
+        frame={{ height: bodyRows, flexShrink: 1 }}
+        background="element"
+        scrollY
+      >
         {tool === "edit_file" ? <DiffView text={body} /> : <text fg={color.text}>{body}</text>}
-      </scrollbox>
+      </QuietScrollbox>
       <box paddingTop={1} flexShrink={0}>
         <text fg={color.muted}>{hint}</text>
       </box>

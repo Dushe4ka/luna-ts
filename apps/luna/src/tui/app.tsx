@@ -11,9 +11,10 @@
  * хода, Tab — фокус между сайдбаром и полем, Ctrl+C — отмена хода или подсказка (второе
  * нажатие в течение секунды — выход с кодом 130), Ctrl+Q — выход.
  *
- * Узкий терминал (Review Focus 1): в Python сайдбар не прячется сам. Колонка чата не уже
- * {@link CHAT_MIN_WIDTH}; если рядом с сайдбаром ей не хватает места, сайдбар не рисуется
- * (Ctrl+B его не вернёт, пока терминал не станет шире).
+ * Узкий терминал (Review Focus 1, решение пользователя B4): уже {@link SIDEBAR_AUTO_WIDTH}
+ * колонок сайдбар по умолчанию скрыт, чтобы чату оставалось не меньше 50 колонок; Ctrl+B
+ * показывает и прячет его вручную при любой ширине, где колонке чата хватает
+ * {@link CHAT_MIN_WIDTH}. В Python сайдбар сам не прятался.
  */
 import type { LunaClient } from "@luna/client";
 import { ServerError } from "@luna/client";
@@ -48,8 +49,10 @@ import { buildTuiTheme, SyntaxStyleProvider, ThemeContext, useTheme } from "./th
 import { ToastStore, Toasts } from "./toasts.tsx";
 import { Transcript } from "./transcript.tsx";
 
-/** Минимальная ширина колонки чата. */
+/** Минимальная ширина колонки чата: уже рядом с сайдбаром не бывает даже по Ctrl+B. */
 export const CHAT_MIN_WIDTH = 30;
+/** Уже этой ширины терминала сайдбар по умолчанию скрыт (чату — не меньше 50 колонок). */
+export const SIDEBAR_AUTO_WIDTH = 80;
 /** Период опроса `/agents`, мс (Python `set_interval(3.0, self._tick)`). */
 export const POLL_MS = 3_000;
 // окно двойного Ctrl+C и код выхода общие с запасным обработчиком `launchTui`
@@ -151,7 +154,8 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   const sessionsView = useSessions(sessions);
   const commands = useCommands(client, workdir);
 
-  const [sidebarOn, setSidebarOn] = useState(true);
+  // `null` — сайдбар по ширине терминала; Ctrl+B ставит явный выбор
+  const [sidebarChoice, setSidebarChoice] = useState<boolean | null>(null);
   const [focus, setFocus] = useState<"input" | "sidebar">("input");
   const [modals, setModals] = useState<ReadonlyArray<{ key: string; node: ReactNode }>>([]);
   const [deciding, setDeciding] = useState<string | null>(null);
@@ -278,7 +282,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
 
   const lastCtrlC = useRef(Number.NEGATIVE_INFINITY);
   const fitsSidebar = width >= SIDEBAR_WIDTH + CHAT_MIN_WIDTH;
-  const showSidebar = sidebarOn && fitsSidebar;
+  const showSidebar = (sidebarChoice ?? width >= SIDEBAR_AUTO_WIDTH) && fitsSidebar;
   const sidebarFocused = focus === "sidebar" && showSidebar;
   const latestKeys = useRef({ showSidebar, sidebarFocused });
   latestKeys.current = { showSidebar, sidebarFocused };
@@ -305,7 +309,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
           return;
         case "b":
           key.preventDefault();
-          setSidebarOn((on) => !on);
+          setSidebarChoice(!shown);
           if (inSidebar) setFocus("input");
           return;
         case "n":
