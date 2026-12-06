@@ -27,15 +27,19 @@ import { isDir, isFile, isWithin, isWithinReal } from "./util/fsx.ts";
  * Состояние Luna, которое никогда не входит в снимок: worktree субагентов и журналы /undo
  * прежних версий (`.luna/undo`).
  */
-const EXCLUDES = [":(exclude).luna/undo", ":(exclude).luna/worktrees"];
+export const SNAPSHOT_EXCLUDES: readonly string[] = Object.freeze([
+  ":(exclude).luna/undo",
+  ":(exclude).luna/worktrees",
+]);
 /** То же в `info/exclude` теневого репозитория. */
-const SHADOW_EXCLUDE = "/.luna/undo/\n/.luna/worktrees/\n";
+export const SHADOW_EXCLUDE = "/.luna/undo/\n/.luna/worktrees/\n";
 /**
  * `info/attributes` теневого репозитория — у него приоритет над `.gitattributes` дерева:
  * снимок и восстановление байт-в-байт (без EOL, `ident`, фильтров и перекодировки).
  * `diff` и `merge` — «не заданы», а не `-diff`: иначе diff показал бы текст как бинарный.
  */
-const SHADOW_ATTRIBUTES = "* -text !eol -ident !filter !diff !merge -working-tree-encoding\n";
+export const SHADOW_ATTRIBUTES =
+  "* -text !eol -ident !filter !diff !merge -working-tree-encoding\n";
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
 /** Конфиг теневого репозитория целиком; пишет только Luna. */
@@ -114,12 +118,19 @@ function realDir(path: string): boolean {
 /**
  * Проверяет каждый компонент пути от `stateDir` (не включая) до `target`: только настоящий
  * каталог (не ссылка) и не внутри проекта. `create` — недостающие создаются по одному,
- * иначе проверка останавливается на первом отсутствующем. Нарушение — `UndoDisabled`.
+ * иначе проверка останавливается на первом отсутствующем. Нарушение — ошибка `fail`
+ * (по умолчанию `UndoDisabled`).
  */
-function secureStatePath(stateDir: string, target: string, root: string, create: boolean): void {
+export function secureStatePath(
+  stateDir: string,
+  target: string,
+  root: string,
+  create: boolean,
+  fail: (message: string) => Error = (message) => new UndoDisabled(`undo is off: ${message}`),
+): void {
   const rel = relative(stateDir, target);
   if (rel === "" || !isWithin(target, stateDir)) {
-    throw new UndoDisabled(`undo is off: ${target} is outside Luna's state directory`);
+    throw fail(`${target} is outside Luna's state directory`);
   }
   let current = stateDir;
   for (const part of rel.split(sep)) {
@@ -132,18 +143,20 @@ function secureStatePath(stateDir: string, target: string, root: string, create:
     }
     if (!st) {
       if (!create) return;
-      mkdirSync(current);
+      try {
+        mkdirSync(current);
+      } catch (err) {
+        // другой процесс создал тот же каталог одновременно — проверка ниже та же
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
       st = lstatSync(current);
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new UndoDisabled(
-        `undo is off: Luna's state path ${current} is a symlink or not a directory; remove it`,
-      );
+      throw fail(`Luna's state path ${current} is a symlink or not a directory; remove it`);
     }
     if (isWithinReal(current, root)) {
-      throw new UndoDisabled(
-        `undo is off: Luna's state directory ${current} is inside the project; ` +
-          "set XDG_STATE_HOME outside it",
+      throw fail(
+        `Luna's state directory ${current} is inside the project; set XDG_STATE_HOME outside it`,
       );
     }
   }
@@ -256,7 +269,7 @@ async function git(
 async function changed(shadow: Shadow, a: string, b: string): Promise<Map<string, string> | null> {
   const out = await git(
     shadow,
-    ["diff", "--name-status", "--no-renames", "-z", a, b, "--", ".", ...EXCLUDES],
+    ["diff", "--name-status", "--no-renames", "-z", a, b, "--", ".", ...SNAPSHOT_EXCLUDES],
     { raw: true },
   );
   if (out === null) return null;
@@ -826,7 +839,7 @@ export class UndoJournal {
       let code: number | null;
       try {
         const r = await runGit(
-          ["-c", "add.ignoreErrors=false", "add", "-A", "--", ".", ...EXCLUDES],
+          ["-c", "add.ignoreErrors=false", "add", "-A", "--", ".", ...SNAPSHOT_EXCLUDES],
           {
             cwd: this.root,
             gitDir: this.shadow.gitDir,
@@ -1067,7 +1080,7 @@ export class UndoJournal {
       const first = data.turns.find((t) => t.pre_tree)?.pre_tree;
       const now = await this.snapshotTree();
       if (!first || !now) return "";
-      return (await git(this.shadow, ["diff", first, now, "--", ".", ...EXCLUDES])) ?? "";
+      return (await git(this.shadow, ["diff", first, now, "--", ".", ...SNAPSHOT_EXCLUDES])) ?? "";
     }
     const earliest = new Map<string, Image>();
     for (const turn of data.turns) {
