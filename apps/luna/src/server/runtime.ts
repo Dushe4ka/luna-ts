@@ -102,6 +102,11 @@ export class SessionRuntime {
   readonly env: Env;
   /** Блокировка мутирующих команд сессии. */
   readonly lock = new AsyncLock();
+  /**
+   * Фоновые задачи сессии, общие для пересборок. Лимит по умолчанию (4), как Python
+   * `SessionRuntime` (`BackgroundTasks()`): runtime создаётся до чтения конфига проекта, а
+   * число одновременных субагентов и так ограничивает `max_parallel` раннера.
+   */
   readonly background = new BackgroundTasks();
   /** Почему журнал /undo этой сессии выключен; `null` — включён. */
   readonly undoOff: string | null;
@@ -119,6 +124,12 @@ export class SessionRuntime {
   private readonly bundleLock = new AsyncLock();
   /** Закрытия старых бандлов, отложенные до конца их фоновых задач. */
   private readonly closing = new Set<Promise<void>>();
+  /**
+   * Агенты заменённых бандлов, чья фоновая работа ещё не закончилась. Их задачи могут
+   * пользоваться ресурсами, которые перешли следующим бандлам (MCP-менеджер), поэтому
+   * следующие бандлы тоже закрываются только после них.
+   */
+  private readonly retired = new Set<object>();
   private readonly listeners: Array<(event: TurnEvent) => void> = [];
   private readonly pending = new Map<string, TurnEvent>();
   private readonly unsubscribe: () => void;
@@ -230,9 +241,15 @@ export class SessionRuntime {
   }
 
   /**
-   * Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). Пока у
-   * старого агента идут фоновые задачи, его бандл (песочница Docker, MCP-серверы, которые не
-   * перешли новому) закрывается только после их конца — в фоне; иначе — сразу.
+   * Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). Пока идёт
+   * фоновая работа старого агента или любого агента, заменённого раньше, старый бандл
+   * (песочница Docker, MCP-менеджер — возможно, перешедший к нему от предыдущего бандла)
+   * закрывается только после её конца — в фоне; иначе — сразу. Каждый бандл закрывается ровно
+   * один раз.
+   *
+   * Инвариант: пересборка идёт только между ходами (мутирующие команды во время хода получают
+   * 409), поэтому новых задач у заменённого агента не появляется — набор владельцев, которых
+   * ждёт отложенное закрытие, после пересборки не растёт.
    */
   async rebuild(): Promise<void> {
     const old = await this.bundleLock.run(async () => {
@@ -242,13 +259,13 @@ export class SessionRuntime {
       return previous;
     });
     if (old === null) return;
-    if (old.agent === undefined || !this.background.busy(old.agent)) {
+    const owners = this.liveOwners(old);
+    if (owners.length === 0) {
       await old.close();
       return;
     }
-    const owner = old.agent;
-    const closing: Promise<void> = this.background
-      .settled(owner)
+    for (const owner of owners) this.retire(owner);
+    const closing: Promise<void> = Promise.all(owners.map((o) => this.background.settled(o)))
       .then(() => old.close())
       .catch((err: unknown) => {
         console.warn(
@@ -257,6 +274,20 @@ export class SessionRuntime {
       })
       .finally(() => this.closing.delete(closing));
     this.closing.add(closing);
+  }
+
+  /** Владельцы живой фоновой работы, ради которых `bundle` нельзя закрыть сейчас. */
+  private liveOwners(bundle: AgentBundle | null): object[] {
+    const owners: object[] = [...this.retired];
+    if (bundle?.agent !== undefined) owners.push(bundle.agent);
+    return owners.filter((owner) => this.background.busy(owner));
+  }
+
+  /** Запомнить заменённого агента до конца его фоновой работы. */
+  private retire(owner: object): void {
+    if (this.retired.has(owner)) return;
+    this.retired.add(owner);
+    void this.background.settled(owner).then(() => this.retired.delete(owner));
   }
 
   private async switchTo(provider: string | null, model: string | null): Promise<void> {
@@ -398,6 +429,8 @@ export class SessionRuntime {
       return current;
     });
     try {
+      // отменённая работа заменённых агентов может ещё доводить уборку ресурсами текущего
+      await Promise.all(this.liveOwners(bundle).map((o) => this.background.settled(o)));
       if (bundle !== null) await bundle.close();
     } finally {
       await Promise.all([...this.closing]);
