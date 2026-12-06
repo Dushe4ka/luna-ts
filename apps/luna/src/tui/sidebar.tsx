@@ -13,6 +13,7 @@ import type { BorderCharacters, BoxRenderable, RGBA, ScrollBoxRenderable } from 
 import { useKeyboard } from "@opentui/react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { STRIPE_CHARS } from "./blocks.tsx";
+import { QuietScrollbox } from "./scroll.tsx";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
 
@@ -244,12 +245,8 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
           {literal(shortPath(resolved, PATH_WIDTH))}
         </text>
       </box>
-      <scrollbox
-        ref={scroll}
-        flexGrow={1}
-        backgroundColor={color.panel}
-        verticalScrollbarOptions={{ width: 1 }}
-      >
+      {/* тихая полоса, как у ленты (B3): тонкий `▐` цвета muted, без столбца `█` */}
+      <QuietScrollbox scrollRef={scroll} frame={{ flexGrow: 1 }} background="panel">
         <Row
           id={rowId(NEW_ROW)}
           title="+ новая сессия"
@@ -304,7 +301,7 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
             })}
           </box>
         ))}
-      </scrollbox>
+      </QuietScrollbox>
     </box>
   );
 }

@@ -39,9 +39,6 @@ import { detectDark } from "../ui/termbg.ts";
 import { resolveTheme } from "../ui/themes/index.ts";
 import type { LunaAppProps } from "./app.tsx";
 
-/** Строка `USAGE` для TUI (её же показывает общий `USAGE` CLI). */
-export const TUI_USAGE = "luna [--resume ID | --continue] [--provider NAME] [--model ID]";
-
 /** Подсказка без терминала. */
 export const NEEDS_TERMINAL = 'luna: the TUI needs a terminal; use luna run "…"';
 

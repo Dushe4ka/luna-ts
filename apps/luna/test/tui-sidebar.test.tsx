@@ -11,6 +11,7 @@ import { type Scheduler, type SessionsClient, SessionsStore } from "@luna/react"
 import type { CapturedSpan } from "@opentui/core";
 import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
+import { THUMB_CHAR } from "../src/tui/scroll.tsx";
 import { SessionsSidebar, shortPath } from "../src/tui/sidebar.tsx";
 import { buildTuiTheme, ThemeContext, type TuiTheme } from "../src/tui/theme.ts";
 import { loadThemes } from "../src/ui/themes/index.ts";
@@ -94,11 +95,12 @@ function Host(props: {
   handle: Handle;
   focused?: boolean;
   workdir?: string;
+  theme?: TuiTheme;
 }): ReactNode {
   const [current, setCurrent] = useState("t1");
   props.handle.setCurrent = setCurrent;
   return (
-    <ThemeContext.Provider value={DARK}>
+    <ThemeContext.Provider value={props.theme ?? DARK}>
       <box flexDirection="row" width="100%" height="100%">
         <SessionsSidebar
           store={props.store}
@@ -119,7 +121,13 @@ function Host(props: {
 type Setup = Awaited<ReturnType<typeof testRender>>;
 
 async function withSidebar(
-  opts: { focused?: boolean; workdir?: string; rows?: Record<string, unknown>[]; height?: number },
+  opts: {
+    focused?: boolean;
+    workdir?: string;
+    rows?: Record<string, unknown>[];
+    height?: number;
+    theme?: TuiTheme;
+  },
   run: (
     setup: Setup,
     calls: Calls,
@@ -143,6 +151,7 @@ async function withSidebar(
       handle={handle}
       {...(opts.focused !== undefined ? { focused: opts.focused } : {})}
       {...(opts.workdir !== undefined ? { workdir: opts.workdir } : {})}
+      {...(opts.theme !== undefined ? { theme: opts.theme } : {})}
     />,
     { width: 50, height: opts.height ?? 20 },
   );
@@ -405,4 +414,60 @@ describe("SessionsSidebar", () => {
       expect(calls.selected).toEqual(["s29"]);
     });
   });
+});
+
+describe("SessionsSidebar: полировка", () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({
+    id: `s${i}`,
+    title: `сессия ${i}`,
+    group: "today",
+    relative_time: "1м",
+    running: false,
+  }));
+
+  test("тихая полоса прокрутки: тонкий «▐» цвета muted на фоне panel, без столбца «█»", async () => {
+    await withSidebar({ rows: many, height: 12 }, async (setup) => {
+      const rows = sidebarRows(setup);
+      expect(rows.join("\n")).not.toMatch(/[█▀▄]/);
+      const cells = cellsOf(setup.captureSpans());
+      const thumbs = cells.flatMap((row, y) =>
+        row.map((cell, x) => ({ ...cell, x, y })).filter((c) => c.ch === THUMB_CHAR),
+      );
+      expect(thumbs.length).toBeGreaterThan(0);
+      for (const thumb of thumbs) {
+        expect(thumb.x).toBeLessThan(29); // внутри сайдбара, левее разделителя
+        expect(thumb.fg.equals(DARK.color.muted)).toBe(true);
+        expect(thumb.bg.equals(DARK.color.panel)).toBe(true);
+      }
+    });
+  });
+
+  test("короткий список — полосы нет", async () => {
+    await withSidebar({}, async (setup) => {
+      expect(sidebarRows(setup).join("\n")).not.toContain(THUMB_CHAR);
+    });
+  });
+
+  test("пусто: заголовок папки и «+ новая сессия ^n», без пустых групп", async () => {
+    await withSidebar({ rows: [] }, async (setup) => {
+      const text = sidebarRows(setup).join("\n");
+      expect(text).toContain("◐ Luna_pi");
+      expect(text).toMatch(/\+ новая сессия\s+\^n/);
+      expect(text).not.toMatch(/СЕГОДНЯ|ВЧЕРА|РАНЕЕ/);
+    });
+  });
+
+  for (const spec of THEMES) {
+    test(`курсор виден в теме ${spec.id}: фон primary, текст on_primary`, async () => {
+      const theme = buildTuiTheme(spec);
+      await withSidebar({ focused: true, theme }, async (setup) => {
+        const idx = sidebarRows(setup).findIndex((r) => r.includes("+ новая сессия"));
+        const row = cellsOf(setup.captureSpans())[idx] ?? [];
+        const plus = row.find((c) => c.ch === "+");
+        expect(plus?.bg.equals(theme.color.primary)).toBe(true);
+        expect(plus?.fg.equals(theme.color.on_primary)).toBe(true);
+        expect(theme.color.primary.equals(theme.color.panel)).toBe(false);
+      });
+    });
+  }
 });

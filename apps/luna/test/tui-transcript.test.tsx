@@ -670,3 +670,40 @@ describe("перенос уведомлений по пробелам (крит�
     expect(wrapWords("ключ", 0)).toBe("ключ");
   });
 });
+
+describe("ритм ленты", () => {
+  test("между блоками — ровно одна пустая строка, как margin-bottom: 1 в Python", async () => {
+    const items: Item[] = [
+      user("первый вопрос"),
+      tool("read_file", "README.md", "ok", "README.md 1-3"),
+      luna("Ответ Luna."),
+      notice("warn", "предупреждение"),
+      system("системное сообщение"),
+      user("второй вопрос"),
+      luna("Второй ответ."),
+    ];
+    const { frame } = await frameOf(<Transcript view={viewOf(items)} />, { height: 40 });
+    const rows = frame.split("\n").map((r) => r.replace(/▐\s*$/, "").trimEnd());
+    const first = rows.findIndex((r) => r.includes("первый вопрос"));
+    const last = rows.findIndex((r) => r.includes("Второй ответ."));
+    expect(first).toBe(1); // отступ сверху у первого сообщения
+    const body = rows.slice(first, last + 1);
+    // блоки — непустые серии строк; между сериями ровно одна пустая строка
+    const gaps: number[] = [];
+    let blank = 0;
+    for (const row of body) {
+      if (row.trim() === "") blank += 1;
+      else {
+        if (blank > 0) gaps.push(blank);
+        blank = 0;
+      }
+    }
+    expect(gaps).toHaveLength(items.length - 1);
+    expect(new Set(gaps)).toEqual(new Set([1]));
+  });
+
+  test("пустая лента (после /clear) — без случайных символов и полосы", async () => {
+    const { frame } = await frameOf(<Transcript view={viewOf([])} />);
+    expect(frame.trim()).toBe("");
+  });
+});

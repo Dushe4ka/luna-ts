@@ -19,6 +19,7 @@ import { EXIT_HINT, LunaApp, type LunaAppProps, SWITCH_REFUSAL } from "../src/tu
 import { createChatController, LOADING_REFUSAL } from "../src/tui/chat-controller.tsx";
 import { readEffects } from "../src/tui/command-effects.ts";
 import { TreeSitterContext } from "../src/tui/messages.tsx";
+import { GLYPH_SECONDS } from "../src/tui/pulse.tsx";
 import { TOAST_MS, ToastStore } from "../src/tui/toasts.tsx";
 import { loadThemes } from "../src/ui/themes/index.ts";
 import {
@@ -261,6 +262,39 @@ describe("сквозной ход", () => {
     await frameUntil(s, (f) => f.includes("записал") && !f.includes("Разрешить всегда"));
     expect(readFileSync(join(project, "a.txt"), "utf8")).toBe("x");
   });
+
+  for (const motion of [false, true]) {
+    test(`ui.motion=${motion}: таймер пульса ${motion ? "один" : "не заводится"} во время хода`, async () => {
+      const pulseMs = GLYPH_SECONDS * 1000;
+      const real = globalThis.setInterval;
+      const delays: number[] = [];
+      const spy = spyOn(globalThis, "setInterval").mockImplementation(((
+        fn: () => void,
+        ms?: number,
+      ) => {
+        delays.push(ms ?? 0);
+        return real(fn, ms);
+      }) as typeof setInterval);
+      try {
+        const gate = Promise.withResolvers<void>();
+        const { setup: s } = await start({
+          server: { wrap: (p) => gated(p, gate.promise) },
+          props: { motion },
+        });
+        await type(s, "long job");
+        await enter(s);
+        const frame = await frameUntil(s, (f) => f.includes("Luna думает"));
+        // без анимации глиф статичный; с анимацией — мерцающая звезда
+        expect(frame.includes("⏺ Luna думает")).toBe(!motion);
+        expect(delays.filter((ms) => ms === pulseMs)).toHaveLength(motion ? 1 : 0);
+        // ход доходит до конца внутри теста (обновления — под `act`)
+        gate.resolve();
+        await frameUntil(s, (f) => !f.includes("Luna думает"));
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  }
 
   test("Esc отменяет идущий ход: «прервано»", async () => {
     const gate = Promise.withResolvers<void>();

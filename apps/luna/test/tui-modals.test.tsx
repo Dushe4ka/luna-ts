@@ -424,9 +424,11 @@ describe("ApprovalModal", () => {
     });
   });
 
-  for (const id of ["moonlight", "daymoon", "moonlight-cb", "daymoon-cb"]) {
+  // все шесть встроенных тем, включая ANSI: фокус виден и там (фон primary + жирный)
+  for (const id of THEMES.map((t) => t.id)) {
     test(`кнопки на токенах темы ${id}`, async () => {
       const theme = themeById(id);
+      expect(sameColor(theme.color.primary, theme.color.panel)).toBe(false);
       await withApproval(
         EXECUTE,
         async (setup) => {
@@ -498,6 +500,31 @@ async function withChoice(
 }
 
 describe("ChoiceModal", () => {
+  for (const id of THEMES.map((t) => t.id)) {
+    test(`выделенная строка видна в теме ${id}: фон primary, текст on_primary`, async () => {
+      const theme = themeById(id);
+      await withRender(
+        <Frame theme={theme}>
+          <ChoiceModal
+            title="Провайдер"
+            items={[
+              { value: "a", label: "альфа" },
+              { value: "b", label: "бета" },
+            ]}
+            onPick={() => {}}
+          />
+        </Frame>,
+        async (setup) => {
+          const lit = spanWith(setup, "альфа");
+          expect(sameColor(lit.bg, theme.color.primary)).toBe(true);
+          expect(sameColor(lit.fg, theme.color.on_primary)).toBe(true);
+          const rest = spanWith(setup, "бета");
+          expect(sameColor(rest.bg, lit.bg)).toBe(false);
+        },
+      );
+    });
+  }
+
   test("заголовки групп пропускаются, фильтр сужает список по вводу", async () => {
     await withChoice({ title: "Модель", items: modelOptions() }, async (setup, picked) => {
       expect(frame(setup)).toContain("печатайте для фильтра · ↑↓ выбрать · Enter подтвердить");
@@ -1091,10 +1118,55 @@ const MODALS: ReadonlyArray<readonly [string, string, () => ReactNode]> = [
     "confirm-modal",
     () => <ConfirmModal question="Удалить сессию?" onAnswer={() => {}} />,
   ],
+  [
+    "theme",
+    "choice-modal",
+    () => <ThemeModal current="moonlight" themes={THEMES} onPreview={() => {}} onPick={() => {}} />,
+  ],
 ];
+
+/** Символ-метка под слоем: его не рисует ни одна модалка. */
+const SENTINEL = "¤";
+
+/** Экран, сплошь заполненный {@link SENTINEL}: каждая ячейка под модалкой — не пробел. */
+function SentinelField(props: { width: number; height: number }): ReactNode {
+  return (
+    <box position="absolute" left={0} top={0} flexDirection="column">
+      {Array.from({ length: props.height }, (_, y) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: строки поля одинаковы и не переставляются
+        <text key={y} wrapMode="none">
+          {SENTINEL.repeat(props.width)}
+        </text>
+      ))}
+    </box>
+  );
+}
 
 describe("критика дизайна: модалки", () => {
   for (const [label, id, modal] of MODALS) {
+    test(`B1: ${label} — ни один символ из-под слоя не виден внутри прямоугольника`, async () => {
+      await withRender(
+        <Frame beneath={<SentinelField width={100} height={30} />}>{modal()}</Frame>,
+        async (setup) => {
+          await draw(setup);
+          const rect = rectOf(setup, id);
+          expect(rect.width).toBeGreaterThan(0);
+          expect(rect.height).toBeGreaterThan(0);
+          const rows = inside(setup, rect);
+          expect(rows).toHaveLength(rect.height);
+          for (const row of rows) {
+            expect([...row]).toHaveLength(rect.width);
+            expect(row).not.toContain(SENTINEL);
+          }
+          // за краем модалки — затемнённый экран со своими символами: поле действительно под ней
+          const all = frame(setup).split("\n");
+          expect([...(all[rect.y] ?? "")][rect.x + rect.width]).toBe(SENTINEL);
+          expect([...(all[rect.y] ?? "")][rect.x - 1]).toBe(SENTINEL);
+        },
+        { width: 100, height: 30 },
+      );
+    });
+
     test(`B1: ${label} непрозрачна — внутри нет символов баннера под ней`, async () => {
       await withRender(
         <Frame beneath={<LunaBanner version="0.0.1" />}>{modal()}</Frame>,
