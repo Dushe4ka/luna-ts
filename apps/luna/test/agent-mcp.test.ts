@@ -352,7 +352,10 @@ describe("live extensions (same-turn hot add)", () => {
       onWarn: () => {},
       mcpManager: (servers, options) => new Shadowing(servers, options),
     });
-    expect(await bundle.live.mcpAdded("srv", { command: "x" })).toEqual({ tools: [] });
+    expect(await bundle.live.mcpAdded("srv", { command: "x" })).toEqual({
+      tools: [],
+      skipped: ["read_file"],
+    });
     await bundle.live.mcpRemoved("srv");
     expect(bundle.agent.toolNames).toContain("read_file");
   });
@@ -401,6 +404,53 @@ describe("live extensions (same-turn hot add)", () => {
     ]);
     expect(fake.requests[1]?.system).toContain("saved-skill: Saved by the agent.");
     expect(fake.requests[2]?.system).toContain("use sqlite everywhere");
+  });
+});
+
+describe("manage_mcp hot-add (decision 2026-12-06)", () => {
+  test("a server added by the model is usable in the same turn, without a reload", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call(
+        "manage_mcp",
+        { action: "add", name: "echo", command: BUN, command_args: [SERVER] },
+        "c1",
+      ),
+      FakeProvider.call("echo_echo", { text: "сразу" }, "c2"),
+      FakeProvider.call("manage_mcp", { action: "remove", name: "echo" }, "c3"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(fake);
+    const events = await turn(bundle);
+    expect(toolResults(events)).toEqual([
+      { name: "manage_mcp", ok: true },
+      { name: "echo_echo", ok: true },
+      { name: "manage_mcp", ok: true },
+    ]);
+    const first = JSON.stringify(fake.requests[1]?.messages.at(-1));
+    expect(first).toContain("added MCP server 'echo'; its tools are available now: echo_echo, ");
+    expect(toolsOf(fake.requests[1])).toContain("echo_echo");
+    expect(JSON.stringify(fake.requests[2]?.messages.at(-1))).toContain("сразу");
+    expect(toolsOf(fake.requests[3])).not.toContain("echo_echo");
+    expect(events.some((e) => e.event === "reload_requested")).toBe(false);
+    const userFile = join(env.XDG_CONFIG_HOME as string, "luna", "mcp.json");
+    expect(JSON.parse(readFileSync(userFile, "utf8")).mcpServers).toEqual({});
+  });
+
+  test("a server that does not start falls back to reload_requested", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.call(
+        "manage_mcp",
+        { action: "add", name: "bad", command: join(tmp, "no-such-server") },
+        "c1",
+      ),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(fake, { onWarn: () => {} });
+    const events = await turn(bundle);
+    expect(JSON.stringify(fake.requests[1]?.messages.at(-1))).toContain(
+      "added MCP server 'bad', but it did not start: ",
+    );
+    expect(events.some((e) => e.event === "reload_requested")).toBe(true);
   });
 });
 

@@ -116,13 +116,23 @@ describe("buildAgent", () => {
       "remember",
       "save_skill",
       "skill",
+      "manage_mcp",
+      "manage_skills",
+      "web_search",
     ]) {
       expect(names.has(name)).toBe(true);
     }
     const prompt = bundle.agent.systemPrompt(sessionFor(session()));
     expect(prompt).toContain("You are Luna");
     expect(prompt).toContain("Use uv.");
-    for (const name of ["remember", "save_skill", "write_file", "execute"]) {
+    for (const name of [
+      "remember",
+      "save_skill",
+      "manage_mcp",
+      "manage_skills",
+      "write_file",
+      "execute",
+    ]) {
       expect(bundle.agent.policy.approvalTools.has(name)).toBe(true);
     }
     expect(bundle.agent.policy.workspace?.root).toBe(toAbsPath(realpathSync(tmp)));
@@ -132,9 +142,15 @@ describe("buildAgent", () => {
     expect(LUNA_SYSTEM_PROMPT.startsWith("You are Luna, a calm CLI coding companion.")).toBe(true);
     expect(LUNA_SYSTEM_PROMPT.endsWith("substring that might match more than once.\n")).toBe(true);
     expect(LUNA_SYSTEM_PROMPT.split("\n")).toHaveLength(37);
-    // sha256 строки Python `LUNA_SYSTEM_PROMPT`
+    // sha256 строки Python `LUNA_SYSTEM_PROMPT` с одной заменой (решение 2026-12-06): «then
+    // tell them to run `/reload` to activate what you added» → «what you add is available
+    // right away, in this same turn»
+    expect(LUNA_SYSTEM_PROMPT).toContain(
+      "`manage_mcp`, what you add is available right away, in this same turn.",
+    );
+    expect(LUNA_SYSTEM_PROMPT).not.toContain("/reload");
     expect(createHash("sha256").update(LUNA_SYSTEM_PROMPT).digest("hex")).toBe(
-      "2187ff47c1fd8e61387a581ed86fa59298507cbcc178a96a9115abe18ca66127",
+      "4e1c1d31e611c3ae35458a3846be85104c6394e3bf62dfef66d2391a6699b9b0",
     );
   });
 

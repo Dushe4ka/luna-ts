@@ -540,7 +540,7 @@ describe("skills", () => {
     const res = await saver.invoke(ctx(), { name: "x", description: "d", body: "b" });
     expect(res.isError).toBe(false);
     expect(existsSync(join(tmp, "p", "x", "SKILL.md"))).toBe(true);
-    expect(text(res)).toEndWith("/p/x/SKILL.md; it is listed from the next session (or /reload)");
+    expect(text(res)).toEndWith("/p/x/SKILL.md; it is available right away");
     expect(res.detail).toBe("saved skill x");
     const user = await saver.invoke(ctx(), {
       name: "y",

@@ -45,15 +45,21 @@ import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
 import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
+import { skillDirs } from "./extensions/skills.ts";
+import { makeExtensionTools } from "./extensions/tools.ts";
 import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
 
 type Env = Record<string, string | undefined>;
 
-/**
- * Мутирующие инструменты расширений, которые идут через подтверждение (Python
- * `EXTENSION_APPROVALS` без `manage_mcp` / `manage_skills` — они появятся в фазе 6).
- */
-export const EXTENSION_APPROVALS: ReadonlySet<string> = new Set(["remember", "save_skill"]);
+export { skillDirs };
+
+/** Мутирующие инструменты расширений, которые идут через подтверждение (Python `EXTENSION_APPROVALS`). */
+export const EXTENSION_APPROVALS: ReadonlySet<string> = new Set([
+  "manage_mcp",
+  "manage_skills",
+  "remember",
+  "save_skill",
+]);
 
 /**
  * Горячее подключение расширений во время хода: изменения видны модели со следующего
@@ -62,10 +68,14 @@ export const EXTENSION_APPROVALS: ReadonlySet<string> = new Set(["remember", "sa
 export interface LiveExtensions {
   /**
    * Подключить MCP-сервер (`spec` — как в `mcp.json`, `${VAR}` разворачивается здесь) и
-   * добавить его инструменты агенту; уже подключённое имя переподключается. Сбой — `error`
-   * с причиной (секреты отредактированы).
+   * добавить его инструменты агенту; уже подключённое имя переподключается. `skipped` —
+   * инструменты сервера, чьё имя уже занято (их нет у агента). Сбой — `error` с причиной
+   * (секреты отредактированы).
    */
-  mcpAdded(name: string, spec: McpServerSpec): Promise<{ tools: string[] } | { error: string }>;
+  mcpAdded(
+    name: string,
+    spec: McpServerSpec,
+  ): Promise<{ tools: string[]; skipped: string[] } | { error: string }>;
   /** Отключить MCP-сервер и убрать его инструменты у агента. */
   mcpRemoved(name: string): Promise<void>;
   /** Скилы изменились: системный промпт пересобирается перед следующим шагом. */
@@ -119,15 +129,6 @@ export interface BuildAgentOptions {
   mcpManager?: (servers: Record<string, McpServerSpec>, options: McpManagerOptions) => McpManager;
 }
 
-/** Каталоги скилов: пользовательский, затем проектный (проектный перекрывает). */
-export function skillDirs(workdir: string, env: Env = process.env): SkillDir[] {
-  const configDir = userConfigDir(env);
-  return [
-    { scope: "user", dir: join(configDir, "skills"), root: configDir },
-    { scope: "project", dir: join(workdir, ".luna", "skills"), root: workdir },
-  ];
-}
-
 /** JSON с ключами по порядку: равенство описаний серверов без учёта порядка ключей. */
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) =>
@@ -169,17 +170,22 @@ function onSuccess(tool: Tool, after: () => void): Tool {
   };
 }
 
-/** Python `_merge_tools`: добавить `extra`, пропуская (с предупреждением) занятые имена. */
+/**
+ * Python `_merge_tools`: добавить `extra`, пропуская (с предупреждением) занятые имена;
+ * имена пропущенных — в `skipped`.
+ */
 function mergeTools(
   taken: Iterable<string>,
   extra: readonly Tool[],
   onWarn: (text: string) => void,
+  skipped: string[] = [],
 ): Tool[] {
   const names = new Set(taken);
   const out: Tool[] = [];
   for (const tool of extra) {
     if (names.has(tool.name)) {
       onWarn(`MCP tool ${pyRepr(tool.name)} skipped: a tool with that name already exists`);
+      skipped.push(tool.name);
       continue;
     }
     names.add(tool.name);
@@ -235,7 +241,14 @@ export async function buildAgent(
   const dirs = () => skillDirs(workdir, env);
   // агент появляется ниже; инструменты и горячее подключение обращаются к нему при вызове
   let built: Agent | undefined;
+  let live: LiveExtensions | undefined;
   const invalidate = () => built?.invalidateSystem();
+  // инструменты расширений создаются до агента, горячее подключение — после
+  const lateLive: LiveExtensions = {
+    mcpAdded: (name, spec) => (live as LiveExtensions).mcpAdded(name, spec),
+    mcpRemoved: (name) => (live as LiveExtensions).mcpRemoved(name),
+    skillsChanged: () => live?.skillsChanged(),
+  };
   // новая заметка памяти или скил — в системном промпте со следующего шага
   const tools: Tool[] = [
     ...builtinTools(),
@@ -248,6 +261,7 @@ export async function buildAgent(
       }),
       invalidate,
     ),
+    ...makeExtensionTools(lateLive, { env }),
   ];
   const { gate } = opts;
   const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
@@ -326,7 +340,7 @@ export async function buildAgent(
       ...(opts.approver ? { approver: opts.approver } : {}),
     });
     built = agent;
-    const live = liveExtensions({
+    const hot = liveExtensions({
       agent,
       slot,
       mcpTools,
@@ -334,12 +348,13 @@ export async function buildAgent(
       onWarn,
       env,
     });
+    live = hot;
     const bundle: AgentBundle = {
       agent,
       get mcp() {
         return slot.manager;
       },
-      live,
+      live: hot,
       close: () => closeBundle(slot, agent.sandbox),
     };
     MCP_SLOTS.set(bundle, slot);
@@ -399,7 +414,8 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
       const status = manager.status()[name];
       if (status === undefined) return { error: "the MCP manager is closed" };
       if (status !== "connected") return { error: status.replace(/^failed: /, "") };
-      const usable = mergeTools(agent.toolNames, tools, onWarn);
+      const skipped: string[] = [];
+      const usable = mergeTools(agent.toolNames, tools, onWarn, skipped);
       try {
         agent.addTools(usable);
       } catch (err) {
@@ -407,7 +423,7 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
         return { error: err instanceof Error ? err.message : String(err) };
       }
       for (const tool of usable) mcpTools.add(tool);
-      return { tools: usable.map((tool) => tool.name) };
+      return { tools: usable.map((tool) => tool.name), skipped };
     },
     async mcpRemoved(name) {
       if (slot.manager !== undefined) await detach(slot.manager, name);

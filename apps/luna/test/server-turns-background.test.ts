@@ -413,7 +413,16 @@ describe("fixes (PY tests/test_server_fixes.py)", () => {
     served = serve(app);
     const { RuntimeRegistry } = await import("../src/server/runtime.ts");
     const reg = new RuntimeRegistry(
-      async () => ({ agent: null as never, close: async () => {} }) as never,
+      async () =>
+        ({
+          agent: null as never,
+          live: {
+            mcpAdded: async () => ({ tools: [], skipped: [] }),
+            mcpRemoved: async () => {},
+            skillsChanged: () => {},
+          },
+          close: async () => {},
+        }) as never,
       {
         log: app.state.log,
         manager: app.state.manager,

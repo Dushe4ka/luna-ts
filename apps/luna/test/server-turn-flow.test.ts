@@ -315,7 +315,15 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
       trustCheck: () => true,
       build: async (runtime) => {
         built.push(runtime.id);
-        return { agent, close: async () => {} } as unknown as AgentBundle;
+        return {
+          agent,
+          live: {
+            mcpAdded: async () => ({ tools: [], skipped: [] }),
+            mcpRemoved: async () => {},
+            skillsChanged: () => {},
+          },
+          close: async () => {},
+        } as unknown as AgentBundle;
       },
     });
     served = serve(app);
