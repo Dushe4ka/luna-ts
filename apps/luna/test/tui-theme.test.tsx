@@ -8,12 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapturedSpan, SyntaxStyle } from "@opentui/core";
 import { testRender } from "@opentui/react/test-utils";
-import { act, type ReactNode, useState } from "react";
+import { act, type ReactNode, useContext, useState } from "react";
 import { StripeBlock } from "../src/tui/blocks.tsx";
 import { breath } from "../src/tui/motion.ts";
 import { GLYPH_SECONDS, PulseGlyph, PulseProvider } from "../src/tui/pulse.tsx";
 import {
   buildTuiTheme,
+  SyntaxStyleContext,
+  SyntaxStyleProvider,
   ThemeContext,
   type TuiTheme,
   toRgba,
@@ -117,6 +119,12 @@ describe("buildTuiTheme", () => {
     }
   });
 
+  test("мемоизирован по спецификации", () => {
+    const spec = themeById("moonlight");
+    expect(buildTuiTheme(spec)).toBe(buildTuiTheme(spec));
+    expect(buildTuiTheme({ ...spec })).not.toBe(buildTuiTheme(spec));
+  });
+
   test("ansi-dark: фоны — default, тексты — индексы", () => {
     const theme = buildTuiTheme(themeById("ansi-dark"));
     for (const token of ["bg", "panel", "element", "add_bg", "del_bg"] as const) {
@@ -155,6 +163,12 @@ function Switchable({
   return <ThemeContext.Provider value={theme}>{children}</ThemeContext.Provider>;
 }
 
+/** Записывает стиль из `SyntaxStyleContext` на каждом рендере. */
+function ContextProbe({ got }: { got: (SyntaxStyle | null)[] }) {
+  got.push(useContext(SyntaxStyleContext));
+  return <text>x</text>;
+}
+
 describe("useSyntaxStyle", () => {
   test("стиль создаётся при живом рендерере, старый освобождается при смене темы", async () => {
     const seen: SyntaxStyle[] = [];
@@ -171,12 +185,61 @@ describe("useSyntaxStyle", () => {
       expect(seen).toHaveLength(1);
       const first = seen[0] as SyntaxStyle;
       expect(first.getStyle("default")).toBeDefined();
-      const destroy = spyOn(first, "destroy");
+      // сколько стилей уже отрисовано к моменту освобождения старого
+      let renderedAtDestroy = -1;
+      const destroy = spyOn(first, "destroy").mockImplementation(() => {
+        renderedAtDestroy = seen.length;
+      });
       act(() => handle.set?.(buildTuiTheme(themeById("daymoon"))));
       await setup.renderOnce();
       expect(destroy).toHaveBeenCalledTimes(1);
+      // старый освобождён только после того, как новый попал в дерево
+      expect(renderedAtDestroy).toBe(2);
       expect(seen).toHaveLength(2);
       expect(setup.captureCharFrame()).toContain("стиль");
+      const second = seen[1] as SyntaxStyle;
+      const destroySecond = spyOn(second, "destroy");
+      act(() => setup.renderer.destroy());
+      // при размонтировании освобождается и текущий стиль
+      expect(destroySecond).toHaveBeenCalledTimes(1);
+    } finally {
+      if (!setup.renderer.isDestroyed) act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("та же тема (мемоизированный TuiTheme) не пересоздаёт стиль", async () => {
+    const seen: SyntaxStyle[] = [];
+    const handle: ThemeHandle = { set: null };
+    const setup = await testRender(
+      <Switchable initial={buildTuiTheme(themeById("moonlight"))} handle={handle}>
+        <StyleProbe seen={seen} />
+      </Switchable>,
+      { width: 20, height: 2 },
+    );
+    try {
+      await setup.renderOnce();
+      act(() => handle.set?.(buildTuiTheme(themeById("moonlight"))));
+      await setup.renderOnce();
+      expect(seen).toHaveLength(1);
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("SyntaxStyleProvider: один стиль на всех потребителей", async () => {
+    const got: (SyntaxStyle | null)[] = [];
+    const setup = await renderThemed(
+      buildTuiTheme(themeById("moonlight")),
+      <SyntaxStyleProvider>
+        <ContextProbe got={got} />
+        <ContextProbe got={got} />
+      </SyntaxStyleProvider>,
+    );
+    try {
+      await setup.renderOnce();
+      const last = got.slice(-2);
+      expect(last[0]).not.toBeNull();
+      expect(last[0]).toBe(last[1] as SyntaxStyle);
     } finally {
       act(() => setup.renderer.destroy());
     }
@@ -283,6 +346,35 @@ describe("PulseGlyph", () => {
       act(() => setup.renderer.destroy());
     }
   });
+  test("не-ANSI тема с ansi_* primary: не смешивается, статичный primary", async () => {
+    const clock = manualClock();
+    const base = themeById("moonlight");
+    // пользовательская тема в обход валидации `loadThemes`: `ansi: false`, но primary — ANSI
+    const spec: ThemeSpec = {
+      ...base,
+      id: "mixed",
+      ansi: false,
+      tokens: { ...base.tokens, primary: "ansi_blue" },
+    };
+    const theme = buildTuiTheme(spec);
+    const setup = await renderThemed(
+      theme,
+      <PulseProvider enabled now={() => clock.now} schedule={clock.schedule}>
+        <PulseGlyph label="думает" />
+      </PulseProvider>,
+    );
+    try {
+      await setup.renderOnce();
+      clock.now = 0.9;
+      act(() => clock.tick?.());
+      await setup.renderOnce();
+      const cell = glyphCell(setup.captureSpans());
+      expect(cell.fg.intent).toBe("indexed");
+      expect(cell.fg.slot).toBe(4);
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
 });
 
 /** Проверка блока: полоса `▌` слева на каждой строке и фон содержимого. */
@@ -344,6 +436,35 @@ describe("StripeBlock", () => {
       expect(bar.fg.intent).toBe("indexed");
       expect(bar.fg.slot).toBe(3);
       expect(at(row, 2).bg.intent).toBe("default");
+    }
+  });
+
+  test("paddingY=1: полоса покрывает и строки отступа", async () => {
+    const theme = buildTuiTheme(themeById("moonlight"));
+    const setup = await renderThemed(
+      theme,
+      <box flexDirection="column">
+        <StripeBlock stripe="warn" background="element" paddingY={1}>
+          <text>модалка</text>
+        </StripeBlock>
+      </box>,
+      20,
+      5,
+    );
+    try {
+      await setup.renderOnce();
+      const rows = cells(setup.captureSpans());
+      const frame = setup.captureCharFrame().split("\n");
+      expect(frame[1]).toContain("модалка");
+      expect(frame[3]?.trim()).toBe("");
+      for (const row of rows.slice(0, 3)) {
+        const bar = at(row, 0);
+        expect(bar.ch).toBe("▌");
+        expect(bar.fg.equals(theme.color.warn)).toBe(true);
+        expect(at(row, 5).bg.equals(theme.color.element)).toBe(true);
+      }
+    } finally {
+      act(() => setup.renderer.destroy());
     }
   });
 

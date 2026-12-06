@@ -8,7 +8,15 @@
  */
 import { RGBA, type StyleDefinitionInput, SyntaxStyle } from "@opentui/core";
 import { useRenderer } from "@opentui/react";
-import { createContext, useContext, useEffect, useState } from "react";
+import {
+  createContext,
+  createElement,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { type ThemeSpec, type ThemeToken, TOKENS } from "../ui/themes/index.ts";
 
 /** Роль токена: цвет текста или цвет фона (важно для `default`). */
@@ -77,11 +85,25 @@ export interface TuiTheme {
   color: Readonly<Record<ThemeToken, RGBA>>;
 }
 
-/** Собрать цвета OpenTUI для всех токенов темы. */
+/**
+ * Кэш собранных тем. Ключ — сам объект `ThemeSpec`, а не его `id`: после перечитывания тем
+ * пользовательская тема с тем же `id` может иметь другие токены.
+ */
+const builtThemes = new WeakMap<ThemeSpec, TuiTheme>();
+
+/**
+ * Собрать цвета OpenTUI для всех токенов темы. Результат мемоизирован по спецификации: для одной
+ * и той же `ThemeSpec` возвращается тот же объект, поэтому значение `ThemeContext` стабильно и
+ * `SyntaxStyle` не пересоздаётся на каждом рендере.
+ */
 export function buildTuiTheme(spec: ThemeSpec): TuiTheme {
+  const cached = builtThemes.get(spec);
+  if (cached !== undefined) return cached;
   const color = {} as Record<ThemeToken, RGBA>;
   for (const token of TOKENS) color[token] = toRgba(spec.tokens[token], TOKEN_ROLES[token]);
-  return { spec, color: Object.freeze(color) };
+  const theme: TuiTheme = { spec, color: Object.freeze(color) };
+  builtThemes.set(spec, theme);
+  return theme;
 }
 
 /**
@@ -98,7 +120,11 @@ const FALLBACK_SPEC: ThemeSpec = {
   ),
 };
 
-/** Текущая тема TUI; приложение кладёт сюда выбранную через `ThemeContext.Provider`. */
+/**
+ * Текущая тема TUI; приложение кладёт сюда выбранную через `ThemeContext.Provider`. Значение —
+ * результат `buildTuiTheme` (мемоизирован по спецификации): новый объект темы на каждом рендере
+ * пересоздал бы `SyntaxStyle`.
+ */
 export const ThemeContext = createContext<TuiTheme>(buildTuiTheme(FALLBACK_SPEC));
 
 /** Текущая тема TUI. */
@@ -139,20 +165,54 @@ function syntaxStyles(theme: TuiTheme): Record<string, StyleDefinitionInput> {
 }
 
 /**
- * `SyntaxStyle` текущей темы. Создаётся только при живом рендерере (владелец —
- * `renderer.nativeScene`), поэтому на первом кадре — `null`. При смене темы или размонтировании
- * прежний стиль освобождается (`destroy`).
+ * Создаёт `SyntaxStyle` текущей темы. Вызывать один раз на уровне приложения
+ * (`SyntaxStyleProvider`) и раздавать вниз через `SyntaxStyleContext`, а не в каждом сообщении.
+ *
+ * Стиль создаётся только при живом рендерере (владелец — `renderer.nativeScene`), поэтому на
+ * первом кадре — `null`. При смене темы прежний стиль освобождается (`destroy`) лишь после того,
+ * как новый попал в отрисованное дерево: в промежутке markdown не держит уничтоженный стиль.
+ * При размонтировании освобождаются все созданные стили.
  */
 export function useSyntaxStyle(): SyntaxStyle | null {
   const renderer = useRenderer();
   const theme = useTheme();
   const [style, setStyle] = useState<SyntaxStyle | null>(null);
+  // все созданные и ещё не освобождённые стили (включая не дошедший до коммита)
+  const owned = useRef<Set<SyntaxStyle>>(new Set());
   useEffect(() => {
     const next = SyntaxStyle.fromStyles(syntaxStyles(theme), renderer.nativeScene);
+    owned.current.add(next);
     setStyle(next);
-    return () => {
-      next.destroy();
-    };
   }, [renderer, theme]);
+  useEffect(() => {
+    // новый стиль закоммичен — прежние больше никто не держит
+    if (style === null) return;
+    for (const old of owned.current) {
+      if (old === style) continue;
+      old.destroy();
+      owned.current.delete(old);
+    }
+  }, [style]);
+  useEffect(() => {
+    const all = owned.current;
+    return () => {
+      for (const old of all) old.destroy();
+      all.clear();
+    };
+  }, []);
   return style;
+}
+
+/** `SyntaxStyle` приложения; `null` — стиль ещё не создан (первый кадр) или провайдера нет. */
+export const SyntaxStyleContext = createContext<SyntaxStyle | null>(null);
+
+/** Создаёт `SyntaxStyle` текущей темы один раз и раздаёт его через `SyntaxStyleContext`. */
+export function SyntaxStyleProvider(props: { children: ReactNode }): ReactNode {
+  const style = useSyntaxStyle();
+  return createElement(SyntaxStyleContext.Provider, { value: style }, props.children);
+}
+
+/** Общий `SyntaxStyle` приложения из `SyntaxStyleContext` (для markdown в сообщениях). */
+export function useAppSyntaxStyle(): SyntaxStyle | null {
+  return useContext(SyntaxStyleContext);
 }

@@ -19,6 +19,8 @@ export const GLYPH_SECONDS = 0.4;
 export const PULSE_SECONDS = 3.2;
 /** Статичный глиф при выключенной анимации. */
 const STATIC_GLYPH = "⏺";
+/** Цвет, который можно смешивать. */
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
 /** Монотонное время в секундах. */
 const monotonic = () => performance.now() / 1000;
@@ -86,10 +88,12 @@ export function PulseGlyph(props: { label: string; glyph?: string }): ReactNode 
   const elapsed = Math.max(0, now - mountedAt.current);
   const glyph = GLYPHS[Math.floor(elapsed / GLYPH_SECONDS) % GLYPHS.length];
   const { primary, accent } = theme.spec.tokens;
-  // ANSI-цвета не смешиваются: `breath` вернул бы `accent`, а Python оставляет `primary`
-  const color = theme.spec.ansi
-    ? theme.color.primary
-    : toRgba(breath(elapsed, PULSE_SECONDS, primary, accent), "fg");
+  // смешивать можно только два `#rrggbb` (Python `_color`); иначе — статичный `primary`:
+  // `breath` вернул бы `accent`, а Python оставляет `primary`
+  const color =
+    HEX_RE.test(primary) && HEX_RE.test(accent)
+      ? toRgba(breath(elapsed, PULSE_SECONDS, primary, accent), "fg")
+      : theme.color.primary;
   return (
     <text fg={color} attributes={TextAttributes.ITALIC}>
       {`${glyph} ${props.label}`}
