@@ -11,6 +11,7 @@ import {
   editFile,
   execute,
   LunaError,
+  lspTools,
   ok,
   Policy,
   type PolicyOptions,
@@ -282,6 +283,31 @@ describe("Policy verdicts", () => {
     for (const raw of ["src/../.env", "./.env", "/.env", ".env", "~/.env", "//.env"]) {
       expect(p.check(writeFile, { file_path: raw, content: "" }).action).toBe("deny");
     }
+  });
+
+  test("path rules apply to LSP tools through their file argument", () => {
+    const tools = lspTools({ workspace: new Workspace(dir), language: "python", argv: ["x"] });
+    const symbolRange = tools.find((t) => t.name === "symbol_range");
+    const hover = tools.find((t) => t.name === "hover");
+    if (symbolRange === undefined || hover === undefined) throw new Error("no LSP tools");
+    const p = new Policy({
+      rules: rules({ deny: ["symbol_range:secrets/**"] }),
+      workspace: new Workspace(dir),
+    });
+    for (const file of ["secrets/key.py", "./secrets/key.py", "src/../secrets/key.py"]) {
+      expect(p.check(symbolRange, { file, symbol: "KEY" }).action).toBe("deny");
+    }
+    expect(p.check(symbolRange, { file: "src/app.py", symbol: "main" }).action).toBe("allow");
+    expect(p.check(hover, { file: "secrets/key.py", line: 1, symbol: "KEY" }).action).toBe("allow");
+    // `file_path` по-прежнему главнее `file`
+    const w = new Policy({
+      rules: rules({ deny: ["write_file:.env"] }),
+      workspace: new Workspace(dir),
+      yolo: true,
+    });
+    expect(w.check(writeFile, { file_path: "ok.txt", file: ".env", content: "" }).action).toBe(
+      "allow",
+    );
   });
 
   test("deny rule matches command with leading space", () => {

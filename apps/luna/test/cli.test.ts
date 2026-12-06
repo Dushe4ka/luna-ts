@@ -17,6 +17,7 @@ import {
   type AbsPath,
   EventLog,
   FakeProvider,
+  LspPool,
   type ModelEvent,
   type ModelRequest,
   makeTitle,
@@ -169,6 +170,121 @@ describe("luna CLI", () => {
   test("errors give exit code 1", async () => {
     deps.makeProvider = () => new FakeProvider([[new Error("boom")]]);
     expect(await main(["run", "x"], deps)).toBe(1);
+  });
+
+  test("luna acp: extra arguments are a usage error", async () => {
+    expect(await main(["acp", "extra"], deps)).toBe(2);
+    expect(stderr.join("")).toBe("luna acp: unexpected arguments\n");
+  });
+
+  test("luna acp refuses a terminal stdout (Python `_stdout_is_a_stream`)", async () => {
+    const { runAcp, stdoutIsPipe } = await import("../src/acp/run.ts");
+    expect(stdoutIsPipe({ isTTY: true })).toBe(false);
+    expect(stdoutIsPipe({ isTTY: false })).toBe(true);
+    expect(stdoutIsPipe({})).toBe(true);
+    expect(await runAcp([], deps, { isTTY: true })).toBe(2);
+    expect(stderr.join("")).toBe(
+      "luna acp: stdin and stdout must be pipes; this command is launched by an editor\n",
+    );
+  });
+
+  test("luna acp sends console.log/info/debug to stderr (R10)", async () => {
+    const { redirectConsole } = await import("../src/acp/run.ts");
+    const saved = {
+      log: console.log,
+      info: console.info,
+      debug: console.debug,
+      error: console.error,
+    };
+    const seen: unknown[][] = [];
+    try {
+      console.error = (...args: unknown[]) => {
+        seen.push(args);
+      };
+      redirectConsole();
+      console.log("л", 1);
+      console.info("и");
+      console.debug("д");
+      expect(seen).toEqual([["л", 1], ["и"], ["д"]]);
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
+  test("luna acp: a database that cannot open is `luna acp: …` and exit 1", async () => {
+    const { runAcp } = await import("../src/acp/run.ts");
+    const saved = { log: console.log, info: console.info, debug: console.debug };
+    try {
+      // каталог вместо файла базы
+      const code = await runAcp(
+        [],
+        { ...deps, env: { ...deps.env, LUNA_DB: dir } },
+        {
+          isTTY: false,
+        },
+      );
+      expect(code).toBe(1);
+      expect(stderr.join("")).toStartWith("luna acp: ");
+      expect(stderr.join("")).not.toContain("    at ");
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
+  test("luna acp: a signal before the connection exists ends the run with its code", async () => {
+    const { runAcp } = await import("../src/acp/run.ts");
+    const saved = { log: console.log, info: console.info, debug: console.debug };
+    const signals = ["SIGHUP", "SIGINT", "SIGTERM"] as const;
+    const before = signals.map((sig) => process.listenerCount(sig));
+    const exits: number[] = [];
+    try {
+      const code = await runAcp(
+        [],
+        deps,
+        { isTTY: false },
+        {
+          exit: (c) => exits.push(c),
+          beforeConnect: () => {
+            expect(signals.map((sig) => process.listenerCount(sig))).toEqual(
+              before.map((n) => n + 1),
+            );
+            process.emit("SIGHUP");
+          },
+        },
+      );
+      expect(code).toBe(129);
+      expect(exits).toEqual([]); // один сигнал — штатная остановка, без принудительного выхода
+      expect(signals.map((sig) => process.listenerCount(sig))).toEqual(before);
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
+  test("luna acp: a second signal forces exit with its code", async () => {
+    const { trapSignals } = await import("../src/acp/run.ts");
+    const first: string[] = [];
+    const exits: number[] = [];
+    const trap = trapSignals(
+      (sig) => first.push(sig),
+      (c) => exits.push(c),
+    );
+    try {
+      process.emit("SIGTERM");
+      expect(trap.caught).toBe("SIGTERM");
+      expect(first).toEqual(["SIGTERM"]);
+      expect(exits).toEqual([]);
+      process.emit("SIGINT"); // остановка зависла — пользователь жмёт Ctrl+C ещё раз
+      expect(exits).toEqual([130]);
+      expect(trap.caught).toBe("SIGTERM");
+      expect(first).toEqual(["SIGTERM"]);
+    } finally {
+      trap.remove();
+    }
+  });
+
+  test("usage lists luna acp", async () => {
+    expect(await main(["fly"], deps)).toBe(2);
+    expect(stderr.join("")).toContain("luna acp\n");
   });
 
   test("unknown command and missing prompt", async () => {
@@ -368,6 +484,18 @@ describe("luna CLI", () => {
       deps.makeProvider = usageTurn("anthropic");
       expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
       expect(stderr.join("")).toContain("· claude-sonnet-4 · 1.0k in / 100 out · $0.0450\n");
+    });
+
+    test("--no-server closes the language-server pool after the turn", async () => {
+      writeCache(1);
+      deps.makeProvider = usageTurn("anthropic");
+      const close = spyOn(LspPool.prototype, "closeAll");
+      try {
+        expect(await runModel("claude-sonnet-4", "--no-server")).toBe(0);
+        expect(close).toHaveBeenCalledTimes(1);
+      } finally {
+        close.mockRestore();
+      }
     });
 
     test("a cache older than a month marks the cost as possibly outdated", async () => {

@@ -9,7 +9,9 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type DetachedOptions,
+  defaultLspPool,
   killTree,
+  type LspPool,
   LunaError,
   processAlive,
   RateGate,
@@ -20,6 +22,7 @@ import {
 } from "@luna/core";
 import { loadConfig } from "../config/config.ts";
 import { weeklyDistill } from "../extensions/autoprofiles.ts";
+import { CANCEL_SIGNALS } from "../signals.ts";
 import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
 import {
@@ -442,6 +445,8 @@ export interface ServeDeps {
   wait?: () => Promise<void>;
   isAlive?: (pid: number) => boolean;
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
+  /** Пул языковых серверов, закрываемый при остановке (тесты); по умолчанию — пул процесса. */
+  lspPool?: LspPool;
 }
 
 /**
@@ -470,15 +475,17 @@ function defaultListen(
   return { port: server.port, stop: (force) => server.stop(force === true) };
 }
 
-function untilSignal(): Promise<void> {
+/**
+ * Дождаться SIGINT / SIGTERM / SIGHUP ({@link CANCEL_SIGNALS}). SIGHUP — закрытый терминал:
+ * без него сервер умирал бы без штатной остановки (языковые серверы остались бы сиротами).
+ */
+export function untilSignal(): Promise<void> {
   return new Promise((resolve) => {
     const stop = () => {
-      process.off("SIGTERM", stop);
-      process.off("SIGINT", stop);
+      for (const signal of CANCEL_SIGNALS) process.off(signal, stop);
       resolve();
     };
-    process.on("SIGTERM", stop);
-    process.on("SIGINT", stop);
+    for (const signal of CANCEL_SIGNALS) process.on(signal, stop);
   });
 }
 
@@ -568,7 +575,12 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     try {
       await shutdown(app);
     } finally {
-      await server.stop(true);
+      try {
+        await server.stop(true);
+      } finally {
+        // языковые серверы — свои группы процессов: закрываются явно, а не сиротами
+        await (deps.lspPool ?? defaultLspPool()).closeAll();
+      }
     }
   }
   return 0;

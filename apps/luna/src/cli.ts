@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import {
+  defaultLspPool,
   EventLog,
   type FetchLike,
   gcUndo,
@@ -54,7 +55,9 @@ import {
 } from "./extensions/autoprofiles.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
+import { CANCEL_SIGNALS, type CancelSignal, SIGNAL_EXIT } from "./signals.ts";
 import { dbPath as appDbPath } from "./store.ts";
+import { NOT_TRUSTED_MESSAGE } from "./trust.ts";
 import {
   beforeTurn,
   FINAL,
@@ -118,9 +121,9 @@ export interface ServerAddress {
 
 /** Текст отказа как в Python (`luna.ui.trust.REFUSED_MESSAGE`). */
 export const REFUSED_MESSAGE = "Luna не запущена: папка не отмечена как доверенная.";
-/** Папка не доверенная, а спросить нельзя (Python `luna run --background`). */
-export const NOT_TRUSTED_MESSAGE =
-  "luna: this folder is not trusted yet; open it once with `luna` and confirm";
+// текст живёт в лёгком `trust.ts`: его берёт и ACP, не подтягивая весь CLI
+export { NOT_TRUSTED_MESSAGE };
+
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
@@ -134,6 +137,7 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
+       luna acp
        luna --version`;
 
 function parseCliArgs(args: string[]) {
@@ -150,10 +154,8 @@ function parseCliArgs(args: string[]) {
   });
 }
 
-/** Сигналы, отменяющие ход, и коды выхода (128 + номер сигнала). */
-export const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
-type CancelSignal = keyof typeof SIGNAL_EXIT;
-const CANCEL_SIGNALS = Object.keys(SIGNAL_EXIT) as CancelSignal[];
+// сигналы и коды выхода живут в лёгком `signals.ts`: их берёт и `luna acp`
+export { SIGNAL_EXIT };
 
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
@@ -210,9 +212,11 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     agents: async () => (await import("./cli/subagents.ts")).runAgents,
     subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
     models: async () => (await import("./cli/models.ts")).runModels,
+    // stdout — канал протокола: `runAcp` перенаправляет `console.log` в stderr до сборки агента
+    acp: async () => (await import("./acp/run.ts")).runAcp,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
-      return runDoctor(argv, { env: deps.env, out: deps.out });
+      return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });
     },
   },
 );
@@ -734,6 +738,8 @@ async function runInProcess(
       // фоновый анализ, начатый этим ходом, не переживает процесс (как `asyncio.run`)
       await stopBackground();
       closeJournals();
+      // языковые серверы этого хода — своя группа процессов: не оставлять их сиротами
+      await defaultLspPool().closeAll();
     }
   }
   if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));

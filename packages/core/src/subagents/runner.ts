@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { assertNever, messageText, type TurnEvent } from "@luna/protocol";
 import { buildSystemPrompt } from "../context.ts";
 import { Agent } from "../loop.ts";
+import { LSP_TOOL_NAMES } from "../lsp/tools.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { pyFormatG, pyRepr, pySlice } from "../policy/pystr.ts";
 import type { Provider } from "../providers/types.ts";
@@ -594,7 +595,10 @@ export class SubagentRunner {
     if (missing.length > 0) {
       emit(notice("warn", `${name}: tools not available here: ${missing.join(", ")}`));
     }
-    const { kept, dropped } = childTools(parent, spec);
+    const { kept: allowed, dropped } = childTools(parent, spec);
+    // LSP-инструменты родителя привязаны к его Workspace: в worktree они отвечали бы по
+    // дереву родителя, а не ребёнка — такой ребёнок их не получает
+    const kept = useWorktree ? allowed.filter((t) => !LSP_TOOL_NAMES.includes(t)) : allowed;
     for (const tool of dropped) {
       emit(
         notice(

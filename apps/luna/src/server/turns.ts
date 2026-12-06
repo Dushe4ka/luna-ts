@@ -218,7 +218,10 @@ async function launch(
  * уходит из очереди только после записи в журнал, поэтому не теряется: живой поток его
  * показывает, а история покажет снова, когда сессию откроют.
  */
-async function takeNotices(session: Session, deps: TurnDeps): Promise<TurnEvent[]> {
+async function takeNotices(
+  session: Session,
+  deps: Pick<TurnDeps, "deliverNotices">,
+): Promise<TurnEvent[]> {
   const taken: TurnEvent[] = [];
   const emit = (level: NoticeLevel, text: string) => {
     session.append(LUNA_NOTICE, { level, text });
@@ -236,12 +239,12 @@ async function takeNotices(session: Session, deps: TurnDeps): Promise<TurnEvent[
 /**
  * Агент, чьи стримящиеся ходы кончаются накопленными уведомлениями Luna. Уведомления идут
  * *перед* последним событием хода, поэтому поток клиента (он кончается на этом событии) их
- * ещё показывает.
+ * ещё показывает. Его же использует ACP-агент (`acp/agent.ts`).
  */
-class WithNotices implements RunnableAgent {
+export class WithNotices implements RunnableAgent {
   constructor(
     private readonly agent: RunnableAgent,
-    private readonly deps: TurnDeps,
+    private readonly deps: Pick<TurnDeps, "deliverNotices">,
   ) {}
 
   async *run(

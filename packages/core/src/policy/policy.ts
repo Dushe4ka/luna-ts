@@ -164,12 +164,16 @@ const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FI
 const arg = (args: Record<string, unknown>, key: string): unknown =>
   Object.hasOwn(args, key) ? args[key] : undefined;
 
-/** Python `args.get("file_path") or args.get("path") or ""`. */
+/**
+ * Python `args.get("file_path") or args.get("path") or ""`, плюс `file` — аргумент
+ * LSP-инструментов: иначе правила с путём (`deny symbol_range(secrets/**)`) их не ловили бы.
+ */
 function rawPath(args: Record<string, unknown>): unknown {
-  const filePath = arg(args, "file_path");
-  if (pyTruthy(filePath)) return filePath;
-  const path = arg(args, "path");
-  return pyTruthy(path) ? path : "";
+  for (const key of ["file_path", "path", "file"]) {
+    const value = arg(args, key);
+    if (pyTruthy(value)) return value;
+  }
+  return "";
 }
 
 /** Решает на каждый вызов инструмента: выполнить, отказать или спросить человека. */

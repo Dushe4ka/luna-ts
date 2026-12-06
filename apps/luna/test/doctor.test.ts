@@ -43,6 +43,7 @@ describe("luna doctor (PY test_doctor)", () => {
       "git",
       "server",
       "key",
+      "LSP",
     ]) {
       expect(names).toContain(n);
     }
@@ -211,6 +212,97 @@ describe("key check", () => {
     const check = await find("key");
     expect(check?.ok).toBe(false);
     expect(check?.detail).toContain("Unknown provider 'nope'");
+  });
+});
+
+describe("luna doctor: LSP", () => {
+  const project = () => {
+    const dir = join(tmp, "proj");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+
+  test("язык не определён", async () => {
+    const asked: string[] = [];
+    const check = await find("LSP", {
+      cwd: project(),
+      lspFind: (language) => {
+        asked.push(language);
+        return null;
+      },
+    });
+    expect(check).toEqual({
+      name: "LSP",
+      ok: true,
+      info: true,
+      detail: "язык проекта не определён ([agent] language)",
+    });
+    expect(asked).toEqual([]);
+  });
+
+  test("сервер найден", async () => {
+    const dir = project();
+    writeFileSync(join(dir, "tsconfig.json"), "{}");
+    const check = await find("LSP", {
+      cwd: dir,
+      lspFind: (language) => (language === "typescript" ? ["/opt/bin/tsls", "--stdio"] : null),
+    });
+    expect(check?.ok).toBe(true);
+    expect(check?.detail).toBe("typescript → /opt/bin/tsls");
+  });
+
+  test("сервер не найден — что поставить; код выхода не меняется", async () => {
+    const dir = project();
+    writeFileSync(join(dir, "pyproject.toml"), "");
+    const check = await find("LSP", { cwd: dir, lspFind: () => null });
+    expect(check?.ok).toBe(false);
+    expect(check?.detail).toBe(
+      "python — сервер не найден; установите один из: pyright-langserver, " +
+        "basedpyright-langserver, pylsp, jedi-language-server",
+    );
+    const out: string[] = [];
+    const code = await runDoctor([], {
+      env: { ...env, ANTHROPIC_API_KEY: "k" },
+      out: (t) => out.push(t),
+      which: (b) => `/usr/bin/${b}`,
+      shell: { platform: "linux" },
+      cwd: dir,
+      lspFind: () => null,
+    });
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("--  LSP     python — сервер не найден");
+  });
+
+  test("неизвестный [agent] language — не поддерживается, со списком языков", async () => {
+    const dir = project();
+    writeFileSync(join(dir, ".luna.toml"), '[agent]\nlanguage = "ruby"\n');
+    const asked: string[] = [];
+    const check = await find("LSP", {
+      cwd: dir,
+      lspFind: (language) => {
+        asked.push(language);
+        return null;
+      },
+    });
+    expect(check).toEqual({
+      name: "LSP",
+      ok: false,
+      info: true,
+      detail:
+        "язык 'ruby' не поддерживается; поддерживаются: python, typescript, javascript, go, rust",
+    });
+    expect(asked).toEqual([]);
+  });
+
+  test("[agent] language проекта важнее маркеров", async () => {
+    const dir = project();
+    writeFileSync(join(dir, "tsconfig.json"), "{}");
+    writeFileSync(join(dir, ".luna.toml"), '[agent]\nlanguage = "go"\n');
+    const check = await find("LSP", {
+      cwd: dir,
+      lspFind: (language) => (language === "go" ? ["/opt/bin/gopls"] : null),
+    });
+    expect(check?.detail).toBe("go → /opt/bin/gopls");
   });
 });
 

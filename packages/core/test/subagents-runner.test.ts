@@ -740,6 +740,39 @@ describe("runner", () => {
     expect(fx.log.info(result.sessionId)?.meta.isolation).toBe("worktree");
   });
 
+  /** Подставной read-only инструмент с именем LSP-инструмента. */
+  const lspLike = (name: string): Tool =>
+    defineTool({
+      name,
+      description: "LSP stand-in.",
+      params: z.object({}),
+      run: async () => ok("x"),
+    });
+
+  test("LSP tools: kept without a worktree, dropped in a worktree", async () => {
+    const child = new FakeProvider([FakeProvider.text("done"), FakeProvider.text("done")]);
+    const { agent, runner } = makeParent(fx, [], child, {
+      tools: [...builtinTools(), lspLike("goto_definition"), lspLike("hover")],
+    });
+    const session = newSession();
+    const reader = makeSpec("r", "d", "p", {
+      tools: ["read_file", "goto_definition", "hover"],
+      isolation: "none",
+    });
+    let result = await runner.run(agent, session, reader, "x");
+    expect(result.ok).toBe(true);
+    expect(child.requests[0]?.tools.map((t) => t.name)).toEqual([
+      "read_file",
+      "goto_definition",
+      "hover",
+    ]);
+    if (!HAS_GIT) return;
+    result = await runner.run(agent, session, reader, "x", { isolation: "worktree" });
+    expect(result.ok).toBe(true);
+    expect(fx.log.info(result.sessionId)?.meta.isolation).toBe("worktree");
+    expect(child.requests[1]?.tools.map((t) => t.name)).toEqual(["read_file"]);
+  });
+
   test("a profile never gets a tool the parent lacks", async () => {
     const child = new FakeProvider([FakeProvider.text("done")]);
     const { agent, runner } = makeParent(fx, [], child, { tools: [builtinTools()[1] as Tool] });
