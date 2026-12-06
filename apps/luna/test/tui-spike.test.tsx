@@ -213,7 +213,8 @@ describe("спайк OpenTUI", () => {
     } finally {
       act(() => setup.renderer.destroy());
     }
-  });
+    // ожидание подсветки до 10 с — тесту нужен свой лимит больше 5 с по умолчанию
+  }, 15_000);
 
   test("markdown дописывается по частям", async () => {
     const full = await frameOf(<Md content={DOC} />, 60, 12);
