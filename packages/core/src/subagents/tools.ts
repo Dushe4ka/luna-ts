@@ -19,6 +19,28 @@ import { ISOLATION, renderResult, type SubagentSpec } from "./spec.ts";
 
 /** Сколько фоновых задач сессии может стоять в очереди и идти одновременно (R2). */
 export const MAX_SESSION_BACKGROUND = 16;
+/**
+ * Сколько `task` ждёт раннер после отмены хода: обычно раннер сам быстро доводит уборку
+ * worktree; ребёнок, проигнорировавший сигнал, дальше доходит в фоне (`settled(owner)` его ждёт).
+ */
+export const TASK_CANCEL_GRACE_MS = 30_000;
+
+/** Ждать `work`; после отмены `signal` — не дольше `graceMs`, затем `null`. */
+function withinGrace<T>(work: Promise<T>, signal: AbortSignal, graceMs: number): Promise<T | null> {
+  return new Promise<T | null>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      timer = setTimeout(() => resolve(null), graceMs);
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
 /** Превью сводки фоновой задачи в `task_status`. */
 const STATUS_SUMMARY_CHARS = 1500;
 
@@ -124,7 +146,11 @@ const liveInSession = (ctx: ToolContext, session: Session): number =>
   ).length;
 
 /** Инструмент `task`, связанный с `runner`. */
-export function taskTool(runner: SubagentRunner): Tool & { readonly runner: SubagentRunner } {
+export function taskTool(
+  runner: SubagentRunner,
+  opts: { cancelGraceMs?: number } = {},
+): Tool & { readonly runner: SubagentRunner } {
+  const graceMs = opts.cancelGraceMs ?? TASK_CANCEL_GRACE_MS;
   const assemble = (
     parent: NonNullable<ToolContext["agent"]>,
     args: Record<string, unknown>,
@@ -202,7 +228,7 @@ export function taskTool(runner: SubagentRunner): Tool & { readonly runner: Suba
         `background ${handle}`,
       );
     }
-    const result = await runner.run(parent, session, spec, description, {
+    const running = runner.run(parent, session, spec, description, {
       isolation,
       emit: ctx.emit,
       signal: ctx.signal,
@@ -210,6 +236,13 @@ export function taskTool(runner: SubagentRunner): Tool & { readonly runner: Suba
       dynamic,
       resume,
     });
+    const result = await withinGrace(running, ctx.signal, graceMs);
+    if (result === null) {
+      // ребёнок не уложился в отсрочку: ход родителя закрывается, уборка доходит в фоне
+      running.catch(() => {});
+      parent.background?.linger(parent, running);
+      return fail("task cancelled by the user");
+    }
     return {
       content: [{ type: "text", text: renderResult(result) }],
       isError: !result.ok,

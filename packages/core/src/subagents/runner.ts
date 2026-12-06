@@ -60,6 +60,11 @@ export interface SubagentRunnerOptions {
   onRecorded?: (record: RunRecord, session: Session) => void;
   /** Каталог состояния для `SubagentRepo` (тесты). */
   stateDir?: string;
+  /**
+   * Шов для тестов: свой `SubagentRepo` для корня проекта (например, с `finish`, который
+   * бросает `WorktreeCommitError`). В приложении не задаётся.
+   */
+  repoFor?: (root: AbsPath) => Promise<SubagentRepo>;
 }
 
 export interface SubagentRunOptions {
@@ -321,7 +326,9 @@ export class SubagentRunner {
     let repo = this.repos.get(root);
     if (repo === undefined) {
       const stateDir = this.opts.stateDir;
-      repo = SubagentRepo.open(root, stateDir === undefined ? {} : { stateDir });
+      repo = this.opts.repoFor
+        ? this.opts.repoFor(root)
+        : SubagentRepo.open(root, stateDir === undefined ? {} : { stateDir });
       repo.catch(() => this.repos.delete(root));
       this.repos.set(root, repo);
     }
@@ -751,7 +758,7 @@ async function finishQuietly(repo: SubagentRepo, wt: Worktree, message: string):
  * `.luna` увёл бы ребёнка из проекта), а относительные ссылки внутри разрешаются от него.
  */
 function worktreeWorkspace(repo: SubagentRepo, wt: Worktree): Workspace {
-  const expected = join(realpathSync.native(join(repo.root, ...WORKTREE_DIR)), wt.subId);
+  const expected = join(realpathSync.native(repo.root), ...WORKTREE_DIR, wt.subId);
   const actual = realpathSync.native(wt.path);
   if (actual !== expected) {
     throw new Error(`the worktree ${wt.path} resolves outside the project (${actual})`);

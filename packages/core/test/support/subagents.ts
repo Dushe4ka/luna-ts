@@ -157,6 +157,8 @@ export interface ParentOptions {
   /** Без `modelFor`: ребёнок берёт провайдера родителя. */
   childFromParent?: boolean;
   runner?: Partial<SubagentRunnerOptions>;
+  /** Опции `taskTool` (короткая отсрочка отмены в тестах). */
+  taskOpts?: { cancelGraceMs?: number };
 }
 
 /** Python `parent_agent`: родитель с встроенными инструментами, `task` и раннером. */
@@ -183,7 +185,7 @@ export function makeParent(
     workspace: fx.ws,
     tools: [
       ...(opts.tools ?? builtinTools()),
-      taskTool(runner),
+      taskTool(runner, opts.taskOpts),
       ...(opts.background ? [taskStatusTool(), taskCancelTool()] : []),
     ],
     policy: new Policy({ workspace: fx.ws, yolo: opts.yolo ?? true }),

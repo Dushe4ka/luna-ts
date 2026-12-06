@@ -234,14 +234,24 @@ export class BackgroundTasks {
 
   /** Работа владельца считается законченной, когда доставлен итог и вернулась сама `factory`. */
   private track(owner: object, live: LiveTask): void {
+    this.linger(
+      owner,
+      live.done.then(() => live.work),
+    );
+  }
+
+  /**
+   * Учесть работу `owner`, которая доходит уже вне задачи (например, уборка субагента,
+   * брошенного после отмены хода): `settled(owner)` ждёт и её.
+   */
+  linger(owner: object, work: Promise<unknown>): void {
     let set = this.owned.get(owner);
     if (set === undefined) {
       set = new Set();
       this.owned.set(owner, set);
     }
     const mine = set;
-    const finished: Promise<void> = live.done
-      .then(() => live.work)
+    const finished: Promise<void> = work
       .then(
         () => {},
         () => {},

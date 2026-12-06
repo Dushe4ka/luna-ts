@@ -223,6 +223,58 @@ describe("task", () => {
   });
 });
 
+describe("cancel grace", () => {
+  test("a child that ignores the signal is abandoned after the grace; settled waits for it", async () => {
+    const tasks = new BackgroundTasks();
+    const gate = Promise.withResolvers<void>();
+    let finished = false;
+    // инструмент, нарушающий контракт: не соблюдает отмену
+    const stubborn: Tool = {
+      name: "stubborn",
+      description: "Ignores cancellation.",
+      mutating: false,
+      spec: {
+        name: "stubborn",
+        description: "Ignores cancellation.",
+        parameters: { type: "object" },
+      },
+      describe: () => "stubborn",
+      invoke: async () => {
+        await gate.promise;
+        finished = true;
+        return { content: [{ type: "text", text: "late" }], isError: false, detail: "" };
+      },
+    };
+    const specs = { s: makeSpec("s", "stubborn", "p", { tools: ["stubborn"] }) };
+    const child = new FakeProvider([
+      FakeProvider.call("stubborn", {}, "k1"),
+      FakeProvider.text("x"),
+    ]);
+    const { agent } = makeParent(
+      fx,
+      [FakeProvider.call("task", { description: "go", subagent_type: "s" }, "t1")],
+      child,
+      { specs, tools: [stubborn], background: tasks, taskOpts: { cancelGraceMs: 50 } },
+    );
+    const session = newSession();
+    const t0 = performance.now();
+    for await (const ev of agent.run(session, { text: "go" })) {
+      if (ev.event === "notice" && ev.text.includes("stubborn")) session.cancelTurn();
+    }
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(results(session)[0]?.text).toBe("task cancelled by the user");
+    let settled = false;
+    const waiting = tasks.settled(agent).then(() => {
+      settled = true;
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(settled).toBe(false);
+    gate.resolve();
+    await waiting;
+    expect(finished).toBe(true);
+  });
+});
+
 describe("background", () => {
   test("background task and the status tool", async () => {
     const child = new FakeProvider([FakeProvider.text("background finding")]);

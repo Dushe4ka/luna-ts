@@ -4,7 +4,14 @@
  * rate gate, `maxParallel`, пишущий ребёнок через `task`, отмена посреди пишущего ребёнка.
  */
 import { describe, expect, spyOn, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   Agent,
@@ -22,10 +29,12 @@ import {
   rejectAll,
   renderResult,
   Session,
+  SubagentRepo,
   SubagentRunner,
   type SubagentSpec,
   subagentStateDir,
   type Tool,
+  WorktreeCommitError,
 } from "@luna/core";
 import {
   type ApprovalRequest,
@@ -1078,4 +1087,131 @@ describe("no git project", () => {
     expect(text).not.toContain("--3way");
     expect(existsSync(join(nogit.root, "notes.md"))).toBe(false);
   });
+});
+
+describe("fix round 1", () => {
+  gitTest("a failing commit keeps the worktree and names it in the result", async () => {
+    const child = new Routing({
+      first: [
+        FakeProvider.call("write_file", { file_path: "notes.md", content: "one\n" }),
+        FakeProvider.text("wrote one"),
+      ],
+    });
+    const { agent } = makeParent(
+      fx,
+      [FakeProvider.call("task", { description: "first" }, "t1"), FakeProvider.text("ok")],
+      child,
+      {
+        runner: {
+          repoFor: async (root) => {
+            const repo = await SubagentRepo.open(root, { stateDir: fx.stateDir });
+            repo.finish = async (wt) => {
+              throw new WorktreeCommitError(wt.path, wt.branch, "hook said no");
+            };
+            return repo;
+          },
+        },
+      },
+    );
+    const session = newSession();
+    await drain(agent.run(session, { text: "go" }));
+    const [r] = results(session);
+    const kept = worktreeDirs(fx.root);
+    expect(kept).toHaveLength(1);
+    const path = join(fx.root, ".luna", "worktrees", kept[0] as string);
+    expect(readFileSync(join(path, "notes.md"), "utf8")).toBe("one\n");
+    expect(r?.isError).toBe(true);
+    expect(r?.text).toContain(
+      "could not commit the subagent's changes (hook said no); they are kept in the worktree " +
+        `${path} (branch luna/sub/${kept[0]})`,
+    );
+  });
+
+  gitTest("patch files and worktrees stay out of the user's git status", async () => {
+    const outside = join(fx.base, "outside.txt");
+    writeFileSync(outside, "keep\n");
+    mkdirSync(join(fx.root, ".luna", "worktrees"), { recursive: true });
+    const linked = process.platform !== "win32";
+    // уже существующий .gitignore-ссылка не переписывается и не раскрывается
+    if (linked) symlinkSync(outside, join(fx.root, ".luna", "worktrees", ".gitignore"));
+    const child = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "a.txt", content: "one\n" }),
+      FakeProvider.text("wrote"),
+    ]);
+    const { agent, runner } = makeParent(fx, [], child);
+    const result = await runner.run(agent, newSession(), "general-purpose", "a");
+    expect(result.patch).not.toBeNull();
+    expect(readFileSync(outside, "utf8")).toBe("keep\n");
+    if (!linked) {
+      expect(readFileSync(join(fx.root, ".luna", "worktrees", ".gitignore"), "utf8")).toBe("*\n");
+    }
+  });
+
+  gitTest("a fresh .luna/worktrees gets a .gitignore and git status stays clean", async () => {
+    const gate = Promise.withResolvers<void>();
+    const child = new FakeProvider([
+      FakeProvider.call("write_file", { file_path: "a.txt", content: "one\n" }),
+      FakeProvider.call("wait", {}),
+      FakeProvider.text("wrote"),
+    ]);
+    const { agent, runner } = makeParent(fx, [], child, {
+      tools: [...builtinTools(), waitTool(gate.promise)],
+    });
+    const spec = makeSpec("w", "d", "p", { tools: ["write_file", "wait"], unsafe: true });
+    const running = runner.run(agent, newSession(), spec, "a");
+    for (let i = 0; i < 200 && worktreeDirs(fx.root).length === 0; i++) await sleep(10);
+    for (let i = 0; i < 200 && child.requests.length < 2; i++) await sleep(10);
+    expect(worktreeDirs(fx.root)).toHaveLength(1); // живой worktree
+    expect(readFileSync(join(fx.root, ".luna", "worktrees", ".gitignore"), "utf8")).toBe("*\n");
+    expect(await mustGit(fx.root, ["status", "--porcelain", "--untracked-files=all"])).toBe("");
+    gate.resolve();
+    const result = await running;
+    expect(result.patch).not.toBeNull();
+    expect(await mustGit(fx.root, ["status", "--porcelain", "--untracked-files=all"])).toBe("");
+    await mustGit(fx.root, ["add", "-A"]);
+    expect(await mustGit(fx.root, ["diff", "--cached", "--name-only"])).toBe("");
+  });
+
+  gitTest.skipIf(process.platform === "win32")(
+    "a .luna symlink pointing outside the project fails the worktree check",
+    async () => {
+      const outside = join(fx.base, "elsewhere");
+      mkdirSync(join(outside, "worktrees", "deadbeef"), { recursive: true });
+      symlinkSync(outside, join(fx.root, ".luna"));
+      const finished: string[] = [];
+      const fake = {
+        root: fx.root,
+        branchTip: async () => null,
+        create: async (subId: string) => ({
+          path: join(fx.root, ".luna", "worktrees", subId),
+          branch: `luna/sub/${subId}`,
+          base: "0".repeat(40),
+          subId,
+        }),
+        finish: async (wt: { path: string }) => {
+          finished.push(wt.path);
+          return { diffstat: "", diff: "" };
+        },
+        diff: async () => "",
+      };
+      const child = new FakeProvider([FakeProvider.text("never")]);
+      const { agent, runner } = makeParent(fx, [], child, {
+        runner: { repoFor: async () => fake as unknown as SubagentRepo },
+      });
+      // раннер возьмёт subId "deadbeef" — каталог за ссылкой `.luna` уже есть
+      const uuid = spyOn(crypto, "randomUUID").mockReturnValue(
+        "deadbeef-0000-0000-0000-000000000000",
+      );
+      try {
+        const result = await runner.run(agent, newSession(), "general-purpose", "x");
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("needs a git worktree to change files");
+        expect(result.error).toContain("resolves outside the project");
+        expect(finished).toHaveLength(1);
+        expect(child.requests).toHaveLength(0);
+      } finally {
+        uuid.mockRestore();
+      }
+    },
+  );
 });

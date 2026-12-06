@@ -553,7 +553,11 @@ export class SubagentRepo {
     await this.git(["worktree", "prune"]);
   }
 
-  /** `.luna/worktrees` — настоящие каталоги проекта: через ссылку worktree ушёл бы наружу. */
+  /**
+   * `.luna/worktrees` — настоящие каталоги проекта: через ссылку worktree ушёл бы наружу.
+   * В нём `.gitignore` с `*`: ни patch-файлы, ни живые worktree не попадают в `git status`
+   * пользователя. Пишется только если его нет, и никогда через ссылку (`wx` = `O_EXCL`).
+   */
   private ensureHolder(): void {
     for (const dir of [join(this.root, ".luna"), this.holder]) {
       const st = lstatOrNull(dir);
@@ -564,6 +568,11 @@ export class SubagentRepo {
       if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new LunaError(`${dir} is a symlink or not a directory; remove it`);
       }
+    }
+    try {
+      writeFileSync(join(this.holder, ".gitignore"), "*\n", { flag: "wx", mode: 0o644 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
   }
 
