@@ -4,7 +4,7 @@
  *
  * `FAKE_LSP_MODE`: `ok` (по умолчанию), `links` (definition — `LocationLink[]`), `hang`
  * (definition без ответа), `crash` (definition — `process.exit(3)`), `no-init` (нет ответа
- * на `initialize`). `FAKE_LSP_LOG` — файл, куда каждое принятое сообщение пишется одной
+ * на `initialize`), `exit-after-init` (ответ на `initialize` и сразу `exit(4)`). `FAKE_LSP_LOG` — файл, куда каждое принятое сообщение пишется одной
  * строкой JSON.
  */
 import { appendFileSync } from "node:fs";
@@ -148,6 +148,7 @@ function handle(msg: Obj): void {
           documentSymbolProvider: true,
         },
       });
+      if (MODE === "exit-after-init") process.exit(4);
       return;
     case "initialized":
       send({

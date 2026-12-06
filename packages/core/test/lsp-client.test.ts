@@ -184,6 +184,17 @@ describe("LspClient", () => {
     expect(await c.hover(FOO, 0, 10).catch((e: unknown) => e)).toBeInstanceOf(LunaError);
   });
 
+  test("exit-after-init: смерть сразу после initialize — только LunaError", async () => {
+    const outcome = await start("exit-after-init").catch((e: unknown) => e);
+    if (outcome instanceof LspClient) {
+      // `initialized` успел уйти в pipe: тогда первый же запрос видит смерть
+      await outcome.exited;
+      expect(await outcome.hover(FOO, 0, 10).catch((e: unknown) => e)).toBeInstanceOf(LunaError);
+    } else {
+      expect(outcome).toBeInstanceOf(LunaError);
+    }
+  });
+
   test("кадр с кириллицей и эмодзи: Content-Length в байтах", async () => {
     const c = await start("ok");
     const doc = { ...FOO, text: "// привет 😀\nfunction foo() {\n}\n" };
@@ -273,6 +284,16 @@ describe("PipedMessageReader", () => {
       ]),
     );
     expect(messages).toEqual([JSON.parse(json)]);
+  });
+
+  test("сообщение по одному байту и два кадра подряд", async () => {
+    const a = '{"jsonrpc":"2.0","method":"a","params":{"t":"привет 😀"}}';
+    const b = '{"jsonrpc":"2.0","method":"b"}';
+    const bytes = concat(frame(a), frame(b));
+    const { messages } = await readAll(
+      streamOf(Array.from(bytes, (_, i) => bytes.subarray(i, i + 1))),
+    );
+    expect(messages).toEqual([JSON.parse(a), JSON.parse(b)]);
   });
 
   test("заголовок content-length в нижнем регистре и лишний Content-Type", async () => {

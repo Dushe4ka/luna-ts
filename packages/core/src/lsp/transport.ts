@@ -81,8 +81,60 @@ export function ensureJsonRpcRuntime(): void {
   );
 }
 
-function indexOfHeaderEnd(buf: Uint8Array, from: number): number {
-  for (let i = Math.max(0, from); i + 3 < buf.length; i++) {
+/**
+ * Очередь кусков stdout: куски не склеиваются при каждом чтении (это O(n²) на больших
+ * кадрах) — склейка только в `take`/`peek`, ровно на запрошенную длину.
+ */
+class ByteQueue {
+  private chunks: Uint8Array[] = [];
+  /** Сколько байт первого куска уже забрано. */
+  private offset = 0;
+  length = 0;
+
+  push(chunk: Uint8Array): void {
+    this.chunks.push(chunk);
+    this.length += chunk.length;
+  }
+
+  /** Первые `n` байт (или меньше, если столько нет) без удаления. */
+  peek(n: number): Uint8Array {
+    return this.copy(Math.min(n, this.length), false);
+  }
+
+  /** Забрать ровно `n` байт (`n <= length`). */
+  take(n: number): Uint8Array {
+    return this.copy(n, true);
+  }
+
+  private copy(n: number, consume: boolean): Uint8Array {
+    const out = new Uint8Array(n);
+    let filled = 0;
+    let index = 0;
+    let offset = this.offset;
+    while (filled < n) {
+      const chunk = this.chunks[index];
+      if (chunk === undefined) break;
+      const part = chunk.subarray(offset, offset + (n - filled));
+      out.set(part, filled);
+      filled += part.length;
+      if (offset + part.length < chunk.length) {
+        offset += part.length;
+      } else {
+        index++;
+        offset = 0;
+      }
+    }
+    if (consume) {
+      this.chunks.splice(0, index);
+      this.offset = offset;
+      this.length -= filled;
+    }
+    return out;
+  }
+}
+
+function indexOfHeaderEnd(buf: Uint8Array): number {
+  for (let i = 0; i + 3 < buf.length; i++) {
     if (
       buf[i] === CRLFCRLF[0] &&
       buf[i + 1] === CRLFCRLF[1] &&
@@ -132,43 +184,37 @@ export class PipedMessageReader extends AbstractMessageReader implements Message
     const reader = this.stdout.getReader();
     this.reader = reader;
     const decoder = new TextDecoder();
-    let buf = new Uint8Array(0);
+    const queue = new ByteQueue();
     /** Длина тела текущего кадра: заголовки уже разобраны. */
     let bodyLength: number | null = null;
-    /** С какого байта искать `\r\n\r\n` (не сканировать начало заново). */
-    let scanFrom = 0;
     try {
       while (!this.stopped) {
         const { value, done } = await reader.read();
         if (done) break;
         if (value.length === 0) continue;
-        const next = new Uint8Array(buf.length + value.length);
-        next.set(buf);
-        next.set(value, buf.length);
-        buf = next;
+        queue.push(value);
         for (;;) {
           if (bodyLength === null) {
-            const end = indexOfHeaderEnd(buf, scanFrom);
+            // заголовки короткие: смотрим только начало очереди, не склеивая тело
+            const head = queue.peek(MAX_HEADER_BYTES + CRLFCRLF.length);
+            const end = indexOfHeaderEnd(head);
             if (end === -1) {
-              scanFrom = Math.max(0, buf.length - 3);
-              if (buf.length > MAX_HEADER_BYTES) {
+              if (queue.length > MAX_HEADER_BYTES) {
                 this.fatal(new Error("LSP message header is too long"));
                 return;
               }
               break;
             }
-            const length = parseContentLength(decoder.decode(buf.subarray(0, end)));
+            const length = parseContentLength(decoder.decode(head.subarray(0, end)));
             if (typeof length === "string") {
               this.fatal(new Error(length));
               return;
             }
             bodyLength = length;
-            buf = buf.slice(end + 4);
-            scanFrom = 0;
+            queue.take(end + CRLFCRLF.length);
           }
-          if (buf.length < bodyLength) break;
-          const body = buf.subarray(0, bodyLength);
-          buf = buf.slice(bodyLength);
+          if (queue.length < bodyLength) break;
+          const body = queue.take(bodyLength);
           bodyLength = null;
           let message: Message;
           try {

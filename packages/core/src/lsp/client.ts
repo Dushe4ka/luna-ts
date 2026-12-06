@@ -69,6 +69,8 @@ export const LSP_INIT_TIMEOUT_MS = 60_000;
 export const LSP_REQUEST_TIMEOUT_MS = 30_000;
 /** Сколько ждать ответа на `shutdown` при закрытии. */
 const SHUTDOWN_TIMEOUT_MS = 2_000;
+/** Сколько после выхода процесса ждать конца stdout перед отказом запросов. */
+const STDOUT_DRAIN_MS = 200;
 /** Сколько после `exit` ждать добровольного выхода до kill. */
 const EXIT_WAIT_MS = 500;
 /** Сколько после закрытия stdout ждать кода выхода для текста ошибки. */
@@ -85,8 +87,21 @@ const CLIENT_CAPABILITIES: ClientCapabilities = {
   workspace: { configuration: true },
 };
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * `promise` или `null`, если он не завершился за `ms`. Таймер снимается сразу после гонки
+ * и не держит цикл событий (`unref`).
+ */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class LspClient {
@@ -99,6 +114,10 @@ export class LspClient {
   /** Отклоняется, когда сервер умер (stdout закрыт): гонка с каждым запросом. */
   private readonly death: Promise<never>;
   private dieWith!: (err: LunaError) => void;
+  private deathReported = false;
+  /** Резолвится, когда соединение закрыто (stdout дочитан до конца). */
+  private readonly connectionDone: Promise<void>;
+  private markConnectionDone!: () => void;
   private readonly requestTimeoutMs: number;
 
   private constructor(
@@ -108,15 +127,21 @@ export class LspClient {
   ) {
     this.pid = proc.pid;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? LSP_REQUEST_TIMEOUT_MS;
-    this.exited = proc.exited.then(() => {
-      this.processExited = true;
-    });
     this.death = new Promise<never>((_, reject) => {
       this.dieWith = reject;
     });
     this.death.catch(() => {}); // без слушателей отказ не должен считаться необработанным
+    this.connectionDone = new Promise<void>((resolve) => {
+      this.markConnectionDone = resolve;
+    });
+    // процесс вышел, а stdout ещё держит внук — запросы не должны ждать своего таймаута
+    this.exited = proc.exited.then(() => {
+      this.processExited = true;
+      void this.reportDeath();
+    });
     connection.onClose(() => {
       this.connectionClosed = true;
+      this.markConnectionDone();
       void this.reportDeath();
     });
   }
@@ -145,7 +170,7 @@ export class LspClient {
       await client.request("initialize", params, opts.initTimeoutMs ?? LSP_INIT_TIMEOUT_MS, {
         cancel: false,
       });
-      await connection.sendNotification("initialized", {});
+      await client.notify("initialized", {});
     } catch (err) {
       client.kill();
       throw err;
@@ -210,7 +235,7 @@ export class LspClient {
         await this.request("shutdown", undefined, SHUTDOWN_TIMEOUT_MS, { cancel: false });
         await this.connection.sendNotification("exit");
         // дать серверу выйти самому после `exit`, иначе он не успеет его прочитать
-        await Promise.race([this.exited, delay(EXIT_WAIT_MS)]);
+        await within(this.exited, EXIT_WAIT_MS);
       } catch {
         // сервер не ответил или уже умер — всё равно убиваем
       }
@@ -238,7 +263,10 @@ export class LspClient {
         this.requestTimeoutMs,
       );
     } finally {
-      if (this.alive) await this.notify("textDocument/didClose", { textDocument: { uri } });
+      // сбой `didClose` не должен подменять ошибку (или результат) самого запроса
+      if (this.alive) {
+        await this.notify("textDocument/didClose", { textDocument: { uri } }).catch(() => {});
+      }
     }
   }
 
@@ -265,7 +293,7 @@ export class LspClient {
     if (err instanceof LunaError) return err;
     if (err instanceof ResponseError && err.code === ErrorCodes.MessageWriteError) {
       try {
-        await Promise.race([this.death, delay(EXIT_GRACE_MS)]);
+        await within(this.death, EXIT_GRACE_MS);
       } catch (death) {
         return asLunaError(death);
       }
@@ -321,9 +349,16 @@ export class LspClient {
     }
   }
 
-  /** Сервер закрыл stdout: отклонить все ожидания ошибкой с кодом выхода и хвостом stderr. */
+  /**
+   * Сервер закрыл stdout или вышел: отклонить все ожидания ошибкой с кодом выхода и хвостом
+   * stderr (один раз). При выходе процесса сначала коротко ждём конца stdout — ответ, уже
+   * лежащий в pipe, не должен проиграть гонку смерти.
+   */
   private async reportDeath(): Promise<void> {
-    const exit = await Promise.race([this.proc.exited, delay(EXIT_GRACE_MS).then(() => null)]);
+    if (this.deathReported) return;
+    this.deathReported = true;
+    await within(this.connectionDone, STDOUT_DRAIN_MS);
+    const exit = await within(this.proc.exited, EXIT_GRACE_MS);
     const tail = this.proc.stderrText().trim();
     let message = "language server exited";
     if (exit !== null) {
