@@ -8,7 +8,7 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/client/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/client/tsconfig.json && tsc --noEmit -p packages/react/tsconfig.json",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "bun test",
