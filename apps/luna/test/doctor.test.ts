@@ -43,6 +43,7 @@ describe("luna doctor (PY test_doctor)", () => {
       "git",
       "server",
       "key",
+      "LSP",
     ]) {
       expect(names).toContain(n);
     }

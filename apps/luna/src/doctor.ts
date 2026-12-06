@@ -14,10 +14,10 @@ import {
   detectLanguage,
   findServer,
   findShell,
-  LSP_SERVERS,
   processAlive,
   type ShellLookup,
   ShellNotFound,
+  serverCandidates,
   userConfigDir,
   userStateDir,
 } from "@luna/core";
@@ -165,6 +165,8 @@ export function lspCheck(deps: DoctorDeps): Check {
   const cwd = deps.cwd ?? process.cwd();
   let language = "";
   try {
+    // `.luna.toml` читается без проверки доверия: это безвредно — значение только выбирает
+    // строку фиксированной таблицы серверов, ничего из проекта не запускается
     language = loadConfig({ env: deps.env, cwd }).language;
   } catch {
     // битый конфиг — язык по маркерам
@@ -182,8 +184,7 @@ export function lspCheck(deps: DoctorDeps): Check {
   if (argv !== null) {
     return { name: "LSP", ok: true, info: true, detail: `${language} → ${argv[0] ?? ""}` };
   }
-  const known = Object.hasOwn(LSP_SERVERS, language) ? LSP_SERVERS[language] : undefined;
-  const candidates = [...new Set((known ?? []).map((c) => c[0]))];
+  const candidates = [...new Set(serverCandidates(language).map((c) => c[0]))];
   const hint = candidates.length > 0 ? `; установите один из: ${candidates.join(", ")}` : "";
   return {
     name: "LSP",

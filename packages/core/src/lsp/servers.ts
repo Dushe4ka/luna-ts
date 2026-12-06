@@ -47,6 +47,14 @@ export const LSP_SERVERS: Readonly<Record<string, readonly (readonly string[])[]
 };
 
 /**
+ * Кандидаты для `language` (пусто для неизвестного). `[agent] language` задаёт пользователь:
+ * `constructor`, `__proto__` и т.п. не должны браться из прототипа таблицы.
+ */
+export function serverCandidates(language: string): readonly (readonly string[])[] {
+  return Object.hasOwn(LSP_SERVERS, language) ? (LSP_SERVERS[language] ?? []) : [];
+}
+
+/**
  * Первый кандидат для `language`, чья программа есть в `PATH` из `env`: argv с абсолютным
  * путём к программе, или `null`. На Windows поиск идёт по `PATH`×`PATHEXT` (имена переменных
  * без учёта регистра); `.cmd`-шимы потом запускает `spawnPiped`.
@@ -55,9 +63,7 @@ export function findServer(
   language: string,
   env: Record<string, string | undefined>,
 ): string[] | null {
-  // `[agent] language` задаёт пользователь: `constructor` и т.п. не должны браться из прототипа
-  const candidates = Object.hasOwn(LSP_SERVERS, language) ? LSP_SERVERS[language] : undefined;
-  for (const [program, ...args] of candidates ?? []) {
+  for (const [program, ...args] of serverCandidates(language)) {
     if (program === undefined) continue;
     const found = IS_WIN
       ? resolveWindowsCommand(program, env)

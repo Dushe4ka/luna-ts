@@ -15,6 +15,7 @@ import {
   languageIdFor,
   processAlive,
   runArgv,
+  serverCandidates,
   toAbsPath,
 } from "@luna/core";
 
@@ -282,6 +283,8 @@ describe("findServer / languageIdFor", () => {
     // `[agent] language` от пользователя: имена из прототипа объекта — не языки
     expect(findServer("constructor", { PATH: "" })).toBeNull();
     expect(findServer("__proto__", { PATH: "" })).toBeNull();
+    expect(serverCandidates("constructor")).toEqual([]);
+    expect(serverCandidates("go")).toEqual([["gopls"]]);
   });
 
   test("languageIdFor: по расширению, иначе язык проекта", () => {
