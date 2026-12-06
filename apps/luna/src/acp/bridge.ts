@@ -67,7 +67,7 @@ export function promptToInput(blocks: readonly ContentBlock[]): {
         parts.push(block.text);
         break;
       case "image":
-        images.push({ type: "image", media_type: block.mimeType || "image/png", data: block.data });
+        images.push({ type: "image", media_type: block.mimeType ?? "image/png", data: block.data });
         break;
       case "resource": {
         const resource = block.resource as { uri?: string; text?: string };

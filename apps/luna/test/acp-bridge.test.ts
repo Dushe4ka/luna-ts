@@ -1,5 +1,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import type { SessionNotification, SessionUpdate } from "@agentclientprotocol/sdk";
+import type {
+  ContentBlock,
+  RequestPermissionResponse,
+  SessionNotification,
+  SessionUpdate,
+} from "@agentclientprotocol/sdk";
 import { agent, client } from "@agentclientprotocol/sdk";
 import { type ApprovalRequest, emptyUsage, type TurnEvent } from "@luna/protocol";
 import {
@@ -222,6 +227,18 @@ describe("test_stop_reasons_and_prompt_input", () => {
     expect(images).toEqual([{ type: "image", media_type: "image/png", data: "AAA" }]);
   });
 
+  test("изображение без mimeType — image/png (как Python .get)", () => {
+    const blocks = [
+      { type: "image", data: "CCC" },
+      { type: "image", mimeType: "", data: "DDD" },
+    ] as unknown as ContentBlock[];
+    // Пустой mimeType сохраняется: Python `.get` подставляет умолчание только при отсутствии.
+    expect(promptToInput(blocks).images).toEqual([
+      { type: "image", media_type: "image/png", data: "CCC" },
+      { type: "image", media_type: "", data: "DDD" },
+    ]);
+  });
+
   test("ресурс-blob без текста", () => {
     const { text } = promptToInput([
       { type: "resource", resource: { uri: "file:///x.bin", blob: "AA==" } },
@@ -274,23 +291,43 @@ test("обновления проходят схему SDK", async () => {
       permission = ctx.params;
       return { outcome: { outcome: "selected", optionId: "allow_always" } };
     });
-  // SDK пишет отказ схемы в console.error — глушим и проверяем, что отказ был.
+  // SDK сообщает об отказе схемы через console.error: глушим и берём код ошибки.
   const { promise: rejected, resolve: onRejected } = Promise.withResolvers<unknown[]>();
   const errors = spyOn(console, "error").mockImplementation((...args) => onRejected(args));
-  const response = await agent().connectWith(clientApp, async (ctx) => {
-    for (const update of sent) await ctx.notify("session/update", { sessionId: "s1", update });
-    await ctx
-      .notify("session/update", { sessionId: "s1", update: broken as unknown as SessionUpdate })
-      .catch(() => undefined);
-    const { toolCall, options } = permissionFor(req);
-    return ctx.request("session/request_permission", { sessionId: "s1", toolCall, options });
-  });
-  expect((await rejected)[0]).toBe("Error handling notification");
-  errors.mockRestore();
+  let response: RequestPermissionResponse;
+  try {
+    response = await agent().connectWith(clientApp, async (ctx) => {
+      for (const update of sent) await ctx.notify("session/update", { sessionId: "s1", update });
+      await ctx
+        .notify("session/update", { sessionId: "s1", update: broken as unknown as SessionUpdate })
+        .catch(() => undefined);
+      const { toolCall, options } = permissionFor(req);
+      return ctx.request("session/request_permission", { sessionId: "s1", toolCall, options });
+    });
+    const timeout = Bun.sleep(2000).then(() => {
+      throw new Error("the SDK did not reject the broken update");
+    });
+    const logged = await Promise.race([rejected, timeout]);
+    expect(logged).toContainEqual(expect.objectContaining({ code: -32602 }));
+  } finally {
+    errors.mockRestore();
+  }
   expect(received.map((n) => n.update)).toEqual(sent);
   expect(permission).toMatchObject({ sessionId: "s1", toolCall: { toolCallId: "c2" } });
   expect(decisionFor(response.outcome, req)).toEqual({
     type: "approve",
     always: "execute:pytest *",
   });
+});
+
+test("имена из прототипа объекта не попадают в KINDS и STOPS", () => {
+  for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+    const [u] = updatesFor(
+      { event: "tool_started", call_id: "c", name, args: {}, args_preview: "" },
+      null,
+    );
+    expect(u).toMatchObject({ kind: "other" });
+    expect(permissionFor(request({ name })).toolCall.kind).toBe("other");
+    expect(stopReasonFor([turnDone(name)])).toBe("end_turn");
+  }
 });
