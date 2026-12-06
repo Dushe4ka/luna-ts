@@ -9,6 +9,7 @@ import { AgentManager, EventLog, type RunInfo } from "@luna/core";
 import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
+import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
@@ -76,6 +77,11 @@ export interface CreateAppOptions {
   turnDeps?: Partial<TurnDeps>;
   /** Буфер повтора событий хода (`AgentManager`); по умолчанию `EVENT_BUFFER`. */
   eventBuffer?: number;
+  /**
+   * Недельный анализ автопрофилей при старте (`luna serve` — `weeklyDistill`): идёт в фоне
+   * процесса, `shutdown` его отменяет. Нет — не запускается (тесты, встраивание).
+   */
+  weekly?: (signal: AbortSignal) => Promise<void>;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -102,11 +108,13 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     trustCheck: opts.trustCheck,
     onRunDone: null,
     followers: new Map(),
-    turnDeps: { ...defaultTurnDeps(), ...opts.turnDeps },
+    turnDeps: { ...defaultTurnDeps(opts.env), ...opts.turnDeps },
     finishing: new Set(),
     ownsLog: opts.log === undefined,
   };
   state.onRunDone = (info) => onDone(state, info);
+  // анализ никогда не мешает старту сервера: ошибки — предупреждение в фоне
+  if (opts.weekly) startBackground("weekly distill", opts.weekly);
 
   const app = new Hono();
   const expected = digest(`Bearer ${opts.token}`);
@@ -183,12 +191,19 @@ function onDone(state: ServerState, info: RunInfo): void {
   state.finishing.add(task);
 }
 
-/** Отменить все запуски, дождаться их обработчиков и закрыть все runtime'ы. */
+/**
+ * Отменить недельный и фоновые анализы автопрофилей и все запуски, дождаться их
+ * обработчиков, закрыть все runtime'ы и журналы.
+ */
 export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
+  await stopBackground();
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();
+  // фоновый анализ, который успел запустить последний запуск субагента
+  await stopBackground();
   state.trustCheck?.close?.();
   if (state.ownsLog) state.log.close();
+  closeJournals();
 }

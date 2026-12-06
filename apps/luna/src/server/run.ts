@@ -18,6 +18,8 @@ import {
   userStateDir,
   withFileLockAsync,
 } from "@luna/core";
+import { loadConfig } from "../config/config.ts";
+import { weeklyDistill } from "../extensions/autoprofiles.ts";
 import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
 import {
@@ -442,6 +444,22 @@ export interface ServeDeps {
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
 }
 
+/**
+ * Недельный анализ при старте сервера (Python `lifespan`). Настройки — только
+ * пользовательские: сервер не привязан к папке, а `.luna.toml` текущего каталога мог бы
+ * направить журнал сборок на чужой провайдер. Ошибка конфига — предупреждение, не падение.
+ */
+async function weeklyAtStart(env: ServeDeps["env"], gate: RateGate, signal: AbortSignal) {
+  let config: ReturnType<typeof loadConfig>;
+  try {
+    config = loadConfig({ env, cwd: userConfigDir(env) });
+  } catch (err) {
+    console.warn(`weekly distill skipped: ${message(err)}`);
+    return;
+  }
+  await weeklyDistill(config, env, gate, { signal });
+}
+
 const SERVE_USAGE = "usage: luna serve [--port PORT] [--token TOKEN]";
 
 function defaultListen(
@@ -509,12 +527,15 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     return 1;
   }
 
+  // один gate процесса на все сессии и на анализ автопрофилей: без бакета, общая пауза
+  // после 429
+  const gate = new RateGate(null);
   const app = createApp({
     token,
     env: deps.env,
-    // один gate процесса на все сессии: без бакета, общая пауза после 429
-    build: makeSessionBuild({ env: deps.env, gate: new RateGate(null) }),
+    build: makeSessionBuild({ env: deps.env, gate }),
     trustCheck: makeTrustCheck(deps.env),
+    weekly: (signal) => weeklyAtStart(deps.env, gate, signal),
   });
   let server: Listening;
   try {

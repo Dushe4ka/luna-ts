@@ -36,6 +36,7 @@ import {
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
 import { LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
@@ -72,7 +73,7 @@ export interface TurnDeps {
   beforeTurn: typeof beforeTurn;
   /**
    * Выдать накопленные уведомления Luna (Python `autoprofiles.deliver_notices`): каждое —
-   * через `emit`. Автопрофилей в TS пока нет — по умолчанию уведомлений нет.
+   * через `emit`. По умолчанию — очередь журнала сборок процесса (`openJournal(env)`).
    */
   deliverNotices: (emit: (level: NoticeLevel, text: string) => void) => void | Promise<void>;
   /** Интервал keep-alive комментариев SSE, мс. */
@@ -86,10 +87,12 @@ export interface TurnDeps {
   followerMaxChars: number;
 }
 
-export const defaultTurnDeps = (): TurnDeps => ({
+export const defaultTurnDeps = (env: Record<string, string | undefined>): TurnDeps => ({
   prepareTurn,
   beforeTurn,
-  deliverNotices: () => {},
+  deliverNotices: (emit) => {
+    deliverNotices(openJournal(env), emit);
+  },
   pingMs: PING_SECONDS * 1000,
   followerMaxEvents: FOLLOWER_MAX_EVENTS,
   followerMaxChars: FOLLOWER_MAX_CHARS,

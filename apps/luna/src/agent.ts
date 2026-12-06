@@ -53,6 +53,7 @@ import type { LunaConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
+import { AutoProfiles, makeOnRecorded, openJournal } from "./extensions/autoprofiles.ts";
 import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
 import { skillDirs } from "./extensions/skills.ts";
 import { SubagentCatalog } from "./extensions/subagents.ts";
@@ -153,7 +154,10 @@ export interface BuildAgentOptions {
    * свои `new BackgroundTasks(config.maxParallel)`, их отменяет `close()` бандла.
    */
   background?: BackgroundTasks;
-  /** Журнал сборок субагентов (задача 7); нет или `null` — запуски не пишутся. */
+  /**
+   * Журнал сборок субагентов; нет — общий журнал процесса (`openJournal(env)`, открывается
+   * при первом запуске субагента), `null` — запуски не пишутся и автопрофили не трогаются.
+   */
   journal?: AssemblyLog | null;
   /**
    * Только для тестов: инструменты, которые добавляются в конец набора агента (после MCP).
@@ -301,6 +305,9 @@ export async function buildAgent(
   const roles = rolesFromConfig(config, registry, env, wrap);
   // первая загрузка битого subagents.toml — ошибка конфига (fail closed, как Python)
   const subagents = new SubagentCatalog({ workdir, env, onWarn });
+  // журнал процесса берётся на каждую запись: `closeJournals()` не оставляет закрытый
+  const journal = (): AssemblyLog | null =>
+    opts.journal === undefined ? openJournal(env) : opts.journal;
   const runner = new SubagentRunner({
     specs: () => subagents.current(),
     maxParallel: config.maxParallel,
@@ -312,7 +319,17 @@ export async function buildAgent(
     },
     skillLoader: (name) => loadBody(name, dirs()),
     skillNames: () => discover(dirs()).map((skill) => skill.name),
-    journal: opts.journal ?? null,
+    journal,
+    // автоотключение плохих профилей и фоновый анализ раз в `EVERY` запусков (не чаще раза в
+    // час, один на процесс); провайдер роли `fast` уже идёт через rate gate процесса
+    onRecorded: (record, session) => {
+      const log = journal();
+      if (log === null) return;
+      makeOnRecorded(new AutoProfiles(log, { env }), {
+        fast: roles.get("fast", provider, model),
+        allowWrite: config.subagentsAllowWrite,
+      })(record, session);
+    },
     stateDir: userStateDir(env),
   });
   // субагенты — после инструментов расширений и до MCP (как Python)

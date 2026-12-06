@@ -46,6 +46,12 @@ import {
   type ProviderSpec,
   resolveApiKey,
 } from "./config/providers.ts";
+import {
+  closeJournals,
+  deliverNotices,
+  openJournal,
+  stopBackground,
+} from "./extensions/autoprofiles.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
@@ -704,12 +710,24 @@ async function runInProcess(
       }
       emit(event);
     }
+    // уведомления автопрофилей (сохранён / отключён профиль) — после хода, как Python
+    // `_print_notices`; сбой их выдачи ход не ломает
+    try {
+      deliverNotices(openJournal(deps.env), (level, text) =>
+        emit({ event: "notice", level, text }),
+      );
+    } catch {
+      // best effort
+    }
   } finally {
     dropHandlers();
     try {
       await bundle.close();
     } finally {
       log.close();
+      // фоновый анализ, начатый этим ходом, не переживает процесс (как `asyncio.run`)
+      await stopBackground();
+      closeJournals();
     }
   }
   if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));

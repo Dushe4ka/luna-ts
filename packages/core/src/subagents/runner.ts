@@ -56,7 +56,11 @@ export interface SubagentRunnerOptions {
   dynamic?: DynamicSettings;
   skillLoader?: (name: string) => string;
   skillNames?: () => Iterable<string>;
-  journal?: AssemblyLog | null;
+  /**
+   * Журнал сборок; функция — журнал открывается при первой записи (приложение: база не
+   * открывается, пока субагенты не запускались).
+   */
+  journal?: AssemblyLog | (() => AssemblyLog | null) | null;
   onRecorded?: (record: RunRecord, session: Session) => void;
   /** Каталог состояния для `SubagentRepo` (тесты). */
   stateDir?: string;
@@ -290,11 +294,14 @@ export class SubagentRunner {
 
   /** Записать запуск, который начался; журнал никогда не ломает запуск. */
   private journal(parent: Agent, session: Session, task: string, result: SubagentResult): void {
-    const { journal, onRecorded } = this.opts;
-    if (!journal || !result.sessionId || result.spec === null) return;
+    const { onRecorded } = this.opts;
+    if (!this.opts.journal || !result.sessionId || result.spec === null) return;
     const spec = result.spec;
     let record: RunRecord;
     try {
+      const journal =
+        typeof this.opts.journal === "function" ? this.opts.journal() : this.opts.journal;
+      if (journal === null) return;
       record = journal.record({
         workdir: session.workdir,
         parentSession: session.id,
