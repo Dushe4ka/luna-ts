@@ -824,67 +824,73 @@ describe("permission rules and --yes", () => {
     // 20 прежних сессий + текущая, её gc не трогает
     expect(left.length).toBe(21);
     expect(left).not.toContain(first);
-  });
+    // 22 запуска с журналом /undo: на Windows CI бывает больше 5 с по умолчанию
+  }, 60_000);
 
-  test.skipIf(!HAS_GIT)("in git mode a pruned session loses its shadow ref", async () => {
-    // git журнала (внутри main) и git теста не видят глобальный конфиг пользователя
-    writeFileSync(join(dir, "gitconfig"), "");
-    const isolated: Record<string, string> = {
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: join(dir, "gitconfig"),
-      GIT_AUTHOR_NAME: "t",
-      GIT_AUTHOR_EMAIL: "t@t",
-      GIT_COMMITTER_NAME: "t",
-      GIT_COMMITTER_EMAIL: "t@t",
-    };
-    const saved = Object.keys(isolated).map((k) => [k, process.env[k]] as const);
-    Object.assign(process.env, isolated);
-    try {
-      const git = async (...args: string[]) => {
-        const r = await runArgv(["git", ...args], {
-          cwd: toAbsPath(dir),
-          timeoutMs: 30_000,
-          env: process.env,
-        });
-        if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
-        return r.output;
+  test.skipIf(!HAS_GIT)(
+    "in git mode a pruned session loses its shadow ref",
+    async () => {
+      // git журнала (внутри main) и git теста не видят глобальный конфиг пользователя
+      writeFileSync(join(dir, "gitconfig"), "");
+      const isolated: Record<string, string> = {
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: join(dir, "gitconfig"),
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
       };
-      await git("init", "-q");
-      await git("add", "README.md");
-      await git("commit", "-qm", "init");
-      const state = undoStateDir(dir, join(stateHome, "luna"));
-      const undoDir = join(state, "sessions");
-      const refs = async () =>
-        (
-          await git(
-            `--git-dir=${join(state, "git")}`,
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/luna/undo/",
+      const saved = Object.keys(isolated).map((k) => [k, process.env[k]] as const);
+      Object.assign(process.env, isolated);
+      try {
+        const git = async (...args: string[]) => {
+          const r = await runArgv(["git", ...args], {
+            cwd: toAbsPath(dir),
+            timeoutMs: 30_000,
+            env: process.env,
+          });
+          if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.output}`);
+          return r.output;
+        };
+        await git("init", "-q");
+        await git("add", "README.md");
+        await git("commit", "-qm", "init");
+        const state = undoStateDir(dir, join(stateHome, "luna"));
+        const undoDir = join(state, "sessions");
+        const refs = async () =>
+          (
+            await git(
+              `--git-dir=${join(state, "git")}`,
+              "for-each-ref",
+              "--format=%(refname)",
+              "refs/luna/undo/",
+            )
           )
-        )
-          .split("\n")
-          .filter(Boolean);
-      deps.makeProvider = writeBoth;
-      expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
-      const old = readdirSync(undoDir)[0] as string;
-      expect(await refs()).toEqual([`refs/luna/undo/${old}`]);
-      // старше 7 дней — удаляется при следующем запуске
-      const weekAgo = Date.now() / 1000 - 8 * 86400;
-      utimesSync(join(undoDir, old, "journal.json"), weekAgo, weekAgo);
-      deps.makeProvider = writeBoth;
-      expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
-      const left = readdirSync(undoDir);
-      expect(left).toHaveLength(1);
-      expect(left).not.toContain(old);
-      expect(await refs()).toEqual([`refs/luna/undo/${left[0]}`]);
-    } finally {
-      for (const [k, v] of saved) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
+            .split("\n")
+            .filter(Boolean);
+        deps.makeProvider = writeBoth;
+        expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+        const old = readdirSync(undoDir)[0] as string;
+        expect(await refs()).toEqual([`refs/luna/undo/${old}`]);
+        // старше 7 дней — удаляется при следующем запуске
+        const weekAgo = Date.now() / 1000 - 8 * 86400;
+        utimesSync(join(undoDir, old, "journal.json"), weekAgo, weekAgo);
+        deps.makeProvider = writeBoth;
+        expect(await main(["run", "--json", "--yes", "x"], deps)).toBe(0);
+        const left = readdirSync(undoDir);
+        expect(left).toHaveLength(1);
+        expect(left).not.toContain(old);
+        expect(await refs()).toEqual([`refs/luna/undo/${left[0]}`]);
+      } finally {
+        for (const [k, v] of saved) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
       }
-    }
-  });
+      // git init/commit и два запуска с git-журналом: на Windows CI близко к 5 с по умолчанию
+    },
+    60_000,
+  );
 });
 
 describe("luna run through the server", () => {

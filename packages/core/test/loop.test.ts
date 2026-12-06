@@ -997,3 +997,104 @@ describe("PathLocks", () => {
     expect(order.indexOf("c+")).toBeLessThan(order.indexOf("a-"));
   });
 });
+
+describe("Agent hot tools and system prompt", () => {
+  const plain = (name: string, reply = name) =>
+    defineTool({
+      name,
+      description: `The ${name} tool.`,
+      params: z.object({}),
+      run: async () => ok(reply),
+    });
+  const toolNames = (fake: FakeProvider, step: number) =>
+    (fake.requests[step]?.tools ?? []).map((t) => t.name);
+
+  test("a tool added during a step is in the next request of the same turn and callable", async () => {
+    let a: Agent;
+    const adder = defineTool({
+      name: "adder",
+      description: "Adds the extra tool.",
+      params: z.object({}),
+      run: async () => {
+        a.addTools([plain("extra", "extra ran")]);
+        return ok("added");
+      },
+    });
+    const fake = new FakeProvider([
+      FakeProvider.call("adder", {}, "c1"),
+      FakeProvider.call("extra", {}, "c2"),
+      FakeProvider.text("done"),
+    ]);
+    a = agent(fake, { tools: [adder] });
+    await turn(a, "go");
+    expect(toolNames(fake, 0)).toEqual(["adder"]);
+    expect(toolNames(fake, 1)).toEqual(["adder", "extra"]);
+    expect(resultText("c2")).toEqual({ text: "extra ran", isError: false });
+    expect(a.toolNames).toEqual(["adder", "extra"]);
+  });
+
+  test("a removed tool leaves the next request; calling it is an unknown tool", async () => {
+    let a: Agent;
+    const dropper = defineTool({
+      name: "dropper",
+      description: "Removes the extra tool.",
+      params: z.object({}),
+      run: async () => {
+        a.removeTools(["extra", "never-existed"]);
+        return ok("removed");
+      },
+    });
+    const fake = new FakeProvider([
+      FakeProvider.call("dropper", {}, "c1"),
+      FakeProvider.call("extra", {}, "c2"),
+      FakeProvider.text("done"),
+    ]);
+    a = agent(fake, { tools: [dropper, plain("extra")] });
+    await turn(a, "go");
+    expect(toolNames(fake, 0)).toEqual(["dropper", "extra"]);
+    expect(toolNames(fake, 1)).toEqual(["dropper"]);
+    expect(resultText("c2")).toEqual({ text: "unknown tool: extra", isError: true });
+  });
+
+  test("addTools refuses a taken or repeated name and adds nothing", () => {
+    const a = agent(new FakeProvider([]), { tools: [plain("one")] });
+    expect(() => a.addTools([plain("two"), plain("one")])).toThrow(LunaError);
+    expect(() => a.addTools([plain("two"), plain("two")])).toThrow(
+      "a tool named 'two' already exists",
+    );
+    expect(a.toolNames).toEqual(["one"]);
+  });
+
+  test("invalidateSystem rebuilds the prompt for the next step only", async () => {
+    let version = 1;
+    let a: Agent;
+    const bump = defineTool({
+      name: "bump",
+      description: "Changes the prompt.",
+      params: z.object({}),
+      run: async () => {
+        version++;
+        a.invalidateSystem();
+        return ok("bumped");
+      },
+    });
+    const touch = defineTool({
+      name: "touch",
+      description: "Changes the prompt source without invalidating.",
+      params: z.object({}),
+      run: async () => {
+        version++;
+        return ok("touched");
+      },
+    });
+    const fake = new FakeProvider([
+      FakeProvider.call("touch", {}, "c0"),
+      FakeProvider.call("bump", {}, "c1"),
+      FakeProvider.text("done"),
+    ]);
+    a = agent(fake, { tools: [bump, touch], system: () => `v${version}` });
+    await turn(a, "go");
+    // без invalidateSystem промпт хода не меняется; после — пересобран перед шагом
+    expect(fake.requests.map((r) => r.system)).toEqual(["v1", "v1", "v3"]);
+  });
+});

@@ -166,6 +166,14 @@ export class SessionRuntime {
     return this.state.workdir;
   }
 
+  /**
+   * Текущий бандл без ожидания сборки (`null` — ещё не собран). Пересборка передаёт его
+   * `buildAgent` как `previous`: неизменённые MCP-серверы не перезапускаются.
+   */
+  get currentBundle(): AgentBundle | null {
+    return this.bundleValue;
+  }
+
   /** Бандл агента сессии; собирается при первом обращении. */
   bundle(): Promise<AgentBundle> {
     return this.bundleLock.run(async () => {
@@ -634,6 +642,8 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
+      // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
+      previous: runtime.currentBundle,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит

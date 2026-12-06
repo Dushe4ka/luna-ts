@@ -1,5 +1,5 @@
 /**
- * Разбор аргументов подкоманд `luna config|sessions|skills` с текстами ошибок Python
+ * Разбор аргументов подкоманд `luna config|sessions|skills|mcp` с текстами ошибок Python
  * `argparse` (usage, `error: …`, код выхода 2). Поддержано то, что нужно этим подкомандам:
  * одна подкоманда, позиционные (обязательные и `?`), опции-флаги и опции со значением
  * (`--x v`, `--x=v`, уникальный префикс), `--`, `-h`/`--help`.
@@ -241,4 +241,13 @@ export function usageExit(
     return 2;
   }
   return null;
+}
+
+/**
+ * Python `_split_ddash`: аргументы до первого `--` (их разбирает `parseGroup`) и после него
+ * (команда MCP-сервера для `luna mcp add NAME -- cmd args…`, как есть).
+ */
+export function splitDdash(argv: readonly string[]): [string[], string[]] {
+  const i = argv.indexOf("--");
+  return i === -1 ? [[...argv], []] : [argv.slice(0, i), argv.slice(i + 1)];
 }

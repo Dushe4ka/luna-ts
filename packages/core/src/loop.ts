@@ -17,7 +17,7 @@ import {
   userMessage,
 } from "@luna/protocol";
 import type { CompactionHost, Compactor } from "./compaction.ts";
-import { ProviderError, ToolError } from "./errors.ts";
+import { LunaError, ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
 import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
 import type { PricingCache } from "./models/pricing-cache.ts";
@@ -71,7 +71,8 @@ export interface AgentOptions {
   model: string;
   /**
    * Системный промпт; функция вызывается один раз за ход (Python `system(session)` — на
-   * каждый запрос) и для отдельных запросов вне хода.
+   * каждый запрос), после {@link Agent.invalidateSystem} — ещё раз перед следующим шагом, и
+   * для отдельных запросов вне хода.
    */
   system: string | ((session: Session) => string);
   tools: Tool[];
@@ -225,7 +226,9 @@ const journalWarning = (what: string, err: unknown): TurnEvent =>
   warn(`undo journal: ${what} failed (${errorText(err)}); /undo may not cover this turn`);
 
 export class Agent implements CompactionHost {
-  private readonly tools: ReadonlyMap<string, Tool>;
+  private readonly tools: Map<string, Tool>;
+  /** Растёт с каждым {@link invalidateSystem}: ход пересобирает промпт, увидев новое значение. */
+  private systemGeneration = 0;
   private readonly locks = new PathLocks();
   private readonly maxSteps: number;
   private readonly toolOutputBudget: number;
@@ -272,6 +275,38 @@ export class Agent implements CompactionHost {
   /** Компактор истории (`/compact`); нет — ручная компакция недоступна. */
   get compactor(): Compactor | undefined {
     return this.opts.compactor;
+  }
+
+  /**
+   * Добавить инструменты (горячее подключение MCP). Видны со следующего запроса к модели,
+   * в том числе внутри текущего хода; уже отправленный запрос и его вызовы не затрагиваются.
+   * Имя занято (или повторяется в `tools`) — `LunaError`, не добавляется ничего.
+   */
+  addTools(tools: readonly Tool[]): void {
+    const seen = new Set<string>();
+    for (const tool of tools) {
+      if (this.tools.has(tool.name) || seen.has(tool.name)) {
+        throw new LunaError(`a tool named ${pyRepr(tool.name)} already exists`);
+      }
+      seen.add(tool.name);
+    }
+    for (const tool of tools) this.tools.set(tool.name, tool);
+  }
+
+  /**
+   * Убрать инструменты по именам (неизвестные пропускаются). Со следующего шага их нет в
+   * запросе; вызов убранного инструмента — обычная ошибка `unknown tool`.
+   */
+  removeTools(names: readonly string[]): void {
+    for (const name of names) this.tools.delete(name);
+  }
+
+  /**
+   * Следующий шаг каждого идущего хода (и следующий ход) пересоберёт системный промпт:
+   * новый скил или заметка памяти видны модели сразу, а не со следующего хода.
+   */
+  invalidateSystem(): void {
+    this.systemGeneration++;
   }
 
   /** Системный промпт для запроса в сессии `session` (Python `Agent.system_prompt`). */
@@ -438,8 +473,10 @@ export class Agent implements CompactionHost {
     }
     session.append("user", { message: user });
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
-    // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения
-    const system = this.systemPrompt(session);
+    // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;
+    // `invalidateSystem` посреди хода — пересборка перед следующим шагом
+    let system = this.systemPrompt(session);
+    let systemGeneration = this.systemGeneration;
 
     let total = emptyUsage();
     let steps = 0;
@@ -452,6 +489,10 @@ export class Agent implements CompactionHost {
       // сообщения, поставленные в очередь во время шага, приходят на его границе
       for (const queued of session.drainQueue()) {
         session.append("user", { message: userMessage(queued) });
+      }
+      if (systemGeneration !== this.systemGeneration) {
+        systemGeneration = this.systemGeneration;
+        system = this.systemPrompt(session);
       }
       // контекст шага собирается один раз: его оценивает компакция и он же уходит модели
       let request = this.request(session, { model, signal, system });

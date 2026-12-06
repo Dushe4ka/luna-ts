@@ -54,18 +54,18 @@ test("the guard regex catches known bypasses and ignores ordinary code", () => {
   for (const code of ordinary) expect(FORBIDDEN.test(code)).toBe(false);
 });
 
-// Отсоединённый процесс переживает Luna: он разрешён только как фоновый сервер, и только
-// через `spawnDetached` (process.ts), который упоминает лишь `server/run.ts`.
-const DETACHED_CALLER = "apps/luna/src/server/run.ts";
+// Отсоединённый процесс переживает Luna: он разрешён только как фоновый сервер и браузер для
+// входа OAuth, и только через `spawnDetached` (process.ts).
+const DETACHED_CALLERS = ["apps/luna/src/server/run.ts", "packages/core/src/mcp/oauth.ts"];
 
-test("detached processes are started only by spawnDetached, only from server/run.ts", () => {
+test("detached processes are started only by spawnDetached, only from known callers", () => {
   const callers: string[] = [];
   for (const file of new Bun.Glob("{packages,apps}/*/src/**/*.{ts,tsx}").scanSync({ cwd: repo })) {
     const rel = file.replaceAll("\\", "/");
     if (rel === ALLOWED) continue;
     if (/\bspawnDetached\b/.test(readFileSync(join(repo, file), "utf8"))) callers.push(rel);
   }
-  expect(callers).toEqual([DETACHED_CALLER]);
+  expect(callers.sort()).toEqual(DETACHED_CALLERS);
 
   // внутри process.ts `detached: true` и `.unref()` — только в теле `spawnDetached`
   const source = readFileSync(join(repo, ALLOWED), "utf8");

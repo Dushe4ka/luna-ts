@@ -412,12 +412,24 @@ describe("fixes (PY tests/test_server_fixes.py)", () => {
     const app = makeApp(env, {});
     served = serve(app);
     const { RuntimeRegistry } = await import("../src/server/runtime.ts");
-    const reg = new RuntimeRegistry(async () => ({ agent: null as never, close: async () => {} }), {
-      log: app.state.log,
-      manager: app.state.manager,
-      env,
-      capacity: 1,
-    });
+    const reg = new RuntimeRegistry(
+      async () =>
+        ({
+          agent: null as never,
+          live: {
+            mcpAdded: async () => ({ tools: [], skipped: [] }),
+            mcpRemoved: async () => {},
+            skillsChanged: () => {},
+          },
+          close: async () => {},
+        }) as never,
+      {
+        log: app.state.log,
+        manager: app.state.manager,
+        env,
+        capacity: 1,
+      },
+    );
     try {
       const first = await reg.get("t1", project);
       reg.finishing.add("t1");

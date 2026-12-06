@@ -1,6 +1,8 @@
 /**
  * Сборка агента Luna на `luna-core` из разрешённого `LunaConfig`. Перенос
- * `PY/luna/core/agent.py` `build_agent` без MCP, субагентов, LSP и `task_*` (фаза 6).
+ * `PY/luna/core/agent.py` `build_agent` (MCP — здесь; субагенты, LSP и `task_*` — фазы
+ * 6b/6c). Отличие от Python (решение пользователя 2026-12-06): MCP-серверы и скилы,
+ * добавленные во время хода, подключаются сразу ({@link LiveExtensions}), без `/reload`.
  */
 import { join } from "node:path";
 import {
@@ -13,13 +15,18 @@ import {
   DEFAULT_APPROVAL,
   DockerSandbox,
   discover,
+  expandEnv,
   gated,
   Hooks,
   LocalSandbox,
   loadCommandHooks,
   loadPricingCache,
+  McpManager,
+  type McpManagerOptions,
+  type McpServerSpec,
   Policy,
   type Provider,
+  pyRepr,
   type RateGate,
   Rules,
   RulesFileError,
@@ -28,6 +35,7 @@ import {
   type SkillDir,
   saveSkillTool,
   skillTool,
+  specRedactions,
   type Tool,
   userConfigDir,
   Workspace,
@@ -36,22 +44,67 @@ import type { LunaConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
+import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
+import { skillDirs } from "./extensions/skills.ts";
+import { makeExtensionTools } from "./extensions/tools.ts";
 import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
 
 type Env = Record<string, string | undefined>;
 
+export { skillDirs };
+
+/** Мутирующие инструменты расширений, которые идут через подтверждение (Python `EXTENSION_APPROVALS`). */
+export const EXTENSION_APPROVALS: ReadonlySet<string> = new Set([
+  "manage_mcp",
+  "manage_skills",
+  "remember",
+  "save_skill",
+]);
+
 /**
- * Мутирующие инструменты расширений, которые идут через подтверждение (Python
- * `EXTENSION_APPROVALS` без `manage_mcp` / `manage_skills` — они появятся в фазе 6).
+ * Горячее подключение расширений во время хода: изменения видны модели со следующего
+ * запроса того же хода (инструменты задачи `manage_mcp` / `manage_skills`).
  */
-export const EXTENSION_APPROVALS: ReadonlySet<string> = new Set(["remember", "save_skill"]);
+export interface LiveExtensions {
+  /**
+   * Подключить MCP-сервер (`spec` — как в `mcp.json`, `${VAR}` разворачивается здесь) и
+   * добавить его инструменты агенту; уже подключённое имя переподключается. `skipped` —
+   * инструменты сервера, чьё имя уже занято (их нет у агента). Сбой — `error` с причиной
+   * (секреты отредактированы).
+   */
+  mcpAdded(
+    name: string,
+    spec: McpServerSpec,
+  ): Promise<{ tools: string[]; skipped: string[] } | { error: string }>;
+  /**
+   * Отключить MCP-сервер и убрать его инструменты у агента. Бандл уже закрыт — `error`
+   * (как и у `mcpAdded`).
+   */
+  mcpRemoved(name: string): Promise<{ error: string } | undefined>;
+  /** Скилы изменились: системный промпт пересобирается перед следующим шагом. */
+  skillsChanged(): void;
+}
 
 /** Агент и ресурсы, которые закрываются вместе с ним. */
 export interface AgentBundle {
   agent: Agent;
-  /** Закрыть песочницу (контейнер Docker). */
+  /** MCP-менеджер бандла (нет серверов и ничего не подключали на ходу — нет). */
+  readonly mcp?: McpManager | undefined;
+  live: LiveExtensions;
+  /**
+   * Закрыть MCP-серверы и песочницу (контейнер Docker); ошибка первого не мешает закрыть
+   * второе и бросается после.
+   */
   close(): Promise<void>;
 }
+
+/** Владение MCP-менеджером бандла: при пересборке передаётся новому бандлу. */
+interface McpSlot {
+  manager: McpManager | undefined;
+  /** Бандл закрыт: горячее подключение больше не создаёт менеджер. */
+  closed: boolean;
+}
+const MCP_SLOTS = new WeakMap<AgentBundle, McpSlot>();
 
 export interface BuildAgentOptions {
   /**
@@ -71,23 +124,87 @@ export interface BuildAgentOptions {
    * через него. Приложение создаёт один на процесс и передаёт каждому `buildAgent`.
    */
   gate?: RateGate;
+  /**
+   * Бандл, который заменяется (пересборка: `/reload`, авто-reload). Если набор MCP-серверов
+   * и их описания не изменились, новый бандл забирает его работающий MCP-менеджер (старый
+   * бандл его больше не закрывает) вместо перезапуска серверов.
+   */
+  previous?: AgentBundle | null | undefined;
+  /** Создание MCP-менеджера (тесты, `--no-server`: закрыть его по сигналу во время сборки); по умолчанию — `new McpManager`. */
+  mcpManager?: (servers: Record<string, McpServerSpec>, options: McpManagerOptions) => McpManager;
 }
 
-/** Каталоги скилов: пользовательский, затем проектный (проектный перекрывает). */
-export function skillDirs(workdir: string, env: Env = process.env): SkillDir[] {
-  const configDir = userConfigDir(env);
-  return [
-    { scope: "user", dir: join(configDir, "skills"), root: configDir },
-    { scope: "project", dir: join(workdir, ".luna", "skills"), root: workdir },
-  ];
+/** JSON с ключами по порядку: равенство описаний серверов без учёта порядка ключей. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    typeof v === "object" && v !== null && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : v,
+  );
+}
+
+/**
+ * Менеджер `previous`, если его можно переиспользовать: не закрыт, все серверы подключены
+ * (упавший перезапускается пересборкой) и описания серверов те же, что в `servers`.
+ */
+function reusableManager(
+  previous: AgentBundle | null | undefined,
+  servers: Record<string, McpServerSpec>,
+): McpManager | undefined {
+  const manager = previous ? MCP_SLOTS.get(previous)?.manager : undefined;
+  if (manager === undefined || manager.isClosed) return undefined;
+  if (Object.values(manager.status()).some((status) => status !== "connected")) return undefined;
+  return canonical(manager.specs()) === canonical(servers) ? manager : undefined;
+}
+
+/** Обёртка инструмента: после успешного вызова — `after()` (память, скил → промпт). */
+function onSuccess(tool: Tool, after: () => void): Tool {
+  return {
+    name: tool.name,
+    description: tool.description,
+    mutating: tool.mutating,
+    spec: tool.spec,
+    describe: (args) => tool.describe(args),
+    async invoke(ctx, args) {
+      const out = await tool.invoke(ctx, args);
+      if (!out.isError) after();
+      return out;
+    },
+  };
+}
+
+/**
+ * Python `_merge_tools`: добавить `extra`, пропуская (с предупреждением) занятые имена;
+ * имена пропущенных — в `skipped`.
+ */
+function mergeTools(
+  taken: Iterable<string>,
+  extra: readonly Tool[],
+  onWarn: (text: string) => void,
+  skipped: string[] = [],
+): Tool[] {
+  const names = new Set(taken);
+  const out: Tool[] = [];
+  for (const tool of extra) {
+    if (names.has(tool.name)) {
+      onWarn(`MCP tool ${pyRepr(tool.name)} skipped: a tool with that name already exists`);
+      skipped.push(tool.name);
+      continue;
+    }
+    names.add(tool.name);
+    out.push(tool);
+  }
+  return out;
 }
 
 /** Папки, о чьём `[agent] extra` уже предупредили в этом процессе. */
 const WARNED_EXTRA = new Set<string>();
 
 /**
- * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`)
- * могут запускать код, поэтому агента собирают только для доверенной папки.
+ * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`,
+ * `.luna/mcp.json`) могут запускать код, поэтому агента собирают только для доверенной папки.
  */
 export async function buildAgent(
   config: LunaConfig,
@@ -127,14 +244,29 @@ export async function buildAgent(
     },
   });
   const dirs = () => skillDirs(workdir, env);
+  // агент появляется ниже; инструменты и горячее подключение обращаются к нему при вызове
+  let built: Agent | undefined;
+  let live: LiveExtensions | undefined;
+  const invalidate = () => built?.invalidateSystem();
+  // инструменты расширений создаются до агента, горячее подключение — после
+  const lateLive: LiveExtensions = {
+    mcpAdded: (name, spec) => (live as LiveExtensions).mcpAdded(name, spec),
+    mcpRemoved: (name) => (live as LiveExtensions).mcpRemoved(name),
+    skillsChanged: () => live?.skillsChanged(),
+  };
+  // новая заметка памяти или скил — в системном промпте со следующего шага
   const tools: Tool[] = [
     ...builtinTools(),
-    remember,
+    onSuccess(remember, invalidate),
     skillTool(dirs),
-    saveSkillTool((project) => {
-      const { dir, root } = dirs()[project ? 1 : 0] as SkillDir;
-      return { dir, root };
-    }),
+    onSuccess(
+      saveSkillTool((project) => {
+        const { dir, root } = dirs()[project ? 1 : 0] as SkillDir;
+        return { dir, root };
+      }),
+      invalidate,
+    ),
+    ...makeExtensionTools(lateLive, { env }),
   ];
   const { gate } = opts;
   const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
@@ -148,18 +280,48 @@ export async function buildAgent(
     model = config.model || "fake-model";
   }
   provider = wrap(provider);
+  const servers = loadMcp(workdir, env);
+  const mcpOptions: McpManagerOptions = {
+    onWarn,
+    redactions: mcpRedactions(workdir, env),
+    cwd: workdir,
+    env,
+  };
+  const makeManager = (specs: Record<string, McpServerSpec>) =>
+    opts.mcpManager ? opts.mcpManager(specs, mcpOptions) : new McpManager(specs, mcpOptions);
+  const reused = reusableManager(opts.previous, servers);
+  const slot: McpSlot = { manager: undefined, closed: false };
+  /** MCP-инструменты, добавленные агенту (не пропущенные из-за занятого имени). */
+  const mcpTools = new Set<Tool>();
   const hooks = new Hooks();
-  if (opts.hooks !== undefined) hooks.extend(opts.hooks);
-  hooks.extend(loadCommandHooks(config.hooks, workdir, { envPassthrough: config.executePassEnv }));
-  const sandbox: Sandbox =
-    config.sandbox === "docker"
-      ? new DockerSandbox(workdir, {
-          image: config.sandboxImage,
-          network: config.sandboxNetwork,
-          envPassthrough: config.executePassEnv,
-        })
-      : new LocalSandbox({ envPassthrough: config.executePassEnv });
+  let sandbox: Sandbox | undefined;
   try {
+    if (reused !== undefined) {
+      slot.manager = reused;
+    } else if (Object.keys(servers).length > 0) {
+      slot.manager = makeManager(servers);
+      await slot.manager.start();
+    }
+    for (const tool of mergeTools(
+      tools.map((t) => t.name),
+      slot.manager?.tools ?? [],
+      onWarn,
+    )) {
+      tools.push(tool);
+      mcpTools.add(tool);
+    }
+    if (opts.hooks !== undefined) hooks.extend(opts.hooks);
+    hooks.extend(
+      loadCommandHooks(config.hooks, workdir, { envPassthrough: config.executePassEnv }),
+    );
+    sandbox =
+      config.sandbox === "docker"
+        ? new DockerSandbox(workdir, {
+            image: config.sandboxImage,
+            network: config.sandboxNetwork,
+            envPassthrough: config.executePassEnv,
+          })
+        : new LocalSandbox({ envPassthrough: config.executePassEnv });
     const summarize = roles.get("summarize", provider, model);
     const pricing = Object.keys(config.pricing).length ? config.pricing : undefined;
     const agent = new Agent({
@@ -182,10 +344,102 @@ export async function buildAgent(
       roles,
       ...(opts.approver ? { approver: opts.approver } : {}),
     });
-    return { agent, close: () => agent.sandbox.close() };
+    built = agent;
+    const hot = liveExtensions({
+      agent,
+      slot,
+      mcpTools,
+      makeManager,
+      onWarn,
+      env,
+    });
+    live = hot;
+    const bundle: AgentBundle = {
+      agent,
+      get mcp() {
+        return slot.manager;
+      },
+      live: hot,
+      close: () => closeBundle(slot, agent.sandbox),
+    };
+    MCP_SLOTS.set(bundle, slot);
+    if (reused !== undefined && opts.previous) {
+      // передача владения: старый бандл больше не закрывает этот менеджер
+      const old = MCP_SLOTS.get(opts.previous);
+      if (old !== undefined) old.manager = undefined;
+    }
+    return bundle;
   } catch (err) {
-    // сбой после создания песочницы не должен оставить контейнер
-    await sandbox.close();
+    // сбой после старта MCP или создания песочницы не должен оставить процессы и контейнер;
+    // чужой (переиспользуемый) менеджер остаётся старому бандлу
+    if (slot.manager !== undefined && slot.manager !== reused) {
+      await slot.manager.close().catch(() => {});
+    }
+    await sandbox?.close().catch(() => {});
     throw err;
   }
+}
+
+/** MCP, затем песочница; первая ошибка бросается после попытки закрыть оба. */
+async function closeBundle(slot: McpSlot, sandbox: Sandbox): Promise<void> {
+  const manager = slot.manager;
+  slot.manager = undefined;
+  slot.closed = true;
+  const errors: unknown[] = [];
+  if (manager !== undefined) await manager.close().catch((err: unknown) => errors.push(err));
+  await sandbox.close().catch((err: unknown) => errors.push(err));
+  if (errors.length > 0) throw errors[0];
+}
+
+interface LiveDeps {
+  agent: Agent;
+  slot: McpSlot;
+  mcpTools: Set<Tool>;
+  makeManager: (servers: Record<string, McpServerSpec>) => McpManager;
+  onWarn: (text: string) => void;
+  env: Env;
+}
+
+const CLOSED = "the agent is closed";
+
+/** {@link LiveExtensions} поверх агента и MCP-слота бандла (менеджер создаётся лениво). */
+function liveExtensions(deps: LiveDeps): LiveExtensions {
+  const { agent, slot, mcpTools, onWarn, env } = deps;
+  /** Убрать у агента инструменты сервера `name`, добавленные им самим. */
+  const detach = async (manager: McpManager, name: string) => {
+    const owned = manager.toolsOf(name).filter((tool) => mcpTools.has(tool));
+    await manager.disconnect(name);
+    for (const tool of owned) mcpTools.delete(tool);
+    agent.removeTools(owned.map((tool) => tool.name));
+  };
+  return {
+    async mcpAdded(name, spec) {
+      if (slot.closed) return { error: CLOSED };
+      if (slot.manager === undefined) slot.manager = deps.makeManager({});
+      const manager = slot.manager;
+      if (Object.hasOwn(manager.specs(), name)) await detach(manager, name);
+      manager.addRedactions(specRedactions(spec, env));
+      const tools = await manager.connect(name, expandEnv(spec, env) as McpServerSpec);
+      const status = manager.status()[name];
+      if (status === undefined) return { error: "the MCP manager is closed" };
+      if (status !== "connected") return { error: status.replace(/^failed: /, "") };
+      const skipped: string[] = [];
+      const usable = mergeTools(agent.toolNames, tools, onWarn, skipped);
+      try {
+        agent.addTools(usable);
+      } catch (err) {
+        await manager.disconnect(name);
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+      for (const tool of usable) mcpTools.add(tool);
+      return { tools: usable.map((tool) => tool.name), skipped };
+    },
+    async mcpRemoved(name) {
+      if (slot.closed) return { error: CLOSED };
+      if (slot.manager !== undefined) await detach(slot.manager, name);
+    },
+    skillsChanged() {
+      agent.invalidateSystem();
+    },
+  };
 }

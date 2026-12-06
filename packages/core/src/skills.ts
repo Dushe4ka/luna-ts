@@ -590,7 +590,7 @@ export function saveSkillTool(destFn: (project: boolean) => SkillDest): Tool {
           throw err;
         }
         return ok(
-          `saved skill at ${path.split(sep).join("/")}; it is listed from the next session (or /reload)`,
+          `saved skill at ${path.split(sep).join("/")}; it is available right away`,
           `saved skill ${argStr(args, "name", null)}`,
         );
       } catch (err) {

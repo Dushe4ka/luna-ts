@@ -46,6 +46,11 @@ afterEach(async () => {
 
 class FakeBundle {
   closed = false;
+  readonly live = {
+    mcpAdded: async () => ({ tools: [], skipped: [] }),
+    mcpRemoved: async () => {},
+    skillsChanged: () => {},
+  };
   async close(): Promise<void> {
     this.closed = true;
   }

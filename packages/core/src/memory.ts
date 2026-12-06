@@ -73,9 +73,6 @@ export const remember = defineTool({
   describe: (a) => argsPreview(a, 80),
   async run(args, ctx) {
     const rel = writeNote(ctx.workspace, args.kind, args.topic, args.note);
-    return ok(
-      `noted in ${rel}; it is loaded into context from the next session (or /reload)`,
-      `noted ${args.kind}`,
-    );
+    return ok(`noted in ${rel}; it is loaded into context right away`, `noted ${args.kind}`);
   },
 });
