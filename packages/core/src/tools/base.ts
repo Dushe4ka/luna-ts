@@ -1,9 +1,11 @@
 import type { ResultPart, TurnEvent } from "@luna/protocol";
 import { z } from "zod";
 import { ToolError } from "../errors.ts";
+import type { Agent } from "../loop.ts";
 import type { RelPath } from "../platform/paths.ts";
 import { splitWords } from "../policy/pystr.ts";
 import type { Sandbox } from "../sandbox.ts";
+import type { Session } from "../session.ts";
 import { untilAborted } from "../util/abort.ts";
 import type { Workspace } from "../workspace.ts";
 import type { Todo } from "./todos.ts";
@@ -47,6 +49,12 @@ export interface ToolContext {
   sandbox: Sandbox;
   /** Событие в поток текущего хода (например, обновление списка задач). */
   emit: (event: TurnEvent) => void;
+  /** Агент, чей ход вызвал инструмент (`Agent.runTools` заполняет всегда; нужен `task`). */
+  agent?: Agent;
+  /** Сессия хода (сам объект, а не только id: подтверждения детей, фоновые задачи). */
+  session?: Session;
+  /** Id текущего хода. */
+  turnId?: string;
 }
 
 export interface ToolSpec {

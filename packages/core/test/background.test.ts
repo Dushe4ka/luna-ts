@@ -203,6 +203,43 @@ describe("BackgroundTasks", () => {
     expect(tasks.cancel(handle)).toBe(false); // уже не идёт
   });
 
+  test("settled(owner) waits for the owner's work, cleanup after cancel included", async () => {
+    const session = newSession();
+    const tasks = new BackgroundTasks(1);
+    const owner = {};
+    const stranger = {};
+    await tasks.settled(owner); // нет задач — сразу
+    let cleaned = false;
+    const cleanup = Promise.withResolvers<void>();
+    // работа соблюдает отмену, но ещё доводит уборку после неё
+    const work = async (signal: AbortSignal) => {
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      await cleanup.promise;
+      cleaned = true;
+    };
+    const first = tasks.start("first", work, { session, owner });
+    const queued = tasks.start("queued", async () => "ok", { session, owner });
+    tasks.start("foreign", async () => "ok", { session, owner: stranger });
+    let settled = false;
+    const waiting = tasks.settled(owner).then(() => {
+      settled = true;
+    });
+    await sleep(20);
+    expect(settled).toBe(false);
+    expect(tasks.cancel(first)).toBe(true);
+    expect((await tasks.wait(first)).status).toBe("cancelled");
+    await tasks.wait(queued);
+    await sleep(20);
+    expect(settled).toBe(false); // итог доставлен, но уборка ещё идёт
+    cleanup.resolve();
+    await waiting;
+    expect(cleaned).toBe(true);
+    await tasks.settled(stranger);
+    await tasks.settled(owner);
+  });
+
   test("at most 200 finished tasks are retained", async () => {
     const session = newSession();
     const tasks = new BackgroundTasks();

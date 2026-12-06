@@ -16,6 +16,7 @@ import {
   type Usage,
   userMessage,
 } from "@luna/protocol";
+import type { BackgroundTasks } from "./background.ts";
 import type { CompactionHost, Compactor } from "./compaction.ts";
 import { LunaError, ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
@@ -106,6 +107,12 @@ export interface AgentOptions {
   priceCache?: PricingCache | null | undefined;
   /** Сводка старой истории перед вызовом модели, когда контекст заполняется. */
   compactor?: Compactor | undefined;
+  /** Фоновые задачи хоста (`task(background=true)`, `task_status`, `task_cancel`). */
+  background?: BackgroundTasks | undefined;
+  /** Блокировки путей; субагент делит их с родителем. По умолчанию — свои. */
+  locks?: PathLocks | undefined;
+  /** Имя агента (субагент — имя профиля). */
+  name?: string | undefined;
 }
 
 export interface TurnInput {
@@ -229,7 +236,7 @@ export class Agent implements CompactionHost {
   private readonly tools: Map<string, Tool>;
   /** Растёт с каждым {@link invalidateSystem}: ход пересобирает промпт, увидев новое значение. */
   private systemGeneration = 0;
-  private readonly locks = new PathLocks();
+  private readonly pathLocks: PathLocks;
   private readonly maxSteps: number;
   private readonly toolOutputBudget: number;
   readonly sandbox: Sandbox;
@@ -241,6 +248,7 @@ export class Agent implements CompactionHost {
     this.toolOutputBudget = opts.toolOutputBudget ?? DEFAULT_TOOL_OUTPUT_BUDGET;
     this.sandbox = opts.sandbox ?? new LocalSandbox();
     this.hooks = opts.hooks ?? new Hooks();
+    this.pathLocks = opts.locks ?? new PathLocks();
   }
 
   get provider(): Provider {
@@ -253,6 +261,41 @@ export class Agent implements CompactionHost {
 
   get modelOverrides(): CatalogEntries | undefined {
     return this.opts.modelOverrides;
+  }
+
+  /** Инструмент по имени или `undefined`. */
+  tool(name: string): Tool | undefined {
+    return this.tools.get(name);
+  }
+
+  /** Инструменты агента по именам (живое представление: горячие MCP видны сразу). */
+  get toolMap(): ReadonlyMap<string, Tool> {
+    return this.tools;
+  }
+
+  /** Кто отвечает на `ask` без клиента (`luna run --no-server`); нет — `session.decide`. */
+  get approver(): Approver | undefined {
+    return this.opts.approver;
+  }
+
+  /** Бюджет сессии в USD. */
+  get maxCost(): number | undefined {
+    return this.opts.maxCost;
+  }
+
+  /** Фоновые задачи хоста; нет — `task(background=true)` недоступен. */
+  get background(): BackgroundTasks | undefined {
+    return this.opts.background;
+  }
+
+  /** Блокировки путей (общие с субагентами). */
+  get locks(): PathLocks {
+    return this.pathLocks;
+  }
+
+  /** Имя агента (у субагента — имя профиля). */
+  get name(): string | undefined {
+    return this.opts.name;
   }
 
   /** Имена инструментов агента по порядку. */
@@ -687,7 +730,7 @@ export class Agent implements CompactionHost {
     const state = this.stateFor(session);
     const channel = new Channel<TurnEvent>();
     const tasks = approved.map(({ call, tool, args }) =>
-      this.locks.hold(this.lockKeys(tool, args), async () => {
+      this.pathLocks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
         channel.push({
           event: "tool_started",
@@ -712,6 +755,9 @@ export class Agent implements CompactionHost {
                 state,
                 sandbox: this.sandbox,
                 emit: push,
+                agent: this,
+                session,
+                turnId,
               },
               args,
             );

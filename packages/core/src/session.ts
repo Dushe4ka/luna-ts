@@ -34,6 +34,8 @@ export interface SessionOpenOptions {
 export interface SessionCreateOptions extends SessionOpenOptions {
   title?: string;
   meta?: Record<string, unknown>;
+  /** Родительская сессия (субагент, фоновая задача). */
+  parentId?: string;
 }
 
 interface PendingDecision {
@@ -85,6 +87,7 @@ export class Session {
     const id = log.create(workdir, {
       ...(opts.title !== undefined ? { title: opts.title } : {}),
       ...(opts.meta !== undefined ? { meta: opts.meta } : {}),
+      ...(opts.parentId !== undefined ? { parentId: opts.parentId } : {}),
     });
     return new Session(log, id, workdir, opts.undo ?? null);
   }

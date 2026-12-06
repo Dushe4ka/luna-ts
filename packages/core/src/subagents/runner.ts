@@ -1,0 +1,769 @@
+/**
+ * Запуск субагентов для инструмента `task` (порт `luna_core.subagents.SubagentRunner`).
+ *
+ * Отличия от Python (Решения задачи 5 фазы 6b):
+ * - изоляция: `useWorktree = mode === "worktree" || writes` — пишущий субагент всегда идёт в
+ *   worktree (в том числе при `isolation = "none"`, с заметкой); проверки «нужен git» и
+ *   «корень = верх репозитория» не нужны: worktree живёт в репозитории Luna (`SubagentRepo`);
+ * - отмена: дочерний ход получает сигнал вызова (`child.run(..., signal)`) вместо наблюдателя
+ *   `_watch`;
+ * - изменения: после запуска раннер пишет `<root>/.luna/worktrees/<session>.patch` (и
+ *   `.new.patch` после resume), `branch`/`patch` в результате — только при непустом diffstat;
+ * - продолжение сессии, чью ветку убрала уборка, — явный отказ;
+ * - дети не создают провайдеров: провайдер родителя или его `roles` (уже за rate gate).
+ */
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
+import { assertNever, messageText, type TurnEvent } from "@luna/protocol";
+import { buildSystemPrompt } from "../context.ts";
+import { Agent } from "../loop.ts";
+import type { AbsPath } from "../platform/paths.ts";
+import { pyFormatG, pyRepr, pySlice } from "../policy/pystr.ts";
+import type { Provider } from "../providers/types.ts";
+import { ROLES, type Role } from "../roles.ts";
+import { Session } from "../session.ts";
+import type { SessionInfo } from "../store/eventlog.ts";
+import type { Tool } from "../tools/base.ts";
+import { writeProjectFileAsync } from "../util/projectwrite.ts";
+import { Workspace } from "../workspace.ts";
+import type { AssemblyLog, RunRecord } from "./assemblies.ts";
+import { DEFAULT_DYNAMIC, type DynamicSettings } from "./dynamic.ts";
+import {
+  CHILD_FORBIDDEN,
+  childPrompt,
+  ISOLATION,
+  type SubagentResult,
+  type SubagentSpec,
+  specFromDict,
+  specToDict,
+  specWrites,
+  subagentResult,
+  WRITE_TOOLS,
+} from "./spec.ts";
+import { SubagentRepo, type Worktree, WorktreeCommitError } from "./worktree.ts";
+
+/** Id сессии, из которого строится имя patch-файла (как id `EventLog`). */
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const WORKTREE_DIR = [".luna", "worktrees"] as const;
+
+export interface SubagentRunnerOptions {
+  /** Текущие профили; вызывается на каждый запуск (правка `subagents.toml` видна сразу). */
+  specs: () => Readonly<Record<string, SubagentSpec>>;
+  /** Сколько субагентов идут одновременно (4). */
+  maxParallel?: number;
+  /** Провайдер и модель ребёнка (тесты); без него — провайдер родителя и его роли. */
+  modelFor?: (spec: SubagentSpec) => { provider: Provider; model: string };
+  dynamic?: DynamicSettings;
+  skillLoader?: (name: string) => string;
+  skillNames?: () => Iterable<string>;
+  journal?: AssemblyLog | null;
+  onRecorded?: (record: RunRecord, session: Session) => void;
+  /** Каталог состояния для `SubagentRepo` (тесты). */
+  stateDir?: string;
+}
+
+export interface SubagentRunOptions {
+  isolation?: string;
+  emit?: (event: TurnEvent) => void;
+  signal?: AbortSignal;
+  turnId?: string;
+  dynamic?: boolean;
+  resume?: string | null;
+}
+
+/** Что дал один дочерний ход (Python `_Outcome`). */
+interface Outcome {
+  ok: boolean;
+  error: string;
+  text: string;
+  childId: string;
+  steps: number;
+  cost: number;
+  hitMaxSteps: boolean;
+  cancelled: boolean;
+}
+
+/** Python `asyncio.Semaphore`; ожидание снимается отменой. */
+class Slots {
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private free: number) {}
+
+  /** `false` — отменено во время ожидания, слот не занят. */
+  async acquire(signal: AbortSignal | undefined): Promise<boolean> {
+    if (signal?.aborted) return false;
+    if (this.free > 0) {
+      this.free--;
+      return true;
+    }
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const grant = () => resolve(true);
+    const onAbort = () => {
+      const k = this.waiters.indexOf(grant);
+      if (k >= 0) this.waiters.splice(k, 1);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.waiters.push(grant);
+    try {
+      return await promise;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  release(): void {
+    const next = this.waiters.shift();
+    if (next) next();
+    else this.free++;
+  }
+}
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Инструмент родителя меняет что-то (мутирующий или спрашивает подтверждение, как MCP). */
+function mutating(parent: Agent, name: string): boolean {
+  const tool = parent.tool(name);
+  return tool !== undefined && (tool.mutating || tool.requiresApproval === true);
+}
+
+/**
+ * Python `_child_tools`: (инструменты ребёнка, мутирующие инструменты, выброшенные без
+ * `unsafe`). Только пересечение с инструментами родителя; встроенные пишущие
+ * (`WRITE_TOOLS`) проверяют загрузчик и `resolveSpec`.
+ */
+function childTools(parent: Agent, spec: SubagentSpec): { kept: string[]; dropped: string[] } {
+  const wanted = spec.tools.filter((t) => !CHILD_FORBIDDEN.has(t) && parent.toolMap.has(t));
+  if (spec.unsafe) return { kept: wanted, dropped: [] };
+  const dropped = wanted.filter((t) => !WRITE_TOOLS.includes(t) && mutating(parent, t));
+  return { kept: wanted.filter((t) => !dropped.includes(t)), dropped };
+}
+
+const isRole = (model: string): model is Role => (ROLES as readonly string[]).includes(model);
+
+const notice = (level: "dim" | "warn", text: string): TurnEvent => ({
+  event: "notice",
+  level,
+  text,
+});
+
+/** Python `str(isolation tuple)`: `('auto', 'none', 'worktree')`. */
+const ISOLATION_TEXT = `(${ISOLATION.map((m) => pyRepr(m)).join(", ")})`;
+
+/** Запускает субагентов для инструмента `task`. */
+export class SubagentRunner {
+  readonly dynamic: DynamicSettings;
+  private readonly opts: SubagentRunnerOptions;
+  private readonly slots: Slots;
+  /** Идущие дочерние сессии (и зарезервированные для resume). */
+  private readonly running = new Set<string>();
+  /** `subId` идущих worktree: уборка их не трогает. */
+  private readonly activeSubIds = new Set<string>();
+  private readonly repos = new Map<string, Promise<SubagentRepo>>();
+
+  constructor(opts: SubagentRunnerOptions) {
+    this.opts = opts;
+    this.dynamic = opts.dynamic ?? DEFAULT_DYNAMIC;
+    this.slots = new Slots(Math.max(1, opts.maxParallel ?? 4));
+  }
+
+  /** Текущие профили. */
+  specs(): Readonly<Record<string, SubagentSpec>> {
+    return this.opts.specs();
+  }
+
+  /** Установленные скилы, которые может назвать динамический вызов. */
+  skillNames(): string[] {
+    return [...(this.opts.skillNames?.() ?? [])];
+  }
+
+  /** Строки `- name: description` для описания инструмента. */
+  describe(): string {
+    return Object.values(this.specs())
+      .map((s) => `- ${s.name}: ${s.description}`)
+      .join("\n");
+  }
+
+  private model(parent: Agent, spec: SubagentSpec): { provider: Provider; model: string } {
+    if (this.opts.modelFor) return this.opts.modelFor(spec);
+    const { roles } = parent;
+    if (spec.model !== null && isRole(spec.model)) {
+      return roles !== undefined
+        ? roles.get(spec.model, parent.provider, parent.model)
+        : { provider: parent.provider, model: parent.model };
+    }
+    if (spec.model) return { provider: parent.provider, model: spec.model };
+    return roles !== undefined
+      ? roles.get("fast", parent.provider, parent.model)
+      : { provider: parent.provider, model: parent.model };
+  }
+
+  private skillBodies(spec: SubagentSpec): Array<[string, string]> {
+    if (spec.skills.length === 0) return [];
+    const loader = this.opts.skillLoader;
+    if (loader === undefined) throw new Error("skills are not available in this host");
+    return spec.skills.map((name) => [name, loader(name)]);
+  }
+
+  /**
+   * Профиль продолжаемого субагента, проверенный по сегодняшним `[subagents]`; результат-ошибка,
+   * если продолжать нельзя (Python `_restore`).
+   */
+  private restore(
+    parent: Agent,
+    resumed: SessionInfo,
+    label: string,
+  ): SubagentSpec | SubagentResult {
+    const stored = resumed.meta.spec;
+    let spec: SubagentSpec;
+    if (stored !== undefined && stored !== null && stored !== "" && stored !== false) {
+      try {
+        if (typeof stored !== "object" || Array.isArray(stored)) throw new TypeError("not a table");
+        spec = specFromDict(stored as Record<string, unknown>);
+      } catch {
+        return subagentResult(label, false, "", "stored subagent assembly is unreadable");
+      }
+    } else {
+      const agent = String(resumed.meta.agent ?? "");
+      const found = Object.hasOwn(this.specs(), agent) ? this.specs()[agent] : undefined;
+      if (found === undefined) {
+        return subagentResult(
+          agent || label,
+          false,
+          "",
+          `subagent profile '${agent}' no longer exists; it cannot be resumed`,
+        );
+      }
+      spec = found;
+    }
+    if (!resumed.meta.dynamic) return spec;
+    // динамическая сборка подчиняется сегодняшним [subagents], а не тем, с которыми собиралась
+    const refuse = (error: string) =>
+      subagentResult(spec.name, false, "", error, { dynamic: true, spec });
+    if (!this.dynamic.enabled) {
+      return refuse(
+        "dynamic subagents are disabled ([subagents] dynamic = false); " +
+          "this subagent cannot be resumed",
+      );
+    }
+    if (
+      !this.dynamic.allowWrite &&
+      spec.tools.some((t) => WRITE_TOOLS.includes(t) || mutating(parent, t))
+    ) {
+      return refuse(
+        "this subagent can change files or run commands, but [subagents] allow_write " +
+          "is now false; it cannot be resumed",
+      );
+    }
+    if (spec.model && !isRole(spec.model) && !this.dynamic.models.includes(spec.model)) {
+      return refuse(
+        `model ${pyRepr(spec.model)} is no longer allowed ([subagents] models); ` +
+          "this subagent cannot be resumed",
+      );
+    }
+    return Object.freeze({ ...spec, maxSteps: Math.min(spec.maxSteps, this.dynamic.maxSteps) });
+  }
+
+  /** Запустить субагента `spec` (готовый профиль или имя) на `task`. */
+  async run(
+    parent: Agent,
+    session: Session,
+    spec: string | SubagentSpec,
+    task: string,
+    opts: SubagentRunOptions = {},
+  ): Promise<SubagentResult> {
+    const reserved: string[] = [];
+    try {
+      const result = await this.runInner(parent, session, spec, task, opts, reserved);
+      this.journal(parent, session, task, result);
+      return result;
+    } finally {
+      // зарезервированный id освобождает только тот, кто его зарезервировал
+      for (const id of reserved) this.running.delete(id);
+    }
+  }
+
+  /** Записать запуск, который начался; журнал никогда не ломает запуск. */
+  private journal(parent: Agent, session: Session, task: string, result: SubagentResult): void {
+    const { journal, onRecorded } = this.opts;
+    if (!journal || !result.sessionId || result.spec === null) return;
+    const spec = result.spec;
+    let record: RunRecord;
+    try {
+      record = journal.record({
+        workdir: session.workdir,
+        parentSession: session.id,
+        childSession: result.sessionId,
+        baseProfile: spec.name,
+        dynamic: result.dynamic,
+        spec: specToDict(spec),
+        task,
+        ok: result.ok,
+        cancelled: result.cancelled,
+        hitMaxSteps: result.hitMaxSteps,
+        steps: result.steps,
+        cost: result.cost,
+        mutating: spec.tools.filter((t) => WRITE_TOOLS.includes(t) || mutating(parent, t)),
+      });
+    } catch (err) {
+      console.warn(`luna: subagent journal write failed: ${errorText(err)}`);
+      return;
+    }
+    if (onRecorded === undefined) return;
+    try {
+      onRecorded(record, session);
+    } catch (err) {
+      console.warn(`luna: on_recorded failed: ${errorText(err)}`);
+    }
+  }
+
+  private repo(root: AbsPath): Promise<SubagentRepo> {
+    let repo = this.repos.get(root);
+    if (repo === undefined) {
+      const stateDir = this.opts.stateDir;
+      repo = SubagentRepo.open(root, stateDir === undefined ? {} : { stateDir });
+      repo.catch(() => this.repos.delete(root));
+      this.repos.set(root, repo);
+    }
+    return repo;
+  }
+
+  private async runInner(
+    parent: Agent,
+    session: Session,
+    requested: string | SubagentSpec,
+    task: string,
+    opts: SubagentRunOptions,
+    reserved: string[],
+  ): Promise<SubagentResult> {
+    const { resume, signal } = opts;
+    let dynamic = opts.dynamic ?? false;
+    let resumed: SessionInfo | null = null;
+    let spec: SubagentSpec;
+    if (resume) {
+      // сборку решает сохранённая сессия; spec вызова — лишь метка
+      const label = typeof requested === "string" ? requested : requested.name;
+      resumed = session.log.info(resume);
+      if (resumed === null || resumed.parentId !== session.id || resumed.meta.kind !== "subagent") {
+        return subagentResult(
+          label,
+          false,
+          "",
+          `no subagent session ${pyRepr(resume)} of this session to resume`,
+        );
+      }
+      if (this.running.has(resume)) {
+        return subagentResult(
+          label,
+          false,
+          "",
+          `subagent session ${pyRepr(resume)} is still running`,
+        );
+      }
+      // резерв до первого await: параллельное продолжение той же сессии получит отказ
+      this.running.add(resume);
+      reserved.push(resume);
+      const restored = this.restore(parent, resumed, label);
+      if ("ok" in restored) return restored;
+      spec = restored;
+      dynamic = Boolean(resumed.meta.dynamic);
+    } else if (typeof requested === "string") {
+      const specs = this.specs();
+      const found = Object.hasOwn(specs, requested) ? specs[requested] : undefined;
+      if (found === undefined) {
+        return subagentResult(
+          requested,
+          false,
+          "",
+          `unknown subagent; available: ${Object.keys(specs).join(", ")}`,
+        );
+      }
+      spec = found;
+    } else {
+      spec = requested;
+    }
+    const name = spec.name;
+    let skillBodies: Array<[string, string]>;
+    try {
+      skillBodies = this.skillBodies(spec);
+    } catch (err) {
+      return subagentResult(name, false, "", errorText(err), { dynamic, spec });
+    }
+    let mode: string;
+    if (resumed !== null) {
+      // продолжение сохраняет изоляцию первого запуска, что бы ни сказал вызов
+      const stored = resumed.meta.isolation;
+      mode =
+        typeof stored === "string" && stored ? stored : resumed.meta.branch ? "worktree" : "none";
+    } else {
+      const isolation = opts.isolation ?? "auto";
+      if (!(ISOLATION as readonly string[]).includes(isolation)) {
+        return subagentResult(name, false, "", `isolation must be one of ${ISOLATION_TEXT}`, {
+          spec,
+        });
+      }
+      mode = isolation !== "auto" ? isolation : spec.isolation;
+    }
+    const emit = opts.emit ?? (() => {});
+    const { maxCost } = parent;
+    if (maxCost !== undefined && session.cost() >= maxCost) return overBudget(name, maxCost, spec);
+    // мутирующие инструменты профиля без `unsafe` выбрасываются в `drive`
+    const { kept } = childTools(parent, spec);
+    const writes = specWrites(spec) || kept.some((t) => mutating(parent, t));
+    const useWorktree = mode === "worktree" || writes;
+    if (mode === "none" && writes) {
+      emit(notice("dim", `${name}: subagents that change files always run in a git worktree`));
+    }
+    const root = parent.workspace.root;
+    const resumedBranch =
+      resumed !== null && typeof resumed.meta.branch === "string" ? resumed.meta.branch : null;
+    const resumedBase =
+      resumed !== null && typeof resumed.meta.base === "string" ? resumed.meta.base : null;
+    let repo: SubagentRepo | null = null;
+    if (useWorktree) {
+      try {
+        repo = await this.repo(root);
+      } catch (err) {
+        return worktreeFailed(name, err, spec, dynamic);
+      }
+      if (resumedBranch !== null && (await repo.branchTip(resumedBranch)) === null) {
+        return subagentResult(
+          name,
+          false,
+          "",
+          `subagent session ${pyRepr(resume ?? "")} is older than 14 days; its changes were ` +
+            "cleaned up and it cannot be resumed",
+          { dynamic, spec },
+        );
+      }
+    }
+    if (!(await this.slots.acquire(signal))) return cancelledBeforeStart(name, spec, dynamic);
+    try {
+      // соседи, которые шли, пока этот ждал слота, могли потратить бюджет
+      if (maxCost !== undefined && session.cost() >= maxCost) {
+        return overBudget(name, maxCost, spec);
+      }
+      const subId = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+      const message = `luna subagent ${name}: ${pySlice(task, 0, 60)}`;
+      let worktree: Worktree | null = null;
+      let prevTip: string | null = null;
+      let workspace = parent.workspace;
+      let out: Outcome;
+      this.activeSubIds.add(subId);
+      try {
+        if (repo !== null) {
+          try {
+            worktree = await repo.create(subId, {
+              branch: resumedBranch,
+              base: resumedBase,
+              active: { subIds: new Set(this.activeSubIds), sessions: new Set(this.running) },
+            });
+            workspace = worktreeWorkspace(repo, worktree);
+          } catch (err) {
+            if (worktree !== null) await finishQuietly(repo, worktree, message);
+            return worktreeFailed(name, err, spec, dynamic);
+          }
+          if (resumedBranch !== null && resumedBranch === worktree.branch) {
+            // продолжение существующей ветки: новая работа начинается с этой вершины
+            prevTip = await repo.branchTip(worktree.branch);
+          }
+        }
+        if (signal?.aborted) {
+          if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
+          return cancelledBeforeStart(name, spec, dynamic);
+        }
+        try {
+          out = await this.drive(parent, session, spec, task, workspace, useWorktree, {
+            emit,
+            signal,
+            skillBodies,
+            dynamic,
+            resume: resume ?? null,
+          });
+        } catch (err) {
+          // упал: сделанное всё равно коммитится, worktree убирается; ошибка уборки не прячет
+          // исходную
+          if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
+          throw err;
+        }
+      } finally {
+        this.activeSubIds.delete(subId);
+      }
+      let { ok, error } = out;
+      const extra: Partial<SubagentResult> = {};
+      if (repo !== null && worktree !== null) {
+        let diffstat = "";
+        let diff = "";
+        try {
+          ({ diffstat, diff } = await repo.finish(worktree, message));
+        } catch (err) {
+          if (!(err instanceof WorktreeCommitError)) throw err;
+          ok = false;
+          error = err.message;
+        }
+        if (diffstat) {
+          extra.branch = worktree.branch;
+          extra.base = worktree.base;
+          extra.diffstat = diffstat;
+          extra.gitProject = hasGit(root);
+          session.log.setMeta(out.childId, { branch: worktree.branch, base: worktree.base });
+          try {
+            extra.patch = await this.writePatch(parent, out.childId, "patch", diff);
+            if (prevTip !== null) {
+              extra.prevTip = prevTip;
+              const fresh = await repo.diff(prevTip, worktree.branch);
+              extra.newPatch = await this.writePatch(parent, out.childId, "new.patch", fresh);
+            }
+          } catch (err) {
+            ok = false;
+            error =
+              `could not write the patch file (${errorText(err)}); the changes are kept on ` +
+              `branch ${worktree.branch} in Luna's subagent repository`;
+          }
+        }
+      }
+      return subagentResult(name, ok, out.text, error, {
+        ...extra,
+        sessionId: out.childId,
+        steps: out.steps,
+        cost: out.cost,
+        hitMaxSteps: out.hitMaxSteps,
+        cancelled: out.cancelled,
+        dynamic,
+        spec,
+      });
+    } finally {
+      this.slots.release();
+    }
+  }
+
+  /** `<root>/.luna/worktrees/<session>.<suffix>` через `writeProjectFileAsync`; путь от корня. */
+  private async writePatch(
+    parent: Agent,
+    sessionId: string,
+    suffix: "patch" | "new.patch",
+    text: string,
+  ): Promise<string> {
+    if (!SESSION_ID_RE.test(sessionId)) {
+      throw new Error(`invalid subagent session id: ${JSON.stringify(sessionId)}`);
+    }
+    return writeProjectFileAsync(
+      parent.workspace,
+      WORKTREE_DIR,
+      `${sessionId}.${suffix}`,
+      text,
+      "replace",
+    );
+  }
+
+  /** Довести дочерний ход до конца и сказать, что вышло (Python `_drive`). */
+  private async drive(
+    parent: Agent,
+    session: Session,
+    spec: SubagentSpec,
+    task: string,
+    workspace: Workspace,
+    useWorktree: boolean,
+    opts: {
+      emit: (event: TurnEvent) => void;
+      signal: AbortSignal | undefined;
+      skillBodies: Array<[string, string]>;
+      dynamic: boolean;
+      resume: string | null;
+    },
+  ): Promise<Outcome> {
+    const { emit, signal, resume } = opts;
+    const name = spec.name;
+    const { provider, model } = this.model(parent, spec);
+    const wanted = spec.tools.filter((t) => !CHILD_FORBIDDEN.has(t));
+    const missing = wanted.filter((t) => !parent.toolMap.has(t));
+    if (missing.length > 0) {
+      emit(notice("warn", `${name}: tools not available here: ${missing.join(", ")}`));
+    }
+    const { kept, dropped } = childTools(parent, spec);
+    for (const tool of dropped) {
+      emit(
+        notice(
+          "warn",
+          `${name}: ${tool} changes things; add unsafe = true to the profile to allow it`,
+        ),
+      );
+    }
+    const approver = parent.approver;
+    const child = new Agent({
+      provider,
+      model,
+      tools: kept.map((n) => parent.tool(n) as Tool),
+      system: buildSystemPrompt(childPrompt(spec, opts.skillBodies), {
+        root: workspace.root,
+        memory: [],
+      }),
+      policy: parent.policy.child(workspace),
+      workspace,
+      sandbox: parent.sandbox,
+      hooks: parent.hooks,
+      maxSteps: spec.maxSteps,
+      maxCost: spec.maxCost ?? undefined,
+      locks: parent.locks,
+      modelOverrides: parent.modelOverrides,
+      name,
+      ...(approver ? { approver } : {}),
+    });
+    let childSession: Session;
+    if (resume) {
+      childSession = Session.open(session.log, resume);
+    } else {
+      childSession = Session.create(session.log, workspace.root, {
+        title: `${name}: ${pySlice(task, 0, 60)}`,
+        parentId: session.id,
+        meta: {
+          kind: "subagent",
+          agent: name,
+          dynamic: opts.dynamic,
+          spec: specToDict(spec),
+          // изоляция, которая реально использовалась; продолжение её сохраняет
+          isolation: useWorktree ? "worktree" : "none",
+        },
+      });
+    }
+    const childId = childSession.id;
+    // id продолжения зарезервировал `run`; новый отмечается здесь, до любого await
+    const owned = !resume;
+    if (owned) this.running.add(childId);
+    let ok = true;
+    let error = "";
+    let hitMaxSteps = false;
+    let cancelled = false;
+    let before = 0;
+    let costBefore = 0;
+    try {
+      before = childSession.messages().length;
+      costBefore = childSession.cost();
+      session.adopt(childSession);
+      for await (const event of child.run(childSession, { text: task }, signal)) {
+        switch (event.event) {
+          case "approval_needed":
+            // префикс: родитель и дети нумеруют вызовы одинаково
+            emit({
+              ...event,
+              value: {
+                ...event.value,
+                action_requests: event.value.action_requests.map((r) => ({
+                  ...r,
+                  call_id: `${childId}:${r.call_id}`,
+                  description: `${name} › ${r.description}`.trimEnd(),
+                })),
+              },
+            });
+            break;
+          case "tool_started":
+            emit(notice("dim", `${name} › ${event.name} ${event.args_preview}`.trimEnd()));
+            break;
+          case "turn_done":
+            hitMaxSteps = event.stop_reason === "max_steps";
+            break;
+          case "error":
+            ok = false;
+            error = event.message;
+            break;
+          case "cancelled":
+            ok = false;
+            error = "cancelled";
+            cancelled = true;
+            break;
+          case "turn_started":
+          case "text_delta":
+          case "thinking_delta":
+          case "tool_finished":
+          case "todos":
+          case "notice":
+          case "usage_delta":
+          case "compacted":
+          case "background_done":
+          case "reload_requested":
+            break;
+          default:
+            assertNever(event, "turn event");
+        }
+      }
+    } finally {
+      if (owned) this.running.delete(childId);
+      session.release(childSession);
+    }
+    const messages = childSession.messages().slice(before);
+    const answers = messages.filter((m) => m.role === "assistant" && messageText(m));
+    const last = answers.at(-1);
+    return {
+      ok,
+      error,
+      text: last === undefined ? "" : messageText(last),
+      childId,
+      steps: messages.filter((m) => m.role === "assistant").length,
+      cost: childSession.cost() - costBefore,
+      hitMaxSteps,
+      cancelled,
+    };
+  }
+}
+
+function overBudget(name: string, maxCost: number, spec: SubagentSpec): SubagentResult {
+  return subagentResult(
+    name,
+    false,
+    "",
+    `budget reached (max_cost=$${pyFormatG(maxCost)}); no new subagent was started`,
+    { spec },
+  );
+}
+
+/** Отменён до начала дочернего хода: ничего не запускалось, журнал не пишется. */
+function cancelledBeforeStart(name: string, spec: SubagentSpec, dynamic: boolean): SubagentResult {
+  return subagentResult(name, false, "", "cancelled", { cancelled: true, dynamic, spec });
+}
+
+function worktreeFailed(
+  name: string,
+  err: unknown,
+  spec: SubagentSpec,
+  dynamic: boolean,
+): SubagentResult {
+  return subagentResult(
+    name,
+    false,
+    "",
+    `${name} needs a git worktree to change files, but it could not be created: ${errorText(err)}`,
+    { spec, dynamic },
+  );
+}
+
+/** Уборка после сбоя или отмены: её ошибка не должна спрятать исходную. */
+async function finishQuietly(repo: SubagentRepo, wt: Worktree, message: string): Promise<void> {
+  try {
+    await repo.finish(wt, message);
+  } catch (err) {
+    console.warn(`luna: could not finish the subagent worktree ${wt.path}: ${errorText(err)}`);
+  }
+}
+
+/**
+ * Workspace ребёнка в worktree. Граница проверяется по realpath внутри worktree: каталог
+ * обязан раскрываться ровно в `<realpath(root)>/.luna/worktrees/<subId>` (подменённый ссылкой
+ * `.luna` увёл бы ребёнка из проекта), а относительные ссылки внутри разрешаются от него.
+ */
+function worktreeWorkspace(repo: SubagentRepo, wt: Worktree): Workspace {
+  const expected = join(realpathSync.native(join(repo.root, ...WORKTREE_DIR)), wt.subId);
+  const actual = realpathSync.native(wt.path);
+  if (actual !== expected) {
+    throw new Error(`the worktree ${wt.path} resolves outside the project (${actual})`);
+  }
+  return new Workspace(actual);
+}
+
+function hasGit(root: string): boolean {
+  try {
+    realpathSync.native(join(root, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -165,6 +165,8 @@ export type TaskFactory = (signal: AbortSignal) => Promise<unknown>;
 interface LiveTask {
   done: Promise<void>;
   cancel: AbortController;
+  /** Сама работа `factory`: после отмены она ещё доводит уборку (worktree субагента). */
+  work: Promise<unknown> | null;
 }
 
 /** Python `bool(getattr(result, "ok", True))`. */
@@ -192,6 +194,8 @@ export class BackgroundTasks {
   private readonly tasks = new Map<string, LiveTask>();
   /** Законченные handle, старые первыми. */
   private readonly done = new Map<string, null>();
+  /** Незавершённая работа по владельцам (`start(..., { owner })`) — для `settled`. */
+  private readonly owned = new Map<object, Set<Promise<void>>>();
 
   constructor(maxParallel = 4) {
     this.semaphore = new Semaphore(maxParallel);
@@ -202,8 +206,12 @@ export class BackgroundTasks {
    * `signal`: после отмены слот уже свободен, и проигнорировавшая сигнал работа превысит
    * `maxParallel`.
    */
-  start(label: string, factory: TaskFactory, opts: { session: Session }): string {
-    const { session } = opts;
+  start(
+    label: string,
+    factory: TaskFactory,
+    opts: { session: Session; owner?: object | undefined },
+  ): string {
+    const { session, owner } = opts;
     const handle = `bg-${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
     const info: TaskInfo = {
       handle,
@@ -217,28 +225,63 @@ export class BackgroundTasks {
     };
     this.infos.set(handle, info);
     const cancel = new AbortController();
-    const live: LiveTask = { done: Promise.resolve(), cancel };
+    const live: LiveTask = { done: Promise.resolve(), cancel, work: null };
     this.tasks.set(handle, live);
-    live.done = this.run(info, factory, session, cancel.signal);
+    live.done = this.run(info, factory, session, live);
+    if (owner !== undefined) this.track(owner, live);
     return handle;
+  }
+
+  /** Работа владельца считается законченной, когда доставлен итог и вернулась сама `factory`. */
+  private track(owner: object, live: LiveTask): void {
+    let set = this.owned.get(owner);
+    if (set === undefined) {
+      set = new Set();
+      this.owned.set(owner, set);
+    }
+    const mine = set;
+    const finished: Promise<void> = live.done
+      .then(() => live.work)
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => {
+        mine.delete(finished);
+        if (mine.size === 0 && this.owned.get(owner) === mine) this.owned.delete(owner);
+      });
+    mine.add(finished);
+  }
+
+  /**
+   * Резолвится, когда у `owner` не осталось живых задач: итог доставлен и работа `factory`
+   * вернулась (отменённая задача ещё может доводить уборку). Задачи, начатые во время
+   * ожидания, тоже ждутся.
+   */
+  async settled(owner: object): Promise<void> {
+    for (;;) {
+      const set = this.owned.get(owner);
+      if (set === undefined || set.size === 0) return;
+      await Promise.all([...set]);
+    }
   }
 
   private async run(
     info: TaskInfo,
     factory: TaskFactory,
     session: Session,
-    signal: AbortSignal,
+    live: LiveTask,
   ): Promise<void> {
+    const { signal } = live.cancel;
     try {
       await this.semaphore.acquire(signal);
       let result: unknown;
       try {
         signal.throwIfAborted();
         info.status = "running";
-        result = await untilCancelled(
-          Promise.resolve().then(() => factory(signal)),
-          signal,
-        );
+        const work = Promise.resolve().then(() => factory(signal));
+        live.work = work;
+        result = await untilCancelled(work, signal);
       } finally {
         this.semaphore.release();
       }
