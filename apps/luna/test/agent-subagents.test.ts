@@ -1,0 +1,245 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  BackgroundTasks,
+  EventLog,
+  FakeProvider,
+  jsonTool,
+  type ModelRequest,
+  ok,
+  RateGate,
+  Session,
+  type Tool,
+  toAbsPath,
+} from "@luna/core";
+import type { TurnEvent } from "@luna/protocol";
+import { type AgentBundle, type BuildAgentOptions, buildAgent } from "../src/agent.ts";
+import { type LunaConfig, loadConfig } from "../src/config/config.ts";
+import { LunaConfigError } from "../src/config/credentials.ts";
+import { cleanup, type Env, makeEnv } from "./support/server.ts";
+
+let tmp: string;
+let env: Env;
+let wd: string;
+let log: EventLog;
+const bundles: AgentBundle[] = [];
+
+beforeEach(() => {
+  ({ tmp, env } = makeEnv("агент-субагенты-"));
+  wd = join(tmp, "проект с пробелом");
+  mkdirSync(wd);
+  wd = realpathSync.native(wd);
+  log = new EventLog(join(tmp, "log.db"));
+});
+afterEach(async () => {
+  for (const b of bundles.splice(0)) await b.close().catch(() => {});
+  log.close();
+  cleanup(tmp);
+});
+
+const trustedConfig = (): LunaConfig => loadConfig({ cli: { workdir: wd }, env, cwd: wd });
+
+async function build(provider: FakeProvider, opts: Partial<BuildAgentOptions> = {}) {
+  const bundle = await buildAgent(trustedConfig(), { provider, env, ...opts });
+  bundles.push(bundle);
+  return bundle;
+}
+
+const writeProject = (body: string) => {
+  mkdirSync(join(wd, ".luna"), { recursive: true });
+  writeFileSync(join(wd, ".luna", "subagents.toml"), body);
+};
+
+/** Инструмент-фикстура: при вызове пишет `.luna/subagents.toml` с `body`. */
+const writer = (body: string): Tool =>
+  jsonTool({
+    name: "write_profile",
+    description: "test",
+    properties: {},
+    mutating: false,
+    describe: () => "",
+    run: async () => {
+      writeProject(body);
+      return ok("written");
+    },
+  });
+
+async function turn(bundle: AgentBundle): Promise<{ session: Session; events: TurnEvent[] }> {
+  const session = Session.create(log, toAbsPath(wd));
+  const events: TurnEvent[] = [];
+  for await (const e of bundle.agent.run(session, { text: "go" })) events.push(e);
+  return { session, events };
+}
+
+const subagentEnum = (req: ModelRequest | undefined): string[] => {
+  const params = req?.tools.find((t) => t.name === "task")?.parameters as
+    | { properties: { subagent_type: { enum: string[] } } }
+    | undefined;
+  if (params === undefined) throw new Error("no task tool in the request");
+  return params.properties.subagent_type.enum;
+};
+
+const results = (events: TurnEvent[]) =>
+  events.flatMap((e) => (e.event === "tool_finished" ? [{ name: e.name, ok: e.ok }] : []));
+
+describe("buildAgent with subagents", () => {
+  test("the agent has task, task_status and task_cancel before MCP tools", async () => {
+    const bundle = await build(new FakeProvider([]));
+    const names = bundle.agent.toolNames;
+    for (const name of ["task", "task_status", "task_cancel"]) expect(names).toContain(name);
+    expect(names.indexOf("task")).toBeGreaterThan(names.indexOf("manage_mcp"));
+    expect(bundle.agent.background).toBeDefined();
+    expect(bundle.subagents.names()).toEqual(
+      new Set(["researcher", "reviewer", "general-purpose"]),
+    );
+    expect(bundle.runner.specs()).toBe(bundle.subagents.current());
+  });
+
+  test("a profile added to subagents.toml mid-turn is usable on the next step", async () => {
+    const provider = new FakeProvider([
+      FakeProvider.call("write_profile", {}, "w1"),
+      FakeProvider.call("task", { description: "do it", subagent_type: "fresh" }, "t1"),
+      FakeProvider.text("child answer"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(provider, {
+      extraTools: [writer('[subagent.fresh]\ndescription = "new"\nprompt = "p"\n')],
+    });
+    const agent = bundle.agent;
+    const { session, events } = await turn(bundle);
+    expect(subagentEnum(provider.requests[0])).not.toContain("fresh");
+    expect(subagentEnum(provider.requests[1])).toContain("fresh");
+    expect(results(events)).toEqual([
+      { name: "write_profile", ok: true },
+      { name: "task", ok: true },
+    ]);
+    expect(log.children(session.id).map((c) => c.meta.agent)).toEqual(["fresh"]);
+    // агент не пересобирался
+    expect(bundle.agent).toBe(agent);
+  });
+
+  test("an edit of the same size is picked up within the turn", async () => {
+    writeProject('[subagent.fresh]\ndescription = "x"\nprompt = "PROMPT-A"\n');
+    const provider = new FakeProvider([
+      FakeProvider.call("write_profile", {}, "w1"),
+      FakeProvider.call("task", { description: "do it", subagent_type: "fresh" }, "t1"),
+      FakeProvider.text("child answer"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(provider, {
+      extraTools: [writer('[subagent.fresh]\ndescription = "x"\nprompt = "PROMPT-B"\n')],
+    });
+    await turn(bundle);
+    const child = provider.requests[2] as ModelRequest;
+    expect(child.system).toContain("PROMPT-B");
+    expect(child.system).not.toContain("PROMPT-A");
+  });
+
+  test("a broken file mid-session keeps the previous profiles; a fix is picked up", async () => {
+    writeProject('[subagent.keep]\ndescription = "kept"\nprompt = "p"\n');
+    const warnings: string[] = [];
+    const provider = new FakeProvider([
+      FakeProvider.call("write_profile", {}, "w1"),
+      FakeProvider.call("task", { description: "do it", subagent_type: "keep" }, "t1"),
+      FakeProvider.text("child answer"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(provider, {
+      extraTools: [writer("[subagent.keep\n")],
+      onWarn: (t) => warnings.push(t),
+    });
+    const { session, events } = await turn(bundle);
+    expect(results(events)).toEqual([
+      { name: "write_profile", ok: true },
+      { name: "task", ok: true },
+    ]);
+    expect(log.children(session.id).map((c) => c.meta.agent)).toEqual(["keep"]);
+    // схема читалась на каждом шаге и вызов task — предупреждение одно на версию файла
+    const broken = warnings.filter((w) => w.startsWith("subagents.toml: "));
+    expect(broken).toHaveLength(1);
+    expect(broken[0]).toEndWith("; the previous subagents stay in use");
+    expect(bundle.subagents.problem()).not.toBeNull();
+    writeProject('[subagent.fixed]\ndescription = "ok"\n');
+    expect(bundle.subagents.names().has("fixed")).toBe(true);
+    expect(bundle.subagents.names().has("keep")).toBe(false);
+    expect(bundle.subagents.problem()).toBeNull();
+  });
+
+  test("a broken subagents.toml fails the build (LunaConfigError)", async () => {
+    writeProject("[subagent.x\n");
+    await expect(build(new FakeProvider([]))).rejects.toBeInstanceOf(LunaConfigError);
+  });
+
+  test("a child on the fast role goes through the parent's rate gate", async () => {
+    mkdirSync(join(env.XDG_CONFIG_HOME as string, "luna"), { recursive: true });
+    writeFileSync(
+      join(env.XDG_CONFIG_HOME as string, "luna", "config.toml"),
+      '[model]\nfast = "m2"\n',
+    );
+    writeProject('[subagent.quick]\ndescription = "q"\nmodel = "fast"\n');
+    const gate = new RateGate(null);
+    const acquire = spyOn(gate, "acquire");
+    const provider = new FakeProvider([
+      FakeProvider.call("task", { description: "do it", subagent_type: "quick" }, "t1"),
+      FakeProvider.text("child answer"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(provider, { gate });
+    await turn(bundle);
+    expect(provider.requests.map((r) => r.model)).toEqual(["fake-model", "m2", "fake-model"]);
+    expect(acquire).toHaveBeenCalledTimes(3);
+  });
+
+  test("close() cancels the bundle's own background tasks", async () => {
+    const bundle = await build(new FakeProvider([]));
+    const background = bundle.agent.background;
+    if (background === undefined) throw new Error("no background");
+    const session = Session.create(log, toAbsPath(wd));
+    let aborted = false;
+    const started = Promise.withResolvers<void>();
+    background.start(
+      "hang",
+      (signal) => {
+        started.resolve();
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve(null);
+          }),
+        );
+      },
+      { session },
+    );
+    await started.promise;
+    await bundle.close();
+    expect(aborted).toBe(true);
+  });
+
+  test("a host's background tasks are used and not cancelled by close()", async () => {
+    const host = new BackgroundTasks(2);
+    const bundle = await build(new FakeProvider([]), { background: host });
+    expect(bundle.agent.background).toBe(host);
+    const session = Session.create(log, toAbsPath(wd));
+    let aborted = false;
+    const started = Promise.withResolvers<void>();
+    host.start(
+      "hang",
+      (signal) => {
+        started.resolve();
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve(null);
+          }),
+        );
+      },
+      { session },
+    );
+    await started.promise;
+    await bundle.close();
+    expect(aborted).toBe(false);
+    await host.shutdown();
+    expect(aborted).toBe(true);
+  });
+});

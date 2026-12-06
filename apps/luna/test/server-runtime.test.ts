@@ -46,6 +46,9 @@ afterEach(async () => {
 
 class FakeBundle {
   closed = false;
+  closes = 0;
+  /** Владелец фоновых задач этого бандла (как `bundle.agent`). */
+  readonly agent = {};
   readonly live = {
     mcpAdded: async () => ({ tools: [], skipped: [] }),
     mcpRemoved: async () => {},
@@ -53,6 +56,7 @@ class FakeBundle {
   };
   async close(): Promise<void> {
     this.closed = true;
+    this.closes += 1;
   }
 }
 const fake = () => new FakeBundle() as unknown as AgentBundle & FakeBundle;
@@ -270,7 +274,7 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     expect(rt.reloadAfterTurn).toBe(false);
   });
 
-  test("a changed subagents.toml rebuilds after the turn", async () => {
+  test("a changed subagents.toml does not rebuild the agent", async () => {
     let calls = 0;
     const build: SessionBuild = async () => {
       calls += 1;
@@ -280,18 +284,92 @@ describe("RuntimeRegistry / SessionRuntime", () => {
     await rt.bundle();
     const seen: TurnEvent[] = [];
     rt.listen((e) => seen.push(e));
-    await rt.afterTurn();
-    expect(calls).toBe(1);
-    expect(seen).toEqual([]);
     mkdirSync(join(wd, ".luna"));
     writeFileSync(join(wd, ".luna", "subagents.toml"), '[subagent.new]\nprompt = "p"\n');
     await rt.afterTurn();
-    expect(calls).toBe(2);
-    expect(seen).toEqual([
-      { event: "notice", level: "info", text: "auto-reloaded — new capabilities are live" },
-    ]);
-    await rt.afterTurn();
-    expect(calls).toBe(2);
+    // каталог субагентов живой: пересборка не нужна
+    expect(calls).toBe(1);
+    expect(seen).toEqual([]);
+  });
+
+  /** Фоновая задача владельца `owner`, которая идёт, пока её не отпустят (или не отменят). */
+  async function hangingTask(rt: SessionRuntime, owner: object) {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let cancelled = false;
+    const handle = rt.background.start(
+      "hang",
+      (signal) => {
+        started.resolve();
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            cancelled = true;
+            resolve(null);
+          });
+          void release.promise.then(() => resolve("done"));
+        });
+      },
+      { session: rt.session, owner },
+    );
+    await started.promise;
+    return { handle, release: () => release.resolve(), cancelled: () => cancelled };
+  }
+
+  test("a rebuild closes the old bundle only after its background task ends", async () => {
+    const rt = await registry({ build: async () => fake() }).get("t1", wd);
+    const old = (await rt.bundle()) as unknown as FakeBundle;
+    const task = await hangingTask(rt, old.agent);
+    await rt.rebuild();
+    expect(rt.currentBundle).not.toBe(old as unknown as AgentBundle);
+    expect(old.closes).toBe(0);
+    task.release();
+    await rt.background.wait(task.handle);
+    await rt.background.settled(old.agent);
+    await Bun.sleep(0);
+    expect(old.closes).toBe(1);
+    expect(task.cancelled()).toBe(false);
+  });
+
+  test("a rebuild without background tasks closes the old bundle at once", async () => {
+    const rt = await registry({ build: async () => fake() }).get("t1", wd);
+    const old = (await rt.bundle()) as unknown as FakeBundle;
+    // задача другого владельца (нового агента) не держит старый бандл
+    await hangingTask(rt, {});
+    await rt.rebuild();
+    expect(old.closes).toBe(1);
+  });
+
+  test("aclose cancels a live task and closes every bundle exactly once", async () => {
+    const reg = registry({ build: async () => fake() });
+    const rt = await reg.get("t1", wd);
+    const old = (await rt.bundle()) as unknown as FakeBundle;
+    const task = await hangingTask(rt, old.agent);
+    await rt.rebuild();
+    const current = rt.currentBundle as unknown as FakeBundle;
+    expect(old.closes).toBe(0);
+    await reg.drop("t1");
+    expect(task.cancelled()).toBe(true);
+    expect(old.closes).toBe(1);
+    expect(current.closes).toBe(1);
+  });
+
+  test("a failing deferred close only warns", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rt = await registry({ build: async () => fake() }).get("t1", wd);
+      const old = (await rt.bundle()) as unknown as FakeBundle;
+      old.close = async () => {
+        throw new Error("boom");
+      };
+      const task = await hangingTask(rt, old.agent);
+      await rt.rebuild();
+      task.release();
+      await rt.background.settled(old.agent);
+      await Bun.sleep(0);
+      expect(warn.mock.calls.some((c) => String(c[0]).includes("boom"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("an out-of-turn approval is kept until it is answered", async () => {

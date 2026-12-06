@@ -276,6 +276,11 @@ export class BackgroundTasks {
     }
   }
 
+  /** Есть ли у `owner` живая работа — то, чего ждёт {@link settled} (без ожидания). */
+  busy(owner: object): boolean {
+    return (this.owned.get(owner)?.size ?? 0) > 0;
+  }
+
   private async run(
     info: TaskInfo,
     factory: TaskFactory,

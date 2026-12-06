@@ -7,8 +7,7 @@
  * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
  * здесь — только состояние сессии вокруг них.
  */
-import { statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
   type AbsPath,
   type AgentManager,
@@ -22,7 +21,6 @@ import {
   toAbsPath,
   UndoDisabled,
   UndoJournal,
-  userConfigDir,
   userStateDir,
 } from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
@@ -80,24 +78,6 @@ export class AsyncLock {
   }
 }
 
-/** Дешёвый отпечаток файлов субагентов (меняется при сохранении или удалении). */
-export function subagentStamp(workdir: string, env: Env): string {
-  const files = [
-    join(userConfigDir(env), "subagents.toml"),
-    join(workdir, ".luna", "subagents.toml"),
-  ];
-  return JSON.stringify(
-    files.map((path) => {
-      try {
-        const st = statSync(path, { bigint: true });
-        return [String(st.mtimeNs), String(st.size)];
-      } catch {
-        return null;
-      }
-    }),
-  );
-}
-
 export interface SessionRuntimeOptions {
   store: SessionStateStore;
   build: SessionBuild;
@@ -137,8 +117,8 @@ export class SessionRuntime {
   private readonly build: SessionBuild;
   private bundleValue: AgentBundle | null = null;
   private readonly bundleLock = new AsyncLock();
-  /** Отпечаток файлов субагентов, из которых собран текущий бандл. */
-  private subagentsStamp: string | null = null;
+  /** Закрытия старых бандлов, отложенные до конца их фоновых задач. */
+  private readonly closing = new Set<Promise<void>>();
   private readonly listeners: Array<(event: TurnEvent) => void> = [];
   private readonly pending = new Map<string, TurnEvent>();
   private readonly unsubscribe: () => void;
@@ -177,11 +157,7 @@ export class SessionRuntime {
   /** Бандл агента сессии; собирается при первом обращении. */
   bundle(): Promise<AgentBundle> {
     return this.bundleLock.run(async () => {
-      if (this.bundleValue === null) {
-        const stamp = this.stamp();
-        this.bundleValue = await this.build(this);
-        this.subagentsStamp = stamp;
-      }
+      if (this.bundleValue === null) this.bundleValue = await this.build(this);
       return this.bundleValue;
     });
   }
@@ -253,17 +229,34 @@ export class SessionRuntime {
     return this.undoOff;
   }
 
-  /** Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). */
+  /**
+   * Пересобрать агента (неверный конфиг — исключение, старый агент тогда остаётся). Пока у
+   * старого агента идут фоновые задачи, его бандл (песочница Docker, MCP-серверы, которые не
+   * перешли новому) закрывается только после их конца — в фоне; иначе — сразу.
+   */
   async rebuild(): Promise<void> {
     const old = await this.bundleLock.run(async () => {
-      const stamp = this.stamp();
       const fresh = await this.build(this);
       const previous = this.bundleValue;
       this.bundleValue = fresh;
-      this.subagentsStamp = stamp;
       return previous;
     });
-    if (old !== null) await old.close();
+    if (old === null) return;
+    if (old.agent === undefined || !this.background.busy(old.agent)) {
+      await old.close();
+      return;
+    }
+    const owner = old.agent;
+    const closing: Promise<void> = this.background
+      .settled(owner)
+      .then(() => old.close())
+      .catch((err: unknown) => {
+        console.warn(
+          `${this.id}: closing the previous agent failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => this.closing.delete(closing));
+    this.closing.add(closing);
   }
 
   private async switchTo(provider: string | null, model: string | null): Promise<void> {
@@ -368,11 +361,7 @@ export class SessionRuntime {
   /** После запуска: сохранить состояние и пересобрать агента, если просили. */
   async afterTurn(): Promise<void> {
     this.save();
-    if (this.subagentsChanged()) {
-      // профиль сохранён, выключен или отменён (или файл правили руками): список субагентов
-      // инструмента task собирается вместе с агентом
-      this.reloadRequested = true;
-    }
+    // subagents.toml не пересобирает агента: каталог субагентов живой (R1 фазы 6b)
     if (this.reloadRequested || this.reloadAfterTurn) {
       this.reloadRequested = false;
       this.reloadAfterTurn = false;
@@ -395,16 +384,10 @@ export class SessionRuntime {
     }
   }
 
-  private stamp(): string {
-    return subagentStamp(this.workdir, this.env);
-  }
-
-  private subagentsChanged(): boolean {
-    if (this.bundleValue === null || this.subagentsStamp === null) return false;
-    return this.stamp() !== this.subagentsStamp;
-  }
-
-  /** Остановить фоновые задачи и закрыть ресурсы агента (песочницу). */
+  /**
+   * Остановить фоновые задачи и закрыть ресурсы агента (песочницу); отложенные закрытия
+   * старых бандлов дожидаются (отменённые задачи их отпускают).
+   */
   async aclose(): Promise<void> {
     this.unsubscribe();
     await this.background.shutdown();
@@ -414,7 +397,11 @@ export class SessionRuntime {
       this.bundleValue = null;
       return current;
     });
-    if (bundle !== null) await bundle.close();
+    try {
+      if (bundle !== null) await bundle.close();
+    } finally {
+      await Promise.all([...this.closing]);
+    }
   }
 }
 
@@ -642,6 +629,8 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
+      // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
+      background: runtime.background,
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
       previous: runtime.currentBundle,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),

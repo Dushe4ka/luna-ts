@@ -174,13 +174,13 @@ async function launch(
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним
     runtime.config();
-    // Субагентов из subagents.toml в TS пока нет: как и `luna run`, имён нет
+    // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
+    bundle = await runtime.bundle();
     prepared = deps.prepareTurn(runtime.state, body.content, {
       workdir: runtime.workdir,
-      subagentNames: new Set(),
+      subagentNames: bundle.subagents.names(),
     });
     await deps.beforeTurn(runtime.state);
-    bundle = await runtime.bundle();
   } catch (err) {
     // сообщается пользователю, ход не начат
     console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);

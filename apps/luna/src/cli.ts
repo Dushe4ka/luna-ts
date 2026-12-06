@@ -688,7 +688,7 @@ async function runInProcess(
     if (undoOff) emit(undoOff);
     const prepared = prepareTurn(state, prompt, {
       workdir: workspace.root,
-      subagentNames: new Set(),
+      subagentNames: bundle.subagents.names(),
     });
     if (!log.info(sessionId)?.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
     await beforeTurn(state);

@@ -322,6 +322,7 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
             mcpRemoved: async () => {},
             skillsChanged: () => {},
           },
+          subagents: { names: () => new Set<string>() },
           close: async () => {},
         } as unknown as AgentBundle;
       },
