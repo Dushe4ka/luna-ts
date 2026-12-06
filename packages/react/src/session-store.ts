@@ -86,6 +86,14 @@ const isNoticeLevel = (value: unknown): value is NoticeLevel =>
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
+/** Значки статуса задачи в строке списка дел (Python `_apply_event`, `todos`). */
+const TODO_MARKS: Record<string, string> = { completed: "✓", in_progress: "▸", pending: "·" };
+
+/** Список дел одной строкой на задачу, как приглушённая строка Python TUI. */
+function todosText(todos: readonly Record<string, unknown>[]): string {
+  return todos.map((t) => `${TODO_MARKS[str(t.status)] ?? "·"} ${str(t.content)}`).join("\n");
+}
+
 /** Результат фоновой задачи в уведомлении (Python `LunaApp._VERBS`). */
 const BACKGROUND_VERBS = { done: "завершена", failed: "ошибка" } as const;
 
@@ -120,8 +128,17 @@ export class SessionStore {
   private nextId = 0;
   private snapshot: SessionView;
   private dirty = false;
+  /** Кадр запланирован; флаг ставится до `schedule`, чтобы синхронный планировщик не застрял. */
+  private framePending = false;
   private cancelFrame: (() => void) | null = null;
+  /** Поток идущего хода; не `null`, пока `send` читает события. */
   private turnAbort: AbortController | null = null;
+  /** Поток наблюдателя вне хода; `send` обрывает его (Python `stop_watching`). */
+  private watchAbort: AbortController | null = null;
+  /** Откуда пришло применяемое событие: ход (`send`, прямой `apply`) или наблюдатель. */
+  private origin: "turn" | "watch" = "turn";
+  /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
+  private readonly watchApprovals = new Set<string>();
   private disposed = false;
 
   constructor(opts: SessionStoreOptions) {
@@ -149,16 +166,25 @@ export class SessionStore {
     };
   };
 
-  /** Заменить ленту историей сессии (перенос `load_history` / `render_history`). */
+  /**
+   * Заменить ленту историей сессии (перенос `load_history` / `render_history`).
+   *
+   * Во время хода ничего не делает: перерисовка стёрла бы идущий ответ (Python перечитывает
+   * историю только у простаивающей панели). Ход, начавшийся пока история грузилась, тоже
+   * побеждает: ответ сервера отбрасывается.
+   */
   async loadHistory(): Promise<void> {
+    if (this.disposed || this.turnActive()) return;
     let messages: Record<string, unknown>[];
     try {
       messages = await this.client.history(this.sessionId, this.workdir);
     } catch (err) {
+      if (this.disposed || this.turnActive()) return;
       this.resetFeed();
       this.push({ kind: "system", id: this.id(), text: `⚠ ${errorText(err)}` });
       return;
     }
+    if (this.disposed || this.turnActive()) return;
     this.resetFeed();
     for (const m of messages) this.items.push(this.historyItem(m));
     this.changed();
@@ -166,7 +192,8 @@ export class SessionStore {
 
   /** Отправить сообщение и стримить ход в ленту. */
   async send(text: string, opts: { images?: WireImage[] } = {}): Promise<void> {
-    if (this.busy) {
+    if (this.disposed) return;
+    if (this.turnActive()) {
       this.push({
         kind: "notice",
         id: this.id(),
@@ -175,6 +202,10 @@ export class SessionStore {
       });
       return;
     }
+    // один поток на сессию: наблюдатель вне хода закрывается, вызывающий снова запускает
+    // его после хода (Python `stop_watching` в `_send`)
+    this.watchAbort?.abort();
+    this.watchAbort = null;
     this.push({ kind: "user", id: this.id(), text });
     this.busy = true;
     this.error = null;
@@ -190,23 +221,26 @@ export class SessionStore {
       for await (const event of stream) {
         if (this.disposed) break;
         this.track(event);
+        this.origin = "turn";
         this.apply(event);
       }
     } catch (err) {
       this.fail(errorText(err));
     } finally {
-      if (this.turnAbort === abort) this.turnAbort = null;
       this.finishTurn();
     }
   }
 
-  /** Отменить идущий ход. Без хода ничего не делает. */
+  /**
+   * Отменить идущий ход. Без хода ничего не делает. Ошибка отмены — только уведомление:
+   * поток хода ещё идёт, поэтому `busy` и `error` не трогаются (Python `action_cancel_turn`).
+   */
   async cancel(): Promise<void> {
-    if (!this.busy) return;
+    if (!this.turnActive()) return;
     try {
       await this.client.cancel(this.sessionId);
     } catch (err) {
-      this.fail(errorText(err));
+      this.push({ kind: "notice", id: this.id(), level: "error", text: errorText(err) });
     }
   }
 
@@ -230,19 +264,32 @@ export class SessionStore {
   /**
    * Следить за событиями сессии вне хода (`attach`): подтверждения фоновых субагентов и
    * запусков, конец фоновых задач. Текст и инструменты чужого запуска в ленту не идут
-   * (как `ChatPane._watch`). Заканчивается с концом потока или по `signal`.
+   * (как `ChatPane._watch`). Заканчивается с концом потока, по `signal`, при `send` (ход
+   * закрывает наблюдателя, как Python `stop_watching`; после хода вызывающий запускает его
+   * снова) и при `dispose`. Одновременно идёт один наблюдатель: новый вызов закрывает прежний.
    */
   async watchOutOfTurn(signal: AbortSignal): Promise<void> {
-    if (this.busy || signal.aborted) return;
+    if (this.disposed || this.turnActive() || signal.aborted) return;
+    this.watchAbort?.abort();
+    const watch = new AbortController();
+    this.watchAbort = watch;
+    const stop = () => watch.abort();
+    signal.addEventListener("abort", stop, { once: true });
     try {
-      const stream = this.client.attach(this.sessionId, { after: this.lastIndex, signal });
+      const stream = this.client.attach(this.sessionId, {
+        after: this.lastIndex,
+        signal: watch.signal,
+      });
       for await (const event of stream) {
-        if (this.disposed) break;
+        if (this.disposed || watch.signal.aborted) break;
         this.track(event);
         this.applyOutOfTurn(event);
       }
     } catch {
       // Python тоже глотает ServerError наблюдателя: следующий attach попробует снова
+    } finally {
+      signal.removeEventListener("abort", stop);
+      if (this.watchAbort === watch) this.watchAbort = null;
     }
   }
 
@@ -286,6 +333,7 @@ export class SessionStore {
         break;
       case "todos":
         this.todos = event.todos;
+        this.notice("dim", todosText(event.todos));
         break;
       case "notice":
         this.notice(event.level, event.text);
@@ -302,19 +350,22 @@ export class SessionStore {
         return;
       case "turn_done":
         this.closeAssistant();
-        this.approvals = [];
+        this.clearApprovals("turn");
         this.usage = event.usage;
         this.cost = event.cost;
-        this.busy = false;
+        this.endBusy();
         break;
       case "error":
-        this.approvals = [];
-        this.fail(event.message);
-        return;
+        this.clearApprovals("turn");
+        this.closeAssistant();
+        this.error = event.message;
+        this.notice("error", event.message);
+        this.endBusy();
+        break;
       case "cancelled":
-        this.approvals = [];
-        this.notice("warn", INTERRUPTED);
-        this.busy = false;
+        this.clearApprovals("turn");
+        this.notice("dim", INTERRUPTED);
+        this.endBusy();
         break;
       default:
         assertNever(event, "turn event");
@@ -328,8 +379,10 @@ export class SessionStore {
     this.listeners.clear();
     this.cancelFrame?.();
     this.cancelFrame = null;
+    this.framePending = false;
     this.turnAbort?.abort();
-    this.turnAbort = null;
+    this.watchAbort?.abort();
+    this.watchAbort = null;
   }
 
   // --- внутреннее -----------------------------------------------------------------
@@ -339,7 +392,12 @@ export class SessionStore {
     switch (event.event) {
       case "approval_needed":
       case "background_done":
-        this.apply(event);
+        this.origin = "watch";
+        try {
+          this.apply(event);
+        } finally {
+          this.origin = "turn";
+        }
         return;
       case "tool_started":
       case "tool_finished":
@@ -349,14 +407,35 @@ export class SessionStore {
       case "turn_done":
       case "error":
       case "cancelled":
-        if (this.approvals.length > 0) {
-          this.approvals = [];
-          this.changed();
-        }
+        // конец чужого запуска снимает только его подтверждения, не подтверждения нашего хода
+        if (this.clearApprovals("watch")) this.changed();
         return;
       default:
         return;
     }
+  }
+
+  private turnActive(): boolean {
+    return this.turnAbort !== null;
+  }
+
+  /**
+   * Финальное событие снимает `busy`, только если его не держит поток `send`: тот снимает
+   * `busy` сам, когда поток закончится, иначе второй `send` успел бы проскочить в зазор.
+   */
+  private endBusy(): void {
+    if (!this.turnActive()) this.busy = false;
+  }
+
+  /** Снять подтверждения одного происхождения; true, если что-то снято. */
+  private clearApprovals(origin: "turn" | "watch"): boolean {
+    const next = this.approvals.filter(
+      (a) => this.watchApprovals.has(a.call_id) !== (origin === "watch"),
+    );
+    if (origin === "watch") this.watchApprovals.clear();
+    if (next.length === this.approvals.length) return false;
+    this.approvals = next;
+    return true;
   }
 
   private track(event: TurnEvent & { index?: number }): void {
@@ -455,6 +534,7 @@ export class SessionStore {
   private addApprovals(requests: readonly ApprovalRequest[]): void {
     const known = new Set(this.approvals.map((a) => a.call_id));
     const fresh = requests.filter((r) => !known.has(r.call_id));
+    if (this.origin === "watch") for (const r of fresh) this.watchApprovals.add(r.call_id);
     if (fresh.length > 0) this.approvals = [...this.approvals, ...fresh];
   }
 
@@ -463,6 +543,7 @@ export class SessionStore {
     const next = this.approvals.filter((a) => a.call_id !== callId);
     if (next.length === this.approvals.length) return false;
     this.approvals = next;
+    this.watchApprovals.delete(callId);
     this.dirty = true;
     this.changed();
     return true;
@@ -477,10 +558,9 @@ export class SessionStore {
     this.changed();
   }
 
-  /** Ошибка хода или вызова: `error` и уведомление уровня `error`, ход окончен. */
+  /** Ошибка потока хода: `error` и уведомление уровня `error` (`busy` снимет `finishTurn`). */
   private fail(message: string): void {
     this.error = message;
-    this.busy = false;
     this.notice("error", message);
     this.changed();
   }
@@ -493,6 +573,7 @@ export class SessionStore {
     this.dropThought();
     this.closeAssistant();
     for (const callId of [...this.running.keys()]) this.finishTool(callId, false, INTERRUPTED);
+    this.turnAbort = null;
     this.busy = false;
     this.changed();
   }
@@ -500,11 +581,15 @@ export class SessionStore {
   /** Отметить изменение и запланировать одно уведомление на «кадр». */
   private changed(): void {
     this.dirty = true;
-    if (this.disposed || this.cancelFrame !== null) return;
-    this.cancelFrame = this.scheduler.schedule(() => {
+    if (this.disposed || this.framePending) return;
+    this.framePending = true;
+    const cancel = this.scheduler.schedule(() => {
+      this.framePending = false;
       this.cancelFrame = null;
       for (const fn of [...this.listeners]) fn();
     });
+    // синхронный планировщик уже вызвал `fn`: отмена не нужна
+    if (this.framePending) this.cancelFrame = cancel;
   }
 
   private build(): SessionView {
@@ -515,7 +600,7 @@ export class SessionStore {
       approvals: Object.freeze([...this.approvals]),
       usage: this.usage,
       cost: this.cost,
-      todos: this.todos,
+      todos: Object.freeze(this.todos.map((t) => Object.freeze({ ...t }))),
       error: this.error,
     });
   }

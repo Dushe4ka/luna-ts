@@ -189,7 +189,7 @@ describe("SessionStore: лента хода", () => {
     const view = store.getSnapshot();
     expect(shape(view.items)).toEqual([
       { kind: "notice", level: "error", text: "провайдер упал" },
-      { kind: "notice", level: "warn", text: "прервано" },
+      { kind: "notice", level: "dim", text: "прервано" },
     ]);
     expect(view.error).toBe("провайдер упал");
     expect(view.busy).toBe(false);
@@ -512,5 +512,184 @@ describe("SessionStore: события вне хода", () => {
     expect(shape(store.getSnapshot().items)).toEqual([
       { kind: "notice", level: "error", text: "Фоновая задача «bg2» ошибка" },
     ]);
+  });
+});
+
+describe("SessionStore: правки ревью", () => {
+  const approval = (id: string) => ({
+    call_id: id,
+    name: "execute",
+    args: {},
+    description: "",
+    suggested_rule: "",
+  });
+
+  test("неудачный cancel — только уведомление: busy и error не трогаются, второй send не проходит", async () => {
+    const hold = gate();
+    const { client, calls } = fakeClient({ hold: hold.wait });
+    client.cancel = async () => {
+      throw new ServerError("HTTP 500: boom");
+    };
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    const turn = store.send("раз");
+    await store.cancel();
+    const view = store.getSnapshot();
+    expect(view.busy).toBe(true);
+    expect(view.error).toBeNull();
+    expect(view.items.at(-1)).toMatchObject({
+      kind: "notice",
+      level: "error",
+      text: "HTTP 500: boom",
+    });
+    await store.send("два");
+    expect(calls.send).toHaveLength(1);
+    hold.open();
+    await turn;
+    expect(store.getSnapshot().busy).toBe(false);
+  });
+
+  test("финальное событие внутри send не снимает busy раньше конца потока", async () => {
+    const hold = gate();
+    const { store, calls } = makeStore({
+      events: [{ event: "turn_done", usage: usage(1, 1), cost: null, stop_reason: "end_turn" }],
+      hold: hold.wait,
+    });
+    const turn = store.send("раз");
+    for (let i = 0; i < 20 && store.getSnapshot().usage === null; i++) await Promise.resolve();
+    expect(store.getSnapshot().usage).toEqual(usage(1, 1));
+    expect(store.getSnapshot().busy).toBe(true);
+    await store.send("два");
+    expect(calls.send).toHaveLength(1);
+    hold.open();
+    await turn;
+    expect(store.getSnapshot().busy).toBe(false);
+  });
+
+  test("send закрывает наблюдателя: его поздние события не трогают ход", async () => {
+    const late = gate();
+    const { client } = fakeClient({
+      events: [{ event: "approval_needed", value: { action_requests: [approval("t1")] } }],
+    });
+    let watchSignal: AbortSignal | undefined;
+    client.attach = async function* (_sessionId, options) {
+      watchSignal = options?.signal;
+      yield { event: "approval_needed", value: { action_requests: [approval("w1")] } };
+      await late.wait;
+      // чужой запуск закончился, пока шёл наш ход
+      yield { event: "turn_done", usage: usage(0, 0), cost: null, stop_reason: "end_turn" };
+    };
+    const hold = gate();
+    const send = client.send;
+    client.send = async function* (...args) {
+      yield* send(...args);
+      await hold.wait;
+    };
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    const outer = new AbortController();
+    const watching = store.watchOutOfTurn(outer.signal);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot().approvals.map((a) => a.call_id)).toEqual(["w1"]);
+    const turn = store.send("ход");
+    expect(watchSignal?.aborted).toBe(true);
+    expect(outer.signal.aborted).toBe(false);
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    late.open();
+    await watching;
+    // подтверждение хода не снято финалом наблюдателя
+    expect(store.getSnapshot().approvals.map((a) => a.call_id)).toEqual(["w1", "t1"]);
+    hold.open();
+    await turn;
+  });
+
+  test("финал хода снимает только подтверждения хода, не пришедшие вне хода", async () => {
+    const { client } = fakeClient({
+      attach: [{ event: "approval_needed", value: { action_requests: [approval("w1")] } }],
+      events: [
+        { event: "approval_needed", value: { action_requests: [approval("t1")] } },
+        { event: "turn_done", usage: usage(1, 1), cost: null, stop_reason: "end_turn" },
+      ],
+    });
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    await store.watchOutOfTurn(new AbortController().signal);
+    await store.send("ход");
+    expect(store.getSnapshot().approvals.map((a) => a.call_id)).toEqual(["w1"]);
+  });
+
+  test("loadHistory во время хода ничего не делает", async () => {
+    const hold = gate();
+    const { store } = makeStore({
+      hold: hold.wait,
+      history: [{ role: "user", content: "старое" }],
+    });
+    const turn = store.send("новое");
+    await store.loadHistory();
+    expect(shape(store.getSnapshot().items)).toEqual([{ kind: "user", text: "новое" }]);
+    hold.open();
+    await turn;
+  });
+
+  test("синхронный планировщик не застревает", () => {
+    const { client } = fakeClient();
+    const sync: Scheduler = {
+      schedule(fn) {
+        fn();
+        return () => {};
+      },
+    };
+    const store = new SessionStore({ client, sessionId: "s1", workdir: "/w", scheduler: sync });
+    let notified = 0;
+    store.subscribe(() => {
+      notified += 1;
+    });
+    store.apply({ event: "text_delta", text: "a" });
+    store.apply({ event: "text_delta", text: "b" });
+    store.apply({ event: "text_delta", text: "c" });
+    expect(notified).toBe(3);
+  });
+
+  test("todos: копия заморожена и есть приглушённая строка, как в Python", () => {
+    const { store } = makeStore();
+    const todos = [
+      { content: "план", status: "completed" },
+      { content: "код", status: "in_progress" },
+      { content: "тесты", status: "pending" },
+      { content: "?", status: "странный" },
+    ];
+    store.apply({ event: "todos", todos });
+    const view = store.getSnapshot();
+    expect(view.todos).toEqual(todos);
+    expect(view.todos).not.toBe(todos);
+    expect(Object.isFrozen(view.todos)).toBe(true);
+    expect(Object.isFrozen(view.todos[0])).toBe(true);
+    expect(shape(view.items)).toEqual([
+      { kind: "notice", level: "dim", text: "✓ план\n▸ код\n· тесты\n· ?" },
+    ]);
+  });
+
+  test("после dispose send и watchOutOfTurn клиента не зовут", async () => {
+    const { store, calls } = makeStore();
+    store.dispose();
+    await store.send("x");
+    await store.watchOutOfTurn(new AbortController().signal);
+    await store.loadHistory();
+    expect(calls.send).toEqual([]);
+    expect(calls.attach).toEqual([]);
+    expect(store.getSnapshot().items).toEqual([]);
   });
 });
