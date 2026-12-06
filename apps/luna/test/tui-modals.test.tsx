@@ -975,7 +975,7 @@ describe("ModalLayer", () => {
     });
   });
 
-  test("Ctrl+C при открытой модалке доходит до глобального обработчика", async () => {
+  test("Ctrl+C и Ctrl+Q при открытой модалке доходят до глобального обработчика", async () => {
     const seen: string[] = [];
     const answers: boolean[] = [];
     await withRender(
@@ -983,12 +983,14 @@ describe("ModalLayer", () => {
         <ConfirmModal question="точно?" onAnswer={(yes) => answers.push(yes)} />
       </Frame>,
       async (setup) => {
-        await press(setup, () => setup.mockInput.pressKey("c", { ctrl: true }));
-        expect(seen).toEqual(["ctrl+c"]);
-        expect(answers).toEqual([]);
+        await press(setup, () => setup.mockInput.pressKey("q", { ctrl: true }));
         // прочие клавиши по-прежнему не доходят
         await type(setup, "x");
-        expect(seen).toEqual(["ctrl+c"]);
+        expect(seen).toEqual(["ctrl+q"]);
+        // Ctrl+C — последним: рендерер теста по умолчанию закрывается на нём
+        await press(setup, () => setup.mockInput.pressKey("c", { ctrl: true }));
+        expect(seen).toEqual(["ctrl+q", "ctrl+c"]);
+        expect(answers).toEqual([]);
       },
     );
   });

@@ -36,6 +36,7 @@ import {
   createChatController,
   type StatusFields,
 } from "./chat-controller.tsx";
+import { CTRL_C_WINDOW_MS, EXIT_INTERRUPTED } from "./exit-keys.ts";
 import { ChatInput, type ChatInputHandle } from "./input.tsx";
 import { ApprovalModal } from "./modals/approval.tsx";
 import { ModalLayer } from "./modals/layer.tsx";
@@ -51,10 +52,8 @@ import { Transcript } from "./transcript.tsx";
 export const CHAT_MIN_WIDTH = 30;
 /** Период опроса `/agents`, мс (Python `set_interval(3.0, self._tick)`). */
 export const POLL_MS = 3_000;
-/** Окно второго Ctrl+C для выхода, мс. */
-export const CTRL_C_WINDOW_MS = 1_000;
-/** Код выхода по двойному Ctrl+C (как у прерванного процесса). */
-export const EXIT_INTERRUPTED = 130;
+// окно двойного Ctrl+C и код выхода общие с запасным обработчиком `launchTui`
+export { CTRL_C_WINDOW_MS, EXIT_INTERRUPTED };
 
 /** Подсказка Ctrl+C без хода (Python `action_cancel_turn`, дословно). */
 export const EXIT_HINT = "Ctrl+Q или /exit — выйти.";

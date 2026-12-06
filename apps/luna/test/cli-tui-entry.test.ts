@@ -116,7 +116,7 @@ describe("luna opens the TUI", () => {
     expect(props?.env.NO_MOTION).toBe("1");
   });
 
-  test("the terminal background defaults to dark when not measured", async () => {
+  test("a dark measured background reaches the app with the theme left on auto", async () => {
     deps.detectDark = async () => true;
     expect(await main([], deps)).toBe(0);
     expect(launches[0]?.props.darkTerminal).toBe(true);
@@ -173,6 +173,18 @@ describe("checks before the TUI", () => {
     expect(errText()).toContain("luna [--resume ID | --continue]");
     expect(await main(["--bogus"], deps)).toBe(2);
     expect(launches).toHaveLength(0);
+  });
+
+  test("-h and --help: usage on stdout, exit 0, no TUI and no server", async () => {
+    for (const flag of ["-h", "--help"]) {
+      stdout.length = 0;
+      expect(await main([flag], deps)).toBe(0);
+      expect(stdout.join("")).toStartWith("usage: luna [--resume ID | --continue]");
+      expect(stdout.join("")).toContain("luna run [--json]");
+    }
+    expect(errText()).toBe("");
+    expect(launches).toHaveLength(0);
+    expect(servers).toHaveLength(0);
   });
 });
 

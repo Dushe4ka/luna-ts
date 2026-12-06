@@ -168,6 +168,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.out(`luna ${VERSION}\n`);
     return 0;
   }
+  if (argv[0] === "-h" || argv[0] === "--help") {
+    // как argparse Python: справка в stdout и код 0, а не ошибка разбора флагов TUI
+    deps.out(`${USAGE}\n`);
+    return 0;
+  }
   if (argv[0] === "serve") {
     // тяжёлый сервер — только для `serve`: `luna --version` остаётся мгновенным
     const { runServe } = await import("./server/run.ts");

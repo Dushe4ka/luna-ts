@@ -19,6 +19,8 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import { conversations, EventLog, type SessionInfo, toAbsPath, Workspace } from "@luna/core";
+import type { CliRenderer, CliRendererConfig } from "@opentui/core";
+import type { ReactNode } from "react";
 import {
   type CliDeps,
   defaultConnect,
@@ -247,34 +249,69 @@ async function openTui(deps: CliDeps, config: LunaConfig, resumed: string | null
   }
 }
 
+/** Что можно подменить в {@link launchTui} (тесты). */
+export interface LaunchDeps {
+  /** Фабрика рендерера; по умолчанию `createCliRenderer` OpenTUI. */
+  createRenderer?: (config: CliRendererConfig) => Promise<CliRenderer>;
+  /** Корневой компонент; по умолчанию `LunaApp`. */
+  App?: (props: LunaAppProps) => ReactNode;
+  /** Вывод в stderr (сообщение о падении). */
+  err?: (text: string) => void;
+  /** Монотонные часы, мс (окно двойного Ctrl+C запасного обработчика). */
+  now?: () => number;
+}
+
 /**
  * Настоящий рендерер: `createCliRenderer({ exitOnCtrlC: false })` (Ctrl+C разбирает
  * `LunaApp`), `LunaApp` до `onExit`, затем `destroy()` и ожидание `closed` — терминал
  * восстановлен и при исключении. Сигналы (SIGINT/SIGTERM/SIGHUP) завершают TUI с кодом сигнала;
  * свои обработчики ставятся до рендерера, поэтому срабатывают раньше его `exitSignals`.
+ *
+ * Защита от «застревания»:
+ * - `LunaApp` обёрнут в {@link CrashGuard}: ошибка отрисовки — выход с кодом 1, после
+ *   `destroy()` в stderr `luna: <сообщение>`;
+ * - запасной обработчик клавиш на `renderer.keyInput` работает и без дерева приложения:
+ *   Ctrl+Q — выход 0, второй Ctrl+C в течение секунды — 130.
  */
-export async function launchTui(launch: TuiLaunch): Promise<number> {
-  const [{ createCliRenderer }, { createRoot }, { LunaApp }] = await Promise.all([
-    import("@opentui/core"),
-    import("@opentui/react"),
-    import("./app.tsx"),
-  ]);
+export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promise<number> {
+  const [{ createCliRenderer }, { createRoot }, { LunaApp }, { CrashGuard }, { exitKeyHandler }] =
+    await Promise.all([
+      import("@opentui/core"),
+      import("@opentui/react"),
+      import("./app.tsx"),
+      import("./crash-guard.tsx"),
+      import("./exit-keys.ts"),
+    ]);
+  const App = deps.App ?? LunaApp;
+  const err = deps.err ?? ((text: string) => void process.stderr.write(text));
   const { promise: exited, resolve: exit } = Promise.withResolvers<number>();
+  let crash: unknown = null;
+  const onCrash = (error: unknown): void => {
+    crash ??= error;
+    exit(1);
+  };
   const handlers = CANCEL_SIGNALS.map((signal) => {
     const handler = () => exit(SIGNAL_EXIT[signal]);
     process.once(signal, handler);
     return [signal, handler] as const;
   });
-  let renderer: Awaited<ReturnType<typeof createCliRenderer>> | null = null;
+  const onKey = exitKeyHandler(exit, deps.now);
+  let renderer: CliRenderer | null = null;
   let root: ReturnType<typeof createRoot> | null = null;
   try {
-    renderer = await createCliRenderer({
+    renderer = await (deps.createRenderer ?? createCliRenderer)({
       exitOnCtrlC: false,
       // рендерер разрушили не мы (сигнал из его `exitSignals`): выйти, а не висеть
       onDestroy: () => exit(0),
     });
+    // раньше обработчиков приложения: выход работает, даже если дерево разобрано
+    renderer.keyInput.on("keypress", onKey);
     root = createRoot(renderer);
-    root.render(<LunaApp {...launch.props} onExit={exit} />);
+    root.render(
+      <CrashGuard onCrash={onCrash}>
+        <App {...launch.props} onExit={exit} />
+      </CrashGuard>,
+    );
     return await exited;
   } finally {
     for (const [signal, handler] of handlers) process.off(signal, handler);
@@ -284,9 +321,15 @@ export async function launchTui(launch: TuiLaunch): Promise<number> {
       // дерево уже разобрано: терминал всё равно вернёт `destroy`
     }
     if (renderer !== null) {
-      renderer.destroy();
-      await closedWithin(renderer.closed, CLOSE_WAIT_MS);
+      try {
+        renderer.keyInput.off("keypress", onKey);
+      } finally {
+        renderer.destroy();
+        await closedWithin(renderer.closed, CLOSE_WAIT_MS);
+      }
     }
+    // после `destroy`: терминал уже восстановлен, сообщение не затрёт полноэкранный режим
+    if (crash !== null) err(`luna: ${errorText(crash)}\n`);
   }
 }
 
