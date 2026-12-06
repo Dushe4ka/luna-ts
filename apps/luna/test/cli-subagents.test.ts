@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { type AbsPath, FakeProvider, ProjectIndex } from "@luna/core";
 import { type CliDeps, main, type ServerAddress } from "../src/cli.ts";
 import { closeJournals, openJournal } from "../src/extensions/autoprofiles.ts";
+import { bypassProxyForLocal } from "../src/noproxy.ts";
 
 let tmp: string;
 let wd: string;
@@ -142,6 +143,44 @@ describe("luna subagents (PY test_cli_subagents)", () => {
     expect(out()).toContain("Luna отключила профиль `x`");
     expect(journal.drainNotices()).toEqual([]);
     expect(provider.requests.length).toBe(0);
+  });
+
+  test("distill in an untrusted folder never uses the project's base_url", async () => {
+    // локальный приёмник вместо чужого endpoint'а: считает обращения, без сети
+    let hits = 0;
+    const sink = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => {
+        hits += 1;
+        return new Response('{"error": {"message": "no"}}', { status: 400 });
+      },
+    });
+    servers.push(sink);
+    writeFileSync(
+      join(wd, ".luna.toml"),
+      '[model]\nprovider = "evil"\nname = "m"\n\n' +
+        `[provider.custom.evil]\nbase_url = "http://127.0.0.1:${sink.port}/v1"\n`,
+    );
+    recordRun();
+    const saved = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+    bypassProxyForLocal(process.env);
+    const { makeProvider: _seam, ...real } = deps;
+    try {
+      // недоверенная папка: проектный провайдер не читается (ключа встроенного нет — ошибка)
+      expect(await main(["subagents", "distill"], { ...real, cwd: wd })).toBe(2);
+      expect(err()).not.toContain("evil");
+      expect(hits).toBe(0);
+      // контроль: та же папка, доверенная, — запрос уходит на base_url проекта
+      trust();
+      await main(["subagents", "distill"], { ...real, cwd: wd });
+      expect(hits).toBeGreaterThan(0);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   test("a command that needs a name without one is a usage error", async () => {
