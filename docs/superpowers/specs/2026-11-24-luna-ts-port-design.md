@@ -206,6 +206,17 @@ MCP (stdio + streamable HTTP, OAuth, `manage_mcp`), скилы (`manage_skills`)
 
 Приёмка: ACP-сессия в Zed; MCP-сервер из `mcp.json` пользователя работает.
 
+Отличия фазы 6c от Python (рулинги плана `2026-12-06-luna-ts-phase6c-acp-lsp`):
+
+- **R2.** Ход ACP идёт через машинерию сервера (`RuntimeRegistry`, `makeSessionBuild`,
+  `prepareTurn`/`beforeTurn`, `runtime.lock`, `afterTurn`): в редакторе работают `@file`,
+  `@name`, журнал `/undo` и уведомления автопрофилей. Python вызывал голый `agent.run`.
+- **R3.** `session/new` и `session/load` для недоверенной папки отказывают `invalid_params`
+  с `NOT_TRUSTED_MESSAGE`. Python доверие не проверял (баг: чужой репозиторий в редакторе
+  запускал свои `.luna`-хуки и MCP-серверы).
+- **R5.** LSP-серверы — только из `PATH` по фиксированной таблице, без автоскачивания
+  (`multilspy` скачивал сам — риск цепочки поставок); `luna doctor` подсказывает, что поставить.
+
 ### Фаза 7. Режим команды
 
 Перенос 2a (доска, лидер, профиль прав, git-вливание, отчёт, защита от сна,

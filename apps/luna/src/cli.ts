@@ -136,6 +136,7 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
+       luna acp
        luna --version`;
 
 function parseCliArgs(args: string[]) {
@@ -212,6 +213,8 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     agents: async () => (await import("./cli/subagents.ts")).runAgents,
     subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
     models: async () => (await import("./cli/models.ts")).runModels,
+    // stdout — канал протокола: `runAcp` сам перенаправляет `console.log` до тяжёлых импортов
+    acp: async () => (await import("./acp/run.ts")).runAcp,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
       return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });

@@ -172,6 +172,27 @@ describe("luna CLI", () => {
     expect(await main(["run", "x"], deps)).toBe(1);
   });
 
+  test("luna acp: extra arguments are a usage error", async () => {
+    expect(await main(["acp", "extra"], deps)).toBe(2);
+    expect(stderr.join("")).toBe("luna acp: unexpected arguments\n");
+  });
+
+  test("luna acp refuses a terminal stdout (Python `_stdout_is_a_stream`)", async () => {
+    const { runAcp, stdoutIsPipe } = await import("../src/acp/run.ts");
+    expect(stdoutIsPipe({ isTTY: true })).toBe(false);
+    expect(stdoutIsPipe({ isTTY: false })).toBe(true);
+    expect(stdoutIsPipe({})).toBe(true);
+    expect(await runAcp([], deps, { isTTY: true })).toBe(2);
+    expect(stderr.join("")).toBe(
+      "luna acp: stdin and stdout must be pipes; this command is launched by an editor\n",
+    );
+  });
+
+  test("usage lists luna acp", async () => {
+    expect(await main(["fly"], deps)).toBe(2);
+    expect(stderr.join("")).toContain("luna acp\n");
+  });
+
   test("unknown command and missing prompt", async () => {
     expect(await main(["fly"], deps)).toBe(2);
     expect(await main(["run"], deps)).toBe(2);
