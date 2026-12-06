@@ -790,6 +790,22 @@ describe("/theme (PY builtin.py `_theme`, R7)", () => {
     expect(result.effects).toEqual({ theme: "auto" });
   });
 
+  test("сбой записи конфига — уведомление об ошибке, тема всё равно применяется", async () => {
+    const env = bareEnv();
+    // каталог конфига — файл: запись падает с ошибкой файловой системы (`code`)
+    const blocker = join(tmp, "not-a-dir");
+    writeFileSync(blocker, "");
+    (env as { env: Record<string, string | undefined> }).env = {
+      ...env.env,
+      XDG_CONFIG_HOME: blocker,
+    };
+    const result = await run(env, "/theme daymoon");
+    expect(result.effects).toEqual({ theme: "daymoon" });
+    expect(result.notices[0]?.level).toBe("error");
+    expect(result.notices[0]?.text).toStartWith("не удалось сохранить: ");
+    expect(result.notices[1]).toEqual({ level: "info", text: "тема → Дневная луна" });
+  });
+
   test("неизвестная тема — ошибка со списком, без эффектов и без записи", async () => {
     const env = bareEnv();
     const result = await run(env, "/theme nope");

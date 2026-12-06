@@ -7,12 +7,16 @@
  */
 import { pyRepr } from "@luna/core";
 import { setConfigValues } from "../config/config.ts";
+import { LunaConfigError } from "../config/credentials.ts";
 import type { Notice } from "../turn/engine.ts";
 import { AUTO, AUTO_TITLE, loadThemes } from "../ui/themes/index.ts";
 import { commandResult } from "./base.ts";
 import { register } from "./registry.ts";
 
-const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+/** Ошибка конфига или файловой системы (Python ловит `OSError` и `LunaConfigError`). */
+const isSaveError = (err: unknown): err is Error =>
+  err instanceof LunaConfigError ||
+  (err instanceof Error && typeof (err as NodeJS.ErrnoException).code === "string");
 
 register(
   "/theme",
@@ -41,7 +45,8 @@ register(
     try {
       setConfigValues({ "ui.theme": arg }, env.env);
     } catch (err) {
-      notices.unshift({ level: "error", text: `не удалось сохранить: ${errorText(err)}` });
+      if (!isSaveError(err)) throw err;
+      notices.unshift({ level: "error", text: `не удалось сохранить: ${err.message}` });
     }
     return commandResult({ notices, effects: { theme: arg } });
   },

@@ -398,6 +398,12 @@ export function createChatController(deps: ChatControllerDeps) {
         return;
       }
       const light = allowedWhileBusy(content, deps.live().commands);
+      if (isBusy() && !light) {
+        // синхронно, до любого await: быстрый второй Enter не проскочит (Python ставит `busy`
+        // до воркера)
+        deps.toast(BUSY_REFUSAL, { level: "warn" });
+        return;
+      }
       const midTurn = isBusy() && light;
       void runLine(content, !light, midTurn);
     },

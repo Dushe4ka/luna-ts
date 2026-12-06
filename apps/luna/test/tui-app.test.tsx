@@ -280,21 +280,23 @@ describe("сквозной ход", () => {
 
   test("Ctrl+C: без хода — подсказка; во время хода — отмена; дважды — выход 130", async () => {
     const gate = Promise.withResolvers<void>();
+    // поддельные часы: окно второго Ctrl+C не зависит от скорости кадров (Windows CI)
+    const clock = { ms: 0 };
     const { setup: s, exits } = await start({
       server: { wrap: (p) => gated(p, gate.promise) },
+      props: { now: () => clock.ms },
     });
     await ctrl(s, "c");
     await frameUntil(s, (f) => f.includes(EXIT_HINT));
     expect(exits).toEqual([]);
-    await act(async () => {
-      await Bun.sleep(1_100);
-    });
+    clock.ms += 1_001; // окно закрылось
     await type(s, "long job");
     await enter(s);
     await frameUntil(s, (f) => f.includes("Luna думает"));
     await ctrl(s, "c");
     await frameUntil(s, (f) => f.includes("прервано"));
     expect(exits).toEqual([]);
+    clock.ms += 999; // ещё в окне
     await ctrl(s, "c");
     expect(exits).toEqual([EXIT_INTERRUPTED_CODE]);
     gate.resolve();
@@ -664,5 +666,124 @@ describe("тосты", () => {
     expect(row).toBeLessThan(6);
     expect(line.indexOf("тема x")).toBeGreaterThan(130 / 2);
     expect(line).toContain("▌");
+  });
+});
+
+describe("правки ревью задачи 5", () => {
+  test("опрос: тик во время идущего опроса второй запрос не начинает", async () => {
+    const { setup: s, client } = await start({ props: { pollMs: 60_000 } });
+    const gate = Promise.withResolvers<Record<string, unknown>>();
+    const agents = spyOn(client, "agents").mockImplementation(() => gate.promise);
+    const { AgentsPoller } = await import("../src/tui/agents-poll.ts");
+    const poller = new AgentsPoller({
+      agents: () => client.agents(),
+      openSessionId: () => "t1",
+      isBusy: () => false,
+      sessionsRunning: () => true,
+      toast: () => {},
+      refreshSessions: async () => {},
+      reloadHistory: async () => {},
+      watch: () => {},
+    });
+    const first = poller.tick();
+    await poller.tick();
+    expect(agents).toHaveBeenCalledTimes(1);
+    gate.resolve({ runs: [], tasks: [] });
+    await first;
+    await poller.tick();
+    expect(agents).toHaveBeenCalledTimes(2);
+    expect(s).toBeDefined();
+  });
+
+  test("таймер опроса снимается при размонтировании", async () => {
+    const created: unknown[] = [];
+    const cleared: unknown[] = [];
+    const realSet = globalThis.setInterval;
+    const realClear = globalThis.clearInterval;
+    const setSpy = spyOn(globalThis, "setInterval").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      const id = realSet(fn, ms);
+      if (ms === 4_321) created.push(id);
+      return id;
+    }) as typeof setInterval);
+    const clearSpy = spyOn(globalThis, "clearInterval").mockImplementation(((id: unknown) => {
+      cleared.push(id);
+      realClear(id as ReturnType<typeof setInterval>);
+    }) as typeof clearInterval);
+    try {
+      const { setup: s } = await start({ props: { pollMs: 4_321 } });
+      expect(created).toHaveLength(1);
+      act(() => s.renderer.destroy());
+      setup = null;
+      expect(cleared).toContain(created[0]);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  });
+
+  test("смена сессии освобождает прежнее хранилище", async () => {
+    const disposed: string[] = [];
+    const original = SessionStore.prototype.dispose;
+    SessionStore.prototype.dispose = function (this: SessionStore) {
+      disposed.push(this.sessionId);
+      original.call(this);
+    };
+    try {
+      const { setup: s } = await start({
+        beforeRender: (app) => {
+          seed(app.state.log, project, "session one", "t1");
+          seed(app.state.log, project, "session two", "t2");
+        },
+      });
+      await frameUntil(s, (f) => f.includes("› session one"));
+      await type(s, "/resume t2");
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("› session two") && !f.includes("› session one"));
+      expect(disposed).toContain("t1");
+      expect(disposed).not.toContain("t2");
+    } finally {
+      SessionStore.prototype.dispose = original;
+    }
+  });
+
+  test("/sessions — выбор сессии модалкой", async () => {
+    const { setup: s } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "session one", "t1");
+        seed(app.state.log, project, "session two", "t2");
+      },
+    });
+    await frameUntil(s, (f) => f.includes("› session one") && f.includes("session two"));
+    await type(s, "/sessions");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Сессии") && f.includes("СЕГОДНЯ"));
+    // выделена текущая (t1); выбираем соседнюю строку с «session two»
+    const frame = s.captureCharFrame();
+    const rows = frame.split("\n");
+    const one = rows.findIndex((r) => r.includes("│") && /session one {2}/.test(r));
+    const two = rows.findIndex((r) => r.includes("│") && /session two {2}/.test(r));
+    const arrow = two < one ? "up" : "down";
+    await press(s, () => s.mockInput.pressArrow(arrow));
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("› session two") && !f.includes("Сессии "));
+  });
+
+  test("быстрый второй Enter во время хода отказывается сразу", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { setup: s, client } = await start({ server: { wrap: (p) => gated(p, gate.promise) } });
+    const send = spyOn(client, "send");
+    await type(s, "первый");
+    await press(s, () => {
+      s.mockInput.pressEnter();
+    });
+    await type(s, "второй");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("Дождитесь окончания ответа."));
+    expect(send).toHaveBeenCalledTimes(1);
+    gate.resolve();
+    await frameUntil(s, (f) => !f.includes("Luna думает"));
   });
 });

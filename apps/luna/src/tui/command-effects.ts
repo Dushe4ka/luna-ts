@@ -40,7 +40,7 @@ export interface CommandEffects {
   session: string | null;
   /** Промпт команды уходит с `reload_after` (`reload_after_turn`, `/init`). */
   reloadAfterTurn: boolean;
-  /** Сменилась модель/провайдер, план, `@file` или журнал `/undo`: перечитать строку статуса. */
+  /** Провайдер, на который переключилась команда (`provider`); `null` — не переключалась. */
   provider: string | null;
   /** Были ли эффекты вообще (Python `if effects: refresh_state()`). */
   any: boolean;

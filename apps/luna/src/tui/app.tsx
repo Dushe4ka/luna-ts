@@ -80,6 +80,8 @@ export interface LunaAppProps {
   onExit?(code: number): void;
   /** Период опроса `/agents`, мс (тесты укорачивают); по умолчанию {@link POLL_MS}. */
   pollMs?: number;
+  /** Монотонные часы, мс (окно двойного Ctrl+C); тесты подставляют свои. */
+  now?: () => number;
 }
 
 /** Приложение TUI; тема и анимация — свои провайдеры контекста внутри. */
@@ -165,6 +167,9 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   });
 
   const input = useRef<ChatInputHandle>(null);
+  // свежие пропсы для контроллера (создан один раз) и клавиш: поздняя смена `onExit` и т. п.
+  const latestProps = useRef(props);
+  latestProps.current = props;
   const busy = view.busy || lines > 0;
   const live = useRef({ store, sessionId, busy, commands, sessionsView });
   live.current = { store, sessionId, busy, commands, sessionsView };
@@ -184,11 +189,11 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
       setModals,
       setStatus,
       onTheme: props.onTheme,
-      openSession: (id, checkBusy) => openSession(id, checkBusy),
-      newSession: (checkBusy) => newSession(checkBusy),
+      openSession: (id, checkBusy) => actions.current.openSession(id, checkBusy),
+      newSession: (checkBusy) => actions.current.newSession(checkBusy),
       refreshSessions: () => sessions.refresh(),
       hideBanner: () => setBanner(false),
-      exit: (code) => props.onExit?.(code),
+      exit: (code) => latestProps.current.onExit?.(code),
     }),
   );
 
@@ -268,6 +273,10 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
     openSession(id, false);
   }
 
+  // контроллер зовёт действия последнего рендера, а не первого
+  const actions = useRef({ openSession, newSession });
+  actions.current = { openSession, newSession };
+
   const lastCtrlC = useRef(Number.NEGATIVE_INFINITY);
   const fitsSidebar = width >= SIDEBAR_WIDTH + CHAT_MIN_WIDTH;
   const showSidebar = sidebarOn && fitsSidebar;
@@ -281,9 +290,9 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
       switch (key.name) {
         case "c": {
           key.preventDefault();
-          const now = performance.now();
+          const now = (latestProps.current.now ?? performance.now.bind(performance))();
           if (now - lastCtrlC.current < CTRL_C_WINDOW_MS) {
-            props.onExit?.(EXIT_INTERRUPTED);
+            latestProps.current.onExit?.(EXIT_INTERRUPTED);
             return;
           }
           lastCtrlC.current = now;
@@ -293,7 +302,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
         }
         case "q":
           key.preventDefault();
-          props.onExit?.(0);
+          latestProps.current.onExit?.(0);
           return;
         case "b":
           key.preventDefault();
