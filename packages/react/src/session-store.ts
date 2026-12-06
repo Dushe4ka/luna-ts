@@ -33,6 +33,13 @@ export type Item =
       preview: string;
       status: "running" | "ok" | "failed";
       detail: string;
+      /**
+       * Когда хранилище увидело `tool_started`, мс по часам `now`. Только у живых вызовов: у
+       * истории времени нет (не хранится), как в Python.
+       */
+      startedAt?: number;
+      /** Когда вызов завершился (`tool_finished` или обрыв хода), мс по часам `now`. */
+      finishedAt?: number;
     }
   | { kind: "notice"; id: string; level: NoticeLevel; text: string }
   /** Ответы slash-команд, справка, ошибки загрузки. */
@@ -65,6 +72,8 @@ export interface SessionStoreOptions {
   scheduler?: Scheduler;
   /** Часы и сон наблюдателя вне хода; по умолчанию — {@link realWatchTimers}. */
   timers?: WatchTimers;
+  /** Часы для длительности инструментов, мс; по умолчанию — `timers.now()`. */
+  now?: () => number;
 }
 
 /** Часы и сон цикла наблюдателя; тесты подставляют поддельные. */
@@ -144,6 +153,7 @@ export class SessionStore {
   private readonly workdir: string;
   private readonly scheduler: Scheduler;
   private readonly timers: WatchTimers;
+  private readonly now: () => number;
   private readonly listeners = new Set<() => void>();
 
   private items: Item[] = [];
@@ -193,6 +203,8 @@ export class SessionStore {
     this.workdir = opts.workdir;
     this.scheduler = opts.scheduler ?? frameScheduler;
     this.timers = opts.timers ?? realWatchTimers;
+    const timers = this.timers;
+    this.now = opts.now ?? (() => timers.now());
     this.snapshot = this.build();
   }
 
@@ -403,6 +415,7 @@ export class SessionStore {
           preview: event.args_preview,
           status: "running",
           detail: "",
+          startedAt: this.now(),
         });
         break;
       case "tool_finished":
@@ -616,7 +629,9 @@ export class SessionStore {
     if (at === undefined) return;
     this.running.delete(callId);
     const item = this.items[at];
-    if (item?.kind === "tool") this.items[at] = { ...item, status: ok ? "ok" : "failed", detail };
+    if (item?.kind === "tool") {
+      this.items[at] = { ...item, status: ok ? "ok" : "failed", detail, finishedAt: this.now() };
+    }
   }
 
   private notice(level: NoticeLevel, text: string): void {

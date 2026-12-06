@@ -6,15 +6,14 @@
  * следует за новым текстом; прокрутка вверх отлипает, новый ход (новое сообщение пользователя
  * или начало работы) снова опускает ленту вниз и прилипает.
  *
- * Длительность инструмента: в `Item` нет времени, поэтому лента сама запоминает по `callId`,
- * когда впервые увидела вызов бегущим и когда — завершённым. У истории (вызов сразу завершён)
- * длительности нет, как в Python.
+ * Длительность инструмента берётся из `startedAt`/`finishedAt` элемента (их ставит
+ * `SessionStore`); у истории их нет, как в Python.
  */
 
 import { assertNever } from "@luna/protocol";
 import type { Item, SessionView } from "@luna/react";
 import type { ScrollBoxRenderable } from "@opentui/core";
-import { type ReactNode, useEffect, useRef } from "react";
+import { createContext, memo, type ReactNode, useContext, useEffect, useRef } from "react";
 import { VERSION } from "../version.ts";
 import { LunaBanner } from "./banner.tsx";
 import {
@@ -27,14 +26,11 @@ import {
 } from "./messages.tsx";
 import { ToolRow } from "./tool-row.tsx";
 
-/** Моменты, когда лента увидела вызов бегущим и завершённым, мс. */
-interface ToolTimes {
-  startedAt: number;
-  finishedAt?: number;
-}
-
-/** Монотонные часы по умолчанию, мс. */
-const monotonicMs = () => performance.now();
+/**
+ * Пробник отрисовки элементов ленты (только для тестов): вызывается с `id` элемента при каждом
+ * рендере `ItemView`. Так тест проверяет, что дельта стриминга не перерисовывает готовые блоки.
+ */
+export const ItemRenderProbe = createContext<((id: string) => void) | null>(null);
 
 /**
  * Показывать ли «Luna думает»: ход идёт, а текста ответа после последнего сообщения
@@ -51,9 +47,13 @@ export function isThinking(view: SessionView): boolean {
     .some((item) => item.kind === "assistant" && item.text !== "");
 }
 
-/** Один элемент ленты. */
-function ItemView(props: { item: Item; first: boolean; times: ToolTimes | undefined }): ReactNode {
+/**
+ * Один элемент ленты под `memo`: элементы снимка неизменяемы (хранилище заменяет только
+ * изменившийся), поэтому дельта стриминга перерисовывает лишь растущий блок ответа.
+ */
+const ItemView = memo(function ItemView(props: { item: Item; first: boolean }): ReactNode {
   const { item } = props;
+  useContext(ItemRenderProbe)?.(item.id);
   switch (item.kind) {
     case "user":
       return <UserMessage text={item.text} first={props.first} />;
@@ -63,45 +63,17 @@ function ItemView(props: { item: Item; first: boolean; times: ToolTimes | undefi
       return <SystemMessage text={item.text} />;
     case "notice":
       return <NoticeRow level={item.level} text={item.text} />;
-    case "tool": {
-      const t = props.times;
-      return (
-        <ToolRow
-          item={item}
-          {...(t !== undefined ? { startedAt: t.startedAt } : {})}
-          {...(t?.finishedAt !== undefined ? { finishedAt: t.finishedAt } : {})}
-        />
-      );
-    }
+    case "tool":
+      return <ToolRow item={item} />;
     default:
       return assertNever(item, "transcript item");
   }
-}
+});
 
-/**
- * Лента сессии. `banner` — луна и вордмарк первым элементом (один раз на открытую сессию);
- * `now` — часы для длительности инструментов (мс), подменяются в тестах.
- */
-export function Transcript(props: {
-  view: SessionView;
-  banner?: boolean;
-  now?: () => number;
-}): ReactNode {
+/** Лента сессии. `banner` — луна и вордмарк первым элементом (один раз на открытую сессию). */
+export function Transcript(props: { view: SessionView; banner?: boolean }): ReactNode {
   const { view } = props;
-  const now = props.now ?? monotonicMs;
   const scroll = useRef<ScrollBoxRenderable>(null);
-
-  // время живых вызовов: запоминается при первом взгляде на бегущий и на завершённый вызов
-  const times = useRef(new Map<string, ToolTimes>());
-  for (const item of view.items) {
-    if (item.kind !== "tool") continue;
-    const known = times.current.get(item.callId);
-    if (item.status === "running") {
-      if (known === undefined) times.current.set(item.callId, { startedAt: now() });
-    } else if (known !== undefined && known.finishedAt === undefined) {
-      known.finishedAt = now();
-    }
-  }
 
   // новый ход — снова вниз и прилипнуть
   const userCount = view.items.reduce((n, item) => n + (item.kind === "user" ? 1 : 0), 0);
@@ -121,12 +93,7 @@ export function Transcript(props: {
     <scrollbox ref={scroll} flexGrow={1} stickyScroll stickyStart="bottom">
       {props.banner ? <LunaBanner version={VERSION} /> : null}
       {view.items.map((item, i) => (
-        <ItemView
-          key={item.id}
-          item={item}
-          first={i === 0}
-          times={item.kind === "tool" ? times.current.get(item.callId) : undefined}
-        />
+        <ItemView key={item.id} item={item} first={i === 0} />
       ))}
       {thinking ? <ThinkingRow withThought={thought !== ""} /> : null}
       {thought !== "" ? <ThoughtLine text={thought} /> : null}

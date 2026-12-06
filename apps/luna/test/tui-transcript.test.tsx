@@ -7,7 +7,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Item, SessionView } from "@luna/react";
+import { type Item, SessionStore, type SessionView } from "@luna/react";
 import type { CapturedSpan } from "@opentui/core";
 import { MockTreeSitterClient } from "@opentui/core/testing";
 import { testRender } from "@opentui/react/test-utils";
@@ -22,7 +22,7 @@ import {
   type TuiTheme,
 } from "../src/tui/theme.ts";
 import { ToolRow } from "../src/tui/tool-row.tsx";
-import { Transcript } from "../src/tui/transcript.tsx";
+import { ItemRenderProbe, Transcript } from "../src/tui/transcript.tsx";
 import { loadThemes, type ThemeSpec } from "../src/ui/themes/index.ts";
 
 const home = mkdtempSync(join(tmpdir(), "luna-tui-transcript-"));
@@ -95,22 +95,11 @@ interface Handle {
   set: (view: SessionView) => void;
 }
 
-/** Лента с подменяемым снимком (стриминг, новые элементы) и часами. */
-function LiveTranscript(props: {
-  initial: SessionView;
-  handle: Handle;
-  now?: () => number;
-  banner?: boolean;
-}): ReactNode {
+/** Лента с подменяемым снимком (стриминг, новые элементы). */
+function LiveTranscript(props: { initial: SessionView; handle: Handle }): ReactNode {
   const [view, setView] = useState(props.initial);
   props.handle.set = setView;
-  return (
-    <Transcript
-      view={view}
-      {...(props.now !== undefined ? { now: props.now } : {})}
-      {...(props.banner !== undefined ? { banner: props.banner } : {})}
-    />
-  );
+  return <Transcript view={view} />;
 }
 
 /** Дождаться эффектов (создание `SyntaxStyle`) и отрисовать кадр. */
@@ -172,6 +161,21 @@ describe("literal", () => {
     expect(literal("x\x07y\x00z\x7f\x9b")).toBe("xyz");
     expect(literal("строка 1\r\nстрока 2\tтаб")).toBe("строка 1\nстрока 2\tтаб");
     expect(literal("одинокий \x1b")).toBe("одинокий ");
+  });
+
+  test("C1 CSI/OSC с параметрами и оборванные в конце последовательности", () => {
+    expect(literal("\x9b31mкрасный\x9b0m")).toBe("красный");
+    expect(literal("a\x9d0;заголовок\x9cb")).toBe("ab");
+    expect(literal("текст\x1b[31")).toBe("текст");
+    expect(literal("текст\x1b[")).toBe("текст");
+    expect(literal("текст\x9b1;2")).toBe("текст");
+    expect(literal("текст\x1b]0;оборванный заголовок")).toBe("текст");
+  });
+
+  test("эмодзи и кириллица сохраняются", () => {
+    const text = "Привет 😀 мир 👩‍💻 ёЁ 日本語\n\tотступ";
+    expect(literal(text)).toBe(text);
+    expect(literal("\x1b[1mПривет 😀\x1b[0m")).toBe("Привет 😀");
   });
 
   test("разметку не трогает", () => {
@@ -305,8 +309,10 @@ describe("строка инструмента", () => {
     const item = tool("bash", "ls", "ok", "3 файла");
     const { frame, spans } = await frameOf(
       <box flexDirection="column">
-        <ToolRow item={item} startedAt={1000} finishedAt={2200} />
-        <ToolRow item={tool("bash", "rm x", "failed", "boom")} startedAt={5000} finishedAt={5000} />
+        <ToolRow item={{ ...item, startedAt: 1000, finishedAt: 2200 }} />
+        <ToolRow
+          item={{ ...tool("bash", "rm x", "failed", "boom"), startedAt: 5000, finishedAt: 5000 }}
+        />
       </box>,
     );
     const lines = linesOf(frame);
@@ -327,7 +333,7 @@ describe("строка инструмента", () => {
 
   test("без превью — только имя; тихий успех живьём — только длительность", async () => {
     const { frame } = await frameOf(
-      <ToolRow item={tool("todo", "", "ok", "")} startedAt={0} finishedAt={300} />,
+      <ToolRow item={{ ...tool("todo", "", "ok", ""), startedAt: 0, finishedAt: 300 }} />,
     );
     const lines = linesOf(frame);
     const row = lineIndex(frame, "✓ todo");
@@ -335,29 +341,84 @@ describe("строка инструмента", () => {
     expect(lines[row + 1]).toBe("   ▌   └ 0.3s");
   });
 
-  test("лента считает длительность живого инструмента по своим часам", async () => {
-    let clock = 10_000;
+  test("время из SessionStore: быстрый инструмент (старт и финиш в одном кадре) — · 0.0s", async () => {
+    const unused = async () => {
+      throw new Error("не нужен");
+    };
+    const store = new SessionStore({
+      client: {
+        send: unused as never,
+        attach: unused as never,
+        decide: unused,
+        cancel: unused,
+        history: unused,
+        runCommand: unused,
+      },
+      sessionId: "s",
+      workdir: "/w",
+      scheduler: { schedule: () => () => {} },
+      now: () => 42_000,
+    });
+    store.apply({
+      event: "tool_started",
+      call_id: "c1",
+      name: "bash",
+      args: {},
+      args_preview: "true",
+    });
+    store.apply({
+      event: "tool_finished",
+      call_id: "c1",
+      name: "bash",
+      ok: true,
+      detail: "",
+      duration: 0,
+    });
+    const { frame } = await frameOf(<Transcript view={store.getSnapshot()} />);
+    const lines = linesOf(frame);
+    expect(lines[lineIndex(frame, "✓ bash") + 1]).toBe("   ▌   └ 0.0s");
+    store.dispose();
+  });
+});
+
+describe("memo: стриминг не перерисовывает готовые блоки", () => {
+  test("дельта ответа перерисовывает только растущий блок", async () => {
+    const renders = new Map<string, number>();
+    const probe = (id: string) => renders.set(id, (renders.get(id) ?? 0) + 1);
     const handle: Handle = { set: () => {} };
-    const id = "t1";
-    const running = viewOf([user("go"), tool("bash", "sleep 1", "running", "", id)], {
-      busy: true,
+    const done = [
+      user("вопрос"),
+      luna("Готовый ответ **жирный**."),
+      tool("bash", "ls", "ok", "3 файла"),
+      notice("info", "к сведению"),
+    ];
+    const streaming = (text: string): Item => ({
+      kind: "assistant",
+      id: "live",
+      text,
+      done: false,
     });
     const setup = await testRender(
       <Shell>
-        <LiveTranscript initial={running} handle={handle} now={() => clock} />
+        <ItemRenderProbe.Provider value={probe}>
+          <LiveTranscript
+            initial={viewOf([...done, streaming("пишу")], { busy: true })}
+            handle={handle}
+          />
+        </ItemRenderProbe.Provider>
       </Shell>,
       { width: 80, height: 24 },
     );
     try {
       await settle(setup);
-      expect(setup.captureCharFrame()).toContain("⏺ bash  «sleep 1»");
-      clock = 11_234;
-      act(() => handle.set(viewOf([user("go"), tool("bash", "sleep 1", "ok", "готово", id)])));
-      await settle(setup);
-      // часы идут дальше — длительность зафиксирована в момент завершения
-      clock = 99_000;
-      await settle(setup);
-      expect(linesOf(setup.captureCharFrame())).toContain("   ▌   └ готово · 1.2s");
+      renders.clear();
+      for (const text of ["пишу дальше", "пишу дальше и ещё"]) {
+        act(() => handle.set(viewOf([...done, streaming(text)], { busy: true })));
+        await settle(setup);
+      }
+      expect(setup.captureCharFrame()).toContain("пишу дальше и ещё");
+      expect(renders.get("live")).toBe(2);
+      for (const item of done) expect(renders.get(item.id)).toBeUndefined();
     } finally {
       act(() => setup.renderer.destroy());
     }

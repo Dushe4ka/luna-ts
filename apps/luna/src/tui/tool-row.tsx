@@ -8,7 +8,7 @@
 
 import type { Item } from "@luna/react";
 import { TextAttributes } from "@opentui/core";
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { StripeBlock } from "./blocks.tsx";
 import { PulseGlyph } from "./pulse.tsx";
 import { literal } from "./text.ts";
@@ -26,14 +26,10 @@ export function formatDuration(ms: number): string {
 }
 
 /**
- * Строка инструмента. `startedAt`/`finishedAt` (мс, одни часы) — моменты, когда лента увидела
- * вызов бегущим и завершённым; длительность показывается, только если известны оба.
+ * Строка инструмента. Длительность — из `item.startedAt`/`item.finishedAt` (ставит
+ * `SessionStore`); показывается, только если известны оба момента (у истории их нет).
  */
-export function ToolRow(props: {
-  item: ToolItem;
-  startedAt?: number;
-  finishedAt?: number;
-}): ReactNode {
+export const ToolRow = memo(function ToolRow(props: { item: ToolItem }): ReactNode {
   const { item } = props;
   const { color } = useTheme();
   const name = literal(item.name);
@@ -44,8 +40,8 @@ export function ToolRow(props: {
   } else {
     const ok = item.status === "ok";
     const duration =
-      props.startedAt !== undefined && props.finishedAt !== undefined
-        ? formatDuration(props.finishedAt - props.startedAt)
+      item.startedAt !== undefined && item.finishedAt !== undefined
+        ? formatDuration(item.finishedAt - item.startedAt)
         : "";
     const tail = [literal(item.detail), duration].filter((part) => part !== "").join(" · ");
     body = (
@@ -64,4 +60,4 @@ export function ToolRow(props: {
       <StripeBlock stripe={STRIPE[item.status]}>{body}</StripeBlock>
     </box>
   );
-}
+});

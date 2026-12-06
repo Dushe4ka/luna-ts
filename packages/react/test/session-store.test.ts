@@ -93,12 +93,106 @@ function makeStore(opts: FakeOptions = {}) {
 
 const usage = (input: number, output: number): Usage => ({ ...emptyUsage(), input, output });
 
-/** Элементы без id: id генерируются и в сравнении не важны. */
+/** Элементы без id и времени инструментов: они генерируются и в сравнении не важны. */
 const shape = (items: readonly Item[]) =>
   items.map((item) => {
     const { id: _id, ...rest } = item;
-    return rest;
+    if (rest.kind !== "tool") return rest;
+    const { startedAt: _s, finishedAt: _f, ...tool } = rest;
+    return tool;
   });
+
+/** Хранилище с ручными часами для длительности инструментов. */
+function timedStore(opts: FakeOptions = {}) {
+  const { client } = fakeClient(opts);
+  const clock = { ms: 1_000 };
+  const store = new SessionStore({
+    client,
+    sessionId: "s1",
+    workdir: "/w",
+    scheduler: new ManualScheduler(),
+    now: () => clock.ms,
+  });
+  return { store, clock };
+}
+
+/** Элемент-инструмент снимка по `callId`. */
+function toolOf(items: readonly Item[], callId: string) {
+  const item = items.find((i) => i.kind === "tool" && i.callId === callId);
+  if (item?.kind !== "tool") throw new Error(`нет инструмента ${callId}`);
+  return item;
+}
+
+describe("SessionStore: время инструментов", () => {
+  test("tool_started и tool_finished ставят startedAt/finishedAt по часам хранилища", () => {
+    const { store, clock } = timedStore();
+    store.apply({
+      event: "tool_started",
+      call_id: "c1",
+      name: "bash",
+      args: {},
+      args_preview: "ls",
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({ startedAt: 1_000 });
+    expect(toolOf(store.getSnapshot().items, "c1").finishedAt).toBeUndefined();
+    clock.ms = 2_234;
+    store.apply({
+      event: "tool_finished",
+      call_id: "c1",
+      name: "bash",
+      ok: true,
+      detail: "",
+      duration: 9,
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({
+      status: "ok",
+      startedAt: 1_000,
+      finishedAt: 2_234,
+    });
+  });
+
+  test("быстрый инструмент (старт и финиш в одном кадре) получает оба момента", () => {
+    const { store } = timedStore();
+    store.apply({ event: "tool_started", call_id: "c1", name: "bash", args: {}, args_preview: "" });
+    store.apply({
+      event: "tool_finished",
+      call_id: "c1",
+      name: "bash",
+      ok: false,
+      detail: "x",
+      duration: 0,
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({
+      startedAt: 1_000,
+      finishedAt: 1_000,
+    });
+  });
+
+  test("обрыв хода: незавершённый инструмент получает finishedAt", async () => {
+    const { store, clock } = timedStore({
+      events: [
+        { event: "tool_started", call_id: "c1", name: "execute", args: {}, args_preview: "make" },
+      ],
+    });
+    clock.ms = 1_500;
+    await store.send("собери");
+    const tool = toolOf(store.getSnapshot().items, "c1");
+    expect(tool).toMatchObject({ status: "failed", detail: "прервано", startedAt: 1_500 });
+    expect(tool.finishedAt).toBe(1_500);
+  });
+
+  test("у истории времени нет", async () => {
+    const { store } = timedStore({
+      history: [{ role: "tool", name: "read_file", args_preview: "a.py", ok: true, detail: "ok" }],
+    });
+    await store.loadHistory();
+    const item = store.getSnapshot().items[0];
+    expect(item?.kind).toBe("tool");
+    if (item?.kind !== "tool") return;
+    expect(item.startedAt).toBeUndefined();
+    expect(item.finishedAt).toBeUndefined();
+  });
+});
 
 describe("SessionStore: лента хода", () => {
   test("текст до и после инструмента — два блока, инструмент между ними", async () => {
