@@ -55,6 +55,7 @@ import {
 } from "./extensions/autoprofiles.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
+import { CANCEL_SIGNALS, type CancelSignal, SIGNAL_EXIT } from "./signals.ts";
 import { dbPath as appDbPath } from "./store.ts";
 import { NOT_TRUSTED_MESSAGE } from "./trust.ts";
 import {
@@ -153,10 +154,8 @@ function parseCliArgs(args: string[]) {
   });
 }
 
-/** Сигналы, отменяющие ход, и коды выхода (128 + номер сигнала). */
-export const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
-type CancelSignal = keyof typeof SIGNAL_EXIT;
-const CANCEL_SIGNALS = Object.keys(SIGNAL_EXIT) as CancelSignal[];
+// сигналы и коды выхода живут в лёгком `signals.ts`: их берёт и `luna acp`
+export { SIGNAL_EXIT };
 
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (argv[0] === "--version" || argv[0] === "-V") {
@@ -213,7 +212,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     agents: async () => (await import("./cli/subagents.ts")).runAgents,
     subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
     models: async () => (await import("./cli/models.ts")).runModels,
-    // stdout — канал протокола: `runAcp` сам перенаправляет `console.log` до тяжёлых импортов
+    // stdout — канал протокола: `runAcp` перенаправляет `console.log` в stderr до сборки агента
     acp: async () => (await import("./acp/run.ts")).runAcp,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");

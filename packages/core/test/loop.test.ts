@@ -85,10 +85,11 @@ async function removeTree(path: string): Promise<void> {
   }
 }
 
+// таймаут хука по умолчанию (5 с) меньше бюджета повторов `removeTree`
 afterEach(async () => {
   await removeTree(dir);
   await removeTree(stateDir);
-});
+}, 15_000);
 
 /** Агент для теста; `undo` — журнал /undo сессии теста (`session.undoJournal`). */
 function agent(

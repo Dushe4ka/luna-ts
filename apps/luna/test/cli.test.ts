@@ -188,6 +188,49 @@ describe("luna CLI", () => {
     );
   });
 
+  test("luna acp sends console.log/info/debug to stderr (R10)", async () => {
+    const { redirectConsole } = await import("../src/acp/run.ts");
+    const saved = {
+      log: console.log,
+      info: console.info,
+      debug: console.debug,
+      error: console.error,
+    };
+    const seen: unknown[][] = [];
+    try {
+      console.error = (...args: unknown[]) => {
+        seen.push(args);
+      };
+      redirectConsole();
+      console.log("л", 1);
+      console.info("и");
+      console.debug("д");
+      expect(seen).toEqual([["л", 1], ["и"], ["д"]]);
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
+  test("luna acp: a database that cannot open is `luna acp: …` and exit 1", async () => {
+    const { runAcp } = await import("../src/acp/run.ts");
+    const saved = { log: console.log, info: console.info, debug: console.debug };
+    try {
+      // каталог вместо файла базы
+      const code = await runAcp(
+        [],
+        { ...deps, env: { ...deps.env, LUNA_DB: dir } },
+        {
+          isTTY: false,
+        },
+      );
+      expect(code).toBe(1);
+      expect(stderr.join("")).toStartWith("luna acp: ");
+      expect(stderr.join("")).not.toContain("    at ");
+    } finally {
+      Object.assign(console, saved);
+    }
+  });
+
   test("usage lists luna acp", async () => {
     expect(await main(["fly"], deps)).toBe(2);
     expect(stderr.join("")).toContain("luna acp\n");

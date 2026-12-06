@@ -234,6 +234,11 @@ describe("the splitter stays linear on long model-written lines", () => {
     const small = shape(N / 10);
     const tBig = timed(() => run(big));
     if (tBig < BOUND_MS) return;
+    // форма постоянной длины (`hereDocDelimiterShort`): отношение бессмысленно, порог — абсолютный
+    if (big === small) {
+      expect(tBig).toBeLessThan(BOUND_MS);
+      return;
+    }
     const tSmall = timed(() => run(small));
     expect(tBig).toBeLessThan(RATIO * tSmall);
   };

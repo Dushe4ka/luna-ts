@@ -164,3 +164,37 @@ test("an empty stdin closes the connection at once: exit 0", async () => {
   expect(await exitWithin(p, 10_000)).toBe(0);
   expect(await new Response(p.stdout).text()).toBe("");
 }, 30_000);
+
+/** Клиент поверх stdio подпроцесса (без проверки сырого stdout). */
+function connectTo(p: Bun.Subprocess<"pipe", "pipe", "pipe">): ClientConnection {
+  const output = new WritableStream<Uint8Array>({
+    write(chunk) {
+      p.stdin.write(chunk);
+      p.stdin.flush();
+    },
+  });
+  conn = client().connect(ndJsonStream(output, p.stdout));
+  return conn;
+}
+
+// посылать POSIX-сигналы подпроцессу на Windows нельзя
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+] as const) {
+  test.skipIf(process.platform === "win32")(
+    `${signal} after initialize: exit ${code}`,
+    async () => {
+      const p = spawnAcp();
+      const c = connectTo(p);
+      await c.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      p.kill(signal);
+      expect(await exitWithin(p, 10_000)).toBe(code);
+      // вышел сам из обработчика (через `finally`), а не убит сигналом: `exited` Bun дал бы
+      // тот же код 128 + n и для убитого процесса
+      expect(p.signalCode).toBeNull();
+      expect(p.exitCode).toBe(code);
+    },
+    30_000,
+  );
+}
