@@ -15,6 +15,7 @@ import {
   toAbsPath,
 } from "@luna/core";
 import { userMessage } from "@luna/protocol";
+import { closeJournals } from "../../src/extensions/autoprofiles.ts";
 import { createApp, type LunaApp, shutdown } from "../../src/server/app.ts";
 import { makeSessionBuild } from "../../src/server/runtime.ts";
 import type { TrustCheck } from "../../src/server/trust.ts";
@@ -148,6 +149,8 @@ export function seed(log: EventLog, workdir: string, title: string, sessionId?: 
 }
 
 export function cleanup(tmp: string): void {
+  // журналы автопрофилей процесса держат базу в `tmp` открытой (Windows не удалит файл)
+  closeJournals();
   rmSync(tmp, { recursive: true, force: true });
 }
 

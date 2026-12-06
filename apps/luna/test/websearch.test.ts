@@ -100,6 +100,8 @@ describe("searchWeb (PY test_websearch)", () => {
     expect(seen[0]?.method).toBe("POST");
     expect(seen[0]?.headers.get("content-type")).toStartWith("application/x-www-form-urlencoded");
     expect(new URLSearchParams(seen[0]?.body).get("q")).toBe("bun runtime");
+    // без браузерного User-Agent DuckDuckGo отвечает страницей-заглушкой
+    expect(seen[0]?.headers.get("user-agent")).toStartWith("Mozilla/5.0");
   });
 
   test("DuckDuckGo results are cut to max_results", async () => {

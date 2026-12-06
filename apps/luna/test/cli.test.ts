@@ -1156,6 +1156,20 @@ describe("luna run through the server", () => {
     });
   }
 
+  for (const path of [[], ["--no-server"]]) {
+    test(`@name of a project subagent asks to delegate${path.length ? " (--no-server)" : ""}`, async () => {
+      mkdirSync(join(dir, ".luna"), { recursive: true });
+      writeFileSync(join(dir, ".luna", "subagents.toml"), '[subagent.fresh]\ndescription = "d"\n');
+      const fake = new FakeProvider([FakeProvider.text("ok")]);
+      deps.makeProvider = () => fake;
+      expect(await main(["run", ...path, "@fresh look around"], deps)).toBe(0);
+      const sent = fake.requests[0]?.messages.at(-1)?.content ?? [];
+      expect(sent.map((b) => (b.type === "text" ? b.text : "")).join("")).toBe(
+        "Delegate this to the 'fresh' subagent using the task tool: look around",
+      );
+    });
+  }
+
   test("--no-server runs the turn in this process", async () => {
     expect(await main(["run", "--no-server", "о чём?"], deps)).toBe(0);
     expect(connects).toBe(0);

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -682,5 +682,57 @@ describe("rebuilds reuse running MCP servers", () => {
       await reg.aclose();
     }
     expect(existsSync(join(tmp, "rt2.pid"))).toBe(true);
+  });
+
+  test("chained rebuilds keep MCP and sandboxes open until an old background task ends", async () => {
+    projectMcp({ echo: echoSpec("chain1") });
+    const reg = new RuntimeRegistry(
+      makeSessionBuild({ env, providerFactory: () => new FakeProvider([]) }),
+      { log, manager: new AgentManager(), env },
+    );
+    try {
+      const runtime = await reg.get("t1", tmp);
+      const a = await runtime.bundle();
+      const pid = pidOf("chain1");
+      const manager = a.mcp as McpManager;
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const handle = runtime.background.start(
+        "hang",
+        async () => {
+          started.resolve();
+          await release.promise;
+          return "done";
+        },
+        { session: runtime.session, owner: a.agent },
+      );
+      await started.promise;
+      const aClose = spyOn(a.agent.sandbox, "close");
+      // A → B: B забирает MCP-менеджер A, закрытие A отложено до конца задачи
+      await runtime.rebuild();
+      const b = await runtime.bundle();
+      expect(b.mcp).toBe(manager);
+      const bClose = spyOn(b.agent.sandbox, "close");
+      // B → C: mcp.json изменился, менеджер не переходит — но им ещё пользуется задача A
+      projectMcp({ echo: echoSpec("chain2") });
+      await runtime.rebuild();
+      const fresh = pidOf("chain2");
+      await Bun.sleep(100);
+      expect(processAlive(pid)).toBe(true);
+      expect(manager.isClosed).toBe(false);
+      expect(aClose).toHaveBeenCalledTimes(0);
+      expect(bClose).toHaveBeenCalledTimes(0);
+      release.resolve();
+      await runtime.background.wait(handle);
+      await until(() => !processAlive(pid));
+      await until(() => aClose.mock.calls.length === 1 && bClose.mock.calls.length === 1);
+      expect(manager.isClosed).toBe(true);
+      expect(processAlive(fresh)).toBe(true);
+      await reg.aclose();
+      expect(aClose).toHaveBeenCalledTimes(1);
+      expect(bClose).toHaveBeenCalledTimes(1);
+    } finally {
+      await reg.aclose();
+    }
   });
 });

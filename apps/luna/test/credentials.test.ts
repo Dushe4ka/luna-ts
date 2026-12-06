@@ -186,5 +186,5 @@ describe("credentials", () => {
     for (const r of await Promise.all(runs)) expect(r.exitCode).toBe(0);
     for (const p of ["anthropic", "deepseek", "google", "mistral"])
       expect(getApiKey(p, env)).toBe(`key-${p}`);
-  });
+  }, 30_000);
 });

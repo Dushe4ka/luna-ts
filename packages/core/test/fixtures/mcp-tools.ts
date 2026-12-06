@@ -5,7 +5,8 @@
  * Инструменты: `echo`, `image`, `fail` (`isError`), `slow` (спит `seconds`, по умолчанию 60),
  * `readonly_echo` (`readOnlyHint`), `env_var` (значение переменной окружения), `structured`
  * (пустой `content` + `structuredContent`), `empty` (совсем пусто), `resource` (элемент не
- * text/image), `rpc_error` (ошибка JSON-RPC с текстом `text`). `tools/list` — двумя страницами.
+ * text/image), `rpc_error` (ошибка JSON-RPC с текстом `text`), `whoami` (`clientInfo` из
+ * `initialize` как JSON). `tools/list` — двумя страницами.
  */
 
 export type Json = Record<string, unknown>;
@@ -45,6 +46,7 @@ export const PAGES: Json[][] = [
     { name: "empty", description: "Nothing at all.", inputSchema: { type: "object" } },
     { name: "resource", description: "A resource item.", inputSchema: { type: "object" } },
     { name: "rpc_error", description: "A JSON-RPC error.", inputSchema: text },
+    { name: "whoami", description: "The client's clientInfo.", inputSchema: { type: "object" } },
   ],
 ];
 
@@ -79,7 +81,15 @@ export async function callTool(name: string, args: Json): Promise<Json> {
  * Ответ на одно сообщение JSON-RPC; `undefined` — отвечать нечего (уведомление, ответ или
  * `initialize` при `noInitialize`).
  */
-export async function handleRpc(msg: Json, opts: { noInitialize?: boolean } = {}) {
+/** Состояние одного сервера: `clientInfo` последнего `initialize` (для `whoami`). */
+export interface RpcSession {
+  clientInfo?: unknown;
+}
+
+export async function handleRpc(
+  msg: Json,
+  opts: { noInitialize?: boolean; session?: RpcSession } = {},
+) {
   const { id, method } = msg;
   const params = (msg.params ?? {}) as Json;
   if (id === undefined || method === undefined) return undefined;
@@ -87,6 +97,7 @@ export async function handleRpc(msg: Json, opts: { noInitialize?: boolean } = {}
   switch (method) {
     case "initialize":
       if (opts.noInitialize) return undefined;
+      if (opts.session) opts.session.clientInfo = params.clientInfo;
       return reply({
         protocolVersion: params.protocolVersion ?? "2025-06-18",
         capabilities: { tools: {} },
@@ -102,6 +113,10 @@ export async function handleRpc(msg: Json, opts: { noInitialize?: boolean } = {}
       if (params.name === "rpc_error") {
         const args = (params.arguments ?? {}) as Json;
         return { jsonrpc: "2.0", id, error: { code: -32000, message: String(args.text) } };
+      }
+      if (params.name === "whoami") {
+        const info = JSON.stringify(opts.session?.clientInfo ?? null);
+        return reply({ content: [{ type: "text", text: info }] });
       }
       return reply(await callTool(String(params.name), (params.arguments ?? {}) as Json));
     default:

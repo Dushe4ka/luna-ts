@@ -1,9 +1,23 @@
 /**
- * Инструмент приложения по JSON Schema (порт `luna_core.tools.base` `@tool`: `_bind` /
- * `_check` и `Tool.invoke`). `defineTool` ядра описывает аргументы через zod, а у приложения
- * zod в зависимостях нет — инструменты расширений задают схему JSON, как в Python.
+ * Инструмент по JSON Schema (порт `luna_core.tools.base` `@tool`: `_bind` / `_check` и
+ * `Tool.invoke`). `defineTool` описывает аргументы через zod; `jsonTool` — для тех, кто задаёт
+ * схему JSON, как в Python (инструменты расширений приложения, субагенты).
+ *
+ * Отличия от бывшего `pytool.ts` приложения: ожидание `run` ограничено отменой хода
+ * (`untilAborted`, как у `defineTool`), `ToolError` — результат `<name>: <текст>`, а описание
+ * для подтверждения при неверных аргументах — {@link argsPreview}.
  */
-import { fail, failure, pyStr, type Tool, type ToolContext, type ToolOutput } from "@luna/core";
+import { ToolError } from "../errors.ts";
+import { pyStr } from "../policy/pystr.ts";
+import { untilAborted } from "../util/abort.ts";
+import {
+  argsPreview,
+  fail,
+  failure,
+  type Tool,
+  type ToolContext,
+  type ToolOutput,
+} from "./base.ts";
 
 /** Свойство схемы аргумента (подмножество, которое порождает Python `_schema_for`). */
 export interface ArgSchema {
@@ -12,15 +26,16 @@ export interface ArgSchema {
   enum?: readonly unknown[];
   items?: ArgSchema;
   default?: unknown;
+  minimum?: number;
 }
 
-export interface PyToolDef {
+export interface JsonToolDef {
   name: string;
   description: string;
   properties: Record<string, ArgSchema>;
   required?: readonly string[];
   mutating: boolean;
-  /** Описание действия для подтверждения (аргументы уже проверены). */
+  /** Описание для подтверждения; вызывается только с проверенными аргументами. */
   describe(args: Record<string, unknown>): string;
   run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutput>;
 }
@@ -35,7 +50,10 @@ const TYPES: Record<ArgSchema["type"], (v: unknown) => boolean> = {
 };
 
 /** Python `_bind`: текст ошибки аргументов или `null`. */
-export function checkArgs(def: PyToolDef, args: Record<string, unknown>): string | null {
+export function checkArgs(
+  def: Pick<JsonToolDef, "properties" | "required">,
+  args: Record<string, unknown>,
+): string | null {
   const unknown = Object.keys(args)
     .filter((k) => !Object.hasOwn(def.properties, k))
     .sort();
@@ -54,13 +72,15 @@ export function checkArgs(def: PyToolDef, args: Record<string, unknown>): string
   return null;
 }
 
-/** Инструмент: проверка аргументов, отмена, любая ошибка — результат `<name> failed: …`. */
-export function pyTool(def: PyToolDef): Tool {
-  const required = def.required ?? [];
+/**
+ * Инструмент: проверка аргументов, отмена (в том числе `run`, проигнорировавшего signal),
+ * `ToolError` — `<name>: <текст>`, прочая ошибка — `<name> failed: <Тип>: <текст>`.
+ */
+export function jsonTool(def: JsonToolDef): Tool {
   const parameters = {
     type: "object",
     properties: def.properties,
-    required: [...required],
+    required: [...(def.required ?? [])],
     additionalProperties: false,
   };
   return {
@@ -68,15 +88,16 @@ export function pyTool(def: PyToolDef): Tool {
     description: def.description,
     mutating: def.mutating,
     spec: { name: def.name, description: def.description, parameters },
-    describe: (args) => def.describe(checkArgs(def, args) === null ? args : {}),
+    describe: (args) => (checkArgs(def, args) === null ? def.describe(args) : argsPreview(args)),
     async invoke(ctx, args) {
       if (ctx.signal.aborted) return fail(`${def.name} cancelled by the user`);
       const problem = checkArgs(def, args);
       if (problem !== null) return fail(`invalid arguments for ${def.name}: ${problem}`);
       try {
-        return await def.run(args, ctx);
+        return await untilAborted(def.run(args, ctx), ctx.signal);
       } catch (err) {
         if (ctx.signal.aborted) return fail(`${def.name} cancelled by the user`);
+        if (err instanceof ToolError) return fail(`${def.name}: ${err.message}`);
         return failure(def.name, err);
       }
     },

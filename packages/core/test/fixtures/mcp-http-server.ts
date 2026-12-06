@@ -7,7 +7,7 @@
  *
  * `received` — все принятые сообщения JSON-RPC, `headers` — заголовки всех запросов.
  */
-import { handleRpc, type Json } from "./mcp-tools.ts";
+import { handleRpc, type Json, type RpcSession } from "./mcp-tools.ts";
 
 export interface McpHttpFixture {
   /** Streamable HTTP. */
@@ -34,7 +34,9 @@ export function startMcpHttpServer(opts: McpHttpFixtureOptions = {}): McpHttpFix
   const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
   let nextSession = 0;
 
-  const answer = (msg: Json) => handleRpc(msg, { noInitialize: opts.noInitialize ?? false });
+  const session: RpcSession = {};
+  const answer = (msg: Json) =>
+    handleRpc(msg, { noInitialize: opts.noInitialize ?? false, session });
 
   const server = Bun.serve({
     hostname: "127.0.0.1",

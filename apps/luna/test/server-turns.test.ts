@@ -254,6 +254,30 @@ describe("turns (PY tests/test_server_turns.py)", () => {
     );
   });
 
+  test("@name of a project subagent asks to delegate; the catalog is live", async () => {
+    const providers = new Map<string, FakeProvider>();
+    const { s } = start({
+      providers,
+      default: [FakeProvider.text("ok"), FakeProvider.text("ok")],
+    });
+    const lastText = () =>
+      (providers.get("at")?.requests.at(-1)?.messages.at(-1)?.content ?? [])
+        .map((b) => (b.type === "text" ? b.text : ""))
+        .join("");
+    await send(s, "at", project, "@fresh look around");
+    expect(lastText()).toStartWith("@fresh look around\n(@fresh: not found)");
+    // профиль, добавленный после сборки агента, — без пересборки
+    mkdirSync(join(project, ".luna"), { recursive: true });
+    writeFileSync(
+      join(project, ".luna", "subagents.toml"),
+      '[subagent.fresh]\ndescription = "d"\n',
+    );
+    await send(s, "at", project, "@fresh look around");
+    expect(lastText()).toBe(
+      "Delegate this to the 'fresh' subagent using the task tool: look around",
+    );
+  });
+
   test("images of the wrong shape are a 400", async () => {
     const { app, s } = start();
     const resp = await s.fetch("/sessions/img/messages", {

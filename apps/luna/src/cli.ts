@@ -36,7 +36,6 @@ import {
   type Usage,
   type WireDecision,
 } from "@luna/protocol";
-import pkg from "../package.json" with { type: "json" };
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { getApiKey, LunaConfigError } from "./config/credentials.ts";
@@ -47,6 +46,12 @@ import {
   type ProviderSpec,
   resolveApiKey,
 } from "./config/providers.ts";
+import {
+  closeJournals,
+  deliverNotices,
+  openJournal,
+  stopBackground,
+} from "./extensions/autoprofiles.ts";
 import { bypassProxyForLocal } from "./noproxy.ts";
 import { fingerprinted, keyFingerprint } from "./server/auth.ts";
 import { dbPath as appDbPath } from "./store.ts";
@@ -59,8 +64,9 @@ import {
   relevel,
 } from "./turn/engine.ts";
 import { ApprovalInterrupted, promptDecision } from "./ui/approve.ts";
+import { VERSION } from "./version.ts";
 
-export const VERSION: string = pkg.version;
+export { VERSION };
 
 export interface CliDeps {
   env: Record<string, string | undefined>;
@@ -123,6 +129,8 @@ const USAGE = `usage: luna run [--json] [--provider NAME] [--model ID] [--yes] [
        luna sessions [{list,rm,prune} ...]
        luna skills {list,add,remove} ...
        luna mcp {list,add,remove,test} ...
+       luna agents [list]
+       luna subagents [{distill,history,undo,disable,enable}] [name]
        luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
@@ -199,6 +207,8 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
     mcp: async () => (await import("./cli/mcp.ts")).runMcp,
+    agents: async () => (await import("./cli/subagents.ts")).runAgents,
+    subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
     models: async () => (await import("./cli/models.ts")).runModels,
     doctor: async () => async (argv: string[], deps: CliDeps) => {
       const { runDoctor } = await import("./doctor.ts");
@@ -688,7 +698,7 @@ async function runInProcess(
     if (undoOff) emit(undoOff);
     const prepared = prepareTurn(state, prompt, {
       workdir: workspace.root,
-      subagentNames: new Set(),
+      subagentNames: bundle.subagents.names(),
     });
     if (!log.info(sessionId)?.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
     await beforeTurn(state);
@@ -704,12 +714,26 @@ async function runInProcess(
       }
       emit(event);
     }
+    // уведомления автопрофилей (сохранён / отключён профиль) — после хода, как Python
+    // `_print_notices`; сбой их выдачи ход не ломает
+    try {
+      deliverNotices(openJournal(deps.env), (level, text) =>
+        emit({ event: "notice", level, text }),
+      );
+    } catch {
+      // best effort
+    }
   } finally {
     dropHandlers();
     try {
+      // ждёт и отменённые фоновые субагенты (их worktree, patch-файл и запись в журнал), поэтому
+      // журнал сессий и журналы сборок закрываются только после него
       await bundle.close();
     } finally {
       log.close();
+      // фоновый анализ, начатый этим ходом, не переживает процесс (как `asyncio.run`)
+      await stopBackground();
+      closeJournals();
     }
   }
   if (!run.json) deps.err(usageLine(model, total, spent, fromCache, deps.env));

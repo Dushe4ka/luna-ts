@@ -1,14 +1,17 @@
 /**
  * Сборка агента Luna на `luna-core` из разрешённого `LunaConfig`. Перенос
- * `PY/luna/core/agent.py` `build_agent` (MCP — здесь; субагенты, LSP и `task_*` — фазы
- * 6b/6c). Отличие от Python (решение пользователя 2026-12-06): MCP-серверы и скилы,
- * добавленные во время хода, подключаются сразу ({@link LiveExtensions}), без `/reload`.
+ * `PY/luna/core/agent.py` `build_agent` (LSP — фаза 6c). Отличия от Python (решение
+ * пользователя 2026-12-06): MCP-серверы и скилы, добавленные во время хода, подключаются сразу
+ * ({@link LiveExtensions}), без `/reload`; профили субагентов живые ({@link SubagentCatalog},
+ * R1 фазы 6b): правка `subagents.toml` видна инструменту `task` со следующего шага.
  */
 import { join } from "node:path";
 import {
   Agent,
   type Approver,
+  type AssemblyLog,
   appendRule,
+  BackgroundTasks,
   buildSystemPrompt,
   builtinTools,
   Compactor,
@@ -19,6 +22,7 @@ import {
   gated,
   Hooks,
   LocalSandbox,
+  loadBody,
   loadCommandHooks,
   loadPricingCache,
   McpManager,
@@ -27,27 +31,40 @@ import {
   Policy,
   type Provider,
   pyRepr,
-  type RateGate,
+  RateGate,
   Rules,
   RulesFileError,
   remember,
   type Sandbox,
   type SkillDir,
+  SubagentRunner,
   saveSkillTool,
   skillTool,
   specRedactions,
   type Tool,
+  taskCancelTool,
+  taskStatusTool,
+  taskTool,
   userConfigDir,
+  userStateDir,
   Workspace,
 } from "@luna/core";
-import type { LunaConfig } from "./config/config.ts";
+import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
+import {
+  AutoProfiles,
+  fastTarget,
+  makeOnRecorded,
+  openJournal,
+} from "./extensions/autoprofiles.ts";
 import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
 import { skillDirs } from "./extensions/skills.ts";
+import { SubagentCatalog } from "./extensions/subagents.ts";
 import { makeExtensionTools } from "./extensions/tools.ts";
 import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
+import { VERSION } from "./version.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -91,9 +108,14 @@ export interface AgentBundle {
   /** MCP-менеджер бандла (нет серверов и ничего не подключали на ходу — нет). */
   readonly mcp?: McpManager | undefined;
   live: LiveExtensions;
+  /** Живые профили субагентов (`@name`, `/agents`). */
+  readonly subagents: SubagentCatalog;
+  /** Раннер инструмента `task`. */
+  readonly runner: SubagentRunner;
   /**
    * Закрыть MCP-серверы и песочницу (контейнер Docker); ошибка первого не мешает закрыть
-   * второе и бросается после.
+   * второе и бросается после. Свои фоновые задачи (`background` не передан) сначала
+   * отменяются.
    */
   close(): Promise<void>;
 }
@@ -132,6 +154,21 @@ export interface BuildAgentOptions {
   previous?: AgentBundle | null | undefined;
   /** Создание MCP-менеджера (тесты, `--no-server`: закрыть его по сигналу во время сборки); по умолчанию — `new McpManager`. */
   mcpManager?: (servers: Record<string, McpServerSpec>, options: McpManagerOptions) => McpManager;
+  /**
+   * Фоновые задачи хоста (сервер — `runtime.background`, общие для пересборок сессии); нет —
+   * свои `new BackgroundTasks(config.maxParallel)`, их отменяет `close()` бандла.
+   */
+  background?: BackgroundTasks;
+  /**
+   * Журнал сборок субагентов; нет — общий журнал процесса (`openJournal(env)`, открывается
+   * при первом запуске субагента), `null` — запуски не пишутся и автопрофили не трогаются.
+   */
+  journal?: AssemblyLog | null;
+  /**
+   * Только для тестов: инструменты, которые добавляются в конец набора агента (после MCP).
+   * Приложение их не задаёт.
+   */
+  extraTools?: Tool[];
 }
 
 /** JSON с ключами по порядку: равенство описаний серверов без учёта порядка ключей. */
@@ -269,8 +306,49 @@ export async function buildAgent(
     ...makeExtensionTools(lateLive, { env }),
   ];
   const { gate } = opts;
+  /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */
+  let baseProvider: Provider | undefined;
   const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
   const roles = rolesFromConfig(config, registry, env, wrap);
+  // первая загрузка битого subagents.toml — ошибка конфига (fail closed, как Python)
+  const subagents = new SubagentCatalog({ workdir, env, onWarn });
+  // журнал процесса берётся на каждую запись: `closeJournals()` не оставляет закрытый
+  const journal = (): AssemblyLog | null =>
+    opts.journal === undefined ? openJournal(env) : opts.journal;
+  const runner = new SubagentRunner({
+    specs: () => subagents.current(),
+    maxParallel: config.maxParallel,
+    dynamic: {
+      enabled: config.subagentsDynamic,
+      allowWrite: config.subagentsAllowWrite,
+      models: config.subagentsModels,
+      maxSteps: config.subagentsMaxSteps,
+    },
+    skillLoader: (name) => loadBody(name, dirs()),
+    skillNames: () => discover(dirs()).map((skill) => skill.name),
+    journal,
+    // автоотключение плохих профилей и фоновый анализ раз в `EVERY` запусков (не чаще раза в
+    // час, один на процесс). Отличие от Python: роль `fast` анализа — только из
+    // пользовательского конфига (как недельный анализ сервера): журнал сборок всех проектов не
+    // уходит провайдеру, выбранному `.luna.toml` проекта. Провайдер — через rate gate процесса.
+    onRecorded: (record, session) => {
+      const log = journal();
+      if (log === null) return;
+      makeOnRecorded(new AutoProfiles(log, { env }), {
+        fast: () =>
+          fastTarget(
+            loadConfig({ env, cwd: userConfigDir(env) }),
+            env,
+            gate ?? new RateGate(null),
+            baseProvider === undefined ? {} : { base: baseProvider },
+          ),
+        allowWrite: config.subagentsAllowWrite,
+      })(record, session);
+    },
+    stateDir: userStateDir(env),
+  });
+  // субагенты — после инструментов расширений и до MCP (как Python)
+  tools.push(taskTool(runner), taskStatusTool(), taskCancelTool());
   let provider: Provider;
   let model: string;
   if (opts.provider === undefined) {
@@ -278,6 +356,7 @@ export async function buildAgent(
   } else {
     provider = typeof opts.provider === "function" ? opts.provider() : opts.provider;
     model = config.model || "fake-model";
+    baseProvider = provider;
   }
   provider = wrap(provider);
   const servers = loadMcp(workdir, env);
@@ -286,6 +365,7 @@ export async function buildAgent(
     redactions: mcpRedactions(workdir, env),
     cwd: workdir,
     env,
+    clientVersion: VERSION,
   };
   const makeManager = (specs: Record<string, McpServerSpec>) =>
     opts.mcpManager ? opts.mcpManager(specs, mcpOptions) : new McpManager(specs, mcpOptions);
@@ -294,6 +374,8 @@ export async function buildAgent(
   /** MCP-инструменты, добавленные агенту (не пропущенные из-за занятого имени). */
   const mcpTools = new Set<Tool>();
   const hooks = new Hooks();
+  const ownBackground = opts.background === undefined;
+  const background = opts.background ?? new BackgroundTasks(config.maxParallel);
   let sandbox: Sandbox | undefined;
   try {
     if (reused !== undefined) {
@@ -310,6 +392,7 @@ export async function buildAgent(
       tools.push(tool);
       mcpTools.add(tool);
     }
+    tools.push(...(opts.extraTools ?? []));
     if (opts.hooks !== undefined) hooks.extend(opts.hooks);
     hooks.extend(
       loadCommandHooks(config.hooks, workdir, { envPassthrough: config.executePassEnv }),
@@ -342,6 +425,7 @@ export async function buildAgent(
       modelOverrides: pricing,
       priceCache: loadPricingCache(configDir),
       roles,
+      background,
       ...(opts.approver ? { approver: opts.approver } : {}),
     });
     built = agent;
@@ -360,7 +444,18 @@ export async function buildAgent(
         return slot.manager;
       },
       live: hot,
-      close: () => closeBundle(slot, agent.sandbox),
+      subagents,
+      runner,
+      close: async () => {
+        // свои фоновые задачи (`luna run --no-server`) — до песочницы и MCP, которыми они
+        // пользуются: `shutdown` только отменяет, а `settled` ждёт, пока раннер доведёт уборку
+        // (коммит worktree, patch-файл) и брошенные после отмены хода `task` (`linger`)
+        if (ownBackground) {
+          await background.shutdown();
+          await background.settled(agent);
+        }
+        await closeBundle(slot, agent.sandbox);
+      },
     };
     MCP_SLOTS.set(bundle, slot);
     if (reused !== undefined && opts.previous) {

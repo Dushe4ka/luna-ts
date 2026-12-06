@@ -5,6 +5,7 @@
 import { registerUi } from "./registry.ts";
 import "./session.ts";
 import "./model.ts";
+import "./agents.ts";
 
 // Команды клиента (Python `register_ui` в `builtin.py`): в справке и автодополнении, сервер
 // их не выполняет (`400 client_command`).

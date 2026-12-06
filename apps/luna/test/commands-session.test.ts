@@ -196,8 +196,8 @@ const first = (r: CommandResult) => r.notices[0] ?? { level: "", text: "" };
 
 describe("ported from test_command_registry.py", () => {
   test("test_all_24_repl_commands_are_registered", () => {
-    // /theme — фаза 5, /agents и /subagents — фаза 6
-    const later = new Set(["/theme", "/agents", "/subagents"]);
+    // /theme — фаза 5
+    const later = new Set(["/theme"]);
     for (const name of BUILTIN_ORDER) {
       if (!later.has(name)) expect(REGISTRY.has(name)).toBe(true);
     }
