@@ -1,0 +1,54 @@
+/**
+ * Понятный русский текст для `ServerError` клиента (перенос `luna/tui/errors.py`, `readable`).
+ */
+
+/** Тексты для машинных кодов ошибок сервера. */
+const ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
+  workdir_not_trusted:
+    "Папка не отмечена как доверенная. Перезапустите luna в ней и подтвердите доверие.",
+  workdir_not_absolute: "Путь к папке проекта должен быть абсолютным.",
+  workdir_required: "Не указана папка проекта.",
+  session_busy: "Дождитесь окончания ответа, затем повторите.",
+  client_command: "Эту команду выполняет сам TUI.",
+  workdir_mismatch: "Сессия принадлежит другой папке.",
+  unknown_provider: "Неизвестный провайдер.",
+  key_not_needed: "Этому провайдеру ключ не нужен.",
+  empty_key: "Ключ пустой.",
+  bad_key: "Ключ содержит недопустимые символы: только печатные ASCII без пробелов.",
+  too_large: "Ключ слишком длинный.",
+  bad_request: "Сервер не понял запрос.",
+  cannot_store: "Не удалось сохранить ключ в файл.",
+});
+
+/** `HTTP <код>: <деталь>`; `s` — как `re.DOTALL` Python. */
+const HTTP = /^HTTP (\d+): (.*)$/s;
+
+/** Сбои транспорта клиента (префикс до первого `": "`). */
+const TRANSPORT: Readonly<Record<string, string>> = Object.freeze({
+  "cannot reach the Luna server": "Нет связи с сервером Luna",
+  "connection to the Luna server dropped": "Связь с сервером Luna прервалась",
+});
+
+/** Python `str.strip()` без аргументов: пробельные символы с обоих концов. */
+const strip = (text: string): string => text.replace(/^\s+|\s+$/gu, "");
+
+/**
+ * Текст, который увидит пользователь, для неудачного вызова сервера. Принимает ошибку
+ * (берётся `message`) или готовую строку.
+ */
+export function readable(err: Error | string): string {
+  const text = typeof err === "string" ? err : err.message;
+  const match = HTTP.exec(text);
+  if (match) {
+    const status = match[1] ?? "";
+    const detail = match[2] ?? "";
+    const known = Object.hasOwn(ERROR_TEXT, strip(detail)) ? ERROR_TEXT[strip(detail)] : "";
+    return known || `Сервер Luna ответил ${status}: ${detail}`;
+  }
+  const at = text.indexOf(": ");
+  const head = at < 0 ? text : text.slice(0, at);
+  if (Object.hasOwn(TRANSPORT, head)) {
+    return `${TRANSPORT[head]}${at < 0 ? "" : text.slice(at)}`;
+  }
+  return text;
+}

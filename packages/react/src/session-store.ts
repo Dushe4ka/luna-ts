@@ -1,0 +1,703 @@
+/**
+ * Состояние ленты одной сессии, не зависящее от рендерера: перенос `_LiveReply`,
+ * `render_history` и обработки событий `ChatPane` из Python TUI (`luna/tui/chat.py`).
+ *
+ * Хранилище совместимо с `useSyncExternalStore`: `getSnapshot` отдаёт тот же неизменяемый
+ * объект, пока ничего не менялось, а подписчики уведомляются через {@link Scheduler} не чаще
+ * раза за «кадр».
+ */
+
+import { type LunaClient, ServerError, type WireDecision, type WireImage } from "@luna/client";
+import {
+  type ApprovalRequest,
+  addUsage,
+  assertNever,
+  emptyUsage,
+  NOTICE_LEVELS,
+  type NoticeLevel,
+  type TurnEvent,
+  type Usage,
+} from "@luna/protocol";
+import { readable } from "./errors.ts";
+import { frameScheduler, type Scheduler } from "./scheduler.ts";
+
+/** Элемент ленты. */
+export type Item =
+  | { kind: "user"; id: string; text: string }
+  | { kind: "assistant"; id: string; text: string; done: boolean }
+  | {
+      kind: "tool";
+      id: string;
+      callId: string;
+      name: string;
+      preview: string;
+      status: "running" | "ok" | "failed";
+      detail: string;
+    }
+  | { kind: "notice"; id: string; level: NoticeLevel; text: string }
+  /** Ответы slash-команд, справка, ошибки загрузки. */
+  | { kind: "system"; id: string; text: string };
+
+/** Снимок состояния сессии для рендера. */
+export interface SessionView {
+  items: readonly Item[];
+  busy: boolean;
+  /** Последняя непустая строка рассуждений модели. */
+  thought: string;
+  approvals: readonly ApprovalRequest[];
+  usage: Usage | null;
+  cost: number | null;
+  todos: readonly Record<string, unknown>[];
+  error: string | null;
+}
+
+/** Методы клиента, нужные хранилищу; тесты подставляют объект без HTTP. */
+export type SessionClient = Pick<
+  LunaClient,
+  "send" | "decide" | "cancel" | "history" | "attach" | "runCommand"
+>;
+
+export interface SessionStoreOptions {
+  client: SessionClient;
+  sessionId: string;
+  workdir: string;
+  /** По умолчанию — таймер на ~33 мс ({@link frameScheduler}). */
+  scheduler?: Scheduler;
+  /** Часы и сон наблюдателя вне хода; по умолчанию — {@link realWatchTimers}. */
+  timers?: WatchTimers;
+}
+
+/** Часы и сон цикла наблюдателя; тесты подставляют поддельные. */
+export interface WatchTimers {
+  /** Монотонное время, мс. */
+  now(): number;
+  /** Пауза на `ms` мс; по `signal` заканчивается сразу (без исключения). */
+  sleep(ms: number, signal: AbortSignal): Promise<void>;
+}
+
+/** Сколько живёт желание наблюдать после последнего `startWatching`, мс (Python `WATCH_GRACE`). */
+export const WATCH_GRACE_MS = 8_000;
+
+/** Пауза между подключениями наблюдателя: от и до, мс (Python `WATCH_BACKOFF`). */
+export const WATCH_BACKOFF_MS = [1_000, 5_000] as const;
+
+/**
+ * Настоящие часы и сон. Таймер сна `unref`-ится, чтобы наблюдатель не держал процесс; в
+ * браузере `unref` нет.
+ */
+export const realWatchTimers: WatchTimers = {
+  now: () => performance.now(),
+  sleep(ms, signal) {
+    return new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      signal.addEventListener("abort", done, { once: true });
+    });
+  },
+};
+
+/** Деталь инструмента, оставшегося незаконченным, когда ход оборвался. */
+const INTERRUPTED = "прервано";
+
+/** Русское множественное число слова «сообщение» (Python `_messages_word`). */
+export function messagesWord(n: number): string {
+  if (n % 10 === 1 && n % 100 !== 11) return "сообщение";
+  if (n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14)) return "сообщения";
+  return "сообщений";
+}
+
+/** Текст ошибки для пользователя: `ServerError` — по-русски, как Python `readable`. */
+function errorText(err: unknown): string {
+  if (err instanceof ServerError) return readable(err);
+  if (err instanceof Error) return `${err.name}: ${err.message}`;
+  return String(err);
+}
+
+const isNoticeLevel = (value: unknown): value is NoticeLevel =>
+  typeof value === "string" && (NOTICE_LEVELS as readonly string[]).includes(value);
+
+const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+/** Значки статуса задачи в строке списка дел (Python `_apply_event`, `todos`). */
+const TODO_MARKS: Record<string, string> = { completed: "✓", in_progress: "▸", pending: "·" };
+
+/** Список дел одной строкой на задачу, как приглушённая строка Python TUI. */
+function todosText(todos: readonly Record<string, unknown>[]): string {
+  return todos.map((t) => `${TODO_MARKS[str(t.status)] ?? "·"} ${str(t.content)}`).join("\n");
+}
+
+/** Результат фоновой задачи в уведомлении (Python `LunaApp._VERBS`). */
+const BACKGROUND_VERBS = { done: "завершена", failed: "ошибка" } as const;
+
+export class SessionStore {
+  readonly sessionId: string;
+  private readonly client: SessionClient;
+  private readonly workdir: string;
+  private readonly scheduler: Scheduler;
+  private readonly timers: WatchTimers;
+  private readonly listeners = new Set<() => void>();
+
+  private items: Item[] = [];
+  private busy = false;
+  private thoughtText = "";
+  private thought = "";
+  private approvals: ApprovalRequest[] = [];
+  private usage: Usage | null = null;
+  private cost: number | null = null;
+  private todos: readonly Record<string, unknown>[] = [];
+  private error: string | null = null;
+
+  /** Индекс в `items` незакрытого блока ассистента. */
+  private openAssistant: number | null = null;
+  /** Индексы в `items` идущих инструментов по `call_id`. */
+  private readonly running = new Map<string, number>();
+  /** Usage текущего хода, собранный из `usage_delta`. */
+  private turnUsage: Usage = emptyUsage();
+  /** Последний увиденный `index` события запуска (`attach({ after })`). */
+  private lastIndex = -1;
+  /** Фоновые задачи, о которых уже сообщено (сообщается один раз). */
+  private readonly announced = new Set<string>();
+
+  private nextId = 0;
+  private snapshot: SessionView;
+  private dirty = false;
+  /** Кадр запланирован; флаг ставится до `schedule`, чтобы синхронный планировщик не застрял. */
+  private framePending = false;
+  private cancelFrame: (() => void) | null = null;
+  /** Поток идущего хода; не `null`, пока `send` читает события. */
+  private turnAbort: AbortController | null = null;
+  /** Поток наблюдателя вне хода; `send` обрывает его (Python `stop_watching`). */
+  private watchAbort: AbortController | null = null;
+  /** Откуда пришло применяемое событие: ход (`send`, прямой `apply`) или наблюдатель. */
+  private origin: "turn" | "watch" = "turn";
+  /** Цикл наблюдателя (`startWatching`); не `null`, пока цикл идёт. */
+  private loopAbort: AbortController | null = null;
+  /** До какого момента (`timers.now()`) цикл наблюдателя ещё нужен (Python `_watch_until`). */
+  private watchUntil = 0;
+  /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
+  private readonly watchApprovals = new Set<string>();
+  private disposed = false;
+
+  constructor(opts: SessionStoreOptions) {
+    this.client = opts.client;
+    this.sessionId = opts.sessionId;
+    this.workdir = opts.workdir;
+    this.scheduler = opts.scheduler ?? frameScheduler;
+    this.timers = opts.timers ?? realWatchTimers;
+    this.snapshot = this.build();
+  }
+
+  /** Текущий снимок; тот же объект, пока ничего не изменилось. */
+  getSnapshot = (): SessionView => {
+    if (this.dirty) {
+      this.dirty = false;
+      this.snapshot = this.build();
+    }
+    return this.snapshot;
+  };
+
+  /** Подписка на изменения; возвращает отписку. */
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  };
+
+  /**
+   * Заменить ленту историей сессии (перенос `load_history` / `render_history`).
+   *
+   * Во время хода ничего не делает: перерисовка стёрла бы идущий ответ (Python перечитывает
+   * историю только у простаивающей панели). Ход, начавшийся пока история грузилась, тоже
+   * побеждает: ответ сервера отбрасывается.
+   */
+  async loadHistory(): Promise<void> {
+    if (this.disposed || this.turnActive()) return;
+    let messages: Record<string, unknown>[];
+    try {
+      messages = await this.client.history(this.sessionId, this.workdir);
+    } catch (err) {
+      if (this.disposed || this.turnActive()) return;
+      this.resetFeed();
+      this.push({ kind: "system", id: this.id(), text: `⚠ ${errorText(err)}` });
+      return;
+    }
+    if (this.disposed || this.turnActive()) return;
+    this.resetFeed();
+    for (const m of messages) this.items.push(this.historyItem(m));
+    this.changed();
+  }
+
+  /** Отправить сообщение и стримить ход в ленту. */
+  async send(text: string, opts: { images?: WireImage[] } = {}): Promise<void> {
+    if (this.disposed) return;
+    if (this.turnActive()) {
+      this.push({
+        kind: "notice",
+        id: this.id(),
+        level: "warn",
+        text: "Дождитесь окончания ответа.",
+      });
+      return;
+    }
+    // один поток на сессию: наблюдатель вне хода закрывается на время хода (Python
+    // `stop_watching` в `_send`) и снова запускается после него
+    this.stopWatching();
+    this.push({ kind: "user", id: this.id(), text });
+    this.busy = true;
+    this.error = null;
+    this.turnUsage = emptyUsage();
+    const abort = new AbortController();
+    this.turnAbort = abort;
+    try {
+      const stream = this.client.send(this.sessionId, text, {
+        workdir: this.workdir,
+        signal: abort.signal,
+        ...(opts.images ? { images: opts.images } : {}),
+      });
+      for await (const event of stream) {
+        if (this.disposed) break;
+        this.track(event);
+        this.origin = "turn";
+        this.apply(event);
+      }
+    } catch (err) {
+      this.fail(errorText(err));
+    } finally {
+      this.finishTurn();
+    }
+    // Python снова включает наблюдателя опросом; здесь — само хранилище
+    this.startWatching();
+  }
+
+  /**
+   * Отменить идущий ход. Без хода ничего не делает. Ошибка отмены — только уведомление:
+   * поток хода ещё идёт, поэтому `busy` и `error` не трогаются (Python `action_cancel_turn`).
+   * После `dispose` ничего не делает.
+   */
+  async cancel(): Promise<void> {
+    if (this.disposed || !this.turnActive()) return;
+    try {
+      await this.client.cancel(this.sessionId);
+    } catch (err) {
+      this.push({ kind: "notice", id: this.id(), level: "error", text: errorText(err) });
+    }
+  }
+
+  /** Ответить на подтверждение; решённый запрос уходит из `approvals`. После `dispose` — no-op. */
+  async decide(callId: string, decision: WireDecision): Promise<void> {
+    if (this.disposed) return;
+    try {
+      await this.client.decide(this.sessionId, callId, decision);
+    } catch (err) {
+      if (this.disposed) return;
+      // не доставлено: запрос остаётся, его можно решить снова
+      this.push({
+        kind: "notice",
+        id: this.id(),
+        level: "warn",
+        text: `Решение не принято: ${errorText(err)}`,
+      });
+      return;
+    }
+    this.dropApproval(callId);
+  }
+
+  /**
+   * Наблюдать за сессией вне хода (Python `watch_out_of_turn`): продлевает желание на
+   * {@link WATCH_GRACE_MS} и, если цикл ещё не идёт и хода нет, запускает один цикл
+   * (Python `_watch_loop`): подключение → пауза (сброс до нижней границы после событий,
+   * иначе удвоение до верхней) → снова, пока желание не истекло и не начался ход. Повторный
+   * вызов второго цикла не запускает. `send` останавливает цикл и запускает его после хода.
+   */
+  startWatching(): void {
+    if (this.disposed) return;
+    this.watchUntil = this.timers.now() + WATCH_GRACE_MS;
+    if (this.turnActive() || this.loopAbort !== null) return;
+    const loop = new AbortController();
+    this.loopAbort = loop;
+    void this.watchLoop(loop.signal).finally(() => {
+      if (this.loopAbort === loop) this.loopAbort = null;
+    });
+  }
+
+  /** Остановить цикл наблюдателя и закрыть его поток (Python `stop_watching`). */
+  stopWatching(): void {
+    this.loopAbort?.abort();
+    this.loopAbort = null;
+    this.watchAbort?.abort();
+    this.watchAbort = null;
+  }
+
+  /**
+   * Один проход наблюдателя (Python `_watch`): следить за событиями сессии вне хода
+   * (`attach`) — подтверждения фоновых субагентов и запусков, конец фоновых задач. Текст и
+   * инструменты чужого запуска в ленту не идут. Заканчивается с концом потока, по `signal`,
+   * при `send` и при `dispose`. Одновременно идёт один поток: новый вызов закрывает прежний.
+   * Возвращает, пришло ли хоть одно событие; ошибка потока (`ServerError`) глотается, как в
+   * Python: следующий проход попробует снова.
+   */
+  async watchOutOfTurn(signal: AbortSignal): Promise<boolean> {
+    if (this.disposed || this.turnActive() || signal.aborted) return false;
+    let received = false;
+    this.watchAbort?.abort();
+    const watch = new AbortController();
+    this.watchAbort = watch;
+    const stop = () => watch.abort();
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      const stream = this.client.attach(this.sessionId, {
+        after: this.lastIndex,
+        signal: watch.signal,
+      });
+      for await (const event of stream) {
+        if (this.disposed || watch.signal.aborted) break;
+        received = true;
+        this.track(event);
+        this.applyOutOfTurn(event);
+      }
+    } catch {
+      // Python тоже глотает ServerError наблюдателя: следующий attach попробует снова
+    } finally {
+      signal.removeEventListener("abort", stop);
+      if (this.watchAbort === watch) this.watchAbort = null;
+    }
+    return received;
+  }
+
+  /** Применить одно событие хода к состоянию (редьюсер). */
+  apply(event: TurnEvent): void {
+    switch (event.event) {
+      case "turn_started":
+        this.turnUsage = emptyUsage();
+        return;
+      case "reload_requested":
+        // Python TUI его не показывает: перечитывает конфигурацию сервер
+        return;
+      case "text_delta":
+        this.dropThought();
+        this.write(event.text);
+        break;
+      case "thinking_delta":
+        this.addThought(event.text);
+        break;
+      case "tool_started":
+        this.dropThought();
+        this.closeAssistant();
+        this.dropApproval(event.call_id);
+        this.running.set(event.call_id, this.items.length);
+        this.items.push({
+          kind: "tool",
+          id: this.id(),
+          callId: event.call_id,
+          name: event.name,
+          preview: event.args_preview,
+          status: "running",
+          detail: "",
+        });
+        break;
+      case "tool_finished":
+        this.dropApproval(event.call_id);
+        this.finishTool(event.call_id, event.ok, event.detail);
+        break;
+      case "approval_needed":
+        this.addApprovals(event.value.action_requests);
+        break;
+      case "todos":
+        this.todos = event.todos;
+        this.notice("dim", todosText(event.todos));
+        break;
+      case "notice":
+        this.notice(event.level, event.text);
+        break;
+      case "usage_delta":
+        this.turnUsage = addUsage(this.turnUsage, event.usage);
+        this.usage = this.turnUsage;
+        break;
+      case "compacted":
+        this.notice("info", `история сжата: ${event.removed} ${messagesWord(event.removed)}`);
+        break;
+      case "background_done":
+        this.backgroundDone(event.handle, event.ok);
+        return;
+      case "turn_done":
+        this.closeAssistant();
+        this.clearApprovals("turn");
+        this.usage = event.usage;
+        this.cost = event.cost;
+        this.endBusy();
+        break;
+      case "error":
+        this.clearApprovals("turn");
+        this.closeAssistant();
+        this.error = event.message;
+        this.notice("error", event.message);
+        this.endBusy();
+        break;
+      case "cancelled":
+        this.clearApprovals("turn");
+        this.notice("dim", INTERRUPTED);
+        this.endBusy();
+        break;
+      default:
+        assertNever(event, "turn event");
+    }
+    this.changed();
+  }
+
+  /** Отписать всех, отменить ожидающее уведомление и поток хода. */
+  dispose(): void {
+    this.disposed = true;
+    this.listeners.clear();
+    this.cancelFrame?.();
+    this.cancelFrame = null;
+    this.framePending = false;
+    this.turnAbort?.abort();
+    this.stopWatching();
+  }
+
+  // --- внутреннее -----------------------------------------------------------------
+
+  /** Цикл наблюдателя (Python `_watch_loop`); `signal` — его остановка. */
+  private async watchLoop(signal: AbortSignal): Promise<void> {
+    const [low, high] = WATCH_BACKOFF_MS;
+    let delay: number = low;
+    while (!signal.aborted && !this.disposed) {
+      const gotEvents = await this.watchOutOfTurn(signal);
+      delay = gotEvents ? low : Math.min(delay * 2, high);
+      await this.timers.sleep(delay, signal);
+      if (signal.aborted || this.disposed) return;
+      if (this.timers.now() >= this.watchUntil || this.turnActive()) return;
+    }
+  }
+
+  /** Событие вне хода: только подтверждения и фоновые задачи (Python `_watch`). */
+  private applyOutOfTurn(event: TurnEvent): void {
+    switch (event.event) {
+      case "approval_needed":
+      case "background_done":
+        this.origin = "watch";
+        try {
+          this.apply(event);
+        } finally {
+          this.origin = "turn";
+        }
+        return;
+      case "tool_started":
+      case "tool_finished":
+        // уже решённое подтверждение в повторе не спрашивается
+        if (this.dropApproval(event.call_id)) this.changed();
+        return;
+      case "turn_done":
+      case "error":
+      case "cancelled":
+        // конец чужого запуска снимает только его подтверждения, не подтверждения нашего хода
+        if (this.clearApprovals("watch")) this.changed();
+        return;
+      default:
+        return;
+    }
+  }
+
+  private turnActive(): boolean {
+    return this.turnAbort !== null;
+  }
+
+  /**
+   * Финальное событие снимает `busy`, только если его не держит поток `send`: тот снимает
+   * `busy` сам, когда поток закончится, иначе второй `send` успел бы проскочить в зазор.
+   */
+  private endBusy(): void {
+    if (!this.turnActive()) this.busy = false;
+  }
+
+  /** Снять подтверждения одного происхождения; true, если что-то снято. */
+  private clearApprovals(origin: "turn" | "watch"): boolean {
+    const next = this.approvals.filter(
+      (a) => this.watchApprovals.has(a.call_id) !== (origin === "watch"),
+    );
+    if (origin === "watch") this.watchApprovals.clear();
+    if (next.length === this.approvals.length) return false;
+    this.approvals = next;
+    return true;
+  }
+
+  private track(event: TurnEvent & { index?: number }): void {
+    if (typeof event.index === "number") this.lastIndex = event.index;
+  }
+
+  private id(): string {
+    this.nextId += 1;
+    return `i${this.nextId}`;
+  }
+
+  private push(item: Item): void {
+    if (item.kind !== "assistant") this.closeAssistant();
+    this.items.push(item);
+    this.changed();
+  }
+
+  private resetFeed(): void {
+    this.items = [];
+    this.openAssistant = null;
+    this.running.clear();
+  }
+
+  private historyItem(m: Record<string, unknown>): Item {
+    const id = this.id();
+    switch (m.role) {
+      case "user":
+        return { kind: "user", id, text: str(m.content) };
+      case "tool":
+        return {
+          kind: "tool",
+          id,
+          callId: "",
+          name: str(m.name),
+          preview: str(m.args_preview),
+          status: m.ok === true ? "ok" : "failed",
+          detail: str(m.detail),
+        };
+      case "notice":
+        return {
+          kind: "notice",
+          id,
+          level: isNoticeLevel(m.level) ? m.level : "info",
+          text: str(m.text),
+        };
+      default:
+        return { kind: "assistant", id, text: str(m.content), done: true };
+    }
+  }
+
+  private write(text: string): void {
+    const at = this.openAssistant;
+    const item = at === null ? undefined : this.items[at];
+    if (at !== null && item?.kind === "assistant") {
+      this.items[at] = { ...item, text: item.text + text };
+      return;
+    }
+    this.openAssistant = this.items.length;
+    this.items.push({ kind: "assistant", id: this.id(), text, done: false });
+  }
+
+  private closeAssistant(): void {
+    const at = this.openAssistant;
+    if (at === null) return;
+    this.openAssistant = null;
+    const item = this.items[at];
+    if (item?.kind === "assistant") this.items[at] = { ...item, done: true };
+    this.dirty = true;
+  }
+
+  private addThought(text: string): void {
+    this.thoughtText += text;
+    const lines = this.thoughtText.split(/\r?\n/).filter((line) => line.trim() !== "");
+    const last = lines.at(-1);
+    if (last !== undefined) this.thought = last.trim();
+  }
+
+  private dropThought(): void {
+    this.thoughtText = "";
+    this.thought = "";
+  }
+
+  private finishTool(callId: string, ok: boolean, detail: string): void {
+    const at = this.running.get(callId);
+    if (at === undefined) return;
+    this.running.delete(callId);
+    const item = this.items[at];
+    if (item?.kind === "tool") this.items[at] = { ...item, status: ok ? "ok" : "failed", detail };
+  }
+
+  private notice(level: NoticeLevel, text: string): void {
+    this.closeAssistant();
+    this.items.push({ kind: "notice", id: this.id(), level, text });
+  }
+
+  private addApprovals(requests: readonly ApprovalRequest[]): void {
+    const known = new Set(this.approvals.map((a) => a.call_id));
+    const fresh = requests.filter((r) => !known.has(r.call_id));
+    if (this.origin === "watch") for (const r of fresh) this.watchApprovals.add(r.call_id);
+    if (fresh.length > 0) this.approvals = [...this.approvals, ...fresh];
+  }
+
+  /** Убрать подтверждение по `call_id`; true, если оно было. */
+  private dropApproval(callId: string): boolean {
+    const next = this.approvals.filter((a) => a.call_id !== callId);
+    if (next.length === this.approvals.length) return false;
+    this.approvals = next;
+    this.watchApprovals.delete(callId);
+    this.dirty = true;
+    this.changed();
+    return true;
+  }
+
+  /** Конец фоновой задачи — уведомление, один раз на задачу (Python `announce_background_done`). */
+  private backgroundDone(handle: string, ok: boolean): void {
+    if (this.announced.has(handle)) return;
+    this.announced.add(handle);
+    const verb = ok ? BACKGROUND_VERBS.done : BACKGROUND_VERBS.failed;
+    this.notice(ok ? "info" : "error", `Фоновая задача «${handle}» ${verb}`);
+    this.changed();
+  }
+
+  /** Ошибка потока хода: `error` и уведомление уровня `error` (`busy` снимет `finishTurn`). */
+  private fail(message: string): void {
+    this.error = message;
+    this.notice("error", message);
+    this.changed();
+  }
+
+  /**
+   * Конец потока хода (Python `_LiveReply.stop`): мысли и открытый блок закрываются, а
+   * инструменты без `tool_finished` становятся `failed` с деталью «прервано». Подтверждения
+   * хода снимаются и без финального события (решать их уже некому); пришедшие вне хода
+   * остаются.
+   */
+  private finishTurn(): void {
+    this.dropThought();
+    this.closeAssistant();
+    this.clearApprovals("turn");
+    for (const callId of [...this.running.keys()]) this.finishTool(callId, false, INTERRUPTED);
+    this.turnAbort = null;
+    this.busy = false;
+    this.changed();
+  }
+
+  /** Отметить изменение и запланировать одно уведомление на «кадр». */
+  private changed(): void {
+    this.dirty = true;
+    if (this.disposed || this.framePending) return;
+    this.framePending = true;
+    const cancel = this.scheduler.schedule(() => {
+      this.framePending = false;
+      this.cancelFrame = null;
+      for (const fn of [...this.listeners]) fn();
+    });
+    // синхронный планировщик уже вызвал `fn`: отмена не нужна
+    if (this.framePending) this.cancelFrame = cancel;
+  }
+
+  private build(): SessionView {
+    return Object.freeze({
+      items: Object.freeze([...this.items]),
+      busy: this.busy,
+      thought: this.thought,
+      approvals: Object.freeze([...this.approvals]),
+      usage: this.usage,
+      cost: this.cost,
+      todos: Object.freeze(this.todos.map((t) => Object.freeze({ ...t }))),
+      error: this.error,
+    });
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@luna/react",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@luna/client": "workspace:*",
+    "@luna/protocol": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "19.2.9"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "react": "19.2.9"
+  }
+}
