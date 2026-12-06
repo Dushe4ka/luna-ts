@@ -73,6 +73,11 @@ export interface Tool {
   readonly name: string;
   readonly description: string;
   readonly mutating: boolean;
+  /**
+   * Спрашивать подтверждение у каждого вызова, как у имени из `approvalTools` политики
+   * (мутирующие MCP-инструменты); встроенные инструменты флаг не ставят.
+   */
+  readonly requiresApproval?: boolean;
   readonly spec: ToolSpec;
   describe(args: Record<string, unknown>): string;
   /** Никогда не бросает: любая ошибка — результат с `isError`. */

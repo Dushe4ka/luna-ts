@@ -5,17 +5,20 @@ import { join } from "node:path";
 import {
   AnchorTracker,
   type ApprovalDecision,
+  DEFAULT_APPROVAL,
   decisionFromWire,
   decisionToWire,
   editFile,
   execute,
   LunaError,
+  ok,
   Policy,
   type PolicyOptions,
   type PolicyPlatform,
   Rules,
   type RulesInit,
   readFile,
+  type Tool,
   UnsafeRule,
   type Verdict,
   Workspace,
@@ -409,6 +412,91 @@ describe("Policy verdicts", () => {
       yolo: true,
     });
     expect(p.check(execute, { command }).action).toBe("deny");
+  });
+});
+
+/** Инструмент как у MCP-менеджера: мутирующий спрашивает по флагу `requiresApproval`. */
+function mcpTool(name: string, readOnly = false): Tool {
+  return {
+    name,
+    description: name,
+    mutating: !readOnly,
+    ...(readOnly ? {} : { requiresApproval: true }),
+    spec: { name, description: name, parameters: { type: "object", properties: {} } },
+    describe: () => name,
+    invoke: async () => ok(""),
+  };
+}
+
+describe("MCP tools that need approval (requiresApproval)", () => {
+  const write = mcpTool("srv_write");
+  const read = mcpTool("srv_read", true);
+
+  test("a mutating MCP tool asks; a readOnlyHint tool runs without asking", () => {
+    const p = makePolicy();
+    const req = request(p.check(write, { text: "x" }));
+    expect(req.name).toBe("srv_write");
+    expect(req.suggested_rule).toBe("srv_write:");
+    expect(req.suggested_rules).toEqual(["srv_write:"]);
+    expect(p.check(read, { text: "x" }).action).toBe("allow");
+  });
+
+  test("an allow rule skips the question, also for calls with a path", () => {
+    const p = new Policy({
+      rules: rules({ allow: ["srv_write:*"] }),
+      workspace: new Workspace(dir),
+    });
+    expect(p.check(write, { text: "x" }).action).toBe("allow");
+    expect(p.check(write, { path: "src/a.txt" }).action).toBe("allow");
+    // правило на инструмент — только точное имя: шаблон в имени не раскрывается
+    const glob = new Policy({ rules: rules({ allow: ["srv_*:*"] }) });
+    expect(glob.check(write, { text: "x" }).action).toBe("ask");
+  });
+
+  test("yolo allows, but an ask rule still asks", () => {
+    expect(makePolicy({ yolo: true }).check(write, { text: "x" }).action).toBe("allow");
+    const p = new Policy({ rules: rules({ ask: ["srv_write:*"] }), yolo: true });
+    expect(p.check(write, { text: "x" }).action).toBe("ask");
+  });
+
+  test("deny and plan mode refuse as before", () => {
+    const denied = new Policy({ rules: rules({ deny: ["srv_write:*"] }), yolo: true });
+    expect(message(denied.check(write, {}))).toBe("blocked by a Luna permission rule (srv_write)");
+    const plan = makePolicy({ planMode: true });
+    expect(message(plan.check(write, {}))).toBe(
+      "plan mode is on — refusing to srv_write. Run /plan off to make changes.",
+    );
+    expect(plan.check(read, {}).action).toBe("allow");
+  });
+
+  test("built-in tools are unchanged: mutating alone does not ask", () => {
+    const p = new Policy({ rules: rules({}), approvalTools: new Set() });
+    expect(p.check(execute, { command: "ls" }).action).toBe("allow");
+    expect(p.check(writeFile, { file_path: "a", content: "" }).action).toBe("allow");
+    expect(makePolicy().check(readFile, { file_path: "a" }).action).toBe("allow");
+  });
+
+  test("always saves the suggested rule and the next call runs without asking", () => {
+    const saved: Array<[string, string[]]> = [];
+    const p = makePolicy({ persistRule: (r, whole) => saved.push([r, [...whole]]) });
+    const req = request(p.check(write, { text: "x" }));
+    for (const rule of req.suggested_rules ?? []) p.rememberAlways(rule);
+    expect(saved).toEqual([["srv_write:", ["srv_write"]]]);
+    expect(p.check(write, { text: "y" }).action).toBe("allow");
+    expect(p.child().check(write, { text: "z" }).action).toBe("allow");
+    // правило на весь инструмент — только для того, кто спрашивает по флагу
+    expect(() => p.rememberAlways("srv_other:")).toThrow(UnsafeRule);
+    expect(() => p.child().rememberAlways("srv_write:*")).not.toThrow();
+  });
+
+  test("built-in approval tools still refuse a whole-tool always rule", () => {
+    const p = makePolicy({ approvalTools: new Set([...DEFAULT_APPROVAL, "manage_mcp"]) });
+    const manage = mcpTool("manage_mcp");
+    const plain: Tool = { ...manage, requiresApproval: false };
+    expect(request(p.check(plain, { action: "add" })).suggested_rule).toBe("manage_mcp:");
+    expect(() => p.rememberAlways("manage_mcp:")).toThrow(UnsafeRule);
+    expect(() => p.rememberAlways("write_file:*")).toThrow(UnsafeRule);
+    expect(p.rules.allow).toEqual([]);
   });
 });
 

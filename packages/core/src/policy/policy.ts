@@ -151,7 +151,8 @@ export interface PolicyOptions {
   yolo?: boolean;
   planMode?: boolean | (() => boolean);
   workspace?: Workspace;
-  persistRule?: (rule: string) => void;
+  /** Сохранить правило; `wholeTools` — для `appendRule` (см. `checkRuleSafe`). */
+  persistRule?: (rule: string, wholeTools: ReadonlySet<string>) => void;
   anchors?: AnchorTracker;
   /** По умолчанию — платформа `rules`, иначе {@link DEFAULT_PLATFORM}. */
   platform?: PolicyPlatform;
@@ -178,9 +179,14 @@ export class Policy {
   readonly yolo: boolean;
   readonly planMode: boolean | (() => boolean);
   readonly workspace: Workspace | null;
-  readonly persistRule: ((rule: string) => void) | null;
+  readonly persistRule: ((rule: string, wholeTools: ReadonlySet<string>) => void) | null;
   readonly anchors: AnchorTracker | null;
   readonly platform: PolicyPlatform;
+  /**
+   * Имена инструментов, спросивших по флагу `requiresApproval` (общие с дочерними
+   * политиками): «всегда» может разрешить такой инструмент целиком.
+   */
+  private wholeTools = new Set<string>();
 
   constructor(opts: PolicyOptions = {}) {
     this.platform = opts.platform ?? opts.rules?.platform ?? DEFAULT_PLATFORM;
@@ -241,7 +247,11 @@ export class Policy {
     if (match === "deny") {
       return { action: "deny", message: `blocked by a Luna permission rule (${name})` };
     }
-    const mutating = tool.mutating || this.approvalTools.has(name);
+    // флаг `requiresApproval` (мутирующие MCP) — то же, что имя в `approvalTools`
+    const flagged = tool.requiresApproval === true;
+    if (flagged) this.wholeTools.add(name);
+    const needsApproval = flagged || this.approvalTools.has(name);
+    const mutating = tool.mutating || needsApproval;
     if (mutating && this.planning) {
       return {
         action: "deny",
@@ -257,7 +267,7 @@ export class Policy {
       };
     }
     if (match === "allow" || (this.yolo && match !== "ask")) return { action: "allow" };
-    if (match === "ask" || this.approvalTools.has(name)) {
+    if (match === "ask" || needsApproval) {
       const request: ApprovalRequest = {
         call_id: "",
         name,
@@ -292,9 +302,9 @@ export class Policy {
    * команды (см. `checkRuleSafe`).
    */
   rememberAlways(rule: string): void {
-    checkRuleSafe(rule, this.platform);
+    checkRuleSafe(rule, this.platform, this.wholeTools);
     if (!this.rules.allow.includes(rule)) this.rules.allow.push(rule);
-    this.persistRule?.(rule);
+    this.persistRule?.(rule, this.wholeTools);
   }
 
   /**
@@ -309,7 +319,7 @@ export class Policy {
       (this.workspace !== null && workspace.root === this.workspace.root);
     const target = workspace ?? this.workspace;
     const anchors = same ? this.anchors : null;
-    return new Policy({
+    const child = new Policy({
       rules: this.rules,
       approvalTools: this.approvalTools,
       yolo: this.yolo,
@@ -319,5 +329,7 @@ export class Policy {
       ...(this.persistRule !== null ? { persistRule: this.persistRule } : {}),
       ...(anchors !== null ? { anchors } : {}),
     });
+    child.wholeTools = this.wholeTools;
+    return child;
   }
 }

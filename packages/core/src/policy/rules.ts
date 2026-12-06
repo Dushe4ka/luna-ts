@@ -373,15 +373,16 @@ function readText(path: string): string {
  * правила пропали бы при перезаписи). Если в файле только правила (или проектная форма
  * `permissions.toml` с `allow`/`deny`/`ask` на верхнем уровне), он переписывается целиком;
  * если есть и другие таблицы, заменяется только секция `[permissions]`, остальные строки
- * сохраняются байт в байт.
+ * сохраняются байт в байт. `wholeTools` — как у {@link checkRuleSafe}.
  */
 export function appendRule(
   path: string,
   rule: string,
   kind: RuleKind = "allow",
   platform: PolicyPlatform = DEFAULT_PLATFORM,
+  wholeTools?: ReadonlySet<string>,
 ): string {
-  if (kind === "allow") checkRuleSafe(rule, platform);
+  if (kind === "allow") checkRuleSafe(rule, platform, wholeTools);
   let raw = "";
   let data: Table = {};
   if (existsSync(path)) {
@@ -472,6 +473,8 @@ function tomlStr(value: string): string {
   return `"${out}"`;
 }
 
+const NO_TOOLS: ReadonlySet<string> = new Set();
+
 // Имя программы, которое может назвать правило «всегда разрешать»: без glob, кавычек, `$`, `=`
 const PLAIN_PROGRAM = /^[A-Za-z0-9_./+-]+$/;
 
@@ -510,10 +513,18 @@ export const WINDOWS_RUNNERS: ReadonlySet<string> = new Set([
  * `execute:./run.sh *`), не glob (`execute:*`, `execute:? *`), не переменную и не запускатель
  * команд вроде `bash`. Правило для файлового инструмента или группы не должно быть голым
  * «всё подряд» (`write_file:*`, `delete:**`, `write:*\/**`).
+ *
+ * `wholeTools` — инструменты, которые спрашивают по флагу `requiresApproval` (мутирующие
+ * MCP): правило на такой инструмент целиком (`srv_write:`, `srv_write:*`) и есть «всегда
+ * разрешать» вызова без пути, поэтому оно сохраняется.
  */
-export function checkRuleSafe(rule: string, platform: PolicyPlatform = DEFAULT_PLATFORM): void {
+export function checkRuleSafe(
+  rule: string,
+  platform: PolicyPlatform = DEFAULT_PLATFORM,
+  wholeTools: ReadonlySet<string> = NO_TOOLS,
+): void {
   const [tool, , pattern] = partition(rule, ":");
-  if (tool !== "execute" && matchesEverything(pattern)) {
+  if (tool !== "execute" && !wholeTools.has(tool) && matchesEverything(pattern)) {
     throw new UnsafeRule(`refusing to save ${pyRepr(rule)}: it matches every path`);
   }
   if (!toolMatches(tool, "execute")) return;

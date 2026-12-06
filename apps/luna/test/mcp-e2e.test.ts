@@ -93,9 +93,7 @@ test("project MCP tools go through approvals; manage_mcp add/remove is live in o
       },
     }),
   );
-  // Python-паритет: мутирующий MCP-инструмент сам подтверждения не требует (спрашивают
-  // правила `ask` и `EXTENSION_APPROVALS`); для echo_echo правило `ask` задаёт проект.
-  writeFileSync(join(project, ".luna", "permissions.toml"), '[permissions]\nask = ["echo_echo"]\n');
+  // мутирующий MCP-инструмент спрашивает по умолчанию (в Python — нет; решение 2026-12-06)
   const app = makeApp(env, {
     default: [
       FakeProvider.call("echo_echo", { text: "привет" }, "c1"),
@@ -123,7 +121,7 @@ test("project MCP tools go through approvals; manage_mcp add/remove is live in o
   const sid = await createSession(s);
   const approve = { type: "approve" };
 
-  // ход 1: echo_echo (правило ask) — с подтверждением, readOnlyHint — без
+  // ход 1: echo_echo (мутирующий) — с подтверждением, readOnlyHint — без
   const first = await send(s, sid, project, "go", { decide: approve });
   expect(first.events.at(-1)?.event).toBe("turn_done");
   expect(asked(first.events)).toEqual(["echo_echo"]);
@@ -137,7 +135,8 @@ test("project MCP tools go through approvals; manage_mcp add/remove is live in o
   // ход 2: manage_mcp add → инструмент нового сервера работает на следующем шаге без /reload
   const second = await send(s, sid, project, "add", { decide: approve });
   expect(second.events.at(-1)?.event).toBe("turn_done");
-  expect(asked(second.events)).toEqual(["manage_mcp", "manage_mcp"]);
+  // инструмент, подключённый на ходу, тоже спрашивает
+  expect(asked(second.events)).toEqual(["manage_mcp", "extra_echo", "manage_mcp"]);
   expect(second.events.some((e) => e.event === "reload_requested")).toBe(false);
   const done = results(second.events);
   expect(done.slice(0, 3)).toEqual([

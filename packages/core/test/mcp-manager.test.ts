@@ -113,6 +113,9 @@ describe.each(KINDS)("McpManager over %s", (kind) => {
         const echo = tools.get("echo_echo") as Tool;
         expect(echo.mutating).toBe(true);
         expect(tools.get("echo_readonly_echo")?.mutating).toBe(false);
+        // мутирующий MCP-инструмент спрашивает подтверждение по умолчанию, readOnlyHint — нет
+        expect(echo.requiresApproval).toBe(true);
+        expect(tools.get("echo_readonly_echo")?.requiresApproval).toBe(false);
         expect(echo.spec.parameters.required).toEqual(["text"]);
         expect(echo.description).toBe("Echo the text back.");
         expect(tools.get("echo_structured")?.description).toBe("structured");

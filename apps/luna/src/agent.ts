@@ -239,8 +239,8 @@ export async function buildAgent(
     yolo: config.yolo,
     planMode: opts.planFlag ?? false,
     workspace,
-    persistRule: (rule) => {
-      appendRule(projectRules, rule);
+    persistRule: (rule, wholeTools) => {
+      appendRule(projectRules, rule, "allow", undefined, wholeTools);
     },
   });
   const dirs = () => skillDirs(workdir, env);
