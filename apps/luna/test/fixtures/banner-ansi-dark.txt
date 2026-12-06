@@ -1,0 +1,43 @@
+# theme ansi-dark: moon (text), moon colors, wordmark (text), wordmark colors
+[moon]
+          ░░░▒▒▒▒▒░░░          
+       ░▒▒▓▓▓█████▓▓▓▒▒░       
+     ░▒▓▓█████████████▓▓▒░     
+    ▒▒▓█████████████████▓▒▒    
+   ░▒▓███████████████████▓▒░   
+  ░▒▓█████████████████████▓▒░  
+  ░▒▓█████████████████████▓▒░  
+  ░▒▓█████████████████████▓▒░  
+   ░▒▓███████████████████▓▒░   
+    ▒▒▓█████████████████▓▒▒    
+     ░▒▓▓█████████████▓▓▒░     
+       ░▒▒▓▓▓█████▓▓▓▒▒░       
+          ░░░▒▒▒▒▒░░░          
+[moon-colors]
+- - - - - - - - - - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white - - - - - - - - - -
+- - - - - - - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white - - - - - - -
+- - - - - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white - - - - -
+- - - - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black - - - -
+- - - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black - - -
+- - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - -
+- - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - -
+- - bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - -
+- - - bright_white bright_white bright_white bright_white bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - - -
+- - - - bright_white bright_white bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - - - -
+- - - - - bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - - - - -
+- - - - - - - bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - - - - - - -
+- - - - - - - - - - bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black bright_black - - - - - - - - - -
+[wordmark]
+█        █    █    █    █     ███  
+█        █    █    ██   █    █   █ 
+█        █    █    █ █  █    ██████
+█        █    █    █  █ █    █    █
+██████    ████     █   ██    █    █
+[wordmark-colors]
+bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue
+bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue
+bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue
+bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue
+bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue bright_blue
+[tagline]
+YOUR AI AGENT COMPANION
