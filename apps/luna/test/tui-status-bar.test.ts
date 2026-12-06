@@ -64,6 +64,13 @@ describe("formatStatusLine", () => {
     expect(formatStatusLine(BASE)).toBe("$0.00 · plan: off");
   });
 
+  test("стоимость округляется как Python `:.2f` (половина — к чётному по двоичному значению)", () => {
+    // 0.125 точно представимо: Python даёт 0.12, `toFixed` — 0.13
+    expect(formatStatusLine({ ...BASE, costUsd: 0.125 })).toBe("$0.12 · plan: off");
+    expect(formatStatusLine({ ...BASE, costUsd: 2.675 })).toBe("$2.67 · plan: off");
+    expect(formatStatusLine({ ...BASE, costUsd: 1234.5 })).toBe("$1234.50 · plan: off");
+  });
+
   test("порядок: pinned перед undo", () => {
     const line = formatStatusLine({ ...BASE, model: "m", pinned: 1, undoDepth: 2 });
     expect(line).toBe("m · $0.00 · plan: off · pinned: 1 · undo: 2");

@@ -70,7 +70,7 @@ const ROWS = [
 function clientOf(rows: Record<string, unknown>[]): SessionsClient {
   return {
     async listSessions() {
-      return rows;
+      return [...rows];
     },
     async createSession() {
       return "new";
@@ -120,7 +120,13 @@ type Setup = Awaited<ReturnType<typeof testRender>>;
 
 async function withSidebar(
   opts: { focused?: boolean; workdir?: string; rows?: Record<string, unknown>[]; height?: number },
-  run: (setup: Setup, calls: Calls, handle: Handle, flush: () => Promise<void>) => Promise<void>,
+  run: (
+    setup: Setup,
+    calls: Calls,
+    handle: Handle,
+    flush: () => Promise<void>,
+    store: SessionsStore,
+  ) => Promise<void>,
 ): Promise<void> {
   const scheduler = new ManualScheduler();
   const store = new SessionsStore({
@@ -156,7 +162,7 @@ async function withSidebar(
       await setup.renderOnce();
     });
     await flush(); // сайдбар сам вызывает refresh при монтировании
-    await run(setup, calls, handle, flush);
+    await run(setup, calls, handle, flush, store);
   } finally {
     act(() => setup.renderer.destroy());
     store.dispose();
@@ -299,6 +305,57 @@ describe("SessionsSidebar", () => {
         setup.mockInput.pressEnter();
       });
       expect(calls.selected).toEqual(["t2", "t4", "t3"]);
+    });
+  });
+
+  test("текущая строка: метка и время цветом text (`.-current Label`)", async () => {
+    await withSidebar({}, async (setup) => {
+      const idx = sidebarRows(setup).findIndex((r) => r.includes("fix the bug"));
+      const cells = cellsOf(setup.captureSpans())[idx] ?? [];
+      const mark = cells.findIndex((c) => c.ch === "●");
+      expect(cells[mark]?.fg.equals(DARK.color.text)).toBe(true);
+      const time = cells.findIndex((c) => c.ch === "м");
+      expect(cells[time]?.fg.equals(DARK.color.text)).toBe(true);
+      // у обычной бегущей — muted для ◌ и времени
+      const other = cellsOf(setup.captureSpans())[idx + 1] ?? [];
+      expect(other[other.findIndex((c) => c.ch === "◌")]?.fg.equals(DARK.color.muted)).toBe(true);
+    });
+  });
+
+  test("Enter на цифровой клавиатуре (kpenter) тоже выбирает", async () => {
+    await withSidebar({ focused: true }, async (setup, calls) => {
+      // kitty: `ESC [ 57414 u` — KP_Enter
+      await keys(setup, () => setup.renderer.stdin.emit("data", Buffer.from("\x1b[57414u")));
+      expect(calls.created).toBe(1);
+    });
+  });
+
+  test("курсор остаётся на той же сессии после refresh", async () => {
+    const rows: Record<string, unknown>[] = [...ROWS];
+    await withSidebar({ focused: true, rows }, async (setup, calls, _handle, flush, store) => {
+      await keys(setup, () => {
+        setup.mockInput.pressArrow("down");
+        setup.mockInput.pressArrow("down");
+      });
+      // сверху появилась новая сессия: номер строки под курсором сдвинулся, id — нет
+      rows.unshift({
+        id: "t0",
+        title: "новая",
+        group: "today",
+        relative_time: "1м",
+        running: false,
+      });
+      await act(async () => {
+        await store.refresh();
+      });
+      await flush();
+      await keys(setup, () => setup.mockInput.pressEnter());
+      expect(calls.selected).toEqual(["t2"]);
+      await keys(setup, () => {
+        setup.mockInput.pressArrow("up");
+        setup.mockInput.pressEnter();
+      });
+      expect(calls.selected).toEqual(["t2", "t1"]);
     });
   });
 

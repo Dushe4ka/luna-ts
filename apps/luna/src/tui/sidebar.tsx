@@ -118,7 +118,10 @@ function Row(props: {
       {props.mark}
       <Ellipsized text={props.title} fg={props.titleColor} />
       <box flexShrink={0} paddingLeft={1} height={1}>
-        <text fg={props.cursor ? color.on_primary : color.muted} wrapMode="none">
+        <text
+          fg={props.cursor ? color.on_primary : props.current ? color.text : color.muted}
+          wrapMode="none"
+        >
           {props.time}
         </text>
       </box>
@@ -167,8 +170,10 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
   const { color } = useTheme();
   const view = useSessions(props.store);
   const scroll = useRef<ScrollBoxRenderable>(null);
-  // курсор в ref: несколько клавиш могут прийти до следующего рендера
-  const cursor = useRef(0);
+  // курсор в ref: несколько клавиш могут прийти до следующего рендера. Хранится ключ строки
+  // (id сессии), а не номер: после `refresh` курсор остаётся на той же сессии. Номер — запасной,
+  // если сессия из списка пропала.
+  const cursor = useRef<{ key: string; index: number }>({ key: NEW_ROW, index: 0 });
   const [, setTick] = useState(0);
 
   const { store } = props;
@@ -183,7 +188,11 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
   /** Ключи строк под курсором: «+ новая сессия», затем сессии по порядку. */
   const keys: string[] = [NEW_ROW];
   for (const group of view.groups) for (const row of group.rows) keys.push(row.id);
-  if (cursor.current >= keys.length) cursor.current = keys.length - 1;
+  {
+    const found = keys.indexOf(cursor.current.key);
+    const index = found !== -1 ? found : Math.min(cursor.current.index, keys.length - 1);
+    cursor.current = { key: keys[index] ?? NEW_ROW, index };
+  }
 
   const pick = (key: string): void => {
     if (key === NEW_ROW) props.onNew();
@@ -197,16 +206,17 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
     const { keys: all, pick: choose, focused } = latest.current;
     if (!focused || key.ctrl || key.meta) return;
     if (key.name === "up" || key.name === "down") {
-      const next = cursor.current + (key.name === "up" ? -1 : 1);
-      cursor.current = Math.max(0, Math.min(all.length - 1, next));
+      const found = all.indexOf(cursor.current.key);
+      const from = found !== -1 ? found : cursor.current.index;
+      const index = Math.max(0, Math.min(all.length - 1, from + (key.name === "up" ? -1 : 1)));
+      cursor.current = { key: all[index] ?? NEW_ROW, index };
       setTick((n) => n + 1);
-    } else if (key.name === "return") {
-      const target = all[cursor.current];
-      if (target !== undefined) choose(target);
+    } else if (key.name === "return" || key.name === "kpenter") {
+      choose(cursor.current.key);
     }
   });
 
-  const cursorKey = keys[cursor.current];
+  const cursorKey = cursor.current.key;
   useEffect(() => {
     if (cursorKey !== undefined) scroll.current?.scrollChildIntoView(rowId(cursorKey));
   });
@@ -269,7 +279,13 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
                     mark === null ? null : (
                       <text
                         fg={
-                          isCursor ? color.on_primary : mark === "● " ? color.primary : color.muted
+                          isCursor
+                            ? color.on_primary
+                            : current
+                              ? color.text // `.-current Label { color: $foreground }`
+                              : mark === "● "
+                                ? color.primary
+                                : color.muted
                         }
                         wrapMode="none"
                       >

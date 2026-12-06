@@ -4,7 +4,7 @@
  * `PY/tests/test_tui_commands.py` (UI-часть) и вставки из `PY/tests/test_tui_background.py`).
  */
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandInfo } from "@luna/protocol";
@@ -25,6 +25,8 @@ writeFileSync(join(project, "notes.txt"), "x");
 writeFileSync(join(project, "my shot.png"), "x");
 writeFileSync(join(home, "outside.png"), "x");
 afterAll(() => rmSync(home, { recursive: true, force: true }));
+
+const IMAGE_OUTSIDE_TEXT = "Картинка вне проекта — скопируйте её в папку проекта.";
 
 const THEMES = loadThemes({ HOME: home, XDG_CONFIG_HOME: join(home, "cfg") }).themes;
 const DARK: TuiTheme = buildTuiTheme(
@@ -423,6 +425,19 @@ describe("imagePaste (правила Python `_on_paste`)", () => {
     expect(imagePaste("~nosuchuser_luna/x.png", wd)).toEqual({ kind: "text" });
   });
 
+  test("ссылка внутри проекта на картинку снаружи — предупреждение", () => {
+    const link = join(project, "link.png");
+    try {
+      symlinkSync(join(home, "outside.png"), link);
+    } catch (err) {
+      // Windows без прав на символические ссылки — проверить нечем
+      if (process.platform === "win32") return;
+      throw err;
+    }
+    expect(imagePaste(link, wd)).toEqual({ kind: "warn", text: IMAGE_OUTSIDE_TEXT });
+    expect(imagePaste("link.png", wd)).toEqual({ kind: "warn", text: IMAGE_OUTSIDE_TEXT });
+  });
+
   test("вне проекта — предупреждение", () => {
     expect(imagePaste(join(home, "outside.png"), wd)).toEqual({
       kind: "warn",
@@ -435,7 +450,7 @@ describe("вид поля", () => {
   /** Цвет рамки поля: верхний левый угол рамки. */
   function borderColor(setup: Setup) {
     const frame = rows(setup);
-    const row = frame.findIndex((r) => r.startsWith("┌"));
+    const row = frame.findIndex((r) => r.startsWith("╭"));
     const cell = cellsOf(setup.captureSpans())[row]?.[0];
     if (cell === undefined) throw new Error("нет рамки");
     return cell.fg;
@@ -459,8 +474,8 @@ describe("вид поля", () => {
       async (setup) => {
         await paste(setup, Array.from({ length: 20 }, (_, i) => `l${i}`).join("\n"));
         const frame = rows(setup);
-        const top = frame.findIndex((r) => r.startsWith("┌"));
-        const bottom = frame.findIndex((r) => r.startsWith("└"));
+        const top = frame.findIndex((r) => r.startsWith("╭"));
+        const bottom = frame.findIndex((r) => r.startsWith("╰"));
         expect(bottom - top - 1).toBe(8);
       },
       { height: 20 },

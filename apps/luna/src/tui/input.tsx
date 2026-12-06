@@ -336,7 +336,7 @@ export function ChatInput(props: ChatInputProps): ReactNode {
       {/* `padding: 0 2` — как у Textual `Input` */}
       <box
         border
-        borderStyle="single"
+        borderStyle="rounded"
         borderColor={borderColor}
         flexShrink={0}
         paddingLeft={2}

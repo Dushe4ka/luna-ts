@@ -3,6 +3,7 @@
  * расход, `@file`, режим плана, закреплённые файлы, глубина `/undo`. Вид — `#status-bar` в
  * `PY/luna/tui/luna.tcss`: одна строка, фон `panel`, текст `muted`, отступ `0 1`.
  */
+import { pyFixed } from "@luna/core";
 import type { ReactNode } from "react";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
@@ -34,7 +35,7 @@ export function formatStatusLine(s: StatusLineState): string {
   } else if (s.provider) {
     parts.push(`${s.provider} (модель по умолчанию)`);
   }
-  parts.push(s.usageSummary ? s.usageSummary : `$${s.costUsd.toFixed(2)}`);
+  parts.push(s.usageSummary ? s.usageSummary : `$${pyFixed(s.costUsd, 2)}`);
   if (s.contextFile) parts.push(`@${s.contextFile}`);
   parts.push(`plan: ${s.planMode ? "on" : "off"}`);
   if (s.pinned > 0) parts.push(`pinned: ${s.pinned}`);
