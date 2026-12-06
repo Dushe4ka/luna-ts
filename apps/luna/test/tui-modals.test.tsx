@@ -839,6 +839,30 @@ describe("KeyModal", () => {
     );
   });
 
+  test("Esc во время сохранения закрывает один раз; поздний успех не вызывает onDone(true)", async () => {
+    let finish: () => void = () => {};
+    const saved: string[] = [];
+    await withKey(
+      (key) =>
+        new Promise<void>((resolve) => {
+          saved.push(key);
+          finish = resolve;
+        }),
+      async (setup, done) => {
+        await type(setup, SECRET);
+        await enter(setup);
+        await esc(setup);
+        expect(done).toEqual([false]);
+        await act(async () => {
+          finish();
+        });
+        await settle(setup);
+        expect(saved).toEqual([SECRET]);
+        expect(done).toEqual([false]);
+      },
+    );
+  });
+
   test("неожиданный сбой — общий текст без деталей", async () => {
     await withKey(
       async () => {
@@ -869,6 +893,14 @@ interface ChatCalls {
 function AppKeys(props: { calls: ChatCalls }): ReactNode {
   useKeyboard((key) => {
     if (key.name === "escape") props.calls.appEsc += 1;
+  });
+  return null;
+}
+
+/** Глобальный обработчик теста: записывает Ctrl+C и прочие клавиши. */
+function CtrlCProbe(props: { seen: string[] }): ReactNode {
+  useKeyboard((key) => {
+    props.seen.push(key.ctrl ? `ctrl+${key.name}` : key.name);
   });
   return null;
 }
@@ -941,6 +973,24 @@ describe("ModalLayer", () => {
       await esc(setup);
       expect(calls.appEsc).toBe(1);
     });
+  });
+
+  test("Ctrl+C при открытой модалке доходит до глобального обработчика", async () => {
+    const seen: string[] = [];
+    const answers: boolean[] = [];
+    await withRender(
+      <Frame beneath={<CtrlCProbe seen={seen} />}>
+        <ConfirmModal question="точно?" onAnswer={(yes) => answers.push(yes)} />
+      </Frame>,
+      async (setup) => {
+        await press(setup, () => setup.mockInput.pressKey("c", { ctrl: true }));
+        expect(seen).toEqual(["ctrl+c"]);
+        expect(answers).toEqual([]);
+        // прочие клавиши по-прежнему не доходят
+        await type(setup, "x");
+        expect(seen).toEqual(["ctrl+c"]);
+      },
+    );
   });
 
   test("фон под модалкой затемнён (hex-тема)", async () => {

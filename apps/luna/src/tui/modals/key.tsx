@@ -51,6 +51,8 @@ export function KeyModal(props: {
   // ключ — только в ref; в состоянии — лишь длина для маски
   const typed = useRef("");
   const saving = useRef(false);
+  // модалка уже ответила (`onDone`): поздний ответ `save` после Esc ничего не делает
+  const closed = useRef(false);
   const [length, setLength] = useState(0);
   const [error, setError] = useState("");
 
@@ -59,8 +61,14 @@ export function KeyModal(props: {
     setLength(Array.from(value).length);
   };
 
+  const done = (saved: boolean): void => {
+    if (closed.current) return;
+    closed.current = true;
+    props.onDone(saved);
+  };
+
   const submit = async (): Promise<void> => {
-    if (saving.current) return;
+    if (saving.current || closed.current) return;
     const key = typed.current.trim();
     set("");
     if (key === "") {
@@ -72,20 +80,21 @@ export function KeyModal(props: {
     try {
       await props.save(key);
     } catch (err) {
+      if (closed.current) return;
       // текст чужой ошибки мог бы содержать ключ — показываем только ответы сервера
       setError(err instanceof ServerError ? readable(err) : KEY_FAILED);
       return;
     } finally {
       saving.current = false;
     }
-    props.onDone(true);
+    done(true);
   };
 
   const onKey = (key: KeyEvent): void => {
     key.preventDefault();
     if (key.name === "escape") {
       set("");
-      props.onDone(false);
+      done(false);
       return;
     }
     if (key.name === "return" || key.name === "kpenter") {

@@ -11,6 +11,13 @@
  * 3. если модалка клавишу не забрала (`preventDefault`), а фокус — на поле внутри слоя
  *    (поле правки команды, фильтр списка), передаёт клавишу этому полю.
  *
+ * Передача вручную вызывает только `handleKeyPress`/`handlePaste` поля и **не** вызывает его
+ * слушатели `onKeyDown`/`onPaste`: поля внутри модалок не должны на них полагаться — клавиши
+ * модалка разбирает в {@link useModalKeys}.
+ *
+ * Исключение — Ctrl+C: слой его не трогает (ни модалке, ни `stopPropagation`), событие идёт
+ * дальше к обработчику приложения (двойной Ctrl+C — выход).
+ *
  * Фокус: при открытии первой модалки фокус уходит с элемента под слоем (поле ввода чата), при
  * закрытии последней — возвращается на него.
  */
@@ -129,6 +136,8 @@ export function ModalLayer(props: { children?: ReactNode }): ReactNode {
     const onKey = (key: KeyEvent): void => {
       const top = stack.current.at(-1);
       if (top === undefined) return;
+      // Ctrl+C не перехватывается: выход из приложения работает и при открытой модалке
+      if (key.ctrl && key.name === "c") return;
       top.current.onKey(key);
       key.stopPropagation();
       const focused = renderer.currentFocusedRenderable;
