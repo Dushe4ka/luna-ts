@@ -784,17 +784,32 @@ export async function stopBackground(): Promise<void> {
  */
 export function makeOnRecorded(
   auto: AutoProfiles,
-  opts: { fast: { provider: Provider; model: string }; allowWrite: boolean },
+  opts: {
+    /** Роль `fast` для анализа; функция вызывается только когда анализ действительно нужен. */
+    fast: FastTarget | (() => FastTarget);
+    allowWrite: boolean;
+  },
 ): (record: RunRecord, session: Session) => void {
   return (record) => {
     if (auto.journal.versions(record.baseProfile, 1).length) auto.checkDisable(record.baseProfile);
     if (TASKS.size > 0 || !auto.dueByCount() || auto.waitLeft() > 0) return;
-    const { provider, model } = opts.fast;
+    let target: FastTarget;
+    try {
+      target = typeof opts.fast === "function" ? opts.fast() : opts.fast;
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      console.warn(`background distill skipped: ${err.message}`);
+      return;
+    }
+    const { provider, model } = target;
     startBackground("background distill", (signal) =>
       auto.distill(provider, model, { allowWrite: opts.allowWrite, signal }),
     );
   };
 }
+
+/** Провайдер и модель анализа. */
+export type FastTarget = { provider: Provider; model: string };
 
 /**
  * Провайдер и модель роли `fast` через `gate` (нет ключа — `LunaConfigError`). `base` —

@@ -1,19 +1,29 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
+  approveAll,
   BackgroundTasks,
   EventLog,
   FakeProvider,
   jsonTool,
+  type ModelEvent,
   type ModelRequest,
   ok,
+  type Provider,
   RateGate,
   Session,
   type Tool,
   toAbsPath,
 } from "@luna/core";
-import type { TurnEvent } from "@luna/protocol";
+import { type Message, messageText, type TurnEvent } from "@luna/protocol";
 import { type AgentBundle, type BuildAgentOptions, buildAgent } from "../src/agent.ts";
 import { type LunaConfig, loadConfig } from "../src/config/config.ts";
 import { LunaConfigError } from "../src/config/credentials.ts";
@@ -242,4 +252,59 @@ describe("buildAgent with subagents", () => {
     await host.shutdown();
     expect(aborted).toBe(true);
   });
+
+  test.skipIf(Bun.which("git") === null)(
+    "close() waits for a cancelled background writer: worktree removed, work kept as a patch",
+    async () => {
+      const parent = new FakeProvider([
+        FakeProvider.call(
+          "task",
+          {
+            description: "ROUTE-BG: write new.txt",
+            subagent_type: "general-purpose",
+            background: true,
+          },
+          "t1",
+        ),
+        FakeProvider.text("done"),
+      ]);
+      const child = new FakeProvider([
+        FakeProvider.call("write_file", { file_path: "new.txt", content: "из worktree" }, "w1"),
+      ]);
+      const hanging = Promise.withResolvers<void>();
+      const provider: Provider = {
+        name: "fake",
+        async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+          if (!messageText(request.messages[0] as Message).includes("ROUTE-BG")) {
+            yield* parent.stream(request);
+            return;
+          }
+          if (child.requests.length === 0) {
+            yield* child.stream(request);
+            return;
+          }
+          // второй шаг ребёнка «думает», пока его не отменят
+          hanging.resolve();
+          await new Promise<void>((resolve) => {
+            if (request.signal.aborted) resolve();
+            request.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw request.signal.reason ?? new Error("aborted");
+        },
+      };
+      const bundle = await build(parent, { provider, approver: approveAll });
+      const { session } = await turn(bundle);
+      await hanging.promise;
+      await bundle.close();
+      const dir = join(wd, ".luna", "worktrees");
+      // ни одного оставшегося worktree: только .gitignore и patch-файлы
+      const left = readdirSync(dir).filter((n) => n !== ".gitignore" && !n.endsWith(".patch"));
+      expect(left).toEqual([]);
+      const [childInfo] = log.children(session.id);
+      const patch = join(dir, `${childInfo?.id}.patch`);
+      expect(existsSync(patch)).toBe(true);
+      expect(readFileSync(patch, "utf8")).toContain("new.txt");
+      expect(existsSync(join(wd, "new.txt"))).toBe(false);
+    },
+  );
 });

@@ -31,7 +31,7 @@ import {
   Policy,
   type Provider,
   pyRepr,
-  type RateGate,
+  RateGate,
   Rules,
   RulesFileError,
   remember,
@@ -49,11 +49,16 @@ import {
   userStateDir,
   Workspace,
 } from "@luna/core";
-import type { LunaConfig } from "./config/config.ts";
+import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
-import { AutoProfiles, makeOnRecorded, openJournal } from "./extensions/autoprofiles.ts";
+import {
+  AutoProfiles,
+  fastTarget,
+  makeOnRecorded,
+  openJournal,
+} from "./extensions/autoprofiles.ts";
 import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
 import { skillDirs } from "./extensions/skills.ts";
 import { SubagentCatalog } from "./extensions/subagents.ts";
@@ -301,6 +306,8 @@ export async function buildAgent(
     ...makeExtensionTools(lateLive, { env }),
   ];
   const { gate } = opts;
+  /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */
+  let baseProvider: Provider | undefined;
   const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
   const roles = rolesFromConfig(config, registry, env, wrap);
   // первая загрузка битого subagents.toml — ошибка конфига (fail closed, как Python)
@@ -321,12 +328,20 @@ export async function buildAgent(
     skillNames: () => discover(dirs()).map((skill) => skill.name),
     journal,
     // автоотключение плохих профилей и фоновый анализ раз в `EVERY` запусков (не чаще раза в
-    // час, один на процесс); провайдер роли `fast` уже идёт через rate gate процесса
+    // час, один на процесс). Отличие от Python: роль `fast` анализа — только из
+    // пользовательского конфига (как недельный анализ сервера): журнал сборок всех проектов не
+    // уходит провайдеру, выбранному `.luna.toml` проекта. Провайдер — через rate gate процесса.
     onRecorded: (record, session) => {
       const log = journal();
       if (log === null) return;
       makeOnRecorded(new AutoProfiles(log, { env }), {
-        fast: roles.get("fast", provider, model),
+        fast: () =>
+          fastTarget(
+            loadConfig({ env, cwd: userConfigDir(env) }),
+            env,
+            gate ?? new RateGate(null),
+            baseProvider === undefined ? {} : { base: baseProvider },
+          ),
         allowWrite: config.subagentsAllowWrite,
       })(record, session);
     },
@@ -341,6 +356,7 @@ export async function buildAgent(
   } else {
     provider = typeof opts.provider === "function" ? opts.provider() : opts.provider;
     model = config.model || "fake-model";
+    baseProvider = provider;
   }
   provider = wrap(provider);
   const servers = loadMcp(workdir, env);
@@ -431,8 +447,13 @@ export async function buildAgent(
       subagents,
       runner,
       close: async () => {
-        // свои фоновые задачи (`luna run --no-server`) — до песочницы и MCP, которыми они пользуются
-        if (ownBackground) await background.shutdown();
+        // свои фоновые задачи (`luna run --no-server`) — до песочницы и MCP, которыми они
+        // пользуются: `shutdown` только отменяет, а `settled` ждёт, пока раннер доведёт уборку
+        // (коммит worktree, patch-файл) и брошенные после отмены хода `task` (`linger`)
+        if (ownBackground) {
+          await background.shutdown();
+          await background.settled(agent);
+        }
         await closeBundle(slot, agent.sandbox);
       },
     };

@@ -726,6 +726,8 @@ async function runInProcess(
   } finally {
     dropHandlers();
     try {
+      // ждёт и отменённые фоновые субагенты (их worktree, patch-файл и запись в журнал), поэтому
+      // журнал сессий и журналы сборок закрываются только после него
       await bundle.close();
     } finally {
       log.close();

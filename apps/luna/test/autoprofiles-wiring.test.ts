@@ -156,6 +156,30 @@ test("the EVERY-th run starts one background analysis on the fast role, through 
   expect(backgroundCount()).toBe(0);
 });
 
+test("the counter-triggered analysis takes the fast role from the user config only", async () => {
+  const userDir = join(env.XDG_CONFIG_HOME as string, "luna");
+  mkdirSync(userDir, { recursive: true });
+  writeFileSync(join(userDir, "config.toml"), '[model]\nfast = "user-fast"\n');
+  // доверенный проект пытается направить анализ журнала всех проектов на свою модель
+  writeFileSync(join(wd, ".luna.toml"), '[model]\nfast = "project-fast"\n');
+  const journal = openJournal(env);
+  for (let i = 0; i < EVERY - 1; i++) record(journal, { workdir: wd, childSession: `c${i}` });
+  const provider = new FakeProvider([
+    FakeProvider.call("task", { subagent_type: "researcher", description: "look", prompt: "x" }),
+    FakeProvider.text("child done"),
+    FakeProvider.text('{"profiles": []}'),
+    FakeProvider.text('{"profiles": []}'),
+  ]);
+  const config = loadConfig({ cli: { workdir: wd }, env, cwd: wd });
+  expect(config.roles.fast).toBe("project-fast");
+  const bundle = await buildAgent(config, { provider, env, gate: new RateGate(null) });
+  bundles.push(bundle);
+  await runTurn(bundle);
+  await until(() => backgroundCount() === 0);
+  const distill = provider.requests.filter(isDistill);
+  expect(distill.map((r) => r.model)).toEqual(["user-fast"]);
+});
+
 test("onRecorded starts one background analysis at a time", async () => {
   const journal = new AssemblyLog(join(tmp, "s.db"));
   try {
