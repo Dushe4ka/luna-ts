@@ -7,6 +7,7 @@
  */
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import type { PipedProcess } from "../platform/process.ts";
 import { LspClient, type LspClientOptions } from "./client.ts";
 
 export interface LspPoolOptions {
@@ -32,6 +33,8 @@ interface Entry {
   /** Запущенный клиент (после успешного старта). */
   client?: LspClient;
   timer?: ReturnType<typeof setTimeout>;
+  /** Процесс сервера с момента запуска (`onSpawn`), чтобы `killAll` убил и стартующий. */
+  proc?: PipedProcess;
 }
 
 export class LspPool {
@@ -84,8 +87,10 @@ export class LspPool {
       this.checkCrashes(key);
       entry = this.launch(key, { argv, root, env, ...this.timeouts });
     }
+    const client = await entry.starting;
+    // таймер простоя — от готового клиента: долгий старт не съедает время простоя
     this.touch(key, entry);
-    return entry.starting;
+    return client;
   }
 
   /** Закрыть все серверы (`shutdown` → `exit` → kill). */
@@ -110,19 +115,29 @@ export class LspPool {
     this.entries.clear();
     for (const entry of entries) {
       clearTimeout(entry.timer);
-      if (entry.client !== undefined) entry.client.kill();
-      else entry.starting.then((c) => c.kill()).catch(() => {});
+      if (entry.client !== undefined) {
+        entry.client.kill();
+      } else {
+        // ещё стартует: процесс убивается сразу (в `exit` асинхронного «потом» не будет)
+        entry.proc?.kill();
+        entry.starting.then((c) => c.kill()).catch(() => {});
+      }
     }
   }
 
   private launch(key: string, opts: LspClientOptions): Entry {
-    let starting: Promise<LspClient>;
+    // `onSpawn` зовётся синхронно внутри `startClient`, поэтому запись создаётся заранее
+    const entry = {} as Entry;
     try {
-      starting = this.startClient(opts);
+      entry.starting = this.startClient({
+        ...opts,
+        onSpawn: (proc) => {
+          entry.proc = proc;
+        },
+      });
     } catch (err) {
-      starting = Promise.reject(err);
+      entry.starting = Promise.reject(err);
     }
-    const entry: Entry = { starting };
     entry.starting.catch(() => {}); // отказ отдаётся вызывающим; здесь — только учёт
     entry.starting.then(
       (client) => {

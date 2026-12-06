@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   LocalSandbox,
   LSP_TOOL_NAMES,
+  type LspClient,
   LspPool,
   type LspPoolOptions,
   lspTools,
@@ -142,6 +143,22 @@ describe("lspTools", () => {
     // одно совпадение: line не проверяется (как в Python)
     expect(await call(t.symbol_range, { file: "a.ts", symbol: "foo", line: 9 })).toBe(
       "a.ts:1-2\nfunction foo() {\n}",
+    );
+  });
+
+  test("symbol_range: диапазон до строки после EOF не даёт лишнего \\n (splitlines)", async () => {
+    write("function foo() {\n}\n");
+    // сервер с диапазоном до строки 2 (0-based) — пустой «строки» после финального \n
+    const fake = {
+      pid: 1,
+      alive: true,
+      documentSymbols: async () => [{ name: "foo", startLine: 0, endLine: 2 }],
+      close: async () => {},
+      kill: () => {},
+    } as unknown as LspClient;
+    const t = tools("ok", { start: async () => fake });
+    expect(await call(t.symbol_range, { file: "a.ts", symbol: "foo" })).toBe(
+      "a.ts:1-3\nfunction foo() {\n}",
     );
   });
 

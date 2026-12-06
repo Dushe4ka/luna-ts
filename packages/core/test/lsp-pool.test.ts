@@ -86,9 +86,12 @@ describe("LspPool", () => {
 
   test("простой: по таймеру сервер закрывается и уходит из пула", async () => {
     const root = dir();
-    const p = pool({ idleMs: 100 });
+    const p = pool({ idleMs: 300 });
     const c = await p.client(root, "typescript", ARGV, env());
-    await Bun.sleep(300);
+    // таймер простоя идёт от готового клиента: сразу после старта сервер жив и в пуле
+    expect(c.alive).toBe(true);
+    expect(p.size).toBe(1);
+    await Bun.sleep(1000);
     expect(p.size).toBe(0);
     await waitFor(() => !processAlive(c.pid));
     expect(processAlive(c.pid)).toBe(false);
@@ -103,6 +106,30 @@ describe("LspPool", () => {
     expect(p.size).toBe(0);
     await waitFor(() => !processAlive(c.pid));
     expect(processAlive(c.pid)).toBe(false);
+  });
+
+  test("killAll() убивает и сервер, который ещё стартует (no-init)", async () => {
+    const root = dir();
+    let pid = 0;
+    const p = pool({
+      // настоящий старт; pid запоминается тем же `onSpawn`, что использует пул
+      start: (opts) =>
+        LspClient.start({
+          ...opts,
+          onSpawn: (proc) => {
+            pid = proc.pid;
+            opts.onSpawn?.(proc);
+          },
+        }),
+    });
+    const starting = p.client(root, "typescript", ARGV, env("no-init"));
+    starting.catch(() => {});
+    await waitFor(() => pid > 0 && processAlive(pid));
+    p.killAll(); // `initialize` не отвечен: клиента ещё нет, только процесс
+    expect(p.size).toBe(0);
+    await waitFor(() => !processAlive(pid));
+    expect(processAlive(pid)).toBe(false);
+    await expect(starting).rejects.toThrow();
   });
 
   test("упавший сервер перезапускается, старый процесс не остаётся сиротой", async () => {

@@ -77,9 +77,14 @@ function locksFor(client: LspClient): PathLocks {
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Строки текста: по `\n`, хвостовой `\r` отрезается (CRLF). */
+/**
+ * Строки текста: по `\n`, хвостовой `\r` отрезается (CRLF). Как Python `splitlines()`,
+ * завершающий `\n` не даёт лишней пустой строки в конце.
+ */
 function splitLines(text: string): string[] {
-  return text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  const lines = text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
 }
 
 /** Python `_find_column`: первое вхождение `symbol` в строке `line` (1-based), иначе 0. */

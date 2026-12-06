@@ -58,6 +58,11 @@ export interface LspClientOptions {
   initTimeoutMs?: number;
   /** Таймаут каждого запроса, мс (по умолчанию 30 000). */
   requestTimeoutMs?: number;
+  /**
+   * Вызывается синхронно сразу после запуска процесса, до `initialize`: пул держит процесс и
+   * может убить его, пока сервер ещё стартует (выход Luna).
+   */
+  onSpawn?: (proc: PipedProcess) => void;
 }
 
 /** Сервер не ответил вовремя. */
@@ -150,6 +155,7 @@ export class LspClient {
   static async start(opts: LspClientOptions): Promise<LspClient> {
     ensureJsonRpcRuntime();
     const proc = spawnPiped(opts.argv, { cwd: opts.root, env: opts.env });
+    opts.onSpawn?.(proc);
     const reader = new PipedMessageReader(proc.stdout);
     const writer = new PipedMessageWriter((chunk) => proc.write(chunk));
     const connection = createMessageConnection(reader, writer, NullLogger);
