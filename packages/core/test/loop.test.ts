@@ -66,10 +66,28 @@ beforeEach(() => {
   sid = log.create(ws.root);
   session = Session.open(log, sid);
 });
-afterEach(() => {
-  // Windows: убитый процесс (sleep в Git Bash) ещё недолго держит рабочую папку
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  rmSync(stateDir, { recursive: true, force: true });
+/**
+ * Удалить временный каталог с повторами. Windows: убитый процесс (sleep в Git Bash) ещё
+ * держит рабочую папку — на CI дольше, чем покрывают `maxRetries` самого `rmSync` (EBUSY).
+ * Повторяем с паузой до ~10 с, не блокируя цикл событий.
+ */
+async function removeTree(path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const busy = code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY";
+      if (!busy || attempt >= 20) throw err;
+      await Bun.sleep(500);
+    }
+  }
+}
+
+afterEach(async () => {
+  await removeTree(dir);
+  await removeTree(stateDir);
 });
 
 /** Агент для теста; `undo` — журнал /undo сессии теста (`session.undoJournal`). */

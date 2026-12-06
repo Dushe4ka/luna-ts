@@ -192,44 +192,59 @@ describe("Unicode classes follow Python 3.12 (Unicode 15), not the JS engine", (
 
 describe("the splitter stays linear on long model-written lines", () => {
   const N = 100_000;
-  const shapes: Record<string, string> = {
-    spaces: `echo a${" ".repeat(N)}b`,
-    tabs: `echo a${"\t".repeat(N)}b`,
-    nbsp: `echo a${" ".repeat(N)}b`,
-    semicolons: `echo a${";".repeat(N)}b`,
-    pipes: `echo a${"|".repeat(N)}b`,
-    continuations: `echo a${"\\\n".repeat(N / 2)}b`,
-    quotes: `echo ${"'a'".repeat(N / 3)}`,
-    openQuote: `echo "${"a".repeat(N)}`,
-    substitutions: `echo ${"$(".repeat(N / 2)}`,
-    braces: `echo ${"${".repeat(N / 2)}`,
-    backticks: `echo ${"`".repeat(N)}`,
-    redirections: `echo ${">".repeat(N)} x`,
-    spacedRedirections: `echo ${"> ".repeat(N / 2)}x`,
-    redirectionTargets: `echo ${Array.from({ length: N / 8 }, (_, i) => `>a${i} `).join("")}x`,
-    leadingRedirections: `${Array.from({ length: N / 8 }, (_, i) => `>a${i} `).join("")}x`,
-    digits: `echo ${"1".repeat(N)} x`,
-    word: `echo ${"a".repeat(N)}`,
-    assignments: `${"X=1 ".repeat(N / 4)}ls`,
-    distinctCommands: Array.from({ length: N / 7 }, (_, i) => `a${i}`).join(";"),
-    hereDocDelimiter: `cat <<${"a".repeat(N)}$\n`,
-    hereDocDelimiterShort: `cat <<${"a".repeat(45)}$\n`,
+  /** Формы строк длины ~`n`: в каждой раньше было квадратичное или экспоненциальное место. */
+  const shapes: Record<string, (n: number) => string> = {
+    spaces: (n) => `echo a${" ".repeat(n)}b`,
+    tabs: (n) => `echo a${"\t".repeat(n)}b`,
+    nbsp: (n) => `echo a${"\u00a0".repeat(n)}b`,
+    semicolons: (n) => `echo a${";".repeat(n)}b`,
+    pipes: (n) => `echo a${"|".repeat(n)}b`,
+    continuations: (n) => `echo a${"\\\n".repeat(n / 2)}b`,
+    quotes: (n) => `echo ${"'a'".repeat(Math.floor(n / 3))}`,
+    openQuote: (n) => `echo "${"a".repeat(n)}`,
+    substitutions: (n) => `echo ${"$(".repeat(n / 2)}`,
+    braces: (n) => `echo ${"${".repeat(n / 2)}`,
+    backticks: (n) => `echo ${"`".repeat(n)}`,
+    redirections: (n) => `echo ${">".repeat(n)} x`,
+    spacedRedirections: (n) => `echo ${"> ".repeat(n / 2)}x`,
+    redirectionTargets: (n) =>
+      `echo ${Array.from({ length: n / 8 }, (_, i) => `>a${i} `).join("")}x`,
+    leadingRedirections: (n) => `${Array.from({ length: n / 8 }, (_, i) => `>a${i} `).join("")}x`,
+    digits: (n) => `echo ${"1".repeat(n)} x`,
+    word: (n) => `echo ${"a".repeat(n)}`,
+    assignments: (n) => `${"X=1 ".repeat(n / 4)}ls`,
+    distinctCommands: (n) => Array.from({ length: Math.floor(n / 7) }, (_, i) => `a${i}`).join(";"),
+    hereDocDelimiter: (n) => `cat <<${"a".repeat(n)}$\n`,
+    hereDocDelimiterShort: () => `cat <<${"a".repeat(45)}$\n`,
   };
-  // Порог с запасом для CI: худшая форма (512 срезов по ~100k символов) занимает ~0.5 с
-  // (Python — ~0.9 с); прежние квадратичные/экспоненциальные места — десятки секунд и больше.
+  // Худшая форма (512 срезов по ~100k символов) занимает ~0.5 с (Python — ~0.9 с), прежние
+  // квадратичные/экспоненциальные места — десятки секунд и больше. Абсолютный порог на
+  // медленном раннере Windows не держался (3015 мс при пороге 3000), поэтому время строки
+  // длины N сравнивается и со временем строки длины N/10 на той же машине: линейный разбор
+  // медленнее в ~10 раз, квадратичный — в ~100. Тест падает, только если превышены оба порога.
   const BOUND_MS = 3000;
-  for (const [name, line] of Object.entries(shapes)) {
+  const RATIO = 30;
+  const timed = (fn: () => unknown): number => {
+    const start = performance.now();
+    fn();
+    return performance.now() - start;
+  };
+  const linear = (run: (line: string) => unknown, shape: (n: number) => string) => {
+    const big = shape(N);
+    const small = shape(N / 10);
+    const tBig = timed(() => run(big));
+    if (tBig < BOUND_MS) return;
+    const tSmall = timed(() => run(small));
+    expect(tBig).toBeLessThan(RATIO * tSmall);
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
     test(
       name,
       () => {
-        let start = performance.now();
-        splitCommand(line, { platform: POSIX });
-        expect(performance.now() - start).toBeLessThan(BOUND_MS);
-        start = performance.now();
-        roughSplit(line, POSIX);
-        expect(performance.now() - start).toBeLessThan(BOUND_MS);
+        linear((line) => splitCommand(line, { platform: POSIX }), shape);
+        linear((line) => roughSplit(line, POSIX), shape);
       },
-      { timeout: 4 * BOUND_MS },
+      { timeout: 10 * BOUND_MS },
     );
   }
 });
