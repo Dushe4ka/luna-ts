@@ -48,6 +48,7 @@ import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
 import { skillDirs } from "./extensions/skills.ts";
 import { makeExtensionTools } from "./extensions/tools.ts";
 import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
+import { VERSION } from "./version.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -286,6 +287,7 @@ export async function buildAgent(
     redactions: mcpRedactions(workdir, env),
     cwd: workdir,
     env,
+    clientVersion: VERSION,
   };
   const makeManager = (specs: Record<string, McpServerSpec>) =>
     opts.mcpManager ? opts.mcpManager(specs, mcpOptions) : new McpManager(specs, mcpOptions);

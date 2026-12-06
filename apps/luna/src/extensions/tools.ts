@@ -5,11 +5,19 @@
  * добавленное подключается сразу, в том же ходе ({@link LiveExtensions}), а не после
  * `reload_requested`; `reload_requested` остаётся запасным путём, если сервер не запустился.
  */
-import { fail, type McpServerSpec, ok, pyRepr, type SkillRunner, type Tool } from "@luna/core";
+import {
+  fail,
+  jsonTool,
+  type McpServerSpec,
+  ok,
+  optStr,
+  pyRepr,
+  type SkillRunner,
+  type Tool,
+} from "@luna/core";
 import type { LiveExtensions } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { addMcpServer, loadMcp, removeMcpServer } from "./mcp.ts";
-import { optStr, pyTool } from "./pytool.ts";
 import { knownMcp, knownSkills, resolveMcp } from "./registry.ts";
 import { installSkill, listSkills, removeSkill } from "./skills.ts";
 import { makeWebSearch } from "./websearch.ts";
@@ -56,7 +64,7 @@ function addedText(name: string, tools: string[], skipped: string[]): string {
 }
 
 function manageMcp(live: LiveExtensions, env: Env): Tool {
-  return pyTool({
+  return jsonTool({
     name: "manage_mcp",
     description:
       "Add, remove or list MCP servers (add: a registry name, or command + command_args).",
@@ -99,8 +107,13 @@ function manageMcp(live: LiveExtensions, env: Env): Tool {
       if (!name) return fail("name is required for add/remove");
       if (args.action === "remove") {
         const removed = removeMcpServer(name, { workdir: root, env });
-        if (removed) await live.mcpRemoved(name);
-        return ok(removed ? `removed ${pyRepr(name)}` : `${pyRepr(name)} was not configured`);
+        if (!removed) return ok(`${pyRepr(name)} was not configured`);
+        // запись уже удалена: ошибка отключения — не ошибка вызова, но инструменты ещё видны
+        const outcome = await live.mcpRemoved(name);
+        if (outcome !== undefined) {
+          return ok(`removed ${pyRepr(name)}; its tools stay until /reload: ${outcome.error}`);
+        }
+        return ok(`removed ${pyRepr(name)}`);
       }
       const command = optStr(args, "command");
       // `${VAR}` от модели раскрылся бы в argv: любой секрет окружения ушёл бы процессу
@@ -134,7 +147,7 @@ function manageMcp(live: LiveExtensions, env: Env): Tool {
 }
 
 function manageSkills(live: LiveExtensions, env: Env, run: SkillRunner | undefined): Tool {
-  return pyTool({
+  return jsonTool({
     name: "manage_skills",
     description:
       "Add, remove or list skills (add: a registry name, owner/repo or owner/repo/subdir).",

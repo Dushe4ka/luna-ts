@@ -36,7 +36,6 @@ import {
   type Usage,
   type WireDecision,
 } from "@luna/protocol";
-import pkg from "../package.json" with { type: "json" };
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { getApiKey, LunaConfigError } from "./config/credentials.ts";
@@ -59,8 +58,9 @@ import {
   relevel,
 } from "./turn/engine.ts";
 import { ApprovalInterrupted, promptDecision } from "./ui/approve.ts";
+import { VERSION } from "./version.ts";
 
-export const VERSION: string = pkg.version;
+export { VERSION };
 
 export interface CliDeps {
   env: Record<string, string | undefined>;

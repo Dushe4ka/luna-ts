@@ -8,7 +8,7 @@
  *   только пользовательские настройки.
  */
 import { resolve } from "node:path";
-import { ProjectIndex, toAbsPath, userConfigDir } from "@luna/core";
+import { toAbsPath, userConfigDir } from "@luna/core";
 import type { CliDeps } from "../cli.ts";
 import { configPath, type LunaConfig, loadConfig, setConfigValues } from "../config/config.ts";
 import {
@@ -20,7 +20,7 @@ import {
   unsetApiKey,
 } from "../config/credentials.ts";
 import { mergeProviders } from "../config/providers.ts";
-import { dbPath } from "../store.ts";
+import { isTrusted } from "../trust.ts";
 import { type GroupSpec, parseGroup, type SubSpec, UsageError, usageExit } from "./args.ts";
 
 const CONFIG: GroupSpec = {
@@ -60,23 +60,9 @@ const pyBool = (value: boolean): string => (value ? "True" : "False");
  * (без вопроса); иначе каталог настроек вместо папки, как у сервера без проверки доверия.
  */
 function effectiveConfig(deps: CliDeps): LunaConfig {
-  const db = dbPath(deps.env);
-  let trusted: { workdir: string } | null;
-  try {
-    const workdir = toAbsPath(resolve(deps.cwd));
-    const index = new ProjectIndex(db);
-    try {
-      trusted = index.isTrusted(workdir) ? { workdir } : null;
-    } finally {
-      index.close();
-    }
-  } catch (err) {
-    // база доверия или путь папки недоступны: `luna: …` и выход 2, а не трассировка
-    throw new LunaConfigError(
-      `cannot check folder trust (${db}): ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  return loadConfig({ env: deps.env, cwd: trusted?.workdir ?? userConfigDir(deps.env) });
+  const workdir = resolve(deps.cwd);
+  const trusted = isTrusted(workdir, deps.env);
+  return loadConfig({ env: deps.env, cwd: trusted ? toAbsPath(workdir) : userConfigDir(deps.env) });
 }
 
 /**

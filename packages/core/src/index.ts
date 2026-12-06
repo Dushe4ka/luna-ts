@@ -46,6 +46,7 @@ export * from "./store/sqlite.ts";
 export * from "./tools/base.ts";
 export * from "./tools/builtin.ts";
 export * from "./tools/files.ts";
+export * from "./tools/json.ts";
 export * from "./tools/shell.ts";
 export * from "./tools/todos.ts";
 export * from "./tools/write.ts";

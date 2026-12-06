@@ -48,6 +48,8 @@ export interface McpManagerOptions {
   env: Record<string, string | undefined>;
   /** Для тестов; по умолчанию — {@link safeFetch}. */
   fetch?: typeof fetch;
+  /** Версия Luna в `clientInfo` (`initialize`); `"0.0.0"` — только для тестов ядра. */
+  clientVersion?: string;
 }
 
 const NAME = /[^A-Za-z0-9_-]/gu;
@@ -55,7 +57,6 @@ const MAX_NAME = 64;
 const MAX_DESCRIPTION = 1024;
 const MAX_ITEM = 5000;
 const MAX_REDIRECTS = 5;
-const CLIENT_INFO = { name: "luna", version: "0.0.0" };
 
 /** Подключённый (или подключающийся) сервер. */
 interface Connection {
@@ -252,7 +253,10 @@ export class McpManager {
         provider = this.oauthProvider(name, spec, listener.redirectUri, storage);
       }
       const transport = this.makeTransport(name, spec, provider);
-      const client = new Client(CLIENT_INFO, { listMaxPages: 0 });
+      const client = new Client(
+        { name: "luna", version: this.opts.clientVersion ?? "0.0.0" },
+        { listMaxPages: 0 },
+      );
       // ошибка транспорта (процесс не запустился, упал) объясняет «Connection closed» SDK
       client.onerror = (err) => {
         transportError ??= err;

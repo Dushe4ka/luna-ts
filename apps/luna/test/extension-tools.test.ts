@@ -38,6 +38,7 @@ interface FakeLive extends LiveExtensions {
   removed: string[];
   skills: number;
   reply: Awaited<ReturnType<LiveExtensions["mcpAdded"]>>;
+  removeReply: Awaited<ReturnType<LiveExtensions["mcpRemoved"]>>;
 }
 
 function fakeLive(): FakeLive {
@@ -46,12 +47,14 @@ function fakeLive(): FakeLive {
     removed: [],
     skills: 0,
     reply: { tools: ["fs_read", "fs_write"], skipped: [] },
+    removeReply: undefined,
     async mcpAdded(name, spec) {
       live.added.push([name, spec]);
       return live.reply;
     },
     async mcpRemoved(name) {
       live.removed.push(name);
+      return live.removeReply;
     },
     skillsChanged() {
       live.skills++;
@@ -237,6 +240,18 @@ describe("manage_mcp (PY test_extension_tools)", () => {
     expect(live.removed).toEqual(["filesystem"]);
     expect("filesystem" in servers()).toBe(false);
     expect(reloads()).toBe(0);
+  });
+
+  test("remove whose disconnect failed: removed from mcp.json, the model is told", async () => {
+    await call("manage_mcp", { action: "add", name: "x", command: "srv" });
+    live.removeReply = { error: "the agent is closed" };
+    const out = await call("manage_mcp", { action: "remove", name: "x" });
+    expect(out).toEqual({
+      text: "removed 'x'; its tools stay until /reload: the agent is closed",
+      isError: false,
+    });
+    expect(live.removed).toEqual(["x"]);
+    expect("x" in servers()).toBe(false);
   });
 
   test("list touches nothing", async () => {

@@ -18,7 +18,6 @@ import {
   McpConfigError,
   McpManager,
   type McpServerSpec,
-  ProjectIndex,
   pyRepr,
   specRedactions,
   toAbsPath,
@@ -28,7 +27,8 @@ import { type CliDeps, NOT_TRUSTED_MESSAGE, SIGNAL_EXIT } from "../cli.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "../extensions/mcp.ts";
 import { knownMcp, resolveMcp } from "../extensions/registry.ts";
-import { dbPath } from "../store.ts";
+import { isTrusted } from "../trust.ts";
+import { VERSION } from "../version.ts";
 import { type GroupSpec, parseGroup, splitDdash, usageExit } from "./args.ts";
 
 type Env = Record<string, string | undefined>;
@@ -57,23 +57,6 @@ const MCP: GroupSpec = {
     },
   },
 };
-
-/** Доверенная ли папка (без вопроса); база недоступна — `LunaConfigError`. */
-function isTrusted(workdir: string, env: Env): boolean {
-  const db = dbPath(env);
-  try {
-    const index = new ProjectIndex(db);
-    try {
-      return index.isTrusted(toAbsPath(workdir));
-    } finally {
-      index.close();
-    }
-  } catch (err) {
-    throw new LunaConfigError(
-      `cannot check folder trust (${db}): ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-}
 
 /** Слитые серверы: в доверенной папке — оба файла, иначе только пользовательский. */
 function configured(workdir: string, env: Env, trusted: boolean): Record<string, McpServerSpec> {
@@ -106,6 +89,7 @@ async function probe(
       redactions: opts.redactions,
       cwd: toAbsPath(opts.workdir),
       env: opts.env,
+      clientVersion: VERSION,
     },
   );
   let caught: (typeof PROBE_SIGNALS)[number] | undefined;

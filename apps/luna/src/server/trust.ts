@@ -7,8 +7,9 @@
  * вопрос о доверии, который задаёт CLI.
  */
 import { isAbsolute, win32 } from "node:path";
-import { ProjectIndex, toAbsPath } from "@luna/core";
+import { ProjectIndex } from "@luna/core";
 import { dbPath } from "../store.ts";
+import { trustedBy } from "../trust.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -59,11 +60,7 @@ export function makeTrustCheck(env: Env): TrustCheck & { close: () => void } {
       if (!opened.isOpen) return false;
       index = opened;
     }
-    try {
-      return index.isTrusted(toAbsPath(workdir));
-    } catch {
-      return false;
-    }
+    return trustedBy(index, workdir);
   };
   return Object.assign(check, {
     close: () => {

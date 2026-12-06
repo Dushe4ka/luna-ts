@@ -109,6 +109,7 @@ describe.each(KINDS)("McpManager over %s", (kind) => {
           "echo_empty",
           "echo_resource",
           "echo_rpc_error",
+          "echo_whoami",
         ]);
         const echo = tools.get("echo_echo") as Tool;
         expect(echo.mutating).toBe(true);
@@ -557,6 +558,30 @@ describe("safeFetch", () => {
     const res = await safeFetch(base)("http://127.0.0.1:1/x");
     expect(await res.text()).toBe("fake");
     expect(calls).toEqual(["http://127.0.0.1:1/x"]);
+  });
+});
+
+describe("McpManager clientInfo", () => {
+  test("clientVersion goes to the server in clientInfo", async () => {
+    const m = manager({ echo: { command: BUN, args: [SERVER] } }, { clientVersion: "9.9.9" });
+    try {
+      const tools = byName(await m.start());
+      const out = await tools.get("echo_whoami")?.invoke(ctx(), {});
+      expect(textOf(out as never)).toBe('{"name":"luna","version":"9.9.9"}');
+    } finally {
+      await m.close();
+    }
+  });
+
+  test("without clientVersion the version is 0.0.0", async () => {
+    const m = manager({ echo: { command: BUN, args: [SERVER] } });
+    try {
+      const tools = byName(await m.start());
+      const out = await tools.get("echo_whoami")?.invoke(ctx(), {});
+      expect(textOf(out as never)).toBe('{"name":"luna","version":"0.0.0"}');
+    } finally {
+      await m.close();
+    }
   });
 });
 

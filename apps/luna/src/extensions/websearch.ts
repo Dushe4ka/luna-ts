@@ -10,8 +10,7 @@
  * переадресации), тело читается не больше 1 MiB, заголовки и сниппеты — простой текст без
  * HTML, в тексте ошибки — только `HTTP <код>` или класс ошибки сети, никогда ключ.
  */
-import { argsPreview, ok, pyRepr, safeFetch, type Tool } from "@luna/core";
-import { pyTool } from "./pytool.ts";
+import { argsPreview, jsonTool, ok, pyRepr, safeFetch, type Tool } from "@luna/core";
 
 type Env = Record<string, string | undefined>;
 
@@ -257,6 +256,10 @@ export function parseDuckDuckGo(html: string, maxResults: number): Hit[] {
   return hits.slice(0, maxResults);
 }
 
+/** Без браузерного `User-Agent` DuckDuckGo отвечает страницей-заглушкой без результатов. */
+const BROWSER_UA =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
 /** Бесплатный запасной без ключа — последний, чтобы `web_search` работал без настройки. */
 const duckduckgo: Backend = {
   name: "duckduckgo",
@@ -268,6 +271,7 @@ const duckduckgo: Backend = {
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
           Accept: "text/html",
+          "User-Agent": BROWSER_UA,
         },
         body: new URLSearchParams({ q: query }).toString(),
       },
@@ -329,7 +333,7 @@ your training knowledge: current events, library/API versions, live docs.`;
 
 /** Инструмент `web_search`; по умолчанию — `process.env` и глобальный `fetch`. */
 export function makeWebSearch(deps: Partial<Omit<SearchDeps, "signal">> = {}): Tool {
-  return pyTool({
+  return jsonTool({
     name: "web_search",
     description: DESCRIPTION,
     properties: {

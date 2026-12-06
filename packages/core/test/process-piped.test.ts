@@ -155,6 +155,26 @@ describe("Windows command resolution (pure, every OS)", () => {
     expect(resolveWindowsCommand("ghost", winEnv, exists)).toBeNull();
   });
 
+  test("a relative command with a directory resolves against cwd, not Luna's directory", () => {
+    const proj = (p: string) => p === "C:\\proj\\bin\\x.exe" || p === "C:\\proj\\bin\\y.CMD";
+    expect(resolveWindowsCommand(".\\bin\\x.exe", { PATHEXT: ".EXE" }, proj, "C:\\proj")).toBe(
+      "C:\\proj\\bin\\x.exe",
+    );
+    expect(resolveWindowsCommand("bin/y", winEnv, proj, "C:\\proj")).toBe("C:\\proj\\bin\\y.CMD");
+    // абсолютный путь не зависит от cwd, имя без каталога — только PATH
+    expect(resolveWindowsCommand("D:\\abs\\run", winEnv, exists, "C:\\proj")).toBe(
+      "D:\\abs\\run.CMD",
+    );
+    expect(resolveWindowsCommand("srv", winEnv, exists, "C:\\proj")).toBe("C:\\tools\\srv.CMD");
+    // без cwd — как раньше: путь проверяется как есть
+    const asIs = (p: string) => p === ".\\bin\\x.exe";
+    expect(resolveWindowsCommand(".\\bin\\x.exe", { PATHEXT: ".EXE" }, asIs)).toBe(".\\bin\\x.exe");
+    expect(resolveWindowsCommand(".\\bin\\x.exe", { PATHEXT: ".EXE" }, proj)).toBeNull();
+    expect(
+      windowsCommandLine([".\\bin\\x.exe", "a"], { PATHEXT: ".EXE" }, proj, "C:\\proj"),
+    ).toEqual({ file: "C:\\proj\\bin\\x.exe", args: ["a"], verbatim: false });
+  });
+
   test("PATHEXT defaults when missing", () => {
     expect(resolveWindowsCommand("srv", { PATH: "C:\\tools" }, exists)).toBe("C:\\tools\\srv.CMD");
   });

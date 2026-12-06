@@ -209,7 +209,7 @@ export function spawnPiped(argv: readonly string[], opts: PipedOptions): PipedPr
   // Windows: не найденная по PATH команда не передаётся `spawn` — libuv искал бы её и в
   // cwd (папке проекта), а там могла лежать подменённая программа
   const line: WindowsCommandLine | null = IS_WIN
-    ? windowsCommandLine(argv, opts.env)
+    ? windowsCommandLine(argv, opts.env, isFile, opts.cwd)
     : { file: command, args: rest, verbatim: false };
   const stderr = new TailText(opts.maxStderr ?? DEFAULT_MAX_STDERR);
 
@@ -347,13 +347,15 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 
 /**
  * Полный путь команды Windows: `PATH`×`PATHEXT` (имена переменных без учёта регистра); путь с
- * каталогом — только по нему. Текущий каталог не просматривается (команда из проекта не
- * подменит системную). Не найдено — `null`.
+ * каталогом — только по нему: абсолютный — как есть, относительный (`.\bin\x.exe`) — от
+ * `cwd` запускаемого процесса (без `cwd` — как есть). Текущий каталог для имени без каталога
+ * не просматривается (команда из проекта не подменит системную). Не найдено — `null`.
  */
 export function resolveWindowsCommand(
   command: string,
   env: Record<string, string | undefined>,
   exists: (path: string) => boolean = isFile,
+  cwd?: string,
 ): string | null {
   const exts = (winEnvGet(env, "PATHEXT") ?? DEFAULT_PATHEXT)
     .split(";")
@@ -362,15 +364,22 @@ export function resolveWindowsCommand(
   const lower = command.toLowerCase();
   const hasExt = exts.some((e) => lower.endsWith(e.toLowerCase()));
   const names = [...(hasExt ? [command] : []), ...exts.map((e) => command + e)];
-  const dirs = /[\\/]/.test(command)
-    ? [""]
-    : (winEnvGet(env, "PATH") ?? "")
-        .split(";")
-        .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
-        .filter(Boolean);
+  if (/[\\/]/.test(command)) {
+    // относительный путь — от каталога запускаемого процесса, а не процесса Luna
+    const base = cwd !== undefined && !win32.isAbsolute(command) ? cwd : undefined;
+    for (const name of names) {
+      const candidate = base === undefined ? name : win32.resolve(base, name);
+      if (exists(candidate)) return candidate;
+    }
+    return null;
+  }
+  const dirs = (winEnvGet(env, "PATH") ?? "")
+    .split(";")
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
   for (const dir of dirs) {
     for (const name of names) {
-      const candidate = dir ? win32.join(dir, name) : name;
+      const candidate = win32.join(dir, name);
       if (exists(candidate)) return candidate;
     }
   }
@@ -405,9 +414,10 @@ export function windowsCommandLine(
   argv: readonly string[],
   env: Record<string, string | undefined>,
   exists: (path: string) => boolean = isFile,
+  cwd?: string,
 ): WindowsCommandLine | null {
   const [command = "", ...args] = argv;
-  const resolved = resolveWindowsCommand(command, env, exists);
+  const resolved = resolveWindowsCommand(command, env, exists, cwd);
   if (resolved === null) return null;
   if (/\.(?:com|exe)$/i.test(resolved)) return { file: resolved, args: [...args], verbatim: false };
   const shell = [escapeCmdCommand(win32.normalize(resolved))]

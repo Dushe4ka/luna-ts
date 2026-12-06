@@ -107,6 +107,11 @@ export class ProjectIndex {
     return this.db !== null;
   }
 
+  /** Почему база не открылась (`null` — открыта). */
+  get openFailure(): string | null {
+    return this.db === null ? (this.openError ?? "not open") : null;
+  }
+
   close(): void {
     this.db?.close();
   }

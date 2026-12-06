@@ -100,6 +100,7 @@ describe("ProcessStdioTransport against the echo fixture", () => {
         "empty",
         "resource",
         "rpc_error",
+        "whoami",
       ]);
       expect(tools.find((x) => x.name === "readonly_echo")?.annotations?.readOnlyHint).toBe(true);
       const echo = await client.callTool({ name: "echo", arguments: { text: "привет" } });
