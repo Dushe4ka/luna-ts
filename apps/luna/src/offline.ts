@@ -4,26 +4,31 @@
  * ходит в сеть (веб-поиск, установка скилов по сети, обновление цен); остальное —
  * предупреждения, а не запреты.
  */
-import { isAbsolute } from "node:path";
+import { existsSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import type { LunaConfig } from "./config/config.ts";
 import { isLocalUrl } from "./config/url.ts";
 
 /** Префикс сообщений об отказе в режиме «Без интернета». */
 export const OFFLINE_REFUSAL = "Luna is in offline mode ([network] offline = true): ";
 
-const REMOTE = /^(?:https?:\/\/|git@|ssh:\/\/|git:\/\/)/i;
+/** Отказ ставить скил по сети (общий для `luna skills add` и `manage_skills`). */
+export const OFFLINE_SKILLS_REFUSAL = `${OFFLINE_REFUSAL}installing skills from the network is off; install from a local folder`;
+
 const FETCHERS = /^(?:npx|uvx|bunx|pnpm dlx)\b/;
 
-/** Источник скила требует сети: URL или имя из реестра (не путь). */
-export function isRemoteSource(source: string): boolean {
-  if (REMOTE.test(source)) return true;
-  const local =
-    source.startsWith(".") ||
-    isAbsolute(source) ||
-    /^[A-Za-z]:[\\/]/.test(source) ||
-    source.includes("/") ||
-    source.includes("\\");
-  return !local;
+/**
+ * Источник скила требует сети. Локальный — путь: начинается с `.` или `~`, абсолютный
+ * (в т.ч. диск Windows и UNC), `file://` или существует относительно `cwd`. Остальное —
+ * сеть: `owner/repo[/subdir]` (клон с GitHub), URL, имя из реестра.
+ */
+export function isRemoteSource(source: string, cwd: string): boolean {
+  if (/^file:\/\//i.test(source)) return false;
+  if (source.startsWith(".") || source.startsWith("~")) return false;
+  if (isAbsolute(source) || /^[A-Za-z]:[\\/]/.test(source) || source.startsWith("\\\\")) {
+    return false;
+  }
+  return !existsSync(resolve(cwd, source));
 }
 
 /** Предупреждение про команду MCP-сервера, которая качает пакет (`npx`/`uvx`), или `null`. */

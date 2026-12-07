@@ -17,7 +17,7 @@ import {
 } from "@luna/core";
 import type { LiveExtensions } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
-import { isRemoteSource, mcpOfflineWarning, OFFLINE_REFUSAL } from "../offline.ts";
+import { isRemoteSource, mcpOfflineWarning, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { addMcpServer, loadMcp, removeMcpServer } from "./mcp.ts";
 import { knownMcp, knownSkills, resolveMcp } from "./registry.ts";
 import { installSkill, listSkills, removeSkill } from "./skills.ts";
@@ -35,8 +35,6 @@ export interface ExtensionToolsOptions {
   /** Режим «Без интернета»: нет `web_search`, скилы по сети не ставятся. */
   offline?: boolean;
 }
-
-const OFFLINE_SKILLS = `${OFFLINE_REFUSAL}installing skills from the network is off; install from a local folder`;
 
 const ACTION = {
   type: "string",
@@ -202,7 +200,7 @@ function manageSkills(
       }
       const target = source || name;
       if (!target) return fail("source (or name) is required for add");
-      if (offline && isRemoteSource(target)) return fail(OFFLINE_SKILLS);
+      if (offline && isRemoteSource(target, root)) return fail(OFFLINE_SKILLS_REFUSAL);
       let message: string;
       try {
         message = await installSkill(target, {

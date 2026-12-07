@@ -13,6 +13,7 @@ import { rememberModel } from "../config/config.ts";
 import { credentialsPath, LunaConfigError } from "../config/credentials.ts";
 import { knownModels, listModels } from "../config/model-discovery.ts";
 import { keyHint, mergeProviders, type ProviderSpec, resolveApiKey } from "../config/providers.ts";
+import { isLocalUrl } from "../config/url.ts";
 import type { Notice, NoticeLevel } from "../turn/engine.ts";
 import {
   type CommandEnv,
@@ -58,6 +59,9 @@ export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[str
   const fetchOne = async (key: string): Promise<string[]> => {
     const spec = Object.hasOwn(registry, key) ? registry[key] : undefined;
     if (spec === undefined) return [];
+    // офлайн: облачные API не опрашиваем (ключ не уходит в сеть), только свои локальные
+    if (cfg.offline && key !== "ollama" && !isLocalUrl(spec.baseUrl ?? ""))
+      return discovery.knownModels(key);
     const live = await discovery.listModels(key, spec, { apiKey: apiKey(key, spec, env), env });
     if (live === null && (key === current || spec.envVar)) return discovery.knownModels(key);
     return live ?? [];

@@ -15,7 +15,8 @@ import {
 } from "@luna/core";
 import { type AgentBundle, buildAgent, type LiveExtensions } from "../src/agent.ts";
 import { main } from "../src/cli.ts";
-import { type LunaConfig, loadConfig } from "../src/config/config.ts";
+import { discovery, modelGroups } from "../src/commands/model.ts";
+import { defaultConfig, type LunaConfig, loadConfig } from "../src/config/config.ts";
 import { collect } from "../src/doctor.ts";
 import { makeExtensionTools } from "../src/extensions/tools.ts";
 import {
@@ -24,6 +25,7 @@ import {
   OFFLINE_REFUSAL,
   offlineWarnings,
 } from "../src/offline.ts";
+import { cleanup, makeApp, makeEnv, serve } from "./support/server.ts";
 
 let tmp: string;
 let env: Record<string, string | undefined>;
@@ -65,7 +67,23 @@ describe("isRemoteSource", () => {
     ["./skills/review", false],
     ["/Users/me/skills/review", false],
     ["C:\\skills\\review", false],
-  ])("%s → %p", (source, remote) => expect(isRemoteSource(source)).toBe(remote));
+  ])("%s → %p", (source, remote) => expect(isRemoteSource(source, tmp)).toBe(remote));
+
+  test.each([
+    ["owner/repo", true],
+    ["owner/repo/sub", true],
+    ["file:///x", false],
+    ["~/skills/review", false],
+    ["\\\\server\\share\\review", false],
+  ])("%s → %p (сеть для owner/repo, file:// и ~ — локально)", (source, remote) =>
+    expect(isRemoteSource(source, tmp)).toBe(remote),
+  );
+
+  test("существующая относительная папка — локальная", () => {
+    mkdirSync(join(tmp, "skills", "review"), { recursive: true });
+    expect(isRemoteSource("skills/review", tmp)).toBe(false);
+    expect(isRemoteSource("skills/other", tmp)).toBe(true);
+  });
 });
 
 test("offline: агенту не даётся web_search", async () => {
@@ -225,5 +243,72 @@ describe("offlineWarnings", () => {
     } as never;
     expect(offlineWarnings(local, ["node server.js"])).toEqual([]);
     expect(mcpOfflineWarning("uvx tool")).not.toBeNull();
+  });
+});
+
+describe("offline: /model", () => {
+  const saved = { ...discovery };
+  afterEach(() => Object.assign(discovery, saved));
+
+  test("облачный провайдер с ключом — сеть не трогается, известные модели", async () => {
+    const asked: string[] = [];
+    discovery.listModels = async (key) => {
+      asked.push(key);
+      return ["live"];
+    };
+    discovery.knownModels = (key) => [`${key}-known`];
+    const cfg = { ...defaultConfig(tmp), provider: "openai", offline: true };
+    const groups = Object.fromEntries(await modelGroups(cfg, { ...env, OPENAI_API_KEY: "k" }));
+    expect(asked).toEqual(["ollama"]); // локальный Ollama — единственный опрос
+    expect(groups.openai).toEqual(["openai-known"]);
+  });
+
+  test("локальный свой провайдер опрашивается", async () => {
+    const asked: string[] = [];
+    discovery.listModels = async (key) => {
+      asked.push(key);
+      return ["m1"];
+    };
+    const cfg = {
+      ...defaultConfig(tmp),
+      provider: "lab",
+      offline: true,
+      customProviders: {
+        lab: { baseUrl: "http://10.0.0.12:8000/v1", envVar: "", adapter: "openai" },
+      } as never,
+    };
+    const groups = Object.fromEntries(await modelGroups(cfg, env));
+    expect(asked).toContain("lab");
+    expect(groups.lab).toEqual(["m1"]);
+  });
+});
+
+describe("offline: /state", () => {
+  test("offline и предупреждение о провайдере видны в /state", async () => {
+    const { tmp: t, env: e } = makeEnv("офлайн-state-");
+    const wd = join(t, "проект");
+    mkdirSync(wd);
+    mkdirSync(join(e.XDG_CONFIG_HOME as string, "luna"), { recursive: true });
+    writeFileSync(
+      join(e.XDG_CONFIG_HOME as string, "luna", "config.toml"),
+      '[network]\noffline = true\n\n[model]\nprovider = "anthropic"\n',
+    );
+    const s = serve(makeApp(e, {}));
+    try {
+      const created = await s.fetch("/sessions", {
+        method: "POST",
+        body: JSON.stringify({ workdir: wd }),
+      });
+      const { id } = (await created.json()) as { id: string };
+      const resp = await s.fetch(`/sessions/${id}/state?workdir=${encodeURIComponent(wd)}`);
+      const body = (await resp.json()) as { offline: boolean; warnings: string[] };
+      expect(body.offline).toBe(true);
+      expect(body.warnings).toContain(
+        'provider "anthropic" is not on the local network — it will not work offline',
+      );
+    } finally {
+      await s.close();
+      cleanup(t);
+    }
   });
 });

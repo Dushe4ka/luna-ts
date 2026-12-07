@@ -13,7 +13,7 @@ import {
   listSkills,
   removeSkill,
 } from "../extensions/skills.ts";
-import { isRemoteSource, OFFLINE_REFUSAL } from "../offline.ts";
+import { isRemoteSource, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { type GroupSpec, parseGroup, usageExit } from "./args.ts";
 
 export { type InstallOptions, listSkills, removeSkill };
@@ -71,10 +71,8 @@ export async function runSkills(argv: string[], deps: CliDeps): Promise<number> 
     }
     default: {
       const source = parsed.args.source as string;
-      if (loadConfig({ env, cwd: workdir }).offline && isRemoteSource(source)) {
-        deps.err(
-          `luna: ${OFFLINE_REFUSAL}installing skills from the network is off; install from a local folder\n`,
-        );
+      if (loadConfig({ env, cwd: workdir }).offline && isRemoteSource(source, workdir)) {
+        deps.err(`luna: ${OFFLINE_SKILLS_REFUSAL}\n`);
         return 2;
       }
       const name = parsed.options["--name"];
