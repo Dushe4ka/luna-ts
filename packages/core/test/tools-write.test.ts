@@ -260,3 +260,37 @@ describe("execute", () => {
     expect(execute.describe({ command: "rm -rf build" })).toBe("$ rm -rf build");
   });
 });
+
+describe("full: файловые инструменты вне проекта", () => {
+  let outside: string;
+  let level: "auto" | "full";
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "снаружи-"));
+    level = "full";
+    ctx = { ...ctx, workspace: new Workspace(dir, { allowOutside: () => level === "full" }) };
+  });
+  afterEach(() => rmSync(outside, { recursive: true, force: true }));
+
+  test("write_file, read_file, edit_file и delete работают по абсолютному пути", async () => {
+    const path = join(outside, "заметка.txt");
+    const wrote = await run(writeFile, { file_path: path, content: "один\n" });
+    expect(wrote.isError).toBeFalsy();
+    expect(readFileSync(path, "utf8")).toBe("один\n");
+    expect((await run(readFile, { file_path: path })).text).toContain("один");
+    const edited = await run(editFile, {
+      file_path: path,
+      old_string: "один",
+      new_string: "два",
+    });
+    expect(edited.isError).toBeFalsy();
+    expect(readFileSync(path, "utf8")).toBe("два\n");
+    expect((await run(deleteTool, { file_path: path })).isError).toBeFalsy();
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test("ниже full — снова outside the project", async () => {
+    level = "auto";
+    const out = await run(writeFile, { file_path: join(outside, "x.txt"), content: "1" });
+    expect(out.text).toContain("outside the project");
+  });
+});

@@ -113,6 +113,17 @@ export class Workspace {
     return (rel || ".") as RelPath;
   }
 
+  /**
+   * Имя уже разрешённого пути (`resolve` / `resolveEntry`) для вывода и учёта прочитанного:
+   * относительно корня с `/`, без раскрытия ссылок; вне проекта (только пока разрешено,
+   * уровень `full`) — сам абсолютный путь с `/`, иначе `outside the project`.
+   */
+  label(abs: string): RelPath {
+    if (this.under(abs)) return (relative(this.root, abs).split(sep).join("/") || ".") as RelPath;
+    if (!this.allowOutside()) throw this.outside(abs);
+    return abs.replaceAll("\\", "/") as RelPath;
+  }
+
   static ignored(rel: string): boolean {
     return rel.split("/").some((part) => IGNORED_DIRS.has(part));
   }
