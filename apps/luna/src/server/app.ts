@@ -5,7 +5,7 @@
  * обработчик конца запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { AgentManager, EventLog, type RunInfo, type SlotGate } from "@luna/core";
+import { AgentManager, EventLog, type FetchLike, type RunInfo, type SlotGate } from "@luna/core";
 import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
@@ -14,6 +14,7 @@ import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
 import { projectRoutes } from "./projects.ts";
+import { providerCheckRoutes } from "./provider-check.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { settingsRoutes } from "./settings.ts";
@@ -57,6 +58,8 @@ export interface ServerState {
   readonly status: StatusHub;
   /** Предел одновременных запросов к модели; `PATCH /settings` пересчитывает его размер. */
   readonly slots: SlotGate | null;
+  /** `fetch` для проверки своего сервера модели; `null` — настоящий (тесты подменяют). */
+  readonly providerFetch: FetchLike | null;
 }
 
 /** Приложение Hono с состоянием сервера. */
@@ -96,6 +99,8 @@ export interface CreateAppOptions {
   unattendedMs?: number;
   /** Общий `SlotGate` процесса (его размер зависит от настроек); нет — не пересчитывается. */
   slots?: SlotGate;
+  /** Подменить `fetch` проверки сервера модели (`POST /providers/check`); для тестов. */
+  providerFetch?: FetchLike;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -125,6 +130,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck }),
     trustCheck: opts.trustCheck,
     slots: opts.slots ?? null,
+    providerFetch: opts.providerFetch ?? null,
     onRunDone: null,
     followers: new Map(),
     turnDeps: { ...defaultTurnDeps(opts.env), ...opts.turnDeps },
@@ -154,6 +160,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   statusRoutes(app, state);
   projectRoutes(app, state);
   settingsRoutes(app, state);
+  providerCheckRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {

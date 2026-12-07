@@ -127,3 +127,37 @@ export function parseSettingsPatch(raw: unknown): SettingsPatch {
   }
   return parsed.data;
 }
+
+/**
+ * Тело `POST /providers/check`: уже сохранённый провайдер по имени либо ещё не сохранённый
+ * адрес (`base_url`, необязательные `key` и `model`). Строгая схема: опечатка не пропадёт.
+ */
+export const ProviderCheckRequest = z.union([
+  z.strictObject({ provider: z.string(), model: z.string().optional() }),
+  z.strictObject({
+    base_url: z.string(),
+    key: z.string().optional(),
+    model: z.string().optional(),
+  }),
+]);
+export type ProviderCheckRequest = z.output<typeof ProviderCheckRequest>;
+
+/** Ответ `POST /providers/check`: итог проверки своего сервера модели (всегда код 200). */
+export const ProviderCheck = z.looseObject({
+  ok: z.boolean(),
+  latency_ms: z.number().nullable(),
+  models: z.array(z.string()),
+  tools: z.enum(["yes", "no", "unknown"]),
+  context: z.number().nullable(),
+  error: z.string().nullable(),
+});
+export type ProviderCheck = z.output<typeof ProviderCheck>;
+
+/** Разобрать тело `POST /providers/check`; кривое — `ProtocolError`. */
+export function parseProviderCheckRequest(raw: unknown): ProviderCheckRequest {
+  const parsed = ProviderCheckRequest.safeParse(raw);
+  if (!parsed.success) {
+    throw new ProtocolError(`provider check: ${z.prettifyError(parsed.error)}`);
+  }
+  return parsed.data;
+}

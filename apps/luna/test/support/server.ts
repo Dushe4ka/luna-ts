@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import {
   type EventLog,
   FakeProvider,
+  type FetchLike,
   type IndexedEvent,
   type Provider,
   type ScriptItem,
@@ -52,6 +53,8 @@ export interface MakeAppOptions {
   wrap?: (provider: FakeProvider, sessionId: string) => Provider;
   /** Срок неотвеченного подтверждения без клиентов, мс (по умолчанию — как у сервера). */
   unattendedMs?: number;
+  /** Подменить `fetch` проверки сервера модели. */
+  providerFetch?: FetchLike;
 }
 
 /** Приложение с токеном `t`; провайдер сессии — `FakeProvider` по её сценарию. */
@@ -62,6 +65,7 @@ export function makeApp(env: Env, opts: MakeAppOptions = {}): LunaApp {
     trustCheck: opts.trustCheck === undefined ? () => true : opts.trustCheck,
     ...(opts.log ? { log: opts.log } : {}),
     ...(opts.turnDeps ? { turnDeps: opts.turnDeps } : {}),
+    ...(opts.providerFetch ? { providerFetch: opts.providerFetch } : {}),
     ...(opts.eventBuffer !== undefined ? { eventBuffer: opts.eventBuffer } : {}),
     ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
     build: makeSessionBuild({
