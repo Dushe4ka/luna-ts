@@ -127,6 +127,37 @@ describe("уровни доступа", () => {
     s.done();
   });
 
+  test("edits: MCP с requiresApproval спрашивает", () => {
+    const s = setup("edits");
+    expect(s.policy.check(tool("crm_create", { requiresApproval: true }), {}).action).toBe("ask");
+    s.done();
+  });
+
+  test("full: якорь на файл вне проекта: правка изменившегося файла отклоняется", () => {
+    const s = setup("full");
+    const path = join(s.outside, "notes.txt");
+    s.policy.after("read_file", { file_path: path }, true);
+    writeFileSync(path, "changed");
+    const verdict = s.policy.check(tool("write_file"), { file_path: path, content: "" });
+    expect(verdict.action).toBe("deny");
+    expect(verdict.action === "deny" && verdict.message).toMatch(/has changed on disk/);
+    s.done();
+  });
+
+  test("full: якорь вне проекта не путается с <root>/<тот же путь>", () => {
+    const s = setup("full");
+    const path = join(s.outside, "notes.txt");
+    const twin = join(s.root, path);
+    mkdirSync(join(twin, ".."), { recursive: true });
+    writeFileSync(twin, "двойник");
+    s.policy.after("read_file", { file_path: path }, true);
+    writeFileSync(twin, "двойник изменён"); // файл проекта меняется, внешний — нет
+    expect(s.policy.check(tool("write_file"), { file_path: path, content: "" }).action).toBe(
+      "allow",
+    );
+    s.done();
+  });
+
   test("режим плана запрещает правки даже в full", () => {
     const root = mkdtempSync(join(tmpdir(), "план-"));
     const policy = new Policy({ workspace: new Workspace(root), access: "full", planMode: true });

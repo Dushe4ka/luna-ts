@@ -101,16 +101,21 @@ export class AnchorTracker {
     this.root = root;
   }
 
-  private static key(rel: string): string {
+  /**
+   * Ключ якоря и файл для хэша. Путь вне проекта (`outside`, настоящий абсолютный путь из
+   * `full`) ключуется самим путём с префиксом и читается напрямую, а не через корень проекта.
+   */
+  private static key(rel: string, outside: boolean): { key: string; file: string | null } {
+    if (outside) return { key: `abs:${rel}`, file: rel };
     let lo = 0;
     while (lo < rel.length && rel[lo] === "/") lo++;
-    return posixNormpath(rel.slice(lo));
+    return { key: posixNormpath(rel.slice(lo)), file: null };
   }
 
-  private hash(key: string): string | null {
+  private hash(key: { key: string; file: string | null }): string | null {
     let bytes: Uint8Array;
     try {
-      bytes = readFileSync(join(this.root, key));
+      bytes = readFileSync(key.file ?? join(this.root, key.key));
     } catch {
       return null; // Python: `OSError` → None
     }
@@ -118,27 +123,27 @@ export class AnchorTracker {
   }
 
   /** Запоминает текущее содержимое файла как увиденное. */
-  remember(rel: string): void {
-    const key = AnchorTracker.key(rel);
+  remember(rel: string, outside = false): void {
+    const key = AnchorTracker.key(rel, outside);
     const digest = this.hash(key);
-    if (digest !== null) this.anchors.set(key, digest);
+    if (digest !== null) this.anchors.set(key.key, digest);
   }
 
   /** `true`, если якоря нет или файл всё ещё совпадает с ним. */
-  check(rel: string): boolean {
-    const key = AnchorTracker.key(rel);
-    const anchored = this.anchors.get(key);
+  check(rel: string, outside = false): boolean {
+    const key = AnchorTracker.key(rel, outside);
+    const anchored = this.anchors.get(key.key);
     return anchored === undefined || this.hash(key) === anchored;
   }
 
   /** Убирает один якорь. */
-  forget(rel: string): void {
-    this.anchors.delete(AnchorTracker.key(rel));
+  forget(rel: string, outside = false): void {
+    this.anchors.delete(AnchorTracker.key(rel, outside).key);
   }
 
   /** Убирает якорь и все якоря под ним. */
-  forgetUnder(rel: string): void {
-    const prefix = AnchorTracker.key(rel);
+  forgetUnder(rel: string, outside = false): void {
+    const prefix = AnchorTracker.key(rel, outside).key;
     this.anchors.delete(prefix);
     for (const key of [...this.anchors.keys()]) {
       if (key.startsWith(`${prefix}/`)) this.anchors.delete(key);
@@ -162,6 +167,9 @@ export interface PolicyOptions {
 }
 
 const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FILE_TOOLS]);
+
+/** Путь из {@link Policy.rel} вне проекта (`full`): абсолютный, у пути проекта такого вида нет. */
+const isOutside = (rel: string): boolean => rel.startsWith("/") || /^[A-Za-z]:\//.test(rel);
 
 /** Аргумент `args[key]` как Python `args.get(key)` (только собственные поля). */
 const arg = (args: Record<string, unknown>, key: string): unknown =>
@@ -276,7 +284,12 @@ export class Policy {
         message: `plan mode is on — refusing to ${name}. Run /plan off to make changes.`,
       };
     }
-    if (rel && MUTATING_FILE_TOOLS.has(name) && this.anchors && !this.anchors.check(rel)) {
+    if (
+      rel &&
+      MUTATING_FILE_TOOLS.has(name) &&
+      this.anchors &&
+      !this.anchors.check(rel, isOutside(rel))
+    ) {
       return {
         action: "deny",
         message:
@@ -310,11 +323,11 @@ export class Policy {
     const rel = this.rel(args);
     if (!rel || !ANCHORED_TOOLS.has(name)) return;
     if (name === "delete") {
-      if (ok) this.anchors.forgetUnder(rel);
+      if (ok) this.anchors.forgetUnder(rel, isOutside(rel));
     } else if (name === "read_file" && !ok) {
-      this.anchors.forget(rel);
+      this.anchors.forget(rel, isOutside(rel));
     } else if (ok) {
-      this.anchors.remember(rel);
+      this.anchors.remember(rel, isOutside(rel));
     }
   }
 
