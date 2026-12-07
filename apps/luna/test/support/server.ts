@@ -50,6 +50,8 @@ export interface MakeAppOptions {
   eventBuffer?: number;
   /** Обернуть `FakeProvider` сессии (например, придержать ход на середине). */
   wrap?: (provider: FakeProvider, sessionId: string) => Provider;
+  /** Срок неотвеченного подтверждения без клиентов, мс (по умолчанию — как у сервера). */
+  unattendedMs?: number;
 }
 
 /** Приложение с токеном `t`; провайдер сессии — `FakeProvider` по её сценарию. */
@@ -61,6 +63,7 @@ export function makeApp(env: Env, opts: MakeAppOptions = {}): LunaApp {
     ...(opts.log ? { log: opts.log } : {}),
     ...(opts.turnDeps ? { turnDeps: opts.turnDeps } : {}),
     ...(opts.eventBuffer !== undefined ? { eventBuffer: opts.eventBuffer } : {}),
+    ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
     build: makeSessionBuild({
       env,
       providerFactory: (runtime) => {

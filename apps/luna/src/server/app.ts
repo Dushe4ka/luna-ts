@@ -16,6 +16,7 @@ import { credentialRoutes } from "./credentials.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { stateRoutes } from "./state.ts";
+import { StatusHub, statusRoutes } from "./status.ts";
 import type { TrustCheck } from "./trust.ts";
 import {
   completionNotice,
@@ -50,6 +51,8 @@ export interface ServerState {
   readonly finishing: Set<Promise<void>>;
   /** Закрыть ли журнал при `shutdown` (приложение открыло его само). */
   readonly ownsLog: boolean;
+  /** Статусы задач и поток `GET /stream`. */
+  readonly status: StatusHub;
 }
 
 /** Приложение Hono с состоянием сервера. */
@@ -82,6 +85,11 @@ export interface CreateAppOptions {
    * процесса, `shutdown` его отменяет. Нет — не запускается (тесты, встраивание).
    */
   weekly?: (signal: AbortSignal) => Promise<void>;
+  /**
+   * Срок неотвеченного подтверждения без клиентов, мс (`AgentManager`); по умолчанию
+   * `UNATTENDED_APPROVAL_MS`.
+   */
+  unattendedMs?: number;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -94,17 +102,21 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   const manager = new AgentManager({
     onDone: (info) => state.onRunDone?.(info),
     ...(opts.eventBuffer !== undefined ? { buffer: opts.eventBuffer } : {}),
+    ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
+  });
+  const runtimes = new RuntimeRegistry(opts.build, {
+    log,
+    manager,
+    env: opts.env,
+    ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
   });
   state = {
     env: opts.env,
     log,
     manager,
-    runtimes: new RuntimeRegistry(opts.build, {
-      log,
-      manager,
-      env: opts.env,
-      ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
-    }),
+    runtimes,
+    // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
+    status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck }),
     trustCheck: opts.trustCheck,
     onRunDone: null,
     followers: new Map(),
@@ -132,6 +144,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   turnRoutes(app, state);
   stateRoutes(app, state);
   commandRoutes(app, state);
+  statusRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {

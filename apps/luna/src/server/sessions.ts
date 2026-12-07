@@ -3,7 +3,7 @@
  * `PY/luna/server/sessions.py`).
  */
 import { resolve } from "node:path";
-import { conversations, descendants, parseAccess, toAbsPath } from "@luna/core";
+import { conversations, descendants, parseAccess, type SessionInfo, toAbsPath } from "@luna/core";
 import type { Hono } from "hono";
 import type { ServerState } from "./app.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
@@ -111,19 +111,31 @@ function optionalName(value: unknown): string | null | undefined {
 /** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
-   * Сессии папки, новые первыми. Дочерние запуски субагентов и фоновых задач и сессии, в
-   * которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии в CLI).
+   * Сессии папки, новые первыми, со статусом задачи. Дочерние запуски субагентов и фоновых
+   * задач и сессии, в которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии
+   * в CLI). `all=1` — сессии всех доверенных папок, каждая строка ещё и с `workdir`.
    */
   app.get("/sessions", (c) => {
+    const all = c.req.query("all") === "1";
     const workdir = c.req.query("workdir");
-    const error = trustError(state.trustCheck, workdir);
-    if (error !== null) return error;
-    const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
+    let infos: SessionInfo[];
+    if (all) {
+      infos = state.status.visible();
+    } else {
+      const error = trustError(state.trustCheck, workdir);
+      if (error !== null) return error;
+      const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
+      infos = conversations(state.log, resolved);
+    }
+    const saved = state.runtimes.store.statuses();
     const now = nowSeconds();
-    const sessions = conversations(state.log, resolved).map((info) => {
+    const sessions = infos.map((info) => {
       const running = state.runtimes.running(info.id);
+      const fields = saved.get(info.id) ?? null;
+      const status = state.status.statusOf(info.id, fields);
       return {
         id: info.id,
+        ...(all ? { workdir: info.workdir } : {}),
         title: info.title || "(new session)",
         created: info.created,
         updated: info.updated,
@@ -131,6 +143,10 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         relative_time: relativeTime(info.updated, now),
         running,
         background: running && !state.manager.hasListeners(info.id),
+        status,
+        ...(all && status === "error"
+          ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
+          : {}),
       };
     });
     return c.json({ sessions });
@@ -198,6 +214,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     } finally {
       for (const sid of ids) registry.deleting.delete(sid);
     }
+    if (deleted) state.status.removed(sessionId);
     return c.json({ deleted });
   });
 }

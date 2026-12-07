@@ -502,7 +502,9 @@ export class RuntimeRegistry {
   private readonly items = new Map<string, SessionRuntime>();
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
-  private readonly store: SessionStateStore;
+  /** Состояние сессий в `luna.db` (общее с потоком статусов задач). */
+  readonly store: SessionStateStore;
+  private readonly loadedListeners = new Set<(runtime: SessionRuntime) => void>();
 
   constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
     this.build = build;
@@ -529,6 +531,14 @@ export class RuntimeRegistry {
     state.model = opts.model;
     state.access = opts.access;
     this.store.save(state);
+  }
+
+  /** Узнавать о каждом новом загруженном runtime; возвращает отписку. */
+  onLoaded(listener: (runtime: SessionRuntime) => void): () => void {
+    this.loadedListeners.add(listener);
+    return () => {
+      this.loadedListeners.delete(listener);
+    };
   }
 
   /** Runtime, если он загружен. */
@@ -631,6 +641,13 @@ export class RuntimeRegistry {
       throw new SessionDeleting(sessionId);
     }
     this.items.set(sessionId, runtime);
+    for (const fn of [...this.loadedListeners]) {
+      try {
+        fn(runtime);
+      } catch {
+        // слушатель не должен ломать загрузку сессии
+      }
+    }
     for (const [key, candidate] of [...this.items]) {
       if (this.items.size <= this.capacity) break;
       if (key !== sessionId && this.evictable(candidate)) {

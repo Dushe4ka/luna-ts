@@ -226,6 +226,7 @@ describe("background (PY tests/test_server_background.py)", () => {
       "id",
       "relative_time",
       "running",
+      "status",
       "title",
       "updated",
     ]);
