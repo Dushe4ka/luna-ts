@@ -62,6 +62,17 @@ function makeStore(sessions: Record<string, unknown>[] = []) {
   return { store, client, calls, scheduler };
 }
 
+describe("SessionsStore: loaded", () => {
+  test("до первого refresh список не считается загруженным (пустое состояние не мелькает)", async () => {
+    const { store, scheduler } = makeStore([]);
+    expect(store.getSnapshot().loaded).toBe(false);
+    await store.refresh();
+    scheduler.flush();
+    expect(store.getSnapshot().loaded).toBe(true);
+    expect(store.getSnapshot().groups).toHaveLength(0);
+  });
+});
+
 describe("SessionsStore: группы (перенос test_tui_sidebars.py)", () => {
   test("подписи групп как в Python", () => {
     expect(GROUP_LABELS).toEqual({

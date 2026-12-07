@@ -1,0 +1,43 @@
+# theme moonlight: moon (text), moon colors, wordmark (text), wordmark colors
+[moon]
+          ░░░▒▒▒▒▒░░░          
+       ░▒▒▓▓▓█████▓▓▓▒▒░       
+     ░▒▓▓█████████████▓▓▒░     
+    ▒▒▓█████████████████▓▒▒    
+   ░▒▓███████████████████▓▒░   
+  ░▒▓█████████████████████▓▒░  
+  ░▒▓█████████████████████▓▒░  
+  ░▒▓█████████████████████▓▒░  
+   ░▒▓███████████████████▓▒░   
+    ▒▒▓█████████████████▓▒▒    
+     ░▒▓▓█████████████▓▓▒░     
+       ░▒▒▓▓▓█████▓▓▓▒▒░       
+          ░░░▒▒▒▒▒░░░          
+[moon-colors]
+- - - - - - - - - - #f2f4f8 #f2f4f8 #eff1f6 #ebedf2 #e7e9ee #e3e5ea #dee1e6 #dadde2 #d6d9df #d2d5db #cdd1d7 - - - - - - - - - -
+- - - - - - - #f2f4f8 #f2f4f8 #eff1f5 #eaedf1 #e6e9ed #e2e4e9 #dee0e6 #d9dce2 #d5d8de #d1d4da #cdd0d6 #c8ccd3 #c4c8cf #c0c4cb #bcc0c7 #b7bcc3 #b3b8bf - - - - - - -
+- - - - - #f2f4f8 #eef0f4 #eaecf0 #e5e8ed #e1e4e9 #dde0e5 #d9dce1 #d4d8dd #d0d3da #cccfd6 #c8cbd2 #c3c7ce #bfc3ca #bbbfc6 #b7bbc3 #b3b7bf #aeb3bb #aaafb7 #a6abb3 #a2a7b0 #9da2ac - - - - -
+- - - - #e9ebf0 #e5e7ec #e0e3e8 #dcdfe4 #d8dbe1 #d4d7dd #cfd3d9 #cbcfd5 #c7cbd1 #c3c7cd #bfc2ca #babec6 #b6bac2 #b2b6be #aeb2ba #a9aeb7 #a5aab3 #a1a6af #9da2ab #989ea7 #949aa3 #9095a0 #8c919c - - - -
+- - - #e0e2e8 #dcdee4 #d7dae0 #d3d6dc #cfd2d8 #cbced4 #c6cad1 #c2c6cd #bec2c9 #babec5 #b5bac1 #b1b5be #adb1ba #a9adb6 #a4a9b2 #a0a5ae #9ca1aa #989da7 #9399a3 #8f959f #8b919b #878d97 #828994 #7e8490 #7a808c - - -
+- - #d7dadf #d2d5db #ced1d8 #cacdd4 #c6c9d0 #c1c5cc #bdc1c8 #b9bdc5 #b5b9c1 #b0b5bd #acb1b9 #a8adb5 #a4a9b1 #9fa4ae #9ba0aa #979ca6 #9398a2 #8e949e #8a909b #868c97 #828893 #7e848f #79808b #757c87 #717884 #6d7380 #686f7c - -
+- - #c9cdd3 #c5c9cf #c1c4cc #bcc0c8 #b8bcc4 #b4b8c0 #b0b4bc #abb0b8 #a7acb5 #a3a8b1 #9fa4ad #9aa0a9 #969ca5 #9298a2 #8e939e #8a8f9a #858b96 #818792 #7d838e #797f8b #747b87 #707783 #6c737f #686f7b #636b77 #5f6674 #5b6270 - -
+- - #bcc0c7 #b7bcc3 #b3b7bf #afb3bc #abafb8 #a6abb4 #a2a7b0 #9ea3ac #9a9fa8 #969ba5 #9197a1 #8d939d #898f99 #858b95 #808692 #7c828e #787e8a #747a86 #6f7682 #6b727e #676e7b #636a77 #5e6673 #5a626f #565e6b #525a68 #4d5564 - -
+- - - #aaafb7 #a6abb3 #a2a6af #9da2ac #999ea8 #959aa4 #9196a0 #8c929c #888e99 #848a95 #808691 #7b828d #777e89 #737a85 #6f7582 #6a717e #666d7a #626976 #5e6572 #59616f #555d6b #515967 #4d5563 #48515f #444d5b - - -
+- - - - #989ea7 #949aa3 #9095a0 #8c919c #878d98 #838994 #7f8590 #7b818c #767d89 #727985 #6e7581 #6a717d #656d79 #616876 #5d6472 #59606e #555c6a #505866 #4c5462 #48505f #444c5b #3f4857 #3b4453 - - - -
+- - - - - #878d97 #828893 #7e8490 #7a808c #767c88 #717884 #6d7480 #69707d #656c79 #616875 #5c6471 #58606d #545c69 #505766 #4b5362 #474f5e #434b5a #3f4756 #3a4353 #363f4f #323b4b - - - - -
+- - - - - - - #717784 #6d7380 #686f7c #646b78 #606774 #5c6370 #575f6d #535b69 #4f5765 #4b5361 #464f5d #424b5a #3e4656 #3a4252 #353e4e #323b4b #323b4b - - - - - - -
+- - - - - - - - - - #575e6c #525a68 #4e5664 #4a5261 #464e5d #414a59 #3d4655 #394251 #353e4d #323b4b #323b4b - - - - - - - - - -
+[wordmark]
+█        █    █    █    █     ███  
+█        █    █    ██   █    █   █ 
+█        █    █    █ █  █    ██████
+█        █    █    █  █ █    █    █
+██████    ████     █   ██    █    █
+[wordmark-colors]
+#a3b5ff #aabbfe #b1c0fe #b8c6fd #bfcbfd #c6d1fc #cdd6fb #d4dcfb #dbe1fa #e2e7f9 #e9edf9 #f0f2f8 #f1f1f2 #f0ede9 #eee9df #ede5d6 #ece1cd #eadcc4 #e9d8ba #e8d4b1 #e7d0a8 #e5cc9e #e4c895 #e1c592 #dbc39c #d6c2a6 #d0c0b0 #cbbfba #c5bdc4 #bfbcce #babbd7 #b4b9e1 #aeb8eb #a9b6f5 #a3b5ff
+#a3b5ff #aabbfe #b1c0fe #b8c6fd #bfcbfd #c6d1fc #cdd6fb #d4dcfb #dbe1fa #e2e7f9 #e9edf9 #f0f2f8 #f1f1f2 #f0ede9 #eee9df #ede5d6 #ece1cd #eadcc4 #e9d8ba #e8d4b1 #e7d0a8 #e5cc9e #e4c895 #e1c592 #dbc39c #d6c2a6 #d0c0b0 #cbbfba #c5bdc4 #bfbcce #babbd7 #b4b9e1 #aeb8eb #a9b6f5 #a3b5ff
+#a3b5ff #aabbfe #b1c0fe #b8c6fd #bfcbfd #c6d1fc #cdd6fb #d4dcfb #dbe1fa #e2e7f9 #e9edf9 #f0f2f8 #f1f1f2 #f0ede9 #eee9df #ede5d6 #ece1cd #eadcc4 #e9d8ba #e8d4b1 #e7d0a8 #e5cc9e #e4c895 #e1c592 #dbc39c #d6c2a6 #d0c0b0 #cbbfba #c5bdc4 #bfbcce #babbd7 #b4b9e1 #aeb8eb #a9b6f5 #a3b5ff
+#a3b5ff #aabbfe #b1c0fe #b8c6fd #bfcbfd #c6d1fc #cdd6fb #d4dcfb #dbe1fa #e2e7f9 #e9edf9 #f0f2f8 #f1f1f2 #f0ede9 #eee9df #ede5d6 #ece1cd #eadcc4 #e9d8ba #e8d4b1 #e7d0a8 #e5cc9e #e4c895 #e1c592 #dbc39c #d6c2a6 #d0c0b0 #cbbfba #c5bdc4 #bfbcce #babbd7 #b4b9e1 #aeb8eb #a9b6f5 #a3b5ff
+#a3b5ff #aabbfe #b1c0fe #b8c6fd #bfcbfd #c6d1fc #cdd6fb #d4dcfb #dbe1fa #e2e7f9 #e9edf9 #f0f2f8 #f1f1f2 #f0ede9 #eee9df #ede5d6 #ece1cd #eadcc4 #e9d8ba #e8d4b1 #e7d0a8 #e5cc9e #e4c895 #e1c592 #dbc39c #d6c2a6 #d0c0b0 #cbbfba #c5bdc4 #bfbcce #babbd7 #b4b9e1 #aeb8eb #a9b6f5 #a3b5ff
+[tagline]
+YOUR AI AGENT COMPANION

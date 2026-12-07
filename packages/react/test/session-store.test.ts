@@ -93,12 +93,106 @@ function makeStore(opts: FakeOptions = {}) {
 
 const usage = (input: number, output: number): Usage => ({ ...emptyUsage(), input, output });
 
-/** Элементы без id: id генерируются и в сравнении не важны. */
+/** Элементы без id и времени инструментов: они генерируются и в сравнении не важны. */
 const shape = (items: readonly Item[]) =>
   items.map((item) => {
     const { id: _id, ...rest } = item;
-    return rest;
+    if (rest.kind !== "tool") return rest;
+    const { startedAt: _s, finishedAt: _f, ...tool } = rest;
+    return tool;
   });
+
+/** Хранилище с ручными часами для длительности инструментов. */
+function timedStore(opts: FakeOptions = {}) {
+  const { client } = fakeClient(opts);
+  const clock = { ms: 1_000 };
+  const store = new SessionStore({
+    client,
+    sessionId: "s1",
+    workdir: "/w",
+    scheduler: new ManualScheduler(),
+    now: () => clock.ms,
+  });
+  return { store, clock };
+}
+
+/** Элемент-инструмент снимка по `callId`. */
+function toolOf(items: readonly Item[], callId: string) {
+  const item = items.find((i) => i.kind === "tool" && i.callId === callId);
+  if (item?.kind !== "tool") throw new Error(`нет инструмента ${callId}`);
+  return item;
+}
+
+describe("SessionStore: время инструментов", () => {
+  test("tool_started и tool_finished ставят startedAt/finishedAt по часам хранилища", () => {
+    const { store, clock } = timedStore();
+    store.apply({
+      event: "tool_started",
+      call_id: "c1",
+      name: "bash",
+      args: {},
+      args_preview: "ls",
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({ startedAt: 1_000 });
+    expect(toolOf(store.getSnapshot().items, "c1").finishedAt).toBeUndefined();
+    clock.ms = 2_234;
+    store.apply({
+      event: "tool_finished",
+      call_id: "c1",
+      name: "bash",
+      ok: true,
+      detail: "",
+      duration: 9,
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({
+      status: "ok",
+      startedAt: 1_000,
+      finishedAt: 2_234,
+    });
+  });
+
+  test("быстрый инструмент (старт и финиш в одном кадре) получает оба момента", () => {
+    const { store } = timedStore();
+    store.apply({ event: "tool_started", call_id: "c1", name: "bash", args: {}, args_preview: "" });
+    store.apply({
+      event: "tool_finished",
+      call_id: "c1",
+      name: "bash",
+      ok: false,
+      detail: "x",
+      duration: 0,
+    });
+    expect(toolOf(store.getSnapshot().items, "c1")).toMatchObject({
+      startedAt: 1_000,
+      finishedAt: 1_000,
+    });
+  });
+
+  test("обрыв хода: незавершённый инструмент получает finishedAt", async () => {
+    const { store, clock } = timedStore({
+      events: [
+        { event: "tool_started", call_id: "c1", name: "execute", args: {}, args_preview: "make" },
+      ],
+    });
+    clock.ms = 1_500;
+    await store.send("собери");
+    const tool = toolOf(store.getSnapshot().items, "c1");
+    expect(tool).toMatchObject({ status: "failed", detail: "прервано", startedAt: 1_500 });
+    expect(tool.finishedAt).toBe(1_500);
+  });
+
+  test("у истории времени нет", async () => {
+    const { store } = timedStore({
+      history: [{ role: "tool", name: "read_file", args_preview: "a.py", ok: true, detail: "ok" }],
+    });
+    await store.loadHistory();
+    const item = store.getSnapshot().items[0];
+    expect(item?.kind).toBe("tool");
+    if (item?.kind !== "tool") return;
+    expect(item.startedAt).toBeUndefined();
+    expect(item.finishedAt).toBeUndefined();
+  });
+});
 
 describe("SessionStore: лента хода", () => {
   test("текст до и после инструмента — два блока, инструмент между ними", async () => {
@@ -886,6 +980,108 @@ describe("SessionStore: цикл наблюдателя", () => {
     await turn;
     await settle();
     expect(calls.attach).toHaveLength(2);
+    store.dispose();
+  });
+});
+
+describe("SessionStore: команды TUI (задача 5b-5)", () => {
+  test("append: эхо строки, ответ команды и уведомление идут в ленту по порядку", () => {
+    const { store, scheduler } = makeStore();
+    store.append({ kind: "user", text: "/usage" });
+    store.append({ kind: "system", text: "turns: 1" });
+    store.append({ kind: "notice", level: "warn", text: "осторожно" });
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "user", text: "/usage" },
+      { kind: "system", text: "turns: 1" },
+      { kind: "notice", level: "warn", text: "осторожно" },
+    ]);
+  });
+
+  test("clear очищает ленту; во время хода ничего не делает", async () => {
+    const hold = gate();
+    const { store, scheduler } = makeStore({ hold: hold.wait });
+    store.append({ kind: "system", text: "старое" });
+    store.clear();
+    scheduler.flush();
+    expect(store.getSnapshot().items).toEqual([]);
+    const turn = store.send("ход");
+    store.clear();
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([{ kind: "user", text: "ход" }]);
+    hold.open();
+    await turn;
+  });
+
+  test("send с echo: false не добавляет сообщение пользователя; reloadAfter уходит клиенту", async () => {
+    const { store, calls, scheduler } = makeStore({
+      events: [{ event: "text_delta", text: "ок" }],
+    });
+    await store.send("промпт /init", { echo: false, reloadAfter: true });
+    scheduler.flush();
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "assistant", text: "ок", done: true },
+    ]);
+    expect(calls.send[0]?.options).toMatchObject({ workdir: "/w", reloadAfter: true });
+  });
+
+  test("send без reloadAfter не передаёт флаг", async () => {
+    const { store, calls } = makeStore();
+    await store.send("привет");
+    expect(calls.send[0]?.options).not.toHaveProperty("reloadAfter");
+  });
+});
+
+describe("SessionStore: ошибки наблюдателя (R6)", () => {
+  test("не транспортная ошибка уходит в onError, ServerError — нет", async () => {
+    const { client } = fakeClient();
+    let pass = 0;
+    client.attach = async function* () {
+      pass += 1;
+      yield* [];
+      if (pass === 1) throw new ServerError("connection to the Luna server dropped: x");
+      throw new TypeError("сломался редьюсер");
+    };
+    const errors: unknown[] = [];
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+      onError: (err) => errors.push(err),
+    });
+    const signal = new AbortController().signal;
+    expect(await store.watchOutOfTurn(signal)).toBe(false);
+    expect(errors).toEqual([]);
+    expect(await store.watchOutOfTurn(signal)).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).toContain("сломался редьюсер");
+    store.dispose();
+  });
+
+  test("по умолчанию — console.error", async () => {
+    const { client } = fakeClient();
+    client.attach = async function* () {
+      yield* [];
+      throw new Error("бум");
+    };
+    const store = new SessionStore({
+      client,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler: new ManualScheduler(),
+    });
+    const original = console.error;
+    const logged: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(args);
+    };
+    try {
+      await store.watchOutOfTurn(new AbortController().signal);
+    } finally {
+      console.error = original;
+    }
+    expect(logged).toHaveLength(1);
     store.dispose();
   });
 });

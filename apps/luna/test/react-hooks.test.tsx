@@ -12,8 +12,10 @@ import {
   SessionStore,
   type SessionsClient,
   SessionsStore,
+  shallowEqual,
   useCommands,
   useLunaSession,
+  useSessionSelector,
   useSessions,
 } from "@luna/react";
 import { testRender } from "@opentui/react/test-utils";
@@ -104,6 +106,15 @@ function Toggle({ client }: { client: CommandsClient }) {
   return shown ? <SwitchingCommands client={client} /> : <text>скрыто</text>;
 }
 
+/** Число рендеров компонента с выборкой `busy`. */
+const selectorRenders = { count: 0 };
+
+function BusyOnly({ store }: { store: SessionStore }) {
+  const { busy } = useSessionSelector(store, (v) => ({ busy: v.busy }));
+  selectorRenders.count += 1;
+  return <text>{busy ? "занят" : "свободен"}</text>;
+}
+
 function Sessions({ store }: { store: SessionsStore }) {
   const view = useSessions(store);
   const lines = view.groups.map((g) => `${g.label}: ${g.rows.map((r) => r.title).join(",")}`);
@@ -111,6 +122,40 @@ function Sessions({ store }: { store: SessionsStore }) {
 }
 
 describe("хуки @luna/react в OpenTUI", () => {
+  test("useSessionSelector: дельты текста не перерисовывают, смена выборки — да", async () => {
+    const scheduler = new ManualScheduler();
+    const store = new SessionStore({
+      client: idleClient,
+      sessionId: "s1",
+      workdir: "/w",
+      scheduler,
+    });
+    selectorRenders.count = 0;
+    const setup = await testRender(<BusyOnly store={store} />, { width: 40, height: 3 });
+    try {
+      await setup.renderOnce();
+      const start = selectorRenders.count;
+      for (let i = 0; i < 5; i++) {
+        store.apply({ event: "text_delta", text: `часть ${i} ` });
+        act(() => scheduler.flush());
+        await setup.renderOnce();
+      }
+      expect(selectorRenders.count).toBe(start);
+      expect(setup.captureCharFrame()).toContain("свободен");
+    } finally {
+      act(() => setup.renderer.destroy());
+      store.dispose();
+    }
+  });
+
+  test("shallowEqual: те же ключи и значения по Object.is", () => {
+    expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "x" })).toBe(true);
+    expect(shallowEqual({ a: 1 }, { a: 2 })).toBe(false);
+    expect(shallowEqual({ a: 1 }, { a: 1, b: 2 })).toBe(false);
+    expect(shallowEqual({ a: [] }, { a: [] })).toBe(false);
+    expect(shallowEqual(Number.NaN, Number.NaN)).toBe(true);
+  });
+
   test("useLunaSession: кадр обновляется после text_delta и тика планировщика", async () => {
     const scheduler = new ManualScheduler();
     const store = new SessionStore({

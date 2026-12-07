@@ -1,6 +1,6 @@
 /**
  * Встроенные команды сессии (порт `PY/luna/commands/builtin.py`, кроме `/model`,
- * `/provider` — `model.ts`, `/theme` — фаза 5, `/agents`, `/subagents` — `agents.ts`). Тексты —
+ * `/provider` — `model.ts`, `/theme` — `theme.ts`, `/agents`, `/subagents` — `agents.ts`). Тексты —
  * как в Python. Импорт модуля регистрирует команды.
  */
 import { existsSync } from "node:fs";

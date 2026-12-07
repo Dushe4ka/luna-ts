@@ -286,7 +286,7 @@ describe("спайк OpenTUI", () => {
       });
       expect(err).toBe("");
       expect(code).toBe(0);
-      expect(out).toBe("tui-selfcheck ok 60x12 themes=6\n");
+      expect(out).toBe("tui-selfcheck ok 60x12 app=80x24 themes=6\n");
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
