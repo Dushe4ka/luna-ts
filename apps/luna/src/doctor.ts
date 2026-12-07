@@ -25,6 +25,7 @@ import {
 import pkg from "../package.json" with { type: "json" };
 import { loadConfig } from "./config/config.ts";
 import { keyHint, mergeProviders, resolveApiKey } from "./config/providers.ts";
+import { offlineWarnings } from "./offline.ts";
 import { tokenPath } from "./server/auth.ts";
 
 type Env = Record<string, string | undefined>;
@@ -154,6 +155,7 @@ export async function collect(deps: DoctorDeps): Promise<Check[]> {
   );
   checks.push(await serverCheck(deps));
   checks.push(keyCheck(env));
+  checks.push(...offlineChecks(env));
   checks.push(lspCheck(deps));
   return checks;
 }
@@ -305,6 +307,24 @@ export function keyCheck(env: Env): Check {
     };
   } catch (err) {
     return { name: "key", ok: false, detail: `не удалось определить: ${message(err)}` };
+  }
+}
+
+/** Строка `offline` (вкл/выкл) и предупреждения режима «Без интернета» (`--`, не ошибки). */
+export function offlineChecks(env: Env): Check[] {
+  try {
+    const config = loadConfig({ env, cwd: userConfigDir(env) });
+    const checks: Check[] = [
+      { name: "offline", ok: true, info: true, detail: config.offline ? "вкл" : "выкл" },
+    ];
+    for (const warning of offlineWarnings(config, [])) {
+      checks.push({ name: "offline", ok: false, info: true, detail: warning });
+    }
+    return checks;
+  } catch (err) {
+    return [
+      { name: "offline", ok: false, info: true, detail: `не удалось определить: ${message(err)}` },
+    ];
   }
 }
 

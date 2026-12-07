@@ -321,7 +321,7 @@ export async function buildAgent(
       }),
       invalidate,
     ),
-    ...makeExtensionTools(lateLive, { env }),
+    ...makeExtensionTools(lateLive, { env, offline: config.offline }),
   ];
   const { gate } = opts;
   /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */

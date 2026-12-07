@@ -1,0 +1,229 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  EventLog,
+  FakeProvider,
+  LocalSandbox,
+  newToolState,
+  runArgv,
+  type Tool,
+  type ToolContext,
+  toAbsPath,
+  Workspace,
+} from "@luna/core";
+import { type AgentBundle, buildAgent, type LiveExtensions } from "../src/agent.ts";
+import { main } from "../src/cli.ts";
+import { type LunaConfig, loadConfig } from "../src/config/config.ts";
+import { collect } from "../src/doctor.ts";
+import { makeExtensionTools } from "../src/extensions/tools.ts";
+import {
+  isRemoteSource,
+  mcpOfflineWarning,
+  OFFLINE_REFUSAL,
+  offlineWarnings,
+} from "../src/offline.ts";
+
+let tmp: string;
+let env: Record<string, string | undefined>;
+let log: EventLog;
+const bundles: AgentBundle[] = [];
+
+beforeEach(() => {
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "офлайн-")));
+  env = {
+    HOME: join(tmp, "home"),
+    XDG_CONFIG_HOME: join(tmp, ".config"),
+    XDG_STATE_HOME: join(tmp, "state"),
+    LUNA_DB: join(tmp, "luna.db"),
+    PATH: process.env.PATH,
+  };
+  mkdirSync(join(tmp, ".config", "luna"), { recursive: true });
+  log = new EventLog(":memory:");
+});
+afterEach(async () => {
+  for (const b of bundles.splice(0)) await b.close();
+  log.close();
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+/** Пользовательский конфиг с режимом «Без интернета». */
+function setOffline(): void {
+  writeFileSync(join(tmp, ".config", "luna", "config.toml"), "[network]\noffline = true\n");
+}
+
+function config(over: Partial<LunaConfig> = {}): LunaConfig {
+  return { ...loadConfig({ env, cwd: tmp }), workdir: tmp, ...over };
+}
+
+describe("isRemoteSource", () => {
+  test.each([
+    ["https://github.com/a/b", true],
+    ["git@github.com:a/b.git", true],
+    ["review", true], // имя из реестра — клон по сети
+    ["./skills/review", false],
+    ["/Users/me/skills/review", false],
+    ["C:\\skills\\review", false],
+  ])("%s → %p", (source, remote) => expect(isRemoteSource(source)).toBe(remote));
+});
+
+test("offline: агенту не даётся web_search", async () => {
+  const names = async (offline: boolean) => {
+    const bundle = await buildAgent(config({ offline }), { provider: new FakeProvider([]), env });
+    bundles.push(bundle);
+    return new Set(bundle.agent.toolNames);
+  };
+  const off = await names(true);
+  expect(off.has("web_search")).toBe(false);
+  expect(off.has("manage_skills")).toBe(true);
+  expect((await names(false)).has("web_search")).toBe(true);
+});
+
+function ctx(work: string): ToolContext {
+  return {
+    workspace: new Workspace(work),
+    signal: new AbortController().signal,
+    sessionId: "s",
+    callId: "c",
+    state: newToolState(),
+    sandbox: new LocalSandbox(),
+    emit: () => {},
+  };
+}
+
+const live: LiveExtensions = {
+  mcpAdded: async () => ({ tools: ["t"], skipped: [] }),
+  mcpRemoved: async () => undefined,
+  skillsChanged: () => {},
+};
+
+async function call(tools: Map<string, Tool>, name: string, args: Record<string, unknown>) {
+  const out = await (tools.get(name) as Tool).invoke(ctx(join(tmp, "work")), args);
+  const part = out.content[0];
+  return { text: part?.type === "text" ? part.text : "", isError: out.isError };
+}
+
+describe("offline: manage_skills / manage_mcp", () => {
+  const git = Bun.which("git") !== null;
+
+  test("manage_skills add по URL — отказ с префиксом OFFLINE_REFUSAL", async () => {
+    mkdirSync(join(tmp, "work"));
+    const tools = new Map(makeExtensionTools(live, { env, offline: true }).map((t) => [t.name, t]));
+    const out = await call(tools, "manage_skills", {
+      action: "add",
+      source: "https://github.com/a/b",
+    });
+    expect(out.isError).toBe(true);
+    expect(out.text).toStartWith(OFFLINE_REFUSAL);
+    expect(out.text).toContain("install from a local folder");
+    expect(tools.has("web_search")).toBe(false);
+  });
+
+  test.skipIf(!git)("manage_skills add из папки работает", async () => {
+    mkdirSync(join(tmp, "work"));
+    const repo = join(tmp, "repo");
+    mkdirSync(join(repo, "greet"), { recursive: true });
+    writeFileSync(
+      join(repo, "greet", "SKILL.md"),
+      "---\nname: greet\ndescription: say hi\n---\n\nSay hi.\n",
+    );
+    for (const args of [
+      ["init", "-q"],
+      ["add", "-A"],
+      ["commit", "-qm", "x"],
+    ]) {
+      const r = await runArgv(["git", "-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+        cwd: toAbsPath(repo),
+        timeoutMs: 30_000,
+        env: { ...process.env },
+      });
+      expect(r.exitCode).toBe(0);
+    }
+    const tools = new Map(makeExtensionTools(live, { env, offline: true }).map((t) => [t.name, t]));
+    const out = await call(tools, "manage_skills", { action: "add", source: join(repo, "greet") });
+    expect(out).toEqual({ text: "installed skill 'greet' (user).", isError: false });
+  });
+
+  test("manage_mcp add через npx добавляется с предупреждением", async () => {
+    mkdirSync(join(tmp, "work"));
+    const tools = new Map(makeExtensionTools(live, { env, offline: true }).map((t) => [t.name, t]));
+    const out = await call(tools, "manage_mcp", {
+      action: "add",
+      name: "gh",
+      command: "npx",
+      command_args: ["-y", "pkg"],
+    });
+    expect(out.isError).toBe(false);
+    expect(out.text).toContain("added MCP server 'gh'");
+    expect(out.text).toContain('MCP server command "npx -y pkg" needs the internet');
+  });
+});
+
+describe("offline: CLI", () => {
+  let stdout: string[];
+  let stderr: string[];
+  const deps = () => ({
+    env,
+    out: (t: string) => stdout.push(t),
+    err: (t: string) => stderr.push(t),
+    cwd: tmp,
+    fetch: (() => Promise.reject(new Error("no network in tests"))) as never,
+  });
+  beforeEach(() => {
+    stdout = [];
+    stderr = [];
+  });
+
+  test("luna models update — выход 2 и сообщение про offline", async () => {
+    setOffline();
+    expect(await main(["models", "update"], deps())).toBe(2);
+    expect(stderr.join("")).toBe(`luna: ${OFFLINE_REFUSAL}price updates are off\n`);
+  });
+
+  test("luna skills add по URL — выход 2", async () => {
+    setOffline();
+    expect(await main(["skills", "add", "https://github.com/a/b"], deps())).toBe(2);
+    expect(stderr.join("")).toStartWith(`luna: ${OFFLINE_REFUSAL}`);
+  });
+
+  test("luna mcp add npx — добавлен, с предупреждением", async () => {
+    setOffline();
+    const code = await main(["mcp", "add", "gh", "--", "npx", "-y", "pkg"], deps());
+    expect(code).toBe(0);
+    expect(stdout.join("")).toContain("added 'gh'");
+    expect(stdout.join("")).toContain('warning: MCP server command "npx -y pkg"');
+  });
+
+  test("luna doctor: строка offline", async () => {
+    expect((await collect({ env })).find((c) => c.name === "offline")?.detail).toBe("выкл");
+    setOffline();
+    const rows = (await collect({ env })).filter((c) => c.name === "offline");
+    expect(rows[0]?.detail).toBe("вкл");
+    expect(rows.slice(1).every((c) => c.info === true)).toBe(true);
+    expect(rows.length).toBeGreaterThan(1); // провайдер по умолчанию — облачный
+  });
+});
+
+describe("offlineWarnings", () => {
+  test("облачный провайдер и npx", () => {
+    const cfg = { offline: true, provider: "anthropic", customProviders: {} } as never;
+    expect(offlineWarnings(cfg, ["npx -y @modelcontextprotocol/server-github"])).toEqual([
+      'provider "anthropic" is not on the local network — it will not work offline',
+      'MCP server command "npx -y @modelcontextprotocol/server-github" needs the internet unless the package is already downloaded',
+    ]);
+  });
+
+  test("без режима — пусто; локальный провайдер без предупреждения", () => {
+    expect(offlineWarnings({ offline: false, provider: "anthropic" } as never, ["npx x"])).toEqual(
+      [],
+    );
+    const local = {
+      offline: true,
+      provider: "lab",
+      customProviders: { lab: { baseUrl: "http://192.168.1.5:8000/v1" } },
+    } as never;
+    expect(offlineWarnings(local, ["node server.js"])).toEqual([]);
+    expect(mcpOfflineWarning("uvx tool")).not.toBeNull();
+  });
+});

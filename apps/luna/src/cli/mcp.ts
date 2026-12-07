@@ -24,9 +24,11 @@ import {
 } from "@luna/core";
 import { pyTruthy } from "@luna/protocol";
 import { type CliDeps, NOT_TRUSTED_MESSAGE, SIGNAL_EXIT } from "../cli.ts";
+import { loadConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "../extensions/mcp.ts";
 import { knownMcp, resolveMcp } from "../extensions/registry.ts";
+import { mcpOfflineWarning } from "../offline.ts";
 import { isTrusted } from "../trust.ts";
 import { VERSION } from "../version.ts";
 import { type GroupSpec, parseGroup, splitDdash, usageExit } from "./args.ts";
@@ -199,6 +201,15 @@ export async function runMcp(argv: string[], deps: CliDeps): Promise<number> {
       }
       const path = addMcpServer(name, spec, { project, workdir, env });
       deps.out(`added ${pyRepr(name)}  ->  ${path}\n`);
+      // офлайн: сервер добавлен, но npx/uvx без сети не заработает — предупреждение
+      if (loadConfig({ env, cwd: workdir }).offline) {
+        const line = [
+          spec.command,
+          ...(Array.isArray(spec.args) ? spec.args.map(String) : []),
+        ].join(" ");
+        const warning = mcpOfflineWarning(line);
+        if (warning) deps.out(`warning: ${warning}\n`);
+      }
       return 0;
     }
   }

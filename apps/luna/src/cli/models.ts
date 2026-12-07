@@ -13,7 +13,9 @@ import {
   userConfigDir,
 } from "@luna/core";
 import type { CliDeps } from "../cli.ts";
+import { loadConfig } from "../config/config.ts";
 import { writeAtomic } from "../config/files.ts";
+import { OFFLINE_REFUSAL } from "../offline.ts";
 import { type GroupSpec, parseGroup, usageExit } from "./args.ts";
 
 const MODELS: GroupSpec = {
@@ -31,6 +33,10 @@ export async function runModels(argv: string[], deps: CliDeps): Promise<number> 
     const code = usageExit(err, deps);
     if (code === null) throw err;
     return code;
+  }
+  if (loadConfig({ env: deps.env, cwd: deps.cwd }).offline) {
+    deps.err(`luna: ${OFFLINE_REFUSAL}price updates are off\n`);
+    return 2;
   }
   const path = join(userConfigDir(deps.env), PRICING_CACHE_FILE);
   let cache: PricingCache;
