@@ -37,7 +37,7 @@ import { CANCEL_SIGNALS, SIGNAL_EXIT } from "../signals.ts";
 import { dbPath as appDbPath } from "../store.ts";
 import { detectDark } from "../ui/termbg.ts";
 import { resolveTheme } from "../ui/themes/index.ts";
-import type { LunaAppProps } from "./app.tsx";
+import type { ErrorFeed, LunaAppProps } from "./app.tsx";
 
 /** Подсказка без терминала. */
 export const NEEDS_TERMINAL = 'luna: the TUI needs a terminal; use luna run "…"';
@@ -269,6 +269,11 @@ export interface LaunchDeps {
  *   `destroy()` в stderr `luna: <сообщение>`;
  * - запасной обработчик клавиш на `renderer.keyInput` работает и без дерева приложения:
  *   Ctrl+Q — выход 0, второй Ctrl+C в течение секунды — 130.
+ *
+ * Необработанные ошибки процесса (`uncaughtException`, `unhandledRejection`): консоль OpenTUI
+ * поверх экрана не открывается (`openConsoleOnError: false`); пока TUI на экране, ошибка —
+ * тост уровня error ({@link ErrorFeed} в `LunaApp`), а после `destroy()` все такие ошибки
+ * (без повторов) печатаются в stderr как `luna: <сообщение>`, чтобы не потеряться.
  */
 export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promise<number> {
   const [{ createCliRenderer }, { createRoot }, { LunaApp }, { CrashGuard }, { exitKeyHandler }] =
@@ -293,11 +298,14 @@ export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promi
     return [signal, handler] as const;
   });
   const onKey = exitKeyHandler(exit, deps.now);
+  const errors = processErrors();
   let renderer: CliRenderer | null = null;
   let root: ReturnType<typeof createRoot> | null = null;
   try {
     renderer = await (deps.createRenderer ?? createCliRenderer)({
       exitOnCtrlC: false,
+      // ошибки — тостом и в stderr после выхода, а не консолью поверх экрана
+      openConsoleOnError: false,
       // рендерер разрушили не мы (сигнал из его `exitSignals`): выйти, а не висеть
       onDestroy: () => exit(0),
     });
@@ -306,7 +314,7 @@ export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promi
     root = createRoot(renderer);
     root.render(
       <CrashGuard onCrash={onCrash}>
-        <App {...launch.props} onExit={exit} />
+        <App {...launch.props} errors={errors.feed} onExit={exit} />
       </CrashGuard>,
     );
     return await exited;
@@ -325,9 +333,43 @@ export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promi
         await closedWithin(renderer.closed, CLOSE_WAIT_MS);
       }
     }
+    errors.dispose();
     // после `destroy`: терминал уже восстановлен, сообщение не затрёт полноэкранный режим
+    for (const text of errors.seen()) err(`luna: ${text}\n`);
     if (crash !== null) err(`luna: ${errorText(crash)}\n`);
   }
+}
+
+/**
+ * Перехват `uncaughtException` и `unhandledRejection` на время TUI: подписчик (приложение)
+ * получает текст каждой ошибки сразу, `seen()` — все различные тексты для stderr после выхода.
+ */
+function processErrors(): { feed: ErrorFeed; seen(): string[]; dispose(): void } {
+  const texts: string[] = [];
+  const listeners = new Set<(text: string) => void>();
+  const onError = (error: unknown): void => {
+    const text = errorText(error);
+    if (!texts.includes(text)) texts.push(text);
+    for (const fn of listeners) fn(text);
+  };
+  process.on("uncaughtException", onError);
+  process.on("unhandledRejection", onError);
+  return {
+    feed: {
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => {
+          listeners.delete(fn);
+        };
+      },
+    },
+    seen: () => [...texts],
+    dispose() {
+      listeners.clear();
+      process.off("uncaughtException", onError);
+      process.off("unhandledRejection", onError);
+    },
+  };
 }
 
 /** Ждать `closed` не дольше `ms`: зависший нативный слой не держит выход. */

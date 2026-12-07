@@ -11,8 +11,9 @@ import { basename, resolve, sep } from "node:path";
 import { type SessionRow, type SessionsStore, useSessions } from "@luna/react";
 import type { BorderCharacters, BoxRenderable, RGBA, ScrollBoxRenderable } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useRef, useState } from "react";
 import { STRIPE_CHARS } from "./blocks.tsx";
+import { usePanelProbe } from "./probe.ts";
 import { QuietScrollbox } from "./scroll.tsx";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
@@ -167,7 +168,10 @@ export interface SessionsSidebarProps {
  * Сайдбар сессий папки `workdir`. При монтировании перечитывает список (`store.refresh`);
  * дальше обновления — дело приложения (после хода, по опросу `/agents`).
  */
-export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
+export const SessionsSidebar = memo(function SessionsSidebar(
+  props: SessionsSidebarProps,
+): ReactNode {
+  usePanelProbe("sidebar");
   const { color } = useTheme();
   const view = useSessions(props.store);
   const scroll = useRef<ScrollBoxRenderable>(null);
@@ -217,10 +221,14 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
     }
   });
 
+  // к курсору прокручивается только при его движении или получении фокуса: эффект без
+  // зависимостей возвращал бы список к курсору после каждой перерисовки (refresh, опрос) и
+  // сбрасывал прокрутку колесом мыши
   const cursorKey = cursor.current.key;
+  const focused = props.focused;
   useEffect(() => {
-    if (cursorKey !== undefined) scroll.current?.scrollChildIntoView(rowId(cursorKey));
-  });
+    if (focused) scroll.current?.scrollChildIntoView(rowId(cursorKey));
+  }, [cursorKey, focused]);
 
   const at = (key: string): boolean => props.focused && cursorKey === key;
 
@@ -304,4 +312,4 @@ export function SessionsSidebar(props: SessionsSidebarProps): ReactNode {
       </QuietScrollbox>
     </box>
   );
-}
+});

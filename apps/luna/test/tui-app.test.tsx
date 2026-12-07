@@ -19,6 +19,7 @@ import { EXIT_HINT, LunaApp, type LunaAppProps, SWITCH_REFUSAL } from "../src/tu
 import { createChatController, LOADING_REFUSAL } from "../src/tui/chat-controller.tsx";
 import { readEffects } from "../src/tui/command-effects.ts";
 import { TreeSitterContext } from "../src/tui/messages.tsx";
+import { type PanelName, PanelRenderProbe } from "../src/tui/probe.ts";
 import { GLYPH_SECONDS } from "../src/tui/pulse.tsx";
 import { TOAST_MS, ToastStore } from "../src/tui/toasts.tsx";
 import { loadThemes } from "../src/ui/themes/index.ts";
@@ -95,6 +96,8 @@ async function start(
     width?: number;
     height?: number;
     beforeRender?: (server: Server) => void;
+    /** Пробник рендеров панелей (A1). */
+    probe?: (name: PanelName) => void;
   } = {},
 ): Promise<Started> {
   server = makeApp(env, opts.server ?? {});
@@ -121,9 +124,11 @@ async function start(
     ...opts.props,
   };
   setup = await testRender(
-    <TreeSitterContext.Provider value={mockTreeSitter}>
-      <LunaApp {...props} />
-    </TreeSitterContext.Provider>,
+    <PanelRenderProbe.Provider value={opts.probe ?? null}>
+      <TreeSitterContext.Provider value={mockTreeSitter}>
+        <LunaApp {...props} />
+      </TreeSitterContext.Provider>
+    </PanelRenderProbe.Provider>,
     { width: opts.width ?? 130, height: opts.height ?? 36, exitOnCtrlC: false },
   );
   await frameUntil(setup, (f) => f.includes("plan: off") || f.includes("plan: on"));
@@ -854,5 +859,84 @@ describe("правки ревью задачи 5", () => {
     expect(send).toHaveBeenCalledTimes(1);
     gate.resolve();
     await frameUntil(s, (f) => !f.includes("Luna думает"));
+  });
+});
+
+describe("финальное ревью фазы 5b", () => {
+  test("A1: 20 дельт стриминга не перерисовывают оболочку, сайдбар, баннер, статус и поле", async () => {
+    const counts = new Map<PanelName, number>();
+    const probe = (name: PanelName) => counts.set(name, (counts.get(name) ?? 0) + 1);
+    // шаги стриминга открывает тест: каждая дельта — отдельный кадр
+    const steps = Array.from({ length: 21 }, () => Promise.withResolvers<void>());
+    const streaming: Provider = {
+      name: "fake",
+      async *stream(request: ModelRequest) {
+        for (let i = 0; i < 20; i++) {
+          await steps[i]?.promise;
+          if (request.signal.aborted) return;
+          yield { type: "text_delta", text: `d${i} ` };
+        }
+        await steps[20]?.promise;
+        yield { type: "stop", reason: "end" };
+      },
+    };
+    const { setup: s } = await start({
+      server: { wrap: () => streaming },
+      // опрос `/agents` перечитывает список сессий — в этом тесте он не нужен
+      props: { pollMs: 3_600_000 },
+      probe,
+    });
+    try {
+      await streamDeltas(s, steps, counts);
+    } finally {
+      // ход доходит до конца и при падении проверки: сервер не ждёт его вечно
+      for (const step of steps) step.resolve();
+    }
+    await frameUntil(s, (f) => !f.includes("Luna думает") && f.includes("d19"));
+  });
+
+  /** Отправить ход и провести 20 дельт по шагам; панели не перерисовываются. */
+  async function streamDeltas(
+    s: Setup,
+    steps: ReadonlyArray<PromiseWithResolvers<void>>,
+    counts: Map<PanelName, number>,
+  ): Promise<void> {
+    await type(s, "поток");
+    await enter(s);
+    steps[0]?.resolve();
+    await frameUntil(s, (f) => f.includes("d0"));
+    // ход начался: дать улечься обновлениям начала хода (busy, список сессий)
+    await act(async () => {
+      await Bun.sleep(300);
+    });
+    await draw(s);
+    const before = new Map(counts);
+    for (const name of ["shell", "sidebar", "banner", "status", "input", "footer"] as const) {
+      expect(before.get(name) ?? 0).toBeGreaterThan(0);
+    }
+    for (let i = 1; i < 20; i++) {
+      steps[i]?.resolve();
+      await frameUntil(s, (f) => f.includes(`d${i}`));
+    }
+    expect(s.captureCharFrame()).toContain("d19");
+    expect(counts).toEqual(before);
+  }
+
+  test("A5: сайдбар спрятался автоматически — фокус вернулся в поле ввода", async () => {
+    const { setup: s } = await start({ width: 100, height: 30 });
+    await press(s, () => s.mockInput.pressTab());
+    await type(s, "zz");
+    expect(s.captureCharFrame()).not.toContain("zz");
+    await act(async () => {
+      s.resize(79, 30);
+    });
+    await frameUntil(s, (f) => !f.includes("+ новая сессия"));
+    await act(async () => {
+      s.resize(100, 30);
+    });
+    await frameUntil(s, (f) => f.includes("+ новая сессия"));
+    // фокус не «ожил» в сайдбаре: ввод идёт в поле
+    await type(s, "ok");
+    await frameUntil(s, (f) => f.includes("│  ok"));
   });
 });

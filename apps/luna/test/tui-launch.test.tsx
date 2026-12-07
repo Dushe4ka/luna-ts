@@ -5,9 +5,9 @@
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import type { CliRenderer } from "@opentui/core";
+import type { CliRenderer, CliRendererConfig } from "@opentui/core";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 import { SIGNAL_EXIT } from "../src/signals.ts";
 import type { LunaAppProps } from "../src/tui/app.tsx";
 import { type LaunchDeps, launchTui, type TuiLaunch } from "../src/tui/run.tsx";
@@ -26,11 +26,18 @@ afterEach(() => {
  * Фабрика тестового рендерера с наблюдаемым `destroy`: рендерер создаётся с настройками,
  * которые передал `launchTui` (`exitOnCtrlC: false`, `onDestroy`).
  */
-function renderer(): { deps: LaunchDeps; destroyed: () => number } {
+function renderer(): {
+  deps: LaunchDeps;
+  destroyed: () => number;
+  configs: CliRendererConfig[];
+} {
   let calls = 0;
+  const configs: CliRendererConfig[] = [];
   return {
+    configs,
     deps: {
       createRenderer: async (config) => {
+        configs.push(config);
         setup = await createTestRenderer({ ...config, width: 40, height: 10 });
         const made = setup.renderer;
         const destroy = made.destroy.bind(made);
@@ -149,5 +156,48 @@ describe("launchTui: очистка (A2)", () => {
     ).rejects.toThrow("клавиатура недоступна");
     expect(destroy.calls).toBe(1);
     expect(counts()).toEqual(before);
+  });
+});
+
+/** Тосты ошибок, которые получил корень через `errors` (как `LunaApp`). */
+const toasted: string[] = [];
+
+function ErrorSink(props: LunaAppProps): ReactNode {
+  const { errors } = props;
+  useEffect(() => errors?.subscribe((text) => toasted.push(text)), [errors]);
+  return null;
+}
+
+describe("launchTui: необработанные ошибки (A3)", () => {
+  test("консоль OpenTUI не открывается; ошибка — тост во время работы и stderr после destroy", async () => {
+    toasted.length = 0;
+    const { deps, destroyed, configs } = renderer();
+    const order: string[] = [];
+    // рендерер сам пишет ошибку в (перехваченную) консоль — в тесте её глушим
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    const before = process.listenerCount("unhandledRejection");
+    try {
+      const run = launchTui(LAUNCH, {
+        ...deps,
+        App: ErrorSink,
+        err: (text) => order.push(`err:${text}:${destroyed()}`),
+      });
+      await settle();
+      expect(configs[0]?.openConsoleOnError).toBe(false);
+      process.emit("unhandledRejection", new Error("промис упал"), Promise.resolve());
+      process.emit("uncaughtException", new Error("исключение"));
+      process.emit("uncaughtException", new Error("исключение"));
+      await settle();
+      expect(toasted).toEqual(["промис упал", "исключение", "исключение"]);
+      // консоль поверх экрана не показана
+      expect(setup?.renderer.console.visible ?? false).toBe(false);
+      setup?.mockInput.pressKey("q", { ctrl: true });
+      expect(await run).toBe(0);
+      // в stderr — после destroy, без повторов
+      expect(order).toEqual(["err:luna: промис упал\n:1", "err:luna: исключение\n:1"]);
+      expect(process.listenerCount("unhandledRejection")).toBe(before);
+    } finally {
+      quiet.mockRestore();
+    }
   });
 });

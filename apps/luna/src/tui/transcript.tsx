@@ -11,7 +11,7 @@
  */
 
 import { assertNever } from "@luna/protocol";
-import type { Item, SessionView } from "@luna/react";
+import { type Item, type SessionStore, type SessionView, useLunaSession } from "@luna/react";
 import type { ScrollBoxRenderable } from "@opentui/core";
 import { createContext, memo, type ReactNode, useContext, useEffect, useRef } from "react";
 import { VERSION } from "../version.ts";
@@ -70,6 +70,15 @@ const ItemView = memo(function ItemView(props: { item: Item; first: boolean }): 
       return assertNever(item, "transcript item");
   }
 });
+
+/**
+ * Лента сессии, подписанная на снимок хранилища: только она перерисовывается на каждую дельту
+ * стриминга, а не всё приложение.
+ */
+export function SessionTranscript(props: { store: SessionStore; banner?: boolean }): ReactNode {
+  const view = useLunaSession(props.store);
+  return <Transcript view={view} banner={props.banner ?? false} />;
+}
 
 /** Лента сессии. `banner` — луна и вордмарк первым элементом (один раз на открытую сессию). */
 export function Transcript(props: { view: SessionView; banner?: boolean }): ReactNode {

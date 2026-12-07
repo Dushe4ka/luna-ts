@@ -12,8 +12,12 @@
  *   останавливается.
  * - Конец запуска открытой сессии — перечитать её историю, но только когда панель простаивает.
  * - Открытая сессия ждёт подтверждения или у неё живая задача — наблюдать за ней вне хода (R6).
+ * - Ошибка опроса — один тост уровня error на серию ошибок подряд ({@link POLL_FAILED}); следующий
+ *   удачный опрос серию заканчивает. В `console.error` ошибки не пишутся: OpenTUI перехватывает
+ *   консоль, и строка там никому не видна.
  */
 import { ServerError } from "@luna/client";
+import { readable } from "@luna/react";
 import type { ToastLevel } from "./toasts.tsx";
 
 /** Что опросу нужно от приложения. */
@@ -47,6 +51,16 @@ const VERBS: Readonly<Record<string, string>> = {
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
+/** Начало тоста об ошибке опроса `/agents`. */
+export const POLL_FAILED = "Не удалось опросить фоновую работу";
+
+/** Текст ошибки опроса: `ServerError` — по-русски, как в остальном TUI. */
+function pollErrorText(err: unknown): string {
+  if (err instanceof ServerError) return readable(err);
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
 /** Строки массива `key` ответа `/agents` (кривые записи пропускаются). */
 function rows(data: Record<string, unknown>, key: string): Record<string, unknown>[] {
   const value = data[key];
@@ -71,6 +85,8 @@ export class AgentsPoller {
   private armed = true;
   /** Идёт опрос: тик не начинает второй. */
   private polling = false;
+  /** Идёт серия неудачных опросов: о ней уже сказано тостом. */
+  private failing = false;
 
   constructor(host: AgentsPollHost) {
     this.host = host;
@@ -108,10 +124,14 @@ export class AgentsPoller {
     try {
       agents = await this.host.agents();
     } catch (err) {
-      // сервер недоступен — попробуем на следующем тике (Python глотает ServerError)
-      if (!(err instanceof ServerError)) console.error("luna: опрос /agents:", err);
+      // попробуем на следующем тике; тост — один на серию ошибок подряд
+      if (!this.failing) {
+        this.failing = true;
+        this.host.toast(`${POLL_FAILED}: ${pollErrorText(err)}`, "error");
+      }
       return;
     }
+    this.failing = false;
     const open = this.host.openSessionId();
     let changed = false;
     let reload = this.historyStale;

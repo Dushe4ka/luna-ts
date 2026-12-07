@@ -19,6 +19,7 @@ import type { CommandInfo } from "@luna/protocol";
 import { filterCommands } from "@luna/react";
 import type { KeyEvent, PasteEvent, TextareaOptions, TextareaRenderable } from "@opentui/core";
 import {
+  memo,
   type ReactNode,
   type Ref,
   useCallback,
@@ -27,6 +28,7 @@ import {
   useState,
 } from "react";
 import { StripeBlock } from "./blocks.tsx";
+import { usePanelProbe } from "./probe.ts";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
 
@@ -171,7 +173,8 @@ interface Dropdown {
  * команда по Enter сразу отправляется), Esc — закрыть список. Esc без списка во время хода —
  * `onCancel`.
  */
-export function ChatInput(props: ChatInputProps): ReactNode {
+export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNode {
+  usePanelProbe("input");
   const { color } = useTheme();
   const area = useRef<TextareaRenderable>(null);
   const dropdown = useRef<Dropdown>({ value: "", matches: [], open: false, index: 0, top: 0 });
@@ -366,4 +369,4 @@ export function ChatInput(props: ChatInputProps): ReactNode {
       </box>
     </box>
   );
-}
+});

@@ -7,8 +7,9 @@
  * край, `ASPECT` компенсирует вытянутые ячейки терминала. Свет — сверху слева: цвет идёт от
  * `strong` к `border`; ANSI-цвета не смешиваются — освещённая и теневая половины.
  */
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { hexToRgb, lerpRgb, rgbToHex } from "../ui/colors.ts";
+import { usePanelProbe } from "./probe.ts";
 import { toRgba, useTheme } from "./theme.ts";
 
 const ROWS = 13;
@@ -156,7 +157,8 @@ function CellLine(props: { cells: readonly BannerCell[] }): ReactNode {
  * Луна, вордмарк, версия и слоган; каждая строка по центру (как `Align.center` в Python).
  * Отступы `padding: 1 0 2 0` — из `luna.tcss` (`LunaBanner`).
  */
-export function LunaBanner(props: { version: string }): ReactNode {
+export const LunaBanner = memo(function LunaBanner(props: { version: string }): ReactNode {
+  usePanelProbe("banner");
   const theme = useTheme();
   const t = theme.spec.tokens;
   const moon = moonCells(t.strong, t.border);
@@ -177,4 +179,4 @@ export function LunaBanner(props: { version: string }): ReactNode {
       <text fg={theme.color.accent}>{`${TAGLINE}${PAD}`}</text>
     </box>
   );
-}
+});

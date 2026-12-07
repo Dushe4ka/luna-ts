@@ -14,7 +14,13 @@
  * Узкий терминал (Review Focus 1, решение пользователя B4): уже {@link SIDEBAR_AUTO_WIDTH}
  * колонок сайдбар по умолчанию скрыт, чтобы чату оставалось не меньше 50 колонок; Ctrl+B
  * показывает и прячет его вручную при любой ширине, где колонке чата хватает
- * {@link CHAT_MIN_WIDTH}. В Python сайдбар сам не прятался.
+ * {@link CHAT_MIN_WIDTH}. В Python сайдбар сам не прятался. Автоскрытый сайдбар отдаёт фокус полю
+ * ввода: когда он появится снова, фокус в нём не «оживает».
+ *
+ * Перерисовки (стриминг): снимок ленты читает только {@link SessionTranscript}; оболочка
+ * подписана на часть снимка (`busy`, подтверждения, стоимость) через `useSessionSelector`, а
+ * сайдбар, баннер, поле ввода, строка статуса и подсказка клавиш — под `memo` со стабильными
+ * обработчиками. Дельта текста перерисовывает только ленту.
  */
 import type { LunaClient } from "@luna/client";
 import { ServerError } from "@luna/client";
@@ -22,13 +28,23 @@ import {
   readable,
   SessionStore,
   SessionsStore,
+  type SessionView,
   useCommands,
-  useLunaSession,
+  useSessionSelector,
   useSessions,
 } from "@luna/react";
 import { TextAttributes } from "@opentui/core";
 import { useKeyboard, useTerminalDimensions } from "@opentui/react";
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { Env } from "../commands/base.ts";
 import { resolveTheme, type ThemeSpec } from "../ui/themes/index.ts";
 import { AgentsPoller } from "./agents-poll.ts";
@@ -42,12 +58,13 @@ import { ChatInput, type ChatInputHandle } from "./input.tsx";
 import { ApprovalModal } from "./modals/approval.tsx";
 import { ModalLayer } from "./modals/layer.tsx";
 import { motionEnabled } from "./motion.ts";
+import { usePanelProbe } from "./probe.ts";
 import { PulseProvider } from "./pulse.tsx";
 import { SessionsSidebar, SIDEBAR_WIDTH } from "./sidebar.tsx";
 import { StatusBar } from "./status-bar.tsx";
 import { buildTuiTheme, SyntaxStyleProvider, ThemeContext, useTheme } from "./theme.ts";
 import { ToastStore, Toasts } from "./toasts.tsx";
-import { Transcript } from "./transcript.tsx";
+import { SessionTranscript } from "./transcript.tsx";
 
 /** Минимальная ширина колонки чата: уже рядом с сайдбаром не бывает даже по Ctrl+B. */
 export const CHAT_MIN_WIDTH = 30;
@@ -84,6 +101,34 @@ export interface LunaAppProps {
   pollMs?: number;
   /** Монотонные часы, мс (окно двойного Ctrl+C); тесты подставляют свои. */
   now?: () => number;
+  /**
+   * Необработанные ошибки процесса (`uncaughtException`/`unhandledRejection`), которые ловит
+   * запуск: пока TUI на экране, каждая — тост уровня error.
+   */
+  errors?: ErrorFeed;
+}
+
+/** Источник текстов ошибок для тостов; `subscribe` возвращает отписку. */
+export interface ErrorFeed {
+  subscribe(fn: (text: string) => void): () => void;
+}
+
+/** Часть снимка сессии, которая нужна оболочке (не меняется от дельт текста). */
+function shellSlice(view: SessionView) {
+  return { busy: view.busy, approvals: view.approvals, cost: view.cost };
+}
+
+/**
+ * Равенство частей снимка: каждый снимок копирует массив подтверждений, поэтому он
+ * сравнивается поэлементно (сами запросы — те же объекты, пока не изменились).
+ */
+function sameShellSlice(a: ReturnType<typeof shellSlice>, b: ReturnType<typeof shellSlice>) {
+  return (
+    a.busy === b.busy &&
+    Object.is(a.cost, b.cost) &&
+    a.approvals.length === b.approvals.length &&
+    a.approvals.every((req, i) => req === b.approvals[i])
+  );
 }
 
 /** Приложение TUI; тема и анимация — свои провайдеры контекста внутри. */
@@ -105,7 +150,8 @@ export function LunaApp(props: LunaAppProps): ReactNode {
 }
 
 /** Подсказка клавиш внизу (Textual `Footer` по `BINDINGS` Python). */
-function Footer(): ReactNode {
+const Footer = memo(function Footer(): ReactNode {
+  usePanelProbe("footer");
   const { color } = useTheme();
   const keys: ReadonlyArray<readonly [string, string]> = [
     ["^b", "Панель"],
@@ -130,9 +176,10 @@ function Footer(): ReactNode {
       </text>
     </box>
   );
-}
+});
 
 function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): ReactNode {
+  usePanelProbe("shell");
   const { client, workdir } = props;
   const { color } = useTheme();
   const { width } = useTerminalDimensions();
@@ -148,7 +195,9 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
     () => new SessionStore({ client, sessionId, workdir }),
     [client, sessionId, workdir],
   );
-  const view = useLunaSession(store);
+  // не весь снимок: дельта текста не должна перерисовывать оболочку (ленту читает
+  // `SessionTranscript`)
+  const view = useSessionSelector(store, shellSlice, sameShellSlice);
   const sessions = useMemo(() => new SessionsStore({ client, workdir }), [client, workdir]);
   useEffect(() => () => sessions.dispose(), [sessions]);
   const sessionsView = useSessions(sessions);
@@ -229,6 +278,13 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
     return () => store.dispose();
   }, [store, chat]);
 
+  // необработанные ошибки процесса — тостами (запуск ставит `openConsoleOnError: false`)
+  const errors = props.errors;
+  useEffect(
+    () => errors?.subscribe((text) => toasts.push(text, { level: "error" })),
+    [errors, toasts],
+  );
+
   // предупреждения тем — тостами после монтирования (R3)
   const warnings = props.themeWarnings;
   useEffect(() => {
@@ -286,6 +342,18 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   const sidebarFocused = focus === "sidebar" && showSidebar;
   const latestKeys = useRef({ showSidebar, sidebarFocused });
   latestKeys.current = { showSidebar, sidebarFocused };
+
+  // сайдбар спрятался (узкий терминал, Ctrl+B) — фокус в поле ввода
+  useEffect(() => {
+    if (!showSidebar) setFocus("input");
+  }, [showSidebar]);
+
+  // стабильные обработчики для панелей под `memo`: свежие действия берутся из ref
+  const onSelectSession = useCallback((id: string) => actions.current.openSession(id), []);
+  const onNewSession = useCallback(() => void actions.current.newSession(), []);
+  const onSubmit = useCallback((text: string) => chat.submit(text), [chat]);
+  const onCancel = useCallback(() => void chat.cancel(), [chat]);
+  const onRefused = useCallback((text: string) => toasts.push(text, { level: "warn" }), [toasts]);
 
   useKeyboard((key) => {
     const { showSidebar: shown, sidebarFocused: inSidebar } = latestKeys.current;
@@ -370,8 +438,8 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
             workdir={workdir}
             currentId={sessionId}
             focused={sidebarFocused && modals.length === 0 && approval === undefined}
-            onSelect={(id) => openSession(id)}
-            onNew={() => void newSession()}
+            onSelect={onSelectSession}
+            onNew={onNewSession}
           />
         ) : null}
         <box
@@ -381,16 +449,16 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
           minWidth={CHAT_MIN_WIDTH}
           backgroundColor={color.bg}
         >
-          <Transcript key={sessionId} view={view} banner={banner} />
+          <SessionTranscript key={sessionId} store={store} banner={banner} />
           <ChatInput
             workdir={workdir}
             commands={commands}
             busy={busy}
             focused={!sidebarFocused}
             planMode={status.plan}
-            onSubmit={(text) => chat.submit(text)}
-            onCancel={() => void chat.cancel()}
-            onRefused={(text) => toasts.push(text, { level: "warn" })}
+            onSubmit={onSubmit}
+            onCancel={onCancel}
+            onRefused={onRefused}
             handleRef={input}
           />
           <StatusBar

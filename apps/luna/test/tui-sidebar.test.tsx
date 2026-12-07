@@ -471,3 +471,40 @@ describe("SessionsSidebar: полировка", () => {
     });
   }
 });
+
+describe("SessionsSidebar: финальное ревью (A2)", () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({
+    id: `s${i}`,
+    title: `сессия ${i}`,
+    group: "today",
+    relative_time: "1м",
+    running: false,
+  }));
+
+  test("A2: прокрутка колесом не возвращается к курсору после refresh", async () => {
+    await withSidebar(
+      { focused: true, rows: many, height: 12 },
+      async (setup, _c, _h, flush, store) => {
+        expect(sidebarRows(setup).join("\n")).toContain("+ новая сессия");
+        for (let i = 0; i < 10; i++) {
+          await act(async () => {
+            await setup.mockMouse.scroll(5, 6, "down");
+          });
+        }
+        await flush();
+        const scrolled = sidebarRows(setup).join("\n");
+        expect(scrolled).not.toContain("+ новая сессия");
+        // перечитанный список (опрос, конец хода) перерисовывает сайдбар — прокрутка остаётся
+        await act(async () => {
+          await store.refresh();
+        });
+        await flush();
+        await flush();
+        expect(sidebarRows(setup).join("\n")).not.toContain("+ новая сессия");
+        // движение курсора по-прежнему прокручивает к нему
+        await keys(setup, () => setup.mockInput.pressArrow("down"));
+        expect(sidebarRows(setup).join("\n")).toContain("сессия 0 ");
+      },
+    );
+  });
+});

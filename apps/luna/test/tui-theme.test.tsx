@@ -246,6 +246,24 @@ describe("useSyntaxStyle", () => {
   });
 });
 
+interface GlyphsHandle {
+  set(n: number): void;
+}
+
+/** `n` глифов пульса; число меняет тест через `handle.set`. */
+function Glyphs(props: { handle: GlyphsHandle }): ReactNode {
+  const [n, setN] = useState(0);
+  props.handle.set = setN;
+  return (
+    <box flexDirection="column">
+      {Array.from({ length: n }, (_, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: глифы одинаковы
+        <PulseGlyph key={i} label={`глиф ${i}`} />
+      ))}
+    </box>
+  );
+}
+
 /** Ручной планировщик тиков пульса: тест сам «двигает» время. */
 function manualClock() {
   const clock = {
@@ -320,6 +338,59 @@ describe("PulseGlyph", () => {
       expect(next.fg.equals(toRgba(breath(GLYPH_SECONDS, 3.2, primary, accent), "fg"))).toBe(true);
       // один таймер на все глифы
       expect(clock.scheduled).toBe(1);
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("A7: таймер идёт, только пока смонтирован хотя бы один глиф", async () => {
+    const clock = manualClock();
+    const show: GlyphsHandle = { set: () => {} };
+    const setup = await renderThemed(
+      buildTuiTheme(themeById("moonlight")),
+      <PulseProvider enabled now={() => clock.now} schedule={clock.schedule}>
+        <Glyphs handle={show} />
+      </PulseProvider>,
+    );
+    try {
+      await setup.renderOnce();
+      // без глифов таймера нет
+      expect(clock.scheduled).toBe(0);
+      expect(clock.tick).toBeNull();
+      act(() => show.set(2));
+      await setup.renderOnce();
+      expect(clock.scheduled).toBe(1);
+      expect(clock.tick).not.toBeNull();
+      // один глиф из двух ушёл — таймер тот же
+      act(() => show.set(1));
+      await setup.renderOnce();
+      expect(clock.scheduled).toBe(1);
+      expect(clock.tick).not.toBeNull();
+      // последний ушёл — таймер снят; новый глиф заводит его снова
+      act(() => show.set(0));
+      await setup.renderOnce();
+      expect(clock.tick).toBeNull();
+      act(() => show.set(1));
+      await setup.renderOnce();
+      expect(clock.scheduled).toBe(2);
+      expect(clock.tick).not.toBeNull();
+    } finally {
+      act(() => setup.renderer.destroy());
+    }
+  });
+
+  test("A7: без анимации глифы таймер не заводят", async () => {
+    const clock = manualClock();
+    const setup = await renderThemed(
+      buildTuiTheme(themeById("moonlight")),
+      <PulseProvider enabled={false} now={() => clock.now} schedule={clock.schedule}>
+        <PulseGlyph label="думает" />
+        <PulseGlyph label="read_file" />
+      </PulseProvider>,
+    );
+    try {
+      await setup.renderOnce();
+      expect(clock.scheduled).toBe(0);
     } finally {
       act(() => setup.renderer.destroy());
     }

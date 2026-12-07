@@ -5,7 +5,8 @@
  */
 import { pyFixed } from "@luna/core";
 import type { BoxRenderable } from "@opentui/core";
-import { type ReactNode, useState } from "react";
+import { memo, type ReactNode, useState } from "react";
+import { usePanelProbe } from "./probe.ts";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
 
@@ -112,7 +113,8 @@ export function fitStatusLine(s: StatusLineState, columns: number): string {
  * Строка статуса в одну строку. Ширина берётся из раскладки (`onSizeChange`), текст
  * подгоняется под неё {@link fitStatusLine}; до замера — полный текст.
  */
-export function StatusBar(props: StatusLineState): ReactNode {
+export const StatusBar = memo(function StatusBar(props: StatusLineState): ReactNode {
+  usePanelProbe("status");
   const { color } = useTheme();
   const [columns, setColumns] = useState<number | null>(null);
   return (
@@ -134,4 +136,4 @@ export function StatusBar(props: StatusLineState): ReactNode {
       </text>
     </box>
   );
-}
+});

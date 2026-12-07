@@ -3,9 +3,9 @@
  * фоновых запусков и задач, перечитывание истории открытой сессии только у простаивающей
  * панели, «больше не отслеживается», наблюдение вне хода (R6) и условия тика.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { ServerError } from "@luna/client";
-import { AgentsPoller, type AgentsPollHost } from "../src/tui/agents-poll.ts";
+import { AgentsPoller, type AgentsPollHost, POLL_FAILED } from "../src/tui/agents-poll.ts";
 
 const run = (status: string, sessionId = "s1", origin = "background") => ({
   session_id: sessionId,
@@ -202,10 +202,29 @@ describe("AgentsPoller (PY test_tui_background.py)", () => {
     expect(calls.agents).toBe(3);
   });
 
-  test("ServerError опроса глотается, тостов нет", async () => {
+  test("ошибки опроса: один тост error на серию подряд, удачный опрос серию заканчивает", async () => {
     const { calls, state, poller } = host();
-    state.fail = new ServerError("cannot reach the Luna server: x");
-    await poller.poll();
-    expect(calls.toasts).toEqual([]);
+    const quiet = spyOn(console, "error");
+    try {
+      state.fail = new ServerError("cannot reach the Luna server: x");
+      await poller.poll();
+      await poller.poll();
+      await poller.poll();
+      expect(calls.toasts).toEqual([[`${POLL_FAILED}: Нет связи с сервером Luna: x`, "error"]]);
+      // удачный опрос — серия кончилась; новая ошибка — снова тост
+      state.fail = null;
+      await poller.poll();
+      state.fail = new Error("сломалось");
+      await poller.poll();
+      await poller.poll();
+      expect(calls.toasts).toEqual([
+        [`${POLL_FAILED}: Нет связи с сервером Luna: x`, "error"],
+        [`${POLL_FAILED}: сломалось`, "error"],
+      ]);
+      // в перехваченную OpenTUI консоль ничего не пишется
+      expect(quiet).not.toHaveBeenCalled();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 });

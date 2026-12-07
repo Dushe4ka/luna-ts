@@ -4,10 +4,20 @@
  * `PulseProvider` держит один таймер на всё приложение (период `GLYPH_SECONDS`, как общий
  * `set_interval` в Python `LunaApp`) и раздаёт текущее время; каждый `PulseGlyph` считает свой
  * кадр от момента монтирования: мерцающий глиф и «дыхание» цвета `primary → accent`.
- * При выключенной анимации таймера нет, глиф статичный (`⏺`, цвет `primary`).
+ * Таймер идёт, только пока смонтирован хотя бы один глиф (счётчик монтирований): без хода
+ * приложение не просыпается раз в `GLYPH_SECONDS`. При выключенной анимации таймера нет вовсе,
+ * глиф статичный (`⏺`, цвет `primary`).
  */
 import { TextAttributes } from "@opentui/core";
-import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { breath } from "./motion.ts";
 import { toRgba, useTheme } from "./theme.ts";
 
@@ -37,9 +47,16 @@ interface PulseState {
   now: number;
   /** Источник времени (для отсчёта момента монтирования глифа). */
   clock: () => number;
+  /** Глиф смонтирован; возвращает отписку (таймер идёт, пока глифов больше нуля). */
+  mount: () => () => void;
 }
 
-const PulseContext = createContext<PulseState>({ enabled: false, now: 0, clock: monotonic });
+const PulseContext = createContext<PulseState>({
+  enabled: false,
+  now: 0,
+  clock: monotonic,
+  mount: () => () => {},
+});
 
 /**
  * Общий таймер пульса. `now` и `schedule` подменяются в тестах (время и тики без реального
@@ -61,12 +78,28 @@ export function PulseProvider(props: {
   const scheduleRef = useRef(schedule);
   scheduleRef.current = schedule;
   const [now, setNow] = useState(clock);
+  // число смонтированных глифов; таймер нужен, только пока оно больше нуля
+  const mounted = useRef(0);
+  const [active, setActive] = useState(false);
+  const mount = useCallback(() => {
+    mounted.current += 1;
+    setActive(true);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      mounted.current -= 1;
+      if (mounted.current === 0) setActive(false);
+    };
+  }, []);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !active) return;
     setNow(clockRef.current());
     return scheduleRef.current(() => setNow(clockRef.current()));
-  }, [enabled]);
-  return <PulseContext.Provider value={{ enabled, now, clock }}>{children}</PulseContext.Provider>;
+  }, [enabled, active]);
+  return (
+    <PulseContext.Provider value={{ enabled, now, clock, mount }}>{children}</PulseContext.Provider>
+  );
 }
 
 /**
@@ -74,9 +107,11 @@ export function PulseProvider(props: {
  * статичный глиф при выключенной анимации.
  */
 export function PulseGlyph(props: { label: string; glyph?: string }): ReactNode {
-  const { enabled, now, clock } = useContext(PulseContext);
+  const { enabled, now, clock, mount } = useContext(PulseContext);
   const theme = useTheme();
   const mountedAt = useRef<number | null>(null);
+  // таймер провайдера нужен, только пока глиф на экране (и только с анимацией)
+  useEffect(() => (enabled ? mount() : undefined), [enabled, mount]);
   if (mountedAt.current === null) mountedAt.current = clock();
   if (!enabled) {
     return (
