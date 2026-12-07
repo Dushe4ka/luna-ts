@@ -15,7 +15,13 @@ declare global {
   }
 }
 
-function fakeModelServer(opts: { tools: boolean; models: unknown[]; chatStatus?: number }) {
+function fakeModelServer(opts: {
+  tools: boolean;
+  models: unknown[];
+  chatStatus?: number;
+  /** Готовый ответ chat целиком (вместо tools). */
+  chat?: unknown;
+}) {
   const seen: string[] = [];
   const bodies: unknown[] = [];
   const server = Bun.serve({
@@ -28,6 +34,7 @@ function fakeModelServer(opts: { tools: boolean; models: unknown[]; chatStatus?:
       if (url.pathname.endsWith("/models")) return Response.json({ data: opts.models });
       if (url.pathname.endsWith("/chat/completions")) {
         bodies.push(await req.json());
+        if (opts.chat !== undefined) return Response.json(opts.chat);
         if (opts.chatStatus) return new Response("boom", { status: opts.chatStatus });
         const message = opts.tools
           ? {
@@ -239,7 +246,154 @@ describe("POST /providers/check", () => {
   });
 });
 
+describe("вердикт по инструментам", () => {
+  const verdict = async (chat: unknown) => {
+    fake = fakeModelServer({ tools: true, models: [{ id: "m" }], chat });
+    const body = await (await check({ base_url: fake.url })).json();
+    fake.stop();
+    fake = null;
+    return body.tools;
+  };
+  const reply = (message: unknown, finish = "stop") => ({
+    choices: [{ index: 0, message, finish_reason: finish }],
+  });
+  const call = (name: string) => ({
+    id: "c",
+    type: "function",
+    function: { name, arguments: "{}" },
+  });
+
+  test("вызов с любым именем — yes", async () => {
+    expect(
+      await verdict(reply({ role: "assistant", content: null, tool_calls: [call("other")] })),
+    ).toBe("yes");
+  });
+  test("устаревший function_call — yes", async () => {
+    expect(
+      await verdict(
+        reply({
+          role: "assistant",
+          content: null,
+          function_call: { name: "ping", arguments: "{}" },
+        }),
+      ),
+    ).toBe("yes");
+  });
+  test("текст вместе с вызовом — yes", async () => {
+    expect(
+      await verdict(reply({ role: "assistant", content: "ok", tool_calls: [call("ping")] })),
+    ).toBe("yes");
+  });
+  test("текст без вызовов — no", async () => {
+    expect(await verdict(reply({ role: "assistant", content: "pong" }))).toBe("no");
+    expect(await verdict(reply({ role: "assistant", content: "pong", tool_calls: [] }))).toBe("no");
+  });
+  test("пустой ответ без вызовов — unknown", async () => {
+    expect(await verdict(reply({ role: "assistant", content: "" }))).toBe("unknown");
+    expect(await verdict(reply({ role: "assistant", content: null }))).toBe("unknown");
+  });
+  test("обрыв по длине без вызовов — unknown, даже с текстом", async () => {
+    expect(await verdict(reply({ role: "assistant", content: "po" }, "length"))).toBe("unknown");
+  });
+  test("мусор вместо ответа — unknown", async () => {
+    expect(await verdict({ nothing: 1 })).toBe("unknown");
+  });
+});
+
+describe("NO_PROXY и учётные данные в адресе", () => {
+  let saved: [string | undefined, string | undefined];
+  beforeEach(() => {
+    saved = [process.env.NO_PROXY, process.env.no_proxy];
+    delete process.env.NO_PROXY;
+    delete process.env.no_proxy;
+  });
+  afterEach(() => {
+    for (const [name, v] of [
+      ["NO_PROXY", saved[0]],
+      ["no_proxy", saved[1]],
+    ] as const) {
+      if (v === undefined) delete process.env[name];
+      else process.env[name] = v;
+    }
+  });
+
+  test("проверка локального адреса добавляет ровно его хост", async () => {
+    fake = fakeModelServer({ tools: true, models: [{ id: "m" }] });
+    await check({ base_url: fake.url });
+    expect(process.env.NO_PROXY).toBe("127.0.0.1");
+    expect(process.env.no_proxy).toBe("127.0.0.1");
+  });
+
+  test("проверка облачного адреса NO_PROXY не меняет", async () => {
+    const calls: string[] = [];
+    const server = serve(
+      makeApp(env, {
+        providerFetch: async (url) => {
+          calls.push(url);
+          return new Response("{}", { status: 500 });
+        },
+      }),
+    );
+    try {
+      await check({ base_url: "https://api.example.com/v1" }, server);
+      expect(calls).toHaveLength(1);
+      expect(process.env.NO_PROXY).toBeUndefined();
+      expect(process.env.no_proxy).toBeUndefined();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("запросы идут без user:pass@ в адресе", async () => {
+    const urls: string[] = [];
+    const server = serve(
+      makeApp(env, {
+        providerFetch: async (url) => {
+          urls.push(url);
+          return new Response("{}", { status: 500 });
+        },
+      }),
+    );
+    try {
+      const body = await (
+        await check({ base_url: "https://bob:hunter2@api.example.com/v1" }, server)
+      ).json();
+      expect(urls).toEqual(["https://api.example.com/v1/models"]);
+      expect(JSON.stringify(body)).not.toContain("hunter2");
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("старт сервера: локальный свой сервер — в NO_PROXY, облачный — нет", () => {
+    writeConfig(
+      '[provider.custom.lan]\nbase_url = "http://10.1.2.3:8000/v1"\n[provider.custom.cloud]\nbase_url = "https://models.example.com/v1"\n',
+    );
+    makeApp(env);
+    expect(process.env.NO_PROXY).toBe("10.1.2.3");
+    expect(process.env.no_proxy).toBe("10.1.2.3");
+  });
+
+  test("PATCH /settings: сохранение локального сервера добавляет хост, облачного — нет", async () => {
+    await s.fetch("/settings", {
+      method: "PATCH",
+      json: { custom: { name: "lan", base_url: "http://192.168.0.5:1/v1" } },
+    });
+    expect(process.env.NO_PROXY).toBe("192.168.0.5");
+    await s.fetch("/settings", {
+      method: "PATCH",
+      json: { custom: { name: "web", base_url: "https://x.example.com/v1" } },
+    });
+    expect(process.env.NO_PROXY).toBe("192.168.0.5");
+  });
+});
+
 describe("scrub", () => {
+  test("маскирует и ключ в URL-кодировке", () => {
+    const key = "a b/c";
+    expect(scrub(`GET /?k=${encodeURIComponent(key)} raw ${key}`, key)).toBe("GET /?k=*** raw ***");
+  });
+
   test("убирает ключ и userinfo из адресов", () => {
     const out = scrub("fail http://user:pass@host:1/v1 with k-1", "k-1");
     expect(out).toBe("fail http://host:1/v1 with ***");

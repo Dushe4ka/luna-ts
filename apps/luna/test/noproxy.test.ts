@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runArgv, toAbsPath } from "@luna/core";
-import { bypassProxyForLocal } from "../src/noproxy.ts";
+import { bypassProxyFor, bypassProxyForLocal } from "../src/noproxy.ts";
 
 test("local hosts are appended to both variables, existing entries kept", () => {
   const env: Record<string, string | undefined> = {
@@ -45,7 +45,7 @@ test("with HTTP_PROXY set, fetch to 127.0.0.1 and localhost goes direct", async 
     const module = JSON.stringify(join(import.meta.dir, "..", "src", "noproxy.ts"));
     writeFileSync(
       script,
-      `import { bypassProxyForLocal } from ${module};
+      `import { bypassProxyFor, bypassProxyForLocal } from ${module};
 const get = async (host: string) => (await fetch(\`http://\${host}:${target.port}/\`)).text();
 const before = await get("127.0.0.1");
 bypassProxyForLocal(process.env);
@@ -66,4 +66,14 @@ console.log(JSON.stringify([before, await get("127.0.0.1"), await get("localhost
     await proxy.stop(true);
     await target.stop(true);
   }
+});
+
+test("bypassProxyFor: частный хост добавляется без повторов, нелокальный — никогда", () => {
+  const env: Record<string, string | undefined> = { NO_PROXY: "corp.example" };
+  bypassProxyFor("http://10.0.0.7:8000/v1", env);
+  bypassProxyFor("http://10.0.0.7:9000/v1", env);
+  bypassProxyFor("https://api.openai.com/v1", env);
+  bypassProxyFor("not a url", env);
+  expect(env.NO_PROXY).toBe("corp.example,10.0.0.7");
+  expect(env.no_proxy).toBe("corp.example,10.0.0.7");
 });

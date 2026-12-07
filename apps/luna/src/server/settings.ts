@@ -28,6 +28,7 @@ import {
 } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { mergeProviders, PROVIDERS, resolveApiKey } from "../config/providers.ts";
+import { bypassProxyFor } from "../noproxy.ts";
 import type { ServerState } from "./app.ts";
 import { absolute } from "./trust.ts";
 
@@ -204,6 +205,7 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
             env,
           );
         }
+        if (!("remove" in custom)) bypassProxyFor(custom.base_url.trim());
         wrote = true;
       }
       // удалённый выбранный сервер заменяется провайдером из патча (проверено выше)

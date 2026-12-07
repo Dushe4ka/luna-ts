@@ -16,6 +16,7 @@ import { loadConfig } from "../config/config.ts";
 import { OPENAI_COMPATIBLE_BASE_URLS, readBounded } from "../config/model-discovery.ts";
 import { mergeProviders, resolveApiKey } from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
+import { bypassProxyFor } from "../noproxy.ts";
 import type { ServerState } from "./app.ts";
 
 type Env = Record<string, string | undefined>;
@@ -40,25 +41,23 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 /** Текст ошибки без ключа и без `user:pass@` в адресах; длина ограничена. */
 export function scrub(text: string, key: string | null): string {
   let out = text.replace(/(\w+:\/\/)[^/\s@]*@/g, "$1");
-  if (key) out = out.split(key).join("***");
+  if (key) {
+    // и в «сыром» виде, и в виде, в каком он мог попасть в URL
+    for (const form of new Set([key, encodeURIComponent(key)])) out = out.split(form).join("***");
+  }
   return out.length > MAX_ERROR ? `${out.slice(0, MAX_ERROR)}…` : out;
 }
 
-/**
- * Запрос к локальному/частному адресу идёт мимо прокси: `fetch` Bun читает `NO_PROXY` на
- * каждом запросе, а при старте туда попадают только loopback-хосты, не `192.168.*` и т.п.
- */
-function bypassProxy(url: string): void {
-  if (!isLocalUrl(url)) return;
-  const host = new URL(url).hostname;
-  const entries = new Set(
-    `${process.env.NO_PROXY ?? ""},${process.env.no_proxy ?? ""}`
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  entries.add(host);
-  process.env.NO_PROXY = process.env.no_proxy = [...entries].join(",");
+/** Адрес без `user:pass@`: учётные данные в URL не уходят ни в запрос, ни в текст ошибки. */
+function withoutUserinfo(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = "";
+    u.password = "";
+    return u.toString();
+  } catch {
+    return raw;
+  }
 }
 
 const failure = (error: string): ProviderCheck => ({
@@ -95,17 +94,20 @@ async function readJson(response: Response, what: string): Promise<unknown> {
   }
 }
 
-/** `tool_calls` с именем `ping` — «yes», ответ текстом — «no», остальное — «unknown». */
+/**
+ * Любой непустой `tool_calls` (или устаревший `function_call`) — «yes»; текст без вызовов —
+ * «no»; пустой ответ или обрыв по длине без вызовов — «unknown».
+ */
 function toolsVerdict(data: unknown): ProviderCheck["tools"] {
   const choices = isObject(data) && Array.isArray(data.choices) ? data.choices : [];
   const first = choices[0];
-  const message = isObject(first) && isObject(first.message) ? first.message : null;
-  if (message === null) return "unknown";
-  const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-  const pinged = calls.some(
-    (c) => isObject(c) && isObject(c.function) && c.function.name === "ping",
-  );
-  return pinged ? "yes" : "no";
+  if (!isObject(first) || !isObject(first.message)) return "unknown";
+  const message = first.message;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return "yes";
+  if (isObject(message.function_call)) return "yes";
+  if (first.finish_reason === "length") return "unknown";
+  const text = typeof message.content === "string" ? message.content.trim() : "";
+  return text ? "no" : "unknown";
 }
 
 interface Target {
@@ -121,12 +123,13 @@ export async function checkServer(
   target: Target,
   deps: { fetch: FetchLike; offline: boolean },
 ): Promise<ProviderCheck> {
-  const { base, key } = target;
+  const { key } = target;
+  const base = withoutUserinfo(target.base);
   if (deps.offline && !isLocalUrl(base)) {
     // ни одного запроса: в режиме «Без интернета» облако не трогаем
     return failure(`offline mode: ${target.label} is not on the local network`);
   }
-  bypassProxy(base);
+  bypassProxyFor(base);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (key) headers.authorization = `Bearer ${key}`;
   const root = base.replace(/\/+$/, "");

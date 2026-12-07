@@ -5,11 +5,20 @@
  * обработчик конца запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { AgentManager, EventLog, type FetchLike, type RunInfo, type SlotGate } from "@luna/core";
+import {
+  AgentManager,
+  EventLog,
+  type FetchLike,
+  type RunInfo,
+  type SlotGate,
+  userConfigDir,
+} from "@luna/core";
 import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
+import { loadConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
+import { bypassProxyFor } from "../noproxy.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
@@ -108,6 +117,14 @@ const digest = (text: string) => createHash("sha256").update(text, "utf8").diges
 
 /** Собрать приложение Hono поверх `luna-core`. */
 export function createApp(opts: CreateAppOptions): LunaApp {
+  // свои серверы модели в локальной сети — мимо прокси, как и их проверка (см. `noproxy.ts`)
+  try {
+    const user = loadConfig({ env: opts.env, cwd: userConfigDir(opts.env) });
+    for (const spec of Object.values(user.customProviders))
+      if (spec.baseUrl) bypassProxyFor(spec.baseUrl);
+  } catch {
+    // битый конфиг не мешает старту: ошибку покажет сам `GET /settings`
+  }
   const log = opts.log ?? new EventLog(dbPath(opts.env));
   let state: ServerState;
   const manager = new AgentManager({
