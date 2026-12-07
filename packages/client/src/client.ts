@@ -10,10 +10,20 @@
 import {
   type CommandInfo,
   type CommandResultWire,
+  ProjectRow,
   ProtocolError,
+  ProviderCheck,
+  type ProviderCheckRequest,
   parseCommandList,
   parseCommandResult,
+  parseProviderCheckRequest,
+  parseSettings,
+  parseSettingsPatch,
   pyTruthy,
+  SessionStatusRow,
+  type Settings,
+  type SettingsPatch,
+  type StreamEvent,
   type TurnEvent,
   type WireDecision,
 } from "@luna/protocol";
@@ -24,10 +34,21 @@ import {
   httpError,
   type JsonObject,
   readEvents,
+  readStreamEvents,
   ServerError,
 } from "./sse.ts";
 
-export type { CommandInfo, CommandResultWire } from "@luna/protocol";
+export type {
+  CommandInfo,
+  CommandResultWire,
+  ProjectRow,
+  ProviderCheck,
+  ProviderCheckRequest,
+  SessionStatusRow,
+  Settings,
+  SettingsPatch,
+  StreamEvent,
+} from "@luna/protocol";
 export type { JsonObject } from "./sse.ts";
 export { ServerError } from "./sse.ts";
 
@@ -74,6 +95,23 @@ export interface SessionOptions {
   confirmFull?: boolean;
 }
 
+/** Ответ `DELETE /sessions/{id}`: `files_deleted` есть только у сессий с папкой материалов. */
+export interface DeleteResult {
+  deleted: boolean;
+  files_deleted?: boolean;
+}
+
+export interface DeleteSessionOptions {
+  /** Что делать с папкой материалов личной сессии; по умолчанию сервер оставляет (`keep`). */
+  files?: "keep" | "delete";
+}
+
+/** Новая личная сессия: id и папка, которую выбрал сервер. */
+export interface PersonalSession {
+  id: string;
+  workdir: string;
+}
+
 export interface AttachOptions {
   /** Повторить события с `index` больше этого; `-1` — с начала. */
   after?: number;
@@ -82,6 +120,9 @@ export interface AttachOptions {
 
 /** Python: `httpx.Timeout(30.0)` на обычный запрос. */
 const REQUEST_TIMEOUT_MS = 30_000;
+
+/** Проверка провайдера ходит во внешний сервер сама и держит свой запас по времени. */
+const CHECK_TIMEOUT_MS = 60_000;
 
 interface Call {
   signal: AbortSignal;
@@ -94,6 +135,17 @@ interface RequestSpec {
   body?: JsonObject;
 }
 
+/** Тело `POST /sessions`: общие поля новой сессии. */
+function sessionBody(base: JsonObject, options: SessionOptions): JsonObject {
+  const body = base;
+  if (options.provider) body.provider = options.provider;
+  if (options.model) body.model = options.model;
+  if (options.yolo) body.yolo = true;
+  if (options.access) body.access = options.access;
+  if (options.confirmFull) body.confirm_full = true;
+  return body;
+}
+
 /** Ответ, проверенный схемой: кривой — `ServerError` «malformed». */
 function checked<T>(parse: () => T, what: string): T {
   try {
@@ -102,6 +154,21 @@ function checked<T>(parse: () => T, what: string): T {
     if (!(err instanceof ProtocolError)) throw err;
     throw new ServerError(`malformed ${what} from the Luna server: ${err.message}`, { cause: err });
   }
+}
+
+/** Ответ, проверенный zod-схемой `@luna/protocol`; кривой — `ServerError` «malformed». */
+function validated<T>(
+  schema: {
+    safeParse(raw: unknown): { success: true; data: T } | { success: false; error: Error };
+  },
+  raw: unknown,
+  what: string,
+): T {
+  const parsed = schema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  throw new ServerError(`malformed ${what} from the Luna server: ${parsed.error.message}`, {
+    cause: parsed.error,
+  });
 }
 
 /** Сегмент пути: id сессии не может уйти в соседний маршрут. */
@@ -149,18 +216,98 @@ export class LunaClient {
    * `ask`-правила действуют).
    */
   async createSession(workdir: string, options: SessionOptions = {}): Promise<string> {
-    const body: JsonObject = { workdir };
-    if (options.provider) body.provider = options.provider;
-    if (options.model) body.model = options.model;
-    if (options.yolo) body.yolo = true;
-    if (options.access) body.access = options.access;
-    if (options.confirmFull) body.confirm_full = true;
+    const body = sessionBody({ workdir }, options);
     return field(await this.json("POST", "/sessions", { body }), "id") as string;
   }
 
-  /** Удалить сессию. */
-  async deleteSession(sessionId: string): Promise<void> {
-    await this.json("DELETE", `/sessions/${seg(sessionId)}`);
+  /** Создать сессию в личной папке («Личное»): сервер сам выбирает папку и возвращает её. */
+  async createPersonalSession(options: SessionOptions = {}): Promise<PersonalSession> {
+    const body = sessionBody({ personal: true }, options);
+    const data = await this.json("POST", "/sessions", { body });
+    const id = field(data, "id");
+    const workdir = field(data, "workdir");
+    if (typeof id !== "string" || typeof workdir !== "string") {
+      throw new ServerError("malformed answer from the Luna server: personal session");
+    }
+    return { id, workdir };
+  }
+
+  /** Удалить сессию; `files: "delete"` убирает и папку материалов личной сессии. */
+  async deleteSession(
+    sessionId: string,
+    options: DeleteSessionOptions = {},
+  ): Promise<DeleteResult> {
+    const spec: RequestSpec = options.files ? { query: { files: options.files } } : {};
+    const data = await this.json("DELETE", `/sessions/${seg(sessionId)}`, spec);
+    const result: DeleteResult = { deleted: pyTruthy(field(data, "deleted")) };
+    if (typeof data.files_deleted === "boolean") result.files_deleted = data.files_deleted;
+    return result;
+  }
+
+  /** Проекты (папки) со счётчиками задач; «Личное» — `kind: "personal"`. */
+  async listProjects(): Promise<ProjectRow[]> {
+    const data = await this.json("GET", "/projects");
+    const rows = field(data, "projects");
+    if (!Array.isArray(rows))
+      throw new ServerError("malformed answer from the Luna server: projects");
+    return rows.map((row) => validated(ProjectRow, row, "project"));
+  }
+
+  /** Добавить папку в проекты и сразу доверять ей (человек выбрал её сам). */
+  async addProject(workdir: string): Promise<ProjectRow> {
+    const body = { workdir, trust: true };
+    return validated(ProjectRow, await this.json("POST", "/projects", { body }), "project");
+  }
+
+  /** Убрать папку из проектов; файлы на диске не трогаются. */
+  async removeProject(workdir: string): Promise<void> {
+    await this.json("DELETE", "/projects", { query: { workdir } });
+  }
+
+  /** Сессии всех проектов со статусами (`GET /sessions?all=1`). */
+  async listAllSessions(): Promise<SessionStatusRow[]> {
+    const data = await this.json("GET", "/sessions", { query: { all: "1" } });
+    const rows = field(data, "sessions");
+    if (!Array.isArray(rows))
+      throw new ServerError("malformed answer from the Luna server: sessions");
+    return rows.map((row) => validated(SessionStatusRow, row, "session"));
+  }
+
+  /** Отметить итог сессии просмотренным (статус `done`/`error` → `idle`). */
+  async markSeen(sessionId: string): Promise<void> {
+    await this.json("POST", `/sessions/${seg(sessionId)}/seen`);
+  }
+
+  /**
+   * Поток статусов `GET /stream`: первым идёт `snapshot`, дальше изменения. Заканчивается тихо
+   * по `signal` или `close()`; обрыв связи — `ServerError` (переподключается вызывающий).
+   */
+  stream(signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    return this.openStream("GET", "/stream", {}, signal, readStreamEvents);
+  }
+
+  /** Настройки сервера (`GET /settings`). */
+  async getSettings(): Promise<Settings> {
+    const data = await this.json("GET", "/settings");
+    return checked(() => parseSettings(data), "settings");
+  }
+
+  /** Изменить настройки (`PATCH /settings`); возвращает настройки после изменения. */
+  async patchSettings(patch: SettingsPatch): Promise<Settings> {
+    // схема строгая: опечатка в поле — ошибка до отправки, а не молчаливая потеря
+    const body = parseSettingsPatch(patch) as JsonObject;
+    const data = await this.json("PATCH", "/settings", { body });
+    return checked(() => parseSettings(data), "settings");
+  }
+
+  /**
+   * Проверить свой сервер модели (`POST /providers/check`). Ключ идёт только в теле запроса,
+   * не в адресе.
+   */
+  async checkProvider(request: ProviderCheckRequest): Promise<ProviderCheck> {
+    const body = parseProviderCheckRequest(request) as JsonObject;
+    const data = await this.json("POST", "/providers/check", { body }, CHECK_TIMEOUT_MS);
+    return validated(ProviderCheck, data, "provider check");
   }
 
   /** Записи транскрипта, старые первыми. */
@@ -179,7 +326,13 @@ export class LunaClient {
     const body: JsonObject = { content: text, workdir: options.workdir };
     if (options.images?.length) body.images = [...options.images];
     if (options.reloadAfter) body.reload_after = true;
-    return this.stream("POST", `/sessions/${seg(sessionId)}/messages`, { body }, options.signal);
+    return this.openStream(
+      "POST",
+      `/sessions/${seg(sessionId)}/messages`,
+      { body },
+      options.signal,
+      readEvents,
+    );
   }
 
   /** Ответить на подтверждение; открытый поток хода продолжается. */
@@ -234,7 +387,14 @@ export class LunaClient {
   /** Повторить и дальше читать события фонового запуска. */
   attach(sessionId: string, options: AttachOptions = {}): AsyncGenerator<IndexedTurnEvent> {
     const query = { after: String(options.after ?? -1) };
-    return this.stream("GET", `/sessions/${seg(sessionId)}/events`, { query }, options.signal);
+    const path = `/sessions/${seg(sessionId)}/events`;
+    return this.openStream(
+      "GET",
+      path,
+      { query },
+      options.signal,
+      readEvents as (b: ReadableStream<Uint8Array>, s: number) => AsyncGenerator<IndexedTurnEvent>,
+    );
   }
 
   /** Закрыть клиент: открытые потоки тихо заканчиваются, новые вызовы — `ServerError`. */
@@ -267,12 +427,13 @@ export class LunaClient {
     }
   }
 
-  private async *stream(
+  private async *openStream<T>(
     method: string,
     path: string,
     spec: RequestSpec,
     signal: AbortSignal | undefined,
-  ): AsyncGenerator<IndexedTurnEvent> {
+    read: (body: ReadableStream<Uint8Array>, status: number) => AsyncGenerator<T>,
+  ): AsyncGenerator<T> {
     if (signal?.aborted) return;
     // Без таймаута: Python `_STREAM_TIMEOUT` (connect 10 с) ограничивает только
     // TCP-соединение, а `fetch` отдельного таймаута соединения не даёт. Таймаут до заголовков
@@ -302,7 +463,7 @@ export class LunaClient {
       }
       if (response.body === null) return;
       try {
-        yield* readEvents(response.body, response.status) as AsyncGenerator<IndexedTurnEvent>;
+        yield* read(response.body, response.status);
       } catch (err) {
         if (err instanceof ServerError) throw err;
         if (quiet()) return;
