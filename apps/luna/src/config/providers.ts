@@ -9,6 +9,8 @@ type Env = Record<string, string | undefined>;
 export interface ProviderSpec extends Preset {
   /** Объявлен в проектном `.luna.toml`: ключ никогда не берётся из окружения. */
   project: boolean;
+  /** Свой сервер понимает картинки (`[provider.custom.X] vision`); по умолчанию нет. */
+  vision?: boolean;
 }
 
 const ORDER = ["anthropic", "deepseek", "openai", "google", "ollama"];
@@ -19,7 +21,7 @@ export const PROVIDERS: Readonly<Record<string, ProviderSpec>> = Object.freeze(
     Object.values(PRESETS)
       .map((p, i) => [p, i] as const)
       .sort(([a, i], [b, j]) => rank(a.key) - rank(b.key) || i - j)
-      .map(([p]) => [p.key, { ...p, project: false }]),
+      .map(([p]) => [p.key, { ...p, project: false, vision: false }]),
   ),
 );
 export const DEFAULT_PROVIDER = "anthropic";
