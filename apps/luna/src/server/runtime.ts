@@ -19,6 +19,7 @@ import {
   type Provider,
   RateGate,
   Session,
+  type SlotGate,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
@@ -130,6 +131,9 @@ export class SessionRuntime {
   private readonly listeners: Array<(event: TurnEvent) => void> = [];
   private readonly pending = new Map<string, TurnEvent>();
   private readonly unsubscribe: () => void;
+  /** Сколько запросов этой сессии (родитель и субагенты) ждут слот модели. */
+  private modelWaits = 0;
+  private readonly waitListeners = new Set<(waiting: boolean) => void>();
   /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
   private lastGood: LunaConfig | null = null;
 
@@ -142,6 +146,32 @@ export class SessionRuntime {
     this.undoOff = opts.undoOff ?? null;
     this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
   }
+
+  /** Ждёт ли сессия слот модели (предел одновременных запросов процесса): статус `queued`. */
+  get modelWaiting(): boolean {
+    return this.modelWaits > 0;
+  }
+
+  /** Подписка на смену `modelWaiting`; возвращает отписку. */
+  onModelWait(listener: (waiting: boolean) => void): () => void {
+    this.waitListeners.add(listener);
+    return () => this.waitListeners.delete(listener);
+  }
+
+  /** Колбэк для `buildAgent({ slots })`: считает ждущие запросы, шлёт смену флага. */
+  readonly noteModelWait = (waiting: boolean): void => {
+    const before = this.modelWaits > 0;
+    this.modelWaits = Math.max(0, this.modelWaits + (waiting ? 1 : -1));
+    const now = this.modelWaits > 0;
+    if (now === before) return;
+    for (const fn of [...this.waitListeners]) {
+      try {
+        fn(now);
+      } catch {
+        // слушатель не должен ломать запросы
+      }
+    }
+  };
 
   /** Id сессии. */
   get id(): string {
@@ -655,6 +685,8 @@ export interface SessionBuildOptions {
    * Python, обычные сессии темпом не ограничены; 429 ставит на паузу все сессии сервера).
    */
   gate?: RateGate;
+  /** Предел одновременных запросов к модели на процесс; нет — без предела. */
+  slots?: SlotGate;
 }
 
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
@@ -667,6 +699,7 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
+      ...(opts.slots ? { slots: { gate: opts.slots, onWait: runtime.noteModelWait } } : {}),
       // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
       background: runtime.background,
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся

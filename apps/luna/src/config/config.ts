@@ -195,7 +195,12 @@ function applyToml(data: Table, into: Table, project = false): void {
     );
   }
 
-  if (has(model, "max_concurrent")) into.max_concurrent = model.max_concurrent;
+  if (has(model, "max_concurrent")) {
+    // проект может только понизить предел (клонированный репозиторий не поднимает нагрузку
+    // на ключ пользователя): значение хранится отдельно и сводится в `resolveMerged`
+    if (project) into.project_max_concurrent = model.max_concurrent;
+    else into.max_concurrent = model.max_concurrent;
+  }
 
   const agent = asTable(data.agent);
   for (const key of AGENT_KEYS) if (has(agent, key)) into[key] = agent[key];
@@ -478,11 +483,30 @@ function resolveMerged(merged: Table): LunaConfig {
       `[agent] access must be one of ${ACCESS_LEVELS.map((l) => `'${l}'`).join(", ")}, got ${pyRepr(rawAccess)}.`,
     );
   }
-  const maxConcurrent = get("max_concurrent", null);
-  if (maxConcurrent !== null && (!isInt(maxConcurrent) || maxConcurrent < 1)) {
+  const userConcurrent = get("max_concurrent", null);
+  if (userConcurrent !== null && (!isInt(userConcurrent) || userConcurrent < 1)) {
     throw new LunaConfigError(
-      `[model] max_concurrent must be an integer >= 1, got ${pyRepr(maxConcurrent)}.`,
+      `[model] max_concurrent must be an integer >= 1, got ${pyRepr(userConcurrent)}.`,
     );
+  }
+  let maxConcurrent = userConcurrent as number | null;
+  const projectConcurrent = get("project_max_concurrent", null);
+  if (projectConcurrent !== null) {
+    if (!isInt(projectConcurrent) || projectConcurrent < 1) {
+      warnings.push(
+        `.luna.toml: [model] max_concurrent must be an integer >= 1, got ${pyRepr(projectConcurrent)}. Ignored.`,
+      );
+    } else {
+      const own = customProviders[provider] !== undefined || provider === "ollama";
+      const cap = maxConcurrent ?? (own ? 2 : 4);
+      if (projectConcurrent > cap) {
+        warnings.push(
+          `.luna.toml: [model] max_concurrent = ${projectConcurrent} ignored: a project may only lower the limit (limit: ${cap}).`,
+        );
+      } else {
+        maxConcurrent = projectConcurrent;
+      }
+    }
   }
   const personalDir = get("personal_dir", null);
   const maxCost = get("max_cost", null);

@@ -137,3 +137,30 @@ describe("isLocalUrl", () => {
     expect(isLocalUrl(url)).toBe(local);
   });
 });
+
+describe("max_concurrent в проекте", () => {
+  test("проект может понизить предел", () => {
+    user('[model]\nprovider = "anthropic"\nmax_concurrent = 3\n');
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    expect(load().maxConcurrent).toBe(1);
+  });
+
+  test("проект не поднимает предел выше пользовательского — предупреждение", () => {
+    user('[model]\nprovider = "anthropic"\nmax_concurrent = 2\n');
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 9\n");
+    const cfg = load();
+    expect(cfg.maxConcurrent).toBe(2);
+    expect(cfg.warnings.join("\n")).toContain(".luna.toml: [model] max_concurrent = 9 ignored");
+  });
+
+  test("пользователь не задал — потолок это значение по умолчанию", () => {
+    user('[model]\nprovider = "ollama"\n');
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 3\n");
+    const cfg = load();
+    expect(cfg.maxConcurrent).toBeNull();
+    expect(defaultConcurrency(cfg)).toBe(2);
+    expect(cfg.warnings.join("\n")).toContain("max_concurrent = 3 ignored");
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    expect(load().maxConcurrent).toBe(1);
+  });
+});

@@ -34,6 +34,7 @@ export * from "./providers/openai-responses.ts";
 export * from "./providers/rategate.ts";
 export * from "./providers/registry.ts";
 export * from "./providers/retry.ts";
+export * from "./providers/slots.ts";
 export * from "./providers/sse.ts";
 export * from "./providers/types.ts";
 export * from "./roles.ts";

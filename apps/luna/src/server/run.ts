@@ -15,12 +15,13 @@ import {
   LunaError,
   processAlive,
   RateGate,
+  SlotGate,
   spawnDetached,
   userConfigDir,
   userStateDir,
   withFileLockAsync,
 } from "@luna/core";
-import { loadConfig } from "../config/config.ts";
+import { defaultConcurrency, loadConfig } from "../config/config.ts";
 import { weeklyDistill } from "../extensions/autoprofiles.ts";
 import { CANCEL_SIGNALS } from "../signals.ts";
 import { dbPath } from "../store.ts";
@@ -449,6 +450,15 @@ export interface ServeDeps {
   lspPool?: LspPool;
 }
 
+/** Предел одновременных запросов по пользовательскому конфигу; битый конфиг — 4. */
+function userConcurrency(env: ServeDeps["env"]): number {
+  try {
+    return defaultConcurrency(loadConfig({ env, cwd: userConfigDir(env) }));
+  } catch {
+    return 4;
+  }
+}
+
 /**
  * Недельный анализ при старте сервера (Python `lifespan`). Настройки — только
  * пользовательские: сервер не привязан к папке, а `.luna.toml` текущего каталога мог бы
@@ -537,10 +547,13 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   // один gate процесса на все сессии и на анализ автопрофилей: без бакета, общая пауза
   // после 429
   const gate = new RateGate(null);
+  // один предел одновременных запросов к модели на процесс; размер — из ПОЛЬЗОВАТЕЛЬСКОГО
+  // конфига (проект его не поднимает), пересчёт при смене настроек — отдельная задача
+  const slots = new SlotGate(userConcurrency(deps.env));
   const app = createApp({
     token,
     env: deps.env,
-    build: makeSessionBuild({ env: deps.env, gate }),
+    build: makeSessionBuild({ env: deps.env, gate, slots }),
     trustCheck: makeTrustCheck(deps.env),
     weekly: (signal) => weeklyAtStart(deps.env, gate, signal),
   });
