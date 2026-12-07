@@ -57,3 +57,73 @@ export function parseStreamEvent(raw: unknown): StreamEvent {
   if (!parsed.success) throw new ProtocolError(`stream event: ${z.prettifyError(parsed.error)}`);
   return parsed.data;
 }
+
+/** Провайдер в `GET /settings`: встроенный или свой сервер; ключ не отдаётся — только `has_key`. */
+export const ProviderEntry = z.looseObject({
+  name: z.string(),
+  kind: z.enum(["preset", "custom"]),
+  base_url: z.string().optional(),
+  default_model: z.string().optional(),
+  vision: z.boolean().optional(),
+  has_key: z.boolean(),
+});
+export type ProviderEntry = z.output<typeof ProviderEntry>;
+
+/** Ответ `GET /settings` и `PATCH /settings`: только пользовательский конфиг. */
+export const Settings = z.looseObject({
+  provider: z.string(),
+  model: z.string().nullable(),
+  providers: z.array(ProviderEntry),
+  offline: z.boolean(),
+  access: z.enum(["ask", "edits", "auto", "full"]),
+  max_concurrent: z.number().nullable(),
+  max_concurrent_effective: z.number(),
+  max_cost: z.number().nullable(),
+  personal_dir: z.string().nullable(),
+});
+export type Settings = z.output<typeof Settings>;
+
+/** Правка своего сервера модели: добавить/изменить или удалить. */
+export const CustomProviderPatch = z.union([
+  z.strictObject({ name: z.string(), remove: z.literal(true) }),
+  z.strictObject({
+    name: z.string(),
+    base_url: z.string(),
+    default_model: z.string().optional(),
+    vision: z.boolean().optional(),
+  }),
+]);
+export type CustomProviderPatch = z.output<typeof CustomProviderPatch>;
+
+/**
+ * Тело `PATCH /settings`: любое подмножество полей. Строгая схема — опечатка в имени поля
+ * не должна молча пропасть. `null` у `max_concurrent`/`max_cost` — вернуть значение по умолчанию.
+ */
+export const SettingsPatch = z.strictObject({
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  offline: z.boolean().optional(),
+  access: z.string().optional(),
+  confirm_full: z.boolean().optional(),
+  max_concurrent: z.number().nullable().optional(),
+  max_cost: z.number().nullable().optional(),
+  personal_dir: z.string().optional(),
+  custom: CustomProviderPatch.optional(),
+});
+export type SettingsPatch = z.output<typeof SettingsPatch>;
+
+/** Разобрать ответ `/settings`; кривой — `ProtocolError`. */
+export function parseSettings(raw: unknown): Settings {
+  const parsed = Settings.safeParse(raw);
+  if (!parsed.success) throw new ProtocolError(`settings: ${z.prettifyError(parsed.error)}`);
+  return parsed.data;
+}
+
+/** Разобрать тело `PATCH /settings`; кривое — `ProtocolError`. */
+export function parseSettingsPatch(raw: unknown): SettingsPatch {
+  const parsed = SettingsPatch.safeParse(raw);
+  if (!parsed.success) {
+    throw new ProtocolError(`settings patch: ${z.prettifyError(parsed.error)}`);
+  }
+  return parsed.data;
+}

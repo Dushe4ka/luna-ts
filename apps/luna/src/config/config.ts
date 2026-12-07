@@ -595,7 +595,12 @@ function coerce(value: string, kind: "str" | "bool" | "int" | "float"): unknown 
  * Пишет пары `dotted.key -> value` в пользовательский конфиг. Значения приходят строками
  * (из CLI) и приводятся к типу ключа. Возвращает путь файла.
  */
-export function setConfigValues(updates: Record<string, string>, env: Env): string {
+export function setConfigValues(
+  updates: Record<string, string>,
+  env: Env,
+  /** Ключи, которые нужно убрать из файла (вернуть значение по умолчанию) в той же записи. */
+  unset: string[] = [],
+): string {
   const values: Record<string, unknown> = {};
   for (const [dotted, raw] of Object.entries(updates)) {
     const kind = Object.hasOwn(SETTABLE, dotted) ? SETTABLE[dotted] : undefined;
@@ -622,7 +627,12 @@ export function setConfigValues(updates: Record<string, string>, env: Env): stri
     }
     values[dotted] = value;
   }
-  return writeUserConfig(values, [], env);
+  for (const dotted of unset) {
+    if (!Object.hasOwn(SETTABLE, dotted)) {
+      throw new LunaConfigError(`Unknown setting ${pyRepr(dotted)}.`);
+    }
+  }
+  return writeUserConfig(values, unset, env);
 }
 
 /**

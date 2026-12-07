@@ -548,11 +548,12 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   // после 429
   const gate = new RateGate(null);
   // один предел одновременных запросов к модели на процесс; размер — из ПОЛЬЗОВАТЕЛЬСКОГО
-  // конфига (проект его не поднимает), пересчёт при смене настроек — отдельная задача
+  // конфига (проект его не поднимает), пересчёт при смене настроек — `PATCH /settings`
   const slots = new SlotGate(userConcurrency(deps.env));
   const app = createApp({
     token,
     env: deps.env,
+    slots,
     build: makeSessionBuild({ env: deps.env, gate, slots }),
     trustCheck: makeTrustCheck(deps.env),
     weekly: (signal) => weeklyAtStart(deps.env, gate, signal),

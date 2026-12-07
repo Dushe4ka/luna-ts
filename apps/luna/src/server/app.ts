@@ -5,7 +5,7 @@
  * обработчик конца запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { AgentManager, EventLog, type RunInfo } from "@luna/core";
+import { AgentManager, EventLog, type RunInfo, type SlotGate } from "@luna/core";
 import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
@@ -16,6 +16,7 @@ import { credentialRoutes } from "./credentials.ts";
 import { projectRoutes } from "./projects.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
+import { settingsRoutes } from "./settings.ts";
 import { stateRoutes } from "./state.ts";
 import { StatusHub, statusRoutes } from "./status.ts";
 import type { TrustCheck } from "./trust.ts";
@@ -54,6 +55,8 @@ export interface ServerState {
   readonly ownsLog: boolean;
   /** Статусы задач и поток `GET /stream`. */
   readonly status: StatusHub;
+  /** Предел одновременных запросов к модели; `PATCH /settings` пересчитывает его размер. */
+  readonly slots: SlotGate | null;
 }
 
 /** Приложение Hono с состоянием сервера. */
@@ -91,6 +94,8 @@ export interface CreateAppOptions {
    * `UNATTENDED_APPROVAL_MS`.
    */
   unattendedMs?: number;
+  /** Общий `SlotGate` процесса (его размер зависит от настроек); нет — не пересчитывается. */
+  slots?: SlotGate;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -119,6 +124,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
     status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck }),
     trustCheck: opts.trustCheck,
+    slots: opts.slots ?? null,
     onRunDone: null,
     followers: new Map(),
     turnDeps: { ...defaultTurnDeps(opts.env), ...opts.turnDeps },
@@ -147,6 +153,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   commandRoutes(app, state);
   statusRoutes(app, state);
   projectRoutes(app, state);
+  settingsRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {
