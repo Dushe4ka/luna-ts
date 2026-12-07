@@ -685,7 +685,7 @@ describe("контроллер чата", () => {
         sessionId: "s1",
         busy: false,
         commands: [],
-        sessionsView: { groups: [], anyRunning: false, error: null, loading: false },
+        sessionsView: { groups: [], anyRunning: false, error: null, loading: false, loaded: true },
       }),
       input: () => ({ text: () => "", setText: (t) => typed.push(t) }),
       toast: (text) => toasts.push(text),

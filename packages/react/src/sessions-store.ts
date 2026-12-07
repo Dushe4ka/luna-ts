@@ -49,6 +49,8 @@ export interface SessionsView {
   anyRunning: boolean;
   error: string | null;
   loading: boolean;
+  /** Хотя бы один `refresh` завершился (до этого пустой список — ещё не «сессий нет»). */
+  loaded: boolean;
 }
 
 /** Методы клиента, нужные списку; тесты подставляют объект без HTTP. */
@@ -106,6 +108,7 @@ export class SessionsStore {
   /** Номер последнего начатого `refresh`; ответы прежних отбрасываются. */
   private generation = 0;
   private pending = 0;
+  private loaded = false;
   /** Логические часы операций: тик на начало `refresh` и на каждую запись ошибки. */
   private tick = 0;
   /** Тик, на котором записана текущая `error`. */
@@ -165,6 +168,7 @@ export class SessionsStore {
       this.setError(err);
     } finally {
       this.pending -= 1;
+      if (generation === this.generation) this.loaded = true;
       this.changed();
     }
   }
@@ -241,6 +245,7 @@ export class SessionsStore {
       anyRunning: this.anyRunning,
       error: this.error,
       loading: this.pending > 0,
+      loaded: this.loaded,
     });
   }
 }

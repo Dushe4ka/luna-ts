@@ -280,7 +280,7 @@ export const SessionsSidebar = memo(function SessionsSidebar(
           cursor={at(NEW_ROW)}
           onPick={() => pick(NEW_ROW)}
         />
-        {view.groups.length === 0 && !view.loading && view.error === null ? (
+        {view.groups.length === 0 && view.loaded && !view.loading && view.error === null ? (
           <box marginTop={1} paddingLeft={1} paddingRight={1} height={1} flexShrink={0}>
             <text fg={color.muted} wrapMode="none">
               {NO_SESSIONS}
