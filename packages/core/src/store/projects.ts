@@ -90,6 +90,37 @@ export class ProjectIndex {
     }
   }
 
+  /** Все известные папки (доверенные и нет), недавние первыми; без базы — пусто. */
+  list(): Array<{ path: AbsPath; trusted: boolean; lastUsed: number }> {
+    if (this.db === null) return [];
+    try {
+      return this.db
+        .query<{ path: string; trusted_at: number | null; last_opened: number }, []>(
+          "SELECT path, trusted_at, last_opened FROM luna_projects ORDER BY last_opened DESC",
+        )
+        .all()
+        .map((r) => ({
+          path: r.path as AbsPath,
+          trusted: r.trusted_at !== null,
+          lastUsed: r.last_opened,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Снимает доверие (строка остаётся, `last_opened` сохраняется); ошибка базы — {@link LunaError}. */
+  untrust(path: AbsPath): void {
+    const fail = (why: string) =>
+      new LunaError(`cannot remove folder trust: database ${this.dbPath} is unavailable (${why})`);
+    if (this.db === null) throw fail(this.openError ?? "not open");
+    try {
+      this.db.query("UPDATE luna_projects SET trusted_at = NULL WHERE path = ?").run(key(path));
+    } catch (err) {
+      throw fail(reason(err));
+    }
+  }
+
   /** Обновляет `last_opened` (без базы — ничего). */
   touch(path: AbsPath): void {
     if (this.db === null) return;

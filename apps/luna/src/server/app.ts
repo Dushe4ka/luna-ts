@@ -13,6 +13,7 @@ import { closeJournals, startBackground, stopBackground } from "../extensions/au
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { projectRoutes } from "./projects.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { stateRoutes } from "./state.ts";
@@ -145,6 +146,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   stateRoutes(app, state);
   commandRoutes(app, state);
   statusRoutes(app, state);
+  projectRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {

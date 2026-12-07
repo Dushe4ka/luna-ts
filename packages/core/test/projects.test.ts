@@ -114,3 +114,41 @@ describe("ProjectIndex", () => {
     },
   );
 });
+
+describe("ProjectIndex.list / untrust", () => {
+  test("list возвращает доверенные и недоверенные с lastUsed", () => {
+    const index = new ProjectIndex(db);
+    const other = toAbsPath(join(dir, "other"));
+    mkdirSync(other);
+    index.trust(project);
+    index.touch(other); // не в таблице: touch не создаёт строку
+    expect(index.list()).toEqual([
+      { path: project, trusted: true, lastUsed: expect.any(Number) as number },
+    ]);
+    index.untrust(project);
+    const [row] = index.list();
+    expect(row).toMatchObject({ path: project, trusted: false });
+    expect(row?.lastUsed).toBeGreaterThan(0);
+    index.close();
+  });
+
+  test("untrust делает isTrusted ложным, повторное trust возвращает доверие", () => {
+    const index = new ProjectIndex(db);
+    index.trust(project);
+    expect(index.isTrusted(project)).toBe(true);
+    index.untrust(project);
+    expect(index.isTrusted(project)).toBe(false);
+    index.trust(project);
+    expect(index.isTrusted(project)).toBe(true);
+    index.close();
+  });
+
+  test("list без базы пуст, untrust без базы — LunaError", () => {
+    const broken = join(dir, "not-a-db");
+    writeFileSync(broken, "this is not sqlite ".repeat(100));
+    const index = new ProjectIndex(broken);
+    expect(index.list()).toEqual([]);
+    expect(() => index.untrust(project)).toThrow(LunaError);
+    index.close();
+  });
+});

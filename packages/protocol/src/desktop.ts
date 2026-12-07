@@ -21,6 +21,26 @@ export const SessionStatusRow = z.looseObject({
 });
 export type SessionStatusRow = z.output<typeof SessionStatusRow>;
 
+/** Сколько задач папки в каждом статусе (без `idle`). */
+export const ProjectCounts = z.looseObject({
+  running: z.number(),
+  queued: z.number(),
+  waiting: z.number(),
+  done: z.number(),
+  error: z.number(),
+});
+export type ProjectCounts = z.output<typeof ProjectCounts>;
+
+/** Строка проекта в `GET /projects`; «Личное» — `kind: "personal"`. */
+export const ProjectRow = z.looseObject({
+  workdir: z.string(),
+  name: z.string(),
+  kind: z.enum(["project", "personal"]),
+  exists: z.boolean(),
+  counts: ProjectCounts,
+});
+export type ProjectRow = z.output<typeof ProjectRow>;
+
 /** Событие потока `GET /stream`; первым всегда идёт `snapshot`. */
 export const StreamEvent = z.discriminatedUnion("event", [
   z.looseObject({ event: z.literal("snapshot"), sessions: z.array(SessionStatusRow) }),
