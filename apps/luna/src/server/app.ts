@@ -211,6 +211,8 @@ function onDone(state: ServerState, info: RunInfo): void {
 export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
   await stopBackground();
+  // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
+  state.status.stop();
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();

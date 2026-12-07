@@ -147,6 +147,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         ...(all && status === "error"
           ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
           : {}),
+        ...(all && fields?.access ? { access: fields.access } : {}),
       };
     });
     return c.json({ sessions });

@@ -275,3 +275,81 @@ test("/seen неизвестной сессии — 404", async () => {
   const resp = await seen("нет-такой");
   expect(resp.status).toBe(404);
 });
+
+const row = async (id: string) => (await listAll()).find((r) => r.id === id);
+
+test("остановка сервера посреди хода: после перезапуска — error «interrupted by a restart»", async () => {
+  start({ default: write() });
+  const id = newSession();
+  const { events } = await send(s, id, wd, "запиши");
+  expect(events.at(-1)?.event).toBe("approval_needed");
+  await s.close();
+  start();
+  const after = await row(id);
+  expect(after?.status).toBe("error");
+  expect(after?.error).toBe("interrupted by a restart");
+});
+
+test("отмена по сроку неотвеченного подтверждения — error с текстом таймера", async () => {
+  start({ default: write(), unattendedMs: 50 });
+  const id = newSession();
+  const resp = await s.fetch(`/sessions/${id}/background`, {
+    method: "POST",
+    json: { workdir: wd, content: "запиши" },
+  });
+  expect(resp.status).toBe(200);
+  await until(() => app.state.manager.get(id)?.finished != null);
+  const after = await row(id);
+  expect(after?.status).toBe("error");
+  expect(after?.error).toStartWith("cancelled: an approval waited");
+});
+
+test("отмена пользователем — done, не error", async () => {
+  start({ default: write() });
+  const id = newSession();
+  await send(s, id, wd, "запиши");
+  const resp = await s.fetch(`/sessions/${id}/cancel`, { method: "POST", body: "{}" });
+  expect(await resp.json()).toEqual({ cancelled: true });
+  await until(() => app.state.manager.get(id)?.finished != null);
+  const after = await row(id);
+  expect(after?.status).toBe("done");
+  expect(after?.error).toBeUndefined();
+});
+
+test("session_status и снимок видят одни и те же сессии", async () => {
+  start({ default: [FakeProvider.text("ok")] });
+  const created = await s.fetch("/sessions", { method: "POST", json: { workdir: wd } });
+  const empty = ((await created.json()) as { id: string }).id;
+  const other = newSession();
+  const events = collectStream(s);
+  const [snap] = await events.until((e) => e.event === "snapshot");
+  expect(snap?.sessions?.map((r) => r.id)).not.toContain(empty);
+  // пустая сессия без запуска строки не получает, как и в снимке
+  await seen(empty);
+  await seen(other);
+  await events.until((e) => e.session?.id === other);
+  expect(events.events.some((e) => e.session?.id === empty)).toBe(false);
+  // запуск делает её видимой: каждая опубликованная строка есть и в следующем снимке
+  await send(s, empty, wd, "привет");
+  await events.until((e) => e.session?.id === empty && e.session.status === "done");
+  expect(
+    events.events.filter((e) => e.session?.id === empty).map((e) => e.session?.status),
+  ).toContain("running");
+  await events.close();
+  const [next] = await readStream(s, 1);
+  const ids = next?.sessions?.map((r) => r.id) ?? [];
+  for (const e of events.events) if (e.session) expect(ids).toContain(e.session.id);
+});
+
+test("?all=1 и снимок несут access сессии", async () => {
+  start();
+  const created = await s.fetch("/sessions", {
+    method: "POST",
+    json: { workdir: wd, access: "edits" },
+  });
+  const id = ((await created.json()) as { id: string }).id;
+  app.state.log.append(id, "user", { message: userMessage("привет") });
+  expect((await row(id))?.access).toBe("edits");
+  const [snap] = await readStream(s, 1);
+  expect(snap?.sessions?.find((r) => r.id === id)?.access).toBe("edits");
+});

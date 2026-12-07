@@ -46,6 +46,10 @@ export class StatusHub {
   private readonly started = new Set<string>();
   /** Открытые потоки `/stream`. */
   private streams = 0;
+  /** Сессии, в которых уже есть сообщение пользователя (журнал только растёт). */
+  private readonly spoken = new Set<string>();
+  /** Сервер останавливается: запуски, которые сейчас кончатся, прерваны остановкой. */
+  private stopping = false;
 
   constructor(deps: StatusHubDeps) {
     this.deps = deps;
@@ -108,19 +112,56 @@ export class StatusHub {
     return row;
   }
 
-  /** Строка сессии или `null`: нет такой, дочерний запуск, папка не доверена. */
+  /** Есть ли в сессии сообщение пользователя (как фильтр `conversations`). */
+  private hasSpoken(sessionId: string): boolean {
+    if (this.spoken.has(sessionId)) return true;
+    if (!this.deps.log.records(sessionId).some((r) => r.type === "user")) return false;
+    this.spoken.add(sessionId);
+    return true;
+  }
+
+  /** Идёт ли запуск сессии (видна, даже если первое сообщение ещё не записано). */
+  private live(sessionId: string): boolean {
+    const run = this.deps.manager.get(sessionId);
+    return run !== null && run.finished === null;
+  }
+
+  /**
+   * Видна ли сессия в списке задач — одно правило для снимка, `?all=1` и `session_status`:
+   * разговор (не дочерний запуск) доверенной папки, в котором есть сообщение пользователя
+   * или идёт запуск.
+   */
+  private shown(info: SessionInfo, cache?: Map<string, boolean>): boolean {
+    return (
+      isConversation(info) &&
+      this.trusted(info.workdir, cache) &&
+      (this.live(info.id) || this.hasSpoken(info.id))
+    );
+  }
+
+  /** Строка сессии или `null`: нет такой или она не видна в списке задач. */
   row(sessionId: string): SessionStatusRow | null {
     const info = this.deps.log.info(sessionId);
-    if (info === null || !isConversation(info) || !this.trusted(info.workdir)) return null;
+    if (info === null || !this.shown(info)) return null;
     return this.toRow(info, this.deps.runtimes.store.status(sessionId));
   }
 
-  /** Разговоры всех доверенных папок, новые первыми, как `GET /sessions`. */
+  /**
+   * Видимые сессии всех доверенных папок, новые первыми: разговоры, как `GET /sessions`, и
+   * сессии с идущим запуском, чьё первое сообщение ещё не записано.
+   */
   visible(): SessionInfo[] {
     const cache = new Map<string, boolean>();
-    return conversations(this.deps.log, undefined, ALL_LIMIT).filter((info) =>
+    const out = conversations(this.deps.log, undefined, ALL_LIMIT).filter((info) =>
       this.trusted(info.workdir, cache),
     );
+    const known = new Set(out.map((info) => info.id));
+    for (const id of this.deps.manager.liveSessions()) {
+      if (known.has(id)) continue;
+      const info = this.deps.log.info(id);
+      if (info !== null && this.shown(info, cache)) out.push(info);
+    }
+    return out.sort((a, b) => b.updated - a.updated);
   }
 
   /** Строки всех сессий доверенных папок (дочерние запуски пропускаются). */
@@ -172,15 +213,34 @@ export class StatusHub {
       const store = this.deps.runtimes.store;
       if (info.finished !== null) {
         this.started.delete(id);
-        // отмена — обычный конец хода, ошибкой не считается
-        const failed = info.status === "failed";
-        store.markFinished(id, workdir, failed ? "error" : "done", failed ? info.error : null);
+        const error = this.failure(info);
+        store.markFinished(id, workdir, error === null ? "done" : "error", error);
       } else if (!this.started.has(id)) {
         this.started.add(id);
         store.markStarted(id, workdir, info.started);
       }
     }
     this.refresh(id);
+  }
+
+  /**
+   * Текст ошибки законченного запуска или `null` — запуск кончился успешно. Прерванная работа
+   * не выглядит успешной: остановка сервера — `INTERRUPTED`, отмена по сроку неотвеченного
+   * подтверждения — текст `AgentManager`; отмена пользователем (`/cancel`, Esc) — успех.
+   */
+  private failure(info: RunInfo): string | null {
+    if (info.status === "failed") return info.error;
+    if (info.status !== "cancelled") return null;
+    if (this.stopping) return INTERRUPTED;
+    return info.error || null;
+  }
+
+  /**
+   * Сервер останавливается (до отмены запусков в `shutdown`): запуски, которые кончатся
+   * дальше, записываются как прерванные — ошибка `INTERRUPTED`.
+   */
+  stop(): void {
+    this.stopping = true;
   }
 
   /** Итог сессии просмотрен: `unread = 0`, строка публикуется. */
