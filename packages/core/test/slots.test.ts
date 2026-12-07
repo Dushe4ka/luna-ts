@@ -103,4 +103,33 @@ describe("limited", () => {
     expect(retried.requests).toHaveLength(1);
     expect(gate.active).toBe(0);
   });
+
+  test("отмена в очереди: onWait(false) приходит, слот не занят", async () => {
+    const gate = new SlotGate(1);
+    const hold = await gate.acquire();
+    const ctl = new AbortController();
+    const seen: boolean[] = [];
+    const p = limited(new FakeProvider([FakeProvider.text("x")]), gate, {
+      onWait: (w) => seen.push(w),
+    });
+    const run = (async () => {
+      for await (const _ of p.stream({ messages: [], tools: [], signal: ctl.signal } as never)) {
+        /* ничего */
+      }
+    })();
+    await Bun.sleep(0);
+    ctl.abort();
+    await expect(run).rejects.toBeDefined();
+    expect(seen).toEqual([true, false]);
+    expect(gate.waiting).toBe(0);
+    hold();
+    expect(gate.active).toBe(0);
+  });
+
+  test("acquire с уже отменённым сигналом — отклонённый промис, не синхронное исключение", async () => {
+    const ctl = new AbortController();
+    ctl.abort();
+    const pending = new SlotGate(1).acquire(ctl.signal);
+    await expect(pending).rejects.toBeDefined();
+  });
 });

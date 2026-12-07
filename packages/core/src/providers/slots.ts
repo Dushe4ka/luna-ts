@@ -40,7 +40,7 @@ export class SlotGate {
 
   /** Занимает слот; вернувшаяся функция его отпускает (повторный вызов безопасен). */
   acquire(signal?: AbortSignal, onWait?: () => void): Promise<() => void> {
-    signal?.throwIfAborted();
+    if (signal?.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
       const grant = () => {
         signal?.removeEventListener("abort", onAbort);
@@ -104,11 +104,16 @@ class LimitedProvider implements Provider {
 
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     let waited = false;
-    const release = await this.gate.acquire(request.signal, () => {
-      waited = true;
-      this.hooks.onWait?.(true);
-    });
-    if (waited) this.hooks.onWait?.(false);
+    let release: () => void;
+    try {
+      release = await this.gate.acquire(request.signal, () => {
+        waited = true;
+        this.hooks.onWait?.(true);
+      });
+    } finally {
+      // onWait(false) парой к onWait(true): и при получении слота, и при отмене в очереди
+      if (waited) this.hooks.onWait?.(false);
+    }
     try {
       yield* this.inner.stream(request);
     } finally {

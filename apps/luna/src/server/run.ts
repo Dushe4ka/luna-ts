@@ -450,12 +450,12 @@ export interface ServeDeps {
   lspPool?: LspPool;
 }
 
-/** Предел одновременных запросов по пользовательскому конфигу; битый конфиг — 4. */
+/** Предел одновременных запросов по пользовательскому конфигу; битый конфиг — 2 (меньший из пределов: безопаснее для своего сервера модели). */
 function userConcurrency(env: ServeDeps["env"]): number {
   try {
     return defaultConcurrency(loadConfig({ env, cwd: userConfigDir(env) }));
   } catch {
-    return 4;
+    return 2;
   }
 }
 

@@ -107,6 +107,24 @@ const stored = (id: string) => {
 };
 
 describe("RuntimeRegistry / SessionRuntime", () => {
+  test("modelWaiting: счётчик ждущих запросов и уведомления о переходах", async () => {
+    const rt = await registry().get("w1", wd);
+    const seen: boolean[] = [];
+    const off = rt.onModelWait((w) => seen.push(w));
+    expect(rt.modelWaiting).toBe(false);
+    rt.noteModelWait(true);
+    rt.noteModelWait(true);
+    expect(rt.modelWaiting).toBe(true);
+    rt.noteModelWait(false);
+    expect(rt.modelWaiting).toBe(true);
+    rt.noteModelWait(false);
+    expect(rt.modelWaiting).toBe(false);
+    expect(seen).toEqual([true, false]);
+    off();
+    rt.noteModelWait(true);
+    expect(seen).toEqual([true, false]);
+  });
+
   test("each session gets its own bundle", async () => {
     const reg = registry();
     const a = await reg.get("t1", wd);
