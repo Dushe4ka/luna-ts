@@ -137,8 +137,13 @@ export class Workspace {
     }
   }
 
-  private under(path: string): boolean {
+  /** Лежит ли уже разрешённый абсолютный путь внутри корня проекта (лексически). */
+  contains(path: string): boolean {
     return isWithin(path, this.root);
+  }
+
+  private under(path: string): boolean {
+    return this.contains(path);
   }
 
   private outside(raw: string): ToolError {
