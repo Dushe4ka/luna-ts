@@ -8,11 +8,11 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { type Scheduler, type SessionsClient, SessionsStore } from "@luna/react";
-import type { CapturedSpan } from "@opentui/core";
+import { type CapturedSpan, TextAttributes } from "@opentui/core";
 import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
 import { THUMB_CHAR } from "../src/tui/scroll.tsx";
-import { SessionsSidebar, shortPath } from "../src/tui/sidebar.tsx";
+import { NO_SESSIONS, SessionsSidebar, shortPath } from "../src/tui/sidebar.tsx";
 import { buildTuiTheme, ThemeContext, type TuiTheme } from "../src/tui/theme.ts";
 import { loadThemes } from "../src/ui/themes/index.ts";
 
@@ -197,7 +197,9 @@ async function keys(setup: Setup, fn: () => void): Promise<void> {
 
 function cellsOf(spans: { lines: { spans: CapturedSpan[] }[] }) {
   return spans.lines.map((line) =>
-    line.spans.flatMap((span) => [...span.text].map((ch) => ({ ch, fg: span.fg, bg: span.bg }))),
+    line.spans.flatMap((span) =>
+      [...span.text].map((ch) => ({ ch, fg: span.fg, bg: span.bg, attributes: span.attributes })),
+    ),
   );
 }
 
@@ -472,7 +474,7 @@ describe("SessionsSidebar: полировка", () => {
   }
 });
 
-describe("SessionsSidebar: финальное ревью (A2)", () => {
+describe("SessionsSidebar: финальное ревью (A2, B2, B3)", () => {
   const many = Array.from({ length: 30 }, (_, i) => ({
     id: `s${i}`,
     title: `сессия ${i}`,
@@ -507,4 +509,39 @@ describe("SessionsSidebar: финальное ревью (A2)", () => {
       },
     );
   });
+
+  test("B2: пустой список — тусклая строка «Сессий пока нет»", async () => {
+    await withSidebar({ rows: [] }, async (setup) => {
+      const rows = sidebarRows(setup);
+      const y = rows.findIndex((r) => r.includes(NO_SESSIONS));
+      expect(y).toBeGreaterThan(rows.findIndex((r) => r.includes("+ новая сессия")));
+      const cell = (cellsOf(setup.captureSpans())[y] ?? []).find((c) => c.ch === "С");
+      expect(cell?.fg.equals(DARK.color.muted)).toBe(true);
+    });
+    await withSidebar({}, async (setup) => {
+      expect(sidebarRows(setup).join("\n")).not.toContain(NO_SESSIONS);
+    });
+  });
+
+  for (const spec of THEMES) {
+    test(`B3: строка под курсором жирная, остальные — нет (тема ${spec.id})`, async () => {
+      const theme = buildTuiTheme(spec);
+      await withSidebar({ focused: true, theme }, async (setup) => {
+        await keys(setup, () => setup.mockInput.pressArrow("down"));
+        const rows = sidebarRows(setup);
+        const cells = cellsOf(setup.captureSpans());
+        const bold = (y: number, ch: string) =>
+          ((cells[y] ?? []).find((c) => c.ch === ch)?.attributes ?? 0) & TextAttributes.BOLD;
+        const cursorY = rows.findIndex((r) => r.includes("fix the bug"));
+        const otherY = rows.findIndex((r) => r.includes("фоновая индексация"));
+        const newY = rows.findIndex((r) => r.includes("+ новая сессия"));
+        // название, метка и время строки под курсором — жирные
+        expect(bold(cursorY, "f")).toBeTruthy();
+        expect(bold(cursorY, "●")).toBeTruthy();
+        expect(bold(cursorY, "1")).toBeTruthy();
+        expect(bold(otherY, "ф")).toBeFalsy();
+        expect(bold(newY, "+")).toBeFalsy();
+      });
+    });
+  }
 });

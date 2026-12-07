@@ -22,6 +22,7 @@ import { TreeSitterContext } from "../src/tui/messages.tsx";
 import { type PanelName, PanelRenderProbe } from "../src/tui/probe.ts";
 import { GLYPH_SECONDS } from "../src/tui/pulse.tsx";
 import { TOAST_MS, ToastStore } from "../src/tui/toasts.tsx";
+import { CLEARED_EMPTY } from "../src/tui/transcript.tsx";
 import { loadThemes } from "../src/ui/themes/index.ts";
 import {
   cleanup,
@@ -191,6 +192,19 @@ function bgAt(s: Setup, x: number, y: number): string {
       return `#${[r, g, b].map((n) => (n ?? 0).toString(16).padStart(2, "0")).join("")}`;
     }
     col += width;
+  }
+  throw new Error(`нет ячейки ${x},${y}`);
+}
+
+/** Цвет текста ячейки `(x, y)` как `#rrggbb`. */
+function fgAt(s: Setup, x: number, y: number): string {
+  let col = 0;
+  for (const span of s.captureSpans().lines[y]?.spans ?? []) {
+    if (x < col + span.width) {
+      const [r, g, b] = span.fg.toInts();
+      return `#${[r, g, b].map((n) => (n ?? 0).toString(16).padStart(2, "0")).join("")}`;
+    }
+    col += span.width;
   }
   throw new Error(`нет ячейки ${x},${y}`);
 }
@@ -437,7 +451,16 @@ describe("slash-команды", () => {
     await frameUntil(s, (f) => f.includes("Задачи агенту"));
     await type(s, "/clear");
     await enter(s);
-    await frameUntil(s, (f) => !f.includes("Задачи агенту") && !f.includes("YOUR AI AGENT"));
+    // пустая лента — тусклая подсказка (решение B2), баннер не возвращается
+    const cleared = await frameUntil(
+      s,
+      (f) =>
+        !f.includes("Задачи агенту") && !f.includes("YOUR AI AGENT") && f.includes(CLEARED_EMPTY),
+    );
+    const row = cleared.split("\n").findIndex((r) => r.includes(CLEARED_EMPTY));
+    const col = [...(cleared.split("\n")[row] ?? "")].join("").indexOf("Лента");
+    const theme = loadThemes(env).themes.find((t) => t.id === "moonlight");
+    expect(fgAt(s, col, row)).toBe((theme?.tokens.muted ?? "").toLowerCase());
     await type(s, "/quit");
     await enter(s);
     await frameUntil(s, () => exits.length > 0);
@@ -605,12 +628,13 @@ describe("команды во время хода и ключ провайдер
     await type(s, "/provider openai");
     await enter(s);
     await frameUntil(s, (f) => f.includes("Enter сохранить · Esc отмена"));
-    expect(s.captureCharFrame()).toContain("нужен ключ для openai — введите его в окне");
     await type(s, "sk-test-123");
     expect(s.captureCharFrame()).not.toContain("sk-test-123");
     await enter(s);
     const frame = await frameUntil(s, (f) => f.includes("Ключ сохранён, провайдер → openai"));
     expect(frame).not.toContain("sk-test-123");
+    // подсказка в ленте под модалкой видна, когда модалка закрылась (подложка сплошная, B1)
+    expect(frame).toContain("нужен ключ для openai — введите его в окне");
     await frameUntil(s, (f) => f.includes("provider → openai") && f.includes("openai (модель"));
   });
 
@@ -833,12 +857,13 @@ describe("правки ревью задачи 5", () => {
     await frameUntil(s, (f) => f.includes("› session one") && f.includes("session two"));
     await type(s, "/sessions");
     await enter(s);
-    await frameUntil(s, (f) => f.includes("Сессии") && f.includes("СЕГОДНЯ"));
+    // подложка модалки сплошная (решение B1): видна только сама модалка
+    await frameUntil(s, (f) => f.includes("Сессии") && f.includes("Сегодня"));
     // выделена текущая (t1); выбираем соседнюю строку с «session two»
     const frame = s.captureCharFrame();
     const rows = frame.split("\n");
-    const one = rows.findIndex((r) => r.includes("│") && /session one {2}/.test(r));
-    const two = rows.findIndex((r) => r.includes("│") && /session two {2}/.test(r));
+    const one = rows.findIndex((r) => r.includes("▌") && /session one {2}/.test(r));
+    const two = rows.findIndex((r) => r.includes("▌") && /session two {2}/.test(r));
     const arrow = two < one ? "up" : "down";
     await press(s, () => s.mockInput.pressArrow(arrow));
     await enter(s);

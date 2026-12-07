@@ -191,6 +191,8 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   // баннер — один раз, на сессии, с которой TUI открылся (Python `on_mount`); смена сессии и
   // `/clear` его убирают
   const [banner, setBanner] = useState(true);
+  // лента очищена `/clear`: пустая лента показывает подсказку, а не пустоту
+  const [cleared, setCleared] = useState(false);
   const store = useMemo(
     () => new SessionStore({ client, sessionId, workdir }),
     [client, sessionId, workdir],
@@ -244,7 +246,10 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
       openSession: (id, checkBusy) => actions.current.openSession(id, checkBusy),
       newSession: (checkBusy) => actions.current.newSession(checkBusy),
       refreshSessions: () => sessions.refresh(),
-      hideBanner: () => setBanner(false),
+      hideBanner: () => {
+        setBanner(false);
+        setCleared(true);
+      },
       exit: (code) => latestProps.current.onExit?.(code),
     }),
   );
@@ -306,6 +311,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
       return;
     }
     setFocus("input");
+    setCleared(false);
     if (id === live.current.sessionId) {
       // та же сессия — только перечитать (Python перечитывает всегда)
       live.current.store.stopWatching();
@@ -449,7 +455,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
           minWidth={CHAT_MIN_WIDTH}
           backgroundColor={color.bg}
         >
-          <SessionTranscript key={sessionId} store={store} banner={banner} />
+          <SessionTranscript key={sessionId} store={store} banner={banner} cleared={cleared} />
           <ChatInput
             workdir={workdir}
             commands={commands}

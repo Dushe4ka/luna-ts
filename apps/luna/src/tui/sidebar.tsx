@@ -4,12 +4,20 @@
  *
  * Сверху — `◐ <имя папки>` и короткий путь, затем строка «+ новая сессия», группы («СЕГОДНЯ»,
  * «ВЧЕРА», …) и строки сессий: метка бега, название с многоточием, время справа. Текущая
- * сессия — фон `element` и полоса `primary`. При фокусе Up/Down двигают курсор, Enter выбирает.
+ * сессия — фон `element` и полоса `primary`. При фокусе Up/Down двигают курсор, Enter выбирает;
+ * строка под курсором — фон `primary` и жирный текст (метка курсора не только цветом).
+ * Пустой список — тусклая строка {@link NO_SESSIONS} (решение пользователя, в Python её нет).
  */
 import { homedir } from "node:os";
 import { basename, resolve, sep } from "node:path";
 import { type SessionRow, type SessionsStore, useSessions } from "@luna/react";
-import type { BorderCharacters, BoxRenderable, RGBA, ScrollBoxRenderable } from "@opentui/core";
+import {
+  type BorderCharacters,
+  type BoxRenderable,
+  type RGBA,
+  type ScrollBoxRenderable,
+  TextAttributes,
+} from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { memo, type ReactNode, useEffect, useRef, useState } from "react";
 import { STRIPE_CHARS } from "./blocks.tsx";
@@ -29,6 +37,13 @@ const BLANK_CHARS: BorderCharacters = {
   vertical: " ",
   leftT: " ",
 };
+
+/** Пустой список сессий (решение пользователя 2026-12-07, в Python строки нет). */
+export const NO_SESSIONS = "Сессий пока нет";
+
+/** Атрибуты текста строки: под курсором — жирный. */
+const cursorAttrs = (cursor: boolean): number =>
+  cursor ? TextAttributes.BOLD : TextAttributes.NONE;
 
 /** Ширина строки пути под заголовком (Python `short_path(…, 28)`). */
 const PATH_WIDTH = 28;
@@ -70,7 +85,7 @@ export function ellipsize(text: string, width: number): string {
 }
 
 /** Текст в одну строку на всю оставшуюся ширину, с `…` в конце, если не влез. */
-function Ellipsized(props: { text: string; fg: RGBA }): ReactNode {
+function Ellipsized(props: { text: string; fg: RGBA; attributes: number }): ReactNode {
   const [width, setWidth] = useState<number | null>(null);
   const last = useRef<number | null>(null);
   return (
@@ -87,7 +102,7 @@ function Ellipsized(props: { text: string; fg: RGBA }): ReactNode {
         setWidth(this.width);
       }}
     >
-      <text fg={props.fg} wrapMode="none">
+      <text fg={props.fg} attributes={props.attributes} wrapMode="none">
         {width === null ? props.text : ellipsize(props.text, width)}
       </text>
     </box>
@@ -118,10 +133,11 @@ function Row(props: {
   const line = (
     <box flexDirection="row" height={1} width="100%">
       {props.mark}
-      <Ellipsized text={props.title} fg={props.titleColor} />
+      <Ellipsized text={props.title} fg={props.titleColor} attributes={cursorAttrs(props.cursor)} />
       <box flexShrink={0} paddingLeft={1} height={1}>
         <text
           fg={props.cursor ? color.on_primary : props.current ? color.text : color.muted}
+          attributes={cursorAttrs(props.cursor)}
           wrapMode="none"
         >
           {props.time}
@@ -264,6 +280,13 @@ export const SessionsSidebar = memo(function SessionsSidebar(
           cursor={at(NEW_ROW)}
           onPick={() => pick(NEW_ROW)}
         />
+        {view.groups.length === 0 && !view.loading && view.error === null ? (
+          <box marginTop={1} paddingLeft={1} paddingRight={1} height={1} flexShrink={0}>
+            <text fg={color.muted} wrapMode="none">
+              {NO_SESSIONS}
+            </text>
+          </box>
+        ) : null}
         {view.groups.map((group) => (
           <box key={group.label} flexDirection="column" flexShrink={0}>
             <box marginTop={1} paddingLeft={1} paddingRight={1} height={1}>
@@ -292,6 +315,7 @@ export const SessionsSidebar = memo(function SessionsSidebar(
                                 ? color.primary
                                 : color.muted
                         }
+                        attributes={cursorAttrs(isCursor)}
                         wrapMode="none"
                       >
                         {mark}

@@ -8,6 +8,9 @@
  *
  * Длительность инструмента берётся из `startedAt`/`finishedAt` элемента (их ставит
  * `SessionStore`); у истории их нет, как в Python.
+ *
+ * Пустая лента после `/clear` — тусклая строка {@link CLEARED_EMPTY} (решение пользователя
+ * 2026-12-07, в Python лента просто пустая); баннер после `/clear` не возвращается.
  */
 
 import { assertNever } from "@luna/protocol";
@@ -25,7 +28,11 @@ import {
   UserMessage,
 } from "./messages.tsx";
 import { QuietScrollbox } from "./scroll.tsx";
+import { useTheme } from "./theme.ts";
 import { ToolRow } from "./tool-row.tsx";
+
+/** Пустая лента после `/clear`. */
+export const CLEARED_EMPTY = "Лента очищена — напишите задачу";
 
 /**
  * Пробник отрисовки элементов ленты (только для тестов): вызывается с `id` элемента при каждом
@@ -75,14 +82,26 @@ const ItemView = memo(function ItemView(props: { item: Item; first: boolean }): 
  * Лента сессии, подписанная на снимок хранилища: только она перерисовывается на каждую дельту
  * стриминга, а не всё приложение.
  */
-export function SessionTranscript(props: { store: SessionStore; banner?: boolean }): ReactNode {
+export function SessionTranscript(props: {
+  store: SessionStore;
+  banner?: boolean;
+  cleared?: boolean;
+}): ReactNode {
   const view = useLunaSession(props.store);
-  return <Transcript view={view} banner={props.banner ?? false} />;
+  return <Transcript view={view} banner={props.banner ?? false} cleared={props.cleared ?? false} />;
 }
 
-/** Лента сессии. `banner` — луна и вордмарк первым элементом (один раз на открытую сессию). */
-export function Transcript(props: { view: SessionView; banner?: boolean }): ReactNode {
+/**
+ * Лента сессии. `banner` — луна и вордмарк первым элементом (один раз на открытую сессию);
+ * `cleared` — лента очищена `/clear`: пока она пуста, видна подсказка {@link CLEARED_EMPTY}.
+ */
+export function Transcript(props: {
+  view: SessionView;
+  banner?: boolean;
+  cleared?: boolean;
+}): ReactNode {
   const { view } = props;
+  const { color } = useTheme();
   const scroll = useRef<ScrollBoxRenderable>(null);
 
   // новый ход — снова вниз и прилипнуть
@@ -108,6 +127,11 @@ export function Transcript(props: { view: SessionView; banner?: boolean }): Reac
       stickyStart="bottom"
     >
       {props.banner ? <LunaBanner version={VERSION} /> : null}
+      {props.cleared && view.items.length === 0 && !view.busy ? (
+        <box marginLeft={3} marginRight={1} marginTop={1} flexShrink={0}>
+          <text fg={color.muted}>{CLEARED_EMPTY}</text>
+        </box>
+      ) : null}
       {view.items.map((item, i) => (
         <ItemView key={item.id} item={item} first={i === 0} />
       ))}

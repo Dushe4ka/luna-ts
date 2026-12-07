@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { ServerError } from "@luna/client";
 import type { ApprovalRequest, CommandInfo, WireDecision } from "@luna/protocol";
 import { FALLBACK_COMMANDS } from "@luna/react";
-import type { CapturedSpan, Renderable } from "@opentui/core";
+import { type CapturedSpan, type Renderable, TextAttributes } from "@opentui/core";
 import { useKeyboard } from "@opentui/react";
 import { testRender } from "@opentui/react/test-utils";
 import { act, type ReactNode, useState } from "react";
@@ -520,6 +520,38 @@ describe("ChoiceModal", () => {
           expect(sameColor(lit.fg, theme.color.on_primary)).toBe(true);
           const rest = spanWith(setup, "бета");
           expect(sameColor(rest.bg, lit.bg)).toBe(false);
+          // метка курсора не только цветом (решение B3): выделенная строка жирная
+          expect(lit.attributes & TextAttributes.BOLD).toBeTruthy();
+          expect(rest.attributes & TextAttributes.BOLD).toBeFalsy();
+        },
+      );
+    });
+
+    test(`выбор темы: строка под курсором жирная в теме ${id} (B3)`, async () => {
+      const theme = themeById(id);
+      await withRender(
+        <Frame theme={theme}>
+          <ThemeModal
+            current="moonlight"
+            themes={THEMES}
+            darkTerminal
+            onPreview={() => {}}
+            onPick={() => {}}
+          />
+        </Frame>,
+        async (setup) => {
+          const lit = spanExact(setup, specById("moonlight").title);
+          expect(sameColor(lit.bg, theme.color.primary)).toBe(true);
+          expect(lit.attributes & TextAttributes.BOLD).toBeTruthy();
+          const rest = spanExact(setup, specById("daymoon").title);
+          expect(rest.attributes & TextAttributes.BOLD).toBeFalsy();
+          await press(setup, () => setup.mockInput.pressArrow("down"));
+          expect(
+            spanExact(setup, specById("daymoon").title).attributes & TextAttributes.BOLD,
+          ).toBeTruthy();
+          expect(
+            spanExact(setup, specById("moonlight").title).attributes & TextAttributes.BOLD,
+          ).toBeFalsy();
         },
       );
     });
@@ -1024,16 +1056,33 @@ describe("ModalLayer", () => {
     );
   });
 
-  test("фон под модалкой затемнён (hex-тема)", async () => {
+  test("фон под модалкой — сплошной bg, текст под слоем не виден (решение B1)", async () => {
     await withRender(
       <Frame beneath={<text fg={DARK.color.text}>под модалкой</text>}>
         <ConfirmModal question="точно?" onAnswer={() => {}} />
       </Frame>,
       async (setup) => {
-        const under = spanWith(setup, "модалкой");
-        // Textual `ModalScreen`: фон темы на 60% поверх экрана — текст под модалкой тускнеет
-        expect(sameColor(under.fg, DARK.color.text)).toBe(false);
+        expect(frame(setup)).not.toContain("модалкой");
+        // ячейка в углу экрана, вне модалки: пробел на фоне `bg` темы, без прозрачности
+        const corner = cellAt(setup, 0, 0);
+        expect(corner.char).toBe(" ");
+        expect(sameColor(corner.span.bg, DARK.color.bg)).toBe(true);
+        expect(corner.span.bg.toInts()[3]).toBe(255);
       },
+    );
+  });
+
+  test("ANSI-тема: подложка тоже сплошная — вне модалки только пробелы (B1)", async () => {
+    await withRender(
+      <Frame theme={themeById("ansi-dark")} beneath={<SentinelField width={80} height={20} />}>
+        <ConfirmModal question="точно?" onAnswer={() => {}} />
+      </Frame>,
+      async (setup) => {
+        const text = frame(setup);
+        expect(text).toContain("точно?");
+        expect(text).not.toContain(SENTINEL);
+      },
+      { width: 80, height: 20 },
     );
   });
 
@@ -1158,10 +1207,16 @@ describe("критика дизайна: модалки", () => {
             expect([...row]).toHaveLength(rect.width);
             expect(row).not.toContain(SENTINEL);
           }
-          // за краем модалки — затемнённый экран со своими символами: поле действительно под ней
+          // решение пользователя B1: вне прямоугольника модалки — только пробелы подложки,
+          // поле под слоем не просвечивает
           const all = frame(setup).split("\n");
-          expect([...(all[rect.y] ?? "")][rect.x + rect.width]).toBe(SENTINEL);
-          expect([...(all[rect.y] ?? "")][rect.x - 1]).toBe(SENTINEL);
+          all.forEach((line, y) => {
+            [...line].forEach((ch, x) => {
+              const within =
+                x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+              if (!within) expect(ch).toBe(" ");
+            });
+          });
         },
         { width: 100, height: 30 },
       );

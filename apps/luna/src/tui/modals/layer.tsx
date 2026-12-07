@@ -1,6 +1,10 @@
 /**
  * Слой модалок TUI (аналог Textual `ModalScreen` в `PY/luna/tui`): модалки рисуются поверх
- * всего экрана по центру, фон под ними затемнён, клавиши получает только верхняя модалка.
+ * всего экрана по центру, клавиши получает только верхняя модалка.
+ *
+ * Фон под модалками (решение пользователя 2026-12-07): сплошной цвет `bg` во весь экран, глифы
+ * под ним не видны. Textual `ModalScreen { background: $background 60% }` просвечивал экран;
+ * здесь подложка непрозрачная — в любой теме, в том числе ANSI и `default`.
  *
  * Маршрутизация клавиш (Review Focus 3). OpenTUI сначала вызывает глобальные обработчики
  * (`useKeyboard`) в порядке подписки, затем — фокусный элемент. Слой подписывается первым
@@ -22,7 +26,6 @@
  * закрытии последней — возвращается на него.
  */
 import type { BoxRenderable, KeyEvent, PasteEvent, Renderable } from "@opentui/core";
-import { RGBA } from "@opentui/core";
 import { useKeyboard, usePaste, useRenderer } from "@opentui/react";
 import {
   Children,
@@ -49,11 +52,6 @@ export interface ModalKeys {
 type Register = (keys: { current: ModalKeys }) => () => void;
 
 const LayerContext = createContext<Register | null>(null);
-
-/** Затемнение фона: Textual `ModalScreen { background: $background 60% }`. */
-const DIM_ALPHA = 0.6;
-
-const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
 /** Лежит ли `node` внутри `root` (по цепочке родителей). */
 function inside(node: Renderable | null, root: Renderable | null): boolean {
@@ -163,10 +161,6 @@ export function ModalLayer(props: { children?: ReactNode }): ReactNode {
     };
   }, [renderer]);
 
-  // затемнение возможно только для truecolor-фона; ANSI-тема и `default` — без него
-  const bg = theme.spec.tokens.bg;
-  const dim = HEX_RE.test(bg) ? withAlpha(RGBA.fromHex(bg), DIM_ALPHA) : undefined;
-
   return (
     <LayerContext.Provider value={register}>
       <box
@@ -190,7 +184,7 @@ export function ModalLayer(props: { children?: ReactNode }): ReactNode {
             zIndex={i}
             alignItems="center"
             justifyContent="center"
-            {...(i === 0 && dim !== undefined ? { backgroundColor: dim } : {})}
+            {...(i === 0 ? { backgroundColor: theme.color.bg } : {})}
           >
             {modal}
           </box>
@@ -198,10 +192,4 @@ export function ModalLayer(props: { children?: ReactNode }): ReactNode {
       </box>
     </LayerContext.Provider>
   );
-}
-
-/** Тот же цвет с прозрачностью `alpha`. */
-function withAlpha(color: RGBA, alpha: number): RGBA {
-  const [r, g, b] = color.toInts();
-  return RGBA.fromInts(r ?? 0, g ?? 0, b ?? 0, Math.round(alpha * 255));
 }
