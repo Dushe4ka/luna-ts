@@ -52,6 +52,7 @@ export const BUILTIN_ORDER: readonly string[] = [
   "/new",
   "/commands",
   "/plan",
+  "/access",
   "/clear",
   "/exit",
 ];

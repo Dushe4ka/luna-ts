@@ -700,6 +700,14 @@ export function writeConfigTable(
   });
 }
 
+/**
+ * Уровень доступа конфига. Старое поле `yolo` поверх `access = "ask"` (конфиг, собранный
+ * вручную с `{ yolo: true }`) значит `auto`, как раньше.
+ */
+export function configAccess(cfg: Pick<LunaConfig, "access" | "yolo">): AccessLevel {
+  return cfg.access === "ask" && cfg.yolo ? "auto" : cfg.access;
+}
+
 /** Запоминает (`level`) или забывает (`null`) уровень доступа для папки в `[access.projects]`. */
 export function setProjectAccess(workdir: string, level: AccessLevel | null, env: Env): string {
   const key = toAbsPath(resolve(workdir));

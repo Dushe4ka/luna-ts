@@ -235,3 +235,51 @@ describe("--resume and --continue", () => {
     expect(launches).toHaveLength(0);
   });
 });
+
+describe("--access", () => {
+  /** Уровень сессии на сервере, как его видит TUI. */
+  const accessSeen = (): Promise<unknown> =>
+    new Promise((done) => {
+      deps.tuiLaunch = async (launch) => {
+        launches.push(launch);
+        const state = await launch.props.client.state(launch.props.sessionId, project);
+        done(state.access);
+        return 0;
+      };
+    });
+
+  test("--access edits — уровень новой сессии", async () => {
+    const seen = accessSeen();
+    expect(await main(["--access", "edits"], deps)).toBe(0);
+    expect(await seen).toBe("edits");
+  });
+
+  test("--continue --access auto меняет уровень продолжаемой сессии", async () => {
+    const id = seeded("прошлый разговор");
+    const seen = accessSeen();
+    expect(await main(["--continue", "--access", "auto"], deps)).toBe(0);
+    expect(launches[0]?.props.sessionId).toBe(id);
+    expect(await seen).toBe("auto");
+  });
+
+  test("неизвестный уровень — ошибка и код 2, TUI не открывается", async () => {
+    expect(await main(["--access", "всё"], deps)).toBe(2);
+    expect(errText()).toContain("luna: --access must be one of ask, edits, auto, full");
+    expect(launches).toHaveLength(0);
+  });
+
+  test("--access full спрашивает: «нет» — код 1, «да» — full", async () => {
+    const asked: string[] = [];
+    deps.ask = async (q) => {
+      asked.push(q);
+      return "n";
+    };
+    expect(await main(["--access", "full"], deps)).toBe(1);
+    expect(asked[0]).toContain("Полный доступ: Luna сможет менять любые файлы");
+    expect(launches).toHaveLength(0);
+    deps.ask = async () => "y";
+    const seen = accessSeen();
+    expect(await main(["--access", "full"], deps)).toBe(0);
+    expect(await seen).toBe("full");
+  });
+});

@@ -7,6 +7,7 @@
  */
 import { join } from "node:path";
 import {
+  type AccessLevel,
   Agent,
   type Approver,
   type AssemblyLog,
@@ -54,7 +55,7 @@ import {
   userStateDir,
   Workspace,
 } from "@luna/core";
-import { type LunaConfig, loadConfig } from "./config/config.ts";
+import { configAccess, type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
@@ -141,6 +142,11 @@ export interface BuildAgentOptions {
   provider?: Provider | (() => Provider);
   onWarn?: (text: string) => void;
   planFlag?: () => boolean;
+  /**
+   * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
+   * `config`.
+   */
+  accessLevel?: () => AccessLevel;
   hooks?: Hooks;
   /** Нет — подтверждения приходят через `session.decide`. */
   approver?: Approver;
@@ -258,7 +264,9 @@ export async function buildAgent(
 ): Promise<AgentBundle> {
   const env = opts.env ?? process.env;
   const onWarn = opts.onWarn ?? ((text: string) => console.warn(text));
-  const workspace = new Workspace(config.workdir);
+  const level = opts.accessLevel ?? (() => configAccess(config));
+  // в `full` файловые инструменты принимают пути вне проекта
+  const workspace = new Workspace(config.workdir, { allowOutside: () => level() === "full" });
   const workdir = workspace.root;
   const registry = mergeProviders(config.customProviders);
   if (config.ignoredExtra && !WARNED_EXTRA.has(workdir)) {
@@ -283,6 +291,7 @@ export async function buildAgent(
     rules,
     approvalTools: new Set([...DEFAULT_APPROVAL, ...EXTENSION_APPROVALS]),
     yolo: config.yolo,
+    access: level,
     planMode: opts.planFlag ?? false,
     workspace,
     persistRule: (rule, wholeTools) => {

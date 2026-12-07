@@ -43,6 +43,8 @@ function fakeEnv(fields: { workdir?: string; userCommands?: Map<string, UserComm
     setPlan: (on: boolean) => {
       plan = on;
     },
+    getAccess: () => null,
+    setAccess: () => {},
     rebuild: async () => {},
     switchModel: async () => {},
     switchProvider: async () => {},

@@ -15,7 +15,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { type Agent, EventLog, type PinnedFiles, Session, toAbsPath } from "@luna/core";
+import {
+  type AccessLevel,
+  type Agent,
+  EventLog,
+  type PinnedFiles,
+  Session,
+  toAbsPath,
+} from "@luna/core";
 import type { AgentBundle } from "../src/agent.ts";
 import {
   type CommandEnv,
@@ -111,6 +118,12 @@ class FakeEnv implements CommandEnv {
   }
 
   setPlan(): void {}
+
+  getAccess(): AccessLevel | null {
+    return null;
+  }
+
+  setAccess(): void {}
 
   async rebuild(): Promise<void> {
     if (this.failRebuild) throw this.failRebuild;

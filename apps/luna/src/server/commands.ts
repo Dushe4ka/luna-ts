@@ -5,11 +5,12 @@
  * Каждая команда — обработчик общего реестра (`../commands`), выполняемый над
  * {@link ServerEnv}.
  */
-import type { Agent, AgentManager, Session } from "@luna/core";
+import type { AccessLevel, Agent, AgentManager, Session } from "@luna/core";
 import { strip } from "@luna/core";
 import type { Hono } from "hono";
 import type { AgentBundle } from "../agent.ts";
 import {
+  type AccessScope,
   type CommandEnv,
   commandKind,
   dispatch,
@@ -20,7 +21,7 @@ import {
   toJson,
   type UserCommand,
 } from "../commands/index.ts";
-import type { LunaConfig } from "../config/config.ts";
+import { type LunaConfig, setConfigValues, setProjectAccess } from "../config/config.ts";
 import type { ServerState } from "./app.ts";
 import { runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
@@ -86,6 +87,23 @@ export class ServerEnv implements CommandEnv {
 
   setPlan(on: boolean): void {
     this.rt.setPlan(on);
+  }
+
+  getAccess(): AccessLevel | null {
+    return this.rt.access();
+  }
+
+  setAccess(level: AccessLevel, scope: AccessScope): void {
+    // сначала конфиг: ошибка записи не меняет и уровень сессии
+    if (scope === "project") {
+      // для папки пользовательский конфиг хранит только `full`; другие уровни папки задаёт
+      // её `.luna.toml`, поэтому запись `full` для папки здесь снимается
+      setProjectAccess(this.workdir, level === "full" ? "full" : null, this.rt.env);
+    } else if (scope === "always") {
+      setConfigValues({ "agent.access": level }, this.rt.env);
+    }
+    this.rt.setAccess(level);
+    this.cached = null;
   }
 
   liveTasks(): boolean {

@@ -25,9 +25,17 @@ describe("команды (перенос luna/tui/commands.py)", () => {
     const names = FALLBACK_COMMANDS.map((c) => c.name);
     expect(names[0]).toBe("/help");
     expect(names.at(-1)).toBe("/exit");
-    expect(names).toHaveLength(32);
+    expect(names).toHaveLength(33);
     expect(new Set(names).size).toBe(names.length);
-    for (const extra of ["/background", "/btw", "/steer", "/rewind", "/export", "/fork"]) {
+    for (const extra of [
+      "/background",
+      "/btw",
+      "/steer",
+      "/rewind",
+      "/export",
+      "/fork",
+      "/access",
+    ]) {
       expect(names).toContain(extra);
     }
     expect(FALLBACK_COMMANDS.find((c) => c.name === "/theme")).toEqual({

@@ -18,11 +18,20 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
-import { conversations, EventLog, type SessionInfo, toAbsPath, Workspace } from "@luna/core";
+import {
+  type AccessLevel,
+  conversations,
+  EventLog,
+  type SessionInfo,
+  toAbsPath,
+  Workspace,
+} from "@luna/core";
 import type { CliRenderer, CliRendererConfig } from "@opentui/core";
 import type { ReactNode } from "react";
+import { ACCESS_FLAG_ERROR, flagAccess, sessionAccess } from "../access.ts";
 import {
   type CliDeps,
+  confirmFullAccess,
   defaultConnect,
   ensureTrusted,
   errorText,
@@ -71,6 +80,8 @@ function parseTuiArgs(argv: string[]) {
       continue: { type: "boolean", short: "c", default: false },
       provider: { type: "string" },
       model: { type: "string" },
+      // ask / edits / auto / full — уровень новой сессии
+      access: { type: "string" },
     },
   });
 }
@@ -94,20 +105,26 @@ export async function runTui(argv: string[], deps: CliDeps, usage: string): Prom
     deps.err(`${usage}\n${errorText(err)}\n`);
     return 2;
   }
+  const access = flagAccess(values);
+  if (access === null) {
+    deps.err(`${ACCESS_FLAG_ERROR}\n`);
+    return 2;
+  }
   if (!isTerminal(deps)) {
     deps.err(`${NEEDS_TERMINAL}\n`);
     return 2;
   }
   const dbPath = appDbPath(deps.env);
   if (!(await ensureTrusted(deps, dbPath))) return 1;
+  if (access === "full" && !(await confirmFullAccess(deps))) return 1;
   try {
-    const config = resolveConfig(deps, values);
+    const config = resolveConfig(deps, { ...values, access });
     const workdir = config.workdir;
     const resumed =
       values.continue || values.resume !== undefined
         ? pickSession(dbPath, workdir, values.resume ?? null)
         : null;
-    return await openTui(deps, config, resumed);
+    return await openTui(deps, config, resumed, access);
   } catch (err) {
     if (!(err instanceof TuiExit)) throw err;
     deps.err(`${err.message}\n`);
@@ -121,12 +138,16 @@ export async function runTui(argv: string[], deps: CliDeps, usage: string): Prom
  */
 function resolveConfig(
   deps: CliDeps,
-  values: { provider?: string | undefined; model?: string | undefined },
+  values: {
+    provider?: string | undefined;
+    model?: string | undefined;
+    access?: AccessLevel | undefined;
+  },
 ): LunaConfig {
   let config: LunaConfig;
   try {
     config = loadConfig({
-      cli: { provider: values.provider, model: values.model },
+      cli: { provider: values.provider, model: values.model, access: values.access },
       env: deps.env,
       cwd: deps.cwd,
     });
@@ -189,7 +210,12 @@ function pickSession(dbPath: string, workdir: string, resume: string | null): st
 }
 
 /** Сервер, сессия, тема — и сам TUI. */
-async function openTui(deps: CliDeps, config: LunaConfig, resumed: string | null) {
+async function openTui(
+  deps: CliDeps,
+  config: LunaConfig,
+  resumed: string | null,
+  access: AccessLevel | undefined,
+) {
   let server: ServerAddress;
   try {
     server = await (deps.connect ?? defaultConnect)(deps.env, (text) => deps.err(`${text}\n`));
@@ -215,8 +241,21 @@ async function openTui(deps: CliDeps, config: LunaConfig, resumed: string | null
         sessionId = await client.createSession(config.workdir, {
           provider: config.provider,
           ...(config.model ? { model: config.model } : {}),
-          yolo: config.yolo,
+          ...sessionAccess(config, access),
         });
+      } catch (err) {
+        if (!(err instanceof ServerError)) throw err;
+        throw new TuiExit(`luna: ${err.message}`, 1);
+      }
+    } else if (access !== undefined) {
+      // продолжение разговора: флаг меняет уровень этой сессии, как `/access` (full уже
+      // подтверждён в терминале)
+      try {
+        await client.runCommand(
+          sessionId,
+          `/access ${access}${access === "full" ? " --confirmed" : ""}`,
+          config.workdir,
+        );
       } catch (err) {
         if (!(err instanceof ServerError)) throw err;
         throw new TuiExit(`luna: ${err.message}`, 1);

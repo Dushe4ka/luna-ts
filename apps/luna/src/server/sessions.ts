@@ -3,7 +3,7 @@
  * `PY/luna/server/sessions.py`).
  */
 import { resolve } from "node:path";
-import { conversations, descendants, toAbsPath } from "@luna/core";
+import { conversations, descendants, parseAccess, toAbsPath } from "@luna/core";
 import type { Hono } from "hono";
 import type { ServerState } from "./app.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
@@ -137,10 +137,11 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
   });
 
   /**
-   * Пустая сессия в папке. Необязательные `provider`, `model` (непустые строки) и `yolo`
-   * (bool) — настройки новой сессии от клиента (`luna run --provider/--model/--yes`):
-   * провайдер и модель закрепляются в состоянии сессии, как `/model`; yolo живёт, пока жив
-   * сервер.
+   * Пустая сессия в папке. Необязательные `provider`, `model` (непустые строки), `access`
+   * (`ask` / `edits` / `auto` / `full`) и старое `yolo` (bool, `true` = `auto`; `access`
+   * главнее) — настройки новой сессии от клиента (`luna run --provider/--model/--access`):
+   * они закрепляются в состоянии сессии, как `/model` и `/access`. `full` требует
+   * `confirm_full: true` (клиент спросил человека), иначе `400 confirm_full_required`.
    */
   app.post("/sessions", async (c) => {
     const body = await jsonObject(c.req.raw);
@@ -150,13 +151,29 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     const provider = optionalName(body.provider);
     const model = optionalName(body.model);
     const yolo = body.yolo ?? false;
-    if (provider === undefined || model === undefined || typeof yolo !== "boolean") {
+    const confirmFull = body.confirm_full ?? false;
+    const access =
+      body.access === undefined || body.access === null ? null : parseAccess(body.access);
+    if (
+      provider === undefined ||
+      model === undefined ||
+      typeof yolo !== "boolean" ||
+      typeof confirmFull !== "boolean" ||
+      (access === null && body.access !== undefined && body.access !== null)
+    ) {
       return c.json({ error: "bad_request" }, 400);
+    }
+    if (access === "full" && !confirmFull) {
+      return c.json({ error: "confirm_full_required" }, 400);
     }
     const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
     const workdir = toAbsPath(resolve(raw));
     const id = state.log.create(workdir);
-    state.runtimes.configure(id, workdir, { provider, model, yolo });
+    state.runtimes.configure(id, workdir, {
+      provider,
+      model,
+      access: access ?? (yolo ? "auto" : null),
+    });
     return c.json({ id });
   });
 

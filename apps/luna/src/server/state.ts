@@ -31,6 +31,7 @@ export function stateRoutes(app: Hono, state: ServerState): void {
       provider: cfg.provider,
       model: cfg.model,
       plan: runtime.state.plan,
+      access: runtime.access(),
       pinned: runtime.state.pinned.paths,
       usage_summary: usageSummary(runtime.session),
       undo_depth: await runtime.session.undoDepth(),

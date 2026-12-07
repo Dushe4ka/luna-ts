@@ -66,7 +66,12 @@ export interface SendOptions {
 export interface SessionOptions {
   provider?: string;
   model?: string;
+  /** Старое: `true` — уровень `auto`; `access` главнее. */
   yolo?: boolean;
+  /** Уровень доступа сессии (`ask` / `edits` / `auto` / `full`); нет — из конфига сервера. */
+  access?: string;
+  /** Человек подтвердил `full` (без этого сервер отвечает `400 confirm_full_required`). */
+  confirmFull?: boolean;
 }
 
 export interface AttachOptions {
@@ -148,6 +153,8 @@ export class LunaClient {
     if (options.provider) body.provider = options.provider;
     if (options.model) body.model = options.model;
     if (options.yolo) body.yolo = true;
+    if (options.access) body.access = options.access;
+    if (options.confirmFull) body.confirm_full = true;
     return field(await this.json("POST", "/sessions", { body }), "id") as string;
   }
 

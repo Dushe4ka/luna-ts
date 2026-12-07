@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type AccessLevel,
   type Agent,
   type AgentManager,
   EventLog,
@@ -100,6 +101,12 @@ class FakeEnv implements CommandEnv {
   }
 
   setPlan(): void {}
+
+  getAccess(): AccessLevel | null {
+    return null;
+  }
+
+  setAccess(): void {}
 
   async rebuild(): Promise<void> {}
 

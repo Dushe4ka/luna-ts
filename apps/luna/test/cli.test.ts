@@ -29,6 +29,7 @@ import {
 } from "@luna/core";
 import { assistantMessage, emptyUsage } from "@luna/protocol";
 import { type CliDeps, main, render, VERSION } from "../src/cli.ts";
+import { setProjectAccess } from "../src/config/config.ts";
 import { PROVIDERS } from "../src/config/providers.ts";
 import { existingAction, initPrompt } from "../src/extensions/initgen.ts";
 import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
@@ -1019,6 +1020,110 @@ describe("permission rules and --yes", () => {
     },
     60_000,
   );
+});
+
+describe("--access", () => {
+  let outside: string;
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "кли-снаружи-"));
+  });
+  afterEach(() => rmSync(outside, { recursive: true, force: true }));
+  /** Модель пишет файл вне проекта по абсолютному пути. */
+  const writeOutside = () =>
+    new FakeProvider([
+      assistantMessage([
+        {
+          type: "tool_call" as const,
+          id: "c1",
+          name: "write_file",
+          args: { file_path: join(outside, "out.txt"), content: "1" },
+          extra: {},
+        },
+      ]),
+      FakeProvider.text("done"),
+    ]);
+  const finished = () =>
+    stdout
+      .join("")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.event === "tool_finished");
+
+  for (const path of [["--no-server"], []]) {
+    const how = path.length ? " (--no-server)" : " (server)";
+    test(`--access full пишет вне проекта${how}`, async () => {
+      deps.makeProvider = writeOutside;
+      expect(await main(["run", "--json", "--access", "full", ...path, "x"], deps)).toBe(0);
+      expect(readFileSync(join(outside, "out.txt"), "utf8")).toBe("1");
+    });
+
+    test(`--yes без --access — вне проекта нельзя${how}`, async () => {
+      deps.makeProvider = writeOutside;
+      expect(await main(["run", "--json", "--yes", ...path, "x"], deps)).toBe(0);
+      expect(existsSync(join(outside, "out.txt"))).toBe(false);
+      expect(finished()[0]?.detail).toContain("outside the project");
+    });
+
+    test(`full папки из пользовательского конфига действует в luna run${how}`, async () => {
+      // cwd процесса — не папка проекта: ключ [access.projects] — папка проекта
+      expect(process.cwd()).not.toBe(dir);
+      setProjectAccess(dir, "full", deps.env);
+      deps.makeProvider = writeOutside;
+      expect(await main(["run", "--json", ...path, "x"], deps)).toBe(0);
+      expect(readFileSync(join(outside, "out.txt"), "utf8")).toBe("1");
+    });
+  }
+
+  test("--access главнее --yes", async () => {
+    deps.makeProvider = () =>
+      new FakeProvider([
+        assistantMessage([
+          {
+            type: "tool_call" as const,
+            id: "c1",
+            name: "write_file",
+            args: { file_path: "ok.txt", content: "1" },
+            extra: {},
+          },
+        ]),
+        FakeProvider.text("done"),
+      ]);
+    expect(await main(["run", "--json", "--yes", "--access", "ask", "x"], deps)).toBe(0);
+    expect(existsSync(join(dir, "ok.txt"))).toBe(false);
+    expect(finished()[0]?.detail).toContain("needs approval");
+  });
+
+  test("неизвестный уровень — ошибка и код 2", async () => {
+    expect(await main(["run", "--access", "всё", "x"], deps)).toBe(2);
+    expect(stderr.join("")).toContain("luna: --access must be one of ask, edits, auto, full");
+  });
+
+  test("в терминале --access full спрашивает; «нет» — ничего не делается", async () => {
+    const asked: string[] = [];
+    let made = false;
+    deps.isTty = true;
+    deps.ask = (q) => {
+      asked.push(q);
+      return Promise.resolve("n");
+    };
+    deps.makeProvider = () => {
+      made = true;
+      return writeOutside();
+    };
+    expect(await main(["run", "--json", "--access", "full", "--no-server", "x"], deps)).toBe(1);
+    expect(asked[0]).toContain("Полный доступ: Luna сможет менять любые файлы");
+    expect(asked[0]).toContain("[y/N]");
+    expect(made).toBe(false);
+  });
+
+  test("в терминале --access full с «да» работает", async () => {
+    deps.isTty = true;
+    deps.ask = () => Promise.resolve("y");
+    deps.makeProvider = writeOutside;
+    expect(await main(["run", "--json", "--access", "full", "--no-server", "x"], deps)).toBe(0);
+    expect(readFileSync(join(outside, "out.txt"), "utf8")).toBe("1");
+  });
 });
 
 describe("luna run through the server", () => {

@@ -5,9 +5,12 @@
  */
 import { existsSync } from "node:fs";
 import {
+  ACCESS_LEVELS,
+  type AccessLevel,
   comparePy,
   LunaError,
   ProviderError,
+  parseAccess,
   pyFixed,
   pyRepr,
   pySlice,
@@ -21,11 +24,12 @@ import {
   writeProjectFileAsync,
 } from "@luna/core";
 import { messageText, totalTokens } from "@luna/protocol";
+import { FULL_ACCESS_QUESTION } from "../access.ts";
 import { initPrompt } from "../extensions/initgen.ts";
 import * as diagnose from "../turn/diagnose.ts";
 import type { Notice, NoticeLevel } from "../turn/engine.ts";
 import { runVerify } from "../turn/verify.ts";
-import { type CommandEnv, type CommandResult, commandResult } from "./base.ts";
+import { type AccessScope, type CommandEnv, type CommandResult, commandResult } from "./base.ts";
 import { register } from "./registry.ts";
 
 const notice = (level: NoticeLevel, text: string): Notice => ({ level, text });
@@ -421,3 +425,86 @@ register("/plan", "toggle plan mode (blocks writes/execute)", "mutate", (env, ar
     effects: { plan: on },
   });
 });
+
+const ACCESS_LIST = ACCESS_LEVELS.join(", ");
+
+/** Флаг области `/access` → область. */
+const SCOPE_FLAGS: Readonly<Record<string, AccessScope>> = {
+  "--project": "project",
+  "--always": "always",
+};
+
+/** Что сказать после смены уровня в области `scope`. */
+function accessNotices(level: AccessLevel, scope: AccessScope): Notice[] {
+  if (scope === "always") {
+    return [notice("info", `access: ${level} (this session and the default in the user config)`)];
+  }
+  if (scope === "project" && level === "full") {
+    return [notice("info", "access: full (this session and new sessions in this folder)")];
+  }
+  if (scope === "project") {
+    return [
+      notice("info", `access: ${level} (this session)`),
+      notice(
+        "dim",
+        "the user config keeps only full for a folder, so full access for this folder is " +
+          `removed; to make ${level} the folder level, set [agent] access in its .luna.toml`,
+      ),
+    ];
+  }
+  return [notice("info", `access: ${level} (this session)`)];
+}
+
+register(
+  "/access",
+  `access level: ${ACCESS_LIST} (/access [level] [--project|--always])`,
+  "mutate",
+  (env, arg) => {
+    const current = env.getAccess();
+    if (current === null) return notices("dim", "access levels are not available here");
+    const words = arg.split(/\s+/).filter(Boolean);
+    const levels = words.filter((w) => !w.startsWith("--"));
+    const flags = words.filter((w) => w.startsWith("--"));
+    const unknown = flags.find((f) => f !== "--confirmed" && !(f in SCOPE_FLAGS));
+    if (unknown !== undefined) {
+      return notices("error", `unknown option ${pyRepr(unknown)}; use --project or --always`);
+    }
+    const scopes = flags.filter((f) => f in SCOPE_FLAGS);
+    if (scopes.length > 1) return notices("error", "use only one of --project and --always");
+    if (levels.length === 0) {
+      if (flags.length > 0) return notices("error", `name a level: ${ACCESS_LIST}`);
+      return commandResult({
+        choice: {
+          title: `Уровень доступа (сейчас: ${current})`,
+          options: ACCESS_LEVELS.map((level) => [level, level] as const),
+          resubmit: "/access {value}",
+        },
+      });
+    }
+    const level = levels.length === 1 ? parseAccess(levels[0]) : null;
+    if (level === null) {
+      return notices(
+        "error",
+        `unknown access level ${pyRepr(levels.join(" "))}; use one of: ${ACCESS_LIST}`,
+      );
+    }
+    const flag = scopes[0];
+    const scope: AccessScope = flag === undefined ? "session" : (SCOPE_FLAGS[flag] as AccessScope);
+    if (level === "full" && !flags.includes("--confirmed")) {
+      // переход на full — только после «да» человека: клиент присылает команду заново
+      return commandResult({
+        confirm: {
+          question: FULL_ACCESS_QUESTION,
+          resubmit: `/access full${flag === undefined ? "" : ` ${flag}`} --confirmed`,
+          cancelled: `access unchanged: ${current}`,
+        },
+      });
+    }
+    try {
+      env.setAccess(level, scope);
+    } catch (err) {
+      return notices("error", `/access failed: ${errorText(err)}`);
+    }
+    return commandResult({ notices: accessNotices(level, scope), effects: { access: level } });
+  },
+);

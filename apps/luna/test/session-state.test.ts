@@ -78,6 +78,28 @@ describe("SessionStateStore", () => {
     expect(open().load("t1", tmp).plan).toBe(true);
   });
 
+  test("access: an old table gets the column; the level round-trips; junk is null", () => {
+    const db = new Database(dbPath(env), { create: true });
+    db.run(
+      "CREATE TABLE luna_session_state (thread_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, " +
+        "provider TEXT, model TEXT, plan INTEGER NOT NULL DEFAULT 0, " +
+        "pinned TEXT NOT NULL DEFAULT '[]', pending_diagnostics TEXT NOT NULL DEFAULT '')",
+    );
+    db.run("INSERT INTO luna_session_state(thread_id, workdir) VALUES ('old', ?)", [tmp]);
+    db.close();
+    const store = open();
+    expect(store.load("old", tmp).access).toBeNull();
+    const state = store.load("t1", tmp);
+    expect(state.access).toBeNull();
+    state.access = "edits";
+    store.save(state);
+    expect(open().load("t1", tmp).access).toBe("edits");
+    const raw = new Database(dbPath(env));
+    raw.run("UPDATE luna_session_state SET access = 'всё' WHERE thread_id = 't1'");
+    raw.close();
+    expect(open().load("t1", tmp).access).toBeNull();
+  });
+
   test("sessions do not share state", () => {
     const store = open();
     const one = store.load("t1", tmp);

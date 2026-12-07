@@ -10,6 +10,7 @@
 import { resolve } from "node:path";
 import {
   type AbsPath,
+  type AccessLevel,
   type AgentManager,
   BackgroundTasks,
   type EventLog,
@@ -84,8 +85,6 @@ export interface SessionRuntimeOptions {
   env: Env;
   /** Почему журнал /undo выключен (`null` — включён или не нужен). */
   undoOff?: string | null;
-  /** Сессия без подтверждений (`POST /sessions` с `yolo`); запреты и `ask` действуют. */
-  yolo?: boolean;
 }
 
 /**
@@ -110,8 +109,6 @@ export class SessionRuntime {
   readonly background = new BackgroundTasks();
   /** Почему журнал /undo этой сессии выключен; `null` — включён. */
   readonly undoOff: string | null;
-  /** Без подтверждений (как `--yes` у `luna run`); `ask`-правила и запреты действуют. */
-  readonly yolo: boolean;
   /** Уведомление о выключенном журнале /undo уже показано клиенту. */
   private undoAnnounced = false;
   /** `reload_after` у сообщения (`/init`): пересобрать после этого хода. */
@@ -143,7 +140,6 @@ export class SessionRuntime {
     this.build = opts.build;
     this.env = opts.env;
     this.undoOff = opts.undoOff ?? null;
-    this.yolo = opts.yolo ?? false;
     this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
   }
 
@@ -219,10 +215,27 @@ export class SessionRuntime {
     }
   }
 
-  /** Провайдер, модель и yolo этой сессии поверх конфига проекта. */
+  /**
+   * Действующий уровень доступа: уровень сессии, иначе из конфига (папка из
+   * `[access.projects]`, пользовательский и проектный конфиг). Политика и рабочая папка
+   * агента читают его на каждом вызове, поэтому `/access` действует без пересборки. Неверный
+   * конфиг даёт `ask` (fail closed).
+   */
+  access(): AccessLevel {
+    return this.state.access ?? this.displayConfig().access;
+  }
+
+  /** Уровень доступа этой сессии (`null` — из конфига); сохраняется в состоянии сессии. */
+  setAccess(level: AccessLevel | null): void {
+    this.state.access = level;
+    this.save();
+  }
+
+  /** Провайдер, модель и уровень доступа этой сессии поверх конфига проекта. */
   private withSession(base: LunaConfig): LunaConfig {
     let cfg = base;
-    if (this.yolo) cfg = { ...cfg, yolo: true };
+    const access = this.state.access;
+    if (access !== null) cfg = { ...cfg, access, yolo: access === "auto" || access === "full" };
     if (this.state.provider !== null) {
       return { ...cfg, provider: this.state.provider, model: this.state.model };
     }
@@ -460,11 +473,6 @@ export class RuntimeRegistry {
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
   private readonly store: SessionStateStore;
-  /**
-   * Сессии без подтверждений (`POST /sessions` с `yolo`), чей runtime ещё не создан; только в
-   * памяти.
-   */
-  private readonly yolo = new Set<string>();
 
   constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
     this.build = build;
@@ -476,21 +484,21 @@ export class RuntimeRegistry {
   }
 
   /**
-   * Настройки новой сессии от клиента (`POST /sessions`): провайдер и модель — в состоянии
-   * сессии (как `/model`), yolo — в памяти сервера.
+   * Настройки новой сессии от клиента (`POST /sessions`): провайдер, модель и уровень доступа
+   * сразу пишутся в состояние сессии (как `/model` и `/access`) и переживают перезапуск
+   * сервера.
    */
   configure(
     sessionId: string,
     workdir: string,
-    opts: { provider: string | null; model: string | null; yolo: boolean },
+    opts: { provider: string | null; model: string | null; access: AccessLevel | null },
   ): void {
-    if (opts.provider !== null || opts.model !== null) {
-      const state = this.store.load(sessionId, workdir);
-      state.provider = opts.provider;
-      state.model = opts.model;
-      this.store.save(state);
-    }
-    if (opts.yolo) this.yolo.add(sessionId);
+    if (opts.provider === null && opts.model === null && opts.access === null) return;
+    const state = this.store.load(sessionId, workdir);
+    state.provider = opts.provider;
+    state.model = opts.model;
+    state.access = opts.access;
+    this.store.save(state);
   }
 
   /** Runtime, если он загружен. */
@@ -587,8 +595,6 @@ export class RuntimeRegistry {
       build: this.build,
       env: this.env,
       undoOff,
-      // флаг переходит в runtime: выгрузка или удаление runtime забывает его вместе с ним
-      yolo: this.yolo.delete(sessionId),
     });
     if (this.deleting.has(sessionId)) {
       await runtime.aclose();
@@ -606,7 +612,6 @@ export class RuntimeRegistry {
 
   /** Забыть и закрыть runtime. */
   async drop(sessionId: string): Promise<void> {
-    this.yolo.delete(sessionId);
     const runtime = this.items.get(sessionId);
     if (runtime === undefined) return;
     this.items.delete(sessionId);
@@ -668,6 +673,8 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       previous: runtime.currentBundle,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
+      // уровень доступа сессии: `/access` действует со следующего вызова инструмента
+      accessLevel: () => runtime.access(),
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит
       hooks: makeHooks(
         () => (runtime.hadGoodConfig ? runtime.state : null),
