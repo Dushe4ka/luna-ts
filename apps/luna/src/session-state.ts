@@ -133,6 +133,10 @@ export class SessionStateStore {
           if (!columns.includes("access")) {
             d.run("ALTER TABLE luna_session_state ADD COLUMN access TEXT");
           }
+          // папка материалов личной беседы («Личное»)
+          if (!columns.includes("materials")) {
+            d.run("ALTER TABLE luna_session_state ADD COLUMN materials TEXT");
+          }
           for (const [name, type] of STATUS_COLUMNS) {
             if (!columns.includes(name)) {
               d.run(`ALTER TABLE luna_session_state ADD COLUMN ${name} ${type}`);
@@ -240,6 +244,52 @@ export class SessionStateStore {
     } catch {
       return null;
     }
+  }
+
+  // -- папка материалов «Личного» ----------------------------------------------------
+
+  /** Папка материалов сессии; не задана — `null`. */
+  materials(sessionId: string): string | null {
+    if (this.db === null) return null;
+    try {
+      const row = this.db
+        .query<{ materials: string | null }, [string]>(
+          "SELECT materials FROM luna_session_state WHERE thread_id = ?",
+        )
+        .get(sessionId);
+      return row?.materials ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Папки материалов всех сессий, у которых они заданы. */
+  allMaterials(): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.db === null) return out;
+    try {
+      for (const row of this.db
+        .query<{ thread_id: string; materials: string }, []>(
+          "SELECT thread_id, materials FROM luna_session_state WHERE materials IS NOT NULL",
+        )
+        .all()) {
+        out.set(row.thread_id, row.materials);
+      }
+    } catch {
+      // best effort
+    }
+    return out;
+  }
+
+  /** Закрепить папку материалов за сессией (строки нет — создаётся). */
+  setMaterials(sessionId: string, workdir: string, path: string): void {
+    this.write(
+      "INSERT INTO luna_session_state(thread_id, workdir, materials) VALUES (?, ?, ?) " +
+        "ON CONFLICT(thread_id) DO UPDATE SET materials = excluded.materials",
+      sessionId,
+      workdir,
+      path,
+    );
   }
 
   /** Выполнить запись; ошибка базы глушится (best effort). */

@@ -144,6 +144,8 @@ export interface BuildAgentOptions {
   provider?: Provider | (() => Provider);
   onWarn?: (text: string) => void;
   planFlag?: () => boolean;
+  /** Дополнительная строка системного промпта (папка материалов «Личного»); `null` — нет. */
+  extraSystem?: () => string | null;
   /**
    * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
    * `config`.
@@ -261,6 +263,12 @@ function mergeTools(
 
 /** Папки, о чьём `[agent] extra` уже предупредили в этом процессе. */
 const WARNED_EXTRA = new Set<string>();
+
+/** Дополнительная строка промпта с переводом строки перед ней или пусто. */
+function extraLine(extra: (() => string | null) | undefined): string {
+  const line = extra?.() ?? null;
+  return line ? `\n${line}\n` : "";
+}
 
 /**
  * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`,
@@ -454,7 +462,10 @@ export async function buildAgent(
       model,
       tools,
       system: () =>
-        buildSystemPrompt(LUNA_SYSTEM_PROMPT, { root: workdir, skills: discover(dirs()) }),
+        buildSystemPrompt(`${LUNA_SYSTEM_PROMPT}${extraLine(opts.extraSystem)}`, {
+          root: workdir,
+          skills: discover(dirs()),
+        }),
       policy,
       workspace,
       sandbox,

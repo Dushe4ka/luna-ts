@@ -2,10 +2,21 @@
  * Маршруты сессий поверх журнала событий ядра: список, создание, удаление (порт
  * `PY/luna/server/sessions.py`).
  */
+import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { conversations, descendants, parseAccess, type SessionInfo, toAbsPath } from "@luna/core";
+import {
+  type AbsPath,
+  conversations,
+  descendants,
+  ProjectIndex,
+  parseAccess,
+  type SessionInfo,
+  toAbsPath,
+} from "@luna/core";
 import type { Hono } from "hono";
+import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
+import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
 import { trustError } from "./trust.ts";
 
@@ -108,6 +119,17 @@ function optionalName(value: unknown): string | null | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+/** Путь как ключ сравнения папок. */
+const norm = (path: string): string => toAbsPath(resolve(path));
+
+/** Поля папки материалов беседы «Личного» для строки списка. */
+function materialsFields(path: string | undefined): {
+  materials: string | null;
+  materials_exists: boolean;
+} {
+  return { materials: path ?? null, materials_exists: path !== undefined && existsSync(path) };
+}
+
 /** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
@@ -129,6 +151,8 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     }
     const saved = state.runtimes.store.statuses();
     const now = nowSeconds();
+    const personal = personalKey(state.env);
+    const materialsBy = state.runtimes.store.allMaterials();
     const sessions = infos.map((info) => {
       const running = state.runtimes.running(info.id);
       const fields = saved.get(info.id) ?? null;
@@ -148,6 +172,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
           ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
           : {}),
         ...(all && fields?.access ? { access: fields.access } : {}),
+        ...(norm(info.workdir) === personal ? materialsFields(materialsBy.get(info.id)) : {}),
       };
     });
     return c.json({ sessions });
@@ -163,8 +188,15 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
   app.post("/sessions", async (c) => {
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
-    const error = trustError(state.trustCheck, body.workdir);
-    if (error !== null) return error;
+    const personal = body.personal === true;
+    if (body.personal !== undefined && typeof body.personal !== "boolean") {
+      return c.json({ error: "bad_request" }, 400);
+    }
+    // «Личное»: `workdir` из тела игнорируется, папка берётся из настроек сервера
+    if (!personal) {
+      const error = trustError(state.trustCheck, body.workdir);
+      if (error !== null) return error;
+    }
     const provider = optionalName(body.provider);
     const model = optionalName(body.model);
     const yolo = body.yolo ?? false;
@@ -183,15 +215,31 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     if (access === "full" && !confirmFull) {
       return c.json({ error: "confirm_full_required" }, 400);
     }
-    const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
-    const workdir = toAbsPath(resolve(raw));
+    let workdir: AbsPath;
+    if (personal) {
+      try {
+        const index = new ProjectIndex(dbPath(state.env));
+        try {
+          const known = index.isTrusted(toAbsPath(personalDir(state.env)));
+          workdir = ensurePersonal(state.env, index);
+          if (!known) state.status.publish({ event: "projects_changed" });
+        } finally {
+          index.close();
+        }
+      } catch (err) {
+        return c.json({ error: "personal_failed", detail: String(err) }, 500);
+      }
+    } else {
+      const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
+      workdir = toAbsPath(resolve(raw));
+    }
     const id = state.log.create(workdir);
     state.runtimes.configure(id, workdir, {
       provider,
       model,
       access: access ?? (yolo ? "auto" : null),
     });
-    return c.json({ id });
+    return c.json(personal ? { id, workdir } : { id });
   });
 
   /**
@@ -202,6 +250,9 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
    */
   app.delete("/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
+    const files = c.req.query("files") ?? "keep";
+    if (files !== "keep" && files !== "delete") return c.json({ error: "bad_request" }, 400);
+    const materials = state.runtimes.store.materials(sessionId);
     const registry = state.runtimes;
     const ids = [sessionId, ...descendants(state.log, sessionId)];
     if (ids.some((sid) => busy(registry, sid))) {
@@ -216,6 +267,18 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       for (const sid of ids) registry.deleting.delete(sid);
     }
     if (deleted) state.status.removed(sessionId);
-    return c.json({ deleted });
+    // файлы только после удаления сессии и только внутри папки «Личного»
+    let filesDeleted = false;
+    if (deleted && files === "delete" && materials !== null && existsSync(materials)) {
+      if (insideReal(personalDir(state.env), materials)) {
+        try {
+          rmSync(materials, { recursive: true, force: true });
+          filesDeleted = true;
+        } catch {
+          // папку не удалось убрать: сессия уже удалена, клиент увидит files_deleted: false
+        }
+      }
+    }
+    return c.json({ deleted, ...(materials !== null ? { files_deleted: filesDeleted } : {}) });
   });
 }

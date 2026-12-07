@@ -7,7 +7,8 @@
  * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
  * здесь — только состояние сессии вокруг них.
  */
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   type AbsPath,
   type AccessLevel,
@@ -31,6 +32,7 @@ import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts"
 import { LunaConfigError } from "../config/credentials.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
+import { materialsName, personalKey } from "./personal.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -86,6 +88,8 @@ export interface SessionRuntimeOptions {
   env: Env;
   /** Почему журнал /undo выключен (`null` — включён или не нужен). */
   undoOff?: string | null;
+  /** Папка материалов беседы «Личного» (закрепляется при первом обращении); не «Личное» — `null`. */
+  materials?: () => string | null;
 }
 
 /**
@@ -118,6 +122,7 @@ export class SessionRuntime {
   reloadRequested = false;
   private readonly store: SessionStateStore;
   private readonly build: SessionBuild;
+  private readonly materialsOf: () => string | null;
   private bundleValue: AgentBundle | null = null;
   private readonly bundleLock = new AsyncLock();
   /** Закрытия старых бандлов, отложенные до конца их фоновых задач. */
@@ -144,7 +149,21 @@ export class SessionRuntime {
     this.build = opts.build;
     this.env = opts.env;
     this.undoOff = opts.undoOff ?? null;
+    this.materialsOf = opts.materials ?? (() => null);
     this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
+  }
+
+  /**
+   * Строка системного промпта про папку материалов беседы «Личного»; для обычной папки —
+   * `null`. Сама папка создаётся агентом при записи первого файла.
+   */
+  personalNote(): string | null {
+    const path = this.materialsOf();
+    if (path === null) return null;
+    return (
+      `Save any files you create for the user into "${path}" ` +
+      "(create the folder when you write the first file). Do not create it otherwise."
+    );
   }
 
   /** Ждёт ли сессия слот модели (предел одновременных запросов процесса): статус `queued`. */
@@ -533,6 +552,27 @@ export class RuntimeRegistry {
     this.store.save(state);
   }
 
+  /**
+   * Папка материалов беседы «Личного»: вычисляется при первом обращении (первый ход) из даты
+   * создания и названия и больше не меняется. Для другой папки — `null`. Занятое другой
+   * беседой имя получает суффикс ` (2)`, ` (3)`…
+   */
+  materialsFor(sessionId: string, workdir: string): string | null {
+    if (workdir !== personalKey(this.env)) return null;
+    const stored = this.store.materials(sessionId);
+    if (stored !== null) return stored;
+    const info = this.log.info(sessionId);
+    if (info === null) return null;
+    const base = materialsName(info.created, info.title);
+    const taken = new Set(this.store.allMaterials().values());
+    let path = join(workdir, base);
+    for (let n = 2; taken.has(path) || existsSync(path); n += 1) {
+      path = join(workdir, `${base} (${n})`);
+    }
+    this.store.setMaterials(sessionId, workdir, path);
+    return path;
+  }
+
   /** Узнавать о каждом новом загруженном runtime; возвращает отписку. */
   onLoaded(listener: (runtime: SessionRuntime) => void): () => void {
     this.loadedListeners.add(listener);
@@ -635,6 +675,7 @@ export class RuntimeRegistry {
       build: this.build,
       env: this.env,
       undoOff,
+      materials: () => this.materialsFor(sessionId, resolved),
     });
     if (this.deleting.has(sessionId)) {
       await runtime.aclose();
@@ -723,6 +764,7 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       previous: runtime.currentBundle,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
+      extraSystem: () => runtime.personalNote(),
       // уровень доступа сессии: `/access` действует со следующего вызова инструмента
       accessLevel: () => runtime.access(),
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит

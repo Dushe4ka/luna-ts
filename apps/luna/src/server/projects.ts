@@ -3,12 +3,14 @@
  * доверием, о котором клиент уже спросил пользователя) и удаление из списка.
  */
 import { existsSync, statSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { type AbsPath, ProjectIndex, realpathLoose, toAbsPath } from "@luna/core";
 import type { ProjectRow } from "@luna/protocol";
 import type { Hono } from "hono";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
+import { personalKey } from "./personal.ts";
+import { absolute } from "./trust.ts";
 
 const BUSY = new Set(["running", "queued", "waiting"]);
 
@@ -41,11 +43,12 @@ function rowOf(state: ServerState, path: string, snapshot = state.status.snapsho
     if (norm(session.workdir) !== path) continue;
     if (session.status !== "idle") counts[session.status] += 1;
   }
+  const personal = path === personalKey(state.env);
   return {
     workdir: path,
     // `basename` понимает и `\`, и `/` (Windows), кириллица остаётся как есть
-    name: basename(path) || path,
-    kind: "project",
+    name: personal ? "Личное" : basename(path) || path,
+    kind: personal ? "personal" : "project",
     exists: isDirectory(path),
     counts,
   };
@@ -65,18 +68,30 @@ function folderBusy(state: ServerState, path: string): boolean {
     );
 }
 
+/** Реальный путь; цикл симлинков и т. п. — сохранённый путь, чтобы не ронять весь список. */
+function safeReal(path: string): string {
+  try {
+    return realpathLoose(path);
+  } catch {
+    return path;
+  }
+}
+
 /** `GET/POST/DELETE /projects`. */
 export function projectRoutes(app: Hono, state: ServerState): void {
   app.get("/projects", (c) => {
     const snapshot = state.status.snapshot();
     const trusted = withIndex(state, (index) => index.list()).filter((p) => p.trusted);
-    return c.json({ projects: trusted.map((p) => rowOf(state, realpathLoose(p.path), snapshot)) });
+    const rows = trusted.map((p) => rowOf(state, safeReal(p.path), snapshot));
+    // «Личное» — первым и только когда его папка уже доверена (с первой личной беседы)
+    rows.sort((a, b) => Number(b.kind === "personal") - Number(a.kind === "personal"));
+    return c.json({ projects: rows });
   });
 
   app.post("/projects", async (c) => {
     const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
     const workdir = body?.workdir;
-    if (typeof workdir !== "string" || !workdir || !isAbsolute(workdir) || body?.trust !== true) {
+    if (typeof workdir !== "string" || !workdir || !absolute(workdir) || body?.trust !== true) {
       return c.json({ error: "bad_request" }, 400);
     }
     if (!isDirectory(workdir)) return c.json({ error: "not_a_directory" }, 400);
@@ -92,10 +107,10 @@ export function projectRoutes(app: Hono, state: ServerState): void {
 
   app.delete("/projects", (c) => {
     const workdir = c.req.query("workdir");
-    if (!workdir || !isAbsolute(workdir)) return c.json({ error: "bad_request" }, 400);
+    if (!workdir || !absolute(workdir)) return c.json({ error: "bad_request" }, 400);
     const path = norm(workdir);
     const known = withIndex(state, (index) => index.list()).some(
-      (p) => p.trusted && realpathLoose(p.path) === path,
+      (p) => p.trusted && safeReal(p.path) === path,
     );
     if (!known) return c.json({ error: "not_found" }, 404);
     if (folderBusy(state, path)) return c.json({ error: "session_busy" }, 409);
