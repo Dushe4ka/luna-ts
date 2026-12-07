@@ -19,6 +19,7 @@ import { z } from "zod";
 import { LunaError, ToolError } from "../errors.ts";
 import { argsPreview, type Tool } from "../tools/base.ts";
 import type { Workspace } from "../workspace.ts";
+import { type AccessLevel, EDIT_TOOLS } from "./access.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
 import { pyRepr, pyStr, pyTruthy } from "./pystr.ts";
 import {
@@ -149,6 +150,8 @@ export interface PolicyOptions {
   rules?: Rules;
   approvalTools?: ReadonlySet<string>;
   yolo?: boolean;
+  /** Уровень доступа (значение или геттер — уровень сессии меняется командой /access). */
+  access?: AccessLevel | (() => AccessLevel);
   planMode?: boolean | (() => boolean);
   workspace?: Workspace;
   /** Сохранить правило; `wholeTools` — для `appendRule` (см. `checkRuleSafe`). */
@@ -186,6 +189,7 @@ export class Policy {
   readonly persistRule: ((rule: string, wholeTools: ReadonlySet<string>) => void) | null;
   readonly anchors: AnchorTracker | null;
   readonly platform: PolicyPlatform;
+  private readonly accessOpt: AccessLevel | (() => AccessLevel);
   /**
    * Имена инструментов, спросивших по флагу `requiresApproval` (общие с дочерними
    * политиками): «всегда» может разрешить такой инструмент целиком.
@@ -201,10 +205,17 @@ export class Policy {
     }
     this.approvalTools = new Set(opts.approvalTools ?? DEFAULT_APPROVAL);
     this.yolo = opts.yolo ?? false;
+    // `yolo` остаётся полем ради совместимости; без `access` он означает `auto`
+    this.accessOpt = opts.access ?? (this.yolo ? "auto" : "ask");
     this.planMode = opts.planMode ?? false;
     this.persistRule = opts.persistRule ?? null;
     this.anchors =
       opts.anchors ?? (this.workspace !== null ? new AnchorTracker(this.workspace.root) : null);
+  }
+
+  /** Текущий уровень доступа. */
+  get level(): AccessLevel {
+    return typeof this.accessOpt === "function" ? this.accessOpt() : this.accessOpt;
   }
 
   /** `true`, пока режим плана отклоняет мутирующие вызовы. */
@@ -231,6 +242,9 @@ export class Policy {
     try {
       return this.workspace.rel(resolved);
     } catch {
+      // в `full` путь вне проекта — настоящий абсолютный путь с `/`: так deny-правила с
+      // абсолютным шаблоном ловят и `..`, и симлинки
+      if (this.level === "full") return resolved.replaceAll("\\", "/");
       // Python: `relative_to` после `resolve` — `ValueError` → None (а не сырой путь)
       return null;
     }
@@ -270,7 +284,12 @@ export class Policy {
           "process, or a formatter) — read it again before retrying",
       };
     }
-    if (match === "allow" || (this.yolo && match !== "ask")) return { action: "allow" };
+    const level = this.level;
+    if (match === "allow" || level === "full") return { action: "allow" };
+    if (level === "auto" && match !== "ask") return { action: "allow" };
+    if (level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {
+      return { action: "allow" };
+    }
     if (match === "ask" || needsApproval) {
       const request: ApprovalRequest = {
         call_id: "",
@@ -327,6 +346,7 @@ export class Policy {
       rules: this.rules,
       approvalTools: this.approvalTools,
       yolo: this.yolo,
+      access: this.accessOpt,
       planMode: this.planMode,
       platform: this.platform,
       ...(target !== null ? { workspace: target } : {}),

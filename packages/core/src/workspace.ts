@@ -39,9 +39,12 @@ export const IGNORED_DIRS: ReadonlySet<string> = new Set([
 /** Корень проекта и правила, по которым пути агента разрешаются внутрь него. */
 export class Workspace {
   readonly root: AbsPath;
+  /** Пока `true` (уровень `full`), файловые пути могут указывать за пределы проекта. */
+  private readonly allowOutside: () => boolean;
 
-  constructor(root: string) {
+  constructor(root: string, opts: { allowOutside?: () => boolean } = {}) {
     this.root = realpathLoose(root) as AbsPath;
+    this.allowOutside = opts.allowOutside ?? (() => false);
   }
 
   /** Абсолютный путь для пути агента или `ToolError` (`outside_workspace` / `invalid_path`). */
@@ -65,6 +68,10 @@ export class Workspace {
     if (ROOT_FORMS.has(raw)) return this.root;
 
     let candidate = expandHome(raw);
+    if (this.allowOutside() && (foreign || isAbsolute(candidate) || raw.startsWith("/"))) {
+      // `full`: абсолютный путь возвращается как есть (настоящий путь), без переназначения
+      return this.real(candidate) as AbsPath;
+    }
     if (foreign) {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
     } else if (isAbsolute(candidate) || raw.startsWith("/")) {
@@ -82,7 +89,7 @@ export class Workspace {
       candidate = join(this.root, candidate);
     }
     const resolved = this.real(candidate);
-    if (!this.under(resolved)) throw this.outside(raw);
+    if (!this.under(resolved) && !this.allowOutside()) throw this.outside(raw);
     return resolved as AbsPath;
   }
 
@@ -93,7 +100,7 @@ export class Workspace {
     if (name === "" || name === "." || name === "..") return this.resolve(norm);
     const parent = this.resolve(join(norm, ".."));
     const entry = join(parent, name);
-    if (!this.under(entry)) throw this.outside(path);
+    if (!this.under(entry) && !this.allowOutside()) throw this.outside(path);
     return entry as AbsPath;
   }
 

@@ -14,6 +14,7 @@ export * from "./platform/filelock.ts";
 export * from "./platform/git.ts";
 export * from "./platform/paths.ts";
 export * from "./platform/process.ts";
+export * from "./policy/access.ts";
 export * from "./policy/fnmatch.ts";
 export * from "./policy/platform.ts";
 export * from "./policy/policy.ts";

@@ -1,0 +1,143 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type AccessLevel, Policy, parseAccess, Rules, Workspace } from "../src/index.ts";
+
+const tool = (name: string, extra: Record<string, unknown> = {}) =>
+  ({ name, mutating: !["read_file", "ls", "glob", "grep"].includes(name), ...extra }) as never;
+
+function setup(access: AccessLevel, rules: Record<string, string[]> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "доступ-"));
+  const outside = mkdtempSync(join(tmpdir(), "снаружи-"));
+  writeFileSync(join(outside, "notes.txt"), "x");
+  let level = access;
+  const workspace = new Workspace(root, { allowOutside: () => level === "full" });
+  const policy = new Policy({ rules: new Rules(rules), workspace, access: () => level });
+  return {
+    root,
+    outside,
+    policy,
+    workspace,
+    set: (next: AccessLevel) => {
+      level = next;
+    },
+    done: () => {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("parseAccess", () => {
+  test("четыре уровня, остальное — null", () => {
+    expect(["ask", "edits", "auto", "full"].map(parseAccess)).toEqual([
+      "ask",
+      "edits",
+      "auto",
+      "full",
+    ]);
+    expect(parseAccess("yolo")).toBeNull();
+    expect(parseAccess(1)).toBeNull();
+  });
+});
+
+describe("уровни доступа", () => {
+  test("ask: чтение без вопроса, правка спрашивает", () => {
+    const s = setup("ask");
+    expect(s.policy.check(tool("read_file"), { file_path: "a.txt" }).action).toBe("allow");
+    expect(s.policy.check(tool("write_file"), { file_path: "a.txt", content: "" }).action).toBe(
+      "ask",
+    );
+    s.done();
+  });
+
+  test("edits: правка в проекте без вопроса, команды и удаление спрашивают", () => {
+    const s = setup("edits");
+    expect(s.policy.check(tool("edit_file"), { file_path: "a.txt" }).action).toBe("allow");
+    expect(s.policy.check(tool("execute"), { command: "ls" }).action).toBe("ask");
+    expect(s.policy.check(tool("delete"), { path: "a.txt" }).action).toBe("ask");
+    s.done();
+  });
+
+  test("edits: правило ask для пути по-прежнему спрашивает", () => {
+    const s = setup("edits", { ask: ["write:src/**"] });
+    expect(s.policy.check(tool("write_file"), { file_path: "src/x.ts", content: "" }).action).toBe(
+      "ask",
+    );
+    s.done();
+  });
+
+  test("auto: всё в проекте без вопроса, кроме правил ask", () => {
+    const s = setup("auto", { ask: ["execute:rm *"] });
+    expect(s.policy.check(tool("execute"), { command: "bun test" }).action).toBe("allow");
+    expect(s.policy.check(tool("execute"), { command: "rm -rf x" }).action).toBe("ask");
+    s.done();
+  });
+
+  test("full: правила ask не действуют, deny действует", () => {
+    const s = setup("full", { ask: ["execute:rm *"], deny: ["fs:.env"] });
+    expect(s.policy.check(tool("execute"), { command: "rm -rf x" }).action).toBe("allow");
+    expect(s.policy.check(tool("read_file"), { file_path: ".env" }).action).toBe("deny");
+    s.done();
+  });
+
+  test("full: MCP с requiresApproval без вопроса", () => {
+    const s = setup("full");
+    expect(s.policy.check(tool("crm_create", { requiresApproval: true }), {}).action).toBe("allow");
+    s.done();
+  });
+
+  test("full: файл вне проекта — можно; ниже full — вне проекта нельзя", () => {
+    const s = setup("full");
+    const path = join(s.outside, "notes.txt");
+    expect(() => s.workspace.resolve(path)).not.toThrow();
+    expect(s.policy.check(tool("write_file"), { file_path: path, content: "" }).action).toBe(
+      "allow",
+    );
+    s.set("auto");
+    expect(() => s.workspace.resolve(path)).toThrow(/outside the project/);
+    s.done();
+  });
+
+  test("full: deny по абсолютному пути ловит и прямой путь, и путь через ..", () => {
+    const s = setup("full");
+    mkdirSync(join(s.outside, ".ssh"));
+    // настоящий путь: на macOS tmpdir — симлинк /var → /private/var
+    const secret = realpathSync(join(s.outside, ".ssh"));
+    writeFileSync(join(secret, "id_rsa"), "k");
+    const rules = new Rules({ deny: [`fs:${secret.replaceAll("\\", "/")}/**`] });
+    const policy = new Policy({ rules, workspace: s.workspace, access: "full" });
+    expect(policy.check(tool("read_file"), { file_path: join(secret, "id_rsa") }).action).toBe(
+      "deny",
+    );
+    const viaDots = join(s.root, "..", secret.split(/[\\/]/).slice(-2).join("/"), "id_rsa");
+    expect(policy.check(tool("read_file"), { file_path: viaDots }).action).toBe("deny");
+    s.done();
+  });
+
+  test("full: симлинк из проекта наружу разрешается в настоящий путь и попадает под deny", () => {
+    const s = setup("full");
+    writeFileSync(join(s.outside, "secret.txt"), "k");
+    const secret = realpathSync(join(s.outside, "secret.txt"));
+    symlinkSync(secret, join(s.root, "link.txt"));
+    const rules = new Rules({ deny: [`fs:${secret.replaceAll("\\", "/")}`] });
+    const policy = new Policy({ rules, workspace: s.workspace, access: "full" });
+    expect(policy.check(tool("read_file"), { file_path: "link.txt" }).action).toBe("deny");
+    s.done();
+  });
+
+  test("режим плана запрещает правки даже в full", () => {
+    const root = mkdtempSync(join(tmpdir(), "план-"));
+    const policy = new Policy({ workspace: new Workspace(root), access: "full", planMode: true });
+    expect(policy.check(tool("write_file"), { file_path: "a.txt", content: "" }).action).toBe(
+      "deny",
+    );
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("yolo без access — это auto", () => {
+    expect(new Policy({ yolo: true }).level).toBe("auto");
+    expect(new Policy({}).level).toBe("ask");
+  });
+});
