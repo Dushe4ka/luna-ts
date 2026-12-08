@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 import type { LunaBridge } from "../../shared/bridge.ts";
 
 declare global {

@@ -27,7 +27,8 @@
       "!packages/protocol/test/fixtures/python-wire.json",
       "!packages/core/test/fixtures/policy",
       "!.superpowers",
-      "!docs"
+      "!docs",
+      "!apps/desktop/src/renderer/src/styles/tokens.css"
     ]
   },
   "overrides": [

@@ -1,0 +1,120 @@
+/* Источник: Luna Desktop, apps/desktop/src/renderer/src/styles/tokens.css (значения не менять). */
+/*
+ * Токены Луны (спека §7). Все цвета, радиусы, тени и отступы — только здесь.
+ * Значения цветов совпадают с src/shared/ui/palette.ts: там их проверяет тест контраста.
+ * Без data-theme действует тёмная палитра (значок и панель до перехода на темы).
+ */
+
+:root {
+  --font: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
+
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-16: 16px;
+  --fs-20: 20px;
+  --fs-28: 28px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+
+  --radius-s: 8px;
+  --radius: 12px;
+  --radius-l: 18px;
+  --radius-pill: 999px;
+
+  /* Чат: ширина ленты, пузыря и матовое стекло подложек. */
+  --chat-max: 760px;
+  --bubble-max: min(82%, 620px);
+  --glass-blur: blur(14px) saturate(1.2);
+
+  --control-h: 40px;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur: 250ms;
+}
+
+/* Ночь: глубокий сине-чёрный, лунный голубой акцент, фиолетовый ИИ. */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0b0d14;
+  --bg-2: #10131e;
+  --surface: rgb(22 26 38 / 0.72);
+  --surface-strong: rgb(22 26 38 / 0.94);
+  --border: rgb(169 176 195 / 0.16);
+  --text: #e9ecf5;
+  --text-2: #a9b0c3;
+  --text-3: #8a92a8;
+  --accent: #8fc8ff;
+  --accent-ink: #08121f;
+  --ai: #c4b0ff;
+  --danger: #ff8b8b;
+  --success: #6fdba8;
+  --warning: #f2c46d;
+  --focus: #8fc8ff;
+  /* Поверх --bg дают ровно #1d2740 и #171b29 из палитры. */
+  --bubble-user: rgb(32 44 72 / 0.85);
+  --bubble-luna: rgb(25 29 45 / 0.85);
+  --star: rgb(233 236 245 / 0.9);
+  --star-line: rgb(192 204 228 / 0.45);
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 12px rgb(0 0 0 / 0.24);
+  --shadow-2: 0 12px 40px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.3);
+  /* Значок: светлое ядро и тёмный край — виден и на светлом, и на тёмном рабочем столе. */
+  --orb-core-1: #ffffff;
+  --orb-core-2: #cfe9ff;
+  --orb-core-3: #6d7fd6;
+  --orb-core-4: #2a2466;
+  --orb-glow: rgb(143 200 255 / 0.5);
+  --orb-shade: rgb(20 12 60 / 0.55);
+  --orb-rim: rgb(255 255 255 / 0.28);
+  /* Полный доступ: свой цвет контура и точки, не путается с ошибкой. */
+  --full-access: #f472b6;
+}
+
+/* Рассвет: бледно-сиреневое небо, акцент того же голубого тона, затемнённый для контраста. */
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f6f3fb;
+  --bg-2: #ece7f6;
+  --surface: rgb(255 255 255 / 0.72);
+  --surface-strong: rgb(255 255 255 / 0.94);
+  --border: rgb(77 81 102 / 0.16);
+  --text: #1b1d2a;
+  --text-2: #4d5166;
+  --text-3: #5e6378;
+  --accent: #1f5fae;
+  --accent-ink: #ffffff;
+  --ai: #6a45c2;
+  --danger: #b3261e;
+  --success: #1d7a4e;
+  --warning: #8a5a00;
+  --focus: #1f5fae;
+  /* Поверх --bg дают ровно #e3ecfb и #f2eefa из палитры. */
+  --bubble-user: rgb(224 235 251 / 0.85);
+  --bubble-luna: rgb(241 237 250 / 0.85);
+  --star: rgb(31 95 174 / 0.6);
+  --star-line: rgb(92 84 190 / 0.28);
+  --shadow-1: 0 1px 2px rgb(40 30 90 / 0.08), 0 4px 12px rgb(40 30 90 / 0.08);
+  --shadow-2: 0 12px 40px rgb(40 30 90 / 0.14), 0 2px 6px rgb(40 30 90 / 0.08);
+  --orb-core-1: #ffffff;
+  --orb-core-2: #dfe7fb;
+  --orb-core-3: #5a6cd0;
+  --orb-core-4: #2b2a7a;
+  --orb-glow: rgb(31 95 174 / 0.4);
+  --orb-shade: rgb(30 20 90 / 0.45);
+  --orb-rim: rgb(255 255 255 / 0.6);
+  --full-access: #b52a72;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur: 0ms;
+  }
+}
