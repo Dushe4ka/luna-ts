@@ -809,7 +809,12 @@ describe("ConfirmDialog", () => {
   test("вуаль — прямо в body: стеклянный предок с backdrop-filter её не обрезает", () => {
     const view = render(
       <section className="connecting__card">
-        <ConfirmDialog title="Проверка" confirmLabel="Да" onConfirm={() => {}} onCancel={() => {}} />
+        <ConfirmDialog
+          title="Проверка"
+          confirmLabel="Да"
+          onConfirm={() => {}}
+          onCancel={() => {}}
+        />
       </section>,
     );
     const backdrop = view.getByRole("alertdialog").parentElement;
