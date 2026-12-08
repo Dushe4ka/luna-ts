@@ -2,6 +2,7 @@
 // Модальное подтверждение: фокус заперт в диалоге, Esc — отмена, по умолчанию фокус на
 // безопасной кнопке. Основа и для других диалогов (полный доступ и т. п.).
 import { type ReactNode, useEffect, useId, useRef } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * Открытые диалоги, верхний — последним. Слушатели клавиш висят на документе у каждого
@@ -83,7 +84,9 @@ export function ConfirmDialog({
     };
   }, []);
 
-  return (
+  // Портал в body: предок с backdrop-filter/transform (стеклянная карточка, панель настроек)
+  // стал бы рамкой для position: fixed, и вуаль закрыла бы только его, а не всё окно.
+  return createPortal(
     <div className="dialog-backdrop">
       <div
         ref={dialog}
@@ -115,6 +118,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

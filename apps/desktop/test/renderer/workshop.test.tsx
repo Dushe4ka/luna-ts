@@ -806,6 +806,23 @@ describe("доработки", () => {
 });
 
 describe("ConfirmDialog", () => {
+  test("вуаль — прямо в body: стеклянный предок с backdrop-filter её не обрезает", () => {
+    const view = render(
+      <section className="connecting__card">
+        <ConfirmDialog
+          title="Проверка"
+          confirmLabel="Да"
+          onConfirm={() => {}}
+          onCancel={() => {}}
+        />
+      </section>,
+    );
+    const backdrop = view.getByRole("alertdialog").parentElement;
+    expect(backdrop?.className).toBe("dialog-backdrop");
+    expect(backdrop?.parentElement).toBe(document.body);
+    expect(view.container.querySelector(".dialog-backdrop")).toBeNull();
+  });
+
   test("Esc и Tab работают, даже если фокус ушёл из диалога", async () => {
     let cancelled = 0;
     const view = render(
