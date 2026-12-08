@@ -26,7 +26,7 @@ import {
   userSetting,
   writeConfigTable,
 } from "../config/config.ts";
-import { LunaConfigError } from "../config/credentials.ts";
+import { LunaConfigError, unsetApiKey } from "../config/credentials.ts";
 import { mergeProviders, PROVIDERS, resolveApiKey } from "../config/providers.ts";
 import { bypassProxyFor } from "../noproxy.ts";
 import type { ServerState } from "./app.ts";
@@ -36,6 +36,10 @@ type Env = Record<string, string | undefined>;
 
 /** Имя своего сервера: короткое, безопасное для TOML-ключа и имени переменной окружения. */
 const CUSTOM_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** Переменная окружения ключа своего сервера по умолчанию. */
+const customEnvVar = (name: string): string =>
+  `LUNA_${name.toUpperCase().replace(/-/g, "_")}_API_KEY`;
 
 /** Пользовательский слой настроек (см. шапку файла). */
 const readUser = (env: Env): LunaConfig => loadConfig({ env, cwd: userConfigDir(env) });
@@ -150,6 +154,18 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
         if (custom.default_model !== undefined && !custom.default_model.trim()) {
           return invalid("default_model must not be empty");
         }
+        if (!Object.hasOwn(before.customProviders, custom.name)) {
+          // `a-b` и `a_b` дают одну переменную ключа: второй сервер получил бы чужой ключ
+          const envVar = customEnvVar(custom.name);
+          for (const [other, spec] of Object.entries(mergeProviders(before.customProviders))) {
+            if (spec.envVar === envVar) {
+              return invalid(
+                `Custom provider ${custom.name} would use the key variable ${envVar}, ` +
+                  `which provider ${other} already uses; pick another name`,
+              );
+            }
+          }
+        }
         added.add(custom.name);
       }
     }
@@ -181,6 +197,9 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
       if (custom) {
         if ("remove" in custom) {
           writeConfigTable(["provider", "custom", custom.name], null, env);
+          // ключ уходит вместе с сервером: иначе новый сервер с тем же именем и другим адресом
+          // отправил бы старый ключ чужому хосту
+          unsetApiKey(custom.name, { env });
         } else {
           const existing = userSetting(`provider.custom.${custom.name}`, env);
           const old =
@@ -200,7 +219,7 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
               env_var:
                 typeof old.env_var === "string" && old.env_var
                   ? old.env_var
-                  : `LUNA_${custom.name.toUpperCase().replace(/-/g, "_")}_API_KEY`,
+                  : customEnvVar(custom.name),
             },
             env,
           );

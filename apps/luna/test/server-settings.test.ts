@@ -228,6 +228,36 @@ describe("PATCH /settings", () => {
     expect((await find()).has_key).toBe(true);
   });
 
+  test("удаление своего сервера стирает его ключ: новый сервер с тем же именем ключа не получает", async () => {
+    await patch({ custom: { name: "work", base_url: "http://h:1/v1" } });
+    const saved = await s.fetch("/credentials", {
+      method: "POST",
+      json: { provider: "work", key: "local-key-12345", workdir: tmp },
+    });
+    expect(saved.status).toBe(200);
+    expect((await patch({ custom: { name: "work", remove: true } })).status).toBe(200);
+    const body = await (
+      await patch({ custom: { name: "work", base_url: "http://другой:9/v1" } })
+    ).json();
+    const work = body.providers.find((p: { name: string }) => p.name === "work");
+    expect(work.has_key).toBe(false);
+    const creds = join(env.XDG_CONFIG_HOME as string, "luna", "credentials.toml");
+    expect(existsSync(creds) ? readFileSync(creds, "utf8") : "").not.toContain("local-key-12345");
+  });
+
+  test("сервер, чья переменная ключа уже занята другим сервером, — 400", async () => {
+    expect((await patch({ custom: { name: "a-b", base_url: "http://h:1/v1" } })).status).toBe(200);
+    const resp = await patch({ custom: { name: "a_b", base_url: "http://h:2/v1" } });
+    expect(resp.status).toBe(400);
+    const body = await resp.json();
+    expect(body.error).toBe("invalid_setting");
+    expect(body.detail).toContain("LUNA_A_B_API_KEY");
+    expect(body.detail).toContain("a-b");
+    expect(file()).not.toContain("a_b");
+    // правка того же сервера — не конфликт
+    expect((await patch({ custom: { name: "a-b", base_url: "http://h:3/v1" } })).status).toBe(200);
+  });
+
   test("сбой записи посередине: 500 write_failed и реальное состояние файла", async () => {
     // `provider` — не таблица: скаляры запишутся, запись своего сервера упадёт
     mkdirSync(dirname(configPath(env)), { recursive: true });
