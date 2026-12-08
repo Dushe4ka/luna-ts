@@ -104,7 +104,8 @@ describe("personalDir", () => {
     mkdirSync(join(env.XDG_CONFIG_HOME as string, "luna"), { recursive: true });
     writeFileSync(
       join(env.XDG_CONFIG_HOME as string, "luna", "config.toml"),
-      `[personal]\ndir = "${join(tmp, "из-конфига")}"\n`,
+      // путь Windows с `\` — строка TOML с экранированием (как у JSON)
+      `[personal]\ndir = ${JSON.stringify(join(tmp, "из-конфига"))}\n`,
     );
     expect(personalDir(e)).toBe(join(tmp, "из-конфига"));
     const none: Env = { ...env, LUNA_PERSONAL_DIR: undefined };
@@ -154,9 +155,9 @@ describe("«Личное»", () => {
     await say(app, s, id, "Привет");
     const materials = (await listed(s, id))?.materials as string;
     const system = JSON.stringify(providers.get(id)?.requests[0]?.system ?? "");
-    expect(system).toContain(
-      `Save any files you create for the user into \\"${materials}\\" (create the folder when you write the first file). Do not create it otherwise.`,
-    );
+    // `system` — JSON-строка: и кавычки, и `\` пути Windows в ней экранированы
+    const line = `Save any files you create for the user into "${materials}" (create the folder when you write the first file). Do not create it otherwise.`;
+    expect(system).toContain(JSON.stringify(line).slice(1, -1));
     // обычный проект такой строки не получает
     const other = join(tmp, "проект");
     mkdirSync(other);

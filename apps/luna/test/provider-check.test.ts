@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { configPath } from "../src/config/config.ts";
 import { setApiKey } from "../src/config/credentials.ts";
 import { mergeProviders } from "../src/config/providers.ts";
+import { shutdown } from "../src/server/app.ts";
 import { scrub } from "../src/server/provider-check.ts";
 import { cleanup, type Env, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
 
@@ -302,10 +303,21 @@ describe("вердикт по инструментам", () => {
 
 describe("NO_PROXY и учётные данные в адресе", () => {
   let saved: [string | undefined, string | undefined];
+  /**
+   * Окружение процесса до теста. На Windows имена переменных без учёта регистра, и Bun не
+   * всегда снимает `no_proxy` после `delete` (остаётся значение из прежних файлов тестов),
+   * поэтому проверяется «не изменилось», а не «не задано».
+   */
+  let before: [string | undefined, string | undefined];
+  const processNoProxy = (): [string | undefined, string | undefined] => [
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+  ];
   beforeEach(() => {
     saved = [process.env.NO_PROXY, process.env.no_proxy];
     delete process.env.NO_PROXY;
     delete process.env.no_proxy;
+    before = processNoProxy();
   });
   afterEach(() => {
     for (const [name, v] of [
@@ -323,8 +335,7 @@ describe("NO_PROXY и учётные данные в адресе", () => {
     expect(env.NO_PROXY).toBe("127.0.0.1");
     expect(env.no_proxy).toBe("127.0.0.1");
     // окружение процесса тестов не трогается: хосты не утекают в другие файлы тестов
-    expect(process.env.NO_PROXY).toBeUndefined();
-    expect(process.env.no_proxy).toBeUndefined();
+    expect(processNoProxy()).toEqual(before);
   });
 
   test("проверка облачного адреса NO_PROXY не меняет", async () => {
@@ -341,8 +352,7 @@ describe("NO_PROXY и учётные данные в адресе", () => {
       await check({ base_url: "https://api.example.com/v1" }, server);
       expect(calls).toHaveLength(1);
       expect(env.NO_PROXY).toBeUndefined();
-      expect(process.env.NO_PROXY).toBeUndefined();
-      expect(process.env.no_proxy).toBeUndefined();
+      expect(processNoProxy()).toEqual(before);
     } finally {
       await server.close();
     }
@@ -369,14 +379,19 @@ describe("NO_PROXY и учётные данные в адресе", () => {
     }
   });
 
-  test("старт сервера: локальный свой сервер — в NO_PROXY, облачный — нет", () => {
+  test("старт сервера: локальный свой сервер — в NO_PROXY, облачный — нет", async () => {
     writeConfig(
       '[provider.custom.lan]\nbase_url = "http://10.1.2.3:8000/v1"\n[provider.custom.cloud]\nbase_url = "https://models.example.com/v1"\n',
     );
-    makeApp(env);
-    expect(env.NO_PROXY).toBe("10.1.2.3");
-    expect(env.no_proxy).toBe("10.1.2.3");
-    expect(process.env.NO_PROXY).toBeUndefined();
+    const app = makeApp(env);
+    try {
+      expect(env.NO_PROXY).toBe("10.1.2.3");
+      expect(env.no_proxy).toBe("10.1.2.3");
+      expect(processNoProxy()).toEqual(before);
+    } finally {
+      // приложение держит журнал в `tmp` открытым: без закрытия Windows не удалит каталог
+      await shutdown(app);
+    }
   });
 
   test("PATCH /settings: сохранение локального сервера добавляет хост, облачного — нет", async () => {
@@ -385,7 +400,7 @@ describe("NO_PROXY и учётные данные в адресе", () => {
       json: { custom: { name: "lan", base_url: "http://192.168.0.5:1/v1" } },
     });
     expect(env.NO_PROXY).toBe("192.168.0.5");
-    expect(process.env.NO_PROXY).toBeUndefined();
+    expect(processNoProxy()).toEqual(before);
     await s.fetch("/settings", {
       method: "PATCH",
       json: { custom: { name: "web", base_url: "https://x.example.com/v1" } },
