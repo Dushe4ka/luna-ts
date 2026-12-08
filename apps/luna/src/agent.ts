@@ -7,6 +7,7 @@
  */
 import { join } from "node:path";
 import {
+  type AccessLevel,
   Agent,
   type Approver,
   type AssemblyLog,
@@ -26,6 +27,7 @@ import {
   Hooks,
   LocalSandbox,
   type LspPool,
+  limited,
   loadBody,
   loadCommandHooks,
   loadPricingCache,
@@ -42,6 +44,7 @@ import {
   remember,
   type Sandbox,
   type SkillDir,
+  type SlotGate,
   SubagentRunner,
   saveSkillTool,
   skillTool,
@@ -54,7 +57,7 @@ import {
   userStateDir,
   Workspace,
 } from "@luna/core";
-import { type LunaConfig, loadConfig } from "./config/config.ts";
+import { configAccess, type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
@@ -141,6 +144,13 @@ export interface BuildAgentOptions {
   provider?: Provider | (() => Provider);
   onWarn?: (text: string) => void;
   planFlag?: () => boolean;
+  /** Дополнительная строка системного промпта (папка материалов «Личного»); `null` — нет. */
+  extraSystem?: () => string | null;
+  /**
+   * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
+   * `config`.
+   */
+  accessLevel?: () => AccessLevel;
   hooks?: Hooks;
   /** Нет — подтверждения приходят через `session.decide`. */
   approver?: Approver;
@@ -151,6 +161,12 @@ export interface BuildAgentOptions {
    * через него. Приложение создаёт один на процесс и передаёт каждому `buildAgent`.
    */
   gate?: RateGate;
+  /**
+   * Общий для процесса предел одновременных запросов к модели. Слот берётся поверх rate gate
+   * (сначала слот, внутри темп); `onWait(true)` — запрос ждёт слот (статус `queued`).
+   * Субагенты идут через тех же провайдеров, поэтому делят этот предел с родителем.
+   */
+  slots?: { gate: SlotGate; onWait: (waiting: boolean) => void };
   /**
    * Бандл, который заменяется (пересборка: `/reload`, авто-reload). Если набор MCP-серверов
    * и их описания не изменились, новый бандл забирает его работающий MCP-менеджер (старый
@@ -248,6 +264,12 @@ function mergeTools(
 /** Папки, о чьём `[agent] extra` уже предупредили в этом процессе. */
 const WARNED_EXTRA = new Set<string>();
 
+/** Дополнительная строка промпта с переводом строки перед ней или пусто. */
+function extraLine(extra: (() => string | null) | undefined): string {
+  const line = extra?.() ?? null;
+  return line ? `\n${line}\n` : "";
+}
+
 /**
  * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`,
  * `.luna/mcp.json`) могут запускать код, поэтому агента собирают только для доверенной папки.
@@ -258,7 +280,9 @@ export async function buildAgent(
 ): Promise<AgentBundle> {
   const env = opts.env ?? process.env;
   const onWarn = opts.onWarn ?? ((text: string) => console.warn(text));
-  const workspace = new Workspace(config.workdir);
+  const level = opts.accessLevel ?? (() => configAccess(config));
+  // в `full` файловые инструменты принимают пути вне проекта
+  const workspace = new Workspace(config.workdir, { allowOutside: () => level() === "full" });
   const workdir = workspace.root;
   const registry = mergeProviders(config.customProviders);
   if (config.ignoredExtra && !WARNED_EXTRA.has(workdir)) {
@@ -283,6 +307,7 @@ export async function buildAgent(
     rules,
     approvalTools: new Set([...DEFAULT_APPROVAL, ...EXTENSION_APPROVALS]),
     yolo: config.yolo,
+    access: level,
     planMode: opts.planFlag ?? false,
     workspace,
     persistRule: (rule, wholeTools) => {
@@ -312,12 +337,16 @@ export async function buildAgent(
       }),
       invalidate,
     ),
-    ...makeExtensionTools(lateLive, { env }),
+    ...makeExtensionTools(lateLive, { env, offline: config.offline }),
   ];
   const { gate } = opts;
   /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */
   let baseProvider: Provider | undefined;
-  const wrap = (p: Provider): Provider => (gate ? gated(p, gate) : p);
+  const { slots } = opts;
+  const wrap = (p: Provider): Provider => {
+    const paced = gate ? gated(p, gate) : p;
+    return slots ? limited(paced, slots.gate, { onWait: slots.onWait }) : paced;
+  };
   const roles = rolesFromConfig(config, registry, env, wrap);
   // первая загрузка битого subagents.toml — ошибка конфига (fail closed, как Python)
   const subagents = new SubagentCatalog({ workdir, env, onWarn });
@@ -433,7 +462,10 @@ export async function buildAgent(
       model,
       tools,
       system: () =>
-        buildSystemPrompt(LUNA_SYSTEM_PROMPT, { root: workdir, skills: discover(dirs()) }),
+        buildSystemPrompt(`${LUNA_SYSTEM_PROMPT}${extraLine(opts.extraSystem)}`, {
+          root: workdir,
+          skills: discover(dirs()),
+        }),
       policy,
       workspace,
       sandbox,

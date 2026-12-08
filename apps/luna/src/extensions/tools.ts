@@ -16,7 +16,9 @@ import {
   type Tool,
 } from "@luna/core";
 import type { LiveExtensions } from "../agent.ts";
+import { userOffline } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
+import { isRemoteSource, mcpOfflineWarning, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { addMcpServer, loadMcp, removeMcpServer } from "./mcp.ts";
 import { knownMcp, knownSkills, resolveMcp } from "./registry.ts";
 import { installSkill, listSkills, removeSkill } from "./skills.ts";
@@ -31,6 +33,8 @@ export interface ExtensionToolsOptions {
   fetch?: typeof fetch;
   /** Запуск `git` при установке скила (тесты). */
   skillRunner?: SkillRunner;
+  /** Режим «Без интернета»: нет `web_search`, скилы по сети не ставятся. */
+  offline?: boolean;
 }
 
 const ACTION = {
@@ -63,7 +67,7 @@ function addedText(name: string, tools: string[], skipped: string[]): string {
   return text;
 }
 
-function manageMcp(live: LiveExtensions, env: Env): Tool {
+function manageMcp(live: LiveExtensions, env: Env, offline: boolean): Tool {
   return jsonTool({
     name: "manage_mcp",
     description:
@@ -135,18 +139,30 @@ function manageMcp(live: LiveExtensions, env: Env): Tool {
       // пользовательский mcp.json (Python `project=False`); `${VAR}` пишется и подключается
       // как есть — mcpAdded разворачивает и редактирует сам
       addMcpServer(name, spec, { workdir: root, env });
+      // офлайн: сервер добавляется, но предупреждение о npx/uvx идёт в ответе
+      const warning = offline ? mcpOfflineWarning(commandLine(spec)) : null;
+      const warn = warning ? [warning] : [];
       const result = await live.mcpAdded(name, spec);
       if ("error" in result) {
         // запасной путь: пересборка после хода попробует ещё раз
         ctx.emit({ event: "reload_requested" });
-        return ok(`added MCP server ${pyRepr(name)}, but it did not start: ${result.error}`);
+        return ok(
+          [`added MCP server ${pyRepr(name)}, but it did not start: ${result.error}`, ...warn].join(
+            "\n",
+          ),
+        );
       }
-      return ok(addedText(name, result.tools, result.skipped));
+      return ok([addedText(name, result.tools, result.skipped), ...warn].join("\n"));
     },
   });
 }
 
-function manageSkills(live: LiveExtensions, env: Env, run: SkillRunner | undefined): Tool {
+function manageSkills(
+  live: LiveExtensions,
+  env: Env,
+  run: SkillRunner | undefined,
+  offline: boolean,
+): Tool {
   return jsonTool({
     name: "manage_skills",
     description:
@@ -185,6 +201,7 @@ function manageSkills(live: LiveExtensions, env: Env, run: SkillRunner | undefin
       }
       const target = source || name;
       if (!target) return fail("source (or name) is required for add");
+      if (offline && isRemoteSource(target, root)) return fail(OFFLINE_SKILLS_REFUSAL);
       let message: string;
       try {
         message = await installSkill(target, {
@@ -206,9 +223,16 @@ function manageSkills(live: LiveExtensions, env: Env, run: SkillRunner | undefin
 /** `manage_mcp`, `manage_skills`, `web_search` поверх горячего подключения бандла. */
 export function makeExtensionTools(live: LiveExtensions, opts: ExtensionToolsOptions = {}): Tool[] {
   const env = opts.env ?? process.env;
-  return [
-    manageMcp(live, env),
-    manageSkills(live, env, opts.skillRunner),
-    makeWebSearch({ env, ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
-  ];
+  const offline = opts.offline === true;
+  const tools = [manageMcp(live, env, offline), manageSkills(live, env, opts.skillRunner, offline)];
+  if (!offline) {
+    tools.push(
+      makeWebSearch({
+        env,
+        ...(opts.fetch ? { fetch: opts.fetch } : {}),
+        offline: () => userOffline(env),
+      }),
+    );
+  }
+  return tools;
 }

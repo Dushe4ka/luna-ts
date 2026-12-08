@@ -113,13 +113,15 @@ describe("/sessions", () => {
     expect([config.provider, config.model, config.yolo]).toEqual(["anthropic", "m7", true]);
   });
 
-  test("yolo goes with the runtime: a dropped runtime forgets it", async () => {
+  test("yolo is the auto level, kept in the session state: a dropped runtime keeps it", async () => {
     const { app, s } = start();
     const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd, yolo: true } });
     const { id } = (await resp.json()) as { id: string };
-    expect((await app.state.runtimes.get(id, wd)).yolo).toBe(true);
+    expect((await app.state.runtimes.get(id, wd)).access()).toBe("auto");
     await app.state.runtimes.drop(id);
-    expect((await app.state.runtimes.get(id, wd)).yolo).toBe(false);
+    const again = await app.state.runtimes.get(id, wd);
+    expect(again.state.access).toBe("auto");
+    expect(again.access()).toBe("auto");
   });
 
   test("without options the session follows the config and is not yolo", async () => {
@@ -129,9 +131,17 @@ describe("/sessions", () => {
     const runtime = await app.state.runtimes.get(id, wd);
     expect([runtime.state.provider, runtime.state.model]).toEqual([null, null]);
     expect(runtime.config().yolo).toBe(false);
+    expect(runtime.state.access).toBeNull();
   });
 
-  for (const bad of [{ provider: 1 }, { model: ["m"] }, { yolo: "yes" }, { provider: "" }]) {
+  for (const bad of [
+    { provider: 1 },
+    { model: ["m"] },
+    { yolo: "yes" },
+    { provider: "" },
+    { access: "всё" },
+    { access: "auto", confirm_full: "yes" },
+  ]) {
     test(`create with ${JSON.stringify(bad)} is a 400`, async () => {
       const { app, s } = start();
       const resp = await s.fetch("/sessions", { method: "POST", json: { workdir: wd, ...bad } });

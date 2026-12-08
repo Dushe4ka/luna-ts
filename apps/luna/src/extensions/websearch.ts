@@ -10,7 +10,8 @@
  * переадресации), тело читается не больше 1 MiB, заголовки и сниппеты — простой текст без
  * HTML, в тексте ошибки — только `HTTP <код>` или класс ошибки сети, никогда ключ.
  */
-import { argsPreview, jsonTool, ok, pyRepr, safeFetch, type Tool } from "@luna/core";
+import { argsPreview, fail, jsonTool, ok, pyRepr, safeFetch, type Tool } from "@luna/core";
+import { OFFLINE_REFUSAL } from "../offline.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -332,7 +333,15 @@ falls back to a free, keyless search otherwise. Use it for anything beyond
 your training knowledge: current events, library/API versions, live docs.`;
 
 /** Инструмент `web_search`; по умолчанию — `process.env` и глобальный `fetch`. */
-export function makeWebSearch(deps: Partial<Omit<SearchDeps, "signal">> = {}): Tool {
+export function makeWebSearch(
+  deps: Partial<Omit<SearchDeps, "signal">> & {
+    /**
+     * Включён ли режим «Без интернета» сейчас — на момент вызова, а не при сборке агента:
+     * переключение в настройках действует и на уже открытые сессии.
+     */
+    offline?: () => boolean;
+  } = {},
+): Tool {
   return jsonTool({
     name: "web_search",
     description: DESCRIPTION,
@@ -344,6 +353,7 @@ export function makeWebSearch(deps: Partial<Omit<SearchDeps, "signal">> = {}): T
     mutating: false,
     describe: (args) => argsPreview(args),
     async run(args, ctx) {
+      if (deps.offline?.()) return fail(`${OFFLINE_REFUSAL}web search is off`);
       const maxResults = typeof args.max_results === "number" ? args.max_results : 5;
       const text = await searchWeb(String(args.query ?? ""), maxResults, {
         env: deps.env ?? process.env,

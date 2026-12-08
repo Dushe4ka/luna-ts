@@ -7,9 +7,11 @@
  * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
  * здесь — только состояние сессии вокруг них.
  */
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   type AbsPath,
+  type AccessLevel,
   type AgentManager,
   BackgroundTasks,
   type EventLog,
@@ -18,6 +20,7 @@ import {
   type Provider,
   RateGate,
   Session,
+  type SlotGate,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
@@ -29,6 +32,7 @@ import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts"
 import { LunaConfigError } from "../config/credentials.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
+import { materialsName, personalKey } from "./personal.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -84,8 +88,8 @@ export interface SessionRuntimeOptions {
   env: Env;
   /** Почему журнал /undo выключен (`null` — включён или не нужен). */
   undoOff?: string | null;
-  /** Сессия без подтверждений (`POST /sessions` с `yolo`); запреты и `ask` действуют. */
-  yolo?: boolean;
+  /** Папка материалов беседы «Личного» (закрепляется при первом обращении); не «Личное» — `null`. */
+  materials?: () => string | null;
 }
 
 /**
@@ -110,8 +114,6 @@ export class SessionRuntime {
   readonly background = new BackgroundTasks();
   /** Почему журнал /undo этой сессии выключен; `null` — включён. */
   readonly undoOff: string | null;
-  /** Без подтверждений (как `--yes` у `luna run`); `ask`-правила и запреты действуют. */
-  readonly yolo: boolean;
   /** Уведомление о выключенном журнале /undo уже показано клиенту. */
   private undoAnnounced = false;
   /** `reload_after` у сообщения (`/init`): пересобрать после этого хода. */
@@ -120,6 +122,7 @@ export class SessionRuntime {
   reloadRequested = false;
   private readonly store: SessionStateStore;
   private readonly build: SessionBuild;
+  private readonly materialsOf: () => string | null;
   private bundleValue: AgentBundle | null = null;
   private readonly bundleLock = new AsyncLock();
   /** Закрытия старых бандлов, отложенные до конца их фоновых задач. */
@@ -133,8 +136,15 @@ export class SessionRuntime {
   private readonly listeners: Array<(event: TurnEvent) => void> = [];
   private readonly pending = new Map<string, TurnEvent>();
   private readonly unsubscribe: () => void;
+  /** Сколько запросов этой сессии (родитель и субагенты) ждут слот модели. */
+  private modelWaits = 0;
+  private readonly waitListeners = new Set<(waiting: boolean) => void>();
   /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
   private lastGood: LunaConfig | null = null;
+  /** Уровень доступа из конфига при последнем удачном чтении (без уровня сессии). */
+  private lastConfigAccess: AccessLevel | null = null;
+  /** Уровень доступа из конфига, закреплённый подготовкой хода ({@link beginTurn}). */
+  private turnConfigAccess: AccessLevel | null = null;
 
   constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
     this.state = state;
@@ -143,9 +153,48 @@ export class SessionRuntime {
     this.build = opts.build;
     this.env = opts.env;
     this.undoOff = opts.undoOff ?? null;
-    this.yolo = opts.yolo ?? false;
+    this.materialsOf = opts.materials ?? (() => null);
     this.unsubscribe = session.subscribe((event) => this.onNotify(event as TurnEvent));
   }
+
+  /**
+   * Строка системного промпта про папку материалов беседы «Личного»; для обычной папки —
+   * `null`. Сама папка создаётся агентом при записи первого файла.
+   */
+  personalNote(): string | null {
+    const path = this.materialsOf();
+    if (path === null) return null;
+    return (
+      `Save any files you create for the user into "${path}" ` +
+      "(create the folder when you write the first file). Do not create it otherwise."
+    );
+  }
+
+  /** Ждёт ли сессия слот модели (предел одновременных запросов процесса): статус `queued`. */
+  get modelWaiting(): boolean {
+    return this.modelWaits > 0;
+  }
+
+  /** Подписка на смену `modelWaiting`; возвращает отписку. */
+  onModelWait(listener: (waiting: boolean) => void): () => void {
+    this.waitListeners.add(listener);
+    return () => this.waitListeners.delete(listener);
+  }
+
+  /** Колбэк для `buildAgent({ slots })`: считает ждущие запросы, шлёт смену флага. */
+  readonly noteModelWait = (waiting: boolean): void => {
+    const before = this.modelWaits > 0;
+    this.modelWaits = Math.max(0, this.modelWaits + (waiting ? 1 : -1));
+    const now = this.modelWaits > 0;
+    if (now === before) return;
+    for (const fn of [...this.waitListeners]) {
+      try {
+        fn(now);
+      } catch {
+        // слушатель не должен ломать запросы
+      }
+    }
+  };
 
   /** Id сессии. */
   get id(): string {
@@ -181,11 +230,32 @@ export class SessionRuntime {
    * заменяется конфигом по умолчанию.
    */
   config(): LunaConfig {
-    const cfg = this.withSession(
-      loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir }),
-    );
+    const base = loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir });
+    const cfg = this.withSession(base);
     this.lastGood = cfg;
+    this.lastConfigAccess = base.access;
     return cfg;
+  }
+
+  /**
+   * Подготовка хода: свежий конфиг (неверный — {@link LunaConfigError}, ход не начинается)
+   * и уровень доступа из конфига, закреплённый до следующего хода. Ручная правка
+   * `.luna.toml` посреди хода уровень не меняет, а политика не перечитывает конфиг на каждом
+   * вызове инструмента.
+   */
+  beginTurn(): LunaConfig {
+    const cfg = this.config();
+    this.turnConfigAccess = this.lastConfigAccess;
+    return cfg;
+  }
+
+  /**
+   * Уровень доступа для политики и рабочей папки агента: уровень сессии (`/access` действует
+   * сразу), иначе уровень из конфига, закреплённый подготовкой хода; до первого хода — из
+   * конфига сейчас.
+   */
+  turnAccess(): AccessLevel {
+    return this.state.access ?? this.turnConfigAccess ?? this.displayConfig().access;
   }
 
   /**
@@ -219,10 +289,37 @@ export class SessionRuntime {
     }
   }
 
-  /** Провайдер, модель и yolo этой сессии поверх конфига проекта. */
+  /**
+   * Действующий уровень доступа: уровень сессии, иначе из конфига (папка из
+   * `[access.projects]`, пользовательский и проектный конфиг) — свежий, для показа. Политика
+   * берёт {@link turnAccess}. Неверный конфиг даёт `ask` (fail closed).
+   */
+  access(): AccessLevel {
+    return this.state.access ?? this.displayConfig().access;
+  }
+
+  /** Уровень доступа из конфига без уровня сессии (свежий); неверный конфиг — `null`. */
+  configAccess(): AccessLevel | null {
+    try {
+      return loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir })
+        .access;
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return null;
+    }
+  }
+
+  /** Уровень доступа этой сессии (`null` — из конфига); сохраняется в состоянии сессии. */
+  setAccess(level: AccessLevel | null): void {
+    this.state.access = level;
+    this.save();
+  }
+
+  /** Провайдер, модель и уровень доступа этой сессии поверх конфига проекта. */
   private withSession(base: LunaConfig): LunaConfig {
     let cfg = base;
-    if (this.yolo) cfg = { ...cfg, yolo: true };
+    const access = this.state.access;
+    if (access !== null) cfg = { ...cfg, access, yolo: access === "auto" || access === "full" };
     if (this.state.provider !== null) {
       return { ...cfg, provider: this.state.provider, model: this.state.model };
     }
@@ -459,12 +556,9 @@ export class RuntimeRegistry {
   private readonly items = new Map<string, SessionRuntime>();
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
-  private readonly store: SessionStateStore;
-  /**
-   * Сессии без подтверждений (`POST /sessions` с `yolo`), чей runtime ещё не создан; только в
-   * памяти.
-   */
-  private readonly yolo = new Set<string>();
+  /** Состояние сессий в `luna.db` (общее с потоком статусов задач). */
+  readonly store: SessionStateStore;
+  private readonly loadedListeners = new Set<(runtime: SessionRuntime) => void>();
 
   constructor(build: SessionBuild, opts: RuntimeRegistryOptions) {
     this.build = build;
@@ -476,21 +570,53 @@ export class RuntimeRegistry {
   }
 
   /**
-   * Настройки новой сессии от клиента (`POST /sessions`): провайдер и модель — в состоянии
-   * сессии (как `/model`), yolo — в памяти сервера.
+   * Настройки новой сессии от клиента (`POST /sessions`): провайдер, модель и уровень доступа
+   * сразу пишутся в состояние сессии (как `/model` и `/access`) и переживают перезапуск
+   * сервера.
    */
   configure(
     sessionId: string,
     workdir: string,
-    opts: { provider: string | null; model: string | null; yolo: boolean },
+    opts: { provider: string | null; model: string | null; access: AccessLevel | null },
   ): void {
-    if (opts.provider !== null || opts.model !== null) {
-      const state = this.store.load(sessionId, workdir);
-      state.provider = opts.provider;
-      state.model = opts.model;
-      this.store.save(state);
+    if (opts.provider === null && opts.model === null && opts.access === null) return;
+    const state = this.store.load(sessionId, workdir);
+    state.provider = opts.provider;
+    state.model = opts.model;
+    state.access = opts.access;
+    this.store.save(state);
+  }
+
+  /**
+   * Папка материалов беседы «Личного»: вычисляется при первом обращении (первый ход) из даты
+   * создания и названия и больше не меняется. Для другой папки — `null`. Занятое другой
+   * беседой имя (без учёта регистра) получает суффикс ` (2)`, ` (3)`…
+   */
+  materialsFor(sessionId: string, workdir: string): string | null {
+    if (workdir !== personalKey(this.env)) return null;
+    const stored = this.store.materials(sessionId);
+    if (stored !== null) return stored;
+    const info = this.log.info(sessionId);
+    if (info === null) return null;
+    const base = materialsName(info.created, info.title);
+    // без учёта регистра: на macOS и Windows «План» и «план» — одна папка, и удаление
+    // одной беседы с файлами удалило бы материалы другой
+    const fold = (p: string): string => p.toLowerCase();
+    const taken = new Set([...this.store.allMaterials().values()].map(fold));
+    let path = join(workdir, base);
+    for (let n = 2; taken.has(fold(path)) || existsSync(path); n += 1) {
+      path = join(workdir, `${base} (${n})`);
     }
-    if (opts.yolo) this.yolo.add(sessionId);
+    this.store.setMaterials(sessionId, workdir, path);
+    return path;
+  }
+
+  /** Узнавать о каждом новом загруженном runtime; возвращает отписку. */
+  onLoaded(listener: (runtime: SessionRuntime) => void): () => void {
+    this.loadedListeners.add(listener);
+    return () => {
+      this.loadedListeners.delete(listener);
+    };
   }
 
   /** Runtime, если он загружен. */
@@ -587,14 +713,20 @@ export class RuntimeRegistry {
       build: this.build,
       env: this.env,
       undoOff,
-      // флаг переходит в runtime: выгрузка или удаление runtime забывает его вместе с ним
-      yolo: this.yolo.delete(sessionId),
+      materials: () => this.materialsFor(sessionId, resolved),
     });
     if (this.deleting.has(sessionId)) {
       await runtime.aclose();
       throw new SessionDeleting(sessionId);
     }
     this.items.set(sessionId, runtime);
+    for (const fn of [...this.loadedListeners]) {
+      try {
+        fn(runtime);
+      } catch {
+        // слушатель не должен ломать загрузку сессии
+      }
+    }
     for (const [key, candidate] of [...this.items]) {
       if (this.items.size <= this.capacity) break;
       if (key !== sessionId && this.evictable(candidate)) {
@@ -606,7 +738,6 @@ export class RuntimeRegistry {
 
   /** Забыть и закрыть runtime. */
   async drop(sessionId: string): Promise<void> {
-    this.yolo.delete(sessionId);
     const runtime = this.items.get(sessionId);
     if (runtime === undefined) return;
     this.items.delete(sessionId);
@@ -650,6 +781,8 @@ export interface SessionBuildOptions {
    * Python, обычные сессии темпом не ограничены; 429 ставит на паузу все сессии сервера).
    */
   gate?: RateGate;
+  /** Предел одновременных запросов к модели на процесс; нет — без предела. */
+  slots?: SlotGate;
 }
 
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
@@ -662,12 +795,17 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
+      ...(opts.slots ? { slots: { gate: opts.slots, onWait: runtime.noteModelWait } } : {}),
       // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
       background: runtime.background,
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
       previous: runtime.currentBundle,
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
+      extraSystem: () => runtime.personalNote(),
+      // уровень доступа сессии: `/access` действует со следующего вызова инструмента, уровень
+      // из конфига закреплён на ход (`beginTurn`)
+      accessLevel: () => runtime.turnAccess(),
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит
       hooks: makeHooks(
         () => (runtime.hadGoodConfig ? runtime.state : null),

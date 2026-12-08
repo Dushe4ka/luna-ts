@@ -110,6 +110,29 @@ describe("ported from test_server_commands.py", () => {
     expect(await resp.json()).toEqual({ error: "client_command" });
   });
 
+  test("/access во время хода: понизить можно, повысить — 409", async () => {
+    const { app, s } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    runtime.setAccess("auto");
+    const gate = Promise.withResolvers<void>();
+    const held = runtime.lock.run(() => gate.promise);
+    try {
+      const up = await cmd(s, "/access full --confirmed");
+      expect(up.status).toBe(409);
+      const same = await cmd(s, "/access auto");
+      expect(same.status).toBe(409);
+      const down = await cmd(s, "/access edits");
+      expect(down.status).toBe(200);
+      expect(runtime.turnAccess()).toBe("edits");
+      expect((await cmd(s, "/access auto")).status).toBe(409);
+      expect((await cmd(s, "/access")).status).toBe(409);
+    } finally {
+      gate.resolve();
+      await held;
+    }
+    expect(runtime.state.access).toBe("edits");
+  });
+
   test("test_mutate_is_409_while_the_lock_is_held_but_read_is_not", async () => {
     registerPlan();
     testCommand("/t-read", "read", () => commandResult({ text: "read" }));

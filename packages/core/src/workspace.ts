@@ -39,9 +39,12 @@ export const IGNORED_DIRS: ReadonlySet<string> = new Set([
 /** Корень проекта и правила, по которым пути агента разрешаются внутрь него. */
 export class Workspace {
   readonly root: AbsPath;
+  /** Пока `true` (уровень `full`), файловые пути могут указывать за пределы проекта. */
+  private readonly allowOutside: () => boolean;
 
-  constructor(root: string) {
+  constructor(root: string, opts: { allowOutside?: () => boolean } = {}) {
     this.root = realpathLoose(root) as AbsPath;
+    this.allowOutside = opts.allowOutside ?? (() => false);
   }
 
   /** Абсолютный путь для пути агента или `ToolError` (`outside_workspace` / `invalid_path`). */
@@ -65,6 +68,21 @@ export class Workspace {
     if (ROOT_FORMS.has(raw)) return this.root;
 
     let candidate = expandHome(raw);
+    if (this.allowOutside() && (foreign || isAbsolute(candidate) || raw.startsWith("/"))) {
+      const real = this.real(candidate);
+      // `full`: путь в проекте, путь с диском и существующий путь вне корня — настоящие пути
+      if (foreign || this.under(real) || existsSync(real)) return real as AbsPath;
+      // та же эвристика, что ниже `full`: `/src/app.ts` (первой части нет на хосте, но есть
+      // в проекте или нет нигде) — путь в проекте, а не `C:\src\app.ts`; иначе путь агента
+      // менял бы смысл при смене уровня
+      const parts = posixParts(raw).slice(1);
+      const first = parts[0] ?? "";
+      const hostBase = raw.startsWith("~") ? homedir() : "/";
+      const onHost = first !== "" && existsSync(join(hostBase, first));
+      const inProject = first !== "" && existsSync(join(this.root, first));
+      if (onHost && !inProject) return real as AbsPath;
+      return this.real(join(this.root, ...parts)) as AbsPath;
+    }
     if (foreign) {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
     } else if (isAbsolute(candidate) || raw.startsWith("/")) {
@@ -82,7 +100,7 @@ export class Workspace {
       candidate = join(this.root, candidate);
     }
     const resolved = this.real(candidate);
-    if (!this.under(resolved)) throw this.outside(raw);
+    if (!this.under(resolved) && !this.allowOutside()) throw this.outside(raw);
     return resolved as AbsPath;
   }
 
@@ -93,7 +111,7 @@ export class Workspace {
     if (name === "" || name === "." || name === "..") return this.resolve(norm);
     const parent = this.resolve(join(norm, ".."));
     const entry = join(parent, name);
-    if (!this.under(entry)) throw this.outside(path);
+    if (!this.under(entry) && !this.allowOutside()) throw this.outside(path);
     return entry as AbsPath;
   }
 
@@ -104,6 +122,17 @@ export class Workspace {
     if (!this.under(absolute)) throw this.outside(path);
     const rel = relative(this.root, absolute).split(sep).join("/");
     return (rel || ".") as RelPath;
+  }
+
+  /**
+   * Имя уже разрешённого пути (`resolve` / `resolveEntry`) для вывода и учёта прочитанного:
+   * относительно корня с `/`, без раскрытия ссылок; вне проекта (только пока разрешено,
+   * уровень `full`) — сам абсолютный путь с `/`, иначе `outside the project`.
+   */
+  label(abs: string): RelPath {
+    if (this.under(abs)) return (relative(this.root, abs).split(sep).join("/") || ".") as RelPath;
+    if (!this.allowOutside()) throw this.outside(abs);
+    return abs.replaceAll("\\", "/") as RelPath;
   }
 
   static ignored(rel: string): boolean {
@@ -119,8 +148,13 @@ export class Workspace {
     }
   }
 
-  private under(path: string): boolean {
+  /** Лежит ли уже разрешённый абсолютный путь внутри корня проекта (лексически). */
+  contains(path: string): boolean {
     return isWithin(path, this.root);
+  }
+
+  private under(path: string): boolean {
+    return this.contains(path);
   }
 
   private outside(raw: string): ToolError {

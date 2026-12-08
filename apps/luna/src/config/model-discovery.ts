@@ -33,7 +33,7 @@ const DEFAULT_OLLAMA_HOST = "http://localhost:11434";
  * У Fireworks настоящий список моделей требует id аккаунта, которого Luna не знает: запрос
  * `{base}/models` не удастся, и вызывающий возьмёт `knownModels("fireworks")` — так задумано.
  */
-const OPENAI_COMPATIBLE_BASE_URLS: Readonly<Record<string, string>> = {
+export const OPENAI_COMPATIBLE_BASE_URLS: Readonly<Record<string, string>> = {
   openai: "https://api.openai.com/v1",
   deepseek: "https://api.deepseek.com/v1",
   groq: "https://api.groq.com/openai/v1",
@@ -48,7 +48,7 @@ const OPENAI_COMPATIBLE_BASE_URLS: Readonly<Record<string, string>> = {
 const nativeFetch: FetchLike = (url, init) => fetch(url, init);
 
 /** Тело ответа, не больше {@link MAX_ANSWER} байт; больше — `null`. */
-async function readBounded(response: Response): Promise<string | null> {
+export async function readBounded(response: Response): Promise<string | null> {
   if (response.body === null) return "";
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];

@@ -20,7 +20,7 @@ type Env = Record<string, string | undefined>;
 export type TrustCheck = ((workdir: string) => boolean) & { close?: () => void };
 
 /** Python `Path.is_absolute()`: на Windows нужен диск или UNC, `\\x` — не абсолютный. */
-function absolute(path: string): boolean {
+export function absolute(path: string): boolean {
   if (process.platform !== "win32") return isAbsolute(path);
   return /^[A-Za-z]:[\\/]/.test(path) || (win32.isAbsolute(path) && /^[\\/]{2}/.test(path));
 }

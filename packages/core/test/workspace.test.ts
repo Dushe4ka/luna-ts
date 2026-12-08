@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolError, userConfigDir, userStateDir, Workspace } from "@luna/core";
@@ -37,6 +37,41 @@ describe("Workspace.resolve", () => {
 
   test("virtual root form /src/a.py maps into the project", () => {
     expect<string>(ws.rel(ws.resolve("/src/a.py"))).toBe("src/a.py");
+  });
+
+  describe("full (allowOutside)", () => {
+    const full = () => new Workspace(dir, { allowOutside: () => true });
+
+    test("absolute path inside the project stays inside", () => {
+      const abs = join(ws.root, "src", "a.py");
+      expect<string>(full().rel(full().resolve(abs))).toBe("src/a.py");
+    });
+
+    test("/src/a.py maps into the project, as below full", () => {
+      // `/src` нет на хосте (POSIX), а в проекте есть — это корень агента, не хоста
+      if (posix) expect(existsSync("/src")).toBe(false);
+      expect<string>(full().rel(full().resolve("/src/a.py"))).toBe("src/a.py");
+      expect<string>(full().rel(full().resolve("/src/new.ts"))).toBe("src/new.ts");
+    });
+
+    test("a nonexistent path with an unknown first segment maps into the project", () => {
+      expect<string>(full().rel(full().resolve("/нет-такой-папки/x.txt"))).toBe(
+        "нет-такой-папки/x.txt",
+      );
+    });
+
+    test("an existing path outside the root stays outside", () => {
+      const outside = mkdtempSync(join(tmpdir(), "снаружи-"));
+      try {
+        writeFileSync(join(outside, "n.txt"), "x");
+        const resolved = full().resolve(join(outside, "n.txt"));
+        expect(full().contains(resolved)).toBe(false);
+        // первая часть есть на хосте, а не в проекте: новый файл тоже снаружи
+        expect(full().contains(full().resolve(join(outside, "new.txt")))).toBe(false);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
   });
 
   test("parent escapes are refused", () => {

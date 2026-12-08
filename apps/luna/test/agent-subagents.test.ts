@@ -20,6 +20,7 @@ import {
   type Provider,
   RateGate,
   Session,
+  SlotGate,
   type Tool,
   toAbsPath,
 } from "@luna/core";
@@ -307,4 +308,33 @@ describe("buildAgent with subagents", () => {
       expect(existsSync(join(wd, "new.txt"))).toBe(false);
     },
   );
+});
+
+describe("предел одновременных запросов к модели", () => {
+  test("при size 1 ход с субагентом завершается: родитель не держит слот, пока ждёт ребёнка", async () => {
+    const slots = new SlotGate(1);
+    const provider = new FakeProvider([
+      FakeProvider.call("write_profile", {}, "w1"),
+      FakeProvider.call("task", { description: "do it", subagent_type: "fresh" }, "t1"),
+      FakeProvider.text("child answer"),
+      FakeProvider.text("done"),
+    ]);
+    const waits: boolean[] = [];
+    const bundle = await build(provider, {
+      slots: { gate: slots, onWait: (w) => waits.push(w) },
+      extraTools: [writer('[subagent.fresh]\ndescription = "new"\nprompt = "p"\n')],
+    });
+    const { events } = await Promise.race([
+      turn(bundle),
+      Bun.sleep(5000).then(() => {
+        throw new Error("ход завис: взаимная блокировка на слоте");
+      }),
+    ]);
+    expect(results(events)).toEqual([
+      { name: "write_profile", ok: true },
+      { name: "task", ok: true },
+    ]);
+    expect(slots.active).toBe(0);
+    expect(waits).toEqual([]);
+  });
 });

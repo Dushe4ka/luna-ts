@@ -6,9 +6,8 @@ import {
   stat,
   writeFile as writeBytes,
 } from "node:fs/promises";
-import { dirname, relative, sep } from "node:path";
+import { dirname } from "node:path";
 import { z } from "zod";
-import type { RelPath } from "../platform/paths.ts";
 import { defineTool, fail, ok } from "./base.ts";
 import { splitLines } from "./files.ts";
 
@@ -40,7 +39,7 @@ export const writeFile = defineTool({
   describe: (a) => `write ${a.file_path} (${splitLines(a.content).length} lines)`,
   async run({ file_path, content }, { workspace, state }) {
     const target = workspace.resolve(file_path);
-    const rel = workspace.rel(target);
+    const rel = workspace.label(target);
     const info = await stat(target).catch(() => null);
     if (info?.isDirectory()) return fail(`${rel} is a directory`);
     if (info && !state.seen.has(rel)) {
@@ -75,7 +74,7 @@ export const editFile = defineTool({
     `edit ${a.file_path}: replace ${splitLines(a.old_string).length} line(s) with ${splitLines(a.new_string).length}${a.replace_all ? " (all occurrences)" : ""}\n--- old\n${a.old_string}\n+++ new\n${a.new_string}`,
   async run(args, { workspace, state }) {
     const target = workspace.resolve(args.file_path);
-    const rel = workspace.rel(target);
+    const rel = workspace.label(target);
     const info = await stat(target).catch(() => null);
     if (!info?.isFile()) return fail(`file not found: ${rel}`);
     if (args.old_string === args.new_string) return fail("old_string and new_string are identical");
@@ -129,7 +128,7 @@ export const deleteTool = defineTool({
     const target = workspace.resolveEntry(file_path);
     if (target === workspace.root) return fail("refusing to delete the project root");
     // свой путь записи, а не цели: `workspace.rel` прошёл бы по симлинку
-    const rel = (relative(workspace.root, target).split(sep).join("/") || ".") as RelPath;
+    const rel = workspace.label(target);
     const info = await lstat(target).catch(() => null);
     if (!info) return fail(`not found: ${rel}`);
     await rm(target, { recursive: info.isDirectory() && !info.isSymbolicLink(), force: true });

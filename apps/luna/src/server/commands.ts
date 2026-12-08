@@ -5,11 +5,12 @@
  * Каждая команда — обработчик общего реестра (`../commands`), выполняемый над
  * {@link ServerEnv}.
  */
-import type { Agent, AgentManager, Session } from "@luna/core";
-import { strip } from "@luna/core";
+import type { AccessLevel, Agent, AgentManager, Session } from "@luna/core";
+import { ACCESS_LEVELS, parseAccess, strip } from "@luna/core";
 import type { Hono } from "hono";
 import type { AgentBundle } from "../agent.ts";
 import {
+  type AccessScope,
   type CommandEnv,
   commandKind,
   dispatch,
@@ -20,7 +21,12 @@ import {
   toJson,
   type UserCommand,
 } from "../commands/index.ts";
-import type { LunaConfig } from "../config/config.ts";
+import {
+  type LunaConfig,
+  projectAccessOf,
+  setConfigValues,
+  setProjectAccess,
+} from "../config/config.ts";
 import type { ServerState } from "./app.ts";
 import { runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
@@ -88,6 +94,35 @@ export class ServerEnv implements CommandEnv {
     this.rt.setPlan(on);
   }
 
+  getAccess(): AccessLevel | null {
+    return this.rt.access();
+  }
+
+  setAccess(level: AccessLevel, scope: AccessScope): void {
+    // сначала конфиг: ошибка записи не меняет и уровень сессии
+    if (scope === "project") {
+      // для папки пользовательский конфиг хранит только `full`; другие уровни папки задаёт
+      // её `.luna.toml`, поэтому запись `full` для папки здесь снимается
+      setProjectAccess(this.workdir, level === "full" ? "full" : null, this.rt.env);
+    } else if (scope === "always") {
+      setConfigValues({ "agent.access": level }, this.rt.env);
+    }
+    this.rt.setAccess(level);
+    this.cached = null;
+  }
+
+  folderAccess(): { level: AccessLevel; source: "project" | "config" } | null {
+    const level = this.rt.configAccess();
+    if (level === null) return null;
+    let entry: AccessLevel | null = null;
+    try {
+      entry = projectAccessOf(this.workdir, this.rt.env);
+    } catch {
+      entry = null;
+    }
+    return { level, source: entry !== null && entry === level ? "project" : "config" };
+  }
+
   liveTasks(): boolean {
     return this.rt.hasLiveTasks;
   }
@@ -146,6 +181,18 @@ export async function envFor(
 }
 
 /** `GET /commands` и `POST /sessions/{id}/command`. */
+/**
+ * `/access <уровень> [--always|--project]` с уровнем ниже `current` (порядок
+ * `ask < edits < auto < full`). Без уровня (выбор в клиенте) — не понижение.
+ */
+export function lowersAccess(line: string, current: AccessLevel): boolean {
+  const words = line.split(/\s+/).slice(1);
+  const levels = words.filter((w) => !w.startsWith("--"));
+  if (levels.length !== 1) return false;
+  const level = parseAccess(levels[0]);
+  return level !== null && ACCESS_LEVELS.indexOf(level) < ACCESS_LEVELS.indexOf(current);
+}
+
 export function commandRoutes(app: Hono, state: ServerState): void {
   /** Выполнить одну slash-команду сессии и вернуть её структурный результат. */
   app.post("/sessions/:id/command", async (c) => {
@@ -166,10 +213,21 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     const kind = commandKind(name, userCommands);
     if (kind === "ui") return c.json({ error: "client_command" }, 400);
     const busy = runtime.lock.locked || state.runtimes.running(sessionId);
-    if (kind !== "read" && busy) return c.json({ error: "session_busy" }, 409);
+    // понизить уровень доступа можно и посреди хода (политика берёт его со следующего
+    // вызова инструмента); повысить — только между ходами
+    const lowering = busy && name === "/access" && lowersAccess(line, runtime.turnAccess());
+    if (kind !== "read" && busy && !lowering) return c.json({ error: "session_busy" }, 409);
     if (HISTORY_COMMANDS.has(name) && runtime.hasLiveTasks) {
       // фоновый субагент может ещё писать файлы этой сессии
       return c.json({ error: "session_busy" }, 409);
+    }
+    if (lowering) {
+      // без блокировки сессии: её держит идущий ход
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
+      const done = await dispatch(env, line);
+      runtime.save();
+      state.status.forgetAccess();
+      return c.json(toJson(done));
     }
     if (kind === "read") {
       // только чтение: можно посреди хода, состояние не пишется
@@ -186,6 +244,8 @@ export function commandRoutes(app: Hono, state: ServerState): void {
       runtime.save();
       return done;
     });
+    // `/access --project|--always` пишет пользовательский конфиг: уровни папок в строках
+    if (name === "/access") state.status.forgetAccess();
     return c.json(toJson(result));
   });
 

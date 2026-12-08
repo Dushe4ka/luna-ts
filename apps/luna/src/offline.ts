@@ -1,0 +1,54 @@
+/**
+ * Режим «Без интернета» (`[network] offline = true`, только пользовательский конфиг).
+ * Настройка ядра, одинаковая на macOS, Windows и Linux: запреты — только на то, что точно
+ * ходит в сеть (веб-поиск, установка скилов по сети, обновление цен); остальное —
+ * предупреждения, а не запреты.
+ */
+import { existsSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+import type { LunaConfig } from "./config/config.ts";
+import { isLocalUrl } from "./config/url.ts";
+
+/** Префикс сообщений об отказе в режиме «Без интернета». */
+export const OFFLINE_REFUSAL = "Luna is in offline mode ([network] offline = true): ";
+
+/** Отказ ставить скил по сети (общий для `luna skills add` и `manage_skills`). */
+export const OFFLINE_SKILLS_REFUSAL = `${OFFLINE_REFUSAL}installing skills from the network is off; install from a local folder`;
+
+const FETCHERS = /^(?:npx|uvx|bunx|pnpm dlx)\b/;
+
+/**
+ * Источник скила требует сети. Локальный — путь: начинается с `.` или `~`, абсолютный
+ * (в т.ч. диск Windows и UNC), `file://` или существует относительно `cwd`. Остальное —
+ * сеть: `owner/repo[/subdir]` (клон с GitHub), URL, имя из реестра.
+ */
+export function isRemoteSource(source: string, cwd: string): boolean {
+  if (/^file:\/\//i.test(source)) return false;
+  if (source.startsWith(".") || source.startsWith("~")) return false;
+  if (isAbsolute(source) || /^[A-Za-z]:[\\/]/.test(source) || source.startsWith("\\\\")) {
+    return false;
+  }
+  return !existsSync(resolve(cwd, source));
+}
+
+/** Предупреждение про команду MCP-сервера, которая качает пакет (`npx`/`uvx`), или `null`. */
+export function mcpOfflineWarning(cmd: string): string | null {
+  if (!FETCHERS.test(cmd.trim())) return null;
+  return `MCP server command "${cmd}" needs the internet unless the package is already downloaded`;
+}
+
+/** Предупреждения режима «Без интернета» (не запреты); без режима — пусто. */
+export function offlineWarnings(cfg: LunaConfig, mcpCommands: string[]): string[] {
+  if (!cfg.offline) return [];
+  const out: string[] = [];
+  const custom = cfg.customProviders[cfg.provider];
+  const local = custom ? isLocalUrl(custom.baseUrl ?? "") : cfg.provider === "ollama";
+  if (!local) {
+    out.push(`provider "${cfg.provider}" is not on the local network — it will not work offline`);
+  }
+  for (const cmd of mcpCommands) {
+    const warning = mcpOfflineWarning(cmd);
+    if (warning) out.push(warning);
+  }
+  return out;
+}

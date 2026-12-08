@@ -5,6 +5,7 @@
 import { resolve } from "node:path";
 import { pyRepr } from "@luna/core";
 import type { CliDeps } from "../cli.ts";
+import { loadConfig } from "../config/config.ts";
 import { knownSkills } from "../extensions/registry.ts";
 import {
   type InstallOptions,
@@ -12,6 +13,7 @@ import {
   listSkills,
   removeSkill,
 } from "../extensions/skills.ts";
+import { isRemoteSource, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { type GroupSpec, parseGroup, usageExit } from "./args.ts";
 
 export { type InstallOptions, listSkills, removeSkill };
@@ -68,6 +70,11 @@ export async function runSkills(argv: string[], deps: CliDeps): Promise<number> 
       return 0;
     }
     default: {
+      const source = parsed.args.source as string;
+      if (loadConfig({ env, cwd: workdir }).offline && isRemoteSource(source, workdir)) {
+        deps.err(`luna: ${OFFLINE_SKILLS_REFUSAL}\n`);
+        return 2;
+      }
       const name = parsed.options["--name"];
       deps.out(
         `${await installSkill(parsed.args.source as string, {

@@ -19,6 +19,7 @@ export const KNOWN_EFFECTS = [
   "session",
   "reload_after_turn",
   "plan",
+  "access",
   "model",
   "provider",
   "undo_depth",
@@ -100,6 +101,7 @@ export function readEffects(effects: Record<string, unknown>): CommandEffects {
         out.provider = str(value);
         break;
       case "plan":
+      case "access":
       case "model":
       case "undo_depth":
       case "pinned":

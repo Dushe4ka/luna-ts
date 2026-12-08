@@ -794,6 +794,59 @@ describe("Agent.run: policy and approvals", () => {
 });
 
 describe("Agent.run: undo journal", () => {
+  test("full: delete и write вне проекта не попадают в журнал, /undo их не трогает", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "цикл-снаружи-"));
+    try {
+      const gone = join(outside, "gone.txt");
+      const made = join(outside, "made.txt");
+      writeFileSync(gone, "outside\n");
+      ws = new Workspace(dir, { allowOutside: () => true });
+      const undo = await UndoJournal.open(ws.root, sid, { stateDir });
+      const fake = new FakeProvider([
+        assistantMessage([
+          { type: "tool_call", id: "c1", name: "delete", args: { file_path: gone }, extra: {} },
+          {
+            type: "tool_call",
+            id: "c2",
+            name: "write_file",
+            args: { file_path: made, content: "new\n" },
+            extra: {},
+          },
+          {
+            type: "tool_call",
+            id: "c3",
+            name: "write_file",
+            args: { file_path: "in.txt", content: "in\n" },
+            extra: {},
+          },
+        ]),
+        FakeProvider.text("done"),
+      ]);
+      await turn(
+        agent(fake, { policy: new Policy({ workspace: ws, access: "full" }), undo }),
+        "go",
+      );
+      expect(existsSync(gone)).toBe(false);
+      expect(readFileSync(made, "utf8")).toBe("new\n");
+      // в журнале — только файл проекта
+      const journals = [...new Bun.Glob("**/journal.json").scanSync({ cwd: stateDir })];
+      const text = journals.map((f) => readFileSync(join(stateDir, f), "utf8")).join("\n");
+      expect(text).toContain("in.txt");
+      expect(text).not.toContain("gone.txt");
+      expect(text).not.toContain("made.txt");
+      expect(text).not.toContain("..");
+      await undo.undo();
+      expect(existsSync(join(dir, "in.txt"))).toBe(false);
+      expect(existsSync(gone)).toBe(false);
+      expect(readFileSync(made, "utf8")).toBe("new\n");
+      await undo.redo();
+      expect(existsSync(gone)).toBe(false);
+      expect(readFileSync(made, "utf8")).toBe("new\n");
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   test("undo after a turn skips a file the user edited since", async () => {
     const undo = await UndoJournal.open(ws.root, sid, { stateDir });
     const fake = new FakeProvider([

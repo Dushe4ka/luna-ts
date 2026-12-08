@@ -84,7 +84,7 @@ export const readFile = defineTool({
   }),
   async run({ file_path, offset, limit }, { workspace, state }) {
     const target = workspace.resolve(file_path);
-    const rel = workspace.rel(target);
+    const rel = workspace.label(target);
     const info = await stat(target).catch(() => null);
     if (!info?.isFile()) return fail(`file not found: ${rel}`);
     const media = IMAGE_TYPES[extension(target)];

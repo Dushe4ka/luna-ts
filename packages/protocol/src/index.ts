@@ -1,5 +1,6 @@
 export * from "./commands.ts";
 export * from "./decision.ts";
+export * from "./desktop.ts";
 export * from "./events.ts";
 export * from "./messages.ts";
 export * from "./schema.ts";

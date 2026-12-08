@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type AccessLevel,
   type Agent,
   EventLog,
   FakeProvider,
@@ -30,6 +31,7 @@ import {
 import { assistantMessage, messageText, type Usage, userMessage } from "@luna/protocol";
 import { type AgentBundle, buildAgent } from "../src/agent.ts";
 import {
+  type AccessScope,
   BUILTIN_ORDER,
   type CommandEnv,
   type CommandResult,
@@ -86,6 +88,9 @@ class FakeEnv implements CommandEnv {
   canRebuild = true;
   cfg: LunaConfig;
   plan: boolean | null = false;
+  /** `null` — уровней доступа нет (как `plan = null`). */
+  access: AccessLevel | null = "ask";
+  accessScopes: AccessScope[] = [];
   rebuilt = 0;
   failRebuild: Error | null = null;
   live = false;
@@ -124,6 +129,15 @@ class FakeEnv implements CommandEnv {
 
   setPlan(on: boolean): void {
     this.plan = on;
+  }
+
+  getAccess(): AccessLevel | null {
+    return this.access;
+  }
+
+  setAccess(level: AccessLevel, scope: AccessScope): void {
+    this.access = level;
+    this.accessScopes.push(scope);
   }
 
   async rebuild(): Promise<void> {
@@ -234,6 +248,25 @@ describe("ported from test_command_registry.py", () => {
     none.plan = null;
     expect((await run(none, "/plan")).notices).toEqual([
       { level: "dim", text: "plan mode is not available here" },
+    ]);
+  });
+
+  test("/access: уровень, область и поверхность без уровней", async () => {
+    const env = bareEnv();
+    expect((await run(env, "/access edits")).effects).toEqual({ access: "edits" });
+    expect((await run(env, "/access auto --always")).effects).toEqual({ access: "auto" });
+    expect(env.accessScopes).toEqual(["session", "always"]);
+    // full без подтверждения уровень не меняет
+    expect((await run(env, "/access full --always")).confirm?.resubmit).toBe(
+      "/access full --always --confirmed",
+    );
+    expect(env.access).toBe("auto");
+    expect((await run(env, "/access auto --bogus")).notices[0]?.level).toBe("error");
+    expect((await run(env, "/access --project")).notices[0]?.level).toBe("error");
+    const none = bareEnv();
+    none.access = null;
+    expect((await run(none, "/access")).notices).toEqual([
+      { level: "dim", text: "access levels are not available here" },
     ]);
   });
 

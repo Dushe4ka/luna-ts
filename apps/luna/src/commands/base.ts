@@ -6,7 +6,7 @@
  * да/нет) — это `choice` / `confirm`, ответ на который — та же команда, присланная заново с
  * аргументом, поэтому ни одной поверхности не нужно хранить незаданный вопрос.
  */
-import type { Agent, AgentManager, PinnedFiles, Session } from "@luna/core";
+import type { AccessLevel, Agent, AgentManager, PinnedFiles, Session } from "@luna/core";
 import type { CommandKind, CommandResultWire } from "@luna/protocol";
 import type { AgentBundle } from "../agent.ts";
 import type { LunaConfig } from "../config/config.ts";
@@ -94,6 +94,12 @@ export function toJson(result: CommandResult): CommandResultWire {
   };
 }
 
+/**
+ * Где запомнить уровень доступа (`/access`): только эта сессия, ещё и эта папка
+ * (`[access.projects]` пользовательского конфига) или по умолчанию (`[agent] access`).
+ */
+export type AccessScope = "session" | "project" | "always";
+
 /** Что доступно обработчику (Python `CommandEnv`); реализации — сервер, позже TUI. */
 export interface CommandEnv {
   readonly workdir: string;
@@ -122,6 +128,19 @@ export interface CommandEnv {
   getPlan(): boolean | null;
   /** Включить или выключить режим плана. */
   setPlan(on: boolean): void;
+  /** Действующий уровень доступа сессии; `null` — уровней доступа здесь нет. */
+  getAccess(): AccessLevel | null;
+  /**
+   * Уровень доступа этой сессии; `scope` — где ещё его запомнить. Ошибка записи конфига —
+   * исключение.
+   */
+  setAccess(level: AccessLevel, scope: AccessScope): void;
+  /**
+   * Уровень, с которым начнутся новые сессии в этой папке (конфиг без уровня сессии), и его
+   * источник: `project` — запись папки в `[access.projects]`, `config` — остальное
+   * (`[agent] access`, окружение); конфиг не читается — `null`.
+   */
+  folderAccess?(): { level: AccessLevel; source: "project" | "config" } | null;
   /** Пересобрать агента; неверный конфиг — исключение. */
   rebuild(): Promise<void>;
   /** Модель для этой сессии; при сбое возвращается прежняя и бросается исключение. */

@@ -54,7 +54,10 @@ export interface SessionsView {
 }
 
 /** Методы клиента, нужные списку; тесты подставляют объект без HTTP. */
-export type SessionsClient = Pick<LunaClient, "listSessions" | "createSession" | "deleteSession">;
+export type SessionsClient = Pick<LunaClient, "listSessions" | "createSession"> & {
+  /** Результат удаления списку не нужен: он перечитывает сессии. */
+  deleteSession(sessionId: string): Promise<unknown>;
+};
 
 export interface SessionsStoreOptions {
   client: SessionsClient;

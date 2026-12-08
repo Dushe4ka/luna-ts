@@ -1,0 +1,221 @@
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { LunaClient, ServerError } from "@luna/client";
+
+// Заглушки живут на 127.0.0.1: `fetch` Bun иначе отправил бы их через `HTTP_PROXY`.
+const saved = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+beforeAll(() => {
+  const value = [process.env.NO_PROXY, "127.0.0.1"].filter(Boolean).join(",");
+  process.env.NO_PROXY = value;
+  process.env.no_proxy = value;
+});
+afterAll(() => {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
+
+interface Call {
+  method: string;
+  path: string;
+  params: Record<string, string>;
+  body: unknown;
+}
+
+const servers: Array<ReturnType<typeof Bun.serve>> = [];
+const clients: LunaClient[] = [];
+afterEach(async () => {
+  for (const client of clients.splice(0)) await client.close();
+  for (const server of servers.splice(0)) await server.stop(true);
+});
+
+function setup(handler: (request: Request, body: unknown) => Response | Promise<Response>) {
+  const calls: Call[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      const raw = await request.text();
+      const body: unknown = raw ? JSON.parse(raw) : null;
+      calls.push({
+        method: request.method,
+        path: url.pathname,
+        params: Object.fromEntries(url.searchParams),
+        body,
+      });
+      return handler(request, body);
+    },
+  });
+  servers.push(server);
+  const client = new LunaClient({ baseUrl: `http://127.0.0.1:${server.port}`, token: "tok" });
+  clients.push(client);
+  return { client, calls };
+}
+
+const status = (id: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  workdir: "/w",
+  title: "t",
+  status: "running",
+  updated: 1,
+  ...extra,
+});
+const project = {
+  workdir: "/w",
+  name: "w",
+  kind: "project",
+  exists: true,
+  counts: { running: 0, queued: 0, waiting: 0, done: 0, error: 0 },
+};
+const sse = (...events: unknown[]): string =>
+  events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+
+test("stream() разбирает события и прекращается по signal", async () => {
+  const { client } = setup(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder();
+            controller.enqueue(enc.encode(": ping\n\n"));
+            controller.enqueue(enc.encode(sse({ event: "snapshot", sessions: [status("a")] })));
+            controller.enqueue(
+              enc.encode(
+                sse({ event: "session_status", session: status("a", { status: "done" }) }),
+              ),
+            );
+            // поток остаётся открытым: заканчивается только по signal
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  );
+  const abort = new AbortController();
+  const seen: string[] = [];
+  for await (const event of client.stream(abort.signal)) {
+    seen.push(event.event);
+    if (seen.length === 2) abort.abort();
+  }
+  expect(seen).toEqual(["snapshot", "session_status"]);
+});
+
+test("stream() пропускает неизвестное событие и читает дальше", async () => {
+  const { client } = setup(
+    () =>
+      new Response(
+        sse(
+          { event: "snapshot", sessions: [] },
+          { event: "foo_changed", x: 1 },
+          { event: "projects_changed" },
+        ),
+      ),
+  );
+  const seen: string[] = [];
+  for await (const event of client.stream()) seen.push(event.event);
+  expect(seen).toEqual(["snapshot", "projects_changed"]);
+});
+
+test("stream() с известным событием кривой формы — ServerError malformed", async () => {
+  const { client } = setup(() => new Response(sse({ event: "snapshot" })));
+  const run = async () => {
+    for await (const _ of client.stream()) {
+      /* читаем до ошибки */
+    }
+  };
+  await expect(run()).rejects.toThrow(/malformed event/);
+});
+
+test("checkProvider не кладёт ключ в URL", async () => {
+  const reply = {
+    ok: true,
+    latency_ms: 5,
+    models: ["m"],
+    tools: "yes",
+    context: null,
+    error: null,
+  };
+  const { client, calls } = setup(() => Response.json(reply));
+  const result = await client.checkProvider({ base_url: "http://x:1/v1", key: "sk-secret" });
+  expect(result.ok).toBe(true);
+  const call = calls[0];
+  expect(call?.method).toBe("POST");
+  expect(call?.path).toBe("/providers/check");
+  expect(call?.params).toEqual({});
+  expect(call?.body).toEqual({ base_url: "http://x:1/v1", key: "sk-secret" });
+});
+
+test("patchSettings 400 → ServerError с code invalid_setting и detail", async () => {
+  const { client } = setup(() =>
+    Response.json({ error: "invalid_setting", detail: "max_cost" }, { status: 400 }),
+  );
+  const err = await client.patchSettings({ max_cost: -1 }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(ServerError);
+  expect((err as ServerError).code).toBe("invalid_setting");
+  expect((err as ServerError).status).toBe(400);
+  expect((err as ServerError).detail).toBe("max_cost");
+});
+
+test("проекты: список, добавление с trust, удаление по workdir", async () => {
+  const { client, calls } = setup((request) =>
+    request.method === "GET"
+      ? Response.json({ projects: [project] })
+      : request.method === "POST"
+        ? Response.json(project)
+        : Response.json({ ok: true }),
+  );
+  expect(await client.listProjects()).toHaveLength(1);
+  expect((await client.addProject("/w")).workdir).toBe("/w");
+  await client.removeProject("/w");
+  expect(calls.map((c) => [c.method, c.path])).toEqual([
+    ["GET", "/projects"],
+    ["POST", "/projects"],
+    ["DELETE", "/projects"],
+  ]);
+  expect(calls[1]?.body).toEqual({ workdir: "/w", trust: true });
+  expect(calls[2]?.params).toEqual({ workdir: "/w" });
+});
+
+test("listAllSessions, markSeen, deleteSession с files", async () => {
+  const { client, calls } = setup((request) => {
+    const url = new URL(request.url);
+    if (url.pathname === "/sessions" && request.method === "GET") {
+      return Response.json({ sessions: [status("a", { access: "ask" })] });
+    }
+    if (request.method === "DELETE") return Response.json({ deleted: true, files_deleted: true });
+    return Response.json({ ok: true });
+  });
+  expect((await client.listAllSessions())[0]?.id).toBe("a");
+  await client.markSeen("a/b");
+  const result = await client.deleteSession("a", { files: "delete" });
+  expect(result).toEqual({ deleted: true, files_deleted: true });
+  expect(calls[0]?.params).toEqual({ all: "1" });
+  expect(calls[1]?.path).toBe("/sessions/a%2Fb/seen");
+  expect(calls[2]?.params).toEqual({ files: "delete" });
+});
+
+test("createPersonalSession шлёт personal и access, возвращает id и workdir", async () => {
+  const { client, calls } = setup(() => Response.json({ id: "p1", workdir: "/home/p" }));
+  const made = await client.createPersonalSession({ access: "full", confirmFull: true });
+  expect(made).toEqual({ id: "p1", workdir: "/home/p" });
+  expect(calls[0]?.body).toEqual({ personal: true, access: "full", confirm_full: true });
+});
+
+test("getSettings отдаёт настройки; patchSettings шлёт PATCH", async () => {
+  const settings = {
+    provider: "p",
+    model: null,
+    providers: [],
+    offline: false,
+    access: "ask",
+    max_concurrent: 2,
+    max_concurrent_effective: 2,
+    max_cost: null,
+    personal_dir: "/p",
+  };
+  const { client, calls } = setup(() => Response.json(settings));
+  expect((await client.getSettings()).access).toBe("ask");
+  await client.patchSettings({ offline: true });
+  expect(calls[1]?.method).toBe("PATCH");
+  expect(calls[1]?.body).toEqual({ offline: true });
+});

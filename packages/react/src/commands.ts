@@ -40,6 +40,7 @@ const HELP: readonly (readonly [string, string])[] = [
   ["/new", "start a fresh conversation thread"],
   ["/commands", "list custom slash commands"],
   ["/plan", "toggle plan mode (blocks writes/execute)"],
+  ["/access", "access level: ask, edits, auto, full (/access [level] [--project|--always])"],
   ["/clear", "clear the screen"],
   ["/exit", "leave Luna (also /quit, Ctrl-D)"],
 ];

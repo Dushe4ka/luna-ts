@@ -72,7 +72,13 @@ session belongs to another project) / `workdir_not_trusted` (403),
 `session_busy` (409 — a turn or a mutating command is running),
 `client_command` (400 — a command the client handles itself),
 `bad_request` (400 — a malformed body: not JSON, wrong field types, a malformed
-decision).
+decision). Desktop routes add: `confirm_full_required` (400 — `full` access
+without `confirm_full: true`), `not_a_directory` (400 — `POST /projects` path is
+not an existing folder), `invalid_setting` (400, with `detail` — `PATCH /settings`
+refused the whole patch, nothing is written), `invalid_request` (400 —
+`POST /providers/check` body), `not_found` (404), `trust_failed` /
+`write_failed` / `personal_failed` / `config_invalid` (500, with `detail` — the
+trust store, `config.toml` or the personal folder could not be written or read).
 
 `LunaClient` raises `luna_core.client.ServerError` with that message (or the
 raw response text/reason when the body is not JSON) for every non-2xx
@@ -88,9 +94,17 @@ an absolute, trusted project path.
 | Method | Path | Body / query | Response |
 |---|---|---|---|
 | GET | `/health` | — | `{"ok": true, "version": str, "protocol": 1}` |
-| GET | `/sessions` | `?workdir=` | `{"sessions": [{"id", "title", "created", "updated", "group", "relative_time", "running", "background"}]}` |
-| POST | `/sessions` | `{"workdir"}` | `{"id"}` |
-| DELETE | `/sessions/{id}` | — | `{"deleted": bool}` |
+| GET | `/sessions` | `?workdir=` or `?all=1` | `{"sessions": [{"id", "title", "created", "updated", "group", "relative_time", "running", "background", "status"}]}` |
+| POST | `/sessions` | `{"workdir"}` (see below for options) | `{"id"}` |
+| DELETE | `/sessions/{id}` | `?files=keep\|delete` | `{"deleted": bool}` |
+| POST | `/sessions/{id}/seen` | — | `{"ok": true}` |
+| GET | `/stream` | — | SSE of task statuses (desktop) |
+| GET | `/projects` | — | `{"projects": [ProjectRow]}` |
+| POST | `/projects` | `{"workdir", "trust": true}` | `ProjectRow` |
+| DELETE | `/projects` | `?workdir=` | `{"removed": true}` |
+| GET | `/settings` | — | `Settings` |
+| PATCH | `/settings` | any subset of the settings fields | `Settings` |
+| POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
 | POST | `/sessions/{id}/approve` | `{"call_id", "decision"}` | `{"ok": true}` (the open turn stream continues) |
@@ -154,7 +168,11 @@ arbitrary string, not a UUID.
 Optional fields (a TS addition, used by `luna run --provider/--model/--yes`):
 `provider` and `model` (non-empty strings) pin the new session's provider and
 model, as `/model` would; `yolo` (boolean) runs the session without approval
-prompts — `deny` and `ask` rules still apply. `yolo` lives in the server's
+prompts — `deny` and `ask` rules still apply. `access` (`ask` / `edits` / `auto` / `full`) pins the access level, like `/access`
+(it wins over `yolo`); `full` needs `confirm_full: true`, otherwise `400
+confirm_full_required`. `personal: true` creates the session in the personal
+workspace (`[personal] dir`; `workdir` is ignored, the answer carries the
+`workdir` used); a failure is `500 personal_failed`. `yolo` lives in the server's
 memory only, per loaded session runtime: a restarted server forgets it, and
 so does a runtime evicted from the server's LRU or dropped (e.g. on
 `DELETE`) — the session then asks for approvals again. Any other type is
@@ -169,7 +187,10 @@ so does a runtime evicted from the server's LRU or dropped (e.g. on
 
 ### `DELETE /sessions/{id}`
 
-Deletes a session and its event log. Deleting an id that does not exist (or
+Deletes a session and its event log. For a personal session with a materials
+folder, `?files=keep` (default) leaves the folder and `?files=delete` removes it
+(only inside the personal folder); the answer then carries `files_deleted: bool`.
+Any other `files` value is `400 bad_request`. Deleting an id that does not exist (or
 already ran) returns `{"deleted": false}`, not a `404` — delete is
 idempotent. A session whose turn is running is refused with `409
 session_busy` (cancel it first).
@@ -178,6 +199,85 @@ session_busy` (cancel it first).
 → DELETE /sessions/s1
 ← 200 {"deleted": true}
 ```
+
+### `GET /sessions?all=1` and session `status`
+
+Desktop clients list every trusted project at once: `?all=1` returns the visible
+sessions of all folders, each row also with `workdir`, `access` — the effective
+level: the session's own, otherwise the folder's from config (`[agent] access`,
+`[access.projects]`) — and, for an `error` status, `error` (the message). Every row, in both modes,
+carries `status`: `running`, `queued` (waits for a model slot, see
+`[model] max_concurrent`), `waiting` (an approval is pending), `done` and `error`
+(the last run finished and the result has not been seen), `idle`. `POST
+/sessions/{id}/seen` marks the result as seen: `done` / `error` become `idle`
+(`404 not_found` for an unknown id). Personal sessions may add `materials` fields.
+
+### `GET /stream`
+
+SSE of task statuses across all sessions, for the desktop sidebar. Each message is
+one `data:` line with a JSON object that has an `event` field; the first is always
+`snapshot`. A `: ping` comment is sent periodically as a keep-alive.
+
+| `event` | Fields | Meaning |
+|---|---|---|
+| `snapshot` | `sessions: [row]` | every visible session; row = `id`, `workdir`, `title`, `status`, `updated`, `error?`, `access` (effective level, as in `?all=1`) |
+| `session_status` | `session: row` | one session changed status |
+| `session_removed` | `id` | the session was deleted |
+| `projects_changed` | — | `/projects` changed: re-read it |
+| `settings_changed` | — | `/settings` changed: re-read it |
+
+Clients **must ignore unknown events and unknown fields** — the protocol grows
+additively. A client that stops reading is dropped (the queue is bounded);
+reconnect and use the new `snapshot`. While at least one `/stream` is open the
+server treats a client as attached: a turn waiting for an approval is not
+cancelled as unattended.
+
+### `GET /projects`, `POST /projects`, `DELETE /projects`
+
+`ProjectRow`: `{"workdir", "name", "kind": "project" | "personal", "exists",
+"counts": {"running", "queued", "waiting", "done", "error"}}`. `GET` lists the
+trusted folders; the personal one (`name: "Личное"`) comes first once it exists.
+`POST {"workdir", "trust": true}` trusts the folder (the client has already asked
+the human; any other body is `400 bad_request`, a missing folder `400
+not_a_directory`) and returns its row. `DELETE ?workdir=` removes the folder from
+the list: `404 not_found` if unknown, `409 session_busy` while it has a running,
+queued or waiting session; removing a folder also forgets its `[access.projects]`
+level, so adding it again does not restore `full`. Both change events trigger
+`projects_changed`.
+
+### `GET /settings` and `PATCH /settings`
+
+Only the user config (`config.toml`) is read and written; a project `.luna.toml`
+never shows here. `Settings`: `provider`, `model` (or `null`), `providers: [{"name",
+"kind": "preset" | "custom", "base_url"?, "default_model"?, "vision"?, "has_key"}]`
+(a key is never returned, only `has_key`), `offline`, `access`, `max_concurrent`
+(`null` = default) and `max_concurrent_effective`, `max_cost` (or `null`),
+`personal_dir` (or `null`).
+
+`PATCH` takes any subset of `provider`, `model`, `offline`, `access`,
+`confirm_full`, `max_concurrent`, `max_cost` (`null` of the last two restores the
+default), `personal_dir` (absolute) and `custom`: `{"name", "base_url",
+"default_model"?, "vision"?}` adds or changes a custom model server,
+`{"name", "remove": true}` removes it together with its saved key (a new server
+with the same name never receives the old key). A new custom server whose key
+variable (`LUNA_<NAME>_API_KEY`, `-` becomes `_`) another provider already uses is
+`400 invalid_setting`. Unknown fields are refused. The whole
+patch is validated before the first write; an invalid one is `400
+invalid_setting` with `detail`, `access: "full"` without `confirm_full: true` is
+`400 confirm_full_required`, a failed write `500 write_failed`. A successful
+patch answers with the new `Settings` and emits `settings_changed` on `/stream`.
+
+### `POST /providers/check`
+
+Probes a model server: body `{"provider": name, "model"?}` for a saved provider,
+or `{"base_url", "key"?, "model"?}` for an address not saved yet. It asks `GET
+{base}/models` and then calls `POST {base}/chat/completions` with a `ping` tool.
+The answer is always `200`: `{"ok", "latency_ms", "models": [...], "tools": "yes"
+| "no" | "unknown", "context", "error"}`; a failure is `ok: false` with a
+scrubbed `error` (the key never appears). In offline mode a server off the local
+network is not contacted. The chat request is made only when a model is known (from
+the request, the provider's default, or the first `/models` entry); otherwise
+`tools` is `"unknown"`. A malformed body is `400 invalid_request`.
 
 ### `GET /sessions/{id}/messages`
 
@@ -305,8 +405,14 @@ revert, and whether a turn is running.
 → GET /sessions/s1/state?workdir=/repo
 ← 200 {"provider": "anthropic", "model": "claude-opus-4", "plan": false,
         "pinned": ["src/main.py"], "usage_summary": "12k in · 3k out · $0.04",
-        "undo_depth": 1, "running": false}
+        "undo_depth": 1, "running": false, "access": "ask",
+        "offline": false, "warnings": []}
 ```
+
+`access` is the session's level; `offline` mirrors `[network] offline`, and
+`warnings` lists (human-readable) what configured will not work offline: a
+provider off the local network, MCP servers that need the network. Both are empty
+or `false` online.
 
 ### `GET /commands`
 
@@ -363,7 +469,9 @@ Result fields in short: `text` (markdown to show), `notices` (`{level, text}`),
   keys they do not know.
 
 Commands of kind `"mutate"` are refused with `409 session_busy` while a
-turn runs; `"read"` commands answer mid-turn (`/steer` queues guidance for the
+turn runs — except `/access <level>` that lowers the level (`ask` < `edits` <
+`auto` < `full`): it applies from the next tool call of the running turn, while
+raising stays `409`; `"read"` commands answer mid-turn (`/steer` queues guidance for the
 running turn, `/btw` answers a side question without logging it). `/fork`
 answers `effects: {"session": "<new id>"}` — the client switches to it.
 `/export` writes a project file (refuses existing files without `--force`), so it has kind `"mutate"`. `/background <prompt>` has kind `"ui"`: the client sends the prompt with

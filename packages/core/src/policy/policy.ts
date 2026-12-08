@@ -19,6 +19,7 @@ import { z } from "zod";
 import { LunaError, ToolError } from "../errors.ts";
 import { argsPreview, type Tool } from "../tools/base.ts";
 import type { Workspace } from "../workspace.ts";
+import { type AccessLevel, EDIT_TOOLS } from "./access.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
 import { pyRepr, pyStr, pyTruthy } from "./pystr.ts";
 import {
@@ -100,16 +101,21 @@ export class AnchorTracker {
     this.root = root;
   }
 
-  private static key(rel: string): string {
+  /**
+   * Ключ якоря и файл для хэша. Путь вне проекта (`outside`, настоящий абсолютный путь из
+   * `full`) ключуется самим путём с префиксом и читается напрямую, а не через корень проекта.
+   */
+  private static key(rel: string, outside: boolean): { key: string; file: string | null } {
+    if (outside) return { key: `abs:${rel}`, file: rel };
     let lo = 0;
     while (lo < rel.length && rel[lo] === "/") lo++;
-    return posixNormpath(rel.slice(lo));
+    return { key: posixNormpath(rel.slice(lo)), file: null };
   }
 
-  private hash(key: string): string | null {
+  private hash(key: { key: string; file: string | null }): string | null {
     let bytes: Uint8Array;
     try {
-      bytes = readFileSync(join(this.root, key));
+      bytes = readFileSync(key.file ?? join(this.root, key.key));
     } catch {
       return null; // Python: `OSError` → None
     }
@@ -117,27 +123,27 @@ export class AnchorTracker {
   }
 
   /** Запоминает текущее содержимое файла как увиденное. */
-  remember(rel: string): void {
-    const key = AnchorTracker.key(rel);
+  remember(rel: string, outside = false): void {
+    const key = AnchorTracker.key(rel, outside);
     const digest = this.hash(key);
-    if (digest !== null) this.anchors.set(key, digest);
+    if (digest !== null) this.anchors.set(key.key, digest);
   }
 
   /** `true`, если якоря нет или файл всё ещё совпадает с ним. */
-  check(rel: string): boolean {
-    const key = AnchorTracker.key(rel);
-    const anchored = this.anchors.get(key);
+  check(rel: string, outside = false): boolean {
+    const key = AnchorTracker.key(rel, outside);
+    const anchored = this.anchors.get(key.key);
     return anchored === undefined || this.hash(key) === anchored;
   }
 
   /** Убирает один якорь. */
-  forget(rel: string): void {
-    this.anchors.delete(AnchorTracker.key(rel));
+  forget(rel: string, outside = false): void {
+    this.anchors.delete(AnchorTracker.key(rel, outside).key);
   }
 
   /** Убирает якорь и все якоря под ним. */
-  forgetUnder(rel: string): void {
-    const prefix = AnchorTracker.key(rel);
+  forgetUnder(rel: string, outside = false): void {
+    const prefix = AnchorTracker.key(rel, outside).key;
     this.anchors.delete(prefix);
     for (const key of [...this.anchors.keys()]) {
       if (key.startsWith(`${prefix}/`)) this.anchors.delete(key);
@@ -149,6 +155,8 @@ export interface PolicyOptions {
   rules?: Rules;
   approvalTools?: ReadonlySet<string>;
   yolo?: boolean;
+  /** Уровень доступа (значение или геттер — уровень сессии меняется командой /access). */
+  access?: AccessLevel | (() => AccessLevel);
   planMode?: boolean | (() => boolean);
   workspace?: Workspace;
   /** Сохранить правило; `wholeTools` — для `appendRule` (см. `checkRuleSafe`). */
@@ -159,6 +167,43 @@ export interface PolicyOptions {
 }
 
 const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FILE_TOOLS]);
+
+/** Путь из {@link Policy.rel} вне проекта (`full`): абсолютный, у пути проекта такого вида нет. */
+const isOutside = (rel: string): boolean => rel.startsWith("/") || /^[A-Za-z]:\//.test(rel);
+
+/** Короткое имя 8.3 Windows для `.luna` / `.luna.toml`: `LUNA~1`, `LUNA~1.TOM`. */
+const SHORT_CONTROL = /^luna~\d+(?:\.[^.]{0,3})?$/;
+
+/**
+ * Часть пути так, как её поймёт Windows: без NTFS-потока (`a::$DATA`, `a:s` — всё с первого
+ * `:`) и без хвостовых точек и пробелов (Windows отбрасывает их при создании), в нижнем
+ * регистре. `.` и `..` не трогаются.
+ */
+function windowsSegment(segment: string): string {
+  if (segment === "." || segment === "..") return segment;
+  const colon = segment.indexOf(":");
+  const name = (colon < 0 ? segment : segment.slice(0, colon)).replace(/[. ]+$/, "");
+  return (name || segment).toLowerCase();
+}
+
+/**
+ * Файл управления Luna в проекте: `.luna.toml` или что угодно под `.luna/` (правила, хуки,
+ * MCP, команды). Правка такого файла меняет права самого агента (`[agent] access`,
+ * `verify_command`, allow-правила), поэтому ниже `full` она всегда спрашивает. Для `delete`
+ * сюда же попадает корень проекта — удаление его целиком сносит и `.luna/`.
+ *
+ * Сравнение — как у Windows на любой ОС: без учёта регистра, без хвостовых точек и пробелов,
+ * без NTFS-потока; короткое имя 8.3 (`LUNA~1.TOM`) тоже считается файлом управления. Иначе
+ * `write_file ".luna.toml."` на Windows создал бы `.luna.toml` без вопроса.
+ */
+export function isControlFile(rel: string, opts: { delete?: boolean } = {}): boolean {
+  let lo = 0;
+  while (lo < rel.length && rel[lo] === "/") lo++;
+  const path = posixNormpath(rel.slice(lo) || ".");
+  if (opts.delete && path === ".") return true;
+  const first = windowsSegment(path.split("/")[0] ?? "");
+  return first === ".luna.toml" || first === ".luna" || SHORT_CONTROL.test(first);
+}
 
 /** Аргумент `args[key]` как Python `args.get(key)` (только собственные поля). */
 const arg = (args: Record<string, unknown>, key: string): unknown =>
@@ -186,6 +231,7 @@ export class Policy {
   readonly persistRule: ((rule: string, wholeTools: ReadonlySet<string>) => void) | null;
   readonly anchors: AnchorTracker | null;
   readonly platform: PolicyPlatform;
+  private readonly accessOpt: AccessLevel | (() => AccessLevel);
   /**
    * Имена инструментов, спросивших по флагу `requiresApproval` (общие с дочерними
    * политиками): «всегда» может разрешить такой инструмент целиком.
@@ -201,10 +247,17 @@ export class Policy {
     }
     this.approvalTools = new Set(opts.approvalTools ?? DEFAULT_APPROVAL);
     this.yolo = opts.yolo ?? false;
+    // `yolo` остаётся полем ради совместимости; без `access` он означает `auto`
+    this.accessOpt = opts.access ?? (this.yolo ? "auto" : "ask");
     this.planMode = opts.planMode ?? false;
     this.persistRule = opts.persistRule ?? null;
     this.anchors =
       opts.anchors ?? (this.workspace !== null ? new AnchorTracker(this.workspace.root) : null);
+  }
+
+  /** Текущий уровень доступа. */
+  get level(): AccessLevel {
+    return typeof this.accessOpt === "function" ? this.accessOpt() : this.accessOpt;
   }
 
   /** `true`, пока режим плана отклоняет мутирующие вызовы. */
@@ -214,23 +267,36 @@ export class Policy {
 
   /** Путь файлового аргумента относительно проекта; `null`, если путь не может существовать. */
   private rel(args: Record<string, unknown>): string | null {
+    return this.subject(args)?.rel ?? null;
+  }
+
+  /**
+   * {@link rel} и признак `outside`: путь — настоящий путь вне проекта, разрешённый в `full`.
+   * Только такой субъект сверяется с раскрытыми шаблонами (`~/…`, симлинки, 8.3); по виду
+   * строки это не определить (ниже `full` внешний путь Windows из `relPath` — тоже `C:/…`).
+   */
+  private subject(args: Record<string, unknown>): { rel: string; outside: boolean } | null {
+    const inside = (rel: string) => ({ rel, outside: false });
     const raw = rawPath(args);
-    if (!pyTruthy(raw)) return "";
+    if (!pyTruthy(raw)) return inside("");
     const text = pyStr(raw);
-    if (this.workspace === null) return relPath(text, this.platform);
+    if (this.workspace === null) return inside(relPath(text, this.platform));
     let resolved: string;
     try {
       resolved = this.workspace.resolve(text);
     } catch (err) {
       if (err instanceof ToolError && err.kind === "outside_workspace") {
-        return relPath(text, this.platform);
+        return inside(relPath(text, this.platform));
       }
       // неверный путь, NUL-байт, отказ ОС — и любая другая ошибка: fail closed
       return null;
     }
     try {
-      return this.workspace.rel(resolved);
+      return inside(this.workspace.rel(resolved));
     } catch {
+      // в `full` путь вне проекта — настоящий абсолютный путь с `/`: так deny-правила с
+      // абсолютным шаблоном ловят и `..`, и симлинки
+      if (this.level === "full") return { rel: resolved.replaceAll("\\", "/"), outside: true };
       // Python: `relative_to` после `resolve` — `ValueError` → None (а не сырой путь)
       return null;
     }
@@ -239,15 +305,16 @@ export class Policy {
   /** Вердикт для вызова `tool` с `args`. */
   check(tool: Tool, args: Record<string, unknown>): Verdict {
     const name = tool.name;
-    const rel = this.rel(args);
-    if (rel === null) {
+    const subject = this.subject(args);
+    if (subject === null) {
       // fail closed: о пути, который не может существовать, спрашивать незачем
       return { action: "deny", message: `invalid path: ${pyReprValue(rawPath(args))}` };
     }
     // субъект правила — путь, разрешённый через workspace, а не сырой аргумент:
     // `src/../.env` должен попасть под то же deny-правило, что и `.env`
+    const rel = subject.rel;
     const matchArgs = rel && name !== "execute" ? { ...args, file_path: rel } : args;
-    const match = this.rules.match(name, matchArgs);
+    const match = this.rules.match(name, matchArgs, { outside: subject.outside });
     if (match === "deny") {
       return { action: "deny", message: `blocked by a Luna permission rule (${name})` };
     }
@@ -262,7 +329,12 @@ export class Policy {
         message: `plan mode is on — refusing to ${name}. Run /plan off to make changes.`,
       };
     }
-    if (rel && MUTATING_FILE_TOOLS.has(name) && this.anchors && !this.anchors.check(rel)) {
+    if (
+      rel &&
+      MUTATING_FILE_TOOLS.has(name) &&
+      this.anchors &&
+      !this.anchors.check(rel, isOutside(rel))
+    ) {
       return {
         action: "deny",
         message:
@@ -270,8 +342,21 @@ export class Policy {
           "process, or a formatter) — read it again before retrying",
       };
     }
-    if (match === "allow" || (this.yolo && match !== "ask")) return { action: "allow" };
-    if (match === "ask" || needsApproval) {
+    const level = this.level;
+    // ниже `full` правка файлов управления Luna — всегда вопрос, даже при allow-правиле:
+    // иначе `edits` / `auto` повышают себе доступ, переписав `.luna.toml` или `.luna/**`
+    const control =
+      level !== "full" &&
+      MUTATING_FILE_TOOLS.has(name) &&
+      rel !== "" &&
+      !isOutside(rel) &&
+      isControlFile(rel, { delete: name === "delete" });
+    if (!control && (match === "allow" || level === "full")) return { action: "allow" };
+    if (!control && level === "auto" && match !== "ask") return { action: "allow" };
+    if (!control && level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {
+      return { action: "allow" };
+    }
+    if (control || match === "ask" || needsApproval) {
       const request: ApprovalRequest = {
         call_id: "",
         name,
@@ -291,11 +376,11 @@ export class Policy {
     const rel = this.rel(args);
     if (!rel || !ANCHORED_TOOLS.has(name)) return;
     if (name === "delete") {
-      if (ok) this.anchors.forgetUnder(rel);
+      if (ok) this.anchors.forgetUnder(rel, isOutside(rel));
     } else if (name === "read_file" && !ok) {
-      this.anchors.forget(rel);
+      this.anchors.forget(rel, isOutside(rel));
     } else if (ok) {
-      this.anchors.remember(rel);
+      this.anchors.remember(rel, isOutside(rel));
     }
   }
 
@@ -327,6 +412,7 @@ export class Policy {
       rules: this.rules,
       approvalTools: this.approvalTools,
       yolo: this.yolo,
+      access: this.accessOpt,
       planMode: this.planMode,
       platform: this.platform,
       ...(target !== null ? { workspace: target } : {}),

@@ -3,7 +3,16 @@
  * работал в Bun, браузере и React Native.
  */
 
-import { ProtocolError, parseEvent, parseSse, pyTruthy, type TurnEvent } from "@luna/protocol";
+import {
+  isKnownStreamEvent,
+  ProtocolError,
+  parseEvent,
+  parseSse,
+  parseStreamEvent,
+  pyTruthy,
+  type StreamEvent,
+  type TurnEvent,
+} from "@luna/protocol";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -21,11 +30,17 @@ export class ServerError extends Error {
   override name = "ServerError";
   readonly status?: number;
   readonly code?: string;
+  /** Пояснение сервера к коду (`{"error": "invalid_setting", "detail": "..."}`). */
+  readonly detail?: string;
 
-  constructor(message: string, options: { status?: number; code?: string; cause?: unknown } = {}) {
+  constructor(
+    message: string,
+    options: { status?: number; code?: string; detail?: string; cause?: unknown } = {},
+  ) {
     super(message, "cause" in options ? { cause: options.cause } : undefined);
     if (options.status !== undefined) this.status = options.status;
     if (options.code !== undefined) this.code = options.code;
+    if (options.detail !== undefined) this.detail = options.detail;
   }
 }
 
@@ -89,6 +104,7 @@ export function field(data: JsonObject, key: string): unknown {
 export function httpError(response: Response, text: string): ServerError {
   let message = text || response.statusText;
   let code: string | undefined;
+  let detail: string | undefined;
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -100,6 +116,7 @@ export function httpError(response: Response, text: string): ServerError {
     if (typeof error === "string" && error) {
       message = error;
       if (CODE.test(error)) code = error;
+      if (typeof data.detail === "string" && data.detail) detail = data.detail;
     } else if (pyTruthy(error)) {
       message = JSON.stringify(error);
     } else {
@@ -109,6 +126,7 @@ export function httpError(response: Response, text: string): ServerError {
   return new ServerError(`HTTP ${response.status}: ${message}`, {
     status: response.status,
     ...(code === undefined ? {} : { code }),
+    ...(detail === undefined ? {} : { detail }),
   });
 }
 
@@ -145,5 +163,26 @@ export async function* readEvents(
       });
     }
     if (event !== null) yield event;
+  }
+}
+
+/** События потока `GET /stream`: тот же разбор SSE, схема — `parseStreamEvent`. */
+export async function* readStreamEvents(
+  body: ReadableStream<Uint8Array>,
+  status: number,
+): AsyncGenerator<StreamEvent> {
+  for await (const message of parseSse(body)) {
+    const raw = decode(message.data.trim(), "event", status);
+    // будущие события протокола (аддитивного) пропускаем; кривая форма известного — ошибка
+    if (!isKnownStreamEvent(raw)) continue;
+    try {
+      yield parseStreamEvent(raw);
+    } catch (err) {
+      if (!(err instanceof ProtocolError)) throw err;
+      throw new ServerError(`malformed event from the Luna server: ${err.message}`, {
+        status,
+        cause: err,
+      });
+    }
   }
 }

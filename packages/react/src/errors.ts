@@ -18,6 +18,8 @@ const ERROR_TEXT: Readonly<Record<string, string>> = Object.freeze({
   too_large: "Ключ слишком длинный.",
   bad_request: "Сервер не понял запрос.",
   cannot_store: "Не удалось сохранить ключ в файл.",
+  confirm_full_required: "Полный доступ нужно подтвердить.",
+  not_a_directory: "Это не папка.",
 });
 
 /** `HTTP <код>: <деталь>`; `s` — как `re.DOTALL` Python. */
@@ -37,6 +39,11 @@ const strip = (text: string): string => text.replace(/^\s+|\s+$/gu, "");
  * (берётся `message`) или готовую строку.
  */
 export function readable(err: Error | string): string {
+  const coded = err instanceof Error ? (err as { code?: unknown; detail?: unknown }) : null;
+  if (coded?.code === "invalid_setting") {
+    const detail = typeof coded.detail === "string" ? coded.detail : "";
+    return `Неверное значение настройки: ${detail}`;
+  }
   const text = typeof err === "string" ? err : err.message;
   const match = HTTP.exec(text);
   if (match) {

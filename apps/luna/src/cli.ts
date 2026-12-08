@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { LunaClient, ServerError } from "@luna/client";
 import {
+  type AccessLevel,
   defaultLspPool,
   EventLog,
   type FetchLike,
@@ -37,6 +38,7 @@ import {
   type Usage,
   type WireDecision,
 } from "@luna/protocol";
+import { ACCESS_FLAG_ERROR, FULL_ACCESS_QUESTION, flagAccess, sessionAccess } from "./access.ts";
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { type LunaConfig, loadConfig } from "./config/config.ts";
 import { getApiKey, LunaConfigError } from "./config/credentials.ts";
@@ -131,9 +133,9 @@ export { NOT_TRUSTED_MESSAGE };
 
 const YES = new Set(["y", "yes", "д", "да"]);
 
-const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model ID]
-       luna run [--json] [--provider NAME] [--model ID] [--yes] [--no-server] "prompt"
-       luna init [--json] [--provider NAME] [--model ID] [--yes] [--no-server]
+const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model ID] [--access LEVEL]
+       luna run [--json] [--provider NAME] [--model ID] [--access LEVEL] [--yes] [--no-server] "prompt"
+       luna init [--json] [--provider NAME] [--model ID] [--access LEVEL] [--yes] [--no-server]
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
        luna skills {list,add,remove} ...
@@ -154,6 +156,8 @@ function parseCliArgs(args: string[]) {
       json: { type: "boolean", default: false },
       provider: { type: "string" },
       model: { type: "string" },
+      // ask / edits / auto / full; главнее `--yes` (= auto)
+      access: { type: "string" },
       yes: { type: "boolean", default: false },
       "no-server": { type: "boolean", default: false },
     },
@@ -198,6 +202,10 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 2;
   }
   const { values, positionals } = parsed;
+  if (flagAccess(values) === null) {
+    deps.err(`${ACCESS_FLAG_ERROR}\n`);
+    return 2;
+  }
   if (argv[0] === "init") {
     if (positionals.length > 0) {
       deps.err(`${USAGE}\n`);
@@ -275,10 +283,14 @@ async function runPrompt(
   // не читаются.
   const dbPath = appDbPath(deps.env);
   if (!(await ensureTrusted(deps, dbPath))) return 1;
+  // уже проверен в `main`
+  const access = flagAccess(values) ?? undefined;
+  if (access === "full" && !(await confirmFullAccess(deps))) return 1;
   let config: LunaConfig;
   try {
     config = loadConfig({
-      cli: { provider: values.provider, model: values.model },
+      // `access` главнее `[agent] access`, `[access.projects]` и окружения
+      cli: { provider: values.provider, model: values.model, access },
       env: deps.env,
       cwd: deps.cwd,
     });
@@ -316,13 +328,14 @@ async function runPrompt(
     return message.startsWith("Unknown provider") ? 2 : 1;
   }
   const workspace = new Workspace(deps.cwd);
-  config = { ...config, model, workdir: workspace.root, yolo: config.yolo || values.yes };
+  config = { ...config, model, workdir: workspace.root };
   const prompt = makePrompt();
   const run: RunSpec = {
     prompt,
     json: values.json,
     model,
     config,
+    access,
     keyVar: registry[config.provider]?.envVar ?? null,
     keySpec: registry[config.provider] ?? null,
   };
@@ -335,8 +348,10 @@ interface RunSpec {
   prompt: string;
   json: boolean;
   model: string;
-  /** Конфиг с моделью, папкой проекта и yolo (`--yes`). */
+  /** Конфиг с моделью, папкой проекта и уровнем доступа (`--access` / `--yes`). */
   config: LunaConfig;
+  /** Уровень из флага `--access` / `--yes`; нет — из конфига. */
+  access: AccessLevel | undefined;
   /** Переменная окружения с ключом провайдера (`null` — провайдер без ключа). */
   keyVar: string | null;
   /** Описание провайдера (разрешение его ключа); `null` — неизвестен. */
@@ -455,7 +470,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     sessionId = await client.createSession(config.workdir, {
       provider: config.provider,
       model: run.model,
-      yolo: config.yolo,
+      ...sessionAccess(config, run.access),
     });
   } catch (err) {
     await client.close();
@@ -812,6 +827,23 @@ export async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<bool
   } finally {
     index.close();
   }
+}
+
+/**
+ * `--access full`: в терминале — вопрос (только «да» включает), без терминала флаг сам по
+ * себе явное согласие. Ctrl+C / EOF — «нет».
+ */
+export async function confirmFullAccess(deps: CliDeps): Promise<boolean> {
+  if (!isTty(deps)) return true;
+  let reply = "";
+  try {
+    reply = await (deps.ask ?? askLine)(`Полный доступ: ${FULL_ACCESS_QUESTION} [y/N] `);
+  } catch {
+    deps.err("\n");
+  }
+  if (YES.has(reply.trim().toLowerCase())) return true;
+  deps.err("luna: full access was not confirmed\n");
+  return false;
 }
 
 /** Ответа нет: Ctrl+C, EOF или отмена. */

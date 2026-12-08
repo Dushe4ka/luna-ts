@@ -1,10 +1,19 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: `${...}` здесь — текст shell-команд
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   appendRule,
+  canonicalPattern,
   caseInsensitiveFs,
   checkRuleSafe,
   fnmatchcase,
@@ -1032,5 +1041,33 @@ describe("Rules on Windows (test_policy_windows.py)", () => {
         file_path: "secrets/a.key",
       }),
     ).toBeNull();
+  });
+});
+
+describe("canonicalPattern", () => {
+  test("раскрывает буквальное начало абсолютного шаблона, хвост с подстановкой не трогает", () => {
+    const dir = mkdtempSync(join(tmpdir(), "шаблон-"));
+    const real = realpathSync.native(dir);
+    const alias = join(mkdtempSync(join(tmpdir(), "ссылка-")), "к");
+    symlinkSync(dir, alias, "junction");
+    const fwd = (p: string) => p.replaceAll("\\", "/");
+    expect(canonicalPattern(`${fwd(alias)}/a/*.key`)).toBe(`${fwd(real)}/a/*.key`);
+    expect(canonicalPattern(`${fwd(alias)}/**`)).toBe(`${fwd(real)}/**`);
+    expect(canonicalPattern(fwd(alias))).toBe(fwd(real));
+    // уже настоящий путь, относительный шаблон, подстановка сразу после корня — `null`
+    expect(canonicalPattern(`${fwd(real)}/**`)).toBeNull();
+    expect(canonicalPattern("src/**")).toBeNull();
+    expect(canonicalPattern("/*")).toBeNull();
+    // `~` — домашний каталог (временный), раскрытый так же
+    expect(canonicalPattern("~/.ssh/**", { home: fwd(alias) })).toBe(`${fwd(real)}/.ssh/**`);
+    expect(canonicalPattern("~", { home: fwd(alias) })).toBe(fwd(real));
+    expect(canonicalPattern("~user/x", { home: fwd(alias) })).toBeNull();
+    // `Rules.match`: раскрытый шаблон — только при `outside: true`, абсолютный вид не в счёт
+    const rules = new Rules({ deny: ["fs:~/a/**"], home: alias });
+    const file = join(real, "a", "k");
+    expect(rules.match("read_file", { file_path: file })).toBeNull();
+    expect(rules.match("read_file", { file_path: file }, { outside: true })).toBe("deny");
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(join(alias, ".."), { recursive: true, force: true });
   });
 });

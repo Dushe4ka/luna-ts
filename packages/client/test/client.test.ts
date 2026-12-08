@@ -145,6 +145,16 @@ describe("ported from test_client.py", () => {
     ]);
   });
 
+  test("createSession passes access and the full-access confirmation", async () => {
+    const { calls, luna } = pair();
+    await luna.createSession("/w", { access: "edits" });
+    await luna.createSession("/w", { access: "full", confirmFull: true });
+    expect(calls.map((c) => c.body)).toEqual([
+      { workdir: "/w", access: "edits" },
+      { workdir: "/w", access: "full", confirm_full: true },
+    ]);
+  });
+
   test("send streams events and images", async () => {
     const { calls, luna } = pair();
     const events = await collect(

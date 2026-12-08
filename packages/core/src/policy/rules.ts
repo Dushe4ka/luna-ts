@@ -16,9 +16,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { parse, TomlDate } from "smol-toml";
 import { LunaError } from "../errors.ts";
+import { realpathLoose } from "../platform/paths.ts";
 import { fnmatch, fnmatchcase } from "./fnmatch.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
 import { isSpace, pyCasefold, pyRepr, pyStr, pyTruthy, splitWords, strip } from "./pystr.ts";
@@ -82,6 +84,52 @@ export function relPath(raw: string, platform: PolicyPlatform = DEFAULT_PLATFORM
   const norm = posixNormpath(text);
   while (lo < norm.length && norm[lo] === "/") lo++;
   return norm.slice(lo);
+}
+
+/** Часть шаблона fnmatch с подстановкой: от неё и дальше путь не раскрывается. */
+const GLOB_PART = /[*?[]/;
+
+/**
+ * Абсолютный шаблон пути с раскрытой буквальной частью — так, как {@link Workspace} раскрывает
+ * субъект правила (`realpathLoose`), — или `null`, если раскрывать нечего.
+ *
+ * В `full` субъектом правила для файла вне проекта служит настоящий путь, а пользователь пишет
+ * deny-правило путём, который видит сам: через симлинк (`/tmp` → `/private/tmp` на macOS)
+ * или коротким именем 8.3 Windows (`C:/Users/RUNNER~1`). Без раскрытия шаблона такое правило
+ * молча не срабатывало бы. Раскрывается только начало до первой части с `*?[`; на хосте
+ * Windows разделитель шаблона — и `\`, и `/`. Шаблон относительно проекта не трогается.
+ *
+ * `~`, `~/…` (на хосте Windows и `~\…`) — домашний каталог `home` (по умолчанию
+ * `os.homedir()`), раскрытый так же: deny `fs:~/.ssh/**` в `full` ловит настоящий
+ * `<home>/.ssh/id_rsa`. Сам шаблон как записан по-прежнему сверяется отдельно (`<root>/~/…`).
+ */
+export function canonicalPattern(
+  pattern: string,
+  opts: { hostWindows?: boolean; home?: string } = {},
+): string | null {
+  const hostWindows = opts.hostWindows ?? process.platform === "win32";
+  let source = pattern;
+  if (pattern === "~" || pattern.startsWith("~/") || (hostWindows && pattern.startsWith("~\\"))) {
+    const home = opts.home ?? homedir();
+    if (!isAbsolute(home)) return null;
+    source = home + pattern.slice(1);
+  }
+  if (!isAbsolute(source)) return null;
+  const text = hostWindows ? source.replaceAll("\\", "/") : source;
+  const parts = text.split("/");
+  let glob = parts.findIndex((part) => GLOB_PART.test(part));
+  if (glob < 0) glob = parts.length;
+  // `/*`, `C:/*`: буквальной части, кроме корня, нет — раскрывать нечего
+  if (glob <= 1) return null;
+  let real: string;
+  try {
+    real = realpathLoose(parts.slice(0, glob).join("/"));
+  } catch {
+    return null; // петля ссылок: остаётся шаблон как записан
+  }
+  if (hostWindows) real = real.replaceAll("\\", "/");
+  const out = [real.replace(/\/+$/, ""), ...parts.slice(glob)].join("/") || "/";
+  return out === text && source === pattern ? null : out;
 }
 
 /** Аргумент `args[key]` как Python `args.get(key, fallback)`. */
@@ -169,6 +217,8 @@ export interface RulesInit {
   ask: string[];
   /** Сравнивать шаблоны путей без учёта регистра (для нечувствительных к регистру проектов). */
   foldCase: boolean;
+  /** Домашний каталог для шаблонов `~/…` (по умолчанию `os.homedir()`; в тестах — временный). */
+  home: string;
 }
 
 type Table = Record<string, unknown>;
@@ -186,6 +236,8 @@ export class Rules {
   deny: string[];
   ask: string[];
   foldCase: boolean;
+  /** Домашний каталог для `~/…`; `undefined` — `os.homedir()` в момент сверки. */
+  readonly home: string | undefined;
   readonly platform: PolicyPlatform;
 
   constructor(init: Partial<RulesInit> = {}, platform: PolicyPlatform = DEFAULT_PLATFORM) {
@@ -193,21 +245,44 @@ export class Rules {
     this.deny = init.deny ?? [];
     this.ask = init.ask ?? [];
     this.foldCase = init.foldCase ?? false;
+    this.home = init.home;
     this.platform = platform;
   }
 
-  private hit(rules: readonly string[], tool: string, subject: string, fold = false): boolean {
+  /**
+   * `outside` — субъект — настоящий путь вне проекта в `full` (это знает только `Policy`):
+   * только тогда он сверяется ещё и с раскрытым шаблоном (`canonicalPattern`). По виду строки
+   * это не угадывается: ниже `full` внешний путь Windows приходит как `C:/…` из `relPath`.
+   */
+  private hit(
+    rules: readonly string[],
+    tool: string,
+    subject: string,
+    fold = false,
+    outside = false,
+  ): boolean {
     for (const rule of rules) {
       const [ruleTool, , raw] = partition(rule, ":");
       if (!toolMatches(ruleTool, tool)) continue;
       let pattern = raw;
       if (fold && tool === "execute") pattern = foldProgram(pattern, this.platform);
       if (tool !== "execute") {
-        pattern = relPath(pattern, this.platform);
-        if (this.foldCase) {
-          if (fnmatchcase(foldPath(subject), foldPath(pattern))) return true;
-          continue;
+        // шаблон как записан и, для абсолютного, его настоящий путь (см. `canonicalPattern`)
+        const real = outside
+          ? canonicalPattern(raw, {
+              hostWindows: this.platform.windows,
+              ...(this.home !== undefined ? { home: this.home } : {}),
+            })
+          : null;
+        const patterns = real === null ? [raw] : [raw, real];
+        for (const candidate of patterns.map((p) => relPath(p, this.platform))) {
+          if (this.foldCase) {
+            if (fnmatchcase(foldPath(subject), foldPath(candidate))) return true;
+          } else if (fnmatch(subject, candidate, this.platform)) {
+            return true;
+          }
         }
+        continue;
       }
       if (fnmatch(subject, pattern, this.platform)) return true;
       // `execute:ls *` покрывает и голый `ls`
@@ -227,12 +302,22 @@ export class Rules {
     return this.hit(this.allow, tool, subject);
   }
 
-  /** `"deny"`, `"ask"`, `"allow"` или `null` (deny сильнее всех). */
-  match(tool: string, args: Record<string, unknown>): RuleKind | null {
+  /**
+   * `"deny"`, `"ask"`, `"allow"` или `null` (deny сильнее всех).
+   *
+   * `outside: true` — путь-субъект уже раскрыт `Policy` в настоящий путь вне проекта (уровень
+   * `full`): абсолютные шаблоны и `~/…` сверяются тогда и в раскрытом виде.
+   */
+  match(
+    tool: string,
+    args: Record<string, unknown>,
+    opts: { outside?: boolean } = {},
+  ): RuleKind | null {
     const subject = subjectOf(tool, args, this.platform);
     if (tool === "execute") return this.matchExecute(subject);
+    const outside = opts.outside === true;
     for (const kind of ["deny", "ask", "allow"] as const) {
-      if (this.hit(this[kind], tool, subject)) return kind;
+      if (this.hit(this[kind], tool, subject, false, outside)) return kind;
     }
     return null;
   }

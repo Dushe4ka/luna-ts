@@ -253,8 +253,9 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   ): Promise<{ prepared: ReturnType<typeof prepareTurn>; bundle: AgentBundle } | string> =>
     runtime.lock.run(async () => {
       try {
-        // неверный проектный конфиг — отказ хода (fail closed, как `luna run`)
-        runtime.config();
+        // неверный проектный конфиг — отказ хода (fail closed, как `luna run`); уровень
+        // доступа из конфига закрепляется на ход
+        runtime.beginTurn();
         const bundle = await runtime.bundle();
         const prepared = deps.prepareTurn(runtime.state, text, {
           workdir: runtime.workdir,

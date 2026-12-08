@@ -5,17 +5,30 @@
  * обработчик конца запуска (`on_done`) и остановка (`shutdown`).
  */
 import { createHash, timingSafeEqual } from "node:crypto";
-import { AgentManager, EventLog, type RunInfo } from "@luna/core";
+import {
+  AgentManager,
+  EventLog,
+  type FetchLike,
+  type RunInfo,
+  type SlotGate,
+  userConfigDir,
+} from "@luna/core";
 import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
+import { loadConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
+import { bypassProxyFor } from "../noproxy.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { projectRoutes } from "./projects.ts";
+import { providerCheckRoutes } from "./provider-check.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
+import { settingsRoutes } from "./settings.ts";
 import { stateRoutes } from "./state.ts";
+import { StatusHub, statusRoutes } from "./status.ts";
 import type { TrustCheck } from "./trust.ts";
 import {
   completionNotice,
@@ -50,6 +63,12 @@ export interface ServerState {
   readonly finishing: Set<Promise<void>>;
   /** Закрыть ли журнал при `shutdown` (приложение открыло его само). */
   readonly ownsLog: boolean;
+  /** Статусы задач и поток `GET /stream`. */
+  readonly status: StatusHub;
+  /** Предел одновременных запросов к модели; `PATCH /settings` пересчитывает его размер. */
+  readonly slots: SlotGate | null;
+  /** `fetch` для проверки своего сервера модели; `null` — настоящий (тесты подменяют). */
+  readonly providerFetch: FetchLike | null;
 }
 
 /** Приложение Hono с состоянием сервера. */
@@ -82,6 +101,15 @@ export interface CreateAppOptions {
    * процесса, `shutdown` его отменяет. Нет — не запускается (тесты, встраивание).
    */
   weekly?: (signal: AbortSignal) => Promise<void>;
+  /**
+   * Срок неотвеченного подтверждения без клиентов, мс (`AgentManager`); по умолчанию
+   * `UNATTENDED_APPROVAL_MS`.
+   */
+  unattendedMs?: number;
+  /** Общий `SlotGate` процесса (его размер зависит от настроек); нет — не пересчитывается. */
+  slots?: SlotGate;
+  /** Подменить `fetch` проверки сервера модели (`POST /providers/check`); для тестов. */
+  providerFetch?: FetchLike;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -89,23 +117,37 @@ const digest = (text: string) => createHash("sha256").update(text, "utf8").diges
 
 /** Собрать приложение Hono поверх `luna-core`. */
 export function createApp(opts: CreateAppOptions): LunaApp {
+  // свои серверы модели в локальной сети — мимо прокси, как и их проверка (см. `noproxy.ts`)
+  try {
+    const user = loadConfig({ env: opts.env, cwd: userConfigDir(opts.env) });
+    for (const spec of Object.values(user.customProviders))
+      if (spec.baseUrl) bypassProxyFor(spec.baseUrl, opts.env);
+  } catch {
+    // битый конфиг не мешает старту: ошибку покажет сам `GET /settings`
+  }
   const log = opts.log ?? new EventLog(dbPath(opts.env));
   let state: ServerState;
   const manager = new AgentManager({
     onDone: (info) => state.onRunDone?.(info),
     ...(opts.eventBuffer !== undefined ? { buffer: opts.eventBuffer } : {}),
+    ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
+  });
+  const runtimes = new RuntimeRegistry(opts.build, {
+    log,
+    manager,
+    env: opts.env,
+    ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
   });
   state = {
     env: opts.env,
     log,
     manager,
-    runtimes: new RuntimeRegistry(opts.build, {
-      log,
-      manager,
-      env: opts.env,
-      ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
-    }),
+    runtimes,
+    // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
+    status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck, env: opts.env }),
     trustCheck: opts.trustCheck,
+    slots: opts.slots ?? null,
+    providerFetch: opts.providerFetch ?? null,
     onRunDone: null,
     followers: new Map(),
     turnDeps: { ...defaultTurnDeps(opts.env), ...opts.turnDeps },
@@ -132,6 +174,10 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   turnRoutes(app, state);
   stateRoutes(app, state);
   commandRoutes(app, state);
+  statusRoutes(app, state);
+  projectRoutes(app, state);
+  settingsRoutes(app, state);
+  providerCheckRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));
   app.onError((err, c) => {
@@ -198,6 +244,8 @@ function onDone(state: ServerState, info: RunInfo): void {
 export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
   await stopBackground();
+  // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
+  state.status.stop();
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();

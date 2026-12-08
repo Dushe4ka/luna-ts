@@ -465,6 +465,10 @@ export class AgentManager {
   private readonly unattendedMs: number;
   /** Таймеры отмены запусков, ждущих подтверждения без клиентов. */
   private readonly unattended = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Слушатели смены статуса запусков (поток статусов сервера). */
+  private readonly changeListeners = new Set<(info: RunInfo) => void>();
+  /** Сколько клиентов следят за всеми сессиями сразу (`GET /stream`). */
+  private watchers = 0;
 
   constructor(opts: AgentManagerOptions = {}) {
     this.semaphore = new Semaphore(opts.maxParallel ?? 4);
@@ -481,7 +485,7 @@ export class AgentManager {
   private watchUnattended(sessionId: string): void {
     const info = this.runs.get(sessionId);
     const waiting = this.live.has(sessionId) && info?.status === "waiting";
-    if (!waiting || this.hasListeners(sessionId)) {
+    if (!waiting || this.watched(sessionId)) {
       this.stopWatching(sessionId);
       return;
     }
@@ -493,7 +497,7 @@ export class AgentManager {
       // но ждущих подтверждений уже нет — такой ход не отменяется
       const live = this.live.get(sessionId);
       if (live === undefined || live.session.pendingApprovals().length === 0) return;
-      if (this.hasListeners(sessionId)) return;
+      if (this.watched(sessionId)) return;
       const minutes = Math.max(1, Math.round(this.unattendedMs / 60_000));
       info.error =
         `cancelled: an approval waited ${minutes} minute${minutes === 1 ? "" : "s"} ` +
@@ -504,6 +508,42 @@ export class AgentManager {
     // таймер не держит процесс живым
     (timer as { unref?: () => void }).unref?.();
     this.unattended.set(sessionId, timer);
+  }
+
+  /** За сессией следит клиент её хода или клиент потока всех сессий. */
+  private watched(sessionId: string): boolean {
+    return this.hasListeners(sessionId) || this.watchers > 0;
+  }
+
+  /**
+   * Сколько клиентов следят за всеми сессиями (`GET /stream`). Пока `n > 0`, неотвеченное
+   * подтверждение не отменяется: человек видит его в общем списке задач.
+   */
+  setWatchers(n: number): void {
+    this.watchers = Math.max(0, n);
+    for (const sessionId of [...this.live.keys()]) this.watchUnattended(sessionId);
+  }
+
+  /**
+   * Получать каждую смену `status` запуска (старт, `waiting`, решение, конец); возвращает
+   * отписку. Исключения слушателя глотаются.
+   */
+  onChange(listener: (info: RunInfo) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private changed(info: RunInfo): void {
+    for (const fn of [...this.changeListeners]) {
+      try {
+        fn(info);
+      } catch (err) {
+        // сломанный слушатель не должен останавливать ход
+        console.warn(`run change listener for ${info.sessionId} failed: ${describeError(err)}`);
+      }
+    }
   }
 
   private stopWatching(sessionId: string): void {
@@ -537,6 +577,8 @@ export class AgentManager {
     const live: LiveRun = { done: Promise.resolve(), cancel, session };
     this.live.set(session.id, live);
     live.done = this.run(agent, session, text, opts.images ?? [], info, cancel.signal);
+    // запуск мог закончиться синхронно (отмена до старта): конец уже сообщён
+    if (info.finished === null) this.changed(info);
     return info;
   }
 
@@ -569,8 +611,11 @@ export class AgentManager {
       try {
         signal.throwIfAborted();
         info.status = "running";
+        this.changed(info);
         for await (const event of agent.run(session, { text, images }, signal)) {
+          const before: RunStatus = info.status;
           AgentManager.track(session, info, event);
+          if (info.status !== before) this.changed(info);
           this.publish(session.id, event);
           this.watchUnattended(session.id);
         }
@@ -628,6 +673,7 @@ export class AgentManager {
     } catch {
       // Python `contextlib.suppress(Exception)`
     }
+    this.changed(info);
     if (this.onDone) {
       try {
         this.onDone(info);

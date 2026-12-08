@@ -2,10 +2,21 @@
  * Маршруты сессий поверх журнала событий ядра: список, создание, удаление (порт
  * `PY/luna/server/sessions.py`).
  */
+import { existsSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { conversations, descendants, toAbsPath } from "@luna/core";
+import {
+  type AbsPath,
+  conversations,
+  descendants,
+  ProjectIndex,
+  parseAccess,
+  type SessionInfo,
+  toAbsPath,
+} from "@luna/core";
 import type { Hono } from "hono";
+import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
+import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
 import { trustError } from "./trust.ts";
 
@@ -108,22 +119,47 @@ function optionalName(value: unknown): string | null | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+/** Путь как ключ сравнения папок. */
+const norm = (path: string): string => toAbsPath(resolve(path));
+
+/** Поля папки материалов беседы «Личного» для строки списка. */
+function materialsFields(path: string | undefined): {
+  materials: string | null;
+  materials_exists: boolean;
+} {
+  return { materials: path ?? null, materials_exists: path !== undefined && existsSync(path) };
+}
+
 /** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
-   * Сессии папки, новые первыми. Дочерние запуски субагентов и фоновых задач и сессии, в
-   * которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии в CLI).
+   * Сессии папки, новые первыми, со статусом задачи. Дочерние запуски субагентов и фоновых
+   * задач и сессии, в которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии
+   * в CLI). `all=1` — сессии всех доверенных папок, каждая строка ещё и с `workdir`.
    */
   app.get("/sessions", (c) => {
+    const all = c.req.query("all") === "1";
     const workdir = c.req.query("workdir");
-    const error = trustError(state.trustCheck, workdir);
-    if (error !== null) return error;
-    const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
+    let infos: SessionInfo[];
+    if (all) {
+      infos = state.status.visible();
+    } else {
+      const error = trustError(state.trustCheck, workdir);
+      if (error !== null) return error;
+      const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
+      infos = conversations(state.log, resolved);
+    }
+    const saved = state.runtimes.store.statuses();
     const now = nowSeconds();
-    const sessions = conversations(state.log, resolved).map((info) => {
+    const personal = personalKey(state.env);
+    const materialsBy = state.runtimes.store.allMaterials();
+    const sessions = infos.map((info) => {
       const running = state.runtimes.running(info.id);
+      const fields = saved.get(info.id) ?? null;
+      const status = state.status.statusOf(info.id, fields);
       return {
         id: info.id,
+        ...(all ? { workdir: info.workdir } : {}),
         title: info.title || "(new session)",
         created: info.created,
         updated: info.updated,
@@ -131,33 +167,80 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         relative_time: relativeTime(info.updated, now),
         running,
         background: running && !state.manager.hasListeners(info.id),
+        status,
+        ...(all && status === "error"
+          ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
+          : {}),
+        // действующий уровень: сессии, иначе папки из конфига
+        ...(all ? { access: fields?.access ?? state.status.accessOf(info.workdir) } : {}),
+        ...(norm(info.workdir) === personal ? materialsFields(materialsBy.get(info.id)) : {}),
       };
     });
     return c.json({ sessions });
   });
 
   /**
-   * Пустая сессия в папке. Необязательные `provider`, `model` (непустые строки) и `yolo`
-   * (bool) — настройки новой сессии от клиента (`luna run --provider/--model/--yes`):
-   * провайдер и модель закрепляются в состоянии сессии, как `/model`; yolo живёт, пока жив
-   * сервер.
+   * Пустая сессия в папке. Необязательные `provider`, `model` (непустые строки), `access`
+   * (`ask` / `edits` / `auto` / `full`) и старое `yolo` (bool, `true` = `auto`; `access`
+   * главнее) — настройки новой сессии от клиента (`luna run --provider/--model/--access`):
+   * они закрепляются в состоянии сессии, как `/model` и `/access`. `full` требует
+   * `confirm_full: true` (клиент спросил человека), иначе `400 confirm_full_required`.
    */
   app.post("/sessions", async (c) => {
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
-    const error = trustError(state.trustCheck, body.workdir);
-    if (error !== null) return error;
+    const personal = body.personal === true;
+    if (body.personal !== undefined && typeof body.personal !== "boolean") {
+      return c.json({ error: "bad_request" }, 400);
+    }
+    // «Личное»: `workdir` из тела игнорируется, папка берётся из настроек сервера
+    if (!personal) {
+      const error = trustError(state.trustCheck, body.workdir);
+      if (error !== null) return error;
+    }
     const provider = optionalName(body.provider);
     const model = optionalName(body.model);
     const yolo = body.yolo ?? false;
-    if (provider === undefined || model === undefined || typeof yolo !== "boolean") {
+    const confirmFull = body.confirm_full ?? false;
+    const access =
+      body.access === undefined || body.access === null ? null : parseAccess(body.access);
+    if (
+      provider === undefined ||
+      model === undefined ||
+      typeof yolo !== "boolean" ||
+      typeof confirmFull !== "boolean" ||
+      (access === null && body.access !== undefined && body.access !== null)
+    ) {
       return c.json({ error: "bad_request" }, 400);
     }
-    const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
-    const workdir = toAbsPath(resolve(raw));
+    if (access === "full" && !confirmFull) {
+      return c.json({ error: "confirm_full_required" }, 400);
+    }
+    let workdir: AbsPath;
+    if (personal) {
+      try {
+        const index = new ProjectIndex(dbPath(state.env));
+        try {
+          const known = index.isTrusted(toAbsPath(personalDir(state.env)));
+          workdir = ensurePersonal(state.env, index);
+          if (!known) state.status.publish({ event: "projects_changed" });
+        } finally {
+          index.close();
+        }
+      } catch (err) {
+        return c.json({ error: "personal_failed", detail: String(err) }, 500);
+      }
+    } else {
+      const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
+      workdir = toAbsPath(resolve(raw));
+    }
     const id = state.log.create(workdir);
-    state.runtimes.configure(id, workdir, { provider, model, yolo });
-    return c.json({ id });
+    state.runtimes.configure(id, workdir, {
+      provider,
+      model,
+      access: access ?? (yolo ? "auto" : null),
+    });
+    return c.json(personal ? { id, workdir } : { id });
   });
 
   /**
@@ -168,6 +251,9 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
    */
   app.delete("/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
+    const files = c.req.query("files") ?? "keep";
+    if (files !== "keep" && files !== "delete") return c.json({ error: "bad_request" }, 400);
+    const materials = state.runtimes.store.materials(sessionId);
     const registry = state.runtimes;
     const ids = [sessionId, ...descendants(state.log, sessionId)];
     if (ids.some((sid) => busy(registry, sid))) {
@@ -181,6 +267,19 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     } finally {
       for (const sid of ids) registry.deleting.delete(sid);
     }
-    return c.json({ deleted });
+    if (deleted) state.status.removed(sessionId);
+    // файлы только после удаления сессии и только внутри папки «Личного»
+    let filesDeleted = false;
+    if (deleted && files === "delete" && materials !== null && existsSync(materials)) {
+      if (insideReal(personalDir(state.env), materials)) {
+        try {
+          rmSync(materials, { recursive: true, force: true });
+          filesDeleted = true;
+        } catch {
+          // папку не удалось убрать: сессия уже удалена, клиент увидит files_deleted: false
+        }
+      }
+    }
+    return c.json({ deleted, ...(materials !== null ? { files_deleted: filesDeleted } : {}) });
   });
 }

@@ -1039,12 +1039,16 @@ export class Agent implements CompactionHost {
   /**
    * Путь относительно проекта, который тронет инструмент. `delete` удаляет сам симлинк, а не
    * его цель (`resolveEntry`, как инструмент delete), поэтому последний компонент не
-   * раскрывается: `Workspace.rel` раскрыл бы ссылку.
+   * раскрывается: `Workspace.rel` раскрыл бы ссылку. Путь вне проекта (уровень `full`) —
+   * исключение, как у `Workspace.rel`: /undo охватывает только файлы проекта.
    */
   private targetRel(tool: Tool, raw: string): string {
     const { workspace } = this.opts;
     if (tool.name !== "delete") return workspace.rel(workspace.resolve(raw));
     const entry = workspace.resolveEntry(raw);
+    if (!workspace.contains(entry)) {
+      throw new ToolError(`outside the project: ${raw}`, "outside_workspace");
+    }
     return relative(workspace.root, entry).split(sep).join("/") || ".";
   }
 

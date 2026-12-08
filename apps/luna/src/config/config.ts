@@ -3,14 +3,18 @@
  * `~/.config/luna/config.toml` > значения по умолчанию. Перенос `PY/luna/config/config.py`.
  */
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { patch, parse as patchParse } from "@decimalturn/toml-patch";
 import {
+  ACCESS_LEVELS,
+  type AccessLevel,
   type CatalogEntries,
   HOOK_POINTS,
   type HookEntry,
+  parseAccess,
   ROLES,
   type Role,
+  toAbsPath,
   userConfigDir,
 } from "@luna/core";
 import { parse, TomlError } from "smol-toml";
@@ -30,7 +34,16 @@ export interface LunaConfig {
   fastModel: string | null;
   pricing: CatalogEntries;
   workdir: string;
+  /** Уровень доступа по умолчанию для сессий этой папки. */
+  access: AccessLevel;
+  /** Старое поле: `access === "auto" || access === "full"`. */
   yolo: boolean;
+  /** Режим «Без интернета» (`[network] offline`). */
+  offline: boolean;
+  /** Одновременных запросов к модели; `null` — по умолчанию (см. `defaultConcurrency`). */
+  maxConcurrent: number | null;
+  /** Личная папка пользователя (`[personal] dir`). */
+  personalDir: string | null;
   verifyCommand: string;
   formatCommand: string;
   diagnoseCommand: string;
@@ -68,6 +81,11 @@ const SETTABLE: Readonly<Record<string, "str" | "bool" | "int" | "float">> = {
   "model.name": "str",
   "model.fast": "str",
   "agent.yolo": "bool",
+  "agent.access": "str",
+  "agent.max_cost": "float",
+  "network.offline": "bool",
+  "model.max_concurrent": "int",
+  "personal.dir": "str",
   "agent.workdir": "str",
   "agent.verify_command": "str",
   "agent.format_command": "str",
@@ -81,7 +99,6 @@ const SETTABLE: Readonly<Record<string, "str" | "bool" | "int" | "float">> = {
 };
 
 const AGENT_KEYS = [
-  "yolo",
   "workdir",
   "verify_command",
   "format_command",
@@ -178,8 +195,39 @@ function applyToml(data: Table, into: Table, project = false): void {
     );
   }
 
+  if (has(model, "max_concurrent")) {
+    // проект может только понизить предел (клонированный репозиторий не поднимает нагрузку
+    // на ключ пользователя): значение хранится отдельно и сводится в `resolveMerged`
+    if (project) into.project_max_concurrent = model.max_concurrent;
+    else into.max_concurrent = model.max_concurrent;
+  }
+
   const agent = asTable(data.agent);
   for (const key of AGENT_KEYS) if (has(agent, key)) into[key] = agent[key];
+  // внутри одного слоя `access` главнее `yolo`; следующий слой перекрывает предыдущий
+  if (has(agent, "access")) {
+    if (project && agent.access === "full") {
+      warningsOf(into).push(
+        ".luna.toml: [agent] access = 'full' ignored: only the user config can grant full access.",
+      );
+      if (has(agent, "yolo")) into.access = truthy(agent.yolo) ? "auto" : "ask";
+    } else {
+      into.access = agent.access;
+    }
+  } else if (has(agent, "yolo")) {
+    into.access = truthy(agent.yolo) ? "auto" : "ask";
+  }
+  if (!project) {
+    // `[access.projects]`: уровень по папкам — только из пользовательского конфига
+    const projects = asTable(asTable(data.access).projects);
+    if (Object.keys(projects).length > 0) {
+      into.project_access = { ...asTable(into.project_access), ...projects };
+    }
+    const network = asTable(data.network);
+    if (has(network, "offline")) into.offline = truthy(network.offline);
+    const personal = asTable(data.personal);
+    if (has(personal, "dir")) into.personal_dir = pyStr(personal.dir);
+  }
   if (has(agent, "extra") && isTable(agent.extra) && truthy(agent.extra)) into.ignored_extra = true;
 
   const subagents = has(data, "subagents") ? data.subagents : {};
@@ -285,7 +333,10 @@ function applyEnv(env: Env, into: Table): void {
   if (env.LUNA_MODEL) into.model = env.LUNA_MODEL;
   if (env.LUNA_WORKDIR) into.workdir = env.LUNA_WORKDIR;
   if (env.LUNA_THEME) into.theme = env.LUNA_THEME;
-  if (env.LUNA_YOLO !== undefined) into.yolo = TRUTHY.has(env.LUNA_YOLO.trim().toLowerCase());
+  if (env.LUNA_YOLO !== undefined) {
+    into.access = TRUTHY.has(env.LUNA_YOLO.trim().toLowerCase()) ? "auto" : "ask";
+  }
+  if (env.LUNA_ACCESS) into.access = env.LUNA_ACCESS;
 }
 
 /** `dotted` только из пользовательского `config.toml` (без окружения и проекта). */
@@ -296,6 +347,18 @@ export function userSetting(dotted: string, env: Env): unknown {
     node = node[part];
   }
   return node;
+}
+
+/**
+ * Режим «Без интернета» из пользовательского конфига сейчас (для проверок на момент вызова).
+ * Нечитаемый конфиг — `true` (fail closed): выключенным режим не считается.
+ */
+export function userOffline(env: Env): boolean {
+  try {
+    return truthy(userSetting("network.offline", env));
+  } catch {
+    return true;
+  }
 }
 
 const listOfNames = (v: unknown): v is string[] =>
@@ -314,9 +377,15 @@ export function loadConfig(opts: {
   const merged: Table = {};
   applyToml(loadToml(configPath(env)), merged);
   applyToml(loadToml(join(cwd, ".luna.toml")), merged, true);
+  // уровень для этой папки из `[access.projects]` пользователя главнее проектного файла
+  const forFolder = asTable(merged.project_access)[toAbsPath(resolve(cwd))];
+  if (parseAccess(forFolder) !== null) merged.access = forFolder;
   applyEnv(env, merged);
-  for (const [key, value] of Object.entries(opts.cli ?? {})) {
-    if (value !== undefined && value !== null) merged[key] = value;
+  const cli = opts.cli ?? {};
+  // CLI: `access` главнее `yolo`
+  if (cli.yolo !== undefined && cli.yolo !== null) merged.access = cli.yolo ? "auto" : "ask";
+  for (const [key, value] of Object.entries(cli)) {
+    if (key !== "yolo" && value !== undefined && value !== null) merged[key] = value;
   }
   return resolveMerged(merged);
 }
@@ -327,6 +396,12 @@ export function loadConfig(opts: {
  */
 export function defaultConfig(workdir: string): LunaConfig {
   return resolveMerged({ workdir });
+}
+
+/** Сколько запросов к модели идёт одновременно, если не задано `[model] max_concurrent`. */
+export function defaultConcurrency(cfg: LunaConfig): number {
+  const own = cfg.customProviders[cfg.provider] !== undefined || cfg.provider === "ollama";
+  return cfg.maxConcurrent ?? (own ? 2 : 4);
 }
 
 /** Проверяет сведённые слои и строит LunaConfig. */
@@ -355,6 +430,7 @@ function resolveMerged(merged: Table): LunaConfig {
       baseUrl: pyStr(entry.base_url),
       options: {},
       project,
+      vision: entry.vision === true,
     };
   }
 
@@ -412,6 +488,39 @@ function resolveMerged(merged: Table): LunaConfig {
       `[subagents] max_steps must be an integer >= 1, got ${pyRepr(subSteps)}.`,
     );
   }
+  const rawAccess = get("access", get("yolo", false) ? "auto" : "ask");
+  const access = parseAccess(rawAccess);
+  if (access === null) {
+    throw new LunaConfigError(
+      `[agent] access must be one of ${ACCESS_LEVELS.map((l) => `'${l}'`).join(", ")}, got ${pyRepr(rawAccess)}.`,
+    );
+  }
+  const userConcurrent = get("max_concurrent", null);
+  if (userConcurrent !== null && (!isInt(userConcurrent) || userConcurrent < 1)) {
+    throw new LunaConfigError(
+      `[model] max_concurrent must be an integer >= 1, got ${pyRepr(userConcurrent)}.`,
+    );
+  }
+  let maxConcurrent = userConcurrent as number | null;
+  const projectConcurrent = get("project_max_concurrent", null);
+  if (projectConcurrent !== null) {
+    if (!isInt(projectConcurrent) || projectConcurrent < 1) {
+      warnings.push(
+        `.luna.toml: [model] max_concurrent must be an integer >= 1, got ${pyRepr(projectConcurrent)}. Ignored.`,
+      );
+    } else {
+      const own = customProviders[provider] !== undefined || provider === "ollama";
+      const cap = maxConcurrent ?? (own ? 2 : 4);
+      if (projectConcurrent > cap) {
+        warnings.push(
+          `.luna.toml: [model] max_concurrent = ${projectConcurrent} ignored: a project may only lower the limit (limit: ${cap}).`,
+        );
+      } else {
+        maxConcurrent = projectConcurrent;
+      }
+    }
+  }
+  const personalDir = get("personal_dir", null);
   const maxCost = get("max_cost", null);
   if (maxCost !== null && (typeof maxCost !== "number" || maxCost < 0)) {
     throw new LunaConfigError(`[agent] max_cost must be a number >= 0, got ${pyRepr(maxCost)}.`);
@@ -434,7 +543,11 @@ function resolveMerged(merged: Table): LunaConfig {
     fastModel: roles.fast ?? null,
     pricing: { ...asTable(get("pricing")) } as CatalogEntries,
     workdir: pyStr(get("workdir", ".")),
-    yolo: truthy(get("yolo", false)),
+    access,
+    yolo: access === "auto" || access === "full",
+    offline: truthy(get("offline", false)),
+    maxConcurrent,
+    personalDir: personalDir === null ? null : pyStr(personalDir),
     verifyCommand: pyStr(get("verify_command", "")),
     formatCommand: pyStr(get("format_command", "auto")),
     diagnoseCommand: pyStr(get("diagnose_command", "auto")),
@@ -494,7 +607,12 @@ function coerce(value: string, kind: "str" | "bool" | "int" | "float"): unknown 
  * Пишет пары `dotted.key -> value` в пользовательский конфиг. Значения приходят строками
  * (из CLI) и приводятся к типу ключа. Возвращает путь файла.
  */
-export function setConfigValues(updates: Record<string, string>, env: Env): string {
+export function setConfigValues(
+  updates: Record<string, string>,
+  env: Env,
+  /** Ключи, которые нужно убрать из файла (вернуть значение по умолчанию) в той же записи. */
+  unset: string[] = [],
+): string {
   const values: Record<string, unknown> = {};
   for (const [dotted, raw] of Object.entries(updates)) {
     const kind = Object.hasOwn(SETTABLE, dotted) ? SETTABLE[dotted] : undefined;
@@ -504,6 +622,16 @@ export function setConfigValues(updates: Record<string, string>, env: Env): stri
       );
     }
     const value = coerce(raw, kind);
+    if (dotted === "agent.access" && parseAccess(value) === null) {
+      throw new LunaConfigError(
+        `[agent] access must be one of ${ACCESS_LEVELS.map((l) => `'${l}'`).join(", ")}, got ${pyRepr(value)}.`,
+      );
+    }
+    if (dotted === "model.max_concurrent" && (value as number) < 1) {
+      throw new LunaConfigError(
+        `[model] max_concurrent must be an integer >= 1, got ${pyRepr(value)}.`,
+      );
+    }
     if (dotted === "model.provider" && !Object.hasOwn(PROVIDERS, value as string)) {
       throw new LunaConfigError(
         `Unknown provider ${pyRepr(value)}. Choose one of: ${Object.keys(PROVIDERS).join(", ")}.`,
@@ -511,7 +639,12 @@ export function setConfigValues(updates: Record<string, string>, env: Env): stri
     }
     values[dotted] = value;
   }
-  return writeUserConfig(values, [], env);
+  for (const dotted of unset) {
+    if (!Object.hasOwn(SETTABLE, dotted)) {
+      throw new LunaConfigError(`Unknown setting ${pyRepr(dotted)}.`);
+    }
+  }
+  return writeUserConfig(values, unset, env);
 }
 
 /**
@@ -531,6 +664,33 @@ export function rememberModel(provider: string, model: string | null, env: Env):
  * Новый текст атомарно заменяет файл — сбой никогда не оставит половину конфига.
  */
 function writeUserConfig(updates: Record<string, unknown>, unset: string[], env: Env): string {
+  return editUserConfig(env, (doc, path) => {
+    const section = (name: string, create: boolean): Table | undefined => {
+      if (!has(doc, name)) {
+        if (!create) return undefined;
+        doc[name] = {};
+      }
+      const table = doc[name];
+      if (!isTable(table)) {
+        throw new LunaConfigError(`Cannot update config ${path}: '${name}' is not a table.`);
+      }
+      return table;
+    };
+    for (const [dotted, value] of Object.entries(updates)) {
+      const [name, key] = dotted.split(".", 2) as [string, string];
+      const table = section(name, true);
+      if (table) table[key] = value;
+    }
+    for (const dotted of unset) {
+      const [name, key] = dotted.split(".", 2) as [string, string];
+      const table = section(name, false);
+      if (table && has(table, key)) delete table[key];
+    }
+  });
+}
+
+/** Читает пользовательский конфиг, даёт `mutate` изменить документ и атомарно пишет назад. */
+function editUserConfig(env: Env, mutate: (doc: Table, path: string) => void): string {
   const path = configPath(env);
   let text = "";
   try {
@@ -548,29 +708,69 @@ function writeUserConfig(updates: Record<string, unknown>, unset: string[], env:
     const where = typeof line === "number" ? ` at line ${line}` : "";
     throw new LunaConfigError(`Cannot read config ${path}: invalid TOML${where}`);
   }
-  const section = (name: string, create: boolean): Table | undefined => {
-    if (!has(doc, name)) {
-      if (!create) return undefined;
-      doc[name] = {};
-    }
-    const table = doc[name];
-    if (!isTable(table)) {
-      throw new LunaConfigError(`Cannot update config ${path}: '${name}' is not a table.`);
-    }
-    return table;
-  };
-  for (const [dotted, value] of Object.entries(updates)) {
-    const [name, key] = dotted.split(".", 2) as [string, string];
-    const table = section(name, true);
-    if (table) table[key] = value;
-  }
-  for (const dotted of unset) {
-    const [name, key] = dotted.split(".", 2) as [string, string];
-    const table = section(name, false);
-    if (table && has(table, key)) delete table[key];
-  }
+  mutate(doc, path);
   let out = patch(text, doc);
   if (!out.endsWith("\n") && (text === "" || text.endsWith("\n"))) out += "\n";
   writeAtomic(path, out);
   return path;
 }
+
+/**
+ * Пишет (`values`) или удаляет (`null`) вложенную таблицу пользовательского конфига,
+ * например `["provider", "custom", "work"]`. Комментарии и остальные записи сохраняются.
+ */
+export function writeConfigTable(
+  path: string[],
+  values: Record<string, unknown> | null,
+  env: Env,
+): string {
+  const last = path[path.length - 1];
+  if (last === undefined) throw new LunaConfigError("Config table path must not be empty.");
+  return editUserConfig(env, (doc, file) => {
+    const parents: Table[] = [doc];
+    for (const name of path.slice(0, -1)) {
+      const node = parents[parents.length - 1] as Table;
+      if (!has(node, name)) {
+        if (values === null) return;
+        node[name] = {};
+      }
+      const next = node[name];
+      if (!isTable(next)) {
+        throw new LunaConfigError(`Cannot update config ${file}: '${name}' is not a table.`);
+      }
+      parents.push(next);
+    }
+    const parent = parents[parents.length - 1] as Table;
+    if (values === null) delete parent[last];
+    else parent[last] = { ...values };
+  });
+}
+
+/**
+ * Уровень доступа конфига. Старое поле `yolo` поверх `access = "ask"` (конфиг, собранный
+ * вручную с `{ yolo: true }`) значит `auto`, как раньше.
+ */
+export function configAccess(cfg: Pick<LunaConfig, "access" | "yolo">): AccessLevel {
+  return cfg.access === "ask" && cfg.yolo ? "auto" : cfg.access;
+}
+
+/** Уровень папки в `[access.projects]` пользовательского конфига; нет записи — `null`. */
+export function projectAccessOf(workdir: string, env: Env): AccessLevel | null {
+  const key = toAbsPath(resolve(workdir));
+  const projects = asTable(asTable(asTable(userSettingTable(env)).access).projects);
+  return Object.hasOwn(projects, key) ? parseAccess(projects[key]) : null;
+}
+
+/** Запоминает (`level`) или забывает (`null`) уровень доступа для папки в `[access.projects]`. */
+export function setProjectAccess(workdir: string, level: AccessLevel | null, env: Env): string {
+  const key = toAbsPath(resolve(workdir));
+  const current = asTable(asTable(asTable(userSettingTable(env)).access).projects);
+  const next = { ...current };
+  // забыть то, чего нет, — без записи файла
+  if (level === null && !Object.hasOwn(next, key)) return configPath(env);
+  if (level === null) delete next[key];
+  else next[key] = level;
+  return writeConfigTable(["access", "projects"], next, env);
+}
+
+const userSettingTable = (env: Env): Table => loadToml(configPath(env));
