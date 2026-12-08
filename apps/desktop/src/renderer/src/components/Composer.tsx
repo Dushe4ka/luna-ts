@@ -28,6 +28,7 @@ import {
   useCommands,
   useTaskState,
 } from "../state/commands.ts";
+import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
@@ -343,6 +344,7 @@ export function Composer({
     }
     edit("", 0);
     setNote(null);
+    rememberTitle(sessionId, text);
     void send(text);
   };
 

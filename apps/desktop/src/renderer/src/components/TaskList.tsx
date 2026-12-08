@@ -2,6 +2,8 @@
 // Задачи выбранного проекта: «Новая задача», фильтр, строки со статусом и временем.
 // В узком окне — столбец значков: статус и название остаются в подписи кнопки.
 import type { SessionStatusRow } from "@luna/client";
+import { taskErrorText } from "../../../shared/server-errors.ts";
+import { displayTitle, usePendingTitles } from "../state/pending-titles.ts";
 import { formatWhen, STATUS_TEXT, type TaskFilter } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./StatusDot.tsx";
@@ -30,13 +32,9 @@ function matches(filter: TaskFilter, task: SessionStatusRow): boolean {
   return true;
 }
 
-function taskTitle(task: SessionStatusRow): string {
-  return task.title.trim() || "Новая задача";
-}
-
 /** Статус словами; у ошибки — её текст. */
 function statusText(task: SessionStatusRow): string {
-  if (task.status === "error" && task.error) return `ошибка: ${task.error}`;
+  if (task.status === "error" && task.error) return `ошибка: ${taskErrorText(task.error)}`;
   return STATUS_TEXT[task.status];
 }
 
@@ -53,6 +51,8 @@ export function TaskList({
   error,
   notice,
 }: TaskListProps) {
+  // безымянная задача (ждёт очереди) берёт название из отправленного текста
+  usePendingTitles();
   const active = tasks.filter((t) => ACTIVE.has(t.status)).length;
   const waiting = tasks.filter((t) => t.status === "waiting").length;
   const shown = tasks.filter((t) => matches(filter, t));
@@ -121,7 +121,7 @@ export function TaskList({
       ) : (
         <ul className="task-list" aria-label="Задачи">
           {shown.map((task) => {
-            const name = taskTitle(task);
+            const name = displayTitle(task);
             const status = statusText(task);
             const full = task.access === "full" ? ", полный доступ" : "";
             const label = `${status ? `${name} — ${status}` : name}${full}`;
@@ -154,7 +154,7 @@ export function TaskList({
                         <span className="task__time">{formatWhen(task.updated, now)}</span>
                       </span>
                       {task.status === "error" && task.error && (
-                        <span className="task__error">{task.error}</span>
+                        <span className="task__error">{taskErrorText(task.error)}</span>
                       )}
                     </span>
                   )}

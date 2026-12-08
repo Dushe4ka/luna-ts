@@ -1,6 +1,7 @@
 // Системные уведомления главного процесса: свой поток `GET /stream` и переходы статусов
 // задач. Правило R1: рантайм-импорта `electron` нет — показ уведомления подставляет index.ts.
 import type { LunaClient, SessionStatusRow, StreamEvent } from "@luna/client";
+import { taskErrorText } from "../shared/server-errors.ts";
 import { WORKING_STATUSES } from "./lifecycle.ts";
 
 /** Методы клиента, нужные уведомителю; тесты подставляют объект без HTTP. */
@@ -60,7 +61,7 @@ export function noticeFor(
   return {
     kind: row.status,
     title: `${PREFIX[row.status]} · ${project}: ${task}`,
-    body: row.status === "error" ? (row.error ?? "") : "",
+    body: row.status === "error" ? taskErrorText(row.error ?? "") : "",
     sessionId: row.id,
     workdir: row.workdir,
   };

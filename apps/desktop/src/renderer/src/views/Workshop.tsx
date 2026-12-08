@@ -10,6 +10,7 @@ import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import type { StartTarget } from "../state/firstRun.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
+import { displayTitle } from "../state/pending-titles.ts";
 import {
   type OpenTask,
   PERSONAL_KEY,
@@ -191,7 +192,9 @@ export function Workshop({
       status: openedRow?.status ?? null,
     }) ?? (
       <div className="empty">
-        <p className="empty__title">{openedRow?.title.trim() || "Новая задача"}</p>
+        <p className="empty__title">
+          {openedRow === undefined ? "Новая задача" : displayTitle(openedRow)}
+        </p>
       </div>
     );
   }

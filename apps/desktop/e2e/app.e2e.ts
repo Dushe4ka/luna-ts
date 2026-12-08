@@ -9,8 +9,10 @@ import {
   type E2eEnv,
   launchApp,
   makeEnv,
+  reconnectSeen,
   serverPid,
   stubFolderDialog,
+  watchReconnect,
 } from "./fixtures.ts";
 
 test.describe.configure({ mode: "serial" });
@@ -190,6 +192,35 @@ test("5. «Без интернета» — в строке статуса «● 
   await expect(settings).toBeHidden();
   // открыта задача «Личного» из сценария 4
   await expect(page.locator(".status-line__offline")).toHaveText("● Офлайн");
+});
+
+test("8. сервер упал — баннер поверх «Мастерской», после перезапуска всё работает", async () => {
+  const old = pid as number;
+  expect(alive(old)).toBe(true);
+  await watchReconnect(page);
+  // убить сервер этого запуска: проверка здоровья (раз в 5 с) увидит потерю и перезапустит
+  process.kill(old);
+  const banner = page.locator(".lost-banner");
+  // новый сервер (новый порт — окно перезагрузится с новым CSP), баннер ушёл
+  await expect
+    .poll(
+      () => {
+        const next = serverPid(e2e);
+        return next !== null && next !== old;
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(true);
+  pid = serverPid(e2e);
+  await expect(banner).toBeHidden({ timeout: 30_000 });
+  await expect(rail()).toBeVisible({ timeout: 30_000 });
+  await expect(railItem("сайт")).toBeVisible();
+  // пока шёл перезапуск: баннер поверх «Мастерской», экрана «Luna запускается…» не было
+  const seen = await reconnectSeen(page);
+  expect(seen.bannerOverWorkshop).toBe(true);
+  expect(seen.startupScreen).toBeUndefined();
+  expect(alive(pid as number)).toBe(true);
+  expect(alive(old)).toBe(false);
 });
 
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {

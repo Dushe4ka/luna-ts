@@ -8,6 +8,7 @@ import { IPC, type ServerState } from "../src/shared/bridge.ts";
 import {
   APP_DIR,
   alive,
+  bringToFront,
   cleanup,
   type E2eEnv,
   launchApp,
@@ -143,6 +144,8 @@ for (const { id: theme, label } of THEMES) {
 
     /** «Новая задача»; в занятом проекте — «Запустить» в вопросе о параллельной работе. */
     async function newTask(): Promise<void> {
+      const main = page().locator("main.workshop-main");
+      const before = await main.getAttribute("data-session");
       await page().getByRole("button", { name: "Новая задача" }).click();
       const dialog = page().getByRole("alertdialog");
       const asked = await dialog.waitFor({ timeout: 1500 }).then(
@@ -150,6 +153,13 @@ for (const { id: theme, label } of THEMES) {
         () => false,
       );
       if (asked) await dialog.getByRole("button", { name: "Запустить" }).click();
+      // открыта именно новая задача (а не прежняя), её поле ввода готово
+      await expect
+        .poll(async () => {
+          const now = await main.getAttribute("data-session");
+          return now !== null && now !== before;
+        })
+        .toBe(true);
       await expect(composer()).toBeVisible();
     }
 
@@ -230,7 +240,9 @@ for (const { id: theme, label } of THEMES) {
       await shoot(run, "03-chat-approval", theme);
       await feed()
         .getByRole("heading", { name: "Структура проекта" })
-        .evaluate((el) => el.scrollIntoView({ block: "start" }));
+        .evaluate((el) =>
+          (el as unknown as { scrollIntoView(o: object): void }).scrollIntoView({ block: "start" }),
+        );
       await shoot(run, "03-chat-markdown", theme);
     });
 
@@ -269,29 +281,42 @@ for (const { id: theme, label } of THEMES) {
     });
 
     test("8. «Связь с Luna потеряна»", async () => {
-      const pid = serverPid(run.e2e);
-      expect(pid).not.toBeNull();
-      run.pids.add(pid as number);
-      // убить сервер этого запуска: проверка здоровья (раз в 5 с) увидит потерю
-      process.kill(pid as number);
+      // настоящий путь: убить сервер этого запуска; баннер виден, пока надзор перезапускает
+      // сервер (около секунды) — снимок сразу; не успели — дождаться нового и повторить
       const banner = page().locator(".lost-banner");
-      const caught = await banner.waitFor({ timeout: 12_000 }).then(
-        () => true,
-        () => false,
-      );
-      if (caught) {
+      let shot = false;
+      for (let attempt = 0; attempt < 3 && !shot; attempt += 1) {
+        const pid = serverPid(run.e2e);
+        expect(pid).not.toBeNull();
+        run.pids.add(pid as number);
+        await bringToFront(run.app);
+        process.kill(pid as number);
+        // функция, не строка: CSP окна не разрешает eval
+        await run.page.waitForFunction(
+          () =>
+            (
+              globalThis as unknown as { document: { querySelector(s: string): unknown } }
+            ).document.querySelector(".lost-banner") !== null,
+          undefined,
+          { polling: 25, timeout: 20_000 },
+        );
         await shoot(run, "08-lost", theme);
-      } else {
-        // баннер живёт один кадр: сразу за `lost` надзор шлёт `starting` перезапуска.
-        // Дождаться нового сервера и показать состояние `lost` напрямую.
+        shot = await banner.isVisible();
+        await expect
+          .poll(
+            () => {
+              const next = serverPid(run.e2e);
+              return next !== null && next !== pid;
+            },
+            { timeout: 30_000 },
+          )
+          .toBe(true);
+        const next = serverPid(run.e2e);
+        if (next !== null) run.pids.add(next);
+        await expect(banner).toBeHidden({ timeout: 30_000 });
         await expect(rail()).toBeVisible({ timeout: 30_000 });
-        await expect.poll(() => serverPid(run.e2e)).not.toBe(pid);
-        await sendState(run, { kind: "lost", retrying: true });
-        await expect(banner).toBeVisible();
-        await shoot(run, "08-lost", theme);
       }
-      const next = serverPid(run.e2e);
-      if (next !== null) run.pids.add(next);
+      expect(shot).toBe(true);
     });
 
     test("9. «Работает другая версия Luna»", async () => {

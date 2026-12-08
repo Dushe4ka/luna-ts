@@ -150,6 +150,34 @@ describe("экраны подключения", () => {
     expect(view.queryByRole("status")).toBeNull();
   });
 
+  test("ready → lost → starting (автоперезапуск) → ready: «Мастерская» и баннер, без экрана запуска", async () => {
+    const { bridge, emit } = fakeBridge({ kind: "ready", url: CONN.url });
+    const clients = fakeClients();
+    const view = await renderApp(<App bridge={bridge} makeClient={clients.makeClient} />);
+    await emit({ kind: "lost", retrying: true });
+    // надзор сразу начинает перезапуск: `starting` не должен сменить окно на экран запуска
+    await emit({ kind: "starting" });
+    expect(view.queryByText("Luna запускается…")).toBeNull();
+    expect(view.getByRole("status").textContent).toBe("Связь с Luna потеряна. Переподключаюсь…");
+    expect(view.getByRole("navigation", { name: "Проекты" })).toBeTruthy();
+    await emit({ kind: "ready", url: CONN.url });
+    expect(clients.made).toHaveLength(2);
+    expect(view.queryByRole("status")).toBeNull();
+    expect(view.getByRole("navigation", { name: "Проекты" })).toBeTruthy();
+  });
+
+  test("после ready: «Повторить» (starting) — баннер; failed — полноэкранная ошибка с журналом", async () => {
+    const { bridge, emit } = fakeBridge({ kind: "ready", url: CONN.url });
+    const view = await renderApp(<App bridge={bridge} makeClient={fakeClients().makeClient} />);
+    await emit({ kind: "starting" });
+    expect(view.queryByText("Luna запускается…")).toBeNull();
+    expect(view.getByRole("status").textContent).toBe("Связь с Luna потеряна. Переподключаюсь…");
+    await emit({ kind: "failed", message: "Сервер Luna перестал отвечать", logPath: "/l/s.log" });
+    expect(view.getByRole("alert").textContent).toContain("Не удалось запустить Luna");
+    expect(view.getByText("/l/s.log")).toBeTruthy();
+    expect(view.queryByRole("navigation", { name: "Проекты" })).toBeNull();
+  });
+
   test("выбранный проект переживает lost → ready", async () => {
     const zero = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
     const row = (workdir: string, name: string): ProjectRow => ({

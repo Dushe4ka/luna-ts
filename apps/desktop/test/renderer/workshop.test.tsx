@@ -10,9 +10,11 @@ import {
 import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
+import { rememberTitle, resetPendingTitles } from "../../src/renderer/src/state/pending-titles.ts";
 import { formatWhen, initials } from "../../src/renderer/src/state/projects.ts";
 import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
 import type { LunaBridge } from "../../src/shared/bridge.ts";
+import { SERVER_INTERRUPTED } from "../../src/shared/server-errors.ts";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -342,6 +344,27 @@ describe("список задач", () => {
     const full = list.querySelector('[data-task="full"]') as HTMLElement;
     expect(within(full).getByLabelText("Полный доступ")).toBeTruthy();
     expect(list.querySelector('[data-task="run"] [aria-label="Полный доступ"]')).toBeNull();
+  });
+
+  test("ошибка сервера «interrupted by a restart» — по-русски; безымянная задача — по тексту", async () => {
+    resetPendingTitles();
+    rememberTitle("q2", "  Обнови   зависимости\nи тесты ");
+    const { view } = await mount(
+      [project(SHOP, "shop-api")],
+      [
+        task("cut", SHOP, "error", { error: SERVER_INTERRUPTED }),
+        task("q2", SHOP, "queued", { title: "" }),
+        task("q3", SHOP, "queued", { title: "" }),
+      ],
+    );
+    const list = view.getByRole("list", { name: "Задачи" });
+    const text = (id: string) =>
+      (list.querySelector(`[data-task="${id}"]`) as HTMLElement).textContent ?? "";
+    expect(text("cut")).toContain("Прервано перезапуском Luna");
+    expect(text("cut")).not.toContain("interrupted");
+    expect(text("q2")).toContain("Обнови зависимости и тесты");
+    expect(text("q3")).toContain("Новая задача");
+    resetPendingTitles();
   });
 
   test("фильтр: все / идут / ждут", async () => {

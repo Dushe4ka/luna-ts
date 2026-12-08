@@ -148,3 +148,60 @@ export function cleanup(e2e: E2eEnv): void {
     // временный каталог ОС уберёт сама
   }
 }
+
+/** Что окно показало, пока сервер перезапускался (см. {@link watchReconnect}). */
+export interface ReconnectSeen {
+  banner?: boolean;
+  bannerOverWorkshop?: boolean;
+  startupScreen?: boolean;
+}
+
+/**
+ * Следить за окном во время перезапуска сервера: MutationObserver (не кадры — их окно в фоне
+ * не рисует) отмечает баннер, баннер поверх «Мастерской» и экран «Luna запускается…».
+ * Отметки — в sessionStorage: окно перезагрузится на новый порт сервера, а они переживут.
+ * Строкой: в типах главного процесса нет DOM.
+ */
+export async function watchReconnect(page: Page): Promise<void> {
+  await page.evaluate(`(() => {
+    sessionStorage.removeItem("e2e-reconnect");
+    const mark = (key) => {
+      const seen = JSON.parse(sessionStorage.getItem("e2e-reconnect") || "{}");
+      seen[key] = true;
+      sessionStorage.setItem("e2e-reconnect", JSON.stringify(seen));
+    };
+    const check = () => {
+      if (document.querySelector(".lost-banner")) {
+        mark("banner");
+        if (document.querySelector('nav[aria-label="Проекты"]')) mark("bannerOverWorkshop");
+      }
+      for (const el of document.querySelectorAll(".connecting__title")) {
+        if (el.textContent === "Luna запускается…") mark("startupScreen");
+      }
+    };
+    new MutationObserver(check).observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    check();
+  })()`);
+}
+
+export async function reconnectSeen(page: Page): Promise<ReconnectSeen> {
+  return page.evaluate<ReconnectSeen>(
+    `JSON.parse(sessionStorage.getItem("e2e-reconnect") || "{}")`,
+  );
+}
+
+/** Окно вперёд и без фонового торможения таймеров и кадров (снимки, ожидания по кадрам). */
+export async function bringToFront(app: ElectronApplication): Promise<void> {
+  await app.evaluate(({ app: electronApp, BrowserWindow }) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      win.webContents.setBackgroundThrottling(false);
+      win.show();
+      win.focus();
+    }
+    if (process.platform === "darwin") electronApp.focus({ steal: true });
+  });
+}

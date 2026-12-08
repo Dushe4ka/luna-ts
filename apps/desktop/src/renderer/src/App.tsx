@@ -43,7 +43,13 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   const [section, setSection] = useState<SettingsSection | null>(null);
   const openSettings = useCallback(() => setSection("model"), []);
   const closeSettings = useCallback(() => setSection(null), []);
-  const ready = state.kind === "ready" || state.kind === "lost";
+  // после первого `ready` перезапуск сервера (`lost`, затем `starting` автоперезапуска или
+  // «Повторить») — баннер поверх «Мастерской», а не экран «Luna запускается…»; `failed` и
+  // `busy-other` — по-прежнему полноэкранные
+  const [wasReady, setWasReady] = useState(false);
+  if (state.kind === "ready" && !wasReady) setWasReady(true);
+  const reconnecting = state.kind === "lost" || (wasReady && state.kind === "starting");
+  const ready = state.kind === "ready" || reconnecting;
   // после первого клиента «Мастерская» не размонтируется при потере связи: выбор, открытая
   // задача и фильтр переживают переподключение, новый клиент просто подменяет старый
   const [hadClient, setHadClient] = useState(false);
@@ -97,7 +103,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
       />
       {ready ? (
         <>
-          {state.kind === "lost" && <LostBanner />}
+          {reconnecting && <LostBanner />}
           {(client === null && !hadClient) ||
           (firstRun.wizard === null && settingsError === null) ? (
             <main className="connecting" aria-busy="true">
