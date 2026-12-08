@@ -224,6 +224,7 @@ describe("registerIpc", () => {
       server: () => ({ url: "http://127.0.0.1:1", token: "T", version: "1" }),
       serverState: () => ({ kind: "starting" }),
       retryServer: async () => {},
+      replaceServer: async () => {},
       pickFolder: async () => "/x",
       openPath: async () => {},
       openExternal: async () => "opened",

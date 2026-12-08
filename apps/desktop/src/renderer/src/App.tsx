@@ -1,7 +1,7 @@
 /** @jsxImportSource react */
 
 import { useCallback, useEffect, useState } from "react";
-import type { LunaBridge } from "../../shared/bridge.ts";
+import type { LunaBridge, ServerState } from "../../shared/bridge.ts";
 import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { useAppearance } from "./state/appearance.ts";
@@ -12,10 +12,18 @@ import { useSessionCache } from "./state/session-cache.ts";
 import { useSettings } from "./state/settings.ts";
 import { useTheme } from "./state/theme.ts";
 import { Chat } from "./views/Chat.tsx";
-import { Connecting, ConnectingScreen, LostBanner } from "./views/Connecting.tsx";
+import {
+  Connecting,
+  type ConnectingAction,
+  ConnectingScreen,
+  LostBanner,
+} from "./views/Connecting.tsx";
 import { Settings, type SettingsSection } from "./views/Settings.tsx";
 import { Wizard } from "./views/Wizard.tsx";
 import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
+
+/** Экран, который держится на время «Повторить» / «Остановить другую версию». */
+type HeldState = Extract<ServerState, { kind: "failed" } | { kind: "busy-other" }>;
 
 interface AppProps {
   bridge?: LunaBridge;
@@ -71,7 +79,20 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   // `busy-other` — по-прежнему полноэкранные
   const [wasReady, setWasReady] = useState(false);
   if (state.kind === "ready" && !wasReady) setWasReady(true);
-  const reconnecting = state.kind === "lost" || (wasReady && state.kind === "starting");
+  // «Повторить» / «Остановить другую версию» на экране ошибки: экран остаётся, кнопка ждёт,
+  // пока главный процесс не сообщит итог (новое состояние, кроме `starting`)
+  const [held, setHeld] = useState<{ state: HeldState; action: ConnectingAction } | null>(null);
+  if (held !== null && state.kind !== "starting" && state !== held.state) setHeld(null);
+  const holding = held !== null && state.kind === "starting";
+  const runAction = (action: ConnectingAction) => {
+    if (state.kind === "failed" || state.kind === "busy-other") setHeld({ state, action });
+    const call = action === "retry" ? bridge.retryServer() : bridge.replaceServer();
+    // итог уже пришёл состоянием; если состояние не сменилось (действие не выполнялось) —
+    // кнопка не должна ждать вечно
+    void call.catch(() => {}).finally(() => setHeld(null));
+  };
+  const reconnecting =
+    !holding && (state.kind === "lost" || (wasReady && state.kind === "starting"));
   const ready = state.kind === "ready" || reconnecting;
   // после первого клиента «Мастерская» не размонтируется при потере связи: выбор, открытая
   // задача и фильтр переживают переподключение, новый клиент просто подменяет старый
@@ -152,9 +173,11 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
         </>
       ) : (
         <Connecting
-          state={state}
+          state={holding && held !== null ? held.state : state}
+          pending={held?.action ?? null}
           platform={bridge.platform}
-          onRetry={() => void bridge.retryServer()}
+          onRetry={() => runAction("retry")}
+          onReplace={() => runAction("replace")}
         />
       )}
     </div>

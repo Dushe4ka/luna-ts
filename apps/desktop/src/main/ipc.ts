@@ -177,6 +177,8 @@ export interface MainBridge {
   server(): ServerConnection | null;
   serverState(): ServerState;
   retryServer(): Promise<void>;
+  /** «Остановить другую версию»: надзор сам проверяет, что сейчас `busy-other`. */
+  replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
   openPath(path: string): Promise<void>;
   openExternal(url: string): Promise<"opened" | "copied">;
@@ -212,6 +214,7 @@ export function registerIpc<E>(
   });
   handle(IPC.getServerState, () => bridge.serverState());
   handle(IPC.retryServer, () => bridge.retryServer());
+  handle(IPC.replaceServer, () => bridge.replaceServer());
   handle(IPC.pickFolder, () => bridge.pickFolder());
   handle(IPC.openPath, (path) => bridge.openPath(str(path, "path")));
   handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));

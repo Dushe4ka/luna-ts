@@ -380,6 +380,7 @@ describe("первый запуск в приложении", () => {
         return () => {};
       },
       retryServer: async () => {},
+      replaceServer: async () => {},
       pickFolder: async () => null,
       pathForFile: () => "",
       setOpenTask: () => {},

@@ -78,6 +78,10 @@ export class ServerSupervisor {
   private checking = false;
   /** Идущий `luna server ensure` (см. {@link start}). */
   private inflight: Promise<ServerConnection | null> | null = null;
+  /** Последнее сообщённое состояние (`replace` — только из `busy-other`). */
+  private lastKind: ServerState["kind"] | null = null;
+  /** Журнал фонового сервера из последнего ответа `ensure` (поле `log`). */
+  private serverLog: string | null = null;
 
   constructor(opts: ServerSupervisorOptions) {
     this.opts = opts;
@@ -102,7 +106,11 @@ export class ServerSupervisor {
    * проверки здоровья, «Повторить») ждёт уже идущий.
    */
   start(): Promise<ServerConnection | null> {
-    this.inflight ??= this.ensure().finally(() => {
+    return this.once([]);
+  }
+
+  private once(extra: string[]): Promise<ServerConnection | null> {
+    this.inflight ??= this.ensure(extra).finally(() => {
       this.inflight = null;
     });
     return this.inflight;
@@ -119,11 +127,38 @@ export class ServerSupervisor {
     return conn;
   }
 
-  private async ensure(): Promise<ServerConnection | null> {
-    const { onState, logPath } = this.opts;
-    onState({ kind: "starting" });
-    const result = await this.run(["server", "ensure", "--json"]);
+  /**
+   * «Остановить другую версию»: `luna server ensure --json --replace` — перезапуск сервера
+   * другой версии, даже занятого. Только из состояния `busy-other` (пользователь подтвердил
+   * на этом экране); в любом другом — `null` без запуска.
+   */
+  async replace(): Promise<ServerConnection | null> {
+    if (this.lastKind !== "busy-other" || this.inflight !== null) return null;
+    this.restarted = false;
+    const conn = await this.once(["--replace"]);
+    if (conn !== null) this.healthLoop();
+    return conn;
+  }
+
+  private emit(state: ServerState): void {
+    this.lastKind = state.kind;
+    this.opts.onState(state);
+  }
+
+  /** Состояние `failed`; журнал сервера — если известен и не совпадает с журналом запуска. */
+  private failed(message: string): ServerState {
+    const { logPath } = this.opts;
+    const serverLog = this.serverLog;
+    return serverLog !== null && serverLog !== logPath
+      ? { kind: "failed", message, logPath, serverLog }
+      : { kind: "failed", message, logPath };
+  }
+
+  private async ensure(extra: string[]): Promise<ServerConnection | null> {
+    this.emit({ kind: "starting" });
+    const result = await this.run(["server", "ensure", "--json", ...extra]);
     const json = parseLastJson(result.stdout);
+    if (typeof json?.log === "string" && json.log !== "") this.serverLog = json.log;
     if (json?.ok === true && typeof json.url === "string" && typeof json.token === "string") {
       this.connection = {
         url: json.url,
@@ -131,14 +166,17 @@ export class ServerSupervisor {
         version: typeof json.version === "string" ? json.version : "",
       };
       this.started = json.started === true;
-      onState({ kind: "ready", url: json.url });
+      this.emit({ kind: "ready", url: json.url });
       return this.connection;
     }
     this.connection = null;
     if (json?.ok === false && json.error === "busy_other_version") {
-      onState({
+      const version = typeof json.version === "string" ? json.version : "";
+      this.emit({
         kind: "busy-other",
-        version: typeof json.version === "string" ? json.version : "",
+        // `unknown` — версию узнать не удалось: экран пишет без неё
+        version: version === "unknown" ? "" : version,
+        ...(json.work === "unknown" ? { unknownWork: true } : {}),
       });
       return null;
     }
@@ -146,7 +184,7 @@ export class ServerSupervisor {
       (typeof json?.error === "string" && json.error) ||
       result.error ||
       `luna server ensure завершился с кодом ${result.code ?? "?"}`;
-    onState({ kind: "failed", message, logPath });
+    this.emit(this.failed(message));
     return null;
   }
 
@@ -179,15 +217,11 @@ export class ServerSupervisor {
       if (this.restarted) {
         this.stopHealthLoop();
         this.connection = null;
-        this.opts.onState({
-          kind: "failed",
-          message: "Сервер Luna перестал отвечать",
-          logPath: this.opts.logPath,
-        });
+        this.emit(this.failed("Сервер Luna перестал отвечать"));
         return;
       }
       this.restarted = true;
-      this.opts.onState({ kind: "lost", retrying: true });
+      this.emit({ kind: "lost", retrying: true });
       if ((await this.start()) === null) this.stopHealthLoop();
     } finally {
       this.checking = false;

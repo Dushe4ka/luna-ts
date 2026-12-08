@@ -474,6 +474,9 @@ async function onReady(): Promise<void> {
       server: () => sup.current(),
       serverState: () => serverState,
       retryServer: () => startServer(),
+      replaceServer: async () => {
+        await sup.replace();
+      },
       pickFolder: async () => {
         const options: OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
         const win = BrowserWindow.getFocusedWindow();

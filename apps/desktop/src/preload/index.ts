@@ -23,6 +23,7 @@ const bridge: LunaBridge = {
     };
   },
   retryServer: () => ipcRenderer.invoke(IPC.retryServer),
+  replaceServer: () => ipcRenderer.invoke(IPC.replaceServer),
   pickFolder: () => ipcRenderer.invoke(IPC.pickFolder),
   openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
   openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),

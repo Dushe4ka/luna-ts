@@ -122,6 +122,74 @@ describe("ServerSupervisor", () => {
     expect(states.at(-1)).toEqual({ kind: "busy-other", version: "0.0.0" });
   });
 
+  test("busy_other_version: версия unknown — пустая, work unknown — unknownWork", async () => {
+    const states: ServerState[] = [];
+    const sup = make(
+      scripted('{"ok":false,"error":"busy_other_version","version":"unknown","work":"unknown"}')
+        .spawn,
+      states,
+    );
+    await sup.start();
+    expect(states.at(-1)).toEqual({ kind: "busy-other", version: "", unknownWork: true });
+  });
+
+  test("replace: только из busy-other, `ensure --json --replace`, затем проверка здоровья", async () => {
+    const states: ServerState[] = [];
+    const { spawn, calls } = scripted(
+      READY,
+      '{"ok":false,"error":"busy_other_version","version":"0.9.0","work":"running"}',
+      READY,
+    );
+    let intervals = 0;
+    const sup = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn,
+      timers: { ...noTimers, setInterval: () => ++intervals },
+      onState: (s) => states.push(s),
+    });
+    // не busy-other (ещё ничего / ready) — ничего не запускается
+    expect(await sup.replace()).toBeNull();
+    expect(calls).toHaveLength(0);
+    await sup.start();
+    expect(await sup.replace()).toBeNull();
+    expect(calls).toHaveLength(1);
+    await sup.start();
+    expect(states.at(-1)?.kind).toBe("busy-other");
+    const conn = await sup.replace();
+    expect(conn?.token).toBe("SECRET");
+    expect(calls.at(-1)).toEqual(["luna", "server", "ensure", "--json", "--replace"]);
+    expect(states.at(-1)?.kind).toBe("ready");
+    expect(intervals).toBe(1);
+  });
+
+  test("failed: журнал сервера из поля `log` (и журнал запуска)", async () => {
+    const states: ServerState[] = [];
+    const sup = make(
+      scripted('{"ok":false,"error":"Luna server exited during startup","log":"/cfg/server.log"}')
+        .spawn,
+      states,
+    );
+    await sup.start();
+    expect(states.at(-1)).toEqual({
+      kind: "failed",
+      message: "Luna server exited during startup",
+      logPath,
+      serverLog: "/cfg/server.log",
+    });
+  });
+
+  test("failed после потери связи — журнал сервера из прежнего ready", async () => {
+    const states: ServerState[] = [];
+    const ready = READY.replace("}", ',"log":"/cfg/server.log"}');
+    const { spawn } = scripted(ready, '{"ok":false,"error":"x"}');
+    const sup = make(spawn, states, async () => ({ ok: false }));
+    await sup.start();
+    await sup.healthTick(); // lost → перезапуск → failed (ensure ответил ошибкой)
+    expect(states.at(-1)).toMatchObject({ kind: "failed", serverLog: "/cfg/server.log" });
+  });
+
   test("ошибка запуска → failed с путём к логу; stderr в журнал, токен — нет", async () => {
     const states: ServerState[] = [];
     const spawn: SpawnFn = () => fakeChild("", 1, "boom\n");

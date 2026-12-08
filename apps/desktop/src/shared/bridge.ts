@@ -6,8 +6,21 @@ export type ServerState =
   | { kind: "starting" }
   | { kind: "ready"; url: string }
   | { kind: "lost"; retrying: boolean }
-  | { kind: "failed"; message: string; logPath: string }
-  | { kind: "busy-other"; version: string };
+  | {
+      kind: "failed";
+      message: string;
+      /** Журнал запуска окна (`luna server ensure`, stderr). */
+      logPath: string;
+      /** Журнал самого фонового сервера (поле `log` из `ensure --json`), если другой. */
+      serverLog?: string;
+    }
+  | {
+      kind: "busy-other";
+      /** Версия другой Luna; пустая — неизвестна. */
+      version: string;
+      /** Другая Luna не сообщает, идут ли в ней задачи (старая версия): «Повторить» не поможет. */
+      unknownWork?: boolean;
+    };
 
 export type Platform = "darwin" | "win32" | "linux";
 
@@ -18,6 +31,11 @@ export interface LunaBridge {
   onServerState(cb: (s: ServerState) => void): () => void;
   /** «Повторить»: запустить сервер заново. */
   retryServer(): Promise<void>;
+  /**
+   * «Остановить другую версию» (экран `busy-other`, после подтверждения): перезапустить
+   * сервер другой версии, даже если в нём идут задачи. В другом состоянии ничего не делает.
+   */
+  replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
   /** «Показать в папке». */
   openPath(path: string): Promise<void>;
@@ -54,6 +72,7 @@ export const IPC = {
   serverState: "luna:server-state",
   getServerState: "luna:get-server-state",
   retryServer: "luna:retry-server",
+  replaceServer: "luna:replace-server",
   pickFolder: "luna:pick-folder",
   openPath: "luna:open-path",
   openExternal: "luna:open-external",
