@@ -35,6 +35,7 @@ import {
 import { readJson, writeJson } from "./jsonfile.ts";
 import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
 import { remember, StreamNotifier, type TaskNotice } from "./notify.ts";
+import { pinPersonalDir } from "./personal.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
@@ -277,15 +278,32 @@ function setAppMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+/** Папка «Личного»: «Документы» ОС; заданный снаружи LUNA_PERSONAL_DIR (e2e) важнее. */
+const personalDirFor = (): string =>
+  process.env.LUNA_PERSONAL_DIR ?? join(app.getPath("documents"), "Luna");
+
+/** Папка «Личного» уже закреплена в конфиге сервера (или не требовалось). */
+let personalPinned = false;
+
+/**
+ * После подключения: папка «Личного» не из конфига — записать её туда, чтобы сервер,
+ * запущенный TUI или CLI, взял ту же папку. Не вышло — попробуем при следующем `ready`.
+ */
+function pinPersonalOnce(): void {
+  const conn = supervisor?.current() ?? null;
+  if (personalPinned || conn === null) return;
+  personalPinned = true;
+  void pinPersonalDir(conn, personalDirFor()).then((done) => {
+    if (!done) personalPinned = false;
+  });
+}
+
 function makeSupervisor(): ServerSupervisor {
   return new ServerSupervisor({
     binary: binaryFor(app.isPackaged, process.resourcesPath, repoRoot),
     // окружение целиком: spawn с `env` заменяет его полностью; заданный снаружи
     // LUNA_PERSONAL_DIR (e2e, временный каталог) сохраняется
-    env: {
-      ...process.env,
-      LUNA_PERSONAL_DIR: process.env.LUNA_PERSONAL_DIR ?? join(app.getPath("documents"), "Luna"),
-    },
+    env: { ...process.env, LUNA_PERSONAL_DIR: personalDirFor() },
     logPath: join(app.getPath("logs"), "server.log"),
     onState: setServerState,
   });
@@ -301,7 +319,10 @@ const externalDeps: ExternalDeps = {
 function setServerState(state: ServerState): void {
   serverState = state;
   syncNotifier(state);
-  if (state.kind === "ready") serverOrigin = new URL(state.url).origin;
+  if (state.kind === "ready") {
+    serverOrigin = new URL(state.url).origin;
+    pinPersonalOnce();
+  }
   for (const win of BrowserWindow.getAllWindows()) {
     const id = win.webContents.id;
     if (state.kind === "ready" && loadedWith.has(id) && loadedWith.get(id) !== serverOrigin) {
