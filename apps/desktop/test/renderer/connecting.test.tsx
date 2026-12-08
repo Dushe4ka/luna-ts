@@ -182,3 +182,96 @@ describe("экраны подключения", () => {
     await waitFor(() => expect(clients.closed()).toBe(1));
   });
 });
+
+describe("App: внешний вид доходит до фона «Созвездия»", () => {
+  /** Подменить свойство на время теста; возвращает откат. */
+  function stubAll() {
+    const env = { raf: 0, fills: 0 };
+    const saved: [Record<string, unknown>, string, unknown][] = [];
+    const stub = (target: object, key: string, value: unknown) => {
+      const t = target as Record<string, unknown>;
+      saved.push([t, key, t[key]]);
+      t[key] = value;
+    };
+    stub(globalThis, "requestAnimationFrame", () => {
+      env.raf += 1;
+      return env.raf;
+    });
+    stub(globalThis, "cancelAnimationFrame", () => {});
+    stub(window, "matchMedia", (query: string) => ({
+      media: query,
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const ctx = {
+      setTransform: () => {},
+      clearRect: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      stroke: () => {},
+      arc: () => {},
+      fill: () => {
+        env.fills += 1;
+      },
+    };
+    stub(HTMLCanvasElement.prototype, "getContext", () => ctx);
+    stub(HTMLElement.prototype, "getBoundingClientRect", () => ({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+    }));
+    const restore = () => {
+      for (const [t, key, value] of saved.reverse()) t[key] = value;
+    };
+    return { env, restore };
+  }
+
+  const cases = [
+    {
+      name: "густо и «меньше движения» — один кадр из 90 звёзд, без цикла",
+      saved: { background: true, density: "many", reduceMotion: true },
+      raf: 0,
+      fills: 90,
+      motion: "reduce",
+    },
+    {
+      name: "фон выключен — ничего не рисуется",
+      saved: { background: false, density: "few", reduceMotion: false },
+      raf: 0,
+      fills: 0,
+      motion: undefined,
+    },
+    {
+      name: "по умолчанию — анимация идёт",
+      saved: null,
+      raf: 1,
+      fills: 0,
+      motion: undefined,
+    },
+  ] as const;
+
+  for (const c of cases) {
+    test(c.name, () => {
+      const { env, restore } = stubAll();
+      try {
+        window.localStorage.clear();
+        if (c.saved !== null) {
+          window.localStorage.setItem("luna.appearance", JSON.stringify(c.saved));
+        }
+        const { bridge } = fakeBridge({ kind: "starting" });
+        const view = render(<App bridge={bridge} makeClient={fakeClients().makeClient} />);
+        expect(env.raf).toBe(c.raf);
+        expect(env.fills).toBe(c.fills);
+        expect(document.documentElement.dataset.motion).toBe(c.motion);
+        view.unmount();
+      } finally {
+        window.localStorage.clear();
+        delete document.documentElement.dataset.motion;
+        restore();
+      }
+    });
+  }
+});

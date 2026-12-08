@@ -78,12 +78,42 @@ describe("PUT /permissions", () => {
     expect(rules.match("read_file", { path: ".env" })).toBe("deny");
   });
 
+  test("старое широкое allow-правило из файла не мешает правке (проверяются только новые)", async () => {
+    writeConfig('[permissions]\nallow = ["read_file:*"]\n');
+    const resp = await put({ allow: ["read_file:*"], ask: [], deny: ["fs:.env"] });
+    expect(resp.status).toBe(200);
+    expect(await get()).toEqual({ allow: ["read_file:*"], ask: [], deny: ["fs:.env"] });
+    // новое такое же широкое правило — по-прежнему отказ
+    const bad = await put({ allow: ["read_file:*", "write_file:*"], ask: [], deny: [] });
+    expect(bad.status).toBe(400);
+  });
+
   test("пустые списки убирают правила", async () => {
     await put({ allow: [], ask: [], deny: ["fs:.env"] });
     const resp = await put({ allow: [], ask: [], deny: [] });
     expect(resp.status).toBe(200);
     expect(await get()).toEqual({ allow: [], ask: [], deny: [] });
     expect(Rules.load([configPath(env)]).deny).toEqual([]);
+  });
+
+  test("известные инструменты и группы: *, write, fs, execute, read_file, mcp_*", async () => {
+    const body = {
+      allow: ["read_file:docs/**", "execute:git status"],
+      ask: ["*:secret/**", "write:src/**"],
+      deny: ["fs:.env", "delete:**/*.db"],
+    };
+    const resp = await put(body);
+    expect(resp.status).toBe(200);
+  });
+
+  test("MCP-инструмент сервера из пользовательского mcp.json — известен", async () => {
+    mkdirSync(dirname(configPath(env)), { recursive: true });
+    writeFileSync(
+      join(dirname(configPath(env)), "mcp.json"),
+      JSON.stringify({ mcpServers: { srv: { command: "srv-mcp" } } }),
+    );
+    expect((await put({ allow: [], ask: [], deny: ["srv_write:*"] })).status).toBe(200);
+    expect((await put({ allow: [], ask: [], deny: ["other_write:*"] })).status).toBe(400);
   });
 
   test("повторы схлопываются, пробелы по краям срезаются", async () => {
@@ -96,6 +126,7 @@ describe("PUT /permissions", () => {
     ["без двоеточия", { allow: [], ask: [], deny: ["rm -rf"] }, "tool:pattern"],
     ["пустое имя инструмента", { allow: [], ask: [], deny: [":*.env"] }, "tool:pattern"],
     ["пустое правило", { allow: [], ask: [" "], deny: [] }, "tool:pattern"],
+    ["неизвестный инструмент", { allow: [], ask: [], deny: ["fss:.env"] }, "fss"],
     ["перевод строки", { allow: [], ask: [], deny: ["fs:a\nb"] }, "control"],
     [
       "разрешает всё (ядро отказывает)",

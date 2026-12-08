@@ -4,13 +4,27 @@
  * файл, который агент читает через `Rules.load` (см. `agent.ts`), поэтому правило из окна
  * действует так же, как написанное руками.
  *
- * `PUT` заменяет все три списка целиком. Каждое правило проверяется до записи: форма
- * `<инструмент или группа>:<шаблон>` (как его делит `Rules`), без управляющих символов, а
- * allow-правило — `checkRuleSafe` ядра (то же, что не даёт сохранить «всегда разрешать» на
- * любой путь или любую команду). Неверное правило — `400 invalid_setting`, файл не трогается;
- * запись атомарная (`writeConfigTable`), остальные секции и комментарии сохраняются.
+ * `PUT` заменяет все три списка целиком. Каждое новое правило проверяется до записи: форма
+ * `<инструмент или группа>:<шаблон>` (как его делит `Rules`), без управляющих символов,
+ * известный инструмент или группа, а allow-правило — `checkRuleSafe` ядра (то же, что не даёт
+ * сохранить «всегда разрешать» на любой путь или любую команду). Правила, которые уже лежат в
+ * том же списке файла (например, написанные руками), не перепроверяются: иначе одно старое
+ * широкое правило запретило бы любую правку, даже добавление запрета. Неверное правило —
+ * `400 invalid_setting`, файл не трогается; запись атомарная (`writeConfigTable`), остальные
+ * секции и комментарии сохраняются. Правила читаются агентом при сборке: открытые задачи
+ * видят их после `/reload`.
  */
-import { checkRuleSafe, UnsafeRule } from "@luna/core";
+import { join } from "node:path";
+import {
+  CHILD_FORBIDDEN,
+  checkRuleSafe,
+  LSP_TOOL_NAMES,
+  loadMcpConfig,
+  RULE_GROUPS,
+  UnsafeRule,
+  userConfigDir,
+  VALID_TOOLS,
+} from "@luna/core";
 import { type Permissions, ProtocolError, parsePermissions } from "@luna/protocol";
 import type { Hono } from "hono";
 import { userSetting, writeConfigTable } from "../config/config.ts";
@@ -27,6 +41,39 @@ const TOOL = /^[^\s:]+$/;
 /** Управляющие символы (перевод строки, табуляция, …) в правиле. */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: ищем именно управляющие символы
 const CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Инструменты, которые знает правило: встроенные ядра (файлы, `execute`, `write_todos`),
+ * субагенты и расширения (`task*`, `manage_*`, `save_skill`), LSP, память и веб-поиск
+ * приложения, группы правил. MCP-инструменты — `<сервер>_<инструмент>` серверов из
+ * пользовательского `mcp.json`.
+ */
+const BUILTIN_TOOLS: ReadonlySet<string> = new Set([
+  ...RULE_GROUPS,
+  ...VALID_TOOLS,
+  ...CHILD_FORBIDDEN,
+  ...LSP_TOOL_NAMES,
+  "remember",
+  "web_search",
+]);
+
+/** Имя MCP-инструмента начинается с имени сервера (как в `McpManager`). */
+const MCP_NAME = /[^A-Za-z0-9_-]/gu;
+
+/** Префиксы MCP-инструментов серверов пользовательского `mcp.json`; битый файл — нет. */
+function mcpPrefixes(env: Env): string[] {
+  try {
+    const servers = loadMcpConfig([join(userConfigDir(env), "mcp.json")], env);
+    return Object.keys(servers).map((name) => `${name.replace(MCP_NAME, "_")}_`);
+  } catch {
+    return [];
+  }
+}
+
+/** Знает ли Luna инструмент (или группу) `tool`. */
+function knownTool(tool: string, prefixes: readonly string[]): boolean {
+  return BUILTIN_TOOLS.has(tool) || prefixes.some((p) => tool.startsWith(p) && tool !== p);
+}
 
 const invalid = (detail: string) =>
   Response.json({ error: "invalid_setting", detail }, { status: 400 });
@@ -56,6 +103,7 @@ function readPermissions(env: Env): Permissions {
 function checkRule(
   kind: (typeof KINDS)[number],
   raw: string,
+  prefixes: readonly string[],
 ): { rule: string } | { error: string } {
   const rule = raw.trim();
   if (CONTROL.test(rule)) {
@@ -65,6 +113,14 @@ function checkRule(
   if (at <= 0 || !TOOL.test(rule.slice(0, at))) {
     return {
       error: `${kind}: rule ${JSON.stringify(rule)} must look like tool:pattern (e.g. fs:.env)`,
+    };
+  }
+  const tool = rule.slice(0, at);
+  if (!knownTool(tool, prefixes)) {
+    return {
+      error:
+        `${kind}: unknown tool or group ${JSON.stringify(tool)} in ${JSON.stringify(rule)} ` +
+        "(groups: *, fs, write; tools: read_file, write_file, edit_file, delete, execute, …)",
     };
   }
   if (kind === "allow") {
@@ -100,11 +156,21 @@ export function permissionRoutes(app: Hono, state: ServerState): void {
       if (err instanceof ProtocolError) return c.json({ error: "bad_request" }, 400);
       throw err;
     }
+    let stored: Permissions;
+    try {
+      stored = readPermissions(env);
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return c.json({ error: "config_invalid", detail: err.message }, 500);
+    }
+    const prefixes = mcpPrefixes(env);
     // вся проверка — до записи: неверное правило не оставляет файл наполовину изменённым
     const next = { allow: [], ask: [], deny: [] } as Permissions;
     for (const kind of KINDS) {
       for (const item of body[kind]) {
-        const checked = checkRule(kind, item);
+        // уже лежащее в этом списке правило (например, написанное руками) не перепроверяется
+        const kept = stored[kind].includes(item.trim()) ? { rule: item.trim() } : null;
+        const checked = kept ?? checkRule(kind, item, prefixes);
         if ("error" in checked) return invalid(checked.error);
         if (!next[kind].includes(checked.rule)) next[kind].push(checked.rule);
       }

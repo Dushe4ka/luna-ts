@@ -43,7 +43,8 @@ describe("GET /settings", () => {
     expect(body.max_concurrent).toBeNull();
     expect(body.max_concurrent_effective).toBe(4);
     expect(body.max_cost).toBeNull();
-    expect(body.personal_dir).toBeNull();
+    // действующая папка «Личного»: конфиг → LUNA_PERSONAL_DIR → ~/Documents/Luna
+    expect(body.personal_dir).toBe(join(env.HOME as string, "Documents", "Luna"));
     expect(body.providers.map((p: { name: string }) => p.name)).toContain("anthropic");
     expect(JSON.stringify(body)).not.toContain("sk-");
   });

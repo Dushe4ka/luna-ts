@@ -386,8 +386,10 @@ export class LunaClient {
    * Ключ идёт только в теле запроса, никогда строкой команды, поэтому не попадает в транскрипт
    * и историю. Возвращает `{"ok", "provider"}`.
    */
-  setKey(provider: string, key: string, workdir: string): Promise<JsonObject> {
-    return this.json("POST", "/credentials", { body: { provider, key, workdir } });
+  setKey(provider: string, key: string, workdir?: string): Promise<JsonObject> {
+    // без папки сервер знает только пользовательских провайдеров (десктоп без проекта)
+    const body = workdir === undefined ? { provider, key } : { provider, key, workdir };
+    return this.json("POST", "/credentials", { body });
   }
 
   /** Запустить ход в фоне, отдельно от этого клиента. */

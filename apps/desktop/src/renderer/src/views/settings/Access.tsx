@@ -90,8 +90,16 @@ export function Access({ client, settings, patch }: AccessProps) {
       return;
     }
     if (next === "full" && !wasOffered()) {
-      const deny = rules?.deny ?? [];
-      if (SAFE_DENIES.some((rule) => !deny.includes(rule))) setOffer(true);
+      // правила неизвестны (не прочитались) — не предлагаем и не отмечаем «показано»:
+      // предложение появится, когда правила будут известны
+      if (rules === null) {
+        setRulesOutcome({
+          kind: "error",
+          text: "Не удалось прочитать правила — безопасные запреты предложим позже.",
+        });
+        return;
+      }
+      if (SAFE_DENIES.some((rule) => !rules.deny.includes(rule))) setOffer(true);
       else markOffered();
     }
   };
@@ -207,7 +215,9 @@ export function Access({ client, settings, patch }: AccessProps) {
         <div className="st-divider" />
         <p className="st-hint">
           Правило — инструмент или группа и шаблон: <code>fs:.env</code>, <code>write:src/**</code>,{" "}
-          <code>execute:git status</code>. Запреты действуют всегда, даже при полном доступе.
+          <code>execute:git status</code>. Запреты действуют на любом уровне, даже при полном
+          доступе. Правила применяются к новым задачам; открытые задачи увидят их после{" "}
+          <code>/reload</code>.
         </p>
         {KINDS.map(({ kind, title, hint }) => (
           <RuleList

@@ -239,3 +239,11 @@ test("putPermissions 400 → ServerError invalid_setting с текстом", asy
   expect((err as ServerError).code).toBe("invalid_setting");
   expect((err as ServerError).detail).toBe("bad rule");
 });
+
+test("setKey без папки не шлёт workdir; с папкой — шлёт", async () => {
+  const { client, calls } = setup(() => Response.json({ ok: true, provider: "work" }));
+  await client.setKey("work", "k-1");
+  await client.setKey("work", "k-2", "/w");
+  expect(calls[0]?.body).toEqual({ provider: "work", key: "k-1" });
+  expect(calls[1]?.body).toEqual({ provider: "work", key: "k-2", workdir: "/w" });
+});

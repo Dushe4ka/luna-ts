@@ -17,7 +17,6 @@ import { isCustomServerDown, unreachableProvider } from "../../src/renderer/src/
 import { readAppearance, useAppearance } from "../../src/renderer/src/state/appearance.ts";
 import { useTaskState } from "../../src/renderer/src/state/commands.ts";
 import type { OpenTask } from "../../src/renderer/src/state/projects.ts";
-import { keyFolder, NO_KEY_FOLDER } from "../../src/renderer/src/state/settings.ts";
 import { Settings, type SettingsSection } from "../../src/renderer/src/views/Settings.tsx";
 import { SAFE_DENIES } from "../../src/renderer/src/views/settings/Access.tsx";
 import { KEY_SAVED, TOOLS_NO } from "../../src/renderer/src/views/settings/ModelServer.tsx";
@@ -64,6 +63,8 @@ interface FakeOptions {
   check?: ProviderCheck;
   /** `PUT /permissions` отвечает этой ошибкой. */
   putError?: Error;
+  /** `GET /permissions` падает. */
+  getError?: boolean;
   state?: Record<string, unknown>;
 }
 
@@ -73,7 +74,7 @@ function fake(opts: FakeOptions = {}) {
   let rules: Permissions = opts.rules ?? { allow: [], ask: [], deny: [] };
   const calls = {
     patch: [] as SettingsPatch[],
-    setKey: [] as [string, string, string][],
+    setKey: [] as [string, string, string | undefined][],
     check: [] as ProviderCheckRequest[],
     put: [] as Permissions[],
     addProject: [] as string[],
@@ -116,7 +117,7 @@ function fake(opts: FakeOptions = {}) {
       settings = next;
       return settings;
     },
-    setKey: async (provider: string, key: string, workdir: string) => {
+    setKey: async (provider: string, key: string, workdir?: string) => {
       calls.setKey.push([provider, key, workdir]);
       settings = {
         ...settings,
@@ -151,7 +152,10 @@ function fake(opts: FakeOptions = {}) {
       calls.removeProject.push(workdir);
       projects = projects.filter((p) => p.workdir !== workdir);
     },
-    getPermissions: async () => rules,
+    getPermissions: async () => {
+      if (opts.getError) throw new ServerError("HTTP 500: config_invalid");
+      return rules;
+    },
     putPermissions: async (body: Permissions) => {
       calls.put.push(body);
       if (opts.putError) throw opts.putError;
@@ -254,10 +258,9 @@ beforeEach(() => {
 });
 
 describe("Модель и сервер", () => {
-  test("свой сервер: сохранить → patchSettings и setKey в папку «Личного»; ключ не виден", async () => {
-    const { view, calls } = await mount("model", {
-      projects: [project(PERSONAL, "Личное", { kind: "personal" }), project(SHOP, "сайт")],
-    });
+  test("свой сервер: сохранить → patchSettings и setKey без папки; ключ не виден", async () => {
+    // чистая установка: ни «Личного», ни проектов — ключ всё равно сохраняется (R6)
+    const { view, calls } = await mount("model", { projects: [] });
     const q = within(view.container);
     fireEvent.change(q.getByLabelText("Провайдер"), { target: { value: "\u0000new" } });
     await settle();
@@ -279,9 +282,10 @@ describe("Модель и сервер", () => {
         model: "qwen3-32b",
       },
     ]);
-    expect(calls.setKey).toEqual([["work", SECRET, PERSONAL]]);
-    // «Личное» уже доверено — повторно не добавляется
+    expect(calls.setKey).toEqual([["work", SECRET, undefined]]);
     expect(calls.addProject).toEqual([]);
+    // ответ своей записи уже в состоянии: GET /settings — только после ключа (has_key)
+    expect(calls.getSettings).toBe(2);
     expect(q.getByText("Сохранено")).toBeTruthy();
     expect(q.getByText(KEY_SAVED)).toBeTruthy();
     expect((q.getByLabelText("Ключ API") as HTMLInputElement).value).toBe("");
@@ -349,21 +353,6 @@ describe("Модель и сервер", () => {
     await click(q.getByRole("button", { name: "Сохранить лимиты" }));
     expect(calls.patch.length).toBe(1);
     expect(q.getByRole("alert").textContent).toContain("от 1");
-  });
-});
-
-describe("keyFolder", () => {
-  test("«Личного» нет: доверяет папку из настроек через POST /projects", async () => {
-    const { client, calls } = fake({ projects: [] });
-    expect(await keyFolder(client, PERSONAL)).toBe(PERSONAL);
-    expect(calls.addProject).toEqual([PERSONAL]);
-  });
-
-  test("папки «Личного» нет на диске — любой проект; нет проектов — понятная ошибка", async () => {
-    const withProject = fake();
-    expect(await keyFolder(withProject.client, "/home/u/нет")).toBe(SHOP);
-    const empty = fake({ projects: [] });
-    await expect(keyFolder(empty.client, null)).rejects.toThrow(NO_KEY_FOLDER);
   });
 });
 
@@ -458,6 +447,23 @@ describe("Доступ", () => {
     await click(q2.getByRole("radio", { name: /Полный доступ/ }));
     await click(within(second.view.baseElement).getByRole("button", { name: "Включить" }));
     expect(q2.queryByText("Добавить безопасные запреты?")).toBeNull();
+  });
+
+  test("правила не прочитались — запреты не предлагаются и предложение не помечено", async () => {
+    const { view, calls } = await mount("access", { getError: true });
+    const q = within(view.container);
+    await click(q.getByRole("radio", { name: /Полный доступ/ }));
+    await click(within(view.baseElement).getByRole("button", { name: "Включить" }));
+    expect(calls.patch).toEqual([{ access: "full", confirm_full: true }]);
+    expect(q.queryByText("Добавить безопасные запреты?")).toBeNull();
+    expect(view.container.textContent).toContain("безопасные запреты предложим позже");
+    expect(window.localStorage.getItem("luna.safeDeniesOffered")).toBeNull();
+  });
+
+  test("подсказка: правила — для новых задач, открытые — после /reload", async () => {
+    const { view } = await mount("access");
+    expect(view.container.textContent).toContain("Правила применяются к новым задачам");
+    expect(view.container.textContent).toContain("/reload");
   });
 
   test("отмена диалога ничего не меняет; ниже full — сразу", async () => {

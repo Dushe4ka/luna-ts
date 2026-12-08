@@ -117,7 +117,7 @@ an absolute, trusted project path.
 | POST | `/sessions/{id}/command` | `{"workdir", "line"}` | command result JSON |
 | POST | `/sessions/{id}/background` | `{"workdir", "content", "images"?, "reload_after"?}` | run info |
 | GET | `/agents` | — | `{"runs": [...], "tasks": [...]}` |
-| POST | `/credentials` | `{"workdir", "provider", "key"}` | `{"ok": true, "provider"}` |
+| POST | `/credentials` | `{"workdir"?, "provider", "key"}` | `{"ok": true, "provider"}` |
 | GET | `/sessions/{id}/events` | `?after=` | SSE: buffered then live events of a background run |
 
 `/approve`, `/cancel` and `/events` carry no `workdir`: they act only on a
@@ -255,7 +255,8 @@ never shows here. `Settings`: `provider`, `model` (or `null`), `providers: [{"na
 "kind": "preset" | "custom", "base_url"?, "default_model"?, "vision"?, "has_key"}]`
 (a key is never returned, only `has_key`), `offline`, `access`, `max_concurrent`
 (`null` = default) and `max_concurrent_effective`, `max_cost` (or `null`),
-`personal_dir` (or `null`).
+`personal_dir` — the effective personal folder (`[personal] dir`, else
+`LUNA_PERSONAL_DIR`, else `<home>/Documents/Luna`; it may not exist yet).
 
 `PATCH` takes any subset of `provider`, `model`, `offline`, `access`,
 `confirm_full`, `max_concurrent`, `max_cost` (`null` of the last two restores the
@@ -277,10 +278,13 @@ same table the agent loads, so a rule saved here works like one written by hand.
 `Permissions`: `{"allow": [rule], "ask": [rule], "deny": [rule]}`, a rule is
 `<tool or group>:<pattern>` (`fs:.env`, `execute:rm -rf *`). `PUT` replaces all three
 lists (unknown or missing fields are `400 bad_request`). Every rule is checked
-before the write: the `tool:pattern` form without control characters, and for
-`allow` the same safety check as "always allow" (no rule matching every path or
-running any command); an invalid rule is `400 invalid_setting` with `detail`, and
-the file is not touched. Rules are trimmed and de-duplicated; empty lists are
+before the write: the `tool:pattern` form without control characters, a known
+tool or group (`*`, `fs`, `write`, the built-in tools, or `<server>_…` of a server
+in the user `mcp.json`), and for `allow` the same safety check as "always allow"
+(no rule matching every path or running any command); a rule already stored in
+the same list (e.g. written by hand) is kept without re-checking. An invalid rule
+is `400 invalid_setting` with `detail`, and the file is not touched. Agents load
+rules when they are built: open sessions see a change after `/reload`. Rules are trimmed and de-duplicated; empty lists are
 removed from the file; other sections and comments are kept (atomic write). A
 successful `PUT` answers with the rules as written and emits `settings_changed`.
 
@@ -566,8 +570,10 @@ Stores a provider's API key in the server's `credentials.toml` (mode
 atomically under an inter-process lock. The key is not exported to
 `os.environ` and never logged; error answers carry only a code. The next
 switch to that provider (`/provider <key>`) builds the agent with the new
-key. `workdir` is trust-checked like on every other route and is needed to
-see the project's custom providers (`.luna.toml`).
+key. `workdir` is optional: when given, it is trust-checked like on every
+other route and the project's custom providers (`.luna.toml`) are known too;
+without it (a desktop client on a clean install) only the user-level providers
+(built-in and the user `config.toml`) are known and no trust is needed.
 
 ```json
 → POST /credentials {"workdir": "/repo", "provider": "anthropic", "key": "sk-ant-…"}

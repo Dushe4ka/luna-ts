@@ -12,7 +12,7 @@ import type {
 } from "@luna/client";
 import { useEffect, useId, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
-import { errorText, keyFolder, settingsChanged } from "../../state/settings.ts";
+import { errorText, settingsChanged } from "../../state/settings.ts";
 import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 
 /** Пункт «новый свой сервер» в списке провайдеров. */
@@ -166,8 +166,8 @@ export function ModelServer({ client, settings, patch }: ModelServerProps) {
     if (isNew) setSelected(name);
     if (key !== "") {
       try {
-        const folder = await keyFolder(client, settings.personal_dir);
-        await client.setKey(name, key, folder);
+        // без папки: ключ общий, сервер ищет провайдера в пользовательском конфиге
+        await client.setKey(name, key);
       } catch (err) {
         setOutcome({ kind: "error", text: `Настройки сохранены, а ключ — нет: ${errorText(err)}` });
         return;

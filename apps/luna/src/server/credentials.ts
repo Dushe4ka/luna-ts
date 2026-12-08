@@ -87,8 +87,12 @@ export function credentialRoutes(app: Hono, state: ServerState): void {
     if (workdir !== undefined && workdir !== null && typeof workdir !== "string") {
       return error("bad_request");
     }
-    const denied = trustError(state.trustCheck, workdir);
-    if (denied !== null) return denied;
+    // без папки (десктоп на чистой установке) доверие не нужно: тогда читается только
+    // пользовательский реестр провайдеров, проектный конфиг — никогда (R6)
+    if (workdir !== undefined && workdir !== null && workdir !== "") {
+      const denied = trustError(state.trustCheck, workdir);
+      if (denied !== null) return denied;
+    }
     const providers = registry(workdir || undefined, state.env);
     const spec = Object.hasOwn(providers, provider) ? providers[provider] : undefined;
     if (spec === undefined) return error("unknown_provider");
