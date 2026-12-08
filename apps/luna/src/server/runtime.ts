@@ -590,7 +590,7 @@ export class RuntimeRegistry {
   /**
    * Папка материалов беседы «Личного»: вычисляется при первом обращении (первый ход) из даты
    * создания и названия и больше не меняется. Для другой папки — `null`. Занятое другой
-   * беседой имя получает суффикс ` (2)`, ` (3)`…
+   * беседой имя (без учёта регистра) получает суффикс ` (2)`, ` (3)`…
    */
   materialsFor(sessionId: string, workdir: string): string | null {
     if (workdir !== personalKey(this.env)) return null;
@@ -599,9 +599,12 @@ export class RuntimeRegistry {
     const info = this.log.info(sessionId);
     if (info === null) return null;
     const base = materialsName(info.created, info.title);
-    const taken = new Set(this.store.allMaterials().values());
+    // без учёта регистра: на macOS и Windows «План» и «план» — одна папка, и удаление
+    // одной беседы с файлами удалило бы материалы другой
+    const fold = (p: string): string => p.toLowerCase();
+    const taken = new Set([...this.store.allMaterials().values()].map(fold));
     let path = join(workdir, base);
-    for (let n = 2; taken.has(path) || existsSync(path); n += 1) {
+    for (let n = 2; taken.has(fold(path)) || existsSync(path); n += 1) {
       path = join(workdir, `${base} (${n})`);
     }
     this.store.setMaterials(sessionId, workdir, path);

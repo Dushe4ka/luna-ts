@@ -257,6 +257,19 @@ describe("«Личное»", () => {
     expect(fb).toBeTruthy();
     expect(fa).not.toBe(fb);
   });
+
+  test("«План» и «план» в один день — разные папки и без учёта регистра", async () => {
+    const { app, s } = start();
+    const a = await create(s);
+    const b = await create(s);
+    await say(app, s, a.id, "План");
+    await say(app, s, b.id, "план");
+    const fa = (await listed(s, a.id))?.materials as string;
+    const fb = (await listed(s, b.id))?.materials as string;
+    expect(fa).toBeTruthy();
+    expect(fb).toBeTruthy();
+    expect(fa.toLowerCase()).not.toBe(fb.toLowerCase());
+  });
 });
 
 describe("/projects: правки по итогам ревью", () => {
