@@ -14,6 +14,7 @@ import { SessionStore } from "@luna/react";
 import { MockTreeSitterClient } from "@opentui/core/testing";
 import { testRender } from "@opentui/react/test-utils";
 import { act } from "react";
+import { setProjectAccess } from "../src/config/config.ts";
 import { type LunaApp as Server, shutdown } from "../src/server/app.ts";
 import { EXIT_HINT, LunaApp, type LunaAppProps, SWITCH_REFUSAL } from "../src/tui/app.tsx";
 import { createChatController, LOADING_REFUSAL } from "../src/tui/chat-controller.tsx";
@@ -240,6 +241,26 @@ describe("раскладка и запуск (PY test_tui_app.py)", () => {
       },
     });
     await frameUntil(s, (f) => f.includes("what does this repo do"));
+  });
+
+  test("открытая сессия с full — предупреждение в ленте; с ask — ничего", async () => {
+    const { setup: s } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "старая беседа", "t1");
+        setProjectAccess(project, "full", env);
+      },
+    });
+    await frameUntil(s, (f) => f.includes("access: full"));
+  });
+
+  test("открытая сессия с ask — без уведомления об уровне", async () => {
+    const { setup: s } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "старая беседа", "t1");
+      },
+    });
+    const frame = await frameUntil(s, (f) => f.includes("старая беседа"));
+    expect(frame).not.toContain("access:");
   });
 
   test("отказ сервера показывается, TUI не падает", async () => {

@@ -11,6 +11,7 @@ import type { CommandInfo } from "@luna/protocol";
 import type { SessionStore, SessionsView } from "@luna/react";
 import { readable } from "@luna/react";
 import type { ReactNode } from "react";
+import { resumedAccessNotice } from "../access.ts";
 import type { Env } from "../commands/base.ts";
 import { GROUP_HEADER } from "../commands/base.ts";
 import { loadThemes, resolveTheme, type ThemeSpec } from "../ui/themes/index.ts";
@@ -132,16 +133,16 @@ export function createChatController(deps: ChatControllerDeps) {
   }
 
   /** Перечитать строку статуса открытой сессии (Python `refresh_state`). */
-  async function refreshState(): Promise<void> {
+  async function refreshState(): Promise<Record<string, unknown> | null> {
     const sid = deps.live().sessionId;
     let state: Record<string, unknown>;
     try {
       state = await client.state(sid, workdir);
     } catch (err) {
       deps.toast(errorText(err), { level: "error" });
-      return;
+      return null;
     }
-    if (deps.live().sessionId !== sid) return;
+    if (deps.live().sessionId !== sid) return null;
     deps.setStatus({
       provider: str(state.provider),
       model: str(state.model),
@@ -150,6 +151,20 @@ export function createChatController(deps: ChatControllerDeps) {
       pinned: Array.isArray(state.pinned) ? state.pinned.length : 0,
       undoDepth: typeof state.undo_depth === "number" ? state.undo_depth : 0,
     });
+    return state;
+  }
+
+  /**
+   * Открытие сессии: история, строка статуса и напоминание об уровне `auto` / `full` в ленте —
+   * уровень сохраняется в сессии, и продолжение не должно молча работать с ним.
+   */
+  async function openHistory(store: SessionStore): Promise<void> {
+    await store.loadHistory();
+    const state = await refreshState();
+    const notice = state === null ? null : resumedAccessNotice(state.access);
+    if (notice !== null && deps.live().store === store) {
+      store.append({ kind: "notice", level: notice.level, text: notice.text });
+    }
   }
 
   /**
@@ -384,6 +399,7 @@ export function createChatController(deps: ChatControllerDeps) {
   return {
     isBusy,
     reloadHistory,
+    openHistory,
     refreshState,
     setPoller(next: AgentsPoller): void {
       poller = next;

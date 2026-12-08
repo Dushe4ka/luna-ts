@@ -41,3 +41,28 @@ export function sessionAccess(
   }
   return config.access === "edits" || config.access === "auto" ? { access: config.access } : {};
 }
+
+/**
+ * Напоминание об уровне открытой или продолженной сессии: уровень сохраняется в сессии, и
+ * `luna -c` после `--access full` / `--yes` иначе молча продолжил бы с ним. `auto` — `info`,
+ * `full` — `warn`; ниже — `null`.
+ */
+export function resumedAccessNotice(
+  level: unknown,
+): { level: "info" | "warn"; text: string } | null {
+  if (level === "full") {
+    return {
+      level: "warn",
+      text:
+        "access: full — Luna changes any file on this computer and runs any command " +
+        "without asking (/access to lower it)",
+    };
+  }
+  if (level === "auto") {
+    return {
+      level: "info",
+      text: "access: auto — Luna edits and runs commands in this project without asking (/access to change it)",
+    };
+  }
+  return null;
+}

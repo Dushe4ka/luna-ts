@@ -277,7 +277,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   // открытие сессии: история, строка статуса, наблюдение вне хода (R6); старое хранилище — dispose
   useEffect(() => {
     void (async () => {
-      await chat.reloadHistory(store);
+      await chat.openHistory(store);
       store.startWatching();
     })();
     return () => store.dispose();
