@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   APP_ORIGIN,
   appAssetPath,
@@ -76,7 +76,8 @@ describe("окно", () => {
 });
 
 describe("протокол app://", () => {
-  const dir = join("/opt", "Luna", "renderer");
+  // resolve: на Windows путь получает букву диска, как в appAssetPath
+  const dir = resolve("/opt", "Luna", "renderer");
   test("корень и файлы из каталога сборки", () => {
     expect(APP_ORIGIN).toBe("app://bundle");
     expect(appAssetPath(dir, "app://bundle/")).toBe(join(dir, "index.html"));
@@ -187,7 +188,8 @@ describe("доверенный отправитель IPC", () => {
 
 describe("файл для app:// на диске", () => {
   test("realpath внутри каталога и обычный файл, иначе null", async () => {
-    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "desktop-app-")));
+    // .native раскрывает короткие имена Windows (RUNNER~1), как async realpath
+    const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "desktop-app-")));
     try {
       const dir = join(tmp, "renderer");
       mkdirSync(join(dir, "assets"), { recursive: true });

@@ -84,7 +84,8 @@ describe("контраст токенов", () => {
 describe("литералы цвета", () => {
   test("вне tokens.css нет #hex и rgb(", () => {
     const files = [...new Bun.Glob("**/*.{tsx,css}").scanSync({ cwd: src })].filter(
-      (f) => f !== "styles/tokens.css",
+      // на Windows Glob отдаёт пути с «\»
+      (f) => f.replaceAll("\\", "/") !== "styles/tokens.css",
     );
     expect(files.length).toBeGreaterThan(0);
     const bad = files.filter((f) =>
