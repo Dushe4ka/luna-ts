@@ -211,6 +211,33 @@ describe("ProjectsStore", () => {
     store.stop();
   });
 
+  test("после снимка проект без строк — нули, а не устаревшие счётчики сервера", async () => {
+    const scheduler = new ManualScheduler();
+    const stale = {
+      ...(project("/w") as object),
+      counts: { running: 0, queued: 0, waiting: 0, done: 3, error: 1 },
+    };
+    const { client } = fakeClient(
+      [{ events: [{ event: "snapshot", sessions: [] }], end: "hang" }],
+      [[stale]],
+    );
+    const store = new ProjectsStore({ client, scheduler, delay: instantDelay([]) });
+    store.start();
+    await until(() => {
+      scheduler.flush();
+      return store.getSnapshot().projects.length === 1;
+    });
+    expect(store.getSnapshot().connected).toBe(true);
+    expect(store.getSnapshot().projects[0]?.counts).toEqual({
+      running: 0,
+      queued: 0,
+      waiting: 0,
+      done: 0,
+      error: 0,
+    });
+    store.stop();
+  });
+
   test("session_removed убирает строку", async () => {
     const scheduler = new ManualScheduler();
     const { client } = fakeClient([

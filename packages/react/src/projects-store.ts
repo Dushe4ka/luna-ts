@@ -193,9 +193,10 @@ export class ProjectsStore {
         list.sort((a, b) => b.updated - a.updated).map((row) => Object.freeze({ ...row })),
       );
     }
-    // счётчики считаем по своим строкам: сервер шлёт `projects_changed` не на смену статуса
+    // счётчики считаем по своим строкам: сервер шлёт `projects_changed` не на смену статуса.
+    // После снимка — всегда по своим (нет строк — нули); счётчики сервера — только до него
     const projects = this.projects.map((p) => {
-      const rows = grouped[p.workdir];
+      const rows = grouped[p.workdir] ?? (this.connected ? [] : undefined);
       if (rows === undefined) return Object.freeze({ ...p });
       const counts = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
       for (const row of rows) {
