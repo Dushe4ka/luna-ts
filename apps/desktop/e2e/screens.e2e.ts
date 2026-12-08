@@ -277,6 +277,12 @@ for (const { id: theme, label } of THEMES) {
       await resize(run, NARROW);
       await expect(page().locator(".workshop[data-compact='true']")).toBeVisible();
       await shoot(run, "07-narrow", theme);
+      // панель «О задаче» — за кнопкой, выезжает поверх ленты
+      await page().getByRole("button", { name: "О задаче" }).click();
+      await expect(page().getByRole("complementary", { name: "О задаче" })).toBeVisible();
+      await shoot(run, "07-narrow-info", theme);
+      await page().keyboard.press("Escape");
+      await expect(page().getByRole("complementary", { name: "О задаче" })).toBeHidden();
       await resize(run, WIDE);
     });
 
@@ -324,6 +330,18 @@ for (const { id: theme, label } of THEMES) {
       await expect(page().getByText(/Работает другая версия Luna \(0\.9\.0\)/)).toBeVisible();
       await shoot(run, "09-busy-other", theme);
     });
+
+    test("10. «Не удалось запустить Luna»", async () => {
+      await sendState(run, {
+        kind: "failed",
+        message: "Сервер Luna не ответил за 20 секунд.",
+        logPath: "~/Library/Logs/Luna/server.log",
+      });
+      await expect(
+        page().getByRole("heading", { name: "Не удалось запустить Luna" }),
+      ).toBeVisible();
+      await shoot(run, "10-failed", theme);
+    });
   });
 
   test.describe(`Мастер первого запуска — ${label}`, () => {
@@ -347,10 +365,7 @@ for (const { id: theme, label } of THEMES) {
       await page.getByLabel("Название").fill("fake");
       await page.getByLabel("Адрес").fill(run.e2e.fake.baseUrl);
       await page.getByLabel("Модель", { exact: true }).fill("fake-model");
-      await page.getByRole("button", { name: "Сохранить" }).click();
-      const next = page.getByRole("button", { name: "Далее" });
-      await expect(next).toBeEnabled();
-      await next.click();
+      await page.getByRole("button", { name: "Сохранить и продолжить" }).click();
       await expect(page.getByText("Шаг 2 из 3")).toBeVisible();
       await shoot(run, "06-wizard-2", theme);
 

@@ -248,11 +248,8 @@ export function Workshop({
                 Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn--primary tasks__new"
-              onClick={() => void pick()}
-            >
+            {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
+            <button type="button" className="btn tasks__new" onClick={() => void pick()}>
               <Icon name="plus" size={16} />
               <span>Открыть папку</span>
             </button>
