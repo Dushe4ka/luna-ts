@@ -87,7 +87,7 @@ export function Offline({ client, settings, patch, task }: OfflineProps) {
       <SectionHead
         id={`${ids}-title`}
         title="Без интернета"
-        lead="Для закрытого контура: Luna не ходит в интернет сама. Работает одинаково в окне, CLI и TUI."
+        lead="Для закрытого контура: Luna не ходит в интернет сама. Настройка общая — действует и в окне, и в терминале."
       />
       <div className="st-fields">
         <Switch

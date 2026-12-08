@@ -9,6 +9,8 @@ import { useState } from "react";
 import {
   Composer,
   NOT_READY,
+  PLACEHOLDER,
+  PLACEHOLDER_SHORT,
   RAISE_LATER,
   WAIT_ANSWER,
 } from "../../src/renderer/src/components/Composer.tsx";
@@ -216,7 +218,9 @@ describe("поле ввода: отправка", () => {
   test("во время хода — «Стоп» (cancel), текст не уходит и остаётся в поле", async () => {
     const m = await mount({ busy: true });
     expect(m.ui.queryByRole("button", { name: "Отправить" })).toBeNull();
-    await m.click(m.ui.getByRole("button", { name: "Стоп" }));
+    const stopButton = m.ui.getByRole("button", { name: "Стоп" });
+    expect(stopButton.getAttribute("title")).toBe("Стоп");
+    await m.click(stopButton);
     expect(m.calls.cancel).toBe(1);
     await m.type("ещё");
     await m.key("Enter");
@@ -238,6 +242,28 @@ describe("поле ввода: отправка", () => {
     const lost = await mount({ noClient: true });
     expect(lost.input().disabled).toBe(true);
     expect(lost.ui.getByText(/Нет связи с Luna/)).toBeTruthy();
+  });
+});
+
+describe("поле ввода: узкое окно", () => {
+  test("подсказка в пустом поле короче, чем в широком окне", async () => {
+    const wide = await mount();
+    expect(wide.input().getAttribute("placeholder")).toBe(PLACEHOLDER);
+    wide.ui.unmount();
+    const before = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      media: query,
+      matches: query.includes("max-width"),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const narrow = await mount();
+      expect(narrow.input().getAttribute("placeholder")).toBe(PLACEHOLDER_SHORT);
+      narrow.ui.unmount();
+    } finally {
+      window.matchMedia = before;
+    }
   });
 });
 

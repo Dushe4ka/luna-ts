@@ -257,6 +257,9 @@ describe("полоса проектов", () => {
     const rail = view.getByRole("navigation", { name: "Проекты" });
     const buttons = within(rail).getAllByRole("button");
     expect(buttons[0]?.getAttribute("aria-label")).toContain("Личное");
+    // «Личное» — нарисованный значок, а не символ шрифта
+    expect(buttons[0]?.querySelector("svg")).not.toBeNull();
+    expect(buttons[0]?.textContent).toBe("");
     expect(buttons[1]?.textContent).toContain("SA");
     expect(buttons[1]?.getAttribute("aria-label")).toContain("shop-api");
     expect(buttons[1]?.getAttribute("title")).toBe("shop-api");
@@ -279,6 +282,8 @@ describe("полоса проектов", () => {
     expect(shop.querySelector(".rail-count")?.textContent).toBe("2");
     expect(shop.querySelector(".rail-run")).not.toBeNull();
     expect(shop.getAttribute("aria-label")).toBe("shop-api: 2 ждут решения, идёт работа");
+    // подсказка при наведении — то же, что слышит читалка
+    expect(shop.getAttribute("title")).toBe("shop-api: 2 ждут решения, идёт работа");
     const blog = view.getByRole("button", { name: /^blog/ });
     expect(blog.querySelector(".rail-count")).toBeNull();
     expect(blog.querySelector(".rail-run")).toBeNull();
@@ -353,6 +358,7 @@ describe("список задач", () => {
     expect(view.queryByText(/прерван/)).toBeNull();
     const full = list.querySelector('[data-task="full"]') as HTMLElement;
     expect(within(full).getByLabelText("Полный доступ")).toBeTruthy();
+    expect(within(full).getByTitle("Полный доступ")).toBeTruthy();
     expect(list.querySelector('[data-task="run"] [aria-label="Полный доступ"]')).toBeNull();
   });
 

@@ -37,10 +37,14 @@ export function ProjectRail({ items, selected, onSelect, onAdd, onSettings }: Pr
             className={classes.join(" ")}
             aria-label={railLabel(item)}
             aria-current={current ? "true" : undefined}
-            title={item.name}
+            title={railLabel(item)}
             onClick={() => onSelect(item.key)}
           >
-            <span aria-hidden="true">{item.kind === "personal" ? "✦" : initials(item.name)}</span>
+            {item.kind === "personal" ? (
+              <Icon name="personal" size={18} />
+            ) : (
+              <span aria-hidden="true">{initials(item.name)}</span>
+            )}
             {item.waiting > 0 && (
               <span className="rail-count" aria-hidden="true">
                 {item.waiting > 99 ? "99+" : item.waiting}
