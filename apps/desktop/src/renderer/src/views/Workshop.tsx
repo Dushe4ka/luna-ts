@@ -9,9 +9,9 @@ import { InfoPanel } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
-import { PERSONAL_KEY, type TaskFilter, useProjects } from "../state/projects.ts";
+import { PERSONAL_KEY, type TaskFilter, type TaskStatus, useProjects } from "../state/projects.ts";
 
-/** Что получает лента открытой задачи (её добавят следующие задачи). */
+/** Что получает лента открытой задачи. */
 export interface TaskSlot {
   /** `null`, пока связь потеряна: лента остаётся на месте и ждёт нового клиента. */
   client: LunaClient | null;
@@ -19,6 +19,8 @@ export interface TaskSlot {
   workdir: string;
   /** Папка пропала: только история, без ввода. */
   readOnly: boolean;
+  /** Статус задачи из списка; `null` — строки ещё нет. */
+  status: TaskStatus | null;
 }
 
 interface WorkshopProps {
@@ -126,6 +128,7 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
       sessionId: opened.id,
       workdir: opened.workdir,
       readOnly,
+      status: openedRow?.status ?? null,
     }) ?? (
       <div className="empty">
         <p className="empty__title">{openedRow?.title.trim() || "Новая задача"}</p>

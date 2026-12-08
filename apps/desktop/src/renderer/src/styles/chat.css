@@ -1,0 +1,571 @@
+/*
+ * Лента задачи: реплики, свёрнутые шаги, карточка подтверждения, diff, «думает».
+ * Общей подложки у ленты нет: стекло только у реплик и карточек, между ними видны звёзды.
+ * Только токены из tokens.css. Переходы и анимации — на var(--dur): при «меньше движения»
+ * он 0ms.
+ */
+
+.chat {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* ---------- Лента ---------- */
+
+.feed {
+  position: relative;
+  min-height: 0;
+  padding: var(--space-6) var(--space-5) var(--space-4);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.feed__thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: var(--chat-max);
+  margin: 0 auto;
+}
+
+.feed__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.feed__row--user {
+  align-items: flex-end;
+}
+
+.feed__row--wide {
+  align-items: stretch;
+}
+
+.feed__status {
+  position: sticky;
+  bottom: 0;
+  width: fit-content;
+  max-width: var(--chat-max);
+  margin: var(--space-3) auto 0;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-strong);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+/* ---------- Реплики ---------- */
+
+.msg {
+  max-width: var(--bubble-max);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-1);
+  font-size: var(--fs-14);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+/* Угол со стороны говорящего острее: видно, чья реплика, без подписей. */
+.msg--user {
+  border-bottom-right-radius: var(--radius-s);
+  background: var(--bubble-user);
+}
+
+.msg--luna {
+  border-top-left-radius: var(--radius-s);
+  background: var(--bubble-luna);
+}
+
+.msg__text {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+/* Ошибка: пузырь Luna с иконкой и красной кромкой. */
+.msg--error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-left: var(--space-1) solid var(--danger);
+}
+
+.msg--error > svg {
+  flex: none;
+  height: 1.55em;
+  color: var(--danger);
+}
+
+.note {
+  max-width: var(--bubble-max);
+  margin: 0;
+  padding-inline: var(--space-2);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.note--warn {
+  color: var(--warning);
+}
+
+.note--ok {
+  color: var(--success);
+}
+
+/* ---------- Markdown ответа ---------- */
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md blockquote,
+.md table {
+  margin: 0 0 var(--space-2);
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  margin: var(--space-3) 0 var(--space-2);
+  font-size: var(--fs-16);
+  line-height: 1.3;
+}
+
+.md h1 {
+  font-size: var(--fs-20);
+}
+
+.md ul,
+.md ol {
+  padding-left: var(--space-5);
+}
+
+.md li + li {
+  margin-top: var(--space-1);
+}
+
+.md blockquote {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border);
+  color: var(--text-2);
+}
+
+.md code {
+  padding: 1px var(--space-1);
+  border-radius: var(--space-1);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+}
+
+/* Блок кода: длинные строки прокручиваются внутри, а не раздвигают ленту. */
+.md pre {
+  max-width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.md table {
+  display: block;
+  max-width: 100%;
+  border-collapse: collapse;
+  overflow-x: auto;
+}
+
+.md th,
+.md td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.md-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.md-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+/* ---------- Шаги инструментов ---------- */
+
+.steps {
+  display: grid;
+  gap: var(--space-2);
+  max-width: 100%;
+}
+
+.steps__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.steps__mark,
+.step__mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--space-4);
+  height: var(--space-4);
+}
+
+.steps__line--ok .steps__mark,
+.step--ok .step__mark {
+  color: var(--success);
+}
+
+.steps__line--failed .steps__mark,
+.step--failed .step__mark {
+  color: var(--danger);
+}
+
+.steps__sep {
+  color: var(--text-3);
+}
+
+/* Кнопка-ссылка: зона нажатия по высоте строки сводки. */
+.steps__toggle {
+  min-height: var(--space-6);
+}
+
+.step__pulse {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: var(--ai);
+  animation: steps-pulse calc(var(--dur) * 6.4) var(--ease) infinite;
+}
+
+@keyframes steps-pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ai) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+.steps__list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0 0 0 var(--space-3);
+  border-left: 1px solid var(--border);
+  list-style: none;
+}
+
+.step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  user-select: text;
+}
+
+.step__name {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+
+.step__arg {
+  min-width: 0;
+  max-width: 40ch;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step__detail {
+  min-width: 0;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.step__time {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Подтверждение ---------- */
+
+/* fieldset: сброс отступов и минимальной ширины по содержимому. */
+.approval {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: var(--radius-l);
+  background: var(--bubble-luna);
+  box-shadow: var(--shadow-1);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.approval__title {
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.approval__desc {
+  margin: 0;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.approval__code {
+  max-height: 240px;
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.approval__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.approval__hint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+/* ---------- Diff ---------- */
+
+.diff {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.diff__head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.diff__path {
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.diff__counts {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.diff__plus {
+  color: var(--success);
+}
+
+.diff__minus {
+  color: var(--danger);
+}
+
+/* Длинные строки прокручиваются внутри блока, высокий diff — тоже внутри. */
+.diff__body {
+  max-height: 320px;
+  margin: 0;
+  padding: var(--space-1) 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.diff__line {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding: 0 var(--space-3) 0 var(--space-2);
+}
+
+.diff__mark {
+  display: inline-block;
+  width: var(--space-4);
+  user-select: none;
+}
+
+.diff__line--add {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+
+.diff__line--del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.diff__line--ctx {
+  color: var(--text-2);
+}
+
+.diff__line--gap {
+  color: var(--text-3);
+}
+
+/* ---------- «Думает» ---------- */
+
+.thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: var(--bubble-max);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  border-top-left-radius: var(--radius-s);
+  background: var(--bubble-luna);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.thinking__dots {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.thinking__dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ai);
+  opacity: 0.85;
+  animation: thinking-dot calc(var(--dur) * 5) var(--ease) infinite;
+}
+
+.thinking__dots i:nth-child(2) {
+  animation-delay: calc(var(--dur) * 0.6);
+}
+
+.thinking__dots i:nth-child(3) {
+  animation-delay: calc(var(--dur) * 1.2);
+}
+
+@keyframes thinking-dot {
+  0%,
+  70%,
+  100% {
+    opacity: 0.35;
+  }
+  35% {
+    opacity: 1;
+  }
+}
+
+.thinking__text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* «Меньше движения»: точки и пульс неподвижны и хорошо видны. */
+@media (prefers-reduced-motion: reduce) {
+  .thinking__dots i,
+  .step__pulse {
+    animation: none;
+  }
+}
+
+/* ---------- Место под поле ввода ---------- */
+
+.chat__bottom {
+  width: 100%;
+  max-width: calc(var(--chat-max) + 2 * var(--space-5));
+  margin: 0 auto;
+  padding: 0 var(--space-5);
+}
+
+.chat__bottom:not(:empty) {
+  padding-bottom: var(--space-5);
+}

@@ -5,6 +5,7 @@ import type { LunaBridge } from "../../shared/bridge.ts";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
 import { useTheme } from "./state/theme.ts";
+import { Chat } from "./views/Chat.tsx";
 import { Connecting, LostBanner } from "./views/Connecting.tsx";
 import { Workshop } from "./views/Workshop.tsx";
 
@@ -35,7 +36,17 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
               <p className="connecting__title">Подключаюсь к Luna…</p>
             </main>
           ) : (
-            <Workshop client={client} bridge={bridge} />
+            <Workshop
+              client={client}
+              bridge={bridge}
+              renderTask={(slot) => (
+                <Chat
+                  key={slot.sessionId}
+                  {...slot}
+                  openExternal={(url) => bridge.openExternal(url)}
+                />
+              )}
+            />
           )}
         </>
       ) : (
