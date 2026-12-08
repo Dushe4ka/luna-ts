@@ -3,48 +3,49 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const yml = readFileSync(join(root, "electron-builder.yml"), "utf8");
-
-// Конфиг простой (плоский YAML): достаточно разбора по строкам, без зависимости от парсера.
-const has = (re: RegExp): boolean => re.test(yml);
+// biome-ignore lint/suspicious/noExplicitAny: произвольный YAML конфиг
+const cfg = Bun.YAML.parse(readFileSync(join(root, "electron-builder.yml"), "utf8")) as any;
 
 describe("electron-builder.yml", () => {
   test("идентификаторы приложения", () => {
-    expect(has(/^appId: dev\.luna\.desktop$/m)).toBe(true);
-    expect(has(/^productName: Luna$/m)).toBe(true);
+    expect(cfg.appId).toBe("dev.luna.desktop");
+    expect(cfg.productName).toBe("Luna");
   });
 
   test("бинарник luna едет в ресурсы", () => {
-    expect(has(/extraResources:\s*\n\s*- from: resources\/luna\n\s*to: luna/)).toBe(true);
+    expect(cfg.extraResources).toEqual([{ from: "resources/luna", to: "luna" }]);
   });
 
   test("macOS: ad-hoc подпись, hardened runtime, dmg для arm64 и x64, без нотаризации", () => {
-    expect(has(/^ {2}identity: "-"$/m)).toBe(true);
-    expect(has(/^ {2}hardenedRuntime: true$/m)).toBe(true);
-    expect(has(/target: dmg\n\s*arch: \[arm64, x64\]/)).toBe(true);
-    expect(has(/^ {2}notarize: false$/m)).toBe(true);
+    expect(cfg.mac.identity).toBe("-");
+    expect(cfg.mac.hardenedRuntime).toBe(true);
+    expect(cfg.mac.target).toEqual([{ target: "dmg", arch: ["arm64", "x64"] }]);
+    expect(cfg.mac.notarize).toBe(false);
   });
 
-  test("entitlements содержат нужные права для ad-hoc и JIT бинарника bun", () => {
-    const m = yml.match(/^ {2}entitlements: (\S+)$/m);
-    expect(m).not.toBeNull();
-    const plist = readFileSync(join(root, m?.[1] ?? ""), "utf8");
-    expect(plist).toContain("com.apple.security.cs.disable-library-validation");
-    expect(plist).toContain("com.apple.security.cs.allow-jit");
-    expect(plist).toContain("com.apple.security.cs.allow-unsigned-executable-memory");
-    expect(has(/^ {2}entitlementsInherit: build\/entitlements\.mac\.plist$/m)).toBe(true);
+  test("entitlements: ровно нужный набор", () => {
+    expect(cfg.mac.entitlements).toBe("build/entitlements.mac.plist");
+    expect(cfg.mac.entitlementsInherit).toBe("build/entitlements.mac.plist");
+    const plist = readFileSync(join(root, cfg.mac.entitlements), "utf8");
+    const keys = [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]).sort();
+    expect(keys).toEqual([
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+      "com.apple.security.cs.disable-library-validation",
+    ]);
   });
 
   test("Windows: nsis без админа с выбором папки и portable zip", () => {
-    expect(has(/^win:[\s\S]*?- nsis\n\s*- zip/m)).toBe(true);
-    expect(has(/^ {2}perMachine: false$/m)).toBe(true);
-    expect(has(/^ {2}oneClick: false$/m)).toBe(true);
-    expect(has(/^ {2}allowToChangeInstallationDirectory: true$/m)).toBe(true);
+    expect(cfg.win.target).toEqual(["nsis", "zip"]);
+    expect(cfg.nsis.perMachine).toBe(false);
+    expect(cfg.nsis.oneClick).toBe(false);
+    expect(cfg.nsis.allowToChangeInstallationDirectory).toBe(true);
   });
 
-  test("нет publish (он только в release-джобе) и нет автообновления", () => {
-    expect(has(/^publish:/m)).toBe(false);
-    expect(has(/generateUpdatesFilesForAllChannels/)).toBe(false);
+  test("публикация и автообновление отключены", () => {
+    expect("publish" in cfg).toBe(true);
+    expect(cfg.publish).toBeNull();
+    expect(cfg.afterPack).toBeUndefined();
   });
 
   test("иконки и entitlements на месте", () => {

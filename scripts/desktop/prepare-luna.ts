@@ -1,5 +1,5 @@
 // Кладёт бинарник luna (bun build --compile) для текущей ОС и архитектуры в apps/desktop/resources/luna/.
-// Флаги те же, что в корневом скрипте `build`. Для mac arm64 и x64 собирать на раннерах своей архитектуры.
+// Флаги те же, что в корневом скрипте `build`. Для mac arm64 и x64 собирать на раннерах своей архитектуры (desktop:dist упаковывает только архитектуру хоста).
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 

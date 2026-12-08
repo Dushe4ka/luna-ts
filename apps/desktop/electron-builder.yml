@@ -36,4 +36,5 @@ nsis:
   perMachine: false
   allowToChangeInstallationDirectory: true
   artifactName: Luna-${version}-setup.${ext}
-# publish задаётся только в release-джобе (флаг --publish и GH_TOKEN); автообновления нет
+# публикация и автообновление отключены: релиз-джоб грузит артефакты сам (gh release)
+publish: null

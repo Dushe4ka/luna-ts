@@ -39,7 +39,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: .bun-version
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - run: bun install --frozen-lockfile
+      - run: bun run typecheck
       - run: bun test apps/desktop
       - run: bun run desktop:dist -- --dir
       # e2e (Playwright + Electron) добавляется задачей 12

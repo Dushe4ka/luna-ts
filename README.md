@@ -27,7 +27,7 @@ slash-команды сессии, пользовательские команд
     bun run desktop:dist -- --dir   # только распакованное приложение
 
 Бинарник `luna` собирается под ОС и архитектуру машины, на которой идёт сборка
-(`scripts/desktop/prepare-luna.ts`), поэтому dmg для arm64 и x64 собирают на раннерах своей
+(`scripts/desktop/prepare-luna.ts`), поэтому `desktop:dist` собирает dmg только под архитектуру машины (arm64 или x64); второй dmg собирают на раннере своей
 архитектуры. Релиз — тег `desktop-v*` (`.github/workflows/release.yml`, черновик GitHub Release).
 Автообновления нет.
 
