@@ -13,17 +13,22 @@ import {
   useRef,
   useState,
 } from "react";
+import { accessLabel } from "../lib/access.ts";
 import {
   type AccessLevel,
   type AccessScope,
   accessCommand,
+  allowedWhileBusy,
+  commandName,
   matchCommands,
   mentionAt,
   raisesAccess,
+  SCOPE_LABELS,
+  scopeOf,
   useCommands,
   useTaskState,
 } from "../state/commands.ts";
-import type { TaskStatus } from "../state/projects.ts";
+import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
@@ -38,9 +43,14 @@ export const FILES_DEBOUNCE_MS = 150;
 export const RAISE_LATER = "Повысить доступ можно после ответа.";
 export const WAIT_ANSWER = "Дождитесь окончания ответа.";
 export const WINDOW_ONLY = "Эта команда работает только в терминале.";
+/** Лента ещё загружается: текст остаётся в поле, отправить можно следующим Enter. */
+export const NOT_READY = "Лента ещё загружается — отправьте чуть позже.";
 
-/** Задача работает: ход этого окна или запуск, начатый раньше / другим клиентом. */
-const WORKING: ReadonlySet<string> = new Set(["running", "queued", "waiting"]);
+/** Диалог «Полного доступа»: область заранее и текст отмены (ответ сервера на `/access full`). */
+interface FullAsk {
+  scope: AccessScope;
+  cancelled: string | null;
+}
 
 export interface ComposerProps {
   /** `null` — связь потеряна: поле недоступно. */
@@ -89,7 +99,7 @@ export function Composer({
   debounceMs = FILES_DEBOUNCE_MS,
 }: ComposerProps) {
   const { view, send, cancel } = session;
-  const working = view.busy || (status !== null && WORKING.has(status));
+  const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   // конец хода и смена статуса — повод перечитать модель, доступ и расход
   const { state, reload } = useTaskState(
     client,
@@ -108,7 +118,7 @@ export function Composer({
   const [files, setFiles] = useState<{ from: number; query: string; list: string[] } | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [note, setNote] = useState<Note | null>(null);
-  const [fullOpen, setFullOpen] = useState(false);
+  const [fullAsk, setFullAsk] = useState<FullAsk | null>(null);
   const [confirm, setConfirm] = useState<CommandResultWire["confirm"]>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const nextCaret = useRef<number | null>(null);
@@ -206,8 +216,12 @@ export function Composer({
 
   // ---------- команды и доступ ----------
 
+  /**
+   * Выполнить команду. `access` — смена уровня бейджем или диалогом: вместо ответа сервера
+   * (он по-английски) — русская строка.
+   */
   const run = useCallback(
-    async (line: string) => {
+    async (line: string, access?: { level: AccessLevel; scope: AccessScope }) => {
       if (client === null) return;
       setNote(null);
       let result: CommandResultWire;
@@ -221,14 +235,28 @@ export function Composer({
         });
         return;
       }
-      const lines = [...result.notices.map((n) => n.text), result.text].filter((t) => t !== "");
+      const failed = result.notices.filter((n) => n.level === "error").map((n) => n.text);
+      let lines = [...result.notices.map((n) => n.text), result.text].filter((t) => t !== "");
+      if (access !== undefined) {
+        lines =
+          failed.length > 0
+            ? failed
+            : [`Доступ: ${accessLabel(access.level)} (${SCOPE_LABELS[access.scope]})`];
+      }
       if (result.confirm?.resubmit.startsWith("/access full")) {
-        setFullOpen(true);
+        setFullAsk({
+          scope: scopeOf(result.confirm.resubmit),
+          cancelled: result.confirm.cancelled,
+        });
       } else if (result.confirm !== null) {
         setConfirm(result.confirm);
       }
       if (lines.length > 0 || result.choice !== null) {
-        setNote({ level: "info", lines, choice: result.choice });
+        setNote({
+          level: access !== undefined && failed.length > 0 ? "error" : "info",
+          lines,
+          choice: result.choice,
+        });
       }
       if (result.prompt) {
         await send(result.prompt, {
@@ -248,25 +276,38 @@ export function Composer({
       return;
     }
     if (level === "full") {
-      setFullOpen(true);
+      setFullAsk({ scope: "task", cancelled: null });
       return;
     }
-    void run(accessCommand(level));
+    void run(accessCommand(level), { level, scope: "task" });
   };
 
   const enableFull = (scope: AccessScope) => {
-    setFullOpen(false);
+    setFullAsk(null);
     if (working) {
       setHint(RAISE_LATER);
       return;
     }
-    void run(accessCommand("full", scope));
+    void run(accessCommand("full", scope), { level: "full", scope });
+  };
+
+  const cancelFull = () => {
+    const cancelled = fullAsk?.cancelled ?? null;
+    setFullAsk(null);
+    if (cancelled !== null && cancelled !== "") {
+      setNote({ level: "info", lines: [cancelled], choice: null });
+    }
   };
 
   // ход закончился — подсказка про «после ответа» больше не нужна
   useEffect(() => {
     if (!working) setHint((h) => (h === RAISE_LATER || h === WAIT_ANSWER ? null : h));
   }, [working]);
+
+  // лента готова — подсказка «ещё загружается» больше не нужна
+  useEffect(() => {
+    if (session.live) setHint((h) => (h === NOT_READY ? null : h));
+  }, [session.live]);
 
   // ---------- отправка ----------
 
@@ -276,9 +317,14 @@ export function Composer({
     if (line === "") return;
     setHint(null);
     if (line.startsWith("/")) {
-      const name = line.split(/\s/u, 1)[0] ?? line;
+      const name = commandName(line);
       if (commands.some((c) => c.name === name && c.kind === "ui")) {
         setNote({ level: "info", lines: [WINDOW_ONLY], choice: null });
+        return;
+      }
+      if (working && !allowedWhileBusy(line, commands)) {
+        // как в TUI: меняющие команды — после ответа; строка остаётся в поле
+        setHint(WAIT_ANSWER);
         return;
       }
       edit("", 0);
@@ -288,6 +334,11 @@ export function Composer({
     if (working) {
       // текст остаётся в поле: отправить можно после ответа
       setHint(WAIT_ANSWER);
+      return;
+    }
+    if (!session.live) {
+      // хранилище ленты ещё не готово: текст не теряется, отправит следующий Enter
+      setHint(NOT_READY);
       return;
     }
     edit("", 0);
@@ -472,7 +523,13 @@ export function Composer({
         </div>
       )}
       <StatusLine state={state} />
-      {fullOpen && <FullAccessDialog onConfirm={enableFull} onCancel={() => setFullOpen(false)} />}
+      {fullAsk !== null && (
+        <FullAccessDialog
+          initialScope={fullAsk.scope}
+          onConfirm={enableFull}
+          onCancel={cancelFull}
+        />
+      )}
       {confirm !== null && (
         <ConfirmDialog
           title={confirm.question}

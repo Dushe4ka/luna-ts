@@ -2,15 +2,13 @@
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Feed } from "../components/Feed.tsx";
+import { WORKING_STATUSES } from "../state/projects.ts";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
 import type { SessionCache } from "../state/session-cache.ts";
 import type { TaskSlot } from "./Workshop.tsx";
 
 /** Сколько висит строка «ссылка скопирована», мс. */
 const STATUS_MS = 4_000;
-
-/** Задача работает без нашего потока (запущена раньше или другим клиентом). */
-const WORKING: ReadonlySet<string> = new Set(["running", "queued"]);
 
 export interface ChatProps extends TaskSlot {
   /** Открыть ссылку системным браузером (в офлайне — копируется). */
@@ -85,7 +83,7 @@ export function Chat({
   const writing =
     (last?.kind === "assistant" && !last.done && last.text.trim() !== "") ||
     (last?.kind === "tool" && last.status === "running");
-  const working = view.busy || (status !== null && WORKING.has(status));
+  const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   const thinking = working && !writing && view.approvals.length === 0;
 
   return (

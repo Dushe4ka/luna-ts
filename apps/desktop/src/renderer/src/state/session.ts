@@ -2,7 +2,7 @@
 import type { WireDecision } from "@luna/client";
 import type { SendTurnOptions, SessionStore, SessionView } from "@luna/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { TaskStatus } from "./projects.ts";
+import { type TaskStatus, WORKING_STATUSES } from "./projects.ts";
 import { type SessionCache, sessionKey } from "./session-cache.ts";
 
 /** Решение по карточке подтверждения. */
@@ -27,9 +27,6 @@ export interface UseSessionOptions {
   /** Статус задачи из списка задач (поток `/stream`). */
   status?: TaskStatus | null;
 }
-
-/** Статусы, при которых задача ещё работает на сервере. */
-const ACTIVE: ReadonlySet<string> = new Set(["running", "queued", "waiting"]);
 
 /** Как часто продлевать наблюдение вне хода, пока задача работает, мс. */
 const WATCH_EVERY_MS = 4_000;
@@ -112,7 +109,7 @@ export function useSession(
 
   // задача работает (в том числе запущенная до открытия ленты): наблюдение вне хода
   // продлевается, чтобы её подтверждения дошли до карточек
-  const active = status !== null && ACTIVE.has(status);
+  const active = status !== null && WORKING_STATUSES.has(status);
   const watched = ready && !readOnly ? own : null;
   useEffect(() => {
     if (!active || watched === null) return;

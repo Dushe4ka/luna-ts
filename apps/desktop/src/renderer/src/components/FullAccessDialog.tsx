@@ -17,12 +17,18 @@ const SCOPES: readonly { value: AccessScope; label: string }[] = [
 ];
 
 interface FullAccessDialogProps {
+  /** Область, выбранная заранее (набранное `/access full --project`); по умолчанию — задача. */
+  initialScope?: AccessScope;
   onConfirm: (scope: AccessScope) => void;
   onCancel: () => void;
 }
 
-export function FullAccessDialog({ onConfirm, onCancel }: FullAccessDialogProps) {
-  const [scope, setScope] = useState<AccessScope>("task");
+export function FullAccessDialog({
+  initialScope = "task",
+  onConfirm,
+  onCancel,
+}: FullAccessDialogProps) {
+  const [scope, setScope] = useState<AccessScope>(initialScope);
   const legendId = useId();
   return (
     <ConfirmDialog

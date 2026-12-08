@@ -17,6 +17,21 @@ const SCOPE_FLAG: Readonly<Record<AccessScope, string>> = Object.freeze({
   always: " --always",
 });
 
+/** Названия областей в интерфейсе. */
+export const SCOPE_LABELS: Readonly<Record<AccessScope, string>> = Object.freeze({
+  task: "эта задача",
+  project: "этот проект",
+  always: "всегда",
+});
+
+/** Область из строки `/access …`: `--project`, `--always` или эта задача. */
+export function scopeOf(line: string): AccessScope {
+  const words = line.split(/\s+/u);
+  if (words.includes("--always")) return "always";
+  if (words.includes("--project")) return "project";
+  return "task";
+}
+
 /** Строка команды смены уровня; `full` — уже подтверждённый в диалоге. */
 export function accessCommand(level: AccessLevel, scope: AccessScope = "task"): string {
   if (level !== "full") return `/access ${level}`;
@@ -79,6 +94,23 @@ export function useCommands(client: LunaClient | null, workdir: string): readonl
 
 /** Команды, которые выполняет сам терминальный клиент: в окне их нет. */
 export const isWindowCommand = (command: CommandInfo): boolean => command.kind !== "ui";
+
+/** Имя команды строки: всё до первого пробела. */
+export function commandName(line: string): string {
+  return line.split(/\s/u, 1)[0] ?? line;
+}
+
+/**
+ * Можно ли отправить строку во время хода — правило TUI (`allowedWhileBusy` в
+ * `apps/luna/src/tui/input.tsx`): команды клиента, read-команды и `/access <уровень>`
+ * (понижение сервер принимает посреди хода, повышение отклонит сам).
+ */
+export function allowedWhileBusy(line: string, commands: readonly CommandInfo[]): boolean {
+  const name = commandName(line);
+  if (name === "/help" || name === "/clear" || name === "/exit" || name === "/quit") return true;
+  if (name === "/access" && line.slice(name.length).trim() !== "") return true;
+  return commands.some((c) => c.name === name && c.kind === "read");
+}
 
 /** Подсказки для строки «/…»: только первое слово, без команд терминала. */
 export function matchCommands(text: string, commands: readonly CommandInfo[]): CommandInfo[] {

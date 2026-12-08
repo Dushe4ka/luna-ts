@@ -341,6 +341,17 @@ describe("список задач", () => {
     expect(main.dataset.session).toBe("new-1");
   });
 
+  test("двойной щелчок «Новая задача» создаёт одну сессию", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "done")]);
+    const add = view.getByRole("button", { name: "Новая задача" });
+    await act(async () => {
+      fireEvent.click(add);
+      fireEvent.click(add);
+    });
+    await settle();
+    expect(calls.createSession).toEqual([SHOP]);
+  });
+
   test("вторая задача при идущей — предупреждение; отмена не создаёт", async () => {
     const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
     await act(async () => {

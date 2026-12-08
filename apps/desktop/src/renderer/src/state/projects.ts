@@ -6,8 +6,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 /** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
 export const PERSONAL_KEY = "personal";
 
-/** Статусы, при которых задача ещё работает с файлами проекта. */
-const BUSY: ReadonlySet<string> = new Set(["running", "queued", "waiting"]);
+/**
+ * Статусы, при которых задача ещё работает (ход идёт, ждёт модель или решение): с ними
+ * сверяются список задач, лента и поле ввода.
+ */
+export const WORKING_STATUSES: ReadonlySet<string> = new Set(["running", "queued", "waiting"]);
+const BUSY = WORKING_STATUSES;
 
 export type TaskStatus = SessionStatusRow["status"];
 
@@ -234,8 +238,12 @@ export function useProjects(
     [tasks],
   );
 
+  // создание уже идёт: второй щелчок до ответа сервера не создаёт вторую сессию
+  const creating = useRef(false);
   const newTask = useCallback(async () => {
     if (client === null || selectedItem === null || !selectedItem.exists) return;
+    if (creating.current) return;
+    creating.current = true;
     setActionError(null);
     try {
       if (selectedItem.kind === "personal") {
@@ -249,6 +257,8 @@ export function useProjects(
       }
     } catch (err) {
       setActionError(errorText(err));
+    } finally {
+      creating.current = false;
     }
   }, [client, selectedItem]);
 

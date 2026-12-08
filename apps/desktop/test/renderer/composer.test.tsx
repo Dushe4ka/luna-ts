@@ -6,9 +6,15 @@ import type { CommandInfo, CommandResultWire, LunaClient } from "@luna/client";
 import type { SendTurnOptions, SessionView } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { useState } from "react";
-import { Composer, RAISE_LATER } from "../../src/renderer/src/components/Composer.tsx";
+import {
+  Composer,
+  NOT_READY,
+  RAISE_LATER,
+  WAIT_ANSWER,
+} from "../../src/renderer/src/components/Composer.tsx";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
 import { FULL_ACCESS_TEXT } from "../../src/renderer/src/components/FullAccessDialog.tsx";
+import { allowedWhileBusy } from "../../src/renderer/src/state/commands.ts";
 import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
 import { withDom } from "./setup.ts";
@@ -49,7 +55,7 @@ const result = (patch: Partial<CommandResultWire> = {}): CommandResultWire => ({
 interface FakeOptions {
   state?: Record<string, unknown>;
   files?: string[];
-  commandResult?: CommandResultWire;
+  commandResult?: CommandResultWire | ((line: string) => CommandResultWire);
 }
 
 function fake(opts: FakeOptions = {}) {
@@ -83,7 +89,8 @@ function fake(opts: FakeOptions = {}) {
       calls.run.push(line);
       const level = /^\/access (\w+)/.exec(line)?.[1];
       if (level !== undefined) state = { ...state, access: level };
-      return opts.commandResult ?? result();
+      const r = opts.commandResult;
+      return typeof r === "function" ? r(line) : (r ?? result());
     },
     cancel: async () => {
       calls.serverCancel += 1;
@@ -108,6 +115,8 @@ interface MountOptions extends FakeOptions {
   /** Тот же клиент, что у прошлого монтирования. */
   reuse?: ReturnType<typeof fake>;
   busy?: boolean;
+  /** Хранилище ленты ещё не готово (история не загружена). */
+  notLive?: boolean;
   status?: TaskStatus | null;
   readOnly?: boolean;
   noClient?: boolean;
@@ -117,7 +126,7 @@ async function mount(opts: MountOptions = {}) {
   const f = opts.reuse ?? fake(opts);
   const session: SessionApi = {
     view: { ...VIEW, busy: opts.busy ?? false },
-    live: true,
+    live: !opts.notLive,
     send: async (text, o) => {
       f.calls.send.push([text, o]);
     },
@@ -453,5 +462,89 @@ describe("диалоги друг над другом", () => {
     });
     expect(log).toEqual(["верхний", "нижний"]);
     expect(view.queryByRole("alertdialog")).toBeNull();
+  });
+});
+
+const ENGLISH_ACCESS = result({
+  notices: [{ level: "info", text: "access: edits (this session)" }],
+  effects: { access: "edits" },
+});
+
+describe("доработки ревью", () => {
+  test("набранное /access full --project открывает диалог с областью «этот проект»; отмена — текст сервера", async () => {
+    const m = await mount({
+      commandResult: (line) =>
+        line.includes("--confirmed")
+          ? result()
+          : result({
+              confirm: {
+                question: "full?",
+                resubmit: "/access full --project --confirmed",
+                cancelled: "access unchanged: ask",
+              },
+            }),
+    });
+    await m.type("/access full --project");
+    await m.key("Enter");
+    const dialog = m.ui.getByRole("alertdialog");
+    expect(
+      (within(dialog).getByRole("radio", { name: "этот проект" }) as HTMLInputElement).checked,
+    ).toBe(true);
+    await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
+    expect(m.ui.getByText("access unchanged: ask")).toBeTruthy();
+    expect(m.calls.run).toEqual(["/access full --project"]);
+    await m.type("/access full --always");
+    await m.key("Enter");
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.calls.run.at(-1)).toBe("/access full --project --confirmed");
+  });
+
+  test("хранилище не готово — текст остаётся в поле, подсказка; следующий Enter после готовности отправляет", async () => {
+    const m = await mount({ notLive: true });
+    await m.type("привет");
+    await m.key("Enter");
+    expect(m.calls.send).toEqual([]);
+    expect(m.input().value).toBe("привет");
+    expect(m.ui.getByText(NOT_READY)).toBeTruthy();
+  });
+
+  test("во время хода mutate-команды не уходят, read и /access <уровень> — уходят", async () => {
+    const m = await mount({ busy: true, state: { access: "auto" } });
+    await m.type("/undo");
+    await m.key("Enter");
+    expect(m.calls.run).toEqual([]);
+    expect(m.input().value).toBe("/undo");
+    expect(m.ui.getByText(WAIT_ANSWER)).toBeTruthy();
+    await m.type("/usage");
+    await m.key("Enter");
+    await m.type("/access ask");
+    await m.key("Enter");
+    expect(m.calls.run).toEqual(["/usage", "/access ask"]);
+  });
+
+  test("allowedWhileBusy — правило TUI: read, /access с уровнем, команды клиента", () => {
+    const cases: [string, boolean][] = [
+      ["/usage", true],
+      ["/undo", false],
+      ["/access ask", true],
+      ["/access edits --project", true],
+      ["/access", false],
+      ["/help", true],
+      ["/clear", true],
+      ["/unknown", false],
+    ];
+    for (const [line, allowed] of cases)
+      expect([line, allowedWhileBusy(line, COMMANDS)]).toEqual([line, allowed]);
+  });
+
+  test("смена уровня бейджем — русская строка вместо ответа сервера", async () => {
+    const m = await mount({ commandResult: ENGLISH_ACCESS });
+    await m.pick("Правки без спроса");
+    expect(m.ui.queryByText("access: edits (this session)")).toBeNull();
+    expect(m.ui.getByText("Доступ: Правки без спроса (эта задача)")).toBeTruthy();
+    await m.pick("Полный доступ");
+    await m.click(m.ui.getByRole("radio", { name: "всегда" }));
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.ui.getByText("Доступ: Полный доступ (всегда)")).toBeTruthy();
   });
 });
