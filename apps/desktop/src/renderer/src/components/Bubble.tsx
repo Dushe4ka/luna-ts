@@ -24,7 +24,7 @@ export function ErrorBubble({ text, children }: { text: string; children?: React
         </p>
         {short !== null && (
           <details className="msg__details">
-            <summary>Подробнее</summary>
+            <summary className="disclosure">Подробнее</summary>
             <p className="msg__details-text">{text}</p>
           </details>
         )}

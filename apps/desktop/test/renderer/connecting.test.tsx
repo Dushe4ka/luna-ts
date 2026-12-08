@@ -40,6 +40,7 @@ function fakeBridge(initial: ServerState) {
     openPath: async () => {},
     openExternal: async () => "opened",
     listFiles: async () => [],
+    fileExists: async () => null,
     pathForFile: () => "",
     platform: "darwin",
   };

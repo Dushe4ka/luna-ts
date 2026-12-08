@@ -10,10 +10,13 @@ export const FULL_ACCESS_TEXT =
   "Luna сможет менять любые файлы на компьютере и выполнять любые команды без вопросов. " +
   "Откат работает только для файлов внутри проекта.";
 
-const SCOPES: readonly { value: AccessScope; label: string }[] = [
-  { value: "task", label: "эта задача" },
-  { value: "project", label: "этот проект" },
-  { value: "always", label: "всегда" },
+/** Запреты действуют и при полном доступе. */
+export const DENIES_STILL_APPLY = "Запреты из настроек продолжают действовать.";
+
+const SCOPES: readonly { value: AccessScope; label: string; hint?: string }[] = [
+  { value: "task", label: "Эта задача" },
+  { value: "project", label: "Этот проект" },
+  { value: "always", label: "Всегда", hint: "на все проекты, пока не выключите" },
 ];
 
 interface FullAccessDialogProps {
@@ -36,7 +39,12 @@ export function FullAccessDialog({
   return (
     <ConfirmDialog
       title="Включить полный доступ?"
-      message={FULL_ACCESS_TEXT}
+      message={
+        <>
+          <p>{FULL_ACCESS_TEXT}</p>
+          <p>{DENIES_STILL_APPLY}</p>
+        </>
+      }
       confirmLabel="Включить"
       tone="danger"
       onConfirm={() => onConfirm(scope)}
@@ -48,16 +56,26 @@ export function FullAccessDialog({
             Для чего включить
           </span>
           {SCOPES.map((item) => (
-            <label key={item.value} className="scope__option">
-              <input
-                type="radio"
-                name={`scope-${legendId}`}
-                value={item.value}
-                checked={scope === item.value}
-                onChange={() => setScope(item.value)}
-              />
-              {item.label}
-            </label>
+            <div key={item.value} className="scope__item">
+              <label className="scope__option">
+                <input
+                  type="radio"
+                  name={`scope-${legendId}`}
+                  value={item.value}
+                  checked={scope === item.value}
+                  aria-describedby={
+                    item.hint === undefined ? undefined : `${legendId}-${item.value}`
+                  }
+                  onChange={() => setScope(item.value)}
+                />
+                {item.label}
+              </label>
+              {item.hint !== undefined && (
+                <span id={`${legendId}-${item.value}`} className="scope__hint">
+                  {item.hint}
+                </span>
+              )}
+            </div>
           ))}
         </div>
       )}

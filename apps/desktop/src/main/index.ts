@@ -25,6 +25,7 @@ import {
 import { IPC, type ServerState } from "../shared/bridge.ts";
 import {
   type ExternalDeps,
+  fileExists,
   listFiles,
   openExternal,
   registerIpc,
@@ -485,6 +486,7 @@ async function onReady(): Promise<void> {
       },
       openExternal: (url) => openExternal(url, externalDeps),
       listFiles,
+      fileExists,
     },
     trustedEvent,
   );

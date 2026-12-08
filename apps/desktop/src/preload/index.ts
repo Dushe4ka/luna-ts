@@ -27,6 +27,7 @@ const bridge: LunaBridge = {
   openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
   openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
   listFiles: (workdir, prefix) => ipcRenderer.invoke(IPC.listFiles, workdir, prefix),
+  fileExists: (workdir, path) => ipcRenderer.invoke(IPC.fileExists, workdir, path),
   pathForFile(file) {
     // не `File` (или подделка из JS) — исключение; для окна это «не с диска»
     try {

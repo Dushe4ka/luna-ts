@@ -4,6 +4,7 @@ import type { LunaClient, WireDecision } from "@luna/client";
 import type { TurnEvent } from "@luna/protocol";
 import type { Item, Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
+import { ruleInWords } from "../../src/renderer/src/components/ApprovalCard.tsx";
 import { DiffView, diffLines } from "../../src/renderer/src/components/DiffView.tsx";
 import { Markdown } from "../../src/renderer/src/components/Markdown.tsx";
 import {
@@ -153,6 +154,8 @@ interface MountOptions extends FakeOptions {
   /** Свои серверы модели и «Проверить подключение» (как в App). */
   customProviders?: ReadonlySet<string>;
   onCheckConnection?: () => void;
+  /** Мост «есть ли файл» (как в App). */
+  fileExists?: (workdir: string, path: string) => Promise<boolean | null>;
 }
 
 interface HarnessProps {
@@ -165,6 +168,7 @@ interface HarnessProps {
   onCache?: (c: SessionCache | null) => void;
   customProviders?: ReadonlySet<string> | undefined;
   onCheckConnection?: (() => void) | undefined;
+  fileExists?: ((workdir: string, path: string) => Promise<boolean | null>) | undefined;
 }
 
 /** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
@@ -178,6 +182,7 @@ function Harness({
   onCache,
   customProviders,
   onCheckConnection,
+  fileExists,
 }: HarnessProps) {
   const cache = useSessionCache(client, microScheduler);
   onCache?.(cache);
@@ -197,6 +202,7 @@ function Harness({
       }}
       {...(customProviders !== undefined ? { customProviders } : {})}
       {...(onCheckConnection !== undefined ? { onCheckConnection } : {})}
+      {...(fileExists !== undefined ? { fileExists } : {})}
     />
   );
 }
@@ -230,6 +236,7 @@ async function mount(opts: MountOptions = {}) {
       }}
       customProviders={opts.customProviders}
       onCheckConnection={opts.onCheckConnection}
+      fileExists={opts.fileExists}
     />
   );
   let view: ReturnType<typeof render> | undefined;
@@ -715,6 +722,63 @@ describe("подтверждение: решения", () => {
     expect(view.getByText("Будет сохранено: edit_file(src/**), write_file(src/**)")).toBeTruthy();
     const single = await asked(EDIT_REQUEST);
     expect(single.view.getByText("Будет сохранено: edit_file(src/**)")).toBeTruthy();
+  });
+
+  test("правило «Всегда для папки» — словами, само правило — под «Правило»", async () => {
+    const { view } = await asked({
+      ...EDIT_REQUEST,
+      name: "write_file",
+      args: { file_path: "notes.md", content: "x" },
+      suggested_rule: "write_file:notes.md",
+    });
+    const always = view.getByRole("button", { name: "Всегда для папки" });
+    const words = document.getElementById(always.getAttribute("aria-describedby") ?? "");
+    expect(words?.textContent).toBe(
+      "«Всегда для папки»: Разрешать запись notes.md в этой папке без вопроса.",
+    );
+    const raw = view.getByText("Будет сохранено: write_file:notes.md");
+    expect(raw.closest("details")).toBeTruthy();
+    expect(ruleInWords("execute:npm *")).toBe(
+      "Разрешать команду «npm» с любыми аргументами в этой папке без вопроса",
+    );
+    expect(ruleInWords("edit_file(src/**)")).toBe(
+      "Разрешать правки src/** в этой папке без вопроса",
+    );
+  });
+
+  test("запись: новый файл — «создать», существующий — «перезаписать» и плашка", async () => {
+    const asks: [string, string][] = [];
+    const write = {
+      call_id: "c-write",
+      name: "write_file",
+      args: { file_path: "notes.md", content: "# Заметки\n- пункт" },
+      // описание повторяет путь — не показывается
+      description: "notes.md",
+      suggested_rule: "write_file:notes.md",
+    };
+    const fresh = await asked(write, {
+      fileExists: async (workdir, path) => {
+        asks.push([workdir, path]);
+        return false;
+      },
+    });
+    expect(asks).toEqual([[WORKDIR, "notes.md"]]);
+    const card = fresh.view.getByRole("group", { name: "Luna хочет создать файл notes.md" });
+    expect(within(card).getByText("+2")).toBeTruthy();
+    expect(within(card).queryByText("Файл существует и будет заменён целиком")).toBeNull();
+    expect(card.querySelector(".approval__desc")).toBeNull();
+    fresh.view.unmount();
+
+    const old = await asked(write, { fileExists: async () => true });
+    const over = old.view.getByRole("group", { name: "Luna хочет перезаписать файл notes.md" });
+    expect(within(over).getByText("Файл существует и будет заменён целиком")).toBeTruthy();
+    expect(within(over).queryByText("−0")).toBeNull();
+    old.view.unmount();
+
+    const unknown = await asked(write, { fileExists: async () => null });
+    expect(
+      unknown.view.getByRole("group", { name: "Luna хочет записать файл notes.md" }),
+    ).toBeTruthy();
   });
 
   test("решение не доставлено — карточка остаётся, кнопки снова доступны", async () => {

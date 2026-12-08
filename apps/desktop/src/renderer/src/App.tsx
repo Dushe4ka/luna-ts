@@ -64,6 +64,10 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
     (workdir: string, prefix: string) => bridge.listFiles(workdir, prefix),
     [bridge],
   );
+  const fileExists = useCallback(
+    (workdir: string, path: string) => bridge.fileExists(workdir, path),
+    [bridge],
+  );
   const renderTask = useCallback(
     (slot: TaskSlot) => (
       <Chat
@@ -74,9 +78,10 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
         composer={(session) => <Composer {...slot} session={session} listFiles={listFiles} />}
         customProviders={customProviders}
         onCheckConnection={openSettings}
+        fileExists={fileExists}
       />
     ),
-    [sessions, openExternal, listFiles, customProviders, openSettings],
+    [sessions, openExternal, listFiles, fileExists, customProviders, openSettings],
   );
   const { mode, setMode } = theme;
   const renderSettings = useCallback(

@@ -17,7 +17,7 @@ export interface ConfirmDialogProps {
   message?: ReactNode;
   confirmLabel: string;
   cancelLabel?: string;
-  /** `danger` — опасное действие: кнопка подтверждения цвета ошибки. */
+  /** `danger` — опасное действие: кнопка подтверждения залита цветом ошибки. */
   tone?: "default" | "danger";
   onConfirm: () => void;
   onCancel: () => void;
@@ -108,7 +108,7 @@ export function ConfirmDialog({
           </button>
           <button
             type="button"
-            className={tone === "danger" ? "btn btn--danger" : "btn btn--primary"}
+            className={tone === "danger" ? "btn btn--danger-solid" : "btn btn--primary"}
             onClick={onConfirm}
           >
             {confirmLabel}

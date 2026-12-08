@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { IGNORED_DIRS as CORE_IGNORED_DIRS, isWithin as coreIsWithin } from "@luna/core";
 import { IGNORED_DIRS } from "../src/main/ignored.ts";
 import {
+  fileExists,
   type IpcMainLike,
   LIST_LIMIT,
   listFiles,
@@ -111,6 +112,35 @@ describe("listFiles", () => {
   });
 });
 
+describe("fileExists", () => {
+  test("файл внутри папки: есть / нет; относительный и абсолютный путь", async () => {
+    touch("notes.md");
+    touch("src/a.ts");
+    expect(await fileExists(root, "notes.md")).toBe(true);
+    expect(await fileExists(root, "src/a.ts")).toBe(true);
+    expect(await fileExists(root, join(root, "src", "a.ts"))).toBe(true);
+    expect(await fileExists(root, "new.md")).toBe(false);
+    expect(await fileExists(root, "нет/new.md")).toBe(false);
+  });
+
+  test("про пути снаружи — ничего: `..`, абсолютный, симлинк наружу", async () => {
+    symlinkSync(join(outside, "secret.txt"), join(root, "link.txt"));
+    expect(await fileExists(root, "../outside/secret.txt")).toBeNull();
+    expect(await fileExists(root, join(outside, "secret.txt"))).toBeNull();
+    expect(await fileExists(root, join(outside, "нет.txt"))).toBeNull();
+    expect(await fileExists(root, "link.txt")).toBeNull();
+  });
+
+  test("каталог, сама папка, пустой путь, относительная папка — не «файл есть»", async () => {
+    touch("src/a.ts");
+    expect(await fileExists(root, "src")).toBe(false);
+    expect(await fileExists(root, ".")).toBeNull();
+    expect(await fileExists(root, "")).toBeNull();
+    expect(await fileExists("relative/dir", "a")).toBeNull();
+    expect(await fileExists(join(tmp, "нет"), "a")).toBeNull();
+  });
+});
+
 describe("openExternal", () => {
   const deps = (offline: boolean) => {
     const calls = { opened: [] as string[], copied: [] as string[] };
@@ -198,6 +228,7 @@ describe("registerIpc", () => {
       openPath: async () => {},
       openExternal: async () => "opened",
       listFiles: async () => ["a"],
+      fileExists: async () => true,
       ...overrides,
     };
     // запоминаем, какие методы моста реально вызывались
@@ -243,6 +274,8 @@ describe("registerIpc", () => {
     expect(seen).toEqual([]);
     expect(await call(IPC.listFiles, "/w", "p")).toEqual([]);
     expect(seen).toEqual([["/w", "p"]]);
+    await expect(Promise.resolve().then(() => call(IPC.fileExists, "/w", 5))).rejects.toThrow();
+    expect(await call(IPC.fileExists, "/w", "a.md")).toBe(true);
   });
 
   test("server() без готового сервера — ошибка", async () => {

@@ -93,9 +93,12 @@ const MARK: Readonly<Record<Row["kind"], string>> = { add: "+", del: "−", ctx:
 export const DiffView = memo(function DiffView({
   path,
   lines,
+  caption,
 }: {
   path: string;
   lines: readonly DiffLine[];
+  /** Подпись вместо счётчиков «+N −M» (например, у перезаписи без старого текста). */
+  caption?: string;
 }): ReactNode {
   const added = lines.filter((l) => l.kind === "add").length;
   const removed = lines.filter((l) => l.kind === "del").length;
@@ -105,10 +108,14 @@ export const DiffView = memo(function DiffView({
     <figure className="diff">
       <figcaption className="diff__head">
         <span className="diff__path">{path}</span>
-        <span className="diff__counts">
-          <span className="diff__plus">{`+${added}`}</span>
-          <span className="diff__minus">{`−${removed}`}</span>
-        </span>
+        {caption !== undefined ? (
+          <span className="diff__caption">{caption}</span>
+        ) : (
+          <span className="diff__counts">
+            <span className="diff__plus">{`+${added}`}</span>
+            <span className="diff__minus">{`−${removed}`}</span>
+          </span>
+        )}
       </figcaption>
       {/* прокрутка по горизонтали — у блока; tabIndex — чтобы её достать с клавиатуры */}
       {/* biome-ignore lint/a11y/noNoninteractiveTabindex: прокручиваемая область */}

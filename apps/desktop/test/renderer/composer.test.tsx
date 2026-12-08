@@ -13,7 +13,10 @@ import {
   WAIT_ANSWER,
 } from "../../src/renderer/src/components/Composer.tsx";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
-import { FULL_ACCESS_TEXT } from "../../src/renderer/src/components/FullAccessDialog.tsx";
+import {
+  DENIES_STILL_APPLY,
+  FULL_ACCESS_TEXT,
+} from "../../src/renderer/src/components/FullAccessDialog.tsx";
 import { allowedWhileBusy } from "../../src/renderer/src/state/commands.ts";
 import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
@@ -344,11 +347,18 @@ describe("доступ и модель", () => {
     expect(document.activeElement?.textContent).toBe("Отмена");
     const scopes = within(dialog).getAllByRole("radio") as HTMLInputElement[];
     expect(scopes.map((r) => r.parentElement?.textContent)).toEqual([
-      "эта задача",
-      "этот проект",
-      "всегда",
+      "Эта задача",
+      "Этот проект",
+      "Всегда",
     ]);
     expect(scopes[0]?.checked).toBe(true);
+    // «всегда» поясняется словами; запреты действуют и при полном доступе
+    const always = scopes[2] as HTMLInputElement;
+    const hintId = always.getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(hintId)?.textContent).toBe("на все проекты, пока не выключите");
+    expect(dialog.textContent).toContain(DENIES_STILL_APPLY);
+    const enable = within(dialog).getByRole("button", { name: "Включить" });
+    expect(enable.classList.contains("btn--danger-solid")).toBe(true);
     await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
     expect(m.ui.queryByRole("alertdialog")).toBeNull();
     expect(m.calls.run).toEqual([]);
@@ -358,7 +368,7 @@ describe("доступ и модель", () => {
     const m = await mount();
     await m.pick("Полный доступ");
     const dialog = m.ui.getByRole("alertdialog");
-    await m.click(within(dialog).getByRole("radio", { name: "этот проект" }));
+    await m.click(within(dialog).getByRole("radio", { name: "Этот проект" }));
     await m.click(within(dialog).getByRole("button", { name: "Включить" }));
     expect(m.calls.run).toEqual(["/access full --project --confirmed"]);
   });
@@ -369,7 +379,7 @@ describe("доступ и модель", () => {
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
     await m.pick("Спрашивать");
     await m.pick("Полный доступ");
-    await m.click(m.ui.getByRole("radio", { name: "всегда" }));
+    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
     expect(m.calls.run).toEqual([
       "/access full --confirmed",
@@ -488,7 +498,7 @@ describe("доработки ревью", () => {
     await m.key("Enter");
     const dialog = m.ui.getByRole("alertdialog");
     expect(
-      (within(dialog).getByRole("radio", { name: "этот проект" }) as HTMLInputElement).checked,
+      (within(dialog).getByRole("radio", { name: "Этот проект" }) as HTMLInputElement).checked,
     ).toBe(true);
     await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
     expect(m.ui.getByText("access unchanged: ask")).toBeTruthy();
@@ -543,7 +553,7 @@ describe("доработки ревью", () => {
     expect(m.ui.queryByText("access: edits (this session)")).toBeNull();
     expect(m.ui.getByText("Доступ: Правки без спроса (эта задача)")).toBeTruthy();
     await m.pick("Полный доступ");
-    await m.click(m.ui.getByRole("radio", { name: "всегда" }));
+    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
     expect(m.ui.getByText("Доступ: Полный доступ (всегда)")).toBeTruthy();
   });

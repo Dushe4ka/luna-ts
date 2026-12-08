@@ -69,6 +69,8 @@ export interface FeedProps {
   status?: string | null;
   /** Подсказка под ошибкой хода. */
   errorHint?: ErrorHint | undefined;
+  /** Есть ли файл в папке задачи (карточка записи: «создать» или «перезаписать»). */
+  fileExists?: ((path: string) => Promise<boolean | null>) | undefined;
 }
 
 export function Feed({
@@ -84,6 +86,7 @@ export function Feed({
   onLink,
   status = null,
   errorHint,
+  fileExists,
 }: FeedProps): ReactNode {
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -132,6 +135,7 @@ export function Feed({
               disabled={offline || locked || pending.has(request.call_id)}
               autoFocus={index === 0}
               hint={offline ? "Нет связи с Luna — решить можно после переподключения." : null}
+              fileExists={fileExists}
               onDecide={onDecide}
             />
           </div>

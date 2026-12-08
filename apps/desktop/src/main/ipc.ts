@@ -2,7 +2,7 @@
 // `ipcMain`, `shell`, `dialog`, `clipboard` подставляет index.ts.
 import type { Dirent } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { IPC, type ServerConnection, type ServerState } from "../shared/bridge.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
@@ -81,6 +81,41 @@ export async function listFiles(workdir: string, prefix: string): Promise<string
   return out;
 }
 
+/** Длиннее путь из карточки подтверждения не бывает: прочее — мусор. */
+const MAX_PATH_LENGTH = 4096;
+
+/**
+ * Есть ли уже файл `path` (относительный — от `workdir`) — для карточки подтверждения
+ * записи: «создать» или «перезаписать». Отвечает только про файлы внутри `workdir` (и
+ * лексически, и по realpath): про пути снаружи — `null`, окно не узнаёт ничего о диске вне
+ * проекта. Ошибка чтения — тоже `null` («неизвестно»).
+ */
+export async function fileExists(workdir: string, path: string): Promise<boolean | null> {
+  if (!isAbsolute(workdir) || path === "" || path.length > MAX_PATH_LENGTH) return null;
+  let root: string;
+  try {
+    root = await realpath(workdir);
+  } catch {
+    return null;
+  }
+  // лексически — от исходной папки и от её realpath: `..` наружу отсекается сразу
+  const target = resolve(workdir, path);
+  if (!isWithin(target, workdir) && !isWithin(target, root)) return null;
+  let real: string;
+  try {
+    real = await realpath(target);
+  } catch (err) {
+    // файла нет — запись его создаст; иное (нет прав и т. п.) — неизвестно
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? false : null;
+  }
+  if (real === root || !isWithin(real, root)) return null;
+  try {
+    return (await stat(real)).isFile();
+  } catch {
+    return null;
+  }
+}
+
 export interface ExternalDeps {
   /** Включён ли офлайн-режим (сервер, `GET /settings`). */
   offline(): Promise<boolean>;
@@ -146,6 +181,7 @@ export interface MainBridge {
   openPath(path: string): Promise<void>;
   openExternal(url: string): Promise<"opened" | "copied">;
   listFiles(workdir: string, prefix: string): Promise<string[]>;
+  fileExists(workdir: string, path: string): Promise<boolean | null>;
 }
 
 /** Строковый аргумент из renderer: всё прочее — ошибка, обработчик не вызывается. */
@@ -181,6 +217,9 @@ export function registerIpc<E>(
   handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));
   handle(IPC.listFiles, (workdir, prefix) =>
     bridge.listFiles(str(workdir, "workdir"), str(prefix, "prefix")),
+  );
+  handle(IPC.fileExists, (workdir, path) =>
+    bridge.fileExists(str(workdir, "workdir"), str(path, "path")),
   );
 }
 

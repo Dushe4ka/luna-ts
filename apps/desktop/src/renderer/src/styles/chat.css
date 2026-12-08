@@ -148,13 +148,15 @@
   font-size: var(--fs-12);
 }
 
-.msg__details > summary {
+/* Раскрывашка «Подробнее» / «Правило». */
+.disclosure {
   width: fit-content;
   color: var(--text-2);
   cursor: pointer;
+  transition: color var(--dur) var(--ease);
 }
 
-.msg__details > summary:hover {
+.disclosure:hover {
   color: var(--text);
 }
 
@@ -406,7 +408,10 @@
 
 /* ---------- Подтверждение ---------- */
 
-/* fieldset: сброс отступов и минимальной ширины по содержимому. */
+/*
+ * Карточка решения — своя плотная подложка с акцентным контуром и значком: в ленте её видно
+ * сразу, она не сливается с репликами. fieldset: сброс отступов и минимальной ширины.
+ */
 .approval {
   display: grid;
   gap: var(--space-3);
@@ -414,18 +419,39 @@
   min-inline-size: 0;
   margin: 0;
   padding: var(--space-4);
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--accent) 60%, var(--border));
   border-radius: var(--radius-l);
-  background: var(--bubble-luna);
-  box-shadow: var(--shadow-1);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-strong));
+  box-shadow: var(--shadow-2);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
 }
 
+.approval__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.approval__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
 .approval__title {
   margin: 0;
+  min-width: 0;
   color: var(--text);
+  font-size: var(--fs-16);
   font-weight: 600;
+  line-height: 1.35;
   overflow-wrap: anywhere;
 }
 
@@ -435,6 +461,25 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+/* Перезапись: файл заменится целиком — заметно, но не цветом ошибки. */
+.approval__warn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.approval__warn > svg {
+  flex: none;
+  color: var(--warning);
 }
 
 .approval__code {
@@ -454,21 +499,61 @@
 .approval__actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: var(--space-2);
 }
 
+/* «Всегда для папки» — тихое действие-ссылка слева от кнопок. */
+.approval__always {
+  min-height: var(--control-h);
+  margin-right: auto;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--accent);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: text-decoration-color var(--dur) var(--ease);
+}
+
+.approval__always:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.approval__always:hover:not(:disabled) {
+  text-decoration-color: var(--accent);
+}
+
 .approval__hint {
   margin: 0;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--fs-12);
   overflow-wrap: anywhere;
 }
 
-/* Правила «Всегда для папки» — справа, под своей кнопкой. */
 .approval__rules {
+  display: grid;
+  gap: var(--space-1);
+}
+
+/* Правило как его хранит Luna — по запросу, мелко. */
+.approval__raw {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.approval__raw-text {
+  margin: var(--space-1) 0 0;
   font-family: var(--font-mono);
-  text-align: right;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 /* ---------- Diff ---------- */
@@ -496,6 +581,11 @@
   min-width: 0;
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
+}
+
+.diff__caption {
+  flex: none;
+  color: var(--text-3);
 }
 
 .diff__counts {
@@ -986,10 +1076,22 @@ button.badge:hover:not(:disabled) {
   font-size: var(--fs-13);
 }
 
+.scope__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-2);
+}
+
 .scope__option {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-height: 32px;
   cursor: pointer;
+}
+
+.scope__hint {
+  color: var(--text-2);
+  font-size: var(--fs-12);
 }

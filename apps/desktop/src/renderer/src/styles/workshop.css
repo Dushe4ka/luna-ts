@@ -63,6 +63,18 @@
   color: var(--danger);
 }
 
+/* Подтверждение опасного действия в диалоге: залитая, цвета ошибки. */
+.btn--danger-solid {
+  border-color: transparent;
+  background: var(--danger);
+  color: var(--accent-ink);
+}
+
+.btn--danger-solid:hover {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--danger) 88%, var(--text));
+}
+
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -621,6 +633,11 @@
   animation: dialog-fade var(--dur) var(--ease);
 }
 
+/* Светлая тема: светлая вуаль почти не отделяет диалог — затемняем цветом текста. */
+[data-theme="light"] .dialog-backdrop {
+  background: color-mix(in srgb, var(--text) 38%, transparent);
+}
+
 .dialog {
   display: grid;
   gap: var(--space-3);
@@ -643,8 +660,14 @@
 }
 
 .dialog__message {
+  display: grid;
+  gap: var(--space-2);
   margin: 0;
   color: var(--text-2);
+}
+
+.dialog__message > p {
+  margin: 0;
 }
 
 .dialog__actions {

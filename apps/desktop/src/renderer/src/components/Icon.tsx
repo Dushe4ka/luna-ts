@@ -21,7 +21,10 @@ export type IconName =
   | "sun"
   | "check"
   | "alert"
-  | "back";
+  | "back"
+  | "shield"
+  | "personal"
+  | "info";
 
 /** Контуры иконок в сетке 24×24. Цвет — от текста (currentColor). */
 const PATHS: Record<IconName, ReactElement> = {
@@ -95,6 +98,24 @@ const PATHS: Record<IconName, ReactElement> = {
     <>
       <circle cx="12" cy="12" r="8.5" />
       <path d="M12 7.75v5M12 16.25v.01" />
+    </>
+  ),
+  // запрос решения: щит с отметкой
+  shield: (
+    <>
+      <path d="M12 3.5 19 6.5v5c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9v-5l7-3z" />
+      <path d="m9 12 2.2 2.2L15.5 10" />
+    </>
+  ),
+  // «Личное»: звезда-искра
+  personal: (
+    <path d="M12 3.5c.5 4.4 4.1 8 8.5 8.5-4.4.5-8 4.1-8.5 8.5-.5-4.4-4.1-8-8.5-8.5 4.4-.5 8-4.1 8.5-8.5z" />
+  ),
+  // сведения о задаче
+  info: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11v5.25M12 7.75v.01" />
     </>
   ),
 };

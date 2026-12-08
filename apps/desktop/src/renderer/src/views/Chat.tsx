@@ -22,6 +22,8 @@ export interface ChatProps extends TaskSlot {
   customProviders?: ReadonlySet<string>;
   /** «Проверить подключение»: открыть Настройки → Модель и сервер. */
   onCheckConnection?: () => void;
+  /** Есть ли файл в папке (мост): карточка записи — «создать» или «перезаписать». */
+  fileExists?: (workdir: string, path: string) => Promise<boolean | null>;
 }
 
 /** Подсказка под ошибкой недоступного своего сервера модели (спека «Ошибки»). */
@@ -39,6 +41,7 @@ export function Chat({
   composer,
   customProviders,
   onCheckConnection,
+  fileExists,
 }: ChatProps) {
   const session = useSession(cache, sessionId, workdir, { readOnly, status });
   const { view, decide } = session;
@@ -136,6 +139,11 @@ export function Chat({
     [customProviders, onCheckConnection, canRetry, retry],
   );
 
+  const checkFile = useCallback(
+    (path: string) => fileExists?.(workdir, path) ?? Promise.resolve(null),
+    [fileExists, workdir],
+  );
+
   return (
     <section className="chat" aria-label="Задача">
       <Feed
@@ -151,6 +159,7 @@ export function Chat({
         onLink={onLink}
         status={note}
         errorHint={errorHint}
+        fileExists={checkFile}
       />
       <div className="chat__bottom">{composer?.(session)}</div>
     </section>

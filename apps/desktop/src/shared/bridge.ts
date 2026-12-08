@@ -26,6 +26,11 @@ export interface LunaBridge {
   /** Файлы для `@`: относительные пути (через `/`) внутри `workdir`, не больше 50. */
   listFiles(workdir: string, prefix: string): Promise<string[]>;
   /**
+   * Есть ли файл `path` (относительный — от `workdir`): карточка записи пишет «создать» или
+   * «перезаписать». `null` — неизвестно (путь вне проекта, нет прав).
+   */
+  fileExists(workdir: string, path: string): Promise<boolean | null>;
+  /**
    * Путь на диске для `File` из перетаскивания (`webUtils.getPathForFile`): в sandbox
    * renderer сам его не видит. Пустая строка — файл не с диска.
    */
@@ -53,6 +58,7 @@ export const IPC = {
   openPath: "luna:open-path",
   openExternal: "luna:open-external",
   listFiles: "luna:list-files",
+  fileExists: "luna:file-exists",
   /** renderer → main, без ответа: открытая задача. */
   setOpenTask: "luna:set-open-task",
   /** main → renderer: открыть задачу (щелчок по уведомлению). */
