@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, type ModelRequest, type Provider, toAbsPath } from "@luna/core";
+import { loadConfig, setProjectAccess } from "../src/config/config.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
 import {
   cleanup,
@@ -126,6 +127,17 @@ describe("/projects", () => {
       sessions: Array<{ id: string }>;
     };
     expect(again.sessions.map((x) => x.id)).toEqual([sid]);
+  });
+
+  test("убрать папку забывает её full из [access.projects]: повторное добавление — без full", async () => {
+    const { s } = start();
+    await add(s, wd);
+    setProjectAccess(wd, "full", env);
+    expect(loadConfig({ env, cwd: wd }).access).toBe("full");
+    const q = `workdir=${encodeURIComponent(wd)}`;
+    expect((await s.fetch(`/projects?${q}`, { method: "DELETE" })).status).toBe(200);
+    await add(s, wd);
+    expect(loadConfig({ env, cwd: wd }).access).toBe("ask");
   });
 
   test("убрать папку с идущей задачей — 409", async () => {

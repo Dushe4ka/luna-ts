@@ -759,6 +759,8 @@ export function setProjectAccess(workdir: string, level: AccessLevel | null, env
   const key = toAbsPath(resolve(workdir));
   const current = asTable(asTable(asTable(userSettingTable(env)).access).projects);
   const next = { ...current };
+  // забыть то, чего нет, — без записи файла
+  if (level === null && !Object.hasOwn(next, key)) return configPath(env);
   if (level === null) delete next[key];
   else next[key] = level;
   return writeConfigTable(["access", "projects"], next, env);

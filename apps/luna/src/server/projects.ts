@@ -7,6 +7,7 @@ import { basename, resolve } from "node:path";
 import { type AbsPath, ProjectIndex, realpathLoose, toAbsPath } from "@luna/core";
 import type { ProjectRow } from "@luna/protocol";
 import type { Hono } from "hono";
+import { setProjectAccess } from "../config/config.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { personalKey } from "./personal.ts";
@@ -115,6 +116,8 @@ export function projectRoutes(app: Hono, state: ServerState): void {
     if (!known) return c.json({ error: "not_found" }, 404);
     if (folderBusy(state, path)) return c.json({ error: "session_busy" }, 409);
     try {
+      // full папки уходит вместе с ней: иначе повторное добавление молча вернуло бы full
+      setProjectAccess(path, null, state.env);
       withIndex(state, (index) => index.untrust(path as AbsPath));
     } catch (err) {
       return c.json({ error: "trust_failed", detail: String(err) }, 500);
