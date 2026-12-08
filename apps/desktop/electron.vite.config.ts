@@ -10,7 +10,11 @@ export default defineConfig({
   },
   preload: {
     // sandbox-preload не может require() сторонние модули: один бандл.
-    build: { externalizeDeps: false },
+    // и обязан быть CommonJS (.cjs): ESM-preload в sandbox не загружается.
+    build: {
+      externalizeDeps: false,
+      rollupOptions: { output: { format: "cjs", entryFileNames: "[name].cjs" } },
+    },
   },
   renderer: {
     plugins: [react()],
