@@ -5,6 +5,7 @@ import {
   BrowserWindow,
   clipboard,
   dialog,
+  type IpcMainInvokeEvent,
   ipcMain,
   net,
   type OpenDialogOptions,
@@ -18,10 +19,11 @@ import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
   APP_SCHEME,
-  appAssetPath,
   corsFor,
   cspFor,
   isExternalUrl,
+  isTrustedSender,
+  resolveAppFile,
   secureWebPreferences,
   withCsp,
 } from "./window.ts";
@@ -47,7 +49,6 @@ let serverState: ServerState = { kind: "starting" };
 let serverOrigin: string | null = null;
 /** С каким `serverOrigin` загружена страница окна (CSP вычислен для него). */
 const loadedWith = new Map<number, string | null>();
-let retrying: Promise<void> | null = null;
 
 /** Надзор за сервером; создаётся в `whenReady` (пути `app.getPath` — после готовности). */
 let supervisor: ServerSupervisor | null = null;
@@ -88,19 +89,12 @@ function setServerState(state: ServerState): void {
   }
 }
 
-/** Запуск (и «Повторить»): один одновременно; удачный — с проверкой здоровья. */
-function startServer(): Promise<void> {
-  const sup = supervisor;
-  if (sup === null) return Promise.resolve();
-  retrying ??= sup
-    .start()
-    .then((conn) => {
-      if (conn !== null) sup.healthLoop();
-    })
-    .finally(() => {
-      retrying = null;
-    });
-  return retrying;
+/**
+ * Запуск (и «Повторить»): `retry` — свежий бюджет автоперезапуска; один `ensure` одновременно
+ * (общий с перезапуском из проверки здоровья) гарантирует сам надзор.
+ */
+async function startServer(): Promise<void> {
+  await supervisor?.retry();
 }
 
 const originOf = (url: string): string | null => {
@@ -149,7 +143,8 @@ function openLink(url: string): Promise<unknown> {
 /** Продакшен: renderer по app:// только из out/renderer, с CSP из cspFor. */
 function serveRenderer(): void {
   protocol.handle(APP_SCHEME, async (request) => {
-    const file = appAssetPath(rendererDir, request.url);
+    // realpath внутри out/renderer и обычный файл — иначе 404
+    const file = await resolveAppFile(rendererDir, request.url);
     if (file === null) return new Response("Not found", { status: 404 });
     let resp: Response;
     try {
@@ -186,24 +181,36 @@ void app.whenReady().then(async () => {
     }
   });
 
-  registerIpc(ipcMain, {
-    server: () => sup.current(),
-    serverState: () => serverState,
-    retryServer: () => startServer(),
-    pickFolder: async () => {
-      const options: OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
-      const win = BrowserWindow.getFocusedWindow();
-      const result = await (win
-        ? dialog.showOpenDialog(win, options)
-        : dialog.showOpenDialog(options));
-      return result.canceled ? null : (result.filePaths[0] ?? null);
+  registerIpc(
+    ipcMain,
+    {
+      server: () => sup.current(),
+      serverState: () => serverState,
+      retryServer: () => startServer(),
+      pickFolder: async () => {
+        const options: OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
+        const win = BrowserWindow.getFocusedWindow();
+        const result = await (win
+          ? dialog.showOpenDialog(win, options)
+          : dialog.showOpenDialog(options));
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      openPath: async (path) => {
+        shell.showItemInFolder(path);
+      },
+      openExternal: (url) => openExternal(url, externalDeps),
+      listFiles,
     },
-    openPath: async (path) => {
-      shell.showItemInFolder(path);
-    },
-    openExternal: (url) => openExternal(url, externalDeps),
-    listFiles,
-  });
+    // только главный кадр своего окна (app:// или dev-сервер)
+    (event: IpcMainInvokeEvent) =>
+      isTrustedSender(
+        event.senderFrame && {
+          url: event.senderFrame.url,
+          isMainFrame: event.senderFrame.parent === null,
+        },
+        appOrigin,
+      ),
+  );
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();

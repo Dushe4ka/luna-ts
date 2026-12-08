@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import type { LunaClient } from "@luna/client";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import type { ReactElement } from "react";
 import { App } from "../../src/renderer/src/App.tsx";
 import type { LunaBridge, ServerConnection, ServerState } from "../../src/shared/bridge.ts";
 import { withDom } from "./setup.ts";
@@ -39,8 +40,9 @@ function fakeBridge(initial: ServerState) {
     listFiles: async () => [],
     platform: "darwin",
   };
+  // async act: и смена состояния, и последующий `server()` успевают внутри act
   const emit = (s: ServerState) =>
-    act(() => {
+    act(async () => {
       current = s;
       for (const cb of listeners) cb(s);
     });
@@ -60,6 +62,16 @@ function fakeClients() {
     } as unknown as LunaClient;
   };
   return { made, closed: () => closed, makeClient };
+}
+
+/** Рендер внутри async act: промис `server()` и создание клиента — до выхода из act. */
+async function renderApp(ui: ReactElement) {
+  let view: ReturnType<typeof render> | undefined;
+  await act(async () => {
+    view = render(ui);
+  });
+  if (view === undefined) throw new Error("render не выполнился");
+  return view;
 }
 
 describe("экраны подключения", () => {
@@ -97,8 +109,8 @@ describe("экраны подключения", () => {
   test("ready — клиент из server(), токен не попадает в DOM", async () => {
     const { bridge } = fakeBridge({ kind: "ready", url: CONN.url });
     const clients = fakeClients();
-    const view = render(<App bridge={bridge} makeClient={clients.makeClient} />);
-    await waitFor(() => expect(clients.made).toEqual([CONN]));
+    const view = await renderApp(<App bridge={bridge} makeClient={clients.makeClient} />);
+    expect(clients.made).toEqual([CONN]);
     expect(view.queryByText("Luna запускается…")).toBeNull();
     expect(view.baseElement.innerHTML).not.toContain("SECRET-TOKEN");
   });
@@ -106,21 +118,21 @@ describe("экраны подключения", () => {
   test("lost — баннер поверх окна, клиент закрыт; ready — новый клиент", async () => {
     const { bridge, emit } = fakeBridge({ kind: "ready", url: CONN.url });
     const clients = fakeClients();
-    const view = render(<App bridge={bridge} makeClient={clients.makeClient} />);
-    await waitFor(() => expect(clients.made).toHaveLength(1));
+    const view = await renderApp(<App bridge={bridge} makeClient={clients.makeClient} />);
+    expect(clients.made).toHaveLength(1);
     await emit({ kind: "lost", retrying: true });
     expect(view.getByRole("status").textContent).toBe("Связь с Luna потеряна. Переподключаюсь…");
-    await waitFor(() => expect(clients.closed()).toBe(1));
+    expect(clients.closed()).toBe(1);
     await emit({ kind: "ready", url: CONN.url });
-    await waitFor(() => expect(clients.made).toHaveLength(2));
+    expect(clients.made).toHaveLength(2);
     expect(view.queryByRole("status")).toBeNull();
   });
 
   test("размонтирование закрывает клиента и снимает подписку", async () => {
     const { bridge, listeners } = fakeBridge({ kind: "ready", url: CONN.url });
     const clients = fakeClients();
-    const view = render(<App bridge={bridge} makeClient={clients.makeClient} />);
-    await waitFor(() => expect(clients.made).toHaveLength(1));
+    const view = await renderApp(<App bridge={bridge} makeClient={clients.makeClient} />);
+    expect(clients.made).toHaveLength(1);
     view.unmount();
     expect(listeners.size).toBe(0);
     await waitFor(() => expect(clients.closed()).toBe(1));

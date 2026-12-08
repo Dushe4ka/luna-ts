@@ -131,9 +131,9 @@ export async function serverOffline(
   }
 }
 
-/** Минимум от `ipcMain`. */
-export interface IpcMainLike {
-  handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
+/** Минимум от `ipcMain`; `E` — событие (в Electron — `IpcMainInvokeEvent`). */
+export interface IpcMainLike<E = unknown> {
+  handle(channel: string, listener: (event: E, ...args: unknown[]) => unknown): void;
 }
 
 /** Реализация моста в главном процессе (собирает index.ts). */
@@ -154,19 +154,32 @@ function str(value: unknown, name: string): string {
   return value;
 }
 
-/** Зарегистрировать каналы-запросы моста (`IPC.serverState` — рассылка, не запрос). */
-export function registerIpc(ipc: IpcMainLike, bridge: MainBridge): void {
-  ipc.handle(IPC.server, () => {
+/**
+ * Зарегистрировать каналы-запросы моста (`IPC.serverState` — рассылка, не запрос).
+ * Запрос от недоверенного отправителя (`isTrusted` — главный кадр своего окна) отклоняется
+ * до вызова моста.
+ */
+export function registerIpc<E>(
+  ipc: IpcMainLike<E>,
+  bridge: MainBridge,
+  isTrusted: (event: E) => boolean,
+): void {
+  const handle = (channel: string, fn: (...args: unknown[]) => unknown) =>
+    ipc.handle(channel, (event, ...args) => {
+      if (!isTrusted(event)) throw new Error(`${channel}: недоверенный отправитель`);
+      return fn(...args);
+    });
+  handle(IPC.server, () => {
     const conn = bridge.server();
     if (conn === null) throw new Error("Сервер Luna ещё не готов");
     return conn;
   });
-  ipc.handle(IPC.getServerState, () => bridge.serverState());
-  ipc.handle(IPC.retryServer, () => bridge.retryServer());
-  ipc.handle(IPC.pickFolder, () => bridge.pickFolder());
-  ipc.handle(IPC.openPath, (_e, path) => bridge.openPath(str(path, "path")));
-  ipc.handle(IPC.openExternal, (_e, url) => bridge.openExternal(str(url, "url")));
-  ipc.handle(IPC.listFiles, (_e, workdir, prefix) =>
+  handle(IPC.getServerState, () => bridge.serverState());
+  handle(IPC.retryServer, () => bridge.retryServer());
+  handle(IPC.pickFolder, () => bridge.pickFolder());
+  handle(IPC.openPath, (path) => bridge.openPath(str(path, "path")));
+  handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));
+  handle(IPC.listFiles, (workdir, prefix) =>
     bridge.listFiles(str(workdir, "workdir"), str(prefix, "prefix")),
   );
 }

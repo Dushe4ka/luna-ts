@@ -1,4 +1,5 @@
 // Чистые функции окна. Без runtime-импорта electron (правило R1) — тестируются под bun.
+import { realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { WebPreferences } from "electron";
 import { isWithin } from "./paths.ts";
@@ -119,4 +120,44 @@ export function corsFor(
   return method.toUpperCase() === "OPTIONS"
     ? { responseHeaders: out, statusLine: "HTTP/1.1 204 No Content" }
     : { responseHeaders: out };
+}
+
+/**
+ * Файл для запроса app:// на диске: {@link appAssetPath}, затем realpath (ссылки раскрыты)
+ * обязан остаться внутри реального каталога сборки и быть обычным файлом; иначе `null` (404).
+ */
+export async function resolveAppFile(
+  rendererDir: string,
+  requestUrl: string,
+): Promise<string | null> {
+  const file = appAssetPath(rendererDir, requestUrl);
+  if (file === null) return null;
+  try {
+    const root = await realpath(rendererDir);
+    const real = await realpath(file);
+    if (real === root || !isWithin(real, root)) return null;
+    return (await stat(real)).isFile() ? real : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Origin вида `scheme://host` и для нестандартных для Node схем (у `app:` `URL.origin` — "null"). */
+function originOfUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.origin !== "null") return u.origin;
+    return u.host === "" ? null : `${u.protocol}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Отправитель IPC доверенный: главный кадр, загруженный со своего origin (app:// или dev). */
+export function isTrustedSender(
+  frame: { url: string; isMainFrame: boolean } | null | undefined,
+  appOrigin: string,
+): boolean {
+  if (!frame?.isMainFrame) return false;
+  return originOfUrl(frame.url) === appOrigin;
 }

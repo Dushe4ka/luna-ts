@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_ORIGIN,
@@ -6,6 +8,8 @@ import {
   corsFor,
   cspFor,
   isExternalUrl,
+  isTrustedSender,
+  resolveAppFile,
   secureWebPreferences,
   withCsp,
 } from "../src/main/window.ts";
@@ -120,5 +124,49 @@ describe("CORS ответов сервера для окна", () => {
     const r = corsFor("OPTIONS", { "Content-Type": ["application/json"] }, "app://bundle");
     expect(r.statusLine).toBe("HTTP/1.1 204 No Content");
     expect(r.responseHeaders["Access-Control-Allow-Origin"]).toEqual(["app://bundle"]);
+  });
+});
+
+describe("доверенный отправитель IPC", () => {
+  test("только главный кадр окна со своего origin", () => {
+    const app = "app://bundle";
+    expect(isTrustedSender({ url: "app://bundle/index.html", isMainFrame: true }, app)).toBe(true);
+    expect(isTrustedSender({ url: "app://bundle/", isMainFrame: false }, app)).toBe(false);
+    expect(isTrustedSender({ url: "app://other/index.html", isMainFrame: true }, app)).toBe(false);
+    expect(isTrustedSender({ url: "https://evil.example/", isMainFrame: true }, app)).toBe(false);
+    expect(isTrustedSender({ url: "file:///x/index.html", isMainFrame: true }, app)).toBe(false);
+    expect(isTrustedSender({ url: "about:blank", isMainFrame: true }, app)).toBe(false);
+    expect(isTrustedSender({ url: "не url", isMainFrame: true }, app)).toBe(false);
+    expect(isTrustedSender(null, app)).toBe(false);
+    expect(isTrustedSender(undefined, app)).toBe(false);
+    const dev = "http://localhost:5173";
+    expect(isTrustedSender({ url: "http://localhost:5173/", isMainFrame: true }, dev)).toBe(true);
+    expect(isTrustedSender({ url: "http://localhost:5174/", isMainFrame: true }, dev)).toBe(false);
+  });
+});
+
+describe("файл для app:// на диске", () => {
+  test("realpath внутри каталога и обычный файл, иначе null", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "desktop-app-")));
+    try {
+      const dir = join(tmp, "renderer");
+      mkdirSync(join(dir, "assets"), { recursive: true });
+      writeFileSync(join(dir, "index.html"), "<!doctype html>");
+      writeFileSync(join(dir, "assets", "a.js"), "");
+      writeFileSync(join(tmp, "secret.txt"), "x");
+      symlinkSync(join(tmp, "secret.txt"), join(dir, "assets", "out.js"));
+      symlinkSync(join(dir, "assets", "a.js"), join(dir, "in.js"));
+      expect(await resolveAppFile(dir, "app://bundle/")).toBe(join(dir, "index.html"));
+      expect(await resolveAppFile(dir, "app://bundle/assets/a.js")).toBe(
+        join(dir, "assets", "a.js"),
+      );
+      expect(await resolveAppFile(dir, "app://bundle/in.js")).toBe(join(dir, "assets", "a.js"));
+      expect(await resolveAppFile(dir, "app://bundle/assets/out.js")).toBeNull();
+      expect(await resolveAppFile(dir, "app://bundle/assets")).toBeNull();
+      expect(await resolveAppFile(dir, "app://bundle/missing.js")).toBeNull();
+      expect(await resolveAppFile(dir, "app://bundle/..%2fsecret.txt")).toBeNull();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

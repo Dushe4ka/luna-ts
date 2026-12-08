@@ -185,8 +185,10 @@ describe("serverOffline", () => {
 
 describe("registerIpc", () => {
   function setup(overrides: Partial<MainBridge> = {}) {
-    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
-    const ipc: IpcMainLike = { handle: (channel, fn) => handlers.set(channel, fn) };
+    type Ev = { trusted: boolean };
+    const handlers = new Map<string, (event: Ev, ...args: unknown[]) => unknown>();
+    const ipc: IpcMainLike<Ev> = { handle: (channel, fn) => handlers.set(channel, fn) };
+    const used: string[] = [];
     const bridge: MainBridge = {
       server: () => ({ url: "http://127.0.0.1:1", token: "T", version: "1" }),
       serverState: () => ({ kind: "starting" }),
@@ -197,13 +199,25 @@ describe("registerIpc", () => {
       listFiles: async () => ["a"],
       ...overrides,
     };
-    registerIpc(ipc, bridge);
-    const call = (channel: string, ...args: unknown[]) => {
+    // запоминаем, какие методы моста реально вызывались
+    const spied = Object.fromEntries(
+      Object.entries(bridge).map(([name, fn]) => [
+        name,
+        (...args: unknown[]) => {
+          used.push(name);
+          return (fn as (...a: unknown[]) => unknown)(...args);
+        },
+      ]),
+    ) as unknown as MainBridge;
+    registerIpc(ipc, spied, (event) => event.trusted);
+    const callAs = (event: Ev, channel: string, ...args: unknown[]) => {
       const fn = handlers.get(channel);
       if (!fn) throw new Error(`нет канала ${channel}`);
-      return fn({}, ...args);
+      return fn(event, ...args);
     };
-    return { handlers, call };
+    const call = (channel: string, ...args: unknown[]) =>
+      callAs({ trusted: true }, channel, ...args);
+    return { handlers, call, callAs, used };
   }
 
   test("регистрирует все каналы-запросы", () => {
@@ -231,5 +245,15 @@ describe("registerIpc", () => {
   test("server() без готового сервера — ошибка", async () => {
     const { call } = setup({ server: () => null });
     await expect(Promise.resolve().then(() => call(IPC.server))).rejects.toThrow();
+  });
+
+  test("недоверенный отправитель: любой канал отклоняется, мост не вызывается", async () => {
+    const { handlers, callAs, used } = setup();
+    for (const channel of handlers.keys()) {
+      await expect(
+        Promise.resolve().then(() => callAs({ trusted: false }, channel, "/w", "p")),
+      ).rejects.toThrow("недоверенный");
+    }
+    expect(used).toEqual([]);
   });
 });

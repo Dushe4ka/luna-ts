@@ -76,6 +76,8 @@ export class ServerSupervisor {
   /** Был перезапуск, после которого ещё не было ни одной успешной проверки. */
   private restarted = false;
   private checking = false;
+  /** Идущий `luna server ensure` (см. {@link start}). */
+  private inflight: Promise<ServerConnection | null> | null = null;
 
   constructor(opts: ServerSupervisorOptions) {
     this.opts = opts;
@@ -94,8 +96,30 @@ export class ServerSupervisor {
     return this.connection;
   }
 
-  /** Запустить (или найти) сервер. `null` — сервера нет (состояние уже сообщено). */
-  async start(): Promise<ServerConnection | null> {
+  /**
+   * Запустить (или найти) сервер. `null` — сервера нет (состояние уже сообщено).
+   * Одновременно идёт не больше одного `luna server ensure`: повторный вызов (перезапуск из
+   * проверки здоровья, «Повторить») ждёт уже идущий.
+   */
+  start(): Promise<ServerConnection | null> {
+    this.inflight ??= this.ensure().finally(() => {
+      this.inflight = null;
+    });
+    return this.inflight;
+  }
+
+  /**
+   * «Повторить» (и первый запуск окна): свежий бюджет в один автоперезапуск, запуск и —
+   * при успехе — проверка здоровья.
+   */
+  async retry(): Promise<ServerConnection | null> {
+    this.restarted = false;
+    const conn = await this.start();
+    if (conn !== null) this.healthLoop();
+    return conn;
+  }
+
+  private async ensure(): Promise<ServerConnection | null> {
     const { onState, logPath } = this.opts;
     onState({ kind: "starting" });
     const result = await this.run(["server", "ensure", "--json"]);

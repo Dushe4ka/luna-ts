@@ -222,6 +222,83 @@ describe("ServerSupervisor", () => {
     expect(states.at(-1)?.kind).toBe("ready");
   });
 
+  test("один ensure одновременно: параллельные start(), перезапуск проверки и retry", async () => {
+    const states: ServerState[] = [];
+    // `ensure` не закончится, пока тест не отпустит: запуски гарантированно пересекаются
+    let release: () => void = () => {};
+    let calls = 0;
+    const spawn: SpawnFn = () => {
+      calls += 1;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const child = fakeChild(READY);
+      const on = child.on.bind(child) as (e: string, cb: (a: never) => void) => unknown;
+      return {
+        ...child,
+        on: (event: string, cb: (a: never) => void) =>
+          on(event, (arg) => void gate.then(() => cb(arg))),
+      } as ChildLike;
+    };
+    const sup = make(spawn, states, async () => ({ ok: false }));
+    const first = Promise.all([sup.start(), sup.start()]);
+    await Bun.sleep(0);
+    expect(calls).toBe(1);
+    release();
+    const [a, b] = await first;
+    expect(a).toEqual(b);
+    // перезапуск из проверки здоровья и ручной retry, пока ensure идёт, — один spawn
+    const tick = sup.healthTick();
+    const retry = sup.retry();
+    await Bun.sleep(5);
+    expect(calls).toBe(2);
+    release();
+    await Promise.all([tick, retry]);
+    expect(calls).toBe(2);
+    expect(states.at(-1)?.kind).toBe("ready");
+  });
+
+  test("retry сбрасывает бюджет: после failed снова один автоперезапуск", async () => {
+    const states: ServerState[] = [];
+    const { spawn, calls } = scripted(READY);
+    const sup = make(spawn, states, async () => ({ ok: false }));
+    await sup.start();
+    await sup.healthTick(); // lost → перезапуск
+    await sup.healthTick(); // второй сбой подряд → failed
+    expect(states.at(-1)?.kind).toBe("failed");
+    expect(calls).toHaveLength(2);
+    expect(await sup.retry()).not.toBeNull();
+    expect(calls).toHaveLength(3);
+    await sup.healthTick(); // сбой после ручного retry — снова перезапуск, а не failed
+    expect(states.slice(-3).map((s) => s.kind)).toEqual(["lost", "starting", "ready"]);
+    expect(calls).toHaveLength(4);
+  });
+
+  test("retry запускает проверку здоровья только после успеха", async () => {
+    let started = 0;
+    const timers: Timers = { ...noTimers, setInterval: () => ++started };
+    const ok = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn: scripted(READY).spawn,
+      timers,
+      onState: () => {},
+    });
+    await ok.retry();
+    expect(started).toBe(1);
+    const bad = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn: scripted("").spawn,
+      timers,
+      onState: () => {},
+    });
+    expect(await bad.retry()).toBeNull();
+    expect(started).toBe(1);
+  });
+
   test("stopIfOurs: свой и без работы — останавливает; занятый или чужой — нет", async () => {
     const mine = scripted(READY, '{"ok":true,"stopped":true}');
     const a = make(mine.spawn, []);
