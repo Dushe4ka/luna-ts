@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LunaClient } from "@luna/client";
@@ -30,18 +31,9 @@ import {
   registerOpenTask,
   serverOffline,
 } from "./ipc.ts";
-import {
-  handleClose,
-  loadWindowState,
-  MIN_HEIGHT,
-  MIN_WIDTH,
-  quitServer,
-  readJson,
-  saveWindowState,
-  trayBitmap,
-  writeJson,
-} from "./lifecycle.ts";
-import { StreamNotifier, type TaskNotice } from "./notify.ts";
+import { readJson, writeJson } from "./jsonfile.ts";
+import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
+import { remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
@@ -50,7 +42,11 @@ import {
   cspFor,
   isExternalUrl,
   isTrustedSender,
+  loadWindowState,
+  MIN_HEIGHT,
+  MIN_WIDTH,
   resolveAppFile,
+  saveWindowState,
   secureWebPreferences,
   withCsp,
 } from "./window.ts";
@@ -102,6 +98,24 @@ let streamClient: LunaClient | null = null;
 let streamKey: string | null = null;
 /** Показанные уведомления: без ссылки сборщик мусора убирает обработчики щелчка. */
 const liveNotices = new Set<Notification>();
+/** Сколько последних уведомлений держать живыми. */
+const LIVE_NOTICES_CAP = 20;
+/** Одно окно: запросы показа во время стартового ожидания только запоминаются. */
+const windowGate = new WindowGate();
+/** Пауза перед сохранением размера после перемещения/изменения окна, мс. */
+const SAVE_BOUNDS_DELAY_MS = 500;
+
+/** Журнал главного процесса (`logs/main.log`); недоступен — молча. */
+function logMain(message: string): void {
+  try {
+    appendFileSync(
+      join(app.getPath("logs"), "main.log"),
+      `${new Date().toISOString()} ${message}\n`,
+    );
+  } catch {
+    // журнал не критичен
+  }
+}
 
 const notifier = new StreamNotifier({
   show: showNotice,
@@ -116,13 +130,17 @@ function syncNotifier(state: ServerState): void {
     if (key === streamKey) return;
     streamKey = key;
     void streamClient?.close();
+    // другой сервер (или тот же с новым токеном): прежние статусы не годятся — первый
+    // снимок нового только запоминается, без пачки уведомлений
+    notifier.stop();
     streamClient = new LunaClient({ baseUrl: conn.url, token: conn.token });
     notifier.connect(streamClient);
   } else if (state.kind === "failed" || state.kind === "busy-other") {
     streamKey = null;
     void streamClient?.close();
     streamClient = null;
-    notifier.connect(null);
+    // статусы устарели: `running()` для закрытия окна не должен на них опираться
+    notifier.stop();
   }
 }
 
@@ -143,19 +161,33 @@ function showNotice(notice: TaskNotice): void {
   n.on("click", open);
   n.on("action", open);
   n.on("close", () => liveNotices.delete(n));
-  liveNotices.add(n);
+  remember(liveNotices, n, LIVE_NOTICES_CAP);
   n.show();
 }
 
-/** Показать окно (из дока, трея, уведомления, второго запуска); нет окна — создать. */
+const hasWindow = (): boolean => mainWindow !== null && !mainWindow.isDestroyed();
+
+/**
+ * Показать окно (из дока, трея, уведомления, второго запуска). Во время стартового ожидания
+ * сервера только запоминается (окно создаст `onReady`); после — нет окна, так создать.
+ */
 function showWindow(): void {
-  const win = mainWindow;
-  if (win === null || win.isDestroyed()) {
-    if (app.isReady()) createWindow();
+  const action = windowGate.request(hasWindow());
+  if (action === "defer") return;
+  if (action === "create") {
+    createWindow();
     return;
   }
+  focusWindow();
+}
+
+function focusWindow(): void {
+  const win = mainWindow;
+  if (win === null || win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
   win.show();
+  // macOS: из второго запуска окно иначе не выходит вперёд других приложений
+  if (process.platform === "darwin") app.focus({ steal: true });
   win.focus();
 }
 
@@ -282,7 +314,9 @@ const originOf = (url: string): string | null => {
   }
 };
 
+/** Создать главное окно; уже есть — ничего (окно одно). */
 function createWindow(): void {
+  if (hasWindow()) return;
   const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
   const win = new BrowserWindow({
     ...(saved.x !== undefined && saved.y !== undefined ? { x: saved.x, y: saved.y } : {}),
@@ -302,6 +336,24 @@ function createWindow(): void {
     loadedWith.delete(id);
     if (mainWindow === win) mainWindow = null;
   });
+  // размер и положение — и при перемещении (с паузой), не только при закрытии
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  const saveSoon = () => {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveBounds(win);
+    }, SAVE_BOUNDS_DELAY_MS);
+  };
+  win.on("resize", saveSoon);
+  win.on("move", saveSoon);
+  win.on("maximize", saveSoon);
+  win.on("unmaximize", saveSoon);
+  win.on("closed", () => {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+  });
+  // Windows: выход из системы/выключение — `close` может не прийти
+  win.on("session-end", () => saveBounds(win));
   // закрытие: macOS — в док, Windows с задачами — в трей (подсказка один раз), иначе выход
   win.on("close", (event) => {
     saveBounds(win);
@@ -424,7 +476,15 @@ async function onReady(): Promise<void> {
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();
   await Promise.race([started, new Promise((r) => setTimeout(r, FIRST_WINDOW_WAIT_MS))]);
-  createWindow();
+  // первое окно — ровно одно, даже если за время ожидания его просили показать
+  const first = windowGate.started(hasWindow());
+  if (first.create) {
+    createWindow();
+    // окно покажется само на `ready-to-show`; запрос из второго запуска — ещё и вперёд
+    if (first.show && process.platform === "darwin") app.focus({ steal: true });
+  } else if (first.show) {
+    focusWindow();
+  }
   // macOS: щелчок по значку в доке возвращает спрятанное окно
   app.on("activate", () => showWindow());
 }
@@ -454,7 +514,7 @@ app.on("before-quit", (event) => {
     if (client === null) throw new Error("Сервер Luna недоступен");
     return client.listAllSessions();
   };
-  void quitServer(supervisor, list).finally(() => {
+  void quitServer(supervisor, list, undefined, logMain).finally(() => {
     void client?.close();
     void streamClient?.close();
     quitReady = true;

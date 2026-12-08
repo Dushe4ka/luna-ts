@@ -1,22 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type CloseDeps,
-  DEFAULT_WINDOW,
-  type DisplayArea,
   decideClose,
   handleClose,
-  loadWindowState,
   quitServer,
-  readJson,
-  saveWindowState,
   serverBusy,
   TRAY_HINT,
   trayBitmap,
-  validBounds,
-  writeJson,
+  WindowGate,
 } from "../src/main/lifecycle.ts";
 import { ServerSupervisor, type SpawnFn, type Timers } from "../src/main/server.ts";
 
@@ -92,56 +86,6 @@ describe("handleClose", () => {
     const quitting = closeDeps({ platform: "darwin", quitting: () => true });
     expect(handleClose(quitting.deps)).toBe("quit");
     expect(quitting.log).toEqual([]);
-  });
-});
-
-const screen: DisplayArea[] = [{ workArea: { x: 0, y: 25, width: 1440, height: 875 } }];
-
-describe("размер и положение окна", () => {
-  test("validBounds: видимое окно — да; за экраном, крошечное, кривое — нет", () => {
-    expect(validBounds({ x: 100, y: 100, width: 1000, height: 700 }, screen)).toBe(true);
-    expect(validBounds({ x: 5000, y: 100, width: 1000, height: 700 }, screen)).toBe(false);
-    expect(validBounds({ x: 100, y: -600, width: 1000, height: 700 }, screen)).toBe(false);
-    expect(validBounds({ x: 100, y: 100, width: 100, height: 700 }, screen)).toBe(false);
-    expect(validBounds({ x: Number.NaN, y: 100, width: 1000, height: 700 }, screen)).toBe(false);
-    expect(validBounds({ x: 100, y: 100, width: 1000, height: 700 }, [])).toBe(false);
-    // второй монитор слева
-    const two = [...screen, { workArea: { x: -1920, y: 0, width: 1920, height: 1080 } }];
-    expect(validBounds({ x: -1800, y: 50, width: 1000, height: 700 }, two)).toBe(true);
-  });
-
-  test("сохранение и чтение; нет файла, мусор, другой экран — размер по умолчанию", () => {
-    const file = join(tmp, "window-state.json");
-    expect(loadWindowState(file, screen)).toEqual(DEFAULT_WINDOW);
-    expect(DEFAULT_WINDOW).toEqual({ width: 1100, height: 760, maximized: false });
-
-    saveWindowState(file, { x: 10, y: 40, width: 900, height: 600, maximized: true });
-    expect(loadWindowState(file, screen)).toEqual({
-      x: 10,
-      y: 40,
-      width: 900,
-      height: 600,
-      maximized: true,
-    });
-
-    writeFileSync(file, "{не json");
-    expect(loadWindowState(file, screen)).toEqual(DEFAULT_WINDOW);
-    writeFileSync(file, JSON.stringify({ x: "1", y: 2, width: 900, height: 600 }));
-    expect(loadWindowState(file, screen)).toEqual(DEFAULT_WINDOW);
-
-    // монитор отключили: окно было на нём — по умолчанию, но развёрнутость сохраняется
-    saveWindowState(file, { x: 3000, y: 40, width: 900, height: 600, maximized: true });
-    expect(loadWindowState(file, screen)).toEqual({ ...DEFAULT_WINDOW, maximized: true });
-  });
-
-  test("readJson/writeJson: ошибки не бросаются, лишние поля файла сохраняются", () => {
-    const file = join(tmp, "nested", "state.json");
-    expect(readJson(file)).toEqual({});
-    writeJson(file, { a: 1 });
-    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ a: 1 });
-    // каталог вместо файла — запись молча не удалась
-    expect(() => writeJson(tmp, { a: 2 })).not.toThrow();
-    expect(existsSync(join(tmp, "nested"))).toBe(true);
   });
 });
 
@@ -224,6 +168,24 @@ describe("выход", () => {
     expect(foreign.calls).toHaveLength(1);
   });
 
+  test("ошибка остановки не глотается молча — уходит в журнал", async () => {
+    const logged: string[] = [];
+    const failing = {
+      stopIfOurs: async () => {
+        throw new Error("spawn EACCES");
+      },
+      stopHealthLoop: () => {},
+    };
+    await quitServer(
+      failing,
+      async () => [],
+      1000,
+      (msg) => logged.push(msg),
+    );
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain("spawn EACCES");
+  });
+
   test("выход не висит: зависшая проверка обрывается по таймауту", async () => {
     const { sup, calls } = await supervisor(true);
     const started = Date.now();
@@ -233,11 +195,46 @@ describe("выход", () => {
   });
 });
 
-test("значок трея: квадрат BGRA нужного размера с прозрачным фоном", () => {
-  const bmp = trayBitmap(16);
-  expect(bmp.length).toBe(16 * 16 * 4);
-  // угол прозрачный, центр луны непрозрачный
-  expect(bmp[3]).toBe(0);
-  const center = (8 * 16 + 6) * 4;
-  expect(bmp[center + 3]).toBe(255);
+test("значок трея: светлая заливка с тёмным контуром — виден на светлой и тёмной панели", () => {
+  const size = 32;
+  const bmp = trayBitmap(size);
+  expect(bmp.length).toBe(size * size * 4);
+  const px = (x: number, y: number) => [
+    ...bmp.subarray((y * size + x) * 4, (y * size + x) * 4 + 4),
+  ];
+  // угол прозрачный
+  expect(px(0, 0)[3]).toBe(0);
+  // внутри луны — светлая заливка, на левой кромке — тёмный контур (BGRA)
+  const fill = px(10, 16);
+  const edge = px(1, 16);
+  expect(fill[3]).toBe(255);
+  expect(edge[3]).toBe(255);
+  const luma = (p: number[]) => 0.114 * (p[0] ?? 0) + 0.587 * (p[1] ?? 0) + 0.299 * (p[2] ?? 0);
+  expect(luma(fill)).toBeGreaterThan(180);
+  expect(luma(edge)).toBeLessThan(80);
+});
+
+describe("WindowGate: одно окно и во время стартового ожидания", () => {
+  test("запросы показа до конца старта откладываются; окно создаётся ровно один раз", () => {
+    const gate = new WindowGate();
+    // второй запуск, щелчок по уведомлению, док — пока main ждёт сервер
+    expect(gate.request(false)).toBe("defer");
+    expect(gate.request(false)).toBe("defer");
+    expect(gate.started(false)).toEqual({ create: true, show: true });
+    // повторный конец старта ничего не создаёт
+    expect(gate.started(true)).toEqual({ create: false, show: false });
+    expect(gate.request(true)).toBe("show");
+  });
+
+  test("без запросов — просто первое окно; после старта окна нет — создать", () => {
+    const gate = new WindowGate();
+    expect(gate.started(false)).toEqual({ create: true, show: false });
+    expect(gate.request(false)).toBe("create");
+    expect(gate.request(true)).toBe("show");
+  });
+
+  test("окно уже есть к концу старта — второе не создаётся", () => {
+    const gate = new WindowGate();
+    expect(gate.started(true)).toEqual({ create: false, show: false });
+  });
 });

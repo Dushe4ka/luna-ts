@@ -66,6 +66,18 @@ export function noticeFor(
   };
 }
 
+/**
+ * Запомнить `item` в `live`, держа не больше `cap` последних (Set хранит порядок вставки):
+ * ссылки на показанные уведомления нужны против сборщика мусора, но не бесконечно.
+ */
+export function remember<T>(live: Set<T>, item: T, cap: number): void {
+  live.add(item);
+  for (const old of live) {
+    if (live.size <= cap) break;
+    live.delete(old);
+  }
+}
+
 const defaultDelay: Delay = (ms, signal) =>
   new Promise((resolve) => {
     if (signal.aborted) return resolve();

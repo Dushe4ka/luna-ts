@@ -1,7 +1,5 @@
-// Жизненный цикл окна: закрытие в док/трей, размер и положение окна, выход с остановкой
-// своего сервера. Правило R1: рантайм-импорта `electron` нет — объекты подставляет index.ts.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+// Жизненный цикл окна: закрытие в док/трей, единственное окно, выход с остановкой
+// своего сервера (размер и положение окна — в window.ts). Правило R1: рантайм-импорта `electron` нет — объекты подставляет index.ts.
 import type { ServerSupervisor } from "./server.ts";
 
 export type CloseDecision = "hide-to-dock" | "hide-to-tray" | "quit";
@@ -54,103 +52,34 @@ export function handleClose(deps: CloseDeps): CloseDecision {
   return decision;
 }
 
-// --- Файлы состояния в userData ---
-
-/** JSON-объект из файла; нет файла или мусор — пустой объект. */
-export function readJson(file: string): Record<string, unknown> {
-  try {
-    const value: unknown = JSON.parse(readFileSync(file, "utf8"));
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-/** Записать JSON атомарно (временный файл и переименование); ошибки молча. */
-export function writeJson(file: string, value: unknown): void {
-  const tmp = `${file}.tmp`;
-  try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(value, null, 2));
-    renameSync(tmp, file);
-  } catch {
-    // состояние окна не критично: в худшем случае откроется размер по умолчанию
-  }
-}
-
-// --- Размер и положение окна ---
-
-export interface Bounds {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface WindowState {
-  x?: number;
-  y?: number;
-  width: number;
-  height: number;
-  maximized: boolean;
-}
-
-/** Рабочая область монитора (минимум от Electron `Display`). */
-export interface DisplayArea {
-  workArea: Bounds;
-}
-
-export const MIN_WIDTH = 720;
-export const MIN_HEIGHT = 520;
-export const DEFAULT_WINDOW: Readonly<WindowState> = Object.freeze({
-  width: 1100,
-  height: 760,
-  maximized: false,
-});
-
-/** Сколько окна должно быть видно на мониторе, чтобы за него можно было взяться. */
-const VISIBLE_W = 100;
-const VISIBLE_H = 40;
-
-const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+// --- Единственное окно ---
 
 /**
- * Окно можно восстановить на этих мониторах: размер не меньше минимального, верхняя кромка
- * (заголовок) лежит на каком-то мониторе и видно хотя бы {@link VISIBLE_W}×{@link VISIBLE_H}.
+ * Решения «показать окно» с учётом стартового ожидания сервера (≤1,5 с до первого окна).
+ * Пока старт не закончился, запросы (второй запуск, щелчок по уведомлению, док, трей) только
+ * запоминаются — иначе каждый создал бы своё окно; первое окно создаётся ровно один раз.
  */
-export function validBounds(b: Bounds, displays: readonly DisplayArea[]): boolean {
-  if (![b.x, b.y, b.width, b.height].every(finite)) return false;
-  if (b.width < MIN_WIDTH || b.height < MIN_HEIGHT) return false;
-  return displays.some(({ workArea: a }) => {
-    const w = Math.min(b.x + b.width, a.x + a.width) - Math.max(b.x, a.x);
-    const h = Math.min(b.y + b.height, a.y + a.height) - Math.max(b.y, a.y);
-    const titleOnScreen = b.y >= a.y && b.y <= a.y + a.height - VISIBLE_H;
-    return w >= VISIBLE_W && h >= VISIBLE_H && titleOnScreen;
-  });
-}
+export class WindowGate {
+  private starting = true;
+  private showRequested = false;
 
-/**
- * Сохранённое состояние окна; положение — только если оно видно на нынешних мониторах,
- * иначе размер по умолчанию (по центру). Развёрнутость сохраняется в любом случае.
- */
-export function loadWindowState(file: string, displays: readonly DisplayArea[]): WindowState {
-  const raw = readJson(file);
-  const maximized = raw.maximized === true;
-  const bounds = { x: raw.x, y: raw.y, width: raw.width, height: raw.height };
-  if (
-    [bounds.x, bounds.y, bounds.width, bounds.height].every(finite) &&
-    validBounds(bounds as Bounds, displays)
-  ) {
-    return { ...(bounds as Bounds), maximized };
+  /** Запрос показать окно: `defer` — идёт старт, `show` — показать имеющееся, `create` — нет окна. */
+  request(hasWindow: boolean): "defer" | "show" | "create" {
+    if (this.starting) {
+      this.showRequested = true;
+      return "defer";
+    }
+    return hasWindow ? "show" : "create";
   }
-  return { ...DEFAULT_WINDOW, maximized };
-}
 
-export function saveWindowState(file: string, state: Bounds & { maximized: boolean }): void {
-  const { x, y, width, height, maximized } = state;
-  writeJson(file, { x, y, width, height, maximized });
+  /** Старт закончился: создать ли первое окно и был ли за время старта запрос показа. */
+  started(hasWindow: boolean): { create: boolean; show: boolean } {
+    if (!this.starting) return { create: false, show: false };
+    this.starting = false;
+    const show = this.showRequested;
+    this.showRequested = false;
+    return { create: !hasWindow, show };
+  }
 }
 
 // --- Выход ---
@@ -180,6 +109,7 @@ export async function quitServer(
   supervisor: Pick<ServerSupervisor, "stopIfOurs" | "stopHealthLoop">,
   list: () => Promise<ReadonlyArray<{ status: string }>>,
   timeoutMs: number = QUIT_TIMEOUT_MS,
+  log: (message: string) => void = () => {},
 ): Promise<void> {
   let expired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -194,7 +124,10 @@ export async function quitServer(
     return busy || expired;
   };
   try {
-    await Promise.race([supervisor.stopIfOurs(busyOrLate).catch(() => {}), deadline]);
+    const stop = supervisor.stopIfOurs(busyOrLate).catch((err: unknown) => {
+      log(`остановка сервера при выходе: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    await Promise.race([stop, deadline]);
   } finally {
     clearTimeout(timer);
     supervisor.stopHealthLoop();
@@ -203,9 +136,15 @@ export async function quitServer(
 
 // --- Значок трея ---
 
+/** Заливка и контур значка трея (BGRA): светлая луна с тёмной обводкой. */
+const TRAY_FILL = [0xf4, 0xf0, 0xee] as const;
+const TRAY_EDGE = [0x40, 0x2a, 0x2e] as const;
+
 /**
  * Значок трея без файлов и сети (настоящие значки — в задаче 11): полумесяц на прозрачном
- * фоне, сырые пиксели BGRA `size`×`size` для `nativeImage.createFromBitmap`.
+ * фоне, сырые пиксели BGRA `size`×`size` для `nativeImage.createFromBitmap`. Светлая заливка
+ * с тёмным контуром видна и на тёмной, и на светлой панели задач (трей — только Windows/Linux;
+ * на macOS значка нет, приложение живёт в доке).
  */
 export function trayBitmap(size: number): Buffer {
   const buf = Buffer.alloc(size * size * 4);
@@ -214,18 +153,19 @@ export function trayBitmap(size: number): Buffer {
   const cutX = c + size * 0.25;
   const cutY = c - size * 0.19;
   const cutR = size * 0.34;
+  const edgeWidth = Math.max(1, size / 16);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const px = x + 0.5;
       const py = y + 0.5;
-      const inMoon = Math.hypot(px - c, py - c) <= r;
-      const inCut = Math.hypot(px - cutX, py - cutY) <= cutR;
-      if (!inMoon || inCut) continue;
+      const toEdge = r - Math.hypot(px - c, py - c);
+      const toCut = Math.hypot(px - cutX, py - cutY) - cutR;
+      if (toEdge < 0 || toCut < 0) continue;
       const i = (y * size + x) * 4;
-      // светло-серый: виден и на тёмной, и на светлой панели задач
-      buf[i] = 0xd8;
-      buf[i + 1] = 0xd8;
-      buf[i + 2] = 0xd8;
+      const [b, g, red] = Math.min(toEdge, toCut) < edgeWidth ? TRAY_EDGE : TRAY_FILL;
+      buf[i] = b;
+      buf[i + 1] = g;
+      buf[i + 2] = red;
       buf[i + 3] = 0xff;
     }
   }

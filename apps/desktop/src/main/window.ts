@@ -2,6 +2,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { WebPreferences } from "electron";
+import { readJson, writeJson } from "./jsonfile.ts";
 import { isWithin } from "./paths.ts";
 
 /** Origin окна в продакшене: renderer отдаётся по привилегированной схеме `app://bundle/`. */
@@ -160,4 +161,77 @@ export function isTrustedSender(
 ): boolean {
   if (!frame?.isMainFrame) return false;
   return originOfUrl(frame.url) === appOrigin;
+}
+
+// --- Размер и положение окна ---
+
+export interface Bounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
+/** Рабочая область монитора (минимум от Electron `Display`). */
+export interface DisplayArea {
+  workArea: Bounds;
+}
+
+export const MIN_WIDTH = 720;
+export const MIN_HEIGHT = 520;
+export const DEFAULT_WINDOW: Readonly<WindowState> = Object.freeze({
+  width: 1100,
+  height: 760,
+  maximized: false,
+});
+
+/** Сколько окна должно быть видно на мониторе, чтобы за него можно было взяться. */
+const VISIBLE_W = 100;
+const VISIBLE_H = 40;
+
+const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/**
+ * Окно можно восстановить на этих мониторах: размер не меньше минимального, верхняя кромка
+ * (заголовок) лежит на каком-то мониторе и видно хотя бы {@link VISIBLE_W}×{@link VISIBLE_H}.
+ */
+export function validBounds(b: Bounds, displays: readonly DisplayArea[]): boolean {
+  if (![b.x, b.y, b.width, b.height].every(finite)) return false;
+  if (b.width < MIN_WIDTH || b.height < MIN_HEIGHT) return false;
+  return displays.some(({ workArea: a }) => {
+    const w = Math.min(b.x + b.width, a.x + a.width) - Math.max(b.x, a.x);
+    const h = Math.min(b.y + b.height, a.y + a.height) - Math.max(b.y, a.y);
+    const titleOnScreen = b.y >= a.y && b.y <= a.y + a.height - VISIBLE_H;
+    return w >= VISIBLE_W && h >= VISIBLE_H && titleOnScreen;
+  });
+}
+
+/**
+ * Сохранённое состояние окна; положение — только если оно видно на нынешних мониторах,
+ * иначе размер по умолчанию (по центру). Развёрнутость сохраняется в любом случае.
+ */
+export function loadWindowState(file: string, displays: readonly DisplayArea[]): WindowState {
+  const raw = readJson(file);
+  const maximized = raw.maximized === true;
+  const bounds = { x: raw.x, y: raw.y, width: raw.width, height: raw.height };
+  if (
+    [bounds.x, bounds.y, bounds.width, bounds.height].every(finite) &&
+    validBounds(bounds as Bounds, displays)
+  ) {
+    return { ...(bounds as Bounds), maximized };
+  }
+  return { ...DEFAULT_WINDOW, maximized };
+}
+
+export function saveWindowState(file: string, state: Bounds & { maximized: boolean }): void {
+  const { x, y, width, height, maximized } = state;
+  writeJson(file, { x, y, width, height, maximized });
 }

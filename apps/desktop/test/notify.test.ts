@@ -3,6 +3,7 @@ import type { ProjectRow, SessionStatusRow, StreamEvent } from "@luna/client";
 import {
   type NotifierClient,
   noticeFor,
+  remember,
   StreamNotifier,
   type TaskNotice,
 } from "../src/main/notify.ts";
@@ -207,4 +208,27 @@ describe("StreamNotifier", () => {
     expect(shown).toHaveLength(1);
     expect(notifier.running()).toBe(0);
   });
+});
+
+test("remember: держит не больше cap последних, старые выбрасываются", () => {
+  const live = new Set<number>();
+  for (let i = 1; i <= 25; i++) remember(live, i, 20);
+  expect(live.size).toBe(20);
+  expect([...live][0]).toBe(6);
+  expect(live.has(25)).toBe(true);
+});
+
+test("сброс при смене сервера: первый снимок нового сервера не даёт пачки уведомлений", async () => {
+  const { shown, stream, notifier } = setup(false);
+  stream.push(snapshot(row("a", "running"), row("b", "running")));
+  await flush();
+  notifier.stop();
+  expect(notifier.running()).toBe(0);
+  const next = new FakeStream();
+  notifier.connect(client(next));
+  next.push(snapshot(row("a", "done"), row("b", "error"), row("c", "waiting")));
+  await flush();
+  expect(shown).toEqual([]);
+  expect(notifier.running()).toBe(1);
+  notifier.stop();
 });

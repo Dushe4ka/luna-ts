@@ -121,7 +121,9 @@ export function Workshop({
     bridge.setOpenTask(openedId);
   }, [bridge, openedId]);
   const railRef = useRef(projects.rail);
-  railRef.current = projects.rail;
+  useEffect(() => {
+    railRef.current = projects.rail;
+  }, [projects.rail]);
   const [reveal, setReveal] = useState<string | null>(null);
   const { openTask, tasks } = projects;
   useEffect(
