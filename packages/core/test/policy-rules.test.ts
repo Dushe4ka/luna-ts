@@ -1047,7 +1047,7 @@ describe("Rules on Windows (test_policy_windows.py)", () => {
 describe("canonicalPattern", () => {
   test("раскрывает буквальное начало абсолютного шаблона, хвост с подстановкой не трогает", () => {
     const dir = mkdtempSync(join(tmpdir(), "шаблон-"));
-    const real = realpathSync(dir);
+    const real = realpathSync.native(dir);
     const alias = join(mkdtempSync(join(tmpdir(), "ссылка-")), "к");
     symlinkSync(dir, alias, "junction");
     const fwd = (p: string) => p.replaceAll("\\", "/");
