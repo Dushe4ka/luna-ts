@@ -142,6 +142,36 @@ describe("luna server ensure --json", () => {
     expect(old.base).not.toBe(started[0]?.base);
   });
 
+  test("refuseBusyRestart со старым мёртвым сервером — свежий запуск, не busy", async () => {
+    writeTokenFile({ port: 1, token: "old", pid: 999999, fingerprint: 1 }, env);
+    const started: Served[] = [];
+    const r = await run({
+      fingerprint: () => 2,
+      spawn: fakeSpawn(started),
+      isAlive: () => false,
+    });
+    expect(JSON.parse(r.out)).toMatchObject({ ok: true, started: true });
+    expect(started).toHaveLength(1);
+  });
+
+  test("без refuseBusyRestart занятый сервер другой версии перезапускается", async () => {
+    startOld();
+    const killed: number[] = [];
+    const started: Served[] = [];
+    const { ensureRunning } = await import("../src/server/run.ts");
+    const info = await ensureRunning({
+      env,
+      fingerprint: () => 2,
+      spawn: fakeSpawn(started),
+      kill: (pid) => killed.push(pid),
+      isAlive: () => killed.length === 0,
+      onWarn: () => {},
+      busyCheck: async () => ({ busy: true, version: "x" }),
+    });
+    expect(killed).toEqual([process.pid]);
+    expect(info.token).not.toBe("t");
+  });
+
   test("ошибка запуска — ok:false с текстом и код 1", async () => {
     const r = await run({
       fingerprint: () => 2,

@@ -110,14 +110,65 @@ describe("ServerSupervisor", () => {
     expect(readFileSync(logPath, "utf8")).toContain("boom");
   });
 
-  test("токен не попадает в журнал", async () => {
-    const sup = make(scripted(READY).spawn, []);
+  test("журнал: stderr есть, stdout с токеном не пишется", async () => {
+    const spawn: SpawnFn = () => fakeChild(`${READY}\nSECRET-line`, 0, "warn: hello\n");
+    const sup = make(spawn, []);
     await sup.start();
-    let log = "";
-    try {
-      log = readFileSync(logPath, "utf8");
-    } catch {}
+    const log = readFileSync(logPath, "utf8");
+    expect(log).toContain("warn: hello");
     expect(log).not.toContain("SECRET");
+  });
+
+  test("зависший /health → lost → перезапуск; spawn с windowsHide", async () => {
+    const states: ServerState[] = [];
+    const opts: unknown[] = [];
+    const spawn: SpawnFn = (_c, _a, o) => {
+      opts.push(o);
+      return fakeChild(READY);
+    };
+    const timers: Timers = {
+      ...noTimers,
+      // 3000 мс (таймаут /health) срабатывает сразу; таймаут запуска — нет
+      setTimeout: (cb, ms) => {
+        if (ms === 3000) queueMicrotask(cb);
+        return 1;
+      },
+    };
+    const sup = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn,
+      timers,
+      onState: (s) => states.push(s),
+      fetch: () => new Promise(() => {}),
+    });
+    await sup.start();
+    await sup.healthTick();
+    expect(states.map((s) => s.kind)).toEqual(["starting", "ready", "lost", "starting", "ready"]);
+    expect(opts[0]).toMatchObject({ windowsHide: true });
+  });
+
+  test("перезапуск не удался — проверка здоровья останавливается", async () => {
+    let cleared = 0;
+    const timers: Timers = { ...noTimers, clearInterval: () => void cleared++ };
+    const states: ServerState[] = [];
+    let n = 0;
+    const spawn: SpawnFn = () => fakeChild(n++ === 0 ? READY : "", n === 1 ? 0 : 1);
+    const sup = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn,
+      timers,
+      onState: (s) => states.push(s),
+      fetch: async () => ({ ok: false }),
+    });
+    await sup.start();
+    sup.healthLoop();
+    await sup.healthTick();
+    expect(states.at(-1)?.kind).toBe("failed");
+    expect(cleared).toBe(1);
   });
 
   test("потеря связи: lost(retrying) → один перезапуск → ready; второй сбой подряд → failed", async () => {

@@ -22,7 +22,7 @@ export interface ChildLike {
 export type SpawnFn = (
   command: string,
   args: string[],
-  options: { env: NodeJS.ProcessEnv },
+  options: { env: NodeJS.ProcessEnv; windowsHide: boolean },
 ) => ChildLike;
 
 type FetchFn = (url: string, init?: RequestInit) => Promise<{ ok: boolean }>;
@@ -37,6 +37,10 @@ export interface Timers {
 
 export interface ServerSupervisorOptions {
   binary: string[];
+  /**
+   * Полное окружение дочернего процесса (`process.env` + добавки): спавн с `env` заменяет
+   * окружение целиком, поэтому вызывающий обязан передать его целиком, а не одни добавки.
+   */
   env: NodeJS.ProcessEnv;
   spawn?: SpawnFn;
   onState: (s: ServerState) => void;
@@ -50,6 +54,8 @@ export interface ServerSupervisorOptions {
 }
 
 const HEALTH_INTERVAL_MS = 5000;
+/** Сколько ждать ответа `/health`: зависший сервер считается потерянным. */
+const HEALTH_TIMEOUT_MS = 3000;
 const START_TIMEOUT_MS = 30_000;
 
 /** Результат запуска подкоманды: stdout целиком и код выхода (`null` — не запустилась). */
@@ -153,7 +159,7 @@ export class ServerSupervisor {
       }
       this.restarted = true;
       this.opts.onState({ kind: "lost", retrying: true });
-      await this.start();
+      if ((await this.start()) === null) this.stopHealthLoop();
     } finally {
       this.checking = false;
     }
@@ -173,13 +179,20 @@ export class ServerSupervisor {
   }
 
   private async healthy(conn: ServerConnection): Promise<boolean> {
+    let timer: unknown = null;
     try {
-      const resp = await this.fetchFn(`${conn.url}/health`, {
-        headers: { Authorization: `Bearer ${conn.token}` },
+      const timeout = new Promise<boolean>((resolve) => {
+        timer = this.timers.setTimeout(() => resolve(false), HEALTH_TIMEOUT_MS);
       });
-      return resp.ok;
+      const check = this.fetchFn(`${conn.url}/health`, {
+        headers: { Authorization: `Bearer ${conn.token}` },
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      }).then((resp) => resp.ok);
+      return await Promise.race([check, timeout]);
     } catch {
       return false;
+    } finally {
+      if (timer !== null) this.timers.clearTimeout(timer);
     }
   }
 
@@ -198,7 +211,10 @@ export class ServerSupervisor {
       };
       let child: ChildLike;
       try {
-        child = this.spawnFn(command ?? "", [...head, ...args], { env: this.opts.env });
+        child = this.spawnFn(command ?? "", [...head, ...args], {
+          env: this.opts.env,
+          windowsHide: true,
+        });
       } catch (err) {
         this.log(`spawn: ${errText(err)}\n`);
         finish({ stdout, code: null, error: errText(err) });
