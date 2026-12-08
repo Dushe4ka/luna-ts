@@ -187,6 +187,32 @@ describe("ProjectsStore", () => {
     store.stop();
   });
 
+  test("settings_changed — сообщает onSettingsChanged, проекты не перечитывает", async () => {
+    let changed = 0;
+    const { client, calls } = fakeClient([
+      {
+        events: [
+          { event: "snapshot", sessions: [] },
+          { event: "settings_changed" },
+          { event: "settings_changed" },
+        ],
+        end: "hang",
+      },
+    ]);
+    const store = new ProjectsStore({
+      client,
+      scheduler: new ManualScheduler(),
+      delay: instantDelay([]),
+      onSettingsChanged: () => {
+        changed += 1;
+      },
+    });
+    store.start();
+    await until(() => changed === 2);
+    expect(calls.listProjects).toBe(1);
+    store.stop();
+  });
+
   test("session_status меняет счётчики проекта без нового listProjects", async () => {
     const scheduler = new ManualScheduler();
     const { client, calls } = fakeClient([

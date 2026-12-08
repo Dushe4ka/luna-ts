@@ -3,11 +3,11 @@
 // `confirm_full`) и правила «разрешено / спрашивать / запрещено» (`/permissions`). При первом
 // включении полного доступа — необязательное предложение добавить безопасные запреты.
 import type { LunaClient, Permissions, Settings, SettingsPatch } from "@luna/client";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { FullAccessDialog } from "../../components/FullAccessDialog.tsx";
 import { ACCESS_LABELS } from "../../lib/access.ts";
 import { ACCESS_ORDER, type AccessLevel } from "../../state/commands.ts";
-import { errorText } from "../../state/settings.ts";
+import { errorText, onSettingsChanged } from "../../state/settings.ts";
 import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 
 /** Что разрешает уровень (спека «Уровни доступа»). */
@@ -61,22 +61,33 @@ export function Access({ client, settings, patch }: AccessProps) {
   const [rules, setRules] = useState<Permissions | null>(null);
   const [rulesOutcome, setRulesOutcome] = useState<Outcome>(null);
   const [offer, setOffer] = useState(false);
+  // правила перечитываются на `settings_changed` (их мог поменять TUI или другой экран):
+  // запись целиком поверх устаревшего списка потеряла бы чужую правку
+  const [version, setVersion] = useState(0);
+  useEffect(() => onSettingsChanged(() => setVersion((v) => v + 1)), []);
+  // номер записи: чтение, начатое до записи, не затирает её ответ
+  const saves = useRef(0);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `version` — повод перечитать
   useEffect(() => {
     if (client === null) return;
     let alive = true;
+    const started = saves.current;
     client.getPermissions().then(
       (got) => {
-        if (alive) setRules(got);
+        if (alive && saves.current === started) setRules(got);
       },
       (err: unknown) => {
-        if (alive) setRulesOutcome({ kind: "error", text: errorText(err) });
+        // уже показанное сообщение (итог записи и т. п.) не затираем
+        if (alive && saves.current === started) {
+          setRulesOutcome((prev) => prev ?? { kind: "error", text: errorText(err) });
+        }
       },
     );
     return () => {
       alive = false;
     };
-  }, [client]);
+  }, [client, version]);
 
   const level = settings?.access ?? null;
 
@@ -113,6 +124,7 @@ export function Access({ client, settings, patch }: AccessProps) {
   /** Записать правила целиком; ответ сервера — новые правила. */
   const save = async (next: Permissions): Promise<boolean> => {
     if (client === null) return false;
+    saves.current += 1;
     setRulesOutcome({ kind: "busy", text: "Сохраняю…" });
     try {
       setRules(await client.putPermissions(next));

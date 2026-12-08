@@ -17,6 +17,7 @@ import { isCustomServerDown, unreachableProvider } from "../../src/renderer/src/
 import { readAppearance, useAppearance } from "../../src/renderer/src/state/appearance.ts";
 import { useTaskState } from "../../src/renderer/src/state/commands.ts";
 import type { OpenTask } from "../../src/renderer/src/state/projects.ts";
+import { settingsChanged } from "../../src/renderer/src/state/settings.ts";
 import { Settings, type SettingsSection } from "../../src/renderer/src/views/Settings.tsx";
 import { SAFE_DENIES } from "../../src/renderer/src/views/settings/Access.tsx";
 import { KEY_SAVED, TOOLS_NO } from "../../src/renderer/src/views/settings/ModelServer.tsx";
@@ -178,7 +179,11 @@ function fake(opts: FakeOptions = {}) {
       };
     },
   } as unknown as LunaClient;
-  return { client, calls };
+  /** Правила поменял кто-то другой (TUI, другой экран). */
+  const setRules = (next: Permissions) => {
+    rules = next;
+  };
+  return { client, calls, setRules };
 }
 
 async function settle() {
@@ -458,6 +463,24 @@ describe("Доступ", () => {
     expect(q.queryByText("Добавить безопасные запреты?")).toBeNull();
     expect(view.container.textContent).toContain("безопасные запреты предложим позже");
     expect(window.localStorage.getItem("luna.safeDeniesOffered")).toBeNull();
+  });
+
+  test("settings_changed — список правил перечитывается, чужая правка не теряется", async () => {
+    const { view, calls, setRules } = await mount("access", {
+      rules: { allow: [], ask: [], deny: ["fs:.env"] },
+    });
+    const q = within(view.container);
+    expect(q.getByRole("list", { name: "Запрещено" }).textContent).toContain("fs:.env");
+    // правило добавили в TUI: сервер шлёт settings_changed
+    setRules({ allow: ["read:*"], ask: [], deny: ["fs:.env"] });
+    await act(async () => {
+      settingsChanged();
+    });
+    await settle();
+    expect(q.getByRole("list", { name: "Разрешено" }).textContent).toContain("read:*");
+    // запись идёт поверх свежего списка
+    await click(q.getByRole("button", { name: "Удалить правило fs:.env" }));
+    expect(calls.put.at(-1)).toEqual({ allow: ["read:*"], ask: [], deny: [] });
   });
 
   test("подсказка: правила — для новых задач, открытые — после /reload", async () => {

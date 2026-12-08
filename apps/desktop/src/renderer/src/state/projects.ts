@@ -2,6 +2,7 @@
 import type { LunaClient, ProjectRow, SessionStatusRow } from "@luna/client";
 import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { settingsChanged } from "./settings.ts";
 
 /** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
 export const PERSONAL_KEY = "personal";
@@ -150,7 +151,13 @@ export function useProjects(
   const store = useMemo(() => {
     // без клиента остаётся прежнее (уже остановленное) хранилище с его последним снимком
     if (client === null) return last.current;
-    return new ProjectsStore(scheduler === undefined ? { client } : { client, scheduler });
+    // `settings_changed` сервера (в том числе от TUI) — всем перечитать настройки и правила
+    const onSettingsChanged = () => settingsChanged();
+    return new ProjectsStore(
+      scheduler === undefined
+        ? { client, onSettingsChanged }
+        : { client, scheduler, onSettingsChanged },
+    );
   }, [client, scheduler]);
   last.current = store;
   useEffect(() => {
