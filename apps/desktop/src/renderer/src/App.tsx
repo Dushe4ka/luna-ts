@@ -12,7 +12,7 @@ import { useSessionCache } from "./state/session-cache.ts";
 import { useSettings } from "./state/settings.ts";
 import { useTheme } from "./state/theme.ts";
 import { Chat } from "./views/Chat.tsx";
-import { Connecting, LostBanner } from "./views/Connecting.tsx";
+import { Connecting, ConnectingScreen, LostBanner } from "./views/Connecting.tsx";
 import { Settings, type SettingsSection } from "./views/Settings.tsx";
 import { Wizard } from "./views/Wizard.tsx";
 import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
@@ -106,9 +106,9 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
           {reconnecting && <LostBanner />}
           {(client === null && !hadClient) ||
           (firstRun.wizard === null && settingsError === null) ? (
-            <main className="connecting" aria-busy="true">
-              <p className="connecting__title">Подключаюсь к Luna…</p>
-            </main>
+            <ConnectingScreen platform={bridge.platform} busy>
+              <p className="connecting__title connecting__title--pending">Подключаюсь к Luna…</p>
+            </ConnectingScreen>
           ) : firstRun.wizard === true ? (
             <Wizard client={client} bridge={bridge} onDone={finishWizard} />
           ) : (
@@ -123,7 +123,11 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
           )}
         </>
       ) : (
-        <Connecting state={state} onRetry={() => void bridge.retryServer()} />
+        <Connecting
+          state={state}
+          platform={bridge.platform}
+          onRetry={() => void bridge.retryServer()}
+        />
       )}
     </div>
   );

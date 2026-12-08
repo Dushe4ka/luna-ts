@@ -474,7 +474,7 @@
 
 .st-warn {
   padding: var(--space-2) var(--space-3);
-  border-left: var(--space-1) solid var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
   border-radius: var(--radius-s);
   background: color-mix(in srgb, var(--warning) 10%, transparent);
   color: var(--text);
@@ -501,10 +501,9 @@
   display: grid;
   gap: var(--space-1);
   padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-left: var(--space-1) solid var(--success);
+  border: 1px solid color-mix(in srgb, var(--success) 40%, var(--border));
   border-radius: var(--radius);
-  background: var(--surface);
+  background: color-mix(in srgb, var(--success) 8%, var(--surface));
   font-size: var(--fs-13);
 }
 
@@ -513,7 +512,8 @@
 }
 
 .st-check-result--bad {
-  border-left-color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
 }
 
 .st-check-result__warn {

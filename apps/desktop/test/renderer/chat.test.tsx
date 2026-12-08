@@ -352,6 +352,27 @@ describe("лента", () => {
     expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
   });
 
+  test("ошибка провайдера: коротко, полный текст под «Подробнее», «Повторить» шлёт ещё раз", async () => {
+    const { view, turn, session, calls } = await mount();
+    await act(async () => {
+      void session().send("сделай");
+    });
+    const message = "fake: HTTP 400: модель не загружена на сервере";
+    turn.push({ event: "error", message, kind: "provider" });
+    turn.close();
+    await settle();
+    const bubble = view.getByText("Модель не загружена на сервере").closest(".msg") as HTMLElement;
+    expect(bubble.classList.contains("msg--error")).toBe(true);
+    const details = bubble.querySelector("details") as HTMLElement;
+    expect(within(details).getByText("Подробнее")).toBeTruthy();
+    expect(within(details).getByText(message)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(bubble).getByRole("button", { name: "Повторить" }));
+    });
+    await settle();
+    expect(calls.send).toEqual(["сделай", "сделай"]);
+  });
+
   test("свой сервер модели недоступен — подсказка и «Проверить подключение»", async () => {
     const opened: string[] = [];
     const { view, turn, session } = await mount({

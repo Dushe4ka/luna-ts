@@ -2,11 +2,13 @@
 // Задачи выбранного проекта: «Новая задача», фильтр, строки со статусом и временем.
 // В узком окне — столбец значков: статус и название остаются в подписи кнопки.
 import type { SessionStatusRow } from "@luna/client";
-import { taskErrorText } from "../../../shared/server-errors.ts";
+import { SERVER_INTERRUPTED, taskErrorText } from "../../../shared/server-errors.ts";
+import { modelErrorText } from "../lib/model-error.ts";
 import { displayTitle, usePendingTitles } from "../state/pending-titles.ts";
 import { formatWhen, STATUS_TEXT, type TaskFilter } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./StatusDot.tsx";
+import { plural } from "./ToolSummary.tsx";
 
 interface TaskListProps {
   title: string;
@@ -32,10 +34,26 @@ function matches(filter: TaskFilter, task: SessionStatusRow): boolean {
   return true;
 }
 
+/** Задача оборвалась перезапуском сервера: о таких — одна строка над списком. */
+const interrupted = (task: SessionStatusRow): boolean =>
+  task.status === "error" && task.error === SERVER_INTERRUPTED;
+
+/** Текст ошибки задачи для строки: без имени провайдера и HTTP-кода. */
+function errorText(error: string): string {
+  return modelErrorText(error) ?? taskErrorText(error);
+}
+
 /** Статус словами; у ошибки — её текст. */
 function statusText(task: SessionStatusRow): string {
-  if (task.status === "error" && task.error) return `ошибка: ${taskErrorText(task.error)}`;
+  if (interrupted(task)) return "прервана перезапуском";
+  if (task.status === "error" && task.error) return `ошибка: ${errorText(task.error)}`;
   return STATUS_TEXT[task.status];
+}
+
+/** «N задач прервано перезапуском Luna». */
+export function interruptedText(count: number): string {
+  const verb = plural(count, ["прервана", "прерваны", "прервано"]);
+  return `${count} ${plural(count, ["задача", "задачи", "задач"])} ${verb} перезапуском Luna`;
 }
 
 export function TaskList({
@@ -55,6 +73,7 @@ export function TaskList({
   usePendingTitles();
   const active = tasks.filter((t) => ACTIVE.has(t.status)).length;
   const waiting = tasks.filter((t) => t.status === "waiting").length;
+  const cut = tasks.filter(interrupted).length;
   const shown = tasks.filter((t) => matches(filter, t));
   const now = Date.now();
   const chip = (value: TaskFilter, label: string, count: number) => (
@@ -112,6 +131,11 @@ export function TaskList({
           {compact && <span className="visually-hidden">{error}</span>}
         </p>
       )}
+      {cut > 0 && (
+        <p className="tasks__notice tasks__notice--cut" role="status">
+          {interruptedText(cut)}
+        </p>
+      )}
       {shown.length === 0 ? (
         !compact && (
           <p className="tasks__empty">
@@ -148,13 +172,19 @@ export function TaskList({
                       <span className="task__meta">
                         {status && (
                           <span className={`task__status task__status--${task.status}`}>
-                            {task.status === "error" ? STATUS_TEXT.error : status}
+                            {interrupted(task)
+                              ? "прервана"
+                              : task.status === "error"
+                                ? STATUS_TEXT.error
+                                : status}
                           </span>
                         )}
                         <span className="task__time">{formatWhen(task.updated, now)}</span>
                       </span>
-                      {task.status === "error" && task.error && (
-                        <span className="task__error">{taskErrorText(task.error)}</span>
+                      {task.status === "error" && task.error && !interrupted(task) && (
+                        <span className="task__error" title={task.error}>
+                          {errorText(task.error)}
+                        </span>
                       )}
                     </span>
                   )}

@@ -115,9 +115,10 @@ describe("экраны подключения", () => {
   test("busy-other — другая версия и «Повторить»", async () => {
     const { bridge, calls } = fakeBridge({ kind: "busy-other", version: "0.9.0" });
     const view = render(<App bridge={bridge} makeClient={fakeClients().makeClient} />);
+    expect(view.getByRole("heading", { name: "Работает другая версия Luna (0.9.0)" })).toBeTruthy();
     expect(
       view.getByText(
-        "Работает другая версия Luna (0.9.0). Дождитесь окончания задач или закройте её",
+        "Дождитесь окончания задач в другой Luna или закройте её, затем нажмите «Повторить».",
       ),
     ).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "Повторить" }));

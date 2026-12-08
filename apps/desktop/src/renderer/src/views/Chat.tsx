@@ -90,30 +90,51 @@ export function Chat({
     [openExternal],
   );
 
-  const errorHint = useCallback(
-    (text: string): ReactNode => {
-      if (customProviders === undefined || !isCustomServerDown(text, customProviders)) return null;
-      return (
-        <div className="msg__hint">
-          <p className="msg__hint-title">{SERVER_DOWN_TITLE}</p>
-          <p className="msg__hint-text">{SERVER_DOWN_HINT}</p>
-          {onCheckConnection !== undefined && (
-            <button type="button" className="btn btn--small" onClick={onCheckConnection}>
-              Проверить подключение
-            </button>
-          )}
-        </div>
-      );
-    },
-    [customProviders, onCheckConnection],
-  );
-
   const last = view.items.at(-1);
   const writing =
     (last?.kind === "assistant" && !last.done && last.text.trim() !== "") ||
     (last?.kind === "tool" && last.status === "running");
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   const thinking = working && !writing && view.approvals.length === 0;
+
+  // «Повторить» под последней ошибкой: отправить последнюю реплику пользователя ещё раз
+  const lastAsk = view.items.findLast((item) => item.kind === "user")?.text ?? null;
+  const canRetry = lastAsk !== null && !working && !readOnly && client !== null && session.live;
+  const { send } = session;
+  const retry = useCallback(() => {
+    if (lastAsk !== null) void send(lastAsk);
+  }, [send, lastAsk]);
+
+  const errorHint = useCallback(
+    (text: string, isLast: boolean): ReactNode => {
+      const serverDown = customProviders !== undefined && isCustomServerDown(text, customProviders);
+      const offerRetry = isLast && canRetry;
+      if (!serverDown && !offerRetry) return null;
+      return (
+        <div className="msg__hint">
+          {serverDown && (
+            <>
+              <p className="msg__hint-title">{SERVER_DOWN_TITLE}</p>
+              <p className="msg__hint-text">{SERVER_DOWN_HINT}</p>
+            </>
+          )}
+          <div className="msg__actions">
+            {offerRetry && (
+              <button type="button" className="btn btn--small" onClick={retry}>
+                Повторить
+              </button>
+            )}
+            {serverDown && onCheckConnection !== undefined && (
+              <button type="button" className="btn btn--small" onClick={onCheckConnection}>
+                Проверить подключение
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    },
+    [customProviders, onCheckConnection, canRetry, retry],
+  );
 
   return (
     <section className="chat" aria-label="Задача">

@@ -105,7 +105,7 @@ export function Feed({
       }}
     >
       <div className="feed__thread" role="log" aria-label="Лента задачи" aria-busy={thinking}>
-        {rows.map((row) =>
+        {rows.map((row, index) =>
           row.kind === "tools" ? (
             <div key={row.key} className="feed__row feed__row--luna">
               <ToolSummary items={row.items} />
@@ -115,7 +115,12 @@ export function Feed({
               key={row.key}
               className={`feed__row feed__row--${row.item.kind === "user" ? "user" : "luna"}`}
             >
-              <Bubble item={row.item} onLink={onLink} errorHint={errorHint} />
+              <Bubble
+                item={row.item}
+                onLink={onLink}
+                errorHint={errorHint}
+                last={index === rows.length - 1}
+              />
             </div>
           ),
         )}

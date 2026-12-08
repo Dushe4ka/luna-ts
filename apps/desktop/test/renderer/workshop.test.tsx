@@ -10,6 +10,7 @@ import {
 import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
+import { interruptedText } from "../../src/renderer/src/components/TaskList.tsx";
 import { rememberTitle, resetPendingTitles } from "../../src/renderer/src/state/pending-titles.ts";
 import { formatWhen, initials } from "../../src/renderer/src/state/projects.ts";
 import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
@@ -341,18 +342,21 @@ describe("список задач", () => {
     expect(text("w")).toContain("нужно решение");
     expect(text("ok")).toContain("готово");
     expect(text("bad")).toContain("Модель недоступна");
+    expect(view.queryByText(/прерван/)).toBeNull();
     const full = list.querySelector('[data-task="full"]') as HTMLElement;
     expect(within(full).getByLabelText("Полный доступ")).toBeTruthy();
     expect(list.querySelector('[data-task="run"] [aria-label="Полный доступ"]')).toBeNull();
   });
 
-  test("ошибка сервера «interrupted by a restart» — по-русски; безымянная задача — по тексту", async () => {
+  test("прерванные перезапуском — одна строка над списком; безымянная задача — по тексту", async () => {
     resetPendingTitles();
     rememberTitle("q2", "  Обнови   зависимости\nи тесты ");
     const { view } = await mount(
       [project(SHOP, "shop-api")],
       [
         task("cut", SHOP, "error", { error: SERVER_INTERRUPTED }),
+        task("cut2", SHOP, "error", { error: SERVER_INTERRUPTED }),
+        task("cut3", SHOP, "error", { error: SERVER_INTERRUPTED }),
         task("q2", SHOP, "queued", { title: "" }),
         task("q3", SHOP, "queued", { title: "" }),
       ],
@@ -360,11 +364,31 @@ describe("список задач", () => {
     const list = view.getByRole("list", { name: "Задачи" });
     const text = (id: string) =>
       (list.querySelector(`[data-task="${id}"]`) as HTMLElement).textContent ?? "";
-    expect(text("cut")).toContain("Прервано перезапуском Luna");
+    // одна строка на все прерванные, под строками — только метка статуса
+    expect(view.getAllByText("3 задачи прерваны перезапуском Luna")).toHaveLength(1);
+    expect(text("cut")).toContain("прервана");
+    expect(text("cut")).not.toContain("Прервано перезапуском Luna");
     expect(text("cut")).not.toContain("interrupted");
     expect(text("q2")).toContain("Обнови зависимости и тесты");
     expect(text("q3")).toContain("Новая задача");
     resetPendingTitles();
+  });
+
+  test("ошибка провайдера — без имени и HTTP-кода, полный текст в подсказке", async () => {
+    const full = "fake: HTTP 400: модель не загружена на сервере";
+    const { view } = await mount(
+      [project(SHOP, "shop-api")],
+      [task("bad", SHOP, "error", { error: full })],
+    );
+    const short = view.getByText("Модель не загружена на сервере");
+    expect(short.getAttribute("title")).toBe(full);
+    expect(view.queryByText(/HTTP 400/)).toBeNull();
+  });
+
+  test("число прерванных — с согласованием", () => {
+    expect(interruptedText(1)).toBe("1 задача прервана перезапуском Luna");
+    expect(interruptedText(5)).toBe("5 задач прервано перезапуском Luna");
+    expect(interruptedText(22)).toBe("22 задачи прерваны перезапуском Luna");
   });
 
   test("фильтр: все / идут / ждут", async () => {
