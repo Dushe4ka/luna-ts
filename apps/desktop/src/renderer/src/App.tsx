@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge } from "../../shared/bridge.ts";
+import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
 import { useSessionCache } from "./state/session-cache.ts";
@@ -29,11 +30,21 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   const sessions = useSessionCache(client);
   // одна функция на мост: Markdown не пересобирает настройки на каждую перерисовку
   const openExternal = useCallback((url: string) => bridge.openExternal(url), [bridge]);
+  const listFiles = useCallback(
+    (workdir: string, prefix: string) => bridge.listFiles(workdir, prefix),
+    [bridge],
+  );
   const renderTask = useCallback(
     (slot: TaskSlot) => (
-      <Chat key={slot.sessionId} {...slot} cache={sessions} openExternal={openExternal} />
+      <Chat
+        key={slot.sessionId}
+        {...slot}
+        cache={sessions}
+        openExternal={openExternal}
+        composer={(session) => <Composer {...slot} session={session} listFiles={listFiles} />}
+      />
     ),
-    [sessions, openExternal],
+    [sessions, openExternal, listFiles],
   );
   return (
     <div className="app">

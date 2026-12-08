@@ -3,6 +3,7 @@
 import type { LunaClient } from "@luna/client";
 import { useEffect, useState } from "react";
 import { accessLabel } from "../lib/access.ts";
+import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
 
 interface InfoPanelProps {
@@ -29,8 +30,10 @@ export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPane
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const id = task?.id ?? null;
   const workdir = task?.workdir ?? null;
+  // поле ввода сменило уровень доступа или модель — сведения перечитываются
+  const version = useTaskStateVersion(id);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `status` — повод перечитать: после хода меняются модель и расход
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `status` и `version` — поводы перечитать: после хода и команд меняются модель, доступ и расход
   useEffect(() => {
     if (client === null || id === null || workdir === null || readOnly) return;
     let alive = true;
@@ -56,7 +59,7 @@ export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPane
     return () => {
       alive = false;
     };
-  }, [client, id, workdir, status, readOnly]);
+  }, [client, id, workdir, status, readOnly, version]);
 
   return (
     <aside className="info" aria-label="О задаче">

@@ -117,10 +117,14 @@ function commandName(line: string): string {
   return space === -1 ? line : line.slice(0, space);
 }
 
-/** Можно ли отправить строку во время хода (Python `_allowed_while_busy`). */
+/**
+ * Можно ли отправить строку во время хода (Python `_allowed_while_busy`). `/access <уровень>`
+ * уходит на сервер: понизить уровень посреди хода он разрешает, повышение отклонит сам.
+ */
 export function allowedWhileBusy(line: string, commands: readonly CommandInfo[]): boolean {
   const name = commandName(line);
   if (name === "/help" || name === "/clear" || name === "/exit" || name === "/quit") return true;
+  if (name === "/access" && line.slice(name.length).trim() !== "") return true;
   return commands.some((c) => c.name === name && c.kind === "read");
 }
 

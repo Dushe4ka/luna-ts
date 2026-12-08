@@ -304,6 +304,17 @@ describe("отправка и правила хода", () => {
     });
   });
 
+  test("во время хода /access <уровень> уходит на сервер (решает он), /access без уровня — нет", async () => {
+    await withInput({ commands: CMDS, busy: true }, async (setup, calls) => {
+      for (const line of ["/access ask", "/access edits --project", "/access"]) {
+        await type(setup, line); // /access нет в CMDS: список не открывается
+        await press(setup, () => setup.mockInput.pressEnter());
+      }
+      expect(calls.submitted).toEqual(["/access ask", "/access edits --project"]);
+      expect(calls.refused).toEqual(["Дождитесь окончания ответа."]);
+    });
+  });
+
   test("во время хода разрешены /help, /exit, /quit; /clear отклоняется", async () => {
     await withInput({ commands: CMDS, busy: true }, async (setup, calls) => {
       for (const line of ["/help", "/exit", "/quit", "/clear"]) {

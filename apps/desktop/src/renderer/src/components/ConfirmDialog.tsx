@@ -3,6 +3,12 @@
 // безопасной кнопке. Основа и для других диалогов (полный доступ и т. п.).
 import { type ReactNode, useEffect, useId, useRef } from "react";
 
+/**
+ * Открытые диалоги, верхний — последним. Слушатели клавиш висят на документе у каждого
+ * диалога, а Esc и Tab обрабатывает только верхний: Esc закрывает один диалог, а не все.
+ */
+const openDialogs: symbol[] = [];
+
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -41,11 +47,13 @@ export function ConfirmDialog({
   useEffect(() => {
     // фокус вернётся туда, откуда диалог открыли
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const me = Symbol("dialog");
+    openDialogs.push(me);
     safe.current?.focus();
     // клавиши слушаем на всём документе: Esc и Tab работают, даже если фокус ушёл из диалога
     const onKeyDown = (event: KeyboardEvent) => {
       const box = dialog.current;
-      if (box === null) return;
+      if (box === null || openDialogs.at(-1) !== me) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -70,6 +78,7 @@ export function ConfirmDialog({
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
+      openDialogs.splice(openDialogs.indexOf(me), 1);
       before?.focus();
     };
   }, []);
