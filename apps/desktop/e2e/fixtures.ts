@@ -45,8 +45,11 @@ function inherited(): Record<string, string> {
   return out;
 }
 
-/** Временное окружение и поддельная модель. */
-export async function makeEnv(): Promise<E2eEnv> {
+/**
+ * Временное окружение и поддельная модель. `configured: false` — модель не настроена (пустой
+ * конфиг): окно откроет мастер первого запуска.
+ */
+export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
   // реальный путь: на macOS временный каталог — ссылка (/var → /private/var), на Windows в нём
   // бывают короткие имена (RUNNER~1), а сервер сравнивает реальные пути
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "luna-e2e-")));
@@ -65,19 +68,21 @@ export async function makeEnv(): Promise<E2eEnv> {
 
   const fake = await startFakeModel();
   mkdirSync(join(config, "luna"), { recursive: true });
-  writeFileSync(
-    join(config, "luna", "config.toml"),
-    [
-      "[model]",
-      'provider = "fake"',
-      `name = "${FAKE_MODEL}"`,
-      "",
-      "[provider.custom.fake]",
-      `base_url = "${fake.baseUrl}"`,
-      `default_model = "${FAKE_MODEL}"`,
-      "",
-    ].join("\n"),
-  );
+  if (configured) {
+    writeFileSync(
+      join(config, "luna", "config.toml"),
+      [
+        "[model]",
+        'provider = "fake"',
+        `name = "${FAKE_MODEL}"`,
+        "",
+        "[provider.custom.fake]",
+        `base_url = "${fake.baseUrl}"`,
+        `default_model = "${FAKE_MODEL}"`,
+        "",
+      ].join("\n"),
+    );
+  }
 
   const env: Record<string, string> = {
     ...inherited(),

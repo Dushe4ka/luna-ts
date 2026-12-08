@@ -38,6 +38,8 @@ export interface FakeModel {
   hold(marker: string): Gate;
   /** Ответ после результата инструмента ждёт `open()` ворот. */
   holdAfterTool(): Gate;
+  /** Запросы с `marker` в тексте пользователя получают ошибку 400 от «сервера модели». */
+  failOn(marker: string): void;
   close(): Promise<void>;
 }
 
@@ -62,6 +64,43 @@ function toolNames(body: Json): string[] {
   });
 }
 
+/** Длинный ответ с разметкой и блоком кода (снимки экранов). */
+export const LONG_MD = [
+  "## Структура проекта",
+  "",
+  "Сайт собран из трёх частей: **страницы**, *стили* и небольшой скрипт сборки.",
+  "",
+  "1. `index.html` — главная страница с меню и формой обратной связи;",
+  "2. `styles/main.css` — общие стили, переменные цвета и сетка;",
+  "3. `build.ts` — собирает страницы и сжимает картинки.",
+  "",
+  "> Перед публикацией стоит проверить ссылки и размеры картинок.",
+  "",
+  "Пример функции сборки:",
+  "",
+  "```ts",
+  "export async function build(pages: string[]): Promise<void> {",
+  "  for (const page of pages) {",
+  "    const html = await render(page);",
+  '    await write(join("dist", page), minify(html));',
+  "  }",
+  "}",
+  "```",
+  "",
+  "- Тестов пока нет — могу добавить проверку ссылок.",
+  "- В `README.md` нет инструкции по запуску.",
+].join("\n");
+
+/** Содержимое нового markdown-файла (карточка подтверждения покажет его как diff). */
+const NOTES_MD = [
+  "# Заметки по сайту",
+  "",
+  "- Проверить ссылки в меню",
+  "- Сжать картинки на главной",
+  "- Добавить инструкцию по запуску",
+  "",
+].join("\n");
+
 /** Что ответить: проверка — вызов `ping`; «напиши файл X» — `write_file`; иначе — текст. */
 function decide(body: Json): Reply {
   const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
@@ -73,8 +112,10 @@ function decide(body: Json): Reply {
   const said = textOf(user?.content);
   const file = /напиши файл\s+(\S+)/i.exec(said);
   if (file !== null && tools.includes("write_file")) {
-    return { tool: "write_file", args: { file_path: file[1], content: "привет из e2e\n" } };
+    const content = file[1]?.endsWith(".md") ? NOTES_MD : "привет из e2e\n";
+    return { tool: "write_file", args: { file_path: file[1], content } };
   }
+  if (/расскажи/i.test(said)) return { text: LONG_MD };
   return { text: `Ответ Luna: ${said.trim().slice(0, 40)}` };
 }
 
@@ -169,6 +210,7 @@ export async function startFakeModel(): Promise<FakeModel> {
   let maxInFlight = 0;
   const holds = new Map<string, Gate>();
   let afterTool: Gate | null = null;
+  const failing = new Set<string>();
 
   const server = createServer((req, res) => {
     void (async () => {
@@ -198,6 +240,11 @@ export async function startFakeModel(): Promise<FakeModel> {
           if (said.includes(marker)) await gate.wait();
         }
         if (messages.at(-1)?.role === "tool" && afterTool !== null) await afterTool.wait();
+        if ([...failing].some((marker) => said.includes(marker))) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "модель не загружена на сервере" } }));
+          return;
+        }
         const reply = decide(body);
         if (body.stream === true) streamReply(res, reply);
         else jsonReply(res, reply);
@@ -220,6 +267,9 @@ export async function startFakeModel(): Promise<FakeModel> {
       const gate = new Gate();
       holds.set(marker, gate);
       return gate;
+    },
+    failOn(marker) {
+      failing.add(marker);
     },
     holdAfterTool() {
       afterTool = new Gate();
