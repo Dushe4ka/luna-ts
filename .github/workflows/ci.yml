@@ -48,6 +48,8 @@ jobs:
       - run: bun run typecheck
       - run: bun test apps/desktop
       - run: bun run desktop:dist -- --dir
+      # упакованный luna из ресурсов приложения: ensure → /health → stop, временные HOME/XDG/APPDATA
+      - run: bun run desktop:smoke
       # e2e: собранное окно (app://) + сервер `bun apps/luna/src/cli.ts` + поддельная модель
       # на 127.0.0.1; временные HOME/XDG/APPDATA — настоящие настройки раннера не трогаются
       - run: bun run desktop:e2e

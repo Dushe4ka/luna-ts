@@ -19,6 +19,7 @@
     "desktop:dev": "bun run --cwd apps/desktop dev",
     "desktop:build": "bun run --cwd apps/desktop build",
     "desktop:dist": "bun scripts/desktop/dist.ts",
+    "desktop:smoke": "bun scripts/desktop/smoke-packaged.ts",
     "desktop:e2e": "bun run desktop:build && bun run --cwd apps/desktop e2e",
     "desktop:screens": "bun run desktop:build && bun run --cwd apps/desktop screens"
   },
