@@ -269,7 +269,9 @@ or `{"base_url", "key"?, "model"?}` for an address not saved yet. It asks `GET
 The answer is always `200`: `{"ok", "latency_ms", "models": [...], "tools": "yes"
 | "no" | "unknown", "context", "error"}`; a failure is `ok: false` with a
 scrubbed `error` (the key never appears). In offline mode a server off the local
-network is not contacted. A malformed body is `400 invalid_request`.
+network is not contacted. The chat request is made only when a model is known (from
+the request, the provider's default, or the first `/models` entry); otherwise
+`tools` is `"unknown"`. A malformed body is `400 invalid_request`.
 
 ### `GET /sessions/{id}/messages`
 
