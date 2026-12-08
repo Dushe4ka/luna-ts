@@ -329,6 +329,12 @@ for (const { id: theme, label } of THEMES) {
       await sendState(run, { kind: "busy-other", version: "0.9.0" });
       await expect(page().getByText(/Работает другая версия Luna \(0\.9\.0\)/)).toBeVisible();
       await shoot(run, "09-busy-other", theme);
+      // подтверждение: вуаль на всё окно, а не только на стеклянную карточку
+      await page().getByRole("button", { name: "Остановить другую версию" }).click();
+      await expect(page().getByRole("alertdialog")).toBeVisible();
+      await shoot(run, "09b-busy-other-confirm", theme);
+      await page().keyboard.press("Escape");
+      await expect(page().getByRole("alertdialog")).toBeHidden();
     });
 
     test("10. «Не удалось запустить Luna»", async () => {
