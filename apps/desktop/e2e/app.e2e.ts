@@ -1,6 +1,6 @@
 // e2e: настоящее окно Electron (собранное, app:// с CSP) + настоящий сервер Luna + поддельная
 // модель. Один запуск приложения на все сценарии: они идут по порядку и продолжают друг друга.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type ElectronApplication, expect, type Locator, type Page, test } from "@playwright/test";
 import {
@@ -39,7 +39,7 @@ test.afterAll(async ({}, testInfo) => {
     await stopTrace(testInfo.outputPath("electron-trace.zip"));
     await app.close().catch(() => {});
   }
-  // свой сервер Luna — только он, по pid этого запуска
+  // свой сервер Luna — только он, по pid этого запуска (сценарий 7 уже подтвердил выход — `null`)
   if (pid !== null && alive(pid)) {
     try {
       process.kill(pid);
@@ -152,12 +152,21 @@ test("4. «Личное»: вопрос-ответ не создаёт папк�
   await page.getByRole("button", { name: "Новая задача" }).click();
   await send("Сколько будет 2+2?");
   await expect(feed()).toContainText("Ответ Luna: Сколько будет 2+2?");
-  // папка «Личного» есть (с кириллицей в пути), но папки беседы в ней нет
+  // ход закончился (открытая задача просмотрена — idle): позже папка уже не появится
+  await expect(taskRow(0)).toHaveClass(/task--idle/);
+  // папка «Личного» есть (с кириллицей в пути), но папки беседы в ней нет — и не появляется
+  // в течение окна устойчивости
   expect(existsSync(e2e.personal)).toBe(true);
-  const dirs = readdirSync(e2e.personal, { withFileTypes: true }).filter(
-    (d) => d.isDirectory() && !d.name.startsWith("."),
-  );
-  expect(dirs.map((d) => d.name)).toEqual([]);
+  const materials = () =>
+    readdirSync(e2e.personal, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+      .map((d) => d.name);
+  const until = Date.now() + 1500;
+  while (Date.now() < until) {
+    expect(materials()).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  expect(materials()).toEqual([]);
 });
 
 test("6. «Проверить подключение» — модель вызывает инструменты", async () => {
@@ -187,11 +196,19 @@ test("7. выход — процессов luna от этого запуска �
   const appPid = app.process().pid;
   expect(pid).not.toBeNull();
   expect(alive(pid as number)).toBe(true);
-  await stopTrace(testInfo.outputPath("electron-trace.zip"));
+  // трасса окна пишется до закрытия (после него контекста нет); сохраняем её всегда и
+  // удаляем ниже, если сценарий прошёл — падение в проверках после выхода её сохранит
+  const trace = testInfo.outputPath("electron-trace.zip");
+  await app
+    .context()
+    .tracing.stop({ path: trace })
+    .catch(() => {});
   closed = true;
   await app.close();
   await expect.poll(() => alive(pid as number), { timeout: 15_000 }).toBe(false);
+  pid = null;
   if (appPid !== undefined) expect(alive(appPid)).toBe(false);
   // сервер убрал за собой server.json
   expect(serverPid(e2e)).toBeNull();
+  if (!failed) rmSync(trace, { force: true });
 });
