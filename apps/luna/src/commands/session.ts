@@ -505,6 +505,17 @@ register(
     } catch (err) {
       return notices("error", `/access failed: ${errorText(err)}`);
     }
-    return commandResult({ notices: accessNotices(level, scope), effects: { access: level } });
+    const out = accessNotices(level, scope);
+    // ниже full, а `[access.projects]` держит full папки: новые сессии здесь начнутся с full
+    if (level !== "full" && env.folderAccess?.() === "full") {
+      out.push(
+        notice(
+          "warn",
+          "this folder still has full access for new sessions ([access.projects] in the " +
+            `user config); run /access ${level} --project to clear it`,
+        ),
+      );
+    }
+    return commandResult({ notices: out, effects: { access: level } });
   },
 );

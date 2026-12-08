@@ -106,6 +106,10 @@ export class ServerEnv implements CommandEnv {
     this.cached = null;
   }
 
+  folderAccess(): AccessLevel | null {
+    return this.rt.configAccess();
+  }
+
   liveTasks(): boolean {
     return this.rt.hasLiveTasks;
   }

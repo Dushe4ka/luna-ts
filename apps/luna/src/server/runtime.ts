@@ -298,6 +298,17 @@ export class SessionRuntime {
     return this.state.access ?? this.displayConfig().access;
   }
 
+  /** Уровень доступа из конфига без уровня сессии (свежий); неверный конфиг — `null`. */
+  configAccess(): AccessLevel | null {
+    try {
+      return loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir })
+        .access;
+    } catch (err) {
+      if (!(err instanceof LunaConfigError)) throw err;
+      return null;
+    }
+  }
+
   /** Уровень доступа этой сессии (`null` — из конфига); сохраняется в состоянии сессии. */
   setAccess(level: AccessLevel | null): void {
     this.state.access = level;

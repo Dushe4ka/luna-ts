@@ -144,3 +144,20 @@ test("в auto запись вне проекта отклоняется", async 
   const done = events.find((e) => e.event === "tool_finished") as { detail?: string } | undefined;
   expect(done?.detail).toContain("outside the project");
 });
+
+test("/access ниже full при full папки: уведомление, что папка всё ещё full, и как снять", async () => {
+  await run(id, "/access full --project --confirmed");
+  const always = await run(id, "/access edits --always");
+  const texts = always.notices.map((n: { text: string }) => n.text).join("\n");
+  expect(texts).toContain("still has full access");
+  expect(texts).toContain("/access edits --project");
+  const session = await run(id, "/access ask");
+  expect(session.notices.map((n: { text: string }) => n.text).join("\n")).toContain(
+    "/access ask --project",
+  );
+  // --project снимает full папки — напоминание не нужно
+  const cleared = await run(id, "/access auto --project");
+  expect(cleared.notices.map((n: { text: string }) => n.text).join("\n")).not.toContain(
+    "still has full access",
+  );
+});
