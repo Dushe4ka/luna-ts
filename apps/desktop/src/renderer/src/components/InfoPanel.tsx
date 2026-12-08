@@ -6,7 +6,8 @@ import { accessLabel } from "../lib/access.ts";
 import type { OpenTask } from "../state/projects.ts";
 
 interface InfoPanelProps {
-  client: LunaClient;
+  /** `null` — связь потеряна: остаются последние сведения. */
+  client: LunaClient | null;
   task: OpenTask | null;
   /** Статус задачи: после смены (например, ход закончился) сведения перечитываются. */
   status: string | null;
@@ -29,10 +30,9 @@ export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPane
   const id = task?.id ?? null;
   const workdir = task?.workdir ?? null;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `status` — повод перечитать: после хода меняются модель и расход
   useEffect(() => {
-    if (id === null || workdir === null || readOnly) return;
-    // `status` в зависимостях: после хода меняются модель и расход
-    void status;
+    if (client === null || id === null || workdir === null || readOnly) return;
     let alive = true;
     setLoaded({ kind: "loading" });
     client.state(id, workdir).then(

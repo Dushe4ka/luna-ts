@@ -1,6 +1,12 @@
 /** @jsxImportSource react */
 import { beforeEach, describe, expect, test } from "bun:test";
-import type { LunaClient, ProjectRow, SessionStatusRow, StreamEvent } from "@luna/client";
+import {
+  type LunaClient,
+  type ProjectRow,
+  ServerError,
+  type SessionStatusRow,
+  type StreamEvent,
+} from "@luna/client";
 import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
@@ -65,7 +71,7 @@ function channel() {
   };
 }
 
-function fakeClient(initial: ProjectRow[]) {
+function fakeClient(initial: ProjectRow[], streamFails = false) {
   let projects = initial;
   const stream = channel();
   const calls = {
@@ -77,9 +83,13 @@ function fakeClient(initial: ProjectRow[]) {
   };
   const client = {
     listProjects: async () => projects,
-    stream: (signal?: AbortSignal) => stream.iterate(signal),
+    stream: (signal?: AbortSignal) => {
+      if (streamFails) throw new ServerError("HTTP 500: boom");
+      return stream.iterate(signal);
+    },
     addProject: async (workdir: string) => {
       calls.addProject.push(workdir);
+      if (workdir.endsWith("/bad")) throw new Error("HTTP 400: not_a_directory");
       const row = project(workdir, workdir.split("/").at(-1) ?? workdir);
       projects = [...projects, row];
       stream.push({ event: "projects_changed" });
@@ -106,7 +116,12 @@ function fakeClient(initial: ProjectRow[]) {
       };
     },
   } as unknown as LunaClient;
-  return { client, calls, stream };
+  /** Новый список проектов и `projects_changed`, как после правки на сервере. */
+  const setProjects = (next: ProjectRow[]) => {
+    projects = next;
+    stream.push({ event: "projects_changed" });
+  };
+  return { client, calls, stream, setProjects };
 }
 
 function fakeBridge(picked: string | null = null) {
@@ -142,8 +157,13 @@ async function settle() {
   });
 }
 
-async function mount(projects: ProjectRow[], sessions: SessionStatusRow[], picked?: string) {
-  const fake = fakeClient(projects);
+async function mount(
+  projects: ProjectRow[],
+  sessions: SessionStatusRow[],
+  picked?: string,
+  streamFails = false,
+) {
+  const fake = fakeClient(projects, streamFails);
   const { bridge, calls: bridgeCalls } = fakeBridge(picked ?? null);
   let view: ReturnType<typeof render> | undefined;
   await act(async () => {
@@ -443,7 +463,124 @@ describe("узкое окно", () => {
   });
 });
 
+describe("доработки", () => {
+  test("открытая задача закончилась — markSeen", async () => {
+    const { view, calls, stream } = await mount(
+      [project(SHOP, "shop-api")],
+      [task("run", SHOP, "running")],
+    );
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача run/ }));
+    });
+    await settle();
+    expect(calls.markSeen).toEqual([]);
+    stream.push({ event: "session_status", session: task("run", SHOP, "done") });
+    await settle();
+    expect(calls.markSeen).toEqual(["run"]);
+  });
+
+  test("бросок нескольких папок: ошибка первой не стирается удачей второй", async () => {
+    const { view, calls } = await mount([], []);
+    const root = view.container.querySelector(".workshop") as HTMLElement;
+    await act(async () => {
+      fireEvent.drop(root, {
+        dataTransfer: { files: [new File([], "bad"), new File([], "good")], types: ["Files"] },
+      });
+    });
+    await settle();
+    expect(calls.addProject).toEqual(["/home/u/bad", "/home/u/good"]);
+    expect(view.getByRole("alert").textContent).toContain("/home/u/bad: Это не папка.");
+    expect(view.getByRole("button", { name: /^good/ }).getAttribute("aria-current")).toBe("true");
+  });
+
+  test("пока открыт диалог, брошенная папка не добавляется", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], [task("r", SHOP, "running")]);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    expect(view.getByRole("alertdialog")).toBeTruthy();
+    const root = view.container.querySelector(".workshop") as HTMLElement;
+    await act(async () => {
+      fireEvent.drop(root, { dataTransfer: { files: [new File([], "сайт")], types: ["Files"] } });
+    });
+    await settle();
+    expect(calls.addProject).toEqual([]);
+  });
+
+  test("поток статусов не работает — тихая строка вместо молчаливого пустого списка", async () => {
+    const { view } = await mount([project(SHOP, "shop-api")], [], undefined, true);
+    const notice = view.getByRole("status");
+    expect(notice.textContent).toContain("Список задач не обновляется");
+    expect(notice.textContent).toContain("Сервер Luna ответил 500: boom");
+  });
+
+  test("проект открытой задачи убрали — задача закрывается", async () => {
+    const { view, setProjects } = await mount(
+      [project(SHOP, "shop-api"), project(BLOG, "blog")],
+      [task("b", BLOG, "idle")],
+    );
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "blog" }));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача b/ }));
+    });
+    const main = () => view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main().dataset.session).toBe("b");
+    setProjects([project(SHOP, "shop-api")]);
+    await settle();
+    expect(main().dataset.session).toBeUndefined();
+    expect(view.getByRole("button", { name: "shop-api" }).getAttribute("aria-current")).toBe(
+      "true",
+    );
+  });
+
+  test("смена проекта сбрасывает фильтр на «Все»", async () => {
+    const { view } = await mount(
+      [project(SHOP, "shop-api"), project(BLOG, "blog")],
+      [task("w", SHOP, "waiting"), task("d", BLOG, "idle")],
+    );
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Ждут/ }));
+    });
+    expect(view.getByRole("button", { name: /^Ждут/ }).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "blog" }));
+    });
+    expect(view.getByRole("button", { name: /^Все/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(view.container.querySelector('[data-task="d"]')).not.toBeNull();
+  });
+});
+
 describe("ConfirmDialog", () => {
+  test("Esc и Tab работают, даже если фокус ушёл из диалога", async () => {
+    let cancelled = 0;
+    const view = render(
+      <>
+        <button type="button">снаружи</button>
+        <ConfirmDialog
+          title="Проверка"
+          confirmLabel="Да"
+          onConfirm={() => {}}
+          onCancel={() => {
+            cancelled += 1;
+          }}
+        />
+      </>,
+    );
+    const outside = view.getByRole("button", { name: "снаружи" });
+    act(() => {
+      outside.focus();
+      fireEvent.keyDown(outside, { key: "Tab" });
+    });
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Отмена" }));
+    act(() => {
+      outside.focus();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+    });
+    expect(cancelled).toBe(1);
+  });
+
   test("фокус по умолчанию на безопасной кнопке, Tab не выходит из диалога", async () => {
     let result = "";
     const view = render(

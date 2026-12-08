@@ -1,5 +1,6 @@
 /** @jsxImportSource react */
 
+import { useEffect, useState } from "react";
 import type { LunaBridge } from "../../shared/bridge.ts";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
@@ -16,6 +17,12 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   useTheme();
   const { state, client } = useConnection(bridge, makeClient);
   const ready = state.kind === "ready" || state.kind === "lost";
+  // после первого клиента «Мастерская» не размонтируется при потере связи: выбор, открытая
+  // задача и фильтр переживают переподключение, новый клиент просто подменяет старый
+  const [hadClient, setHadClient] = useState(false);
+  useEffect(() => {
+    if (client !== null) setHadClient(true);
+  }, [client]);
   return (
     <div className="app">
       {/* Настройка «Фон» появится вместе с настройками; пока включён, средняя плотность */}
@@ -23,7 +30,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
       {ready ? (
         <>
           {state.kind === "lost" && <LostBanner />}
-          {client === null ? (
+          {client === null && !hadClient ? (
             <main className="connecting" aria-busy="true">
               <p className="connecting__title">Подключаюсь к Luna…</p>
             </main>

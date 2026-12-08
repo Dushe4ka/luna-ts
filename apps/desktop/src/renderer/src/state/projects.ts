@@ -1,7 +1,7 @@
 // Проекты и задачи «Мастерской»: поток статусов ProjectsStore, выбор проекта и задачи.
 import type { LunaClient, ProjectRow, SessionStatusRow } from "@luna/client";
 import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 /** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
 export const PERSONAL_KEY = "personal";
@@ -58,6 +58,8 @@ export interface ProjectsApi extends ProjectsView {
   openTask(id: string): void;
   newTask(): Promise<void>;
   addProject(workdir: string): Promise<void>;
+  /** Несколько папок (перетаскивание): ошибки всех неудачных — в `actionError`. */
+  addProjects(workdirs: readonly string[]): Promise<void>;
   /** Задача только для чтения истории: её папки больше нет. */
   isReadOnly(workdir: string): boolean;
 }
@@ -111,21 +113,46 @@ export interface UseProjectsOptions {
   scheduler?: Scheduler | undefined;
 }
 
+/** Снимок до первого подключения. */
+const EMPTY_VIEW: ProjectsView = Object.freeze({
+  projects: Object.freeze([]),
+  sessions: Object.freeze({}),
+  connected: false,
+  error: null,
+});
+
+const noSubscribe = () => () => {};
+const emptySnapshot = () => EMPTY_VIEW;
+
+const errorText = (err: unknown): string => readable(err instanceof Error ? err : String(err));
+
 /**
- * Проекты, их задачи и выбор в «Мастерской». Хранилище живёт, пока жив клиент: новое
- * подключение — новое хранилище и новый поток.
+ * Проекты, их задачи и выбор в «Мастерской». Новый клиент — новое хранилище и новый поток;
+ * пока клиента нет (связь потеряна), виден последний снимок, а выбор, открытая задача и
+ * прочее состояние интерфейса сохраняются.
  */
-export function useProjects(client: LunaClient, options: UseProjectsOptions = {}): ProjectsApi {
+export function useProjects(
+  client: LunaClient | null,
+  options: UseProjectsOptions = {},
+): ProjectsApi {
   const { scheduler } = options;
-  const store = useMemo(
-    () => new ProjectsStore(scheduler === undefined ? { client } : { client, scheduler }),
-    [client, scheduler],
-  );
+  const last = useRef<ProjectsStore | null>(null);
+  const store = useMemo(() => {
+    // без клиента остаётся прежнее (уже остановленное) хранилище с его последним снимком
+    if (client === null) return last.current;
+    return new ProjectsStore(scheduler === undefined ? { client } : { client, scheduler });
+  }, [client, scheduler]);
+  last.current = store;
   useEffect(() => {
+    if (store === null || client === null) return;
     store.start();
     return () => store.stop();
-  }, [store]);
-  const view = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  }, [store, client]);
+  const view = useSyncExternalStore(
+    store?.subscribe ?? noSubscribe,
+    store?.getSnapshot ?? emptySnapshot,
+    store?.getSnapshot ?? emptySnapshot,
+  );
 
   const [chosen, setChosen] = useState<string | null>(null);
   const [opened, setOpened] = useState<OpenTask | null>(null);
@@ -169,6 +196,30 @@ export function useProjects(client: LunaClient, options: UseProjectsOptions = {}
     [rail],
   );
 
+  // проект открытой задачи убрали из списка — закрываем и задачу (по живому снимку)
+  const openedGone =
+    opened !== null && view.connected && !rail.some((item) => item.workdir === opened.workdir);
+  useEffect(() => {
+    if (openedGone) setOpened(null);
+  }, [openedGone]);
+
+  // итог открытой задачи просмотрен: done/error → idle — и при открытии, и когда задача
+  // закончилась, пока открыта; в пропавшей папке сервер не ответит
+  const openedId = opened?.id ?? null;
+  const openedWorkdir = opened?.workdir ?? null;
+  const openedStatus =
+    openedWorkdir === null
+      ? undefined
+      : view.sessions[openedWorkdir]?.find((t) => t.id === openedId)?.status;
+  const openedReadOnly = openedWorkdir !== null && isReadOnly(openedWorkdir);
+  useEffect(() => {
+    if (client === null || openedId === null || openedReadOnly) return;
+    if (openedStatus !== "done" && openedStatus !== "error") return;
+    client.markSeen(openedId).catch(() => {
+      // не критично: строка останется с меткой до следующего открытия
+    });
+  }, [client, openedId, openedStatus, openedReadOnly]);
+
   const select = useCallback((key: string) => {
     setChosen(key);
     setOpened(null);
@@ -178,20 +229,13 @@ export function useProjects(client: LunaClient, options: UseProjectsOptions = {}
   const openTask = useCallback(
     (id: string) => {
       const row = tasks.find((t) => t.id === id);
-      if (row === undefined) return;
-      setOpened({ id, workdir: row.workdir });
-      // итог просмотрен: done/error → idle; в пропавшей папке сервер не ответит
-      if ((row.status === "done" || row.status === "error") && !isReadOnly(row.workdir)) {
-        client.markSeen(id).catch(() => {
-          // не критично: строка останется с меткой до следующего открытия
-        });
-      }
+      if (row !== undefined) setOpened({ id, workdir: row.workdir });
     },
-    [tasks, client, isReadOnly],
+    [tasks],
   );
 
   const newTask = useCallback(async () => {
-    if (selectedItem === null || !selectedItem.exists) return;
+    if (client === null || selectedItem === null || !selectedItem.exists) return;
     setActionError(null);
     try {
       if (selectedItem.kind === "personal") {
@@ -204,23 +248,35 @@ export function useProjects(client: LunaClient, options: UseProjectsOptions = {}
         setOpened({ id, workdir: selectedItem.workdir });
       }
     } catch (err) {
-      setActionError(readable(err instanceof Error ? err : String(err)));
+      setActionError(errorText(err));
     }
   }, [client, selectedItem]);
 
-  const addProject = useCallback(
-    async (workdir: string) => {
+  const addProjects = useCallback(
+    async (workdirs: readonly string[]) => {
+      if (client === null || workdirs.length === 0) return;
       setActionError(null);
-      try {
-        const row = await client.addProject(workdir);
-        setChosen(row.workdir);
-        setOpened(null);
-      } catch (err) {
-        setActionError(readable(err instanceof Error ? err : String(err)));
+      // ошибки копятся по всем папкам: удача следующей не стирает неудачу прежней
+      const errors: string[] = [];
+      let added: string | null = null;
+      for (const workdir of workdirs) {
+        try {
+          added = (await client.addProject(workdir)).workdir;
+        } catch (err) {
+          const name = workdirs.length > 1 ? `${workdir}: ` : "";
+          errors.push(`${name}${errorText(err)}`);
+        }
       }
+      if (added !== null) {
+        setChosen(added);
+        setOpened(null);
+      }
+      setActionError(errors.length === 0 ? null : errors.join("\n"));
     },
     [client],
   );
+
+  const addProject = useCallback((workdir: string) => addProjects([workdir]), [addProjects]);
 
   return {
     ...view,
@@ -236,6 +292,7 @@ export function useProjects(client: LunaClient, options: UseProjectsOptions = {}
     openTask,
     newTask,
     addProject,
+    addProjects,
     isReadOnly,
   };
 }

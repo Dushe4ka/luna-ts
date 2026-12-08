@@ -1,7 +1,7 @@
 /** @jsxImportSource react */
 // Модальное подтверждение: фокус заперт в диалоге, Esc — отмена, по умолчанию фокус на
 // безопасной кнопке. Основа и для других диалогов (полный доступ и т. п.).
-import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef } from "react";
+import { type ReactNode, useEffect, useId, useRef } from "react";
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -34,34 +34,45 @@ export function ConfirmDialog({
   const dialog = useRef<HTMLDivElement>(null);
   const safe = useRef<HTMLButtonElement>(null);
 
+  // свежий onCancel без переподписки слушателя
+  const cancel = useRef(onCancel);
+  cancel.current = onCancel;
+
   useEffect(() => {
     // фокус вернётся туда, откуда диалог открыли
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     safe.current?.focus();
-    return () => before?.focus();
+    // клавиши слушаем на всём документе: Esc и Tab работают, даже если фокус ушёл из диалога
+    const onKeyDown = (event: KeyboardEvent) => {
+      const box = dialog.current;
+      if (box === null) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      const first = items[0];
+      const last = items.at(-1);
+      if (first === undefined || last === undefined) return;
+      const active = document.activeElement;
+      const inside = active !== null && box.contains(active);
+      if (event.shiftKey && (active === first || !inside)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !inside)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      before?.focus();
+    };
   }, []);
-
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onCancel();
-      return;
-    }
-    if (event.key !== "Tab" || dialog.current === null) return;
-    const items = [...dialog.current.querySelectorAll<HTMLElement>(FOCUSABLE)];
-    const first = items[0];
-    const last = items.at(-1);
-    if (first === undefined || last === undefined) return;
-    const active = document.activeElement;
-    if (event.shiftKey && (active === first || !dialog.current.contains(active))) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || !dialog.current.contains(active))) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
 
   return (
     <div className="dialog-backdrop">
@@ -72,7 +83,6 @@ export function ConfirmDialog({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={message === undefined ? undefined : messageId}
-        onKeyDown={onKeyDown}
       >
         <h2 id={titleId} className="dialog__title">
           {title}

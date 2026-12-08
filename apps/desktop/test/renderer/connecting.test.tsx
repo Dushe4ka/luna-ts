@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { describe, expect, test } from "bun:test";
-import type { LunaClient } from "@luna/client";
+import type { LunaClient, ProjectRow } from "@luna/client";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { App } from "../../src/renderer/src/App.tsx";
@@ -50,8 +50,8 @@ function fakeBridge(initial: ServerState) {
   return { bridge, emit, calls, listeners };
 }
 
-/** Фабрика клиента: запоминает созданные и закрытые. */
-function fakeClients() {
+/** Фабрика клиента: запоминает созданные и закрытые; `projects` — снимок для «Мастерской». */
+function fakeClients(projects: ProjectRow[] | null = null) {
   const made: ServerConnection[] = [];
   let closed = 0;
   const makeClient = (conn: ServerConnection) => {
@@ -61,8 +61,9 @@ function fakeClients() {
         closed += 1;
       },
       // «Мастерская» сразу открывает поток: без событий, до отмены
-      listProjects: async () => [],
+      listProjects: async () => projects ?? [],
       stream: async function* (signal?: AbortSignal) {
+        if (projects !== null) yield { event: "snapshot", sessions: [] };
         await new Promise<void>((resolve) => {
           signal?.addEventListener("abort", () => resolve(), { once: true });
         });
@@ -134,9 +135,39 @@ describe("экраны подключения", () => {
     await emit({ kind: "lost", retrying: true });
     expect(view.getByRole("status").textContent).toBe("Связь с Luna потеряна. Переподключаюсь…");
     expect(clients.closed()).toBe(1);
+    // «Мастерская» остаётся под баннером
+    expect(view.getByRole("navigation", { name: "Проекты" })).toBeTruthy();
     await emit({ kind: "ready", url: CONN.url });
     expect(clients.made).toHaveLength(2);
     expect(view.queryByRole("status")).toBeNull();
+  });
+
+  test("выбранный проект переживает lost → ready", async () => {
+    const zero = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
+    const row = (workdir: string, name: string): ProjectRow => ({
+      workdir,
+      name,
+      kind: "project",
+      exists: true,
+      counts: { ...zero },
+    });
+    const { bridge, emit } = fakeBridge({ kind: "ready", url: CONN.url });
+    const clients = fakeClients([row("/p/shop", "shop"), row("/p/blog", "blog")]);
+    const view = await renderApp(<App bridge={bridge} makeClient={clients.makeClient} />);
+    // уведомления хранилища идут по таймеру «кадра» (~33 мс)
+    const frame = () => act(async () => new Promise((r) => setTimeout(r, 80)));
+    await frame();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "blog" }));
+    });
+    const current = () => view.getByRole("button", { name: "blog" }).getAttribute("aria-current");
+    expect(current()).toBe("true");
+    await emit({ kind: "lost", retrying: true });
+    expect(current()).toBe("true");
+    await emit({ kind: "ready", url: CONN.url });
+    await frame();
+    expect(clients.made).toHaveLength(2);
+    expect(current()).toBe("true");
   });
 
   test("размонтирование закрывает клиента и снимает подписку", async () => {

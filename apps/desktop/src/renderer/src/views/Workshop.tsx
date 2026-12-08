@@ -13,7 +13,8 @@ import { PERSONAL_KEY, type TaskFilter, useProjects } from "../state/projects.ts
 
 /** Что получает лента открытой задачи (её добавят следующие задачи). */
 export interface TaskSlot {
-  client: LunaClient;
+  /** `null`, пока связь потеряна: лента остаётся на месте и ждёт нового клиента. */
+  client: LunaClient | null;
   sessionId: string;
   workdir: string;
   /** Папка пропала: только история, без ввода. */
@@ -21,7 +22,8 @@ export interface TaskSlot {
 }
 
 interface WorkshopProps {
-  client: LunaClient;
+  /** `null` — связь потеряна: окно остаётся с последним снимком, действия недоступны. */
+  client: LunaClient | null;
   bridge: LunaBridge;
   scheduler?: Scheduler;
   /** Лента и поле ввода открытой задачи; без неё — заглушка. */
@@ -31,9 +33,15 @@ interface WorkshopProps {
 export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
   const compact = useMediaQuery(NARROW_QUERY);
-  const [filter, setFilter] = useState<TaskFilter>("all");
+  // фильтр — свой у выбранного проекта: при переключении снова «Все»
+  const [filterOf, setFilterOf] = useState<{ key: string | null; value: TaskFilter }>({
+    key: null,
+    value: "all",
+  });
   const [confirming, setConfirming] = useState(false);
-  const { addProject, newTask } = projects;
+  const { addProject, addProjects, newTask } = projects;
+  const filter = filterOf.key === projects.selected ? filterOf.value : "all";
+  const setFilter = (value: TaskFilter) => setFilterOf({ key: projects.selected, value });
 
   const pick = useCallback(async () => {
     const folder = await bridge.pickFolder();
@@ -59,12 +67,12 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
       // бросок уже принял кто-то внутри (например, вложения ленты) — это не проект
       if (event.defaultPrevented) return;
       event.preventDefault();
+      // открыт модальный диалог — окно за ним не принимает папки
+      if (document.querySelector('[aria-modal="true"]') !== null) return;
       const paths = [...(event.dataTransfer?.files ?? [])]
         .map((file) => bridge.pathForFile(file))
         .filter((path) => path !== "");
-      void (async () => {
-        for (const path of paths) await addProject(path);
-      })();
+      void addProjects(paths);
     };
     document.addEventListener("dragover", onDragOver);
     document.addEventListener("drop", onDrop);
@@ -72,13 +80,18 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
       document.removeEventListener("dragover", onDragOver);
       document.removeEventListener("drop", onDrop);
     };
-  }, [bridge, addProject]);
+  }, [bridge, addProjects]);
 
   const item = projects.selectedItem;
   const opened = projects.openedTask;
   const openedRow =
     opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
   const readOnly = opened !== null && projects.isReadOnly(opened.workdir);
+  // поток статусов не работает (а связь с сервером есть) — список может быть устаревшим
+  const notice =
+    client !== null && !projects.connected && projects.error !== null
+      ? `Список задач не обновляется: ${projects.error}`
+      : null;
 
   let center: ReactNode;
   if (item === null) {
@@ -131,6 +144,11 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
       />
       {item === null ? (
         <aside className="tasks" aria-label="Задачи проекта">
+          {notice !== null && (
+            <p className="tasks__notice" role="status">
+              {notice}
+            </p>
+          )}
           {projects.actionError !== null && (
             <p className="tasks__error" role="alert">
               {projects.actionError}
@@ -149,6 +167,7 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
           missing={!item.exists}
           compact={compact}
           error={projects.actionError}
+          notice={notice}
         />
       )}
       <main

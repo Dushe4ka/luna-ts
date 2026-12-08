@@ -18,6 +18,8 @@ interface TaskListProps {
   missing: boolean;
   compact: boolean;
   error: string | null;
+  /** Тихая строка о потоке статусов (не обновляется и т. п.). */
+  notice: string | null;
 }
 
 const ACTIVE = new Set(["running", "queued"]);
@@ -49,6 +51,7 @@ export function TaskList({
   missing,
   compact,
   error,
+  notice,
 }: TaskListProps) {
   const active = tasks.filter((t) => ACTIVE.has(t.status)).length;
   const waiting = tasks.filter((t) => t.status === "waiting").length;
@@ -96,6 +99,12 @@ export function TaskList({
           {chip("active", "Идут", active)}
           {chip("waiting", "Ждут", waiting)}
         </fieldset>
+      )}
+      {notice !== null && (
+        <p className="tasks__notice" role="status" title={compact ? notice : undefined}>
+          {compact ? <Icon name="alert" size={16} /> : notice}
+          {compact && <span className="visually-hidden">{notice}</span>}
+        </p>
       )}
       {error !== null && (
         <p className="tasks__error" role="alert">

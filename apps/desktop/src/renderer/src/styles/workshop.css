@@ -291,6 +291,7 @@
 
 .tasks__error {
   margin: 0;
+  white-space: pre-line;
   padding: var(--space-2) var(--space-3);
   border-left: 3px solid var(--danger);
   border-radius: var(--radius-s);
@@ -652,4 +653,29 @@
   from {
     opacity: 0;
   }
+}
+
+/* ---------- Баннер потери связи: поверх окна, не сдвигает сетку ---------- */
+
+.lost-banner {
+  position: fixed;
+  top: calc(var(--titlebar-h, 0px) + var(--space-3));
+  left: 50%;
+  z-index: 5;
+  max-width: calc(100vw - 2 * var(--space-4));
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--border));
+  border-radius: var(--radius-pill);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  color: var(--text);
+  font-size: var(--fs-13);
+  transform: translateX(-50%);
+}
+
+.tasks__notice {
+  margin: 0;
+  white-space: pre-line;
+  color: var(--text-3);
+  font-size: var(--fs-12);
 }
