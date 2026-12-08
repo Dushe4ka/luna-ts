@@ -1,5 +1,6 @@
 // Системные уведомления главного процесса: свой поток `GET /stream` и переходы статусов
 // задач. Правило R1: рантайм-импорта `electron` нет — показ уведомления подставляет index.ts.
+import { win32 } from "node:path";
 import type { LunaClient, SessionStatusRow, StreamEvent } from "@luna/client";
 import { taskErrorText } from "../shared/server-errors.ts";
 import { WORKING_STATUSES } from "./lifecycle.ts";
@@ -65,6 +66,41 @@ export function noticeFor(
     sessionId: row.id,
     workdir: row.workdir,
   };
+}
+
+/**
+ * Деинсталлятор NSIS рядом с `Luna.exe` (electron-builder: `Uninstall ${productName}.exe`).
+ * Нет его — приложение запущено из портативного `.zip`.
+ */
+export const NSIS_UNINSTALLER = "Uninstall Luna.exe";
+
+/**
+ * Как показывать уведомления: `toast` — системные (`Notification`), `balloon` — всплывающая
+ * подсказка у значка в трее и мигание кнопки окна. Windows показывает toast только приложению
+ * с ярлыком в «Пуске» (его создаёт установщик NSIS); у портативного `.zip` ярлыка нет, и
+ * уведомления пропадали бы молча.
+ */
+export function noticeChannel(opts: {
+  platform: NodeJS.Platform;
+  isPackaged: boolean;
+  exePath: string;
+  exists: (path: string) => boolean;
+}): "toast" | "balloon" {
+  if (opts.platform !== "win32" || !opts.isPackaged) return "toast";
+  const uninstaller = win32.join(win32.dirname(opts.exePath), NSIS_UNINSTALLER);
+  return opts.exists(uninstaller) ? "toast" : "balloon";
+}
+
+/** Текст подсказки трея, когда у уведомления нет своего (пустой Windows не показывает). */
+const BALLOON_TEXT: Readonly<Record<NoticeKind, string>> = Object.freeze({
+  waiting: "Luna ждёт вашего решения.",
+  done: "Задача выполнена.",
+  error: "Задача остановилась с ошибкой.",
+});
+
+/** Заголовок и текст подсказки трея для уведомления. */
+export function balloonFor(notice: TaskNotice): { title: string; content: string } {
+  return { title: notice.title, content: notice.body || BALLOON_TEXT[notice.kind] };
 }
 
 /**

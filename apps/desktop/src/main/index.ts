@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LunaClient } from "@luna/client";
@@ -34,7 +34,7 @@ import {
 } from "./ipc.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
 import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
-import { remember, StreamNotifier, type TaskNotice } from "./notify.ts";
+import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { pinPersonalDir } from "./personal.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
@@ -161,8 +161,43 @@ function syncNotifier(state: ServerState): void {
   }
 }
 
+/** Окно на задаче из уведомления. */
+function openNoticeTask(notice: TaskNotice): void {
+  showWindow();
+  mainWindow?.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
+}
+
+/** Задача последней подсказки трея: щелчок по подсказке открывает её. */
+let balloonNotice: TaskNotice | null = null;
+
+/**
+ * Портативный `.zip` на Windows: системные уведомления не показываются (нет ярлыка в «Пуске»),
+ * поэтому — подсказка у значка в трее, а для «Нужно решение» ещё и мигание кнопки окна.
+ */
+function showBalloon(notice: TaskNotice): void {
+  ensureTray();
+  if (tray === null) return;
+  balloonNotice = notice;
+  tray.displayBalloon({ ...balloonFor(notice), iconType: "info" });
+  const win = mainWindow;
+  if (notice.kind === "waiting" && win !== null && !win.isDestroyed() && !win.isFocused()) {
+    win.once("focus", () => win.flashFrame(false));
+    win.flashFrame(true);
+  }
+}
+
 /** Системное уведомление о задаче; щелчок (и «Открыть» на macOS) — окно на этой задаче. */
 function showNotice(notice: TaskNotice): void {
+  const channel = noticeChannel({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    exePath: process.execPath,
+    exists: existsSync,
+  });
+  if (channel === "balloon") {
+    showBalloon(notice);
+    return;
+  }
   if (!Notification.isSupported()) return;
   const n = new Notification({
     title: notice.title,
@@ -172,8 +207,7 @@ function showNotice(notice: TaskNotice): void {
   });
   const open = () => {
     liveNotices.delete(n);
-    showWindow();
-    mainWindow?.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
+    openNoticeTask(notice);
   };
   n.on("click", open);
   n.on("action", open);
@@ -226,6 +260,13 @@ function ensureTray(): void {
     ]),
   );
   tray.on("click", () => showWindow());
+  // портативный .zip: щелчок по подсказке с уведомлением — окно на этой задаче
+  tray.on("balloon-click", () => {
+    const notice = balloonNotice;
+    balloonNotice = null;
+    if (notice !== null) openNoticeTask(notice);
+    else showWindow();
+  });
 }
 
 /** Подсказка трея: на Windows — всплывающая у значка, иначе — уведомление. */

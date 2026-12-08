@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ProjectRow, SessionStatusRow, StreamEvent } from "@luna/client";
 import {
+  balloonFor,
   type NotifierClient,
+  NSIS_UNINSTALLER,
+  noticeChannel,
   noticeFor,
   remember,
   StreamNotifier,
@@ -99,6 +104,53 @@ function setup(focused = true) {
   notifier.connect(client(stream));
   return { shown, stream, notifier, state };
 }
+
+describe("канал уведомлений: портативный .zip на Windows", () => {
+  const exePath = "C:\\Users\\me\\Luna\\Luna.exe";
+  const uninstaller = "C:\\Users\\me\\Luna\\Uninstall Luna.exe";
+  const at = (paths: string[]) => (p: string) => paths.includes(p);
+
+  test("установка NSIS (деинсталлятор рядом) — системные уведомления", () => {
+    expect(
+      noticeChannel({ platform: "win32", isPackaged: true, exePath, exists: at([uninstaller]) }),
+    ).toBe("toast");
+  });
+
+  test("портативный .zip (деинсталлятора нет) — подсказка трея", () => {
+    expect(noticeChannel({ platform: "win32", isPackaged: true, exePath, exists: at([]) })).toBe(
+      "balloon",
+    );
+  });
+
+  test("macOS, Linux и разработка — системные уведомления", () => {
+    const none = at([]);
+    expect(noticeChannel({ platform: "darwin", isPackaged: true, exePath, exists: none })).toBe(
+      "toast",
+    );
+    expect(noticeChannel({ platform: "linux", isPackaged: true, exePath, exists: none })).toBe(
+      "toast",
+    );
+    expect(noticeChannel({ platform: "win32", isPackaged: false, exePath, exists: none })).toBe(
+      "toast",
+    );
+  });
+
+  test("имя деинсталлятора — как у electron-builder для productName", () => {
+    const yml = readFileSync(join(import.meta.dir, "../electron-builder.yml"), "utf8");
+    const product = (Bun.YAML.parse(yml) as { productName: string }).productName;
+    expect(NSIS_UNINSTALLER).toBe(`Uninstall ${product}.exe`);
+  });
+
+  test("текст подсказки трея никогда не пустой", () => {
+    const base = { sessionId: "s", workdir: "/p", title: "Нужно решение · p: t" };
+    expect(balloonFor({ ...base, kind: "waiting", body: "" })).toEqual({
+      title: "Нужно решение · p: t",
+      content: "Luna ждёт вашего решения.",
+    });
+    expect(balloonFor({ ...base, kind: "done", body: "" }).content).toBe("Задача выполнена.");
+    expect(balloonFor({ ...base, kind: "error", body: "Нет ключа" }).content).toBe("Нет ключа");
+  });
+});
 
 describe("тексты уведомлений", () => {
   test("решение, готово, ошибка; пустое имя задачи и неизвестный проект", () => {
