@@ -204,6 +204,35 @@ describe("уровни доступа", () => {
     s.done();
   });
 
+  test("раскрытые шаблоны — только для пути вне проекта в full, не по виду строки", () => {
+    // ниже `full` внешний путь Windows приходит в правила как `C:/…` (`relPath`) — по виду
+    // абсолютный; раскрывать для него `~/…` нельзя, решает только `Policy`
+    const seen: [string, unknown, boolean | undefined][] = [];
+    class Spy extends Rules {
+      override match(t: string, a: Record<string, unknown>, o: { outside?: boolean } = {}) {
+        seen.push([t, a.file_path, o.outside]);
+        return super.match(t, a, o);
+      }
+    }
+    const win = { windows: true } as const;
+    const s = setup("auto");
+    const rules = new Spy({ deny: ["fs:~/.ssh/**"], home: s.outside }, win);
+    for (const level of ["ask", "edits", "auto"] as const) {
+      seen.length = 0;
+      const policy = new Policy({ rules, workspace: s.workspace, access: level, platform: win });
+      policy.check(tool("read_file"), { file_path: "C:\\Users\\u\\.ssh\\id_rsa" });
+      expect(seen).toEqual([["read_file", "C:/Users/u/.ssh/id_rsa", false]]);
+    }
+    // в `full` настоящий путь вне проекта — `outside: true`; путь проекта — нет
+    seen.length = 0;
+    s.set("full"); // `Workspace` из `setup` пускает наружу только на уровне `full`
+    const full = new Policy({ rules, workspace: s.workspace, access: "full" });
+    full.check(tool("read_file"), { file_path: join(s.outside, "notes.txt") });
+    full.check(tool("read_file"), { file_path: "a.txt" });
+    expect(seen.map(([, , outside]) => outside)).toEqual([true, false]);
+    s.done();
+  });
+
   test("edits: MCP с requiresApproval спрашивает", () => {
     const s = setup("edits");
     expect(s.policy.check(tool("crm_create", { requiresApproval: true }), {}).action).toBe("ask");

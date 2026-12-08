@@ -1062,6 +1062,11 @@ describe("canonicalPattern", () => {
     expect(canonicalPattern("~/.ssh/**", { home: fwd(alias) })).toBe(`${fwd(real)}/.ssh/**`);
     expect(canonicalPattern("~", { home: fwd(alias) })).toBe(fwd(real));
     expect(canonicalPattern("~user/x", { home: fwd(alias) })).toBeNull();
+    // `Rules.match`: раскрытый шаблон — только при `outside: true`, абсолютный вид не в счёт
+    const rules = new Rules({ deny: ["fs:~/a/**"], home: alias });
+    const file = join(real, "a", "k");
+    expect(rules.match("read_file", { file_path: file })).toBeNull();
+    expect(rules.match("read_file", { file_path: file }, { outside: true })).toBe("deny");
     rmSync(dir, { recursive: true, force: true });
     rmSync(join(alias, ".."), { recursive: true, force: true });
   });

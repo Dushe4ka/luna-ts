@@ -267,26 +267,36 @@ export class Policy {
 
   /** Путь файлового аргумента относительно проекта; `null`, если путь не может существовать. */
   private rel(args: Record<string, unknown>): string | null {
+    return this.subject(args)?.rel ?? null;
+  }
+
+  /**
+   * {@link rel} и признак `outside`: путь — настоящий путь вне проекта, разрешённый в `full`.
+   * Только такой субъект сверяется с раскрытыми шаблонами (`~/…`, симлинки, 8.3); по виду
+   * строки это не определить (ниже `full` внешний путь Windows из `relPath` — тоже `C:/…`).
+   */
+  private subject(args: Record<string, unknown>): { rel: string; outside: boolean } | null {
+    const inside = (rel: string) => ({ rel, outside: false });
     const raw = rawPath(args);
-    if (!pyTruthy(raw)) return "";
+    if (!pyTruthy(raw)) return inside("");
     const text = pyStr(raw);
-    if (this.workspace === null) return relPath(text, this.platform);
+    if (this.workspace === null) return inside(relPath(text, this.platform));
     let resolved: string;
     try {
       resolved = this.workspace.resolve(text);
     } catch (err) {
       if (err instanceof ToolError && err.kind === "outside_workspace") {
-        return relPath(text, this.platform);
+        return inside(relPath(text, this.platform));
       }
       // неверный путь, NUL-байт, отказ ОС — и любая другая ошибка: fail closed
       return null;
     }
     try {
-      return this.workspace.rel(resolved);
+      return inside(this.workspace.rel(resolved));
     } catch {
       // в `full` путь вне проекта — настоящий абсолютный путь с `/`: так deny-правила с
       // абсолютным шаблоном ловят и `..`, и симлинки
-      if (this.level === "full") return resolved.replaceAll("\\", "/");
+      if (this.level === "full") return { rel: resolved.replaceAll("\\", "/"), outside: true };
       // Python: `relative_to` после `resolve` — `ValueError` → None (а не сырой путь)
       return null;
     }
@@ -295,15 +305,16 @@ export class Policy {
   /** Вердикт для вызова `tool` с `args`. */
   check(tool: Tool, args: Record<string, unknown>): Verdict {
     const name = tool.name;
-    const rel = this.rel(args);
-    if (rel === null) {
+    const subject = this.subject(args);
+    if (subject === null) {
       // fail closed: о пути, который не может существовать, спрашивать незачем
       return { action: "deny", message: `invalid path: ${pyReprValue(rawPath(args))}` };
     }
     // субъект правила — путь, разрешённый через workspace, а не сырой аргумент:
     // `src/../.env` должен попасть под то же deny-правило, что и `.env`
+    const rel = subject.rel;
     const matchArgs = rel && name !== "execute" ? { ...args, file_path: rel } : args;
-    const match = this.rules.match(name, matchArgs);
+    const match = this.rules.match(name, matchArgs, { outside: subject.outside });
     if (match === "deny") {
       return { action: "deny", message: `blocked by a Luna permission rule (${name})` };
     }

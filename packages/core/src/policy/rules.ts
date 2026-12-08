@@ -146,14 +146,6 @@ function subjectOf(tool: string, args: Record<string, unknown>, platform: Policy
   return relPath(pyStr(raw), platform);
 }
 
-/** Абсолютный ли путь-аргумент (`/…`, `\\…`, `C:/…`, `C:\…`): такой субъект — путь вне проекта. */
-function absoluteSubject(tool: string, args: Record<string, unknown>): boolean {
-  if (tool === "execute") return false;
-  const raw = argOr(args, "file_path", argOr(args, "path", argOr(args, "file", "")));
-  if (!pyTruthy(raw)) return false;
-  return /^(?:[\\/]|[A-Za-z]:[\\/])/.test(pyStr(raw));
-}
-
 function toolMatches(ruleTool: string, tool: string): boolean {
   return ruleTool === "*" || ruleTool === tool || (GROUPS.get(ruleTool)?.has(tool) ?? false);
 }
@@ -258,8 +250,9 @@ export class Rules {
   }
 
   /**
-   * `outside` — субъект был абсолютным путём (вне проекта): только тогда он сверяется ещё и с
-   * раскрытым шаблоном (`canonicalPattern`), чтобы путь проекта не совпал с `<home>/…` без `/`.
+   * `outside` — субъект — настоящий путь вне проекта в `full` (это знает только `Policy`):
+   * только тогда он сверяется ещё и с раскрытым шаблоном (`canonicalPattern`). По виду строки
+   * это не угадывается: ниже `full` внешний путь Windows приходит как `C:/…` из `relPath`.
    */
   private hit(
     rules: readonly string[],
@@ -276,7 +269,10 @@ export class Rules {
       if (tool !== "execute") {
         // шаблон как записан и, для абсолютного, его настоящий путь (см. `canonicalPattern`)
         const real = outside
-          ? canonicalPattern(raw, this.home !== undefined ? { home: this.home } : {})
+          ? canonicalPattern(raw, {
+              hostWindows: this.platform.windows,
+              ...(this.home !== undefined ? { home: this.home } : {}),
+            })
           : null;
         const patterns = real === null ? [raw] : [raw, real];
         for (const candidate of patterns.map((p) => relPath(p, this.platform))) {
@@ -306,11 +302,20 @@ export class Rules {
     return this.hit(this.allow, tool, subject);
   }
 
-  /** `"deny"`, `"ask"`, `"allow"` или `null` (deny сильнее всех). */
-  match(tool: string, args: Record<string, unknown>): RuleKind | null {
+  /**
+   * `"deny"`, `"ask"`, `"allow"` или `null` (deny сильнее всех).
+   *
+   * `outside: true` — путь-субъект уже раскрыт `Policy` в настоящий путь вне проекта (уровень
+   * `full`): абсолютные шаблоны и `~/…` сверяются тогда и в раскрытом виде.
+   */
+  match(
+    tool: string,
+    args: Record<string, unknown>,
+    opts: { outside?: boolean } = {},
+  ): RuleKind | null {
     const subject = subjectOf(tool, args, this.platform);
     if (tool === "execute") return this.matchExecute(subject);
-    const outside = absoluteSubject(tool, args);
+    const outside = opts.outside === true;
     for (const kind of ["deny", "ask", "allow"] as const) {
       if (this.hit(this[kind], tool, subject, false, outside)) return kind;
     }
