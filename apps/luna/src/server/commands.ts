@@ -6,7 +6,7 @@
  * {@link ServerEnv}.
  */
 import type { AccessLevel, Agent, AgentManager, Session } from "@luna/core";
-import { strip } from "@luna/core";
+import { ACCESS_LEVELS, parseAccess, strip } from "@luna/core";
 import type { Hono } from "hono";
 import type { AgentBundle } from "../agent.ts";
 import {
@@ -164,6 +164,18 @@ export async function envFor(
 }
 
 /** `GET /commands` и `POST /sessions/{id}/command`. */
+/**
+ * `/access <уровень> [--always|--project]` с уровнем ниже `current` (порядок
+ * `ask < edits < auto < full`). Без уровня (выбор в клиенте) — не понижение.
+ */
+export function lowersAccess(line: string, current: AccessLevel): boolean {
+  const words = line.split(/\s+/).slice(1);
+  const levels = words.filter((w) => !w.startsWith("--"));
+  if (levels.length !== 1) return false;
+  const level = parseAccess(levels[0]);
+  return level !== null && ACCESS_LEVELS.indexOf(level) < ACCESS_LEVELS.indexOf(current);
+}
+
 export function commandRoutes(app: Hono, state: ServerState): void {
   /** Выполнить одну slash-команду сессии и вернуть её структурный результат. */
   app.post("/sessions/:id/command", async (c) => {
@@ -184,10 +196,20 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     const kind = commandKind(name, userCommands);
     if (kind === "ui") return c.json({ error: "client_command" }, 400);
     const busy = runtime.lock.locked || state.runtimes.running(sessionId);
-    if (kind !== "read" && busy) return c.json({ error: "session_busy" }, 409);
+    // понизить уровень доступа можно и посреди хода (политика берёт его со следующего
+    // вызова инструмента); повысить — только между ходами
+    const lowering = busy && name === "/access" && lowersAccess(line, runtime.turnAccess());
+    if (kind !== "read" && busy && !lowering) return c.json({ error: "session_busy" }, 409);
     if (HISTORY_COMMANDS.has(name) && runtime.hasLiveTasks) {
       // фоновый субагент может ещё писать файлы этой сессии
       return c.json({ error: "session_busy" }, 409);
+    }
+    if (lowering) {
+      // без блокировки сессии: её держит идущий ход
+      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
+      const done = await dispatch(env, line);
+      runtime.save();
+      return c.json(toJson(done));
     }
     if (kind === "read") {
       // только чтение: можно посреди хода, состояние не пишется
