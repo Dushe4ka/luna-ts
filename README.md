@@ -17,6 +17,27 @@ slash-команды сессии, пользовательские команд
     bun run check    # tsc + biome + тесты
     bun run build    # бинарник dist/luna
 
+## Luna Desktop
+
+Десктопное приложение (Electron, `apps/desktop`) со встроенным бинарником `luna`.
+Сборка из исходников (нужен [Bun](https://bun.sh)):
+
+    bun install
+    bun run desktop:dist            # установщики в apps/desktop/dist/
+    bun run desktop:dist -- --dir   # только распакованное приложение
+
+Бинарник `luna` собирается под ОС и архитектуру машины, на которой идёт сборка
+(`scripts/desktop/prepare-luna.ts`), поэтому dmg для arm64 и x64 собирают на раннерах своей
+архитектуры. Релиз — тег `desktop-v*` (`.github/workflows/release.yml`, черновик GitHub Release).
+Автообновления нет.
+
+Сборки не подписаны сертификатом разработчика, первый запуск требует подтверждения:
+
+- macOS (ad-hoc подпись): «Системные настройки → Конфиденциальность и безопасность → Всё равно
+  открыть» или `xattr -dr com.apple.quarantine /Applications/Luna.app`.
+- Windows: SmartScreen — «Подробнее → Выполнить в любом случае»; для портативного `.zip` —
+  «Свойства → Разблокировать» перед распаковкой.
+
 ## Использование
 
     luna [--resume ID | --continue] [--provider NAME] [--model ID]

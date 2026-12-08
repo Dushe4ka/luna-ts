@@ -427,6 +427,8 @@ if (primary) {
 }
 
 async function onReady(): Promise<void> {
+  // Windows: без AppUserModelID уведомления не показываются (и в dev, где его не задаёт установщик).
+  if (process.platform === "win32") app.setAppUserModelId("dev.luna.desktop");
   supervisor = makeSupervisor();
   setAppMenu();
   const sup = supervisor;

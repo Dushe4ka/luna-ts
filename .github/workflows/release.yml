@@ -1,0 +1,29 @@
+name: desktop-release
+on:
+  push:
+    tags: ["desktop-v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # бинарник luna собирается для архитектуры раннера, поэтому dmg каждой архитектуры — на своём раннере
+          - os: macos-latest # arm64
+            args: --mac dmg --arm64
+          - os: macos-13 # x64
+            args: --mac dmg --x64
+          - os: windows-latest
+            args: --win nsis zip --x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - run: bun run desktop:dist -- ${{ matrix.args }} --publish always -c.publish.provider=github -c.publish.releaseType=draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -28,3 +28,18 @@ jobs:
       - run: bash scripts/ci/smoke-tui.sh dist/luna
         if: runner.os == 'Windows' && hashFiles('apps/luna/src/cli.ts') != ''
         shell: bash
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - run: bun test apps/desktop
+      - run: bun run desktop:dist -- --dir
+      # e2e (Playwright + Electron) добавляется задачей 12

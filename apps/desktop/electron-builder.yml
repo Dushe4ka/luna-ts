@@ -1,0 +1,39 @@
+appId: dev.luna.desktop
+productName: Luna
+directories:
+  buildResources: build
+  output: dist
+files:
+  - out/**
+  - package.json
+# бинарник luna кладёт scripts/desktop/prepare-luna.ts (для архитектуры раннера)
+extraResources:
+  - from: resources/luna
+    to: luna
+npmRebuild: false
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon.icns
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+  # ad-hoc подпись без сертификата (приложение и вложенные бинарники)
+  identity: "-"
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  notarize: false
+dmg:
+  artifactName: Luna-${version}-${arch}.${ext}
+win:
+  icon: build/icon.ico
+  target:
+    - nsis
+    - zip
+  executableName: Luna
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: Luna-${version}-setup.${ext}
+# publish задаётся только в release-джобе (флаг --publish и GH_TOKEN); автообновления нет
