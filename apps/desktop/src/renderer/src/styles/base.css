@@ -51,7 +51,7 @@ select {
 
 ::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--border) padding-box;
 }
 

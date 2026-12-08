@@ -183,12 +183,40 @@
   font-size: var(--fs-12);
 }
 
-/* Раскрывашка «Подробнее» / «Правило». */
+/*
+ * Раскрывашка «Подробнее» / «Правило»: свой уголок вместо системного треугольника, зона
+ * нажатия — по высоте строки и чуть шире текста.
+ */
 .disclosure {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   width: fit-content;
+  min-height: var(--space-6);
+  border-radius: var(--radius-s);
   color: var(--text-2);
+  list-style: none;
   cursor: pointer;
   transition: color var(--dur) var(--ease);
+}
+
+.disclosure::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure::before {
+  content: "";
+  flex: none;
+  width: 0.4em;
+  height: 0.4em;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur) var(--ease);
+}
+
+details[open] > .disclosure::before {
+  transform: rotate(45deg);
 }
 
 .disclosure:hover {
@@ -664,14 +692,15 @@
   user-select: none;
 }
 
+/* Текст строки смешан с цветом текста: на своей подложке контраст ≥ 4.5:1 в обеих темах. */
 .diff__line--add {
   background: color-mix(in srgb, var(--success) 14%, transparent);
-  color: var(--success);
+  color: color-mix(in srgb, var(--success) 70%, var(--text));
 }
 
 .diff__line--del {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
-  color: var(--danger);
+  color: color-mix(in srgb, var(--danger) 70%, var(--text));
 }
 
 .diff__line--ctx {
@@ -794,7 +823,9 @@
 
 button.badge {
   cursor: pointer;
-  transition: border-color var(--dur) var(--ease);
+  transition:
+    border-color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease);
 }
 
 button.badge:disabled {
@@ -804,6 +835,10 @@ button.badge:disabled {
 
 button.badge:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+button.badge:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
 }
 
 /* Полный доступ — свой розовый (не цвет ошибки). */
@@ -861,6 +896,10 @@ button.badge:hover:not(:disabled) {
 .menu__item:hover,
 .menu__item:focus-visible {
   background: var(--surface);
+}
+
+.menu__item:active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
 }
 
 .menu__item[aria-checked="true"] {
@@ -931,6 +970,7 @@ button.badge:hover:not(:disabled) {
 }
 
 .composer__btn {
+  position: relative;
   display: grid;
   flex: none;
   place-items: center;
@@ -941,7 +981,9 @@ button.badge:hover:not(:disabled) {
   cursor: pointer;
   transition:
     background-color var(--dur) var(--ease),
-    opacity var(--dur) var(--ease);
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
 }
 
 .composer__btn--send {
@@ -957,6 +999,10 @@ button.badge:hover:not(:disabled) {
   border-color: var(--border);
   background: var(--surface-strong);
   color: var(--text);
+}
+
+.composer__btn--stop:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
 }
 
 .composer__btn:disabled {
@@ -991,6 +1037,10 @@ button.badge:hover:not(:disabled) {
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-s);
   cursor: pointer;
+}
+
+.suggest__item:hover {
+  background: var(--surface);
 }
 
 .suggest__item[aria-selected="true"] {
@@ -1051,9 +1101,6 @@ button.badge:hover:not(:disabled) {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-}
-
-.composer__choice {
   margin: 0;
   padding: 0;
   border: 0;
@@ -1072,28 +1119,12 @@ button.badge:hover:not(:disabled) {
   font-size: var(--fs-12);
 }
 
-/* Строка статуса: модель и сервер слева, офлайн и расход справа. */
+/* Строка под полем: только «Офлайн». */
 .status-line {
   display: flex;
-  justify-content: space-between;
-  gap: var(--space-3);
   min-height: var(--space-5);
   color: var(--text-3);
   font-size: var(--fs-12);
-  font-variant-numeric: tabular-nums;
-}
-
-.status-line__model {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.status-line__right {
-  display: flex;
-  flex: none;
-  gap: var(--space-3);
 }
 
 .status-line__offline {

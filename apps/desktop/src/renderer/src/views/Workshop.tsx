@@ -289,7 +289,7 @@ export function Workshop({
               <button
                 ref={infoToggle}
                 type="button"
-                className="btn btn--ghost btn--small info-toggle"
+                className="btn btn--small info-toggle"
                 aria-expanded={infoOpen}
                 aria-controls={infoOpen ? infoId : undefined}
                 onClick={() => (infoOpen ? closeInfo() : setInfoOpen(true))}

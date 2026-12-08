@@ -19,6 +19,7 @@
 }
 
 .btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -34,10 +35,16 @@
   transition:
     background-color var(--dur) var(--ease),
     border-color var(--dur) var(--ease),
-    opacity var(--dur) var(--ease);
+    opacity var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
 }
 
-.btn:hover {
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
 }
 
@@ -47,7 +54,7 @@
   color: var(--accent-ink);
 }
 
-.btn--primary:hover {
+.btn--primary:hover:not(:disabled) {
   border-color: transparent;
   background: color-mix(in srgb, var(--accent) 88%, var(--text));
 }
@@ -70,14 +77,9 @@
   color: var(--accent-ink);
 }
 
-.btn--danger-solid:hover {
+.btn--danger-solid:hover:not(:disabled) {
   border-color: transparent;
   background: color-mix(in srgb, var(--danger) 88%, var(--text));
-}
-
-.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .link {
@@ -90,8 +92,17 @@
   cursor: pointer;
 }
 
-.link:hover {
+.link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.link:hover:not(:disabled) {
   text-decoration: underline;
+}
+
+.link:active:not(:disabled) {
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
 }
 
 /* ---------- Сетка окна ---------- */
@@ -162,7 +173,8 @@
   transition:
     background-color var(--dur) var(--ease),
     color var(--dur) var(--ease),
-    border-color var(--dur) var(--ease);
+    border-color var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
   -webkit-app-region: no-drag;
 }
 
@@ -192,6 +204,11 @@
   border-style: dashed;
   background: transparent;
   color: var(--text-3);
+}
+
+/* Папка добавляется: «+» занят, второй щелчок не открывает второй выбор. */
+.rail-item[aria-busy="true"] {
+  cursor: progress;
 }
 
 /* Сколько задач ждут решения — синий счётчик. */
@@ -288,7 +305,17 @@
   cursor: pointer;
   transition:
     background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
     color var(--dur) var(--ease);
+}
+
+.chip:hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+  color: var(--text);
+}
+
+.chip:active {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
 }
 
 .chip[aria-pressed="true"] {
@@ -347,8 +374,12 @@
   background: var(--surface);
 }
 
+.task:active {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
 .task[aria-current="true"] {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .task__body {
@@ -383,10 +414,19 @@
   font-size: var(--fs-12);
 }
 
-/* Метка статуса уступает место времени: в узкой колонке — с многоточием. */
+/* На подсветке открытой задачи время и метки — на ступень ярче: контраст ≥ 4.5:1. */
+.task[aria-current="true"] .task__meta {
+  color: var(--text-2);
+}
+
+/*
+ * Метка статуса уступает место времени: в узкой колонке — с многоточием. Текст метки —
+ * цвет статуса, смешанный с цветом текста: на подложке своего оттенка контраст ≥ 4.5:1
+ * в обеих темах.
+ */
 .task__status {
   min-width: 0;
-  padding: 0 7px;
+  padding: 0 var(--space-2);
   overflow: hidden;
   border-radius: var(--radius-pill);
   font-weight: 500;
@@ -395,29 +435,29 @@
 }
 
 .task__status--running {
-  background: color-mix(in srgb, var(--ai) 16%, transparent);
-  color: var(--ai);
+  background: color-mix(in srgb, var(--ai) 12%, transparent);
+  color: color-mix(in srgb, var(--ai) 70%, var(--text));
 }
 
 /* В очереди — тот же оттенок, что у «идёт», но тише: ждёт модель. */
 .task__status--queued {
-  background: color-mix(in srgb, var(--ai) 10%, transparent);
+  background: color-mix(in srgb, var(--ai) 8%, transparent);
   color: var(--text-2);
 }
 
 .task__status--waiting {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
 }
 
 .task__status--done {
-  background: color-mix(in srgb, var(--success) 16%, transparent);
-  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: color-mix(in srgb, var(--success) 70%, var(--text));
 }
 
 .task__status--error {
-  background: color-mix(in srgb, var(--danger) 16%, transparent);
-  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: color-mix(in srgb, var(--danger) 70%, var(--text));
 }
 
 .task__time {
@@ -516,12 +556,16 @@
   padding: var(--space-2) var(--space-3) 0;
 }
 
+/* Плашка на стекле, как бейджи над полем: звёзды фона не проходят между значком и словом. */
 .info-toggle {
+  color: var(--text-2);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
   -webkit-app-region: no-drag;
 }
 
+.info-toggle:hover,
 .info-toggle[aria-expanded="true"] {
-  background: var(--surface);
   color: var(--text);
 }
 
@@ -585,6 +629,7 @@
 }
 
 .info__close {
+  position: relative;
   display: grid;
   place-items: center;
   width: var(--space-8);
@@ -596,7 +641,8 @@
   cursor: pointer;
   transition:
     background-color var(--dur) var(--ease),
-    color var(--dur) var(--ease);
+    color var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
   -webkit-app-region: no-drag;
 }
 
@@ -778,4 +824,30 @@
   white-space: pre-line;
   color: var(--text-3);
   font-size: var(--fs-12);
+}
+
+/* ---------- Нажатие и зона нажатия общих кнопок ---------- */
+
+/* Нажатие: кнопка чуть «проседает» — отклик и мышью, и пальцем. */
+.btn:active:not(:disabled),
+.composer__btn:active:not(:disabled),
+.rail-item:active,
+.info__close:active {
+  transform: scale(0.97);
+}
+
+/*
+ * Зона нажатия не меньше 44×44 (сенсорный экран ноутбука), даже если кнопка видимо меньше:
+ * невидимый слой по центру кнопки, щелчок по нему — щелчок по кнопке.
+ */
+.btn::after,
+.composer__btn::after,
+.info__close::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, 44px);
+  height: max(100%, 44px);
+  transform: translate(-50%, -50%);
 }
