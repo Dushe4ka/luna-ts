@@ -16,6 +16,7 @@ import {
   type Tool,
 } from "@luna/core";
 import type { LiveExtensions } from "../agent.ts";
+import { userOffline } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { isRemoteSource, mcpOfflineWarning, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { addMcpServer, loadMcp, removeMcpServer } from "./mcp.ts";
@@ -224,6 +225,14 @@ export function makeExtensionTools(live: LiveExtensions, opts: ExtensionToolsOpt
   const env = opts.env ?? process.env;
   const offline = opts.offline === true;
   const tools = [manageMcp(live, env, offline), manageSkills(live, env, opts.skillRunner, offline)];
-  if (!offline) tools.push(makeWebSearch({ env, ...(opts.fetch ? { fetch: opts.fetch } : {}) }));
+  if (!offline) {
+    tools.push(
+      makeWebSearch({
+        env,
+        ...(opts.fetch ? { fetch: opts.fetch } : {}),
+        offline: () => userOffline(env),
+      }),
+    );
+  }
   return tools;
 }

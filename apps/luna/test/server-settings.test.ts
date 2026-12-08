@@ -1,11 +1,21 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { SlotGate } from "@luna/core";
+import { FakeProvider, SlotGate } from "@luna/core";
 import { configPath } from "../src/config/config.ts";
 import { createApp } from "../src/server/app.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
-import { cleanup, type Env, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
+import {
+  cleanup,
+  type Env,
+  makeApp,
+  makeEnv,
+  type Served,
+  send,
+  serve,
+} from "./support/server.ts";
+
+const realFetch = globalThis.fetch;
 
 declare global {
   // в тестах тела ответов не типизируются: проверяются конкретные поля
@@ -230,6 +240,45 @@ describe("PATCH /settings", () => {
     // клиент видит, что реально записано: offline уже включён, сервера нет
     expect(body.settings.offline).toBe(true);
     expect(body.settings.providers.some((p: { name: string }) => p.name === "w")).toBe(false);
+  });
+});
+
+describe("офлайн без перезагрузки сессии", () => {
+  test("web_search уже собранного агента отказывает после PATCH offline", async () => {
+    await s.close();
+    s = serve(
+      makeApp(env, {
+        default: [
+          FakeProvider.text("собран"),
+          FakeProvider.call("web_search", { query: "погода" }, "q1"),
+          FakeProvider.text("ок"),
+        ],
+      }),
+    );
+    // сеть в тестах запрещена: если бы поиск пошёл в сеть — тест упал бы здесь
+    const spy = spyOn(globalThis, "fetch").mockImplementation(((
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith(s.base)) return realFetch(input, init);
+      return Promise.reject(new Error(`network in tests: ${url}`));
+    }) as typeof fetch);
+    const wd = join(tmp, "проект");
+    mkdirSync(wd);
+    try {
+      const { id } = await (
+        await s.fetch("/sessions", { method: "POST", body: JSON.stringify({ workdir: wd }) })
+      ).json();
+      await send(s, id, wd, "первый ход собирает агента");
+      expect((await patch({ offline: true })).status).toBe(200);
+      const { events } = await send(s, id, wd, "найди");
+      const done = events.find((e) => e.event === "tool_finished");
+      expect(done?.ok).toBe(false);
+      expect(String(done?.detail)).toContain("offline");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

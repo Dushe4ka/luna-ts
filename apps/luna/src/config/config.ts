@@ -349,6 +349,18 @@ export function userSetting(dotted: string, env: Env): unknown {
   return node;
 }
 
+/**
+ * Режим «Без интернета» из пользовательского конфига сейчас (для проверок на момент вызова).
+ * Нечитаемый конфиг — `true` (fail closed): выключенным режим не считается.
+ */
+export function userOffline(env: Env): boolean {
+  try {
+    return truthy(userSetting("network.offline", env));
+  } catch {
+    return true;
+  }
+}
+
 const listOfNames = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
