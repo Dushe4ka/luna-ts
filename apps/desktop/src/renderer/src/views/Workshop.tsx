@@ -187,7 +187,12 @@ export function Workshop({
         <p className="empty__title">Откройте папку или начните в Личном</p>
         <p className="empty__hint">Папку можно перетащить прямо в окно.</p>
         <div className="empty__actions">
-          <button type="button" className="btn btn--primary" onClick={() => void pick()}>
+          <button
+            type="button"
+            className="btn btn--primary"
+            aria-busy={projects.adding || undefined}
+            onClick={() => void pick()}
+          >
             Открыть папку
           </button>
           <button type="button" className="btn" onClick={() => projects.select(PERSONAL_KEY)}>
@@ -238,6 +243,7 @@ export function Workshop({
           selected={projects.selected}
           onSelect={projects.select}
           onAdd={() => void pick()}
+          adding={projects.adding}
           {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
         />
         {item === null ? (
@@ -249,7 +255,12 @@ export function Workshop({
               </p>
             </div>
             {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
-            <button type="button" className="btn tasks__new" onClick={() => void pick()}>
+            <button
+              type="button"
+              className="btn tasks__new"
+              aria-busy={projects.adding || undefined}
+              onClick={() => void pick()}
+            >
               <Icon name="plus" size={16} />
               <span>Открыть папку</span>
             </button>
@@ -273,6 +284,7 @@ export function Workshop({
             selectedTask={projects.selectedTask}
             onOpen={projects.openTask}
             onNew={onNew}
+            creating={projects.creating}
             missing={!item.exists}
             error={projects.actionError}
             notice={notice}

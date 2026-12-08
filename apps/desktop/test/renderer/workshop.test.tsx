@@ -471,6 +471,50 @@ describe("список задач", () => {
     expect(calls.createSession).toEqual([SHOP]);
   });
 
+  test("пока сервер создаёт задачу, «Новая задача» в ожидании", async () => {
+    const { view, client } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "done")]);
+    let finish: (id: string) => void = () => {};
+    Object.assign(client, {
+      createSession: () =>
+        new Promise<string>((resolve) => {
+          finish = resolve;
+        }),
+    });
+    const add = view.getByRole("button", { name: "Новая задача" });
+    expect(add.getAttribute("aria-busy")).toBeNull();
+    await act(async () => {
+      fireEvent.click(add);
+    });
+    expect(add.getAttribute("aria-busy")).toBe("true");
+    await act(async () => {
+      finish("new-1");
+    });
+    await settle();
+    expect(add.getAttribute("aria-busy")).toBeNull();
+  });
+
+  test("пока папка добавляется, «+» в ожидании", async () => {
+    const { view, client } = await mount([project(SHOP, "shop-api")], [], BLOG);
+    let finish: () => void = () => {};
+    Object.assign(client, {
+      addProject: (workdir: string) =>
+        new Promise((resolve) => {
+          finish = () => resolve(project(workdir, "blog"));
+        }),
+    });
+    const plus = view.getByRole("button", { name: "Открыть папку" });
+    await act(async () => {
+      fireEvent.click(plus);
+    });
+    await settle();
+    expect(plus.getAttribute("aria-busy")).toBe("true");
+    await act(async () => {
+      finish();
+    });
+    await settle();
+    expect(plus.getAttribute("aria-busy")).toBeNull();
+  });
+
   test("вторая задача при идущей — предупреждение; отмена не создаёт", async () => {
     const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
     await act(async () => {

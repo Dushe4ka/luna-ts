@@ -58,6 +58,10 @@ export interface ProjectsApi extends ProjectsView {
   busy: boolean;
   /** Ошибка последнего действия (добавить проект, новая задача) — по-русски. */
   actionError: string | null;
+  /** Новая задача создаётся: кнопка показывает ожидание до ответа сервера. */
+  creating: boolean;
+  /** Папки добавляются (выбор или перетаскивание). */
+  adding: boolean;
   select(key: string): void;
   openTask(id: string): void;
   newTask(): Promise<void>;
@@ -164,6 +168,8 @@ export function useProjects(
   const [opened, setOpened] = useState<OpenTask | null>(null);
   const [personalDir, setPersonalDir] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [adding, setAdding] = useState(false);
 
   const rail = useMemo<RailItem[]>(() => {
     const personalRow = view.projects.find((p) => p.kind === "personal");
@@ -246,6 +252,7 @@ export function useProjects(
     if (client === null || selectedItem === null || !selectedItem.exists) return;
     if (creating.current) return;
     creating.current = true;
+    setCreatingTask(true);
     setActionError(null);
     try {
       if (selectedItem.kind === "personal") {
@@ -261,6 +268,7 @@ export function useProjects(
       setActionError(errorText(err));
     } finally {
       creating.current = false;
+      setCreatingTask(false);
     }
   }, [client, selectedItem]);
 
@@ -275,6 +283,7 @@ export function useProjects(
     async (workdirs: readonly string[]) => {
       if (client === null || workdirs.length === 0) return;
       setActionError(null);
+      setAdding(true);
       // ошибки копятся по всем папкам: удача следующей не стирает неудачу прежней
       const errors: string[] = [];
       let added: string | null = null;
@@ -290,6 +299,7 @@ export function useProjects(
         setChosen(added);
         setOpened(null);
       }
+      setAdding(false);
       setActionError(errors.length === 0 ? null : errors.join("\n"));
     },
     [client],
@@ -307,6 +317,8 @@ export function useProjects(
     openedTask: opened,
     busy,
     actionError,
+    creating: creatingTask,
+    adding,
     select,
     openTask,
     newTask,

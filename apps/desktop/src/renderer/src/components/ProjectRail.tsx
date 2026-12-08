@@ -9,6 +9,8 @@ interface ProjectRailProps {
   selected: string | null;
   onSelect: (key: string) => void;
   onAdd: () => void;
+  /** Папки добавляются: «+» показывает ожидание. */
+  adding?: boolean;
   /** Шестерёнка внизу полосы: открыть настройки. */
   onSettings?: () => void;
 }
@@ -22,7 +24,14 @@ export function railLabel(item: RailItem): string {
   return parts.length === 0 ? item.name : `${item.name}: ${parts.join(", ")}`;
 }
 
-export function ProjectRail({ items, selected, onSelect, onAdd, onSettings }: ProjectRailProps) {
+export function ProjectRail({
+  items,
+  selected,
+  onSelect,
+  onAdd,
+  adding = false,
+  onSettings,
+}: ProjectRailProps) {
   return (
     <nav className="rail" aria-label="Проекты">
       {items.map((item) => {
@@ -58,6 +67,7 @@ export function ProjectRail({ items, selected, onSelect, onAdd, onSettings }: Pr
         type="button"
         className="rail-item rail-item--add"
         aria-label="Открыть папку"
+        aria-busy={adding || undefined}
         title="Открыть папку"
         onClick={onAdd}
       >

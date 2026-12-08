@@ -44,6 +44,12 @@
   cursor: not-allowed;
 }
 
+/* Действие ждёт ответа сервера (новая задача, папка): кнопка приглушена, не мигает. */
+.btn[aria-busy="true"] {
+  opacity: 0.7;
+  cursor: progress;
+}
+
 .btn:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
 }
@@ -174,6 +180,7 @@
     background-color var(--dur) var(--ease),
     color var(--dur) var(--ease),
     border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
     transform var(--dur) var(--ease);
   -webkit-app-region: no-drag;
 }
@@ -206,8 +213,9 @@
   color: var(--text-3);
 }
 
-/* Папка добавляется: «+» занят, второй щелчок не открывает второй выбор. */
+/* Папка добавляется: «+» приглушён до ответа сервера. */
 .rail-item[aria-busy="true"] {
+  opacity: 0.6;
   cursor: progress;
 }
 

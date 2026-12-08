@@ -18,6 +18,8 @@ interface TaskListProps {
   selectedTask: string | null;
   onOpen: (id: string) => void;
   onNew: () => void;
+  /** Новая задача создаётся: кнопка ждёт ответа сервера. */
+  creating?: boolean;
   /** Папка проекта пропала: новая задача недоступна. */
   missing: boolean;
   error: string | null;
@@ -63,6 +65,7 @@ export function TaskList({
   selectedTask,
   onOpen,
   onNew,
+  creating = false,
   missing,
   error,
   notice,
@@ -98,6 +101,7 @@ export function TaskList({
         className="btn btn--primary tasks__new"
         onClick={onNew}
         disabled={missing}
+        aria-busy={creating || undefined}
         title={missing ? "Папка проекта не найдена" : undefined}
       >
         <Icon name="plus" size={16} />
