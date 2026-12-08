@@ -69,8 +69,19 @@ export class Workspace {
 
     let candidate = expandHome(raw);
     if (this.allowOutside() && (foreign || isAbsolute(candidate) || raw.startsWith("/"))) {
-      // `full`: абсолютный путь возвращается как есть (настоящий путь), без переназначения
-      return this.real(candidate) as AbsPath;
+      const real = this.real(candidate);
+      // `full`: путь в проекте, путь с диском и существующий путь вне корня — настоящие пути
+      if (foreign || this.under(real) || existsSync(real)) return real as AbsPath;
+      // та же эвристика, что ниже `full`: `/src/app.ts` (первой части нет на хосте, но есть
+      // в проекте или нет нигде) — путь в проекте, а не `C:\src\app.ts`; иначе путь агента
+      // менял бы смысл при смене уровня
+      const parts = posixParts(raw).slice(1);
+      const first = parts[0] ?? "";
+      const hostBase = raw.startsWith("~") ? homedir() : "/";
+      const onHost = first !== "" && existsSync(join(hostBase, first));
+      const inProject = first !== "" && existsSync(join(this.root, first));
+      if (onHost && !inProject) return real as AbsPath;
+      return this.real(join(this.root, ...parts)) as AbsPath;
     }
     if (foreign) {
       // настоящий абсолютный путь Windows: принимается внутри корня, не переназначается
