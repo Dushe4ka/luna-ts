@@ -22,6 +22,7 @@
       "**",
       "!**/node_modules",
       "!**/dist",
+      "!**/out",
       "!**/schema/*.json",
       "!packages/protocol/test/fixtures/python-wire.json",
       "!packages/core/test/fixtures/policy",
