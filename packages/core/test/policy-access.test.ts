@@ -127,6 +127,33 @@ describe("уровни доступа", () => {
     s.done();
   });
 
+  test("full: deny, записанный не настоящим путём (симлинк, 8.3), ловит настоящий путь", () => {
+    // субъект правила в `full` — настоящий путь (`realpath`), а пользователь пишет путь так,
+    // как его видит: через симлинк (`/tmp` → `/private/tmp` на macOS) или короткое имя 8.3
+    // Windows (`RUNNER~1`). Такое deny-правило не должно молча пропускать файл
+    const s = setup("full");
+    mkdirSync(join(s.outside, ".ssh"));
+    writeFileSync(join(s.outside, ".ssh", "id_rsa"), "k");
+    const links = mkdtempSync(join(tmpdir(), "ссылки-"));
+    const alias = join(links, "наружу");
+    // `junction` — ссылка на каталог без прав администратора на Windows; на POSIX тип не важен
+    symlinkSync(s.outside, alias, "junction");
+    const real = join(realpathSync(s.outside), ".ssh", "id_rsa");
+    for (const pattern of [`${alias}/.ssh/**`, `${alias}/.ssh/id_rsa`, `${alias}/.ssh/id_*`]) {
+      const rules = new Rules({ deny: [`fs:${pattern.replaceAll("\\", "/")}`] });
+      const policy = new Policy({ rules, workspace: s.workspace, access: "full" });
+      for (const path of [real, join(alias, ".ssh", "id_rsa")]) {
+        expect([
+          pattern,
+          path,
+          policy.check(tool("read_file"), { file_path: path }).action,
+        ]).toEqual([pattern, path, "deny"]);
+      }
+    }
+    rmSync(links, { recursive: true, force: true });
+    s.done();
+  });
+
   test("edits: MCP с requiresApproval спрашивает", () => {
     const s = setup("edits");
     expect(s.policy.check(tool("crm_create", { requiresApproval: true }), {}).action).toBe("ask");
@@ -147,7 +174,8 @@ describe("уровни доступа", () => {
   test("full: якорь вне проекта не путается с <root>/<тот же путь>", () => {
     const s = setup("full");
     const path = join(s.outside, "notes.txt");
-    const twin = join(s.root, path);
+    // `<root>/<тот же путь>`: на Windows без буквы диска — `C:` внутри пути недопустимо
+    const twin = join(s.root, path.replace(/^[A-Za-z]:/, ""));
     mkdirSync(join(twin, ".."), { recursive: true });
     writeFileSync(twin, "двойник");
     s.policy.after("read_file", { file_path: path }, true);

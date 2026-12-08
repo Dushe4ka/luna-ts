@@ -1,10 +1,19 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: `${...}` здесь — текст shell-команд
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   appendRule,
+  canonicalPattern,
   caseInsensitiveFs,
   checkRuleSafe,
   fnmatchcase,
@@ -1032,5 +1041,24 @@ describe("Rules on Windows (test_policy_windows.py)", () => {
         file_path: "secrets/a.key",
       }),
     ).toBeNull();
+  });
+});
+
+describe("canonicalPattern", () => {
+  test("раскрывает буквальное начало абсолютного шаблона, хвост с подстановкой не трогает", () => {
+    const dir = mkdtempSync(join(tmpdir(), "шаблон-"));
+    const real = realpathSync(dir);
+    const alias = join(mkdtempSync(join(tmpdir(), "ссылка-")), "к");
+    symlinkSync(dir, alias, "junction");
+    const fwd = (p: string) => p.replaceAll("\\", "/");
+    expect(canonicalPattern(`${fwd(alias)}/a/*.key`)).toBe(`${fwd(real)}/a/*.key`);
+    expect(canonicalPattern(`${fwd(alias)}/**`)).toBe(`${fwd(real)}/**`);
+    expect(canonicalPattern(fwd(alias))).toBe(fwd(real));
+    // уже настоящий путь, относительный шаблон, подстановка сразу после корня — `null`
+    expect(canonicalPattern(`${fwd(real)}/**`)).toBeNull();
+    expect(canonicalPattern("src/**")).toBeNull();
+    expect(canonicalPattern("/*")).toBeNull();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(join(alias, ".."), { recursive: true, force: true });
   });
 });

@@ -16,9 +16,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { parse, TomlDate } from "smol-toml";
 import { LunaError } from "../errors.ts";
+import { realpathLoose } from "../platform/paths.ts";
 import { fnmatch, fnmatchcase } from "./fnmatch.ts";
 import { DEFAULT_PLATFORM, type PolicyPlatform } from "./platform.ts";
 import { isSpace, pyCasefold, pyRepr, pyStr, pyTruthy, splitWords, strip } from "./pystr.ts";
@@ -82,6 +83,41 @@ export function relPath(raw: string, platform: PolicyPlatform = DEFAULT_PLATFORM
   const norm = posixNormpath(text);
   while (lo < norm.length && norm[lo] === "/") lo++;
   return norm.slice(lo);
+}
+
+/** Часть шаблона fnmatch с подстановкой: от неё и дальше путь не раскрывается. */
+const GLOB_PART = /[*?[]/;
+
+/**
+ * Абсолютный шаблон пути с раскрытой буквальной частью — так, как {@link Workspace} раскрывает
+ * субъект правила (`realpathLoose`), — или `null`, если раскрывать нечего.
+ *
+ * В `full` субъектом правила для файла вне проекта служит настоящий путь, а пользователь пишет
+ * deny-правило путём, который видит сам: через симлинк (`/tmp` → `/private/tmp` на macOS)
+ * или коротким именем 8.3 Windows (`C:/Users/RUNNER~1`). Без раскрытия шаблона такое правило
+ * молча не срабатывало бы. Раскрывается только начало до первой части с `*?[`; на хосте
+ * Windows разделитель шаблона — и `\`, и `/`. Шаблон относительно проекта не трогается.
+ */
+export function canonicalPattern(
+  pattern: string,
+  hostWindows: boolean = process.platform === "win32",
+): string | null {
+  if (!isAbsolute(pattern)) return null;
+  const text = hostWindows ? pattern.replaceAll("\\", "/") : pattern;
+  const parts = text.split("/");
+  let glob = parts.findIndex((part) => GLOB_PART.test(part));
+  if (glob < 0) glob = parts.length;
+  // `/*`, `C:/*`: буквальной части, кроме корня, нет — раскрывать нечего
+  if (glob <= 1) return null;
+  let real: string;
+  try {
+    real = realpathLoose(parts.slice(0, glob).join("/"));
+  } catch {
+    return null; // петля ссылок: остаётся шаблон как записан
+  }
+  if (hostWindows) real = real.replaceAll("\\", "/");
+  const out = [real.replace(/\/+$/, ""), ...parts.slice(glob)].join("/") || "/";
+  return out === text ? null : out;
 }
 
 /** Аргумент `args[key]` как Python `args.get(key, fallback)`. */
@@ -203,11 +239,17 @@ export class Rules {
       let pattern = raw;
       if (fold && tool === "execute") pattern = foldProgram(pattern, this.platform);
       if (tool !== "execute") {
-        pattern = relPath(pattern, this.platform);
-        if (this.foldCase) {
-          if (fnmatchcase(foldPath(subject), foldPath(pattern))) return true;
-          continue;
+        // шаблон как записан и, для абсолютного, его настоящий путь (см. `canonicalPattern`)
+        const real = canonicalPattern(raw);
+        const patterns = real === null ? [raw] : [raw, real];
+        for (const candidate of patterns.map((p) => relPath(p, this.platform))) {
+          if (this.foldCase) {
+            if (fnmatchcase(foldPath(subject), foldPath(candidate))) return true;
+          } else if (fnmatch(subject, candidate, this.platform)) {
+            return true;
+          }
         }
+        continue;
       }
       if (fnmatch(subject, pattern, this.platform)) return true;
       // `execute:ls *` покрывает и голый `ls`
