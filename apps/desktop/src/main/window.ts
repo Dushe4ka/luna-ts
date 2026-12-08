@@ -47,14 +47,20 @@ export function cspFor(serverOrigin: string | null, dev?: { origin: string }): s
   ].join("; ");
 }
 
-/** Внешняя ссылка — всё, кроме file:/app: и собственного origin окна (dev-сервер). */
-export function isExternalUrl(url: string, appOrigin?: string | null): boolean {
+/** Протоколы ссылок, которые открываются во внешней программе (как `openExternal`). */
+const EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+/**
+ * Что делать с переходом окна на `url` (`will-navigate`, `window.open`): `allow` — только свой
+ * origin (app://bundle или dev-сервер); `external` — http(s)/mailto чужого origin, открыть в
+ * системе через `openExternal`; остальное (file:, data:, javascript:, кривой адрес) — `deny`.
+ */
+export function navigationAction(url: string, appOrigin: string): "allow" | "external" | "deny" {
+  if (originOfUrl(url) === appOrigin) return "allow";
   try {
-    const u = new URL(url);
-    if (u.protocol === "file:" || u.protocol === "app:") return false;
-    return !(appOrigin && u.origin === appOrigin);
+    return EXTERNAL_PROTOCOLS.has(new URL(url).protocol) ? "external" : "deny";
   } catch {
-    return true;
+    return "deny";
   }
 }
 
@@ -98,6 +104,15 @@ export function withCsp(
   return out;
 }
 
+/** HTTP-методы, которые окно шлёт своему серверу (все методы `LunaClient`; тест сверяет). */
+export const CORS_METHODS: readonly string[] = Object.freeze([
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+]);
+
 /**
  * Разрешение CORS для ответов локального сервера окну (`appOrigin` — app://bundle или
  * dev-сервер): сервер сам CORS не отдаёт, а renderer ходит к нему с другого origin.
@@ -115,7 +130,7 @@ export function corsFor(
   }
   out["Access-Control-Allow-Origin"] = [appOrigin];
   out["Access-Control-Allow-Headers"] = ["Authorization, Content-Type"];
-  out["Access-Control-Allow-Methods"] = ["GET, POST, PATCH, DELETE"];
+  out["Access-Control-Allow-Methods"] = [CORS_METHODS.join(", ")];
   out["Access-Control-Max-Age"] = ["600"];
   out.Vary = ["Origin"];
   return method.toUpperCase() === "OPTIONS"

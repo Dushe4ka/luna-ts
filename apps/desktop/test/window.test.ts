@@ -1,14 +1,24 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_ORIGIN,
   appAssetPath,
+  CORS_METHODS,
   corsFor,
   cspFor,
-  isExternalUrl,
   isTrustedSender,
+  navigationAction,
   resolveAppFile,
   secureWebPreferences,
   withCsp,
@@ -45,12 +55,23 @@ describe("окно", () => {
     expect(csp).toContain("connect-src 'self' http://localhost:5173 ws://localhost:5173;");
     expect(cspFor(null).split("; ")[1]).toBe("script-src 'self'");
   });
-  test("внешние ссылки", () => {
-    expect(isExternalUrl("https://example.com")).toBe(true);
-    expect(isExternalUrl("mailto:a@b.c")).toBe(true);
-    expect(isExternalUrl("file:///app/index.html")).toBe(false);
-    expect(isExternalUrl("http://localhost:5173/x", "http://localhost:5173")).toBe(false);
-    expect(isExternalUrl("http://localhost:5174/x", "http://localhost:5173")).toBe(true);
+  test("переходы окна: свой origin — можно, http(s)/mailto — наружу, прочее — нельзя", () => {
+    const app = "app://bundle";
+    expect(navigationAction("app://bundle/index.html", app)).toBe("allow");
+    expect(navigationAction("app://other/index.html", app)).toBe("deny");
+    expect(navigationAction("https://example.com", app)).toBe("external");
+    expect(navigationAction("http://127.0.0.1:4321/x", app)).toBe("external");
+    expect(navigationAction("mailto:a@b.c", app)).toBe("external");
+    expect(navigationAction("file:///app/index.html", app)).toBe("deny");
+    expect(navigationAction("file:///Users/me/drop.txt", app)).toBe("deny");
+    expect(navigationAction("data:text/html,<b>x</b>", app)).toBe("deny");
+    expect(navigationAction("javascript:alert(1)", app)).toBe("deny");
+    expect(navigationAction("не адрес", app)).toBe("deny");
+    // dev: origin окна — dev-сервер Vite
+    const dev = "http://localhost:5173";
+    expect(navigationAction("http://localhost:5173/x", dev)).toBe("allow");
+    expect(navigationAction("http://localhost:5174/x", dev)).toBe("external");
+    expect(navigationAction("app://bundle/index.html", dev)).toBe("deny");
   });
 });
 
@@ -115,7 +136,7 @@ describe("CORS ответов сервера для окна", () => {
       "content-type": ["application/json"],
       "Access-Control-Allow-Origin": ["app://bundle"],
       "Access-Control-Allow-Headers": ["Authorization, Content-Type"],
-      "Access-Control-Allow-Methods": ["GET, POST, PATCH, DELETE"],
+      "Access-Control-Allow-Methods": ["GET, POST, PUT, PATCH, DELETE"],
       "Access-Control-Max-Age": ["600"],
       Vary: ["Origin"],
     });
@@ -124,6 +145,25 @@ describe("CORS ответов сервера для окна", () => {
     const r = corsFor("OPTIONS", { "Content-Type": ["application/json"] }, "app://bundle");
     expect(r.statusLine).toBe("HTTP/1.1 204 No Content");
     expect(r.responseHeaders["Access-Control-Allow-Origin"]).toEqual(["app://bundle"]);
+  });
+  test("разрешены все HTTP-методы, которыми ходит LunaClient", () => {
+    // методы — строковые литералы в исходниках клиента (`this.json("PUT", …)` и т. п.)
+    const dir = join(import.meta.dir, "../../../packages/client/src");
+    const used = new Set<string>();
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".ts")) continue;
+      const text = readFileSync(join(dir, name), "utf8");
+      for (const m of text.matchAll(/["'](GET|HEAD|POST|PUT|PATCH|DELETE)["']/g)) {
+        if (m[1] !== undefined) used.add(m[1]);
+      }
+    }
+    expect(used.has("PUT")).toBe(true);
+    const allowed = corsFor("GET", {}, "app://bundle").responseHeaders[
+      "Access-Control-Allow-Methods"
+    ];
+    const list = String(allowed).split(/,\s*/);
+    for (const method of used) expect(list).toContain(method);
+    expect(list).toEqual([...CORS_METHODS]);
   });
 });
 
