@@ -1,0 +1,355 @@
+/** @jsxImportSource react */
+// «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
+import type { LunaClient } from "@luna/client";
+import type { Scheduler } from "@luna/react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import type { LunaBridge } from "../../../shared/bridge.ts";
+import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
+import { Icon } from "../components/Icon.tsx";
+import { InfoPanel } from "../components/InfoPanel.tsx";
+import { ProjectRail } from "../components/ProjectRail.tsx";
+import { TaskList } from "../components/TaskList.tsx";
+import type { StartTarget } from "../state/firstRun.ts";
+import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
+import { displayTitle } from "../state/pending-titles.ts";
+import {
+  type OpenTask,
+  PERSONAL_KEY,
+  type TaskFilter,
+  type TaskStatus,
+  useProjects,
+} from "../state/projects.ts";
+
+/** Что получает лента открытой задачи. */
+export interface TaskSlot {
+  /** `null`, пока связь потеряна: лента остаётся на месте и ждёт нового клиента. */
+  client: LunaClient | null;
+  sessionId: string;
+  workdir: string;
+  /** Папка пропала: только история, без ввода. */
+  readOnly: boolean;
+  /** Статус задачи из списка; `null` — строки ещё нет. */
+  status: TaskStatus | null;
+}
+
+interface WorkshopProps {
+  /** `null` — связь потеряна: окно остаётся с последним снимком, действия недоступны. */
+  client: LunaClient | null;
+  bridge: LunaBridge;
+  scheduler?: Scheduler;
+  /** Лента и поле ввода открытой задачи; без неё — заглушка. */
+  renderTask?: (slot: TaskSlot) => ReactNode;
+  /** Шестерёнка в полосе проектов. */
+  onOpenSettings?: () => void;
+  /**
+   * Открытые настройки (поверх «Мастерской»; она остаётся смонтированной, ленты и ходы
+   * живут); `null`/нет — настройки закрыты.
+   */
+  renderSettings?: ((task: OpenTask | null) => ReactNode) | null;
+  /** С чего начать (после мастера первого запуска): выбрать проект или открыть задачу. */
+  start?: StartTarget | null;
+}
+
+export function Workshop({
+  client,
+  bridge,
+  scheduler,
+  renderTask,
+  onOpenSettings,
+  renderSettings = null,
+  start = null,
+}: WorkshopProps) {
+  const projects = useProjects(client, { scheduler });
+  const compact = useMediaQuery(NARROW_QUERY);
+  // фильтр — свой у выбранного проекта: при переключении снова «Все»
+  const [filterOf, setFilterOf] = useState<{ key: string | null; value: TaskFilter }>({
+    key: null,
+    value: "all",
+  });
+  const [confirming, setConfirming] = useState(false);
+  // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoId = useId();
+  const infoToggle = useRef<HTMLButtonElement>(null);
+  const showInfo = !compact || infoOpen;
+  useEffect(() => {
+    if (!compact) setInfoOpen(false);
+  }, [compact]);
+  const closeInfo = useCallback(() => {
+    setInfoOpen(false);
+    infoToggle.current?.focus();
+  }, []);
+  // Esc закрывает выехавшую панель (диалоги и настройки ловят свой Esc раньше)
+  useEffect(() => {
+    if (!infoOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
+      closeInfo();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [infoOpen, closeInfo]);
+  const { addProject, addProjects, newTask, select, openPersonal } = projects;
+  // стартовая цель применяется при появлении: выбор проекта или готовая задача «Личного»
+  useEffect(() => {
+    if (start === null) return;
+    if (start.kind === "project") select(start.workdir);
+    else openPersonal({ id: start.id, workdir: start.workdir });
+  }, [start, select, openPersonal]);
+  const filter = filterOf.key === projects.selected ? filterOf.value : "all";
+  const setFilter = (value: TaskFilter) => setFilterOf({ key: projects.selected, value });
+
+  const pick = useCallback(async () => {
+    const folder = await bridge.pickFolder();
+    if (folder !== null) await addProject(folder);
+  }, [bridge, addProject]);
+
+  const onNew = () => {
+    if (projects.busy) setConfirming(true);
+    else void newTask();
+  };
+
+  // папку бросают куда угодно в окно: слушаем весь документ
+  useEffect(() => {
+    const hasFiles = (event: DragEvent): boolean =>
+      [...(event.dataTransfer?.types ?? [])].includes("Files");
+    const onDragOver = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      // без preventDefault Electron откроет файл вместо окна
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    };
+    const onDrop = (event: DragEvent) => {
+      // бросок уже принял кто-то внутри (например, вложения ленты) — это не проект
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      // открыт модальный диалог или настройки — окно за ними не принимает папки
+      if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
+      const paths = [...(event.dataTransfer?.files ?? [])]
+        .map((file) => bridge.pathForFile(file))
+        .filter((path) => path !== "");
+      void addProjects(paths);
+    };
+    document.addEventListener("dragover", onDragOver);
+    document.addEventListener("drop", onDrop);
+    return () => {
+      document.removeEventListener("dragover", onDragOver);
+      document.removeEventListener("drop", onDrop);
+    };
+  }, [bridge, addProjects]);
+
+  // главный процесс: открытая задача (о ней не уведомляет, пока окно в фокусе) и «Открыть»
+  // из уведомления — выбрать проект задачи и открыть её, когда она появится в списке
+  const openedId = projects.openedTask?.id ?? null;
+  useEffect(() => {
+    bridge.setOpenTask(openedId);
+  }, [bridge, openedId]);
+  const railRef = useRef(projects.rail);
+  useEffect(() => {
+    railRef.current = projects.rail;
+  }, [projects.rail]);
+  const [reveal, setReveal] = useState<string | null>(null);
+  const { openTask, tasks } = projects;
+  useEffect(
+    () =>
+      bridge.onOpenTask((task) => {
+        const owner = railRef.current.find((entry) => entry.workdir === task.workdir);
+        if (owner?.kind === "personal") openPersonal(task);
+        else if (owner !== undefined) {
+          select(owner.key);
+          setReveal(task.id);
+        }
+      }),
+    [bridge, select, openPersonal],
+  );
+  useEffect(() => {
+    if (reveal === null || !tasks.some((task) => task.id === reveal)) return;
+    openTask(reveal);
+    setReveal(null);
+  }, [reveal, tasks, openTask]);
+
+  const item = projects.selectedItem;
+  const opened = projects.openedTask;
+  const openedRow =
+    opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
+  const readOnly = opened !== null && projects.isReadOnly(opened.workdir);
+  // поток статусов не работает (а связь с сервером есть) — список может быть устаревшим
+  const notice =
+    client !== null && !projects.connected && projects.error !== null
+      ? `Список задач не обновляется: ${projects.error}`
+      : null;
+
+  let center: ReactNode;
+  if (item === null) {
+    center = (
+      <div className="empty">
+        <p className="empty__title">Откройте папку или начните в Личном</p>
+        <p className="empty__hint">Папку можно перетащить прямо в окно.</p>
+        <div className="empty__actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            aria-busy={projects.adding || undefined}
+            onClick={() => void pick()}
+          >
+            Открыть папку
+          </button>
+          <button type="button" className="btn" onClick={() => projects.select(PERSONAL_KEY)}>
+            Начать в Личном
+          </button>
+        </div>
+      </div>
+    );
+  } else if (opened === null) {
+    center = (
+      <div className="empty">
+        <p className="empty__title">
+          {item.exists ? "Выберите задачу или начните новую" : "Папка проекта не найдена"}
+        </p>
+        {!item.exists && (
+          <p className="empty__hint">Старые задачи можно открыть, чтобы прочитать историю.</p>
+        )}
+      </div>
+    );
+  } else {
+    center = renderTask?.({
+      client,
+      sessionId: opened.id,
+      workdir: opened.workdir,
+      readOnly,
+      status: openedRow?.status ?? null,
+    }) ?? (
+      <div className="empty">
+        <p className="empty__title">
+          {openedRow === undefined ? "Новая задача" : displayTitle(openedRow)}
+        </p>
+      </div>
+    );
+  }
+
+  const settingsOpen = renderSettings !== null;
+  return (
+    <>
+      <div
+        className="workshop"
+        data-compact={compact}
+        data-platform={bridge.platform}
+        inert={settingsOpen}
+      >
+        <div className="workshop-drag" aria-hidden="true" />
+        <ProjectRail
+          items={projects.rail}
+          selected={projects.selected}
+          onSelect={projects.select}
+          onAdd={() => void pick()}
+          adding={projects.adding}
+          {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
+        />
+        {item === null ? (
+          <aside className="tasks" aria-label="Задачи проекта">
+            <div className="tasks__intro">
+              <p className="tasks__intro-title">Здесь будут задачи проекта</p>
+              <p className="tasks__intro-hint">
+                Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
+              </p>
+            </div>
+            {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
+            <button
+              type="button"
+              className="btn tasks__new"
+              aria-busy={projects.adding || undefined}
+              onClick={() => void pick()}
+            >
+              <Icon name="plus" size={16} />
+              <span>Открыть папку</span>
+            </button>
+            {notice !== null && (
+              <p className="tasks__notice" role="status">
+                {notice}
+              </p>
+            )}
+            {projects.actionError !== null && (
+              <p className="tasks__error" role="alert">
+                {projects.actionError}
+              </p>
+            )}
+          </aside>
+        ) : (
+          <TaskList
+            title={item.name}
+            tasks={projects.tasks}
+            filter={filter}
+            onFilter={setFilter}
+            selectedTask={projects.selectedTask}
+            onOpen={projects.openTask}
+            onNew={onNew}
+            creating={projects.creating}
+            missing={!item.exists}
+            error={projects.actionError}
+            notice={notice}
+          />
+        )}
+        <main
+          className="workshop-main"
+          data-session={opened?.id}
+          data-workdir={opened?.workdir}
+          data-readonly={opened === null ? undefined : readOnly}
+        >
+          {compact && opened !== null && (
+            <div className="workshop-main__bar">
+              <button
+                ref={infoToggle}
+                type="button"
+                className="btn btn--small info-toggle"
+                aria-expanded={infoOpen}
+                aria-controls={infoOpen ? infoId : undefined}
+                onClick={() => (infoOpen ? closeInfo() : setInfoOpen(true))}
+              >
+                <Icon name="info" size={16} />О задаче
+              </button>
+            </div>
+          )}
+          {center}
+        </main>
+        {compact && infoOpen && (
+          <button
+            type="button"
+            className="info-scrim"
+            aria-label="Закрыть панель «О задаче»"
+            tabIndex={-1}
+            onClick={closeInfo}
+          />
+        )}
+        {showInfo && (
+          <InfoPanel
+            id={infoId}
+            client={client}
+            task={opened}
+            status={openedRow?.status ?? null}
+            readOnly={readOnly}
+            onReveal={(path) => void bridge.openPath(path)}
+            {...(compact ? { onClose: closeInfo } : {})}
+          />
+        )}
+        {confirming && (
+          <ConfirmDialog
+            title="Задачи правят одни файлы — запустить всё равно?"
+            message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
+            confirmLabel="Запустить"
+            onCancel={() => setConfirming(false)}
+            onConfirm={() => {
+              setConfirming(false);
+              void newTask();
+            }}
+          />
+        )}
+      </div>
+      {settingsOpen && (
+        <div className="settings-layer" data-platform={bridge.platform}>
+          {renderSettings(opened)}
+        </div>
+      )}
+    </>
+  );
+}

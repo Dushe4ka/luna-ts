@@ -43,6 +43,9 @@ const GROUPS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["fs", new Set(["write_file", "edit_file", "delete", "read_file", "ls", "glob", "grep"])],
 ]);
 
+/** Имена групп в правилах (`*` — любой инструмент), кроме имён самих инструментов. */
+export const RULE_GROUPS: readonly string[] = Object.freeze(["*", ...GROUPS.keys()]);
+
 export type RuleKind = "allow" | "deny" | "ask";
 const KINDS: readonly RuleKind[] = ["allow", "deny", "ask"];
 

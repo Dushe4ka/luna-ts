@@ -30,6 +30,7 @@ import { LunaConfigError, unsetApiKey } from "../config/credentials.ts";
 import { mergeProviders, PROVIDERS, resolveApiKey } from "../config/providers.ts";
 import { bypassProxyFor } from "../noproxy.ts";
 import type { ServerState } from "./app.ts";
+import { personalDirWithSource } from "./personal.ts";
 import { absolute } from "./trust.ts";
 
 type Env = Record<string, string | undefined>;
@@ -59,6 +60,7 @@ function view(cfg: LunaConfig, env: Env): Settings {
       has_key: resolveApiKey(name, spec, env) !== null,
     };
   });
+  const personal = personalDirWithSource(env);
   return {
     provider: cfg.provider,
     model: cfg.model ?? registry[cfg.provider]?.defaultModel ?? null,
@@ -68,7 +70,10 @@ function view(cfg: LunaConfig, env: Env): Settings {
     max_concurrent: cfg.maxConcurrent,
     max_concurrent_effective: defaultConcurrency(cfg),
     max_cost: cfg.maxCost,
-    personal_dir: cfg.personalDir,
+    // действующая папка «Личного» (конфиг → `LUNA_PERSONAL_DIR` → `<домашняя>/Documents/Luna`)
+    personal_dir: personal.dir,
+    // откуда она: только `config` одинакова для любого сервера (TUI, CLI, десктоп)
+    personal_dir_source: personal.source,
   };
 }
 

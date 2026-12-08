@@ -28,3 +28,34 @@ jobs:
       - run: bash scripts/ci/smoke-tui.sh dist/luna
         if: runner.os == 'Windows' && hashFiles('apps/luna/src/cli.ts') != ''
         shell: bash
+  desktop:
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test apps/desktop
+      - run: bun run desktop:dist -- --dir
+      # упакованный luna из ресурсов приложения: ensure → /health → stop, временные HOME/XDG/APPDATA
+      - run: bun run desktop:smoke
+      # e2e: собранное окно (app://) + сервер `bun apps/luna/src/cli.ts` + поддельная модель
+      # на 127.0.0.1; временные HOME/XDG/APPDATA — настоящие настройки раннера не трогаются
+      - run: bun run desktop:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desktop-e2e-${{ matrix.os }}
+          path: apps/desktop/test-results/
+          retention-days: 7

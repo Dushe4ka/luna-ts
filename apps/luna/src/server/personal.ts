@@ -22,11 +22,26 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
  * (десктоп передаёт «Документы» ОС), иначе `<домашняя>/Documents/Luna`.
  */
 export function personalDir(env: Env): string {
+  return personalDirWithSource(env).dir;
+}
+
+/** Откуда взята папка «Личного» (поле `personal_dir_source` в `GET /settings`). */
+export type PersonalDirSource = "config" | "env" | "default";
+
+/** Папка «Личного» и откуда она взята (порядок — как у {@link personalDir}). */
+export function personalDirWithSource(env: Env): { dir: string; source: PersonalDirSource } {
   const configured = userSetting("personal.dir", env);
-  if (typeof configured === "string" && configured.trim() !== "") return resolve(configured);
+  if (typeof configured === "string" && configured.trim() !== "") {
+    return { dir: resolve(configured), source: "config" };
+  }
   const fromEnv = env.LUNA_PERSONAL_DIR;
-  if (fromEnv !== undefined && fromEnv.trim() !== "") return resolve(fromEnv);
-  return join(env.HOME || env.USERPROFILE || homedir(), "Documents", "Luna");
+  if (fromEnv !== undefined && fromEnv.trim() !== "") {
+    return { dir: resolve(fromEnv), source: "env" };
+  }
+  return {
+    dir: join(env.HOME || env.USERPROFILE || homedir(), "Documents", "Luna"),
+    source: "default",
+  };
 }
 
 /** Реальный путь папки «Личного» (ключ сравнения, как у журнала и `ProjectIndex`). */

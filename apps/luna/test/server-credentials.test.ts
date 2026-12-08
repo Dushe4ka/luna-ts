@@ -99,6 +99,59 @@ describe("POST /credentials", () => {
     expect(existsSync(credentialsPath(env))).toBe(false);
   });
 
+  test("without workdir the key is saved even with trust checking on (user registry)", async () => {
+    // клиент без проекта (чистая установка десктопа): доверие не нужно — проектный конфиг
+    // не читается вовсе
+    const { s } = start(() => false);
+    const resp = await s.fetch("/credentials", {
+      method: "POST",
+      json: { provider: "anthropic", key: SECRET },
+    });
+    expect(resp.status).toBe(200);
+    const text = await resp.text();
+    expect(JSON.parse(text)).toEqual({ ok: true, provider: "anthropic" });
+    expect(text).not.toContain(SECRET);
+    expect(getApiKey("anthropic", env)).toBe(SECRET);
+  });
+
+  test("without workdir a custom provider from a user config is known", async () => {
+    mkdirSync(join(env.XDG_CONFIG_HOME as string, "luna"), { recursive: true });
+    writeFileSync(
+      join(env.XDG_CONFIG_HOME as string, "luna", "config.toml"),
+      '[provider.custom.work]\nenv_var = "LUNA_WORK_API_KEY"\nbase_url = "http://10.0.0.1:1/v1"\n',
+    );
+    const { s } = start(() => false);
+    const resp = await s.fetch("/credentials", {
+      method: "POST",
+      json: { provider: "work", key: SECRET },
+    });
+    expect(resp.status).toBe(200);
+    expect(getApiKey("work", env)).toBe(SECRET);
+  });
+
+  test("without workdir a provider defined only in a project config is unknown", async () => {
+    writeFileSync(
+      join(wd, ".luna.toml"),
+      '[provider.custom.mylocal]\nenv_var = "MYLOCAL_API_KEY"\nbase_url = "http://localhost:1/v1"\n',
+    );
+    const old = process.cwd();
+    process.chdir(wd);
+    try {
+      const { s } = start(() => true);
+      const resp = await s.fetch("/credentials", {
+        method: "POST",
+        json: { provider: "mylocal", key: SECRET },
+      });
+      expect(resp.status).toBe(400);
+      const text = await resp.text();
+      expect(JSON.parse(text)).toEqual({ error: "unknown_provider" });
+      expect(text).not.toContain(SECRET);
+      expect(existsSync(credentialsPath(env))).toBe(false);
+    } finally {
+      process.chdir(old);
+    }
+  });
+
   test("a custom provider from the project config", async () => {
     writeFileSync(
       join(wd, ".luna.toml"),

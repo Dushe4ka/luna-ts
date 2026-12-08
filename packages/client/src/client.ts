@@ -10,12 +10,14 @@
 import {
   type CommandInfo,
   type CommandResultWire,
+  type Permissions,
   ProjectRow,
   ProtocolError,
   ProviderCheck,
   type ProviderCheckRequest,
   parseCommandList,
   parseCommandResult,
+  parsePermissions,
   parseProviderCheckRequest,
   parseSettings,
   parseSettingsPatch,
@@ -41,9 +43,11 @@ import {
 export type {
   CommandInfo,
   CommandResultWire,
+  Permissions,
   ProjectRow,
   ProviderCheck,
   ProviderCheckRequest,
+  ProviderEntry,
   SessionStatusRow,
   Settings,
   SettingsPatch,
@@ -300,6 +304,19 @@ export class LunaClient {
     return checked(() => parseSettings(data), "settings");
   }
 
+  /** Правила доступа пользователя «разрешено / спрашивать / запрещено» (`GET /permissions`). */
+  async getPermissions(): Promise<Permissions> {
+    const data = await this.json("GET", "/permissions");
+    return checked(() => parsePermissions(data), "permissions");
+  }
+
+  /** Заменить правила доступа целиком (`PUT /permissions`); возвращает записанные правила. */
+  async putPermissions(rules: Permissions): Promise<Permissions> {
+    const body = parsePermissions(rules) as unknown as JsonObject;
+    const data = await this.json("PUT", "/permissions", { body });
+    return checked(() => parsePermissions(data), "permissions");
+  }
+
   /**
    * Проверить свой сервер модели (`POST /providers/check`). Ключ идёт только в теле запроса,
    * не в адресе.
@@ -369,8 +386,10 @@ export class LunaClient {
    * Ключ идёт только в теле запроса, никогда строкой команды, поэтому не попадает в транскрипт
    * и историю. Возвращает `{"ok", "provider"}`.
    */
-  setKey(provider: string, key: string, workdir: string): Promise<JsonObject> {
-    return this.json("POST", "/credentials", { body: { provider, key, workdir } });
+  setKey(provider: string, key: string, workdir?: string): Promise<JsonObject> {
+    // без папки сервер знает только пользовательских провайдеров (десктоп без проекта)
+    const body = workdir === undefined ? { provider, key } : { provider, key, workdir };
+    return this.json("POST", "/credentials", { body });
   }
 
   /** Запустить ход в фоне, отдельно от этого клиента. */

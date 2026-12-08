@@ -1,0 +1,1178 @@
+/*
+ * Лента задачи: реплики, свёрнутые шаги, карточка подтверждения, diff, «думает».
+ * Общей подложки у ленты нет: стекло только у реплик и карточек, между ними видны звёзды.
+ * Только токены из tokens.css. Переходы и анимации — на var(--dur): при «меньше движения»
+ * он 0ms.
+ */
+
+/*
+ * За лентой «Созвездие» приглушено полосой по ширине ленты: линии не проходят под текстом
+ * реплик, по краям широкого окна звёзды видны. В узком окне полоса занимает всю колонку.
+ */
+.chat {
+  --veil: color-mix(in srgb, var(--bg) 84%, transparent);
+  --veil-from: max(0px, calc(50% - var(--chat-max) / 2 - var(--space-8)));
+  --veil-to: min(100%, calc(50% + var(--chat-max) / 2 + var(--space-8)));
+
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0,
+    var(--veil) var(--veil-from),
+    var(--veil) var(--veil-to),
+    transparent 100%
+  );
+}
+
+/* ---------- Лента ---------- */
+
+/*
+ * Края ленты растворяются: текст не обрезается строкой под заголовком окна и над полем.
+ * Маске важна только непрозрачность: цвет — любой непрозрачный токен.
+ */
+.feed {
+  --fade: var(--space-6);
+
+  position: relative;
+  min-height: 0;
+  padding: var(--fade) var(--space-5);
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    var(--bg) var(--fade),
+    var(--bg) calc(100% - var(--fade)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    var(--bg) var(--fade),
+    var(--bg) calc(100% - var(--fade)),
+    transparent 100%
+  );
+}
+
+.feed__thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: var(--chat-max);
+  margin: 0 auto;
+}
+
+.feed__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.feed__row--user {
+  align-items: flex-end;
+}
+
+.feed__row--wide {
+  align-items: stretch;
+}
+
+.feed__status {
+  position: sticky;
+  bottom: var(--fade);
+  width: fit-content;
+  max-width: var(--chat-max);
+  margin: var(--space-3) auto 0;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-strong);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+/* ---------- Реплики ---------- */
+
+.msg {
+  max-width: var(--bubble-max);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  box-shadow: var(--shadow-1);
+  font-size: var(--fs-14);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+/* Угол со стороны говорящего острее: видно, чья реплика, без подписей. */
+.msg--user {
+  border-bottom-right-radius: var(--radius-s);
+  background: var(--bubble-user);
+}
+
+.msg--luna {
+  border-top-left-radius: var(--radius-s);
+  background: var(--bubble-luna);
+}
+
+.msg__text {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+/* Ошибка: пузырь Luna со значком, красным контуром и лёгкой красной подложкой. */
+.msg--error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bubble-luna));
+}
+
+.msg--error > svg {
+  flex: none;
+  height: 1.55em;
+  color: var(--danger);
+}
+
+.msg__body {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Подсказка под ошибкой: что случилось словами и куда идти. */
+.msg__hint {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.msg__hint-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.msg__hint-text {
+  margin: 0 0 var(--space-1);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.msg__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.msg__actions:empty {
+  display: none;
+}
+
+/* Полный текст ошибки модели — по запросу. */
+.msg__details {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+/*
+ * Раскрывашка «Подробнее» / «Правило»: свой уголок вместо системного треугольника, зона
+ * нажатия — по высоте строки и чуть шире текста.
+ */
+.disclosure {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  min-height: var(--space-6);
+  border-radius: var(--radius-s);
+  color: var(--text-2);
+  list-style: none;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease);
+}
+
+.disclosure::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure::before {
+  content: "";
+  flex: none;
+  width: 0.4em;
+  height: 0.4em;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--dur) var(--ease);
+}
+
+details[open] > .disclosure::before {
+  transform: rotate(45deg);
+}
+
+.disclosure:hover {
+  color: var(--text);
+}
+
+.msg__details-text {
+  margin: var(--space-1) 0 0;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note {
+  max-width: var(--bubble-max);
+  margin: 0;
+  padding-inline: var(--space-2);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.note--warn {
+  color: var(--warning);
+}
+
+.note--ok {
+  color: var(--success);
+}
+
+/* ---------- Markdown ответа ---------- */
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md blockquote,
+.md table {
+  margin: 0 0 var(--space-2);
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  margin: var(--space-3) 0 var(--space-2);
+  font-size: var(--fs-16);
+  line-height: 1.3;
+}
+
+.md h1 {
+  font-size: var(--fs-20);
+}
+
+.md ul,
+.md ol {
+  padding-left: var(--space-5);
+}
+
+.md li + li {
+  margin-top: var(--space-1);
+}
+
+.md blockquote {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border);
+  color: var(--text-2);
+}
+
+.md code {
+  padding: 1px var(--space-1);
+  border-radius: var(--space-1);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+}
+
+/* Блок кода: длинные строки прокручиваются внутри, а не раздвигают ленту. */
+.md pre {
+  max-width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.md table {
+  display: block;
+  max-width: 100%;
+  border-collapse: collapse;
+  overflow-x: auto;
+}
+
+.md th,
+.md td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.md-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.md-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+/* ---------- Шаги инструментов ---------- */
+
+.steps {
+  display: grid;
+  gap: var(--space-2);
+  max-width: 100%;
+}
+
+.steps__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.steps__mark,
+.step__mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--space-4);
+  height: var(--space-4);
+}
+
+.steps__line--ok .steps__mark,
+.step--ok .step__mark {
+  color: var(--success);
+}
+
+.steps__line--failed .steps__mark,
+.step--failed .step__mark {
+  color: var(--danger);
+}
+
+.steps__sep {
+  color: var(--text-3);
+}
+
+/* Кнопка-ссылка: зона нажатия по высоте строки сводки. */
+.steps__toggle {
+  min-height: var(--space-6);
+}
+
+.step__pulse {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: var(--ai);
+  animation: steps-pulse calc(var(--dur) * 6.4) var(--ease) infinite;
+}
+
+@keyframes steps-pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ai) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 6px transparent;
+  }
+}
+
+.steps__list {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0 0 0 var(--space-3);
+  border-left: 1px solid var(--border);
+  list-style: none;
+}
+
+.step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  user-select: text;
+}
+
+.step__name {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+
+.step__arg {
+  min-width: 0;
+  max-width: 40ch;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step__detail {
+  min-width: 0;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.step__time {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Подтверждение ---------- */
+
+/*
+ * Карточка решения — своя плотная подложка с акцентным контуром и значком: в ленте её видно
+ * сразу, она не сливается с репликами. fieldset: сброс отступов и минимальной ширины.
+ */
+.approval {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  min-inline-size: 0;
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--accent) 60%, var(--border));
+  border-radius: var(--radius-l);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-strong));
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.approval__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.approval__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.approval__title {
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.approval__desc {
+  margin: 0;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Перезапись: файл заменится целиком — заметно, но не цветом ошибки. */
+.approval__warn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.approval__warn > svg {
+  flex: none;
+  color: var(--warning);
+}
+
+.approval__code {
+  max-height: 240px;
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.approval__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* «Всегда для папки» — тихое действие-ссылка слева от кнопок. */
+.approval__always {
+  min-height: var(--control-h);
+  margin-right: auto;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--accent);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: text-decoration-color var(--dur) var(--ease);
+}
+
+.approval__always:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.approval__always:hover:not(:disabled) {
+  text-decoration-color: var(--accent);
+}
+
+.approval__hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+.approval__rules {
+  display: grid;
+  gap: var(--space-1);
+}
+
+/* Правило как его хранит Luna — по запросу, мелко. */
+.approval__raw {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.approval__raw-text {
+  margin: var(--space-1) 0 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* ---------- Diff ---------- */
+
+.diff {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.diff__head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.diff__path {
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.diff__caption {
+  flex: none;
+  color: var(--text-3);
+}
+
+.diff__counts {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.diff__plus {
+  color: var(--success);
+}
+
+.diff__minus {
+  color: var(--danger);
+}
+
+/* Длинные строки прокручиваются внутри блока, высокий diff — тоже внутри. */
+.diff__body {
+  max-height: 320px;
+  margin: 0;
+  padding: var(--space-1) 0;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  line-height: 1.6;
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.diff__line {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding: 0 var(--space-3) 0 var(--space-2);
+}
+
+.diff__mark {
+  display: inline-block;
+  width: var(--space-4);
+  user-select: none;
+}
+
+/* Текст строки смешан с цветом текста: на своей подложке контраст ≥ 4.5:1 в обеих темах. */
+.diff__line--add {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: color-mix(in srgb, var(--success) 70%, var(--text));
+}
+
+.diff__line--del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: color-mix(in srgb, var(--danger) 70%, var(--text));
+}
+
+.diff__line--ctx {
+  color: var(--text-2);
+}
+
+.diff__line--gap {
+  color: var(--text-3);
+}
+
+/* ---------- «Думает» ---------- */
+
+.thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: var(--bubble-max);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  border-top-left-radius: var(--radius-s);
+  background: var(--bubble-luna);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.thinking__dots {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.thinking__dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ai);
+  opacity: 0.85;
+  animation: thinking-dot calc(var(--dur) * 5) var(--ease) infinite;
+}
+
+.thinking__dots i:nth-child(2) {
+  animation-delay: calc(var(--dur) * 0.6);
+}
+
+.thinking__dots i:nth-child(3) {
+  animation-delay: calc(var(--dur) * 1.2);
+}
+
+@keyframes thinking-dot {
+  0%,
+  70%,
+  100% {
+    opacity: 0.35;
+  }
+  35% {
+    opacity: 1;
+  }
+}
+
+.thinking__text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* «Меньше движения»: точки и пульс неподвижны и хорошо видны. */
+@media (prefers-reduced-motion: reduce) {
+  .thinking__dots i,
+  .step__pulse {
+    animation: none;
+  }
+}
+
+:root[data-motion="reduce"] .thinking__dots i,
+:root[data-motion="reduce"] .step__pulse {
+  animation: none;
+}
+
+/* ---------- Место под поле ввода ---------- */
+
+.chat__bottom {
+  width: 100%;
+  max-width: calc(var(--chat-max) + 2 * var(--space-5));
+  margin: 0 auto;
+  padding: 0 var(--space-5);
+}
+
+.chat__bottom:not(:empty) {
+  padding-bottom: var(--space-5);
+}
+
+/* ---------- Поле ввода ---------- */
+
+.composer {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.composer__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--fs-12);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+button.badge {
+  cursor: pointer;
+  transition:
+    border-color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease);
+}
+
+button.badge:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button.badge:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+button.badge:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+/* Полный доступ — свой розовый (не цвет ошибки). */
+.badge--full {
+  border-color: color-mix(in srgb, var(--full-access) 55%, transparent);
+  color: var(--full-access);
+}
+
+.badge--model {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+}
+
+.composer__hint {
+  color: var(--warning);
+}
+
+/* Выпадающий список уровней доступа. */
+.access {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  bottom: calc(100% + var(--space-1));
+  left: 0;
+  z-index: 4;
+  display: grid;
+  min-width: 200px;
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.menu__item {
+  min-height: 36px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-13);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.menu__item:hover,
+.menu__item:focus-visible {
+  background: var(--surface);
+}
+
+.menu__item:active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.menu__item[aria-checked="true"] {
+  font-weight: 600;
+}
+
+.menu__item--full {
+  color: var(--full-access);
+}
+
+.composer__field {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  transition: border-color var(--dur) var(--ease);
+}
+
+.composer__field:has(.composer__input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Полный доступ: розовый контур поля. */
+.composer__field--full {
+  border-color: var(--full-access);
+  box-shadow:
+    0 0 0 1px var(--full-access),
+    var(--shadow-1);
+}
+
+.composer__input {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-h);
+  /* до восьми строк, дальше — прокрутка */
+  max-height: calc(8 * var(--space-6) + 2 * var(--space-2));
+  padding: var(--space-2) 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-14);
+  line-height: var(--space-6);
+  resize: none;
+  field-sizing: content;
+  overflow-y: auto;
+}
+
+.composer__input::placeholder {
+  color: var(--text-3);
+}
+
+.composer__input:focus-visible {
+  outline: none;
+}
+
+.composer__input:disabled {
+  cursor: not-allowed;
+}
+
+.composer__btn {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--control-h);
+  height: var(--control-h);
+  border: 1px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
+}
+
+.composer__btn--send {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.composer__btn--send:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+.composer__btn--stop {
+  border-color: var(--border);
+  background: var(--surface-strong);
+  color: var(--text);
+}
+
+.composer__btn--stop:not(:disabled):hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+.composer__btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Подсказки «/» и «@» — над полем. */
+.suggest {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--space-1));
+  left: 0;
+  z-index: 3;
+  display: grid;
+  max-height: 280px;
+  padding: var(--space-1);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.suggest__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-height: 36px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+
+.suggest__item:hover {
+  background: var(--surface);
+}
+
+.suggest__item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.suggest__label {
+  flex: none;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+}
+
+.suggest__hint {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__reason {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.composer__note {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-strong);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.composer__note p {
+  margin: 0;
+}
+
+.composer__note--error {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-strong));
+  color: var(--text);
+}
+
+.composer__note .link {
+  justify-self: start;
+}
+
+.composer__choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.composer__choice > legend {
+  float: left;
+  width: 100%;
+  margin-bottom: var(--space-1);
+  padding: 0;
+}
+
+.composer__choice-head {
+  flex-basis: 100%;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+/* Строка под полем: только «Офлайн». */
+.status-line {
+  display: flex;
+  min-height: var(--space-5);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.status-line__offline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--success);
+}
+
+.status-line__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* Область «Полного доступа» в диалоге. */
+.scope {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.scope__legend {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.scope__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-2);
+}
+
+.scope__option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 32px;
+  cursor: pointer;
+}
+
+.scope__hint {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}

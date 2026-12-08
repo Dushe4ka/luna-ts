@@ -1,0 +1,877 @@
+/*
+ * «Мастерская»: полоса проектов, задачи, лента, правая панель; кнопки, фильтры, диалог.
+ * Только токены из tokens.css. Все переходы и анимации — на var(--dur): при «меньше
+ * движения» он 0ms.
+ */
+
+/* ---------- Общие элементы ---------- */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--control-h);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Действие ждёт ответа сервера (новая задача, папка): кнопка приглушена, не мигает. */
+.btn[aria-busy="true"] {
+  opacity: 0.7;
+  cursor: progress;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+.btn--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn--primary:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+.btn--small {
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  font-size: var(--fs-13);
+}
+
+.btn--danger {
+  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
+  color: var(--danger);
+}
+
+/* Подтверждение опасного действия в диалоге: залитая, цвета ошибки. */
+.btn--danger-solid {
+  border-color: transparent;
+  background: var(--danger);
+  color: var(--accent-ink);
+}
+
+.btn--danger-solid:hover:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--danger) 88%, var(--text));
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: var(--fs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.link:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.link:active:not(:disabled) {
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
+}
+
+/* ---------- Сетка окна ---------- */
+
+.workshop {
+  --titlebar-h: 0px;
+  --rail-w: 64px;
+  --tasks-w: 264px;
+  --info-w: 272px;
+
+  display: grid;
+  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr) var(--info-w);
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* macOS: кнопки окна поверх содержимого (titleBarStyle: hiddenInset). */
+.workshop[data-platform="darwin"] {
+  --titlebar-h: 28px;
+}
+
+.workshop-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: var(--titlebar-h);
+  -webkit-app-region: drag;
+}
+
+/*
+ * Узкое окно: задачи уже, но с названиями; панель «О задаче» убрана из сетки и выезжает
+ * поверх ленты по кнопке. При 720 px ничего не обрезается.
+ */
+.workshop[data-compact="true"] {
+  --tasks-w: 216px;
+
+  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr);
+}
+
+/* ---------- Полоса проектов ---------- */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) 0 var(--space-3);
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.rail-item {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
+  -webkit-app-region: no-drag;
+}
+
+.rail-item:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+.rail-item[aria-current="true"] {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.rail-item--personal {
+  font-size: var(--fs-16);
+}
+
+/* Папки нет: пунктир и приглушённый текст; словами — в подписи. */
+.rail-item--missing {
+  border-style: dashed;
+  color: var(--text-3);
+}
+
+.rail-item--add {
+  margin-top: var(--space-1);
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-3);
+}
+
+/* Папка добавляется: «+» приглушён до ответа сервера. */
+.rail-item[aria-busy="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+/* Сколько задач ждут решения — синий счётчик. */
+.rail-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid var(--bg);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+
+/* Идёт работа — фиолетовая точка снизу. */
+.rail-run {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--ai);
+}
+
+/* ---------- Задачи проекта ---------- */
+
+.tasks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) var(--space-3) var(--space-3);
+  border-right: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.tasks__head {
+  display: grid;
+  gap: 2px;
+  padding: 0 var(--space-1);
+}
+
+.tasks__project {
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks__missing {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--warning);
+  font-size: var(--fs-12);
+}
+
+.tasks__new {
+  flex: none;
+  width: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.chip {
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.chip:hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+  color: var(--text);
+}
+
+.chip:active {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+}
+
+.tasks__error {
+  margin: 0;
+  white-space: pre-line;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.tasks__empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-1);
+  color: var(--text-3);
+  font-size: var(--fs-13);
+}
+
+.task-list {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.task:hover {
+  background: var(--surface);
+}
+
+.task:active {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+/* Список обрезает края по ширине: рамка фокуса — внутри строки, а не за краем. */
+.task:focus-visible {
+  outline-offset: -2px;
+}
+
+.task[aria-current="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.task__body {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task__top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.task__name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+/* На подсветке открытой задачи время и метки — на ступень ярче: контраст ≥ 4.5:1. */
+.task[aria-current="true"] .task__meta {
+  color: var(--text-2);
+}
+
+/*
+ * Метка статуса уступает место времени: в узкой колонке — с многоточием. Текст метки —
+ * цвет статуса, смешанный с цветом текста: на подложке своего оттенка контраст ≥ 4.5:1
+ * в обеих темах.
+ */
+.task__status {
+  min-width: 0;
+  padding: 0 var(--space-2);
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task__status--running {
+  background: color-mix(in srgb, var(--ai) 12%, transparent);
+  color: color-mix(in srgb, var(--ai) 70%, var(--text));
+}
+
+/* В очереди — тот же оттенок, что у «идёт», но тише: ждёт модель. */
+.task__status--queued {
+  background: color-mix(in srgb, var(--ai) 8%, transparent);
+  color: var(--text-2);
+}
+
+.task__status--waiting {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
+}
+
+.task__status--done {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: color-mix(in srgb, var(--success) 70%, var(--text));
+}
+
+.task__status--error {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: color-mix(in srgb, var(--danger) 70%, var(--text));
+}
+
+.task__time {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.task__error {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--danger);
+  font-size: var(--fs-12);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Полный доступ: розовая точка, не путается с ошибкой. */
+.full-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--full-access);
+}
+
+/* ---------- Точка статуса ---------- */
+
+.status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.status-dot--running {
+  background: var(--ai);
+  animation: status-pulse calc(var(--dur) * 6.4) var(--ease) infinite;
+}
+
+/* В очереди к модели — пустое кольцо. */
+.status-dot--queued {
+  border: 2px solid var(--ai);
+  background: transparent;
+}
+
+.status-dot--waiting {
+  background: var(--accent);
+}
+
+.status-dot--done {
+  background: var(--success);
+}
+
+.status-dot--error {
+  background: var(--danger);
+}
+
+.status-dot--idle {
+  background: color-mix(in srgb, var(--text-3) 60%, transparent);
+}
+
+/* Точка в строке задачи — на линии названия. */
+.task > .status-dot {
+  margin-top: 7px;
+}
+
+/* «Меньше движения» в настройках окна: точка «идёт» неподвижна, как при системной. */
+@media (prefers-reduced-motion: reduce) {
+  .status-dot--running {
+    animation: none;
+  }
+}
+
+:root[data-motion="reduce"] .status-dot--running {
+  animation: none;
+}
+
+@keyframes status-pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ai) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+
+/* ---------- Лента (слот) и пустые состояния ---------- */
+
+.workshop-main {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  padding-top: var(--titlebar-h);
+}
+
+/* Узкое окно: строка над лентой с кнопкой «О задаче». */
+.workshop[data-compact="true"] .workshop-main:has(> .workshop-main__bar) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.workshop-main__bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--space-2) var(--space-3) 0;
+}
+
+/* Плашка на стекле, как бейджи над полем: звёзды фона не проходят между значком и словом. */
+.info-toggle {
+  color: var(--text-2);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  -webkit-app-region: no-drag;
+}
+
+.info-toggle:hover,
+.info-toggle[aria-expanded="true"] {
+  color: var(--text);
+}
+
+.empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  text-align: center;
+}
+
+.empty__title {
+  margin: 0;
+  max-width: 32ch;
+  color: var(--text);
+  font-size: var(--fs-20);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.empty__hint {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+/* ---------- Правая панель ---------- */
+
+.info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) var(--space-4) var(--space-3);
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.info__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--space-6);
+}
+
+.info__title {
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.info__close {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
+  -webkit-app-region: no-drag;
+}
+
+.info__close:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* Узкое окно: панель выезжает справа поверх ленты. */
+.info--drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 4;
+  width: min(var(--info-w), 86vw);
+  box-shadow: var(--shadow-2);
+  animation: info-in var(--dur) var(--ease);
+}
+
+@keyframes info-in {
+  from {
+    transform: translateX(var(--space-6));
+    opacity: 0;
+  }
+}
+
+/* Подложка под выехавшей панелью: щелчок мимо закрывает её. */
+.info-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  padding: 0;
+  border: 0;
+  background: color-mix(in srgb, var(--bg) 45%, transparent);
+  cursor: default;
+  animation: dialog-fade var(--dur) var(--ease);
+}
+
+.info__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+}
+
+.info__list {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.info__list dt {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.info__list dd {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
+.info__path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  user-select: text;
+}
+
+/* Пустая колонка задач: что здесь будет и главное действие. */
+.tasks__intro {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-1) 0;
+}
+
+.tasks__intro-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.tasks__intro-hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.info__full {
+  color: var(--full-access);
+  font-weight: 600;
+}
+
+/* ---------- Диалог подтверждения ---------- */
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  animation: dialog-fade var(--dur) var(--ease);
+}
+
+/* Светлая тема: светлая вуаль почти не отделяет диалог — затемняем цветом текста. */
+[data-theme="light"] .dialog-backdrop {
+  background: color-mix(in srgb, var(--text) 38%, transparent);
+}
+
+.dialog {
+  display: grid;
+  gap: var(--space-3);
+  width: min(440px, 100%);
+  max-height: calc(100vh - 2 * var(--space-4));
+  padding: var(--space-6);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-2);
+  backdrop-filter: var(--glass-blur);
+}
+
+.dialog__title {
+  margin: 0;
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.dialog__message {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--text-2);
+}
+
+.dialog__message > p {
+  margin: 0;
+}
+
+.dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+@keyframes dialog-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* ---------- Баннер потери связи: поверх окна, не сдвигает сетку ---------- */
+
+.lost-banner {
+  position: fixed;
+  top: calc(var(--titlebar-h, 0px) + var(--space-3));
+  left: 50%;
+  z-index: 5;
+  max-width: calc(100vw - 2 * var(--space-4));
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--border));
+  border-radius: var(--radius-pill);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  color: var(--text);
+  font-size: var(--fs-13);
+  transform: translateX(-50%);
+}
+
+.tasks__notice {
+  margin: 0;
+  white-space: pre-line;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+/* ---------- Нажатие и зона нажатия общих кнопок ---------- */
+
+/* Нажатие: кнопка чуть «проседает» — отклик и мышью, и пальцем. */
+.btn:active:not(:disabled),
+.composer__btn:active:not(:disabled),
+.rail-item:active,
+.info__close:active {
+  transform: scale(0.97);
+}
+
+/*
+ * Зона нажатия не меньше 44×44 (сенсорный экран ноутбука), даже если кнопка видимо меньше:
+ * невидимый слой по центру кнопки, щелчок по нему — щелчок по кнопке.
+ */
+.btn::after,
+.composer__btn::after,
+.info__close::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max(100%, 44px);
+  height: max(100%, 44px);
+  transform: translate(-50%, -50%);
+}

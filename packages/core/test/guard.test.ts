@@ -4,6 +4,8 @@ import { join } from "node:path";
 
 const repo = join(import.meta.dir, "../../..");
 const ALLOWED = "packages/core/src/platform/process.ts";
+// десктоп (Electron) не может импортировать @luna/core (Bun API): сервер запускает сам
+const ALSO_ALLOWED = new Set([ALLOWED, "apps/desktop/src/main/server.ts"]);
 // `child_process`; `Bun.spawn`/`Bun.spawnSync`/`Bun.$` (и через `[...]`); деструктуризация
 // `{ $, spawn } = Bun`; импорт модуля `bun`
 const FORBIDDEN =
@@ -15,7 +17,7 @@ test("child processes are spawned only in platform/process.ts", () => {
   for (const file of new Bun.Glob("{packages,apps}/*/src/**/*.{ts,tsx}").scanSync({ cwd: repo })) {
     const rel = file.replaceAll("\\", "/");
     scanned.push(rel);
-    if (rel === ALLOWED) continue;
+    if (ALSO_ALLOWED.has(rel)) continue;
     if (FORBIDDEN.test(readFileSync(join(repo, file), "utf8"))) offenders.push(rel);
   }
   expect(scanned.length).toBeGreaterThan(0);
@@ -62,7 +64,7 @@ test("detached processes are started only by spawnDetached, only from known call
   const callers: string[] = [];
   for (const file of new Bun.Glob("{packages,apps}/*/src/**/*.{ts,tsx}").scanSync({ cwd: repo })) {
     const rel = file.replaceAll("\\", "/");
-    if (rel === ALLOWED) continue;
+    if (ALSO_ALLOWED.has(rel)) continue;
     if (/\bspawnDetached\b/.test(readFileSync(join(repo, file), "utf8"))) callers.push(rel);
   }
   expect(callers.sort()).toEqual(DETACHED_CALLERS);

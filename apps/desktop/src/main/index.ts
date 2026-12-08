@@ -1,0 +1,613 @@
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { LunaClient } from "@luna/client";
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+  ipcMain,
+  Menu,
+  type MenuItemConstructorOptions,
+  Notification,
+  nativeImage,
+  net,
+  type OpenDialogOptions,
+  protocol,
+  screen,
+  session,
+  shell,
+  Tray,
+} from "electron";
+import { IPC, type ServerState } from "../shared/bridge.ts";
+import {
+  type ExternalDeps,
+  fileExists,
+  listFiles,
+  openExternal,
+  registerIpc,
+  registerOpenTask,
+  serverOffline,
+} from "./ipc.ts";
+import { readJson, writeJson } from "./jsonfile.ts";
+import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
+import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
+import { pinPersonalDir } from "./personal.ts";
+import { binaryFor, ServerSupervisor } from "./server.ts";
+import {
+  APP_ORIGIN,
+  APP_SCHEME,
+  corsFor,
+  cspFor,
+  isTrustedSender,
+  loadWindowState,
+  MIN_HEIGHT,
+  MIN_WIDTH,
+  navigationAction,
+  resolveAppFile,
+  saveWindowState,
+  secureWebPreferences,
+  withCsp,
+} from "./window.ts";
+
+// e2e (и отладка): свой каталог данных окна вместо настоящего — до lock'а одного экземпляра,
+// он лежит в userData. Журналы — туда же (на macOS они иначе идут в ~/Library/Logs).
+// Каталог не создаётся — остаёмся на обычном userData (и пишем об этом в журнал).
+const dataDirRaw = process.env.LUNA_DESKTOP_DATA_DIR;
+if (dataDirRaw !== undefined && dataDirRaw.trim() !== "") {
+  const dataDir = resolve(dataDirRaw);
+  try {
+    mkdirSync(join(dataDir, "logs"), { recursive: true });
+    app.setPath("userData", dataDir);
+    app.setAppLogsPath(join(dataDir, "logs"));
+  } catch (err) {
+    logMain(`LUNA_DESKTOP_DATA_DIR недоступен (${dataDir}): ${String(err)}; обычный userData`);
+  }
+}
+
+// Один экземпляр: второй запуск только показывает окно первого (и второго сервера не будет).
+const primary = app.requestSingleInstanceLock();
+if (!primary) app.quit();
+
+// До `ready`: схема app:// — стандартная и безопасная (свой origin, fetch, модули).
+protocol.registerSchemesAsPrivileged([
+  { scheme: APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
+const devUrl = process.env.ELECTRON_RENDERER_URL;
+const devOrigin = devUrl ? new URL(devUrl).origin : null;
+/** Origin окна: dev-сервер Vite или app://bundle. */
+const appOrigin = devOrigin ?? APP_ORIGIN;
+/** Каталог сборки renderer (out/renderer); только он отдаётся по app://. */
+const rendererDir = join(import.meta.dirname, "../renderer");
+/** Корень репозитория (apps/desktop/out/main → ../../../..) — для `bun apps/luna/src/cli.ts`. */
+const repoRoot = join(import.meta.dirname, "../../../..");
+/** Сколько ждать сервер до показа окна: уже запущенный отвечает быстрее, без перезагрузки. */
+const FIRST_WINDOW_WAIT_MS = 1500;
+
+let serverState: ServerState = { kind: "starting" };
+/** Origin локального сервера для CSP `connect-src`; выставляется на `ready`. */
+let serverOrigin: string | null = null;
+/** С каким `serverOrigin` загружена страница окна (CSP вычислен для него). */
+const loadedWith = new Map<number, string | null>();
+
+/** Надзор за сервером; создаётся в `whenReady` (пути `app.getPath` — после готовности). */
+let supervisor: ServerSupervisor | null = null;
+
+/** Главное окно (одно); при закрытии в док/трей оно прячется, а не уничтожается. */
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+/** Выход начат: окно закрывается, а не прячется. */
+let quitting = false;
+/** Остановка сервера при выходе уже идёт / закончена. */
+let quitStarted = false;
+let quitReady = false;
+
+/** Состояние окна и одноразовых подсказок — файлы в userData. */
+const windowStateFile = () => join(app.getPath("userData"), "window-state.json");
+const prefsFile = () => join(app.getPath("userData"), "desktop-state.json");
+
+/** Клиент потока уведомлений и ключ его подключения (адрес + токен). */
+let streamClient: LunaClient | null = null;
+let streamKey: string | null = null;
+/** Показанные уведомления: без ссылки сборщик мусора убирает обработчики щелчка. */
+const liveNotices = new Set<Notification>();
+/** Сколько последних уведомлений держать живыми. */
+const LIVE_NOTICES_CAP = 20;
+/** Одно окно: запросы показа во время стартового ожидания только запоминаются. */
+const windowGate = new WindowGate();
+/** Пауза перед сохранением размера после перемещения/изменения окна, мс. */
+const SAVE_BOUNDS_DELAY_MS = 500;
+
+/** Журнал главного процесса (`logs/main.log`); недоступен — молча. */
+function logMain(message: string): void {
+  try {
+    appendFileSync(
+      join(app.getPath("logs"), "main.log"),
+      `${new Date().toISOString()} ${message}\n`,
+    );
+  } catch {
+    // журнал не критичен
+  }
+}
+
+const notifier = new StreamNotifier({
+  show: showNotice,
+  focused: () => mainWindow?.isVisible() === true && mainWindow.isFocused(),
+});
+
+/** Поток уведомлений идёт к текущему серверу: новое подключение — новый поток. */
+function syncNotifier(state: ServerState): void {
+  const conn = supervisor?.current() ?? null;
+  if (state.kind === "ready" && conn !== null) {
+    const key = `${conn.url}\n${conn.token}`;
+    if (key === streamKey) return;
+    streamKey = key;
+    void streamClient?.close();
+    // другой сервер (или тот же с новым токеном): прежние статусы не годятся — первый
+    // снимок нового только запоминается, без пачки уведомлений
+    notifier.stop();
+    streamClient = new LunaClient({ baseUrl: conn.url, token: conn.token });
+    notifier.connect(streamClient);
+  } else if (state.kind === "failed" || state.kind === "busy-other") {
+    streamKey = null;
+    void streamClient?.close();
+    streamClient = null;
+    // статусы устарели: `running()` для закрытия окна не должен на них опираться
+    notifier.stop();
+  }
+}
+
+/** Окно на задаче из уведомления. */
+function openNoticeTask(notice: TaskNotice): void {
+  showWindow();
+  mainWindow?.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
+}
+
+/** Задача последней подсказки трея: щелчок по подсказке открывает её. */
+let balloonNotice: TaskNotice | null = null;
+
+/**
+ * Портативный `.zip` на Windows: системные уведомления не показываются (нет ярлыка в «Пуске»),
+ * поэтому — подсказка у значка в трее, а для «Нужно решение» ещё и мигание кнопки окна.
+ */
+function showBalloon(notice: TaskNotice): void {
+  ensureTray();
+  if (tray === null) return;
+  balloonNotice = notice;
+  tray.displayBalloon({ ...balloonFor(notice), iconType: "info" });
+  const win = mainWindow;
+  if (notice.kind === "waiting" && win !== null && !win.isDestroyed() && !win.isFocused()) {
+    win.once("focus", () => win.flashFrame(false));
+    win.flashFrame(true);
+  }
+}
+
+/** Системное уведомление о задаче; щелчок (и «Открыть» на macOS) — окно на этой задаче. */
+function showNotice(notice: TaskNotice): void {
+  const channel = noticeChannel({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    exePath: process.execPath,
+    exists: existsSync,
+  });
+  if (channel === "balloon") {
+    showBalloon(notice);
+    return;
+  }
+  if (!Notification.isSupported()) return;
+  const n = new Notification({
+    title: notice.title,
+    body: notice.body,
+    // кнопки уведомления Electron поддерживает только на macOS; на Windows — щелчок
+    ...(process.platform === "darwin" ? { actions: [{ type: "button", text: "Открыть" }] } : {}),
+  });
+  const open = () => {
+    liveNotices.delete(n);
+    openNoticeTask(notice);
+  };
+  n.on("click", open);
+  n.on("action", open);
+  n.on("close", () => liveNotices.delete(n));
+  remember(liveNotices, n, LIVE_NOTICES_CAP);
+  n.show();
+}
+
+const hasWindow = (): boolean => mainWindow !== null && !mainWindow.isDestroyed();
+
+/**
+ * Показать окно (из дока, трея, уведомления, второго запуска). Во время стартового ожидания
+ * сервера только запоминается (окно создаст `onReady`); после — нет окна, так создать.
+ */
+function showWindow(): void {
+  const action = windowGate.request(hasWindow());
+  if (action === "defer") return;
+  if (action === "create") {
+    createWindow();
+    return;
+  }
+  focusWindow();
+}
+
+function focusWindow(): void {
+  const win = mainWindow;
+  if (win === null || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  // macOS: из второго запуска окно иначе не выходит вперёд других приложений
+  if (process.platform === "darwin") app.focus({ steal: true });
+  win.focus();
+}
+
+/** Значок в трее (Windows/Linux): «Открыть Luna», «Выйти»; щелчок — окно. */
+function ensureTray(): void {
+  if (tray !== null) return;
+  const icon = nativeImage.createFromBitmap(trayBitmap(32), {
+    width: 32,
+    height: 32,
+    scaleFactor: 2,
+  });
+  tray = new Tray(icon);
+  tray.setToolTip("Luna");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: "Открыть Luna", click: () => showWindow() },
+      { type: "separator" },
+      { label: "Выйти", click: () => app.quit() },
+    ]),
+  );
+  tray.on("click", () => showWindow());
+  // портативный .zip: щелчок по подсказке с уведомлением — окно на этой задаче
+  tray.on("balloon-click", () => {
+    const notice = balloonNotice;
+    balloonNotice = null;
+    if (notice !== null) openNoticeTask(notice);
+    else showWindow();
+  });
+}
+
+/** Подсказка трея: на Windows — всплывающая у значка, иначе — уведомление. */
+function showTrayHint(text: string): void {
+  if (process.platform === "win32" && tray !== null) {
+    tray.displayBalloon({ title: "Luna", content: text });
+  } else if (Notification.isSupported()) {
+    new Notification({ title: "Luna", body: text }).show();
+  }
+}
+
+function saveBounds(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  saveWindowState(windowStateFile(), {
+    ...win.getNormalBounds(),
+    maximized: win.isMaximized(),
+  });
+}
+
+/** Спрятать окно; из полноэкранного режима на macOS — сначала выйти (иначе чёрный экран). */
+function hideWindow(win: BrowserWindow): void {
+  if (win.isFullScreen()) {
+    win.once("leave-full-screen", () => win.hide());
+    win.setFullScreen(false);
+  } else {
+    win.hide();
+  }
+}
+
+/** Меню macOS по-русски: «Выйти» (⌘Q) идёт через `before-quit`, как и «Выйти» трея. */
+function setAppMenu(): void {
+  if (process.platform !== "darwin") return;
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: "about", label: "О программе Luna" },
+        { type: "separator" },
+        { role: "hide", label: "Скрыть Luna" },
+        { role: "hideOthers", label: "Скрыть остальные" },
+        { role: "unhide", label: "Показать все" },
+        { type: "separator" },
+        { role: "quit", label: "Выйти" },
+      ],
+    },
+    { role: "editMenu", label: "Правка" },
+    ...(app.isPackaged ? [] : [{ role: "viewMenu" as const, label: "Вид" }]),
+    { role: "windowMenu", label: "Окно" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** Папка «Личного»: «Документы» ОС; заданный снаружи LUNA_PERSONAL_DIR (e2e) важнее. */
+const personalDirFor = (): string =>
+  process.env.LUNA_PERSONAL_DIR ?? join(app.getPath("documents"), "Luna");
+
+/** Папка «Личного» уже закреплена в конфиге сервера (или не требовалось). */
+let personalPinned = false;
+
+/**
+ * После подключения: папка «Личного» не из конфига — записать её туда, чтобы сервер,
+ * запущенный TUI или CLI, взял ту же папку. Не вышло — попробуем при следующем `ready`.
+ */
+function pinPersonalOnce(): void {
+  const conn = supervisor?.current() ?? null;
+  if (personalPinned || conn === null) return;
+  personalPinned = true;
+  void pinPersonalDir(conn, personalDirFor()).then((done) => {
+    if (!done) personalPinned = false;
+  });
+}
+
+function makeSupervisor(): ServerSupervisor {
+  return new ServerSupervisor({
+    binary: binaryFor(app.isPackaged, process.resourcesPath, repoRoot),
+    // окружение целиком: spawn с `env` заменяет его полностью; заданный снаружи
+    // LUNA_PERSONAL_DIR (e2e, временный каталог) сохраняется
+    env: { ...process.env, LUNA_PERSONAL_DIR: personalDirFor() },
+    logPath: join(app.getPath("logs"), "server.log"),
+    onState: setServerState,
+  });
+}
+
+/** Внешние ссылки: офлайн-флаг спрашиваем у сервера, в офлайне — только буфер обмена. */
+const externalDeps: ExternalDeps = {
+  offline: () => serverOffline(supervisor?.current() ?? null),
+  openExternal: (url) => shell.openExternal(url),
+  writeClipboard: (text) => clipboard.writeText(text),
+};
+
+function setServerState(state: ServerState): void {
+  serverState = state;
+  syncNotifier(state);
+  if (state.kind === "ready") {
+    serverOrigin = new URL(state.url).origin;
+    pinPersonalOnce();
+  }
+  for (const win of BrowserWindow.getAllWindows()) {
+    const id = win.webContents.id;
+    if (state.kind === "ready" && loadedWith.has(id) && loadedWith.get(id) !== serverOrigin) {
+      // CSP страницы не пускает к новому адресу сервера — перезагрузить с новым заголовком
+      loadedWith.set(id, serverOrigin);
+      win.webContents.reload();
+    } else {
+      win.webContents.send(IPC.serverState, state);
+    }
+  }
+}
+
+/**
+ * Запуск (и «Повторить»): `retry` — свежий бюджет автоперезапуска; один `ensure` одновременно
+ * (общий с перезапуском из проверки здоровья) гарантирует сам надзор.
+ */
+async function startServer(): Promise<void> {
+  await supervisor?.retry();
+}
+
+const originOf = (url: string): string | null => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+};
+
+/** Создать главное окно; уже есть — ничего (окно одно). */
+function createWindow(): void {
+  if (hasWindow()) return;
+  const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
+  const win = new BrowserWindow({
+    ...(saved.x !== undefined && saved.y !== undefined ? { x: saved.x, y: saved.y } : {}),
+    width: saved.width,
+    height: saved.height,
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
+    show: false,
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : {}),
+    webPreferences: secureWebPreferences(join(import.meta.dirname, "../preload/index.cjs")),
+  });
+  if (saved.maximized) win.maximize();
+  mainWindow = win;
+  win.once("ready-to-show", () => win.show());
+  const id = win.webContents.id;
+  win.on("closed", () => {
+    loadedWith.delete(id);
+    if (mainWindow === win) mainWindow = null;
+  });
+  // размер и положение — и при перемещении (с паузой), не только при закрытии
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  const saveSoon = () => {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveBounds(win);
+    }, SAVE_BOUNDS_DELAY_MS);
+  };
+  win.on("resize", saveSoon);
+  win.on("move", saveSoon);
+  win.on("maximize", saveSoon);
+  win.on("unmaximize", saveSoon);
+  win.on("closed", () => {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+  });
+  // Windows: выход из системы/выключение — `close` может не прийти
+  win.on("session-end", () => saveBounds(win));
+  // закрытие: macOS — в док, Windows с задачами — в трей (подсказка один раз), иначе выход
+  win.on("close", (event) => {
+    saveBounds(win);
+    handleClose({
+      platform: process.platform,
+      running: () => notifier.running(),
+      quitting: () => quitting,
+      preventDefault: () => event.preventDefault(),
+      hide: () => hideWindow(win),
+      toTray: ensureTray,
+      hintShown: () => readJson(prefsFile()).trayHintShown === true,
+      markHintShown: () =>
+        writeJson(prefsFile(), { ...readJson(prefsFile()), trayHintShown: true }),
+      showHint: showTrayHint,
+    });
+  });
+
+  // Окна не плодим; переходы — только внутри своего origin. http(s)/mailto — в системный
+  // браузер, file: (брошенный файл) и прочее — никуда.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (navigationAction(url, appOrigin) === "external") void openLink(url);
+    return { action: "deny" };
+  });
+  win.webContents.on("will-navigate", (event, url) => {
+    const action = navigationAction(url, appOrigin);
+    if (action === "allow") return;
+    event.preventDefault();
+    if (action === "external") void openLink(url);
+  });
+
+  loadedWith.set(id, serverOrigin);
+  void win.loadURL(devUrl ?? `${APP_ORIGIN}/index.html`);
+}
+
+/** Ссылка из окна (target=_blank, переход): как `window.luna.openExternal`, ошибки молча. */
+function openLink(url: string): Promise<unknown> {
+  return openExternal(url, externalDeps).catch(() => null);
+}
+
+/** Продакшен: renderer по app:// только из out/renderer, с CSP из cspFor. */
+function serveRenderer(): void {
+  protocol.handle(APP_SCHEME, async (request) => {
+    // realpath внутри out/renderer и обычный файл — иначе 404
+    const file = await resolveAppFile(rendererDir, request.url);
+    if (file === null) return new Response("Not found", { status: 404 });
+    let resp: Response;
+    try {
+      resp = await net.fetch(pathToFileURL(file).toString());
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+    const headers = new Headers(resp.headers);
+    headers.delete("Content-Security-Policy");
+    headers.set("Content-Security-Policy", cspFor(serverOrigin));
+    return new Response(resp.body, { status: resp.status, headers });
+  });
+}
+
+/** Доверенный отправитель IPC: только главный кадр своего окна (app:// или dev-сервер). */
+const trustedEvent = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
+  isTrustedSender(
+    event.senderFrame && {
+      url: event.senderFrame.url,
+      isMainFrame: event.senderFrame.parent === null,
+    },
+    appOrigin,
+  );
+
+if (primary) {
+  app.on("second-instance", () => showWindow());
+  void app.whenReady().then(onReady);
+}
+
+async function onReady(): Promise<void> {
+  // Windows: без AppUserModelID уведомления не показываются (и в dev, где его не задаёт установщик).
+  if (process.platform === "win32") app.setAppUserModelId("dev.luna.desktop");
+  supervisor = makeSupervisor();
+  setAppMenu();
+  const sup = supervisor;
+  serveRenderer();
+  // Один обработчик заголовков на сессию: dev-страница — CSP из cspFor (прежний, в любом
+  // регистре, убирается); ответы своего сервера окну — CORS. Остальное не трогаем.
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const origin = originOf(details.url);
+    if (serverOrigin !== null && origin === serverOrigin && details.webContentsId !== undefined) {
+      callback(corsFor(details.method, details.responseHeaders, appOrigin));
+    } else if (devOrigin !== null && origin === devOrigin) {
+      callback({
+        responseHeaders: withCsp(
+          details.responseHeaders,
+          cspFor(serverOrigin, { origin: devOrigin }),
+        ),
+      });
+    } else {
+      callback({});
+    }
+  });
+
+  registerIpc(
+    ipcMain,
+    {
+      server: () => sup.current(),
+      serverState: () => serverState,
+      retryServer: () => startServer(),
+      replaceServer: async () => {
+        await sup.replace();
+      },
+      pickFolder: async () => {
+        const options: OpenDialogOptions = { properties: ["openDirectory", "createDirectory"] };
+        const win = BrowserWindow.getFocusedWindow();
+        const result = await (win
+          ? dialog.showOpenDialog(win, options)
+          : dialog.showOpenDialog(options));
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      openPath: async (path) => {
+        shell.showItemInFolder(path);
+      },
+      openExternal: (url) => openExternal(url, externalDeps),
+      listFiles,
+      fileExists,
+    },
+    trustedEvent,
+  );
+  registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
+
+  // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
+  const started = startServer();
+  await Promise.race([started, new Promise((r) => setTimeout(r, FIRST_WINDOW_WAIT_MS))]);
+  // первое окно — ровно одно, даже если за время ожидания его просили показать
+  const first = windowGate.started(hasWindow());
+  if (first.create) {
+    createWindow();
+    // окно покажется само на `ready-to-show`; запрос из второго запуска — ещё и вперёд
+    if (first.show && process.platform === "darwin") app.focus({ steal: true });
+  } else if (first.show) {
+    focusWindow();
+  }
+  // macOS: щелчок по значку в доке возвращает спрятанное окно
+  app.on("activate", () => showWindow());
+}
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
+
+/**
+ * Выход (меню, ⌘Q, трей): остановить свой сервер, если в нём не идут задачи (`stopIfOurs`),
+ * не дольше `QUIT_TIMEOUT_MS`; затем выйти по-настоящему.
+ */
+app.on("before-quit", (event) => {
+  quitting = true;
+  if (quitReady || supervisor === null) {
+    supervisor?.stopHealthLoop();
+    return;
+  }
+  event.preventDefault();
+  if (quitStarted) return;
+  quitStarted = true;
+  if (mainWindow !== null) saveBounds(mainWindow);
+  notifier.stop();
+  const conn = supervisor.current();
+  const client = conn === null ? null : new LunaClient({ baseUrl: conn.url, token: conn.token });
+  const list = async () => {
+    if (client === null) throw new Error("Сервер Luna недоступен");
+    return client.listAllSessions();
+  };
+  void quitServer(supervisor, list, undefined, logMain).finally(() => {
+    void client?.close();
+    void streamClient?.close();
+    quitReady = true;
+    app.quit();
+  });
+});
+
+app.on("will-quit", () => {
+  tray?.destroy();
+  tray = null;
+});

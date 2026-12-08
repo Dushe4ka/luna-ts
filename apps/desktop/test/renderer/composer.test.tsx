@@ -1,0 +1,585 @@
+/** @jsxImportSource react */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { CommandInfo, CommandResultWire, LunaClient } from "@luna/client";
+import type { SendTurnOptions, SessionView } from "@luna/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
+import { useState } from "react";
+import {
+  Composer,
+  NOT_READY,
+  PLACEHOLDER,
+  PLACEHOLDER_SHORT,
+  RAISE_LATER,
+  WAIT_ANSWER,
+} from "../../src/renderer/src/components/Composer.tsx";
+import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
+import {
+  DENIES_STILL_APPLY,
+  FULL_ACCESS_TEXT,
+} from "../../src/renderer/src/components/FullAccessDialog.tsx";
+import { allowedWhileBusy } from "../../src/renderer/src/state/commands.ts";
+import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
+import type { SessionApi } from "../../src/renderer/src/state/session.ts";
+import { withDom } from "./setup.ts";
+
+withDom();
+
+const SID = "s-1";
+const WORKDIR = "/home/u/Мои проекты/сайт";
+
+const COMMANDS: CommandInfo[] = [
+  { name: "/usage", help: "show token usage and cost this session", kind: "read" },
+  { name: "/undo", help: "revert the last turn (files + conversation)", kind: "mutate" },
+  { name: "/clear", help: "clear the screen", kind: "ui" },
+  { name: "/access", help: "access level", kind: "mutate" },
+];
+
+const VIEW: SessionView = {
+  items: [],
+  busy: false,
+  thought: "",
+  approvals: [],
+  usage: null,
+  cost: null,
+  todos: [],
+  error: null,
+};
+
+const result = (patch: Partial<CommandResultWire> = {}): CommandResultWire => ({
+  text: "",
+  notices: [],
+  choice: null,
+  confirm: null,
+  prompt: null,
+  effects: {},
+  ...patch,
+});
+
+interface FakeOptions {
+  state?: Record<string, unknown>;
+  files?: string[];
+  commandResult?: CommandResultWire | ((line: string) => CommandResultWire);
+}
+
+function fake(opts: FakeOptions = {}) {
+  const calls = {
+    send: [] as [string, SendTurnOptions | undefined][],
+    cancel: 0,
+    serverCancel: 0,
+    commands: [] as string[],
+    run: [] as string[],
+    state: 0,
+    files: [] as string[],
+  };
+  let state: Record<string, unknown> = {
+    model: "qwen3-32b",
+    provider: "lmstudio",
+    access: "ask",
+    offline: false,
+    usage_summary: "12k in · 3k out · $0.04",
+    ...opts.state,
+  };
+  const client = {
+    state: async () => {
+      calls.state += 1;
+      return state;
+    },
+    commands: async (workdir: string) => {
+      calls.commands.push(workdir);
+      return COMMANDS;
+    },
+    runCommand: async (_id: string, line: string) => {
+      calls.run.push(line);
+      const level = /^\/access (\w+)/.exec(line)?.[1];
+      if (level !== undefined) state = { ...state, access: level };
+      const r = opts.commandResult;
+      return typeof r === "function" ? r(line) : (r ?? result());
+    },
+    cancel: async () => {
+      calls.serverCancel += 1;
+      return true;
+    },
+  } as unknown as LunaClient;
+  const listFiles = async (_workdir: string, prefix: string) => {
+    calls.files.push(prefix);
+    return (opts.files ?? ["src/app.ts", "src/main.ts"]).filter((p) => p.startsWith(prefix));
+  };
+  return { client, calls, listFiles };
+}
+
+async function settle(ms = 0) {
+  await act(async () => {
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
+interface MountOptions extends FakeOptions {
+  /** Тот же клиент, что у прошлого монтирования. */
+  reuse?: ReturnType<typeof fake>;
+  busy?: boolean;
+  /** Хранилище ленты ещё не готово (история не загружена). */
+  notLive?: boolean;
+  status?: TaskStatus | null;
+  readOnly?: boolean;
+  noClient?: boolean;
+}
+
+async function mount(opts: MountOptions = {}) {
+  const f = opts.reuse ?? fake(opts);
+  const session: SessionApi = {
+    view: { ...VIEW, busy: opts.busy ?? false },
+    live: !opts.notLive,
+    send: async (text, o) => {
+      f.calls.send.push([text, o]);
+    },
+    cancel: async () => {
+      f.calls.cancel += 1;
+    },
+    decide: async () => {},
+  };
+  let view: ReturnType<typeof render> | undefined;
+  await act(async () => {
+    view = render(
+      <Composer
+        client={opts.noClient ? null : f.client}
+        session={session}
+        sessionId={SID}
+        workdir={WORKDIR}
+        readOnly={opts.readOnly ?? false}
+        status={opts.status ?? null}
+        listFiles={f.listFiles}
+        debounceMs={20}
+      />,
+    );
+  });
+  await settle();
+  if (view === undefined) throw new Error("render не выполнился");
+  const ui = view;
+  const input = () =>
+    ui.getByRole("combobox", { name: "Сообщение для Luna" }) as HTMLTextAreaElement;
+  const type = async (value: string) => {
+    await act(async () => {
+      // react-dom загружен раньше happy-dom и следит за вводом запасным путём: значение
+      // замечается по фокусу и следующему keyup, а не по событию change
+      input().focus();
+      fireEvent.change(input(), { target: { value } });
+      fireEvent.keyUp(input(), { key: "Unidentified" });
+    });
+  };
+  const key = async (k: string, init: Record<string, unknown> = {}) => {
+    await act(async () => {
+      fireEvent.keyDown(input(), { key: k, ...init });
+    });
+    await settle();
+  };
+  const click = async (el: Element) => {
+    await act(async () => {
+      fireEvent.click(el);
+    });
+    await settle();
+  };
+  /** Выбрать уровень в меню бейджа доступа. */
+  const pick = async (label: string) => {
+    await click(ui.getByRole("button", { name: /^Доступ:/ }));
+    await click(ui.getByRole("menuitemradio", { name: label }));
+  };
+  return { ui, ...f, input, type, key, click, pick };
+}
+
+describe("поле ввода: отправка", () => {
+  test("Enter отправляет и очищает поле, Shift+Enter — нет", async () => {
+    const m = await mount();
+    await m.type("привет");
+    await m.key("Enter", { shiftKey: true });
+    expect(m.calls.send).toEqual([]);
+    await m.key("Enter");
+    expect(m.calls.send.map(([t]) => t)).toEqual(["привет"]);
+    expect(m.input().value).toBe("");
+  });
+
+  test("Enter во время набора через IME не отправляет", async () => {
+    const m = await mount();
+    await m.type("привет");
+    await m.key("Enter", { isComposing: true });
+    await m.key("Enter", { keyCode: 229 });
+    expect(m.calls.send).toEqual([]);
+  });
+
+  test("пустое поле не отправляется", async () => {
+    const m = await mount();
+    await m.type("   ");
+    await m.key("Enter");
+    expect(m.calls.send).toEqual([]);
+  });
+
+  test("во время хода — «Стоп» (cancel), текст не уходит и остаётся в поле", async () => {
+    const m = await mount({ busy: true });
+    expect(m.ui.queryByRole("button", { name: "Отправить" })).toBeNull();
+    const stopButton = m.ui.getByRole("button", { name: "Стоп" });
+    expect(stopButton.getAttribute("title")).toBe("Стоп");
+    await m.click(stopButton);
+    expect(m.calls.cancel).toBe(1);
+    await m.type("ещё");
+    await m.key("Enter");
+    expect(m.calls.send).toEqual([]);
+    expect(m.input().value).toBe("ещё");
+  });
+
+  test("задача идёт без хода этого окна — «Стоп» отменяет на сервере", async () => {
+    const m = await mount({ status: "running" });
+    await m.click(m.ui.getByRole("button", { name: "Стоп" }));
+    expect(m.calls.serverCancel).toBe(1);
+  });
+
+  test("папка пропала или нет связи — поле недоступно и сказано почему", async () => {
+    const gone = await mount({ readOnly: true });
+    expect(gone.input().disabled).toBe(true);
+    expect(gone.ui.getByText(/только для чтения/)).toBeTruthy();
+    gone.ui.unmount();
+    const lost = await mount({ noClient: true });
+    expect(lost.input().disabled).toBe(true);
+    expect(lost.ui.getByText(/Нет связи с Luna/)).toBeTruthy();
+  });
+});
+
+describe("поле ввода: узкое окно", () => {
+  test("подсказка в пустом поле короче, чем в широком окне", async () => {
+    const wide = await mount();
+    expect(wide.input().getAttribute("placeholder")).toBe(PLACEHOLDER);
+    wide.ui.unmount();
+    const before = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      media: query,
+      matches: query.includes("max-width"),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const narrow = await mount();
+      expect(narrow.input().getAttribute("placeholder")).toBe(PLACEHOLDER_SHORT);
+      narrow.ui.unmount();
+    } finally {
+      window.matchMedia = before;
+    }
+  });
+});
+
+describe("поле ввода: автодополнение", () => {
+  test("«/» — команды папки без команд терминала; ↓ и Enter вставляют, а не отправляют", async () => {
+    const m = await mount();
+    expect(m.calls.commands).toEqual([WORKDIR]);
+    await m.type("/u");
+    const list = m.ui.getByRole("listbox", { name: "Команды" });
+    const names = within(list)
+      .getAllByRole("option")
+      .map((o) => o.querySelector(".suggest__label")?.textContent);
+    expect(names).toEqual(["/usage", "/undo"]);
+    await m.type("/");
+    expect(m.ui.queryByRole("option", { name: /\/clear/ })).toBeNull();
+    await m.type("/u");
+    await m.key("ArrowDown");
+    expect(m.ui.getByRole("option", { selected: true }).textContent).toContain("/undo");
+    await m.key("Enter");
+    expect(m.input().value).toBe("/undo ");
+    expect(m.calls.send).toEqual([]);
+    expect(m.calls.run).toEqual([]);
+    expect(m.ui.queryByRole("listbox")).toBeNull();
+  });
+
+  test("Esc закрывает список; список команд берётся из кэша папки", async () => {
+    const m = await mount();
+    await m.type("/u");
+    await m.key("Escape");
+    expect(m.ui.queryByRole("listbox")).toBeNull();
+    m.ui.unmount();
+    await mount({ reuse: m });
+    expect(m.calls.commands).toEqual([WORKDIR]);
+  });
+
+  test("slash-команда уходит на сервер, её ответ виден под полем", async () => {
+    const m = await mount({ commandResult: result({ text: "12k in · 3k out" }) });
+    await m.type("/usage");
+    await m.key("Enter");
+    expect(m.calls.run).toEqual(["/usage"]);
+    expect(m.calls.send).toEqual([]);
+    expect(m.ui.getByText("12k in · 3k out")).toBeTruthy();
+  });
+
+  test("«@» спрашивает listFiles с паузой, Tab вставляет путь", async () => {
+    const m = await mount();
+    await m.type("глянь @s");
+    await m.type("глянь @sr");
+    await m.type("глянь @src/a");
+    expect(m.calls.files).toEqual([]);
+    await settle(40);
+    expect(m.calls.files).toEqual(["src/a"]);
+    const list = m.ui.getByRole("listbox", { name: "Файлы" });
+    expect(
+      within(list)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["src/app.ts"]);
+    await m.key("Tab");
+    expect(m.input().value).toBe("глянь @src/app.ts ");
+  });
+});
+
+describe("доступ и модель", () => {
+  test("бейджи уровня и модели над полем; модель и расход под полем не повторяются", async () => {
+    const m = await mount();
+    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Спрашивать");
+    expect(m.ui.getByTitle("Модель задачи: qwen3-32b").textContent).toBe("qwen3-32b");
+    // модель и расход — в бейдже и в панели «О задаче»; строка под полем только для «Офлайн»
+    expect(m.ui.container.querySelector(".status-line")).toBeNull();
+    expect(m.ui.container.textContent).not.toContain("12k in");
+  });
+
+  test("офлайн — «Офлайн» под полем ввода", async () => {
+    const m = await mount({ state: { offline: true } });
+    expect(m.ui.container.querySelector(".status-line")?.textContent).toBe("Офлайн");
+  });
+
+  test("меню: четыре уровня; «Правки без спроса» шлёт /access edits и перечитывает состояние", async () => {
+    const m = await mount();
+    await m.click(m.ui.getByRole("button", { name: /^Доступ:/ }));
+    expect(m.ui.getAllByRole("menuitemradio").map((i) => i.textContent)).toEqual([
+      "Спрашивать",
+      "Правки без спроса",
+      "Без спроса",
+      "Полный доступ",
+    ]);
+    const before = m.calls.state;
+    await m.click(m.ui.getByRole("menuitemradio", { name: "Правки без спроса" }));
+    expect(m.calls.run).toEqual(["/access edits"]);
+    expect(m.calls.state).toBeGreaterThan(before);
+    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain(
+      "Правки без спроса",
+    );
+  });
+
+  test("полный доступ: текст спеки дословно, фокус на «Отмена», «Отмена» ничего не шлёт", async () => {
+    const m = await mount();
+    await m.pick("Полный доступ");
+    const dialog = m.ui.getByRole("alertdialog");
+    expect(dialog.textContent).toContain(FULL_ACCESS_TEXT);
+    expect(FULL_ACCESS_TEXT).toBe(
+      "Luna сможет менять любые файлы на компьютере и выполнять любые команды без вопросов. " +
+        "Откат работает только для файлов внутри проекта.",
+    );
+    expect(document.activeElement?.textContent).toBe("Отмена");
+    const scopes = within(dialog).getAllByRole("radio") as HTMLInputElement[];
+    expect(scopes.map((r) => r.parentElement?.textContent)).toEqual([
+      "Эта задача",
+      "Этот проект",
+      "Всегда",
+    ]);
+    expect(scopes[0]?.checked).toBe(true);
+    // «всегда» поясняется словами; запреты действуют и при полном доступе
+    const always = scopes[2] as HTMLInputElement;
+    const hintId = always.getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(hintId)?.textContent).toBe("на все проекты, пока не выключите");
+    expect(dialog.textContent).toContain(DENIES_STILL_APPLY);
+    const enable = within(dialog).getByRole("button", { name: "Включить" });
+    expect(enable.classList.contains("btn--danger-solid")).toBe(true);
+    await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
+    expect(m.ui.queryByRole("alertdialog")).toBeNull();
+    expect(m.calls.run).toEqual([]);
+  });
+
+  test("«Включить» с областью «этот проект» шлёт /access full --project --confirmed", async () => {
+    const m = await mount();
+    await m.pick("Полный доступ");
+    const dialog = m.ui.getByRole("alertdialog");
+    await m.click(within(dialog).getByRole("radio", { name: "Этот проект" }));
+    await m.click(within(dialog).getByRole("button", { name: "Включить" }));
+    expect(m.calls.run).toEqual(["/access full --project --confirmed"]);
+  });
+
+  test("«эта задача» и «всегда» — свои строки команды", async () => {
+    const m = await mount();
+    await m.pick("Полный доступ");
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    await m.pick("Спрашивать");
+    await m.pick("Полный доступ");
+    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.calls.run).toEqual([
+      "/access full --confirmed",
+      "/access ask",
+      "/access full --always --confirmed",
+    ]);
+  });
+
+  test("при полном доступе — розовый контур поля (токен --full-access)", async () => {
+    const m = await mount({ state: { access: "full" } });
+    const box = m.ui.container.querySelector(".composer__field");
+    expect(box?.classList.contains("composer__field--full")).toBe(true);
+    const css = readFileSync(
+      join(import.meta.dir, "..", "..", "src", "renderer", "src", "styles", "chat.css"),
+      "utf8",
+    );
+    const rule = /\.composer__field--full\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(rule).toContain("var(--full-access)");
+  });
+
+  test("во время хода: понижение уходит сразу, повышение — подсказка «после ответа»", async () => {
+    const m = await mount({ busy: true, state: { access: "edits" } });
+    await m.pick("Полный доступ");
+    expect(m.ui.queryByRole("alertdialog")).toBeNull();
+    await m.pick("Без спроса");
+    expect(m.calls.run).toEqual([]);
+    expect(m.ui.getByText(RAISE_LATER)).toBeTruthy();
+    expect(RAISE_LATER).toContain("после ответа");
+    await m.pick("Спрашивать");
+    expect(m.calls.run).toEqual(["/access ask"]);
+  });
+});
+
+/** Два диалога: нижний открыт сразу, верхний — по кнопке. */
+function Stacked({ log }: { log: string[] }) {
+  const [lower, setLower] = useState(true);
+  const [upper, setUpper] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setUpper(true)}>
+        открыть второй
+      </button>
+      {lower && (
+        <ConfirmDialog
+          title="Нижний"
+          confirmLabel="Да"
+          onConfirm={() => {}}
+          onCancel={() => {
+            log.push("нижний");
+            setLower(false);
+          }}
+        />
+      )}
+      {upper && (
+        <ConfirmDialog
+          title="Верхний"
+          confirmLabel="Да"
+          onConfirm={() => {}}
+          onCancel={() => {
+            log.push("верхний");
+            setUpper(false);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+describe("диалоги друг над другом", () => {
+  test("Esc закрывает только верхний диалог, следующий Esc — нижний", async () => {
+    const log: string[] = [];
+    let ui: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      ui = render(<Stacked log={log} />);
+    });
+    if (ui === undefined) throw new Error("render не выполнился");
+    const view = ui;
+    await act(async () => {
+      fireEvent.click(view.getByText("открыть второй"));
+    });
+    expect(view.getAllByRole("alertdialog")).toHaveLength(2);
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(log).toEqual(["верхний"]);
+    expect(view.getAllByRole("alertdialog")).toHaveLength(1);
+    expect(document.activeElement?.textContent).toBe("Отмена");
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(log).toEqual(["верхний", "нижний"]);
+    expect(view.queryByRole("alertdialog")).toBeNull();
+  });
+});
+
+const ENGLISH_ACCESS = result({
+  notices: [{ level: "info", text: "access: edits (this session)" }],
+  effects: { access: "edits" },
+});
+
+describe("доработки ревью", () => {
+  test("набранное /access full --project открывает диалог с областью «этот проект»; отмена — текст сервера", async () => {
+    const m = await mount({
+      commandResult: (line) =>
+        line.includes("--confirmed")
+          ? result()
+          : result({
+              confirm: {
+                question: "full?",
+                resubmit: "/access full --project --confirmed",
+                cancelled: "access unchanged: ask",
+              },
+            }),
+    });
+    await m.type("/access full --project");
+    await m.key("Enter");
+    const dialog = m.ui.getByRole("alertdialog");
+    expect(
+      (within(dialog).getByRole("radio", { name: "Этот проект" }) as HTMLInputElement).checked,
+    ).toBe(true);
+    await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
+    expect(m.ui.getByText("access unchanged: ask")).toBeTruthy();
+    expect(m.calls.run).toEqual(["/access full --project"]);
+    await m.type("/access full --always");
+    await m.key("Enter");
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.calls.run.at(-1)).toBe("/access full --project --confirmed");
+  });
+
+  test("хранилище не готово — текст остаётся в поле, подсказка; следующий Enter после готовности отправляет", async () => {
+    const m = await mount({ notLive: true });
+    await m.type("привет");
+    await m.key("Enter");
+    expect(m.calls.send).toEqual([]);
+    expect(m.input().value).toBe("привет");
+    expect(m.ui.getByText(NOT_READY)).toBeTruthy();
+  });
+
+  test("во время хода mutate-команды не уходят, read и /access <уровень> — уходят", async () => {
+    const m = await mount({ busy: true, state: { access: "auto" } });
+    await m.type("/undo");
+    await m.key("Enter");
+    expect(m.calls.run).toEqual([]);
+    expect(m.input().value).toBe("/undo");
+    expect(m.ui.getByText(WAIT_ANSWER)).toBeTruthy();
+    await m.type("/usage");
+    await m.key("Enter");
+    await m.type("/access ask");
+    await m.key("Enter");
+    expect(m.calls.run).toEqual(["/usage", "/access ask"]);
+  });
+
+  test("allowedWhileBusy — правило TUI: read, /access с уровнем, команды клиента", () => {
+    const cases: [string, boolean][] = [
+      ["/usage", true],
+      ["/undo", false],
+      ["/access ask", true],
+      ["/access edits --project", true],
+      ["/access", false],
+      ["/help", true],
+      ["/clear", true],
+      ["/unknown", false],
+    ];
+    for (const [line, allowed] of cases)
+      expect([line, allowedWhileBusy(line, COMMANDS)]).toEqual([line, allowed]);
+  });
+
+  test("смена уровня бейджем — русская строка вместо ответа сервера", async () => {
+    const m = await mount({ commandResult: ENGLISH_ACCESS });
+    await m.pick("Правки без спроса");
+    expect(m.ui.queryByText("access: edits (this session)")).toBeNull();
+    expect(m.ui.getByText("Доступ: Правки без спроса (эта задача)")).toBeTruthy();
+    await m.pick("Полный доступ");
+    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.ui.getByText("Доступ: Полный доступ (всегда)")).toBeTruthy();
+  });
+});

@@ -6,3 +6,6 @@ dist/
 .luna/
 .superpowers/
 .DS_Store
+out/
+apps/desktop/resources/luna/
+apps/desktop/test-results/

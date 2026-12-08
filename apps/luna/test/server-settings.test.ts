@@ -43,7 +43,9 @@ describe("GET /settings", () => {
     expect(body.max_concurrent).toBeNull();
     expect(body.max_concurrent_effective).toBe(4);
     expect(body.max_cost).toBeNull();
-    expect(body.personal_dir).toBeNull();
+    // действующая папка «Личного»: конфиг → LUNA_PERSONAL_DIR → ~/Documents/Luna
+    expect(body.personal_dir).toBe(join(env.HOME as string, "Documents", "Luna"));
+    expect(body.personal_dir_source).toBe("default");
     expect(body.providers.map((p: { name: string }) => p.name)).toContain("anthropic");
     expect(JSON.stringify(body)).not.toContain("sk-");
   });
@@ -138,7 +140,25 @@ describe("PATCH /settings", () => {
     expect((await rel.json()).error).toBe("invalid_setting");
     const abs = await patch({ personal_dir: join(tmp, "личное") });
     expect(abs.status).toBe(200);
-    expect((await abs.json()).personal_dir).toBe(join(tmp, "личное"));
+    expect(await abs.json()).toMatchObject({
+      personal_dir: join(tmp, "личное"),
+      personal_dir_source: "config",
+    });
+  });
+
+  test("personal_dir_source: env — из LUNA_PERSONAL_DIR сервера, конфиг важнее", async () => {
+    await s.close();
+    env.LUNA_PERSONAL_DIR = join(tmp, "из-окружения");
+    s = serve(makeApp(env));
+    expect(await get()).toMatchObject({
+      personal_dir: join(tmp, "из-окружения"),
+      personal_dir_source: "env",
+    });
+    expect((await patch({ personal_dir: join(tmp, "своя") })).status).toBe(200);
+    expect(await get()).toMatchObject({
+      personal_dir: join(tmp, "своя"),
+      personal_dir_source: "config",
+    });
   });
 
   test("null возвращает значение по умолчанию (max_concurrent, max_cost)", async () => {

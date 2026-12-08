@@ -1,0 +1,151 @@
+/** @jsxImportSource react */
+// Правая панель D1: сведения о задаче — папка, модель, доступ, расход (`GET /state`).
+import type { LunaClient } from "@luna/client";
+import { useEffect, useState } from "react";
+import { accessLabel } from "../lib/access.ts";
+import { shortPath } from "../lib/paths.ts";
+import { usageText } from "../lib/usage.ts";
+import { useTaskStateVersion } from "../state/commands.ts";
+import type { OpenTask } from "../state/projects.ts";
+import { Icon } from "./Icon.tsx";
+
+interface InfoPanelProps {
+  id?: string;
+  /** Узкое окно: панель выехала поверх ленты — кнопка «Закрыть». */
+  onClose?: () => void;
+  /** `null` — связь потеряна: остаются последние сведения. */
+  client: LunaClient | null;
+  task: OpenTask | null;
+  /** Статус задачи: после смены (например, ход закончился) сведения перечитываются. */
+  status: string | null;
+  readOnly: boolean;
+  onReveal: (path: string) => void;
+}
+
+interface Info {
+  model: string;
+  access: string;
+  usage: string;
+}
+
+type Loaded = { kind: "loading" } | { kind: "ok"; info: Info } | { kind: "failed" };
+
+const str = (value: unknown): string => (typeof value === "string" ? value : "");
+
+export function InfoPanel({
+  id: panelId,
+  onClose,
+  client,
+  task,
+  status,
+  readOnly,
+  onReveal,
+}: InfoPanelProps) {
+  const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
+  const id = task?.id ?? null;
+  const workdir = task?.workdir ?? null;
+  // поле ввода сменило уровень доступа или модель — сведения перечитываются
+  const version = useTaskStateVersion(id);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `status` и `version` — поводы перечитать: после хода и команд меняются модель, доступ и расход
+  useEffect(() => {
+    if (client === null || id === null || workdir === null || readOnly) return;
+    let alive = true;
+    setLoaded({ kind: "loading" });
+    client.state(id, workdir).then(
+      (data) => {
+        if (!alive) return;
+        const model = str(data.model);
+        const provider = str(data.provider);
+        setLoaded({
+          kind: "ok",
+          info: {
+            model: provider && model ? `${model} · ${provider}` : model || provider,
+            access: str(data.access),
+            usage: usageText(str(data.usage_summary)),
+          },
+        });
+      },
+      () => {
+        if (alive) setLoaded({ kind: "failed" });
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, id, workdir, status, readOnly, version]);
+
+  return (
+    <aside
+      id={panelId}
+      className={onClose === undefined ? "info" : "info info--drawer"}
+      aria-label="О задаче"
+    >
+      <div className="info__head">
+        <h2 className="info__title">О задаче</h2>
+        {onClose !== undefined && (
+          <button
+            type="button"
+            className="info__close"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        )}
+      </div>
+      {task === null ? (
+        <p className="info__empty">Откройте задачу, чтобы увидеть её папку, модель и расход.</p>
+      ) : (
+        <dl className="info__list">
+          <div>
+            <dt>Папка</dt>
+            <dd>
+              <span className="info__path" title={task.workdir}>
+                {shortPath(task.workdir)}
+              </span>
+              {!readOnly && (
+                <button type="button" className="link" onClick={() => onReveal(task.workdir)}>
+                  Показать в папке
+                </button>
+              )}
+            </dd>
+          </div>
+          {readOnly ? (
+            <div>
+              <dt>Состояние</dt>
+              <dd>Папка не найдена — история только для чтения</dd>
+            </div>
+          ) : loaded.kind === "failed" ? (
+            <div>
+              <dt>Сведения</dt>
+              <dd>Не удалось получить сведения о задаче</dd>
+            </div>
+          ) : (
+            <>
+              <div>
+                <dt>Модель</dt>
+                <dd>{loaded.kind === "ok" ? loaded.info.model || "—" : "…"}</dd>
+              </div>
+              <div>
+                <dt>Доступ</dt>
+                <dd
+                  className={
+                    loaded.kind === "ok" && loaded.info.access === "full" ? "info__full" : undefined
+                  }
+                >
+                  {loaded.kind === "ok" ? accessLabel(loaded.info.access) || "—" : "…"}
+                </dd>
+              </div>
+              <div>
+                <dt>Расход</dt>
+                <dd>{loaded.kind === "ok" ? loaded.info.usage || "пока нет расхода" : "…"}</dd>
+              </div>
+            </>
+          )}
+        </dl>
+      )}
+    </aside>
+  );
+}

@@ -7,6 +7,9 @@
   },
   "linter": {
     "enabled": true,
+    "domains": {
+      "playwright": "none"
+    },
     "rules": {
       "preset": "recommended"
     }
@@ -22,14 +25,30 @@
       "**",
       "!**/node_modules",
       "!**/dist",
+      "!**/out",
+      "!**/test-results",
       "!**/schema/*.json",
       "!packages/protocol/test/fixtures/python-wire.json",
       "!packages/core/test/fixtures/policy",
       "!.superpowers",
-      "!docs"
+      "!docs",
+      "!apps/desktop/src/renderer/src/styles/tokens.css"
     ]
   },
   "overrides": [
+    {
+      "includes": ["apps/desktop/e2e/**"],
+      "linter": {
+        "domains": {
+          "playwright": "recommended"
+        },
+        "rules": {
+          "correctness": {
+            "noEmptyPattern": "off"
+          }
+        }
+      }
+    },
     {
       "includes": ["packages/react/src/**"],
       "linter": {

@@ -1,0 +1,51 @@
+// Мост preload: renderer видит только `window.luna`, без Node и без `ipcRenderer` целиком.
+import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
+import { IPC, type LunaBridge, type Platform, type ServerState } from "../shared/bridge.ts";
+
+const bridge: LunaBridge = {
+  server: () => ipcRenderer.invoke(IPC.server),
+  onServerState(cb) {
+    // `fresh` — рассылка уже пришла: ответ на запрос текущего состояния устарел
+    let fresh = false;
+    let active = true;
+    const listener = (_event: IpcRendererEvent, state: ServerState) => {
+      fresh = true;
+      cb(state);
+    };
+    ipcRenderer.on(IPC.serverState, listener);
+    // текущее состояние — сразу: рассылка могла пройти до подписки
+    void ipcRenderer.invoke(IPC.getServerState).then((state: ServerState) => {
+      if (active && !fresh) cb(state);
+    });
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(IPC.serverState, listener);
+    };
+  },
+  retryServer: () => ipcRenderer.invoke(IPC.retryServer),
+  replaceServer: () => ipcRenderer.invoke(IPC.replaceServer),
+  pickFolder: () => ipcRenderer.invoke(IPC.pickFolder),
+  openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
+  openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
+  listFiles: (workdir, prefix) => ipcRenderer.invoke(IPC.listFiles, workdir, prefix),
+  fileExists: (workdir, path) => ipcRenderer.invoke(IPC.fileExists, workdir, path),
+  pathForFile(file) {
+    // не `File` (или подделка из JS) — исключение; для окна это «не с диска»
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return "";
+    }
+  },
+  setOpenTask: (sessionId) => ipcRenderer.send(IPC.setOpenTask, sessionId),
+  onOpenTask(cb) {
+    const listener = (_event: IpcRendererEvent, task: { id: string; workdir: string }) => cb(task);
+    ipcRenderer.on(IPC.openTask, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC.openTask, listener);
+    };
+  },
+  platform: process.platform as Platform,
+};
+
+contextBridge.exposeInMainWorld("luna", bridge);

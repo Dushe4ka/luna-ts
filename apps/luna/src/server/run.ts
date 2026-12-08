@@ -283,6 +283,128 @@ export interface EnsureRunningOptions {
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
   /** Сколько ждать файла токена нового сервера. */
   timeoutMs?: number;
+  /**
+   * Не перезапускать устаревший сервер, если у него идёт работа: вместо этого бросить
+   * {@link BusyOtherVersionError}. По умолчанию выключено (TUI, `luna run` перезапускают).
+   */
+  refuseBusyRestart?: boolean;
+  /** Подмена опроса занятости чужого сервера (тесты); по умолчанию — HTTP-запросы к нему. */
+  busyCheck?: (data: TokenFile) => Promise<ServerBusy>;
+}
+
+/** Занятость работающего сервера и его версия (из `/health`). */
+export interface ServerBusy {
+  busy: boolean;
+  version: string;
+  /**
+   * Сервер не знает нужных маршрутов (старая версия ответила 4xx): идёт ли у него работа,
+   * узнать нельзя совсем, и повтор не поможет. Такой сервер всё равно считается занятым.
+   */
+  unknownWork?: boolean;
+}
+
+/** Работающий сервер другого кода занят: перезапуск убил бы идущую работу. */
+export class BusyOtherVersionError extends LunaError {
+  constructor(
+    readonly version: string,
+    /** Занятость неизвестна (старый сервер без нужных маршрутов), см. {@link ServerBusy}. */
+    readonly unknownWork = false,
+  ) {
+    super(`running Luna server (version ${version}) is busy; not restarting it`);
+    this.name = "BusyOtherVersionError";
+  }
+}
+
+/** Ответ {@link getJson}: `status` — `null`, если ответа нет (сеть, таймаут). */
+interface JsonReply {
+  status: number | null;
+  /** Разобранное тело ответа 200; `undefined` — не JSON или не 200. */
+  body: unknown;
+}
+
+/** GET с токеном через `node:http` (без прокси, как `defaultIsOurs`). */
+function getJson(port: number, token: string, path: string): Promise<JsonReply> {
+  return new Promise((resolve) => {
+    const none: JsonReply = { status: null, body: undefined };
+    try {
+      const req = request(
+        {
+          host: "127.0.0.1",
+          port,
+          path,
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+          timeout: 3000,
+          agent: false,
+        },
+        (res) => {
+          const status = res.statusCode ?? null;
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("error", () => resolve(none));
+          res.on("end", () => {
+            let body: unknown;
+            try {
+              if (status === 200) body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            } catch {
+              body = undefined;
+            }
+            resolve({ status, body });
+          });
+        },
+      );
+      req.on("timeout", () => {
+        resolve(none);
+        req.destroy();
+      });
+      req.on("error", () => resolve(none));
+      req.end();
+    } catch {
+      resolve(none);
+    }
+  });
+}
+
+const asRecord = (v: unknown): Record<string, unknown> =>
+  typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
+
+/** Маршрута нет: сервер ответил 4xx (старая версия без `/agents` и т. п.). */
+const routeMissing = (r: JsonReply): boolean =>
+  r.status !== null && r.status >= 400 && r.status < 500;
+
+/** Опросить не удалось: нет ответа, 5xx или тело 200 не JSON. */
+const queryFailed = (r: JsonReply): boolean => r.status !== 200 || r.body === undefined;
+
+/**
+ * Идёт ли у сервера работа: сессия `running`/`waiting`/`queued` в `/sessions?all=1`, живой
+ * фоновый запуск или задача в `/agents`. Опросить не удалось (сеть, таймаут, 5xx) — считается
+ * занятым (не убивать вслепую). Маршрута нет (4xx старой версии) — тоже занят, но с
+ * `unknownWork`: узнать нельзя вовсе, решает пользователь (`luna server ensure --replace`).
+ * Версия — поле `version` из `/health`.
+ */
+export async function defaultBusyCheck(data: TokenFile): Promise<ServerBusy> {
+  const [health, sessions, agents] = await Promise.all([
+    getJson(data.port, data.token, "/health"),
+    getJson(data.port, data.token, "/sessions?all=1"),
+    getJson(data.port, data.token, "/agents"),
+  ]);
+  const rawVersion = asRecord(health.body).version;
+  const version = typeof rawVersion === "string" ? rawVersion : "unknown";
+  if (routeMissing(sessions) || routeMissing(agents)) {
+    return { busy: true, version, unknownWork: true };
+  }
+  if (queryFailed(sessions) || queryFailed(agents)) return { busy: true, version };
+  const list = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.map(asRecord) : []);
+  const rows = list(asRecord(sessions.body).sessions);
+  const runs = list(asRecord(agents.body).runs);
+  const tasks = list(asRecord(agents.body).tasks);
+  const busy =
+    rows.some(
+      (r) => r.running === true || ["running", "waiting", "queued"].includes(`${r.status}`),
+    ) ||
+    runs.some((r) => r.finished === null || r.finished === undefined) ||
+    tasks.some((t) => t.finished === null || t.finished === undefined);
+  return { busy, version };
 }
 
 const withUrl = (data: TokenFile): ServerInfo => ({
@@ -329,6 +451,10 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   if (existing !== null && isAlive(existing.pid)) {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
       if (existing.fingerprint === fingerprint) return withUrl(existing);
+      if (opts.refuseBusyRestart) {
+        const state = await (opts.busyCheck ?? defaultBusyCheck)(existing);
+        if (state.busy) throw new BusyOtherVersionError(state.version, state.unknownWork === true);
+      }
       onWarn("Luna server code changed since it started — restarting the background server");
       kill(existing.pid);
       // старый сервер должен отпустить базу и не мешать новому (`luna serve` не стартует

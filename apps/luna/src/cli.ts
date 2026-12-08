@@ -145,6 +145,7 @@ const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model
        luna models update
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
+       luna server {ensure [--json],stop}
        luna acp
        luna --version`;
 
@@ -236,6 +237,8 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     agents: async () => (await import("./cli/subagents.ts")).runAgents,
     subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
     models: async () => (await import("./cli/models.ts")).runModels,
+    server: async () => async (argv: string[], deps: CliDeps) =>
+      (await import("./cli/server.ts")).runServerCommand(argv, deps),
     // stdout — канал протокола: `runAcp` перенаправляет `console.log` в stderr до сборки агента
     acp: async () => (await import("./acp/run.ts")).runAcp,
     doctor: async () => async (argv: string[], deps: CliDeps) => {

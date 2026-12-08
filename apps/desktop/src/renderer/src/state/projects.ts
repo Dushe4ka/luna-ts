@@ -1,0 +1,337 @@
+// Проекты и задачи «Мастерской»: поток статусов ProjectsStore, выбор проекта и задачи.
+import type { LunaClient, ProjectRow, SessionStatusRow } from "@luna/client";
+import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { settingsChanged } from "./settings.ts";
+
+/** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
+export const PERSONAL_KEY = "personal";
+
+/**
+ * Статусы, при которых задача ещё работает (ход идёт, ждёт модель или решение): с ними
+ * сверяются список задач, лента и поле ввода.
+ */
+export const WORKING_STATUSES: ReadonlySet<string> = new Set(["running", "queued", "waiting"]);
+const BUSY = WORKING_STATUSES;
+
+export type TaskStatus = SessionStatusRow["status"];
+
+/** Метка статуса для строки задачи; у `idle` её нет. */
+export const STATUS_TEXT: Readonly<Record<TaskStatus, string>> = Object.freeze({
+  running: "идёт",
+  queued: "в очереди к модели",
+  waiting: "нужно решение",
+  done: "готово",
+  error: "ошибка",
+  idle: "",
+});
+
+/** Пункт полосы проектов. */
+export interface RailItem {
+  key: string;
+  name: string;
+  kind: "personal" | "project";
+  /** Папка; у «Личного» до первой беседы — `null`. */
+  workdir: string | null;
+  exists: boolean;
+  waiting: number;
+  running: boolean;
+}
+
+/** Открытая задача: папка нужна ленте и правой панели. */
+export interface OpenTask {
+  id: string;
+  workdir: string;
+}
+
+export type TaskFilter = "all" | "active" | "waiting";
+
+export interface ProjectsApi extends ProjectsView {
+  rail: readonly RailItem[];
+  /** Ключ выбранного пункта полосы (`PERSONAL_KEY` или папка). */
+  selected: string | null;
+  selectedItem: RailItem | null;
+  /** Задачи выбранного проекта, новые первыми. */
+  tasks: readonly SessionStatusRow[];
+  selectedTask: string | null;
+  openedTask: OpenTask | null;
+  /** В выбранном проекте идёт задача: вторая правит те же файлы. */
+  busy: boolean;
+  /** Ошибка последнего действия (добавить проект, новая задача) — по-русски. */
+  actionError: string | null;
+  /** Новая задача создаётся: кнопка показывает ожидание до ответа сервера. */
+  creating: boolean;
+  /** Папки добавляются (выбор или перетаскивание). */
+  adding: boolean;
+  select(key: string): void;
+  openTask(id: string): void;
+  newTask(): Promise<void>;
+  /** Открыть уже созданную задачу «Личного» (после мастера первого запуска). */
+  openPersonal(task: OpenTask): void;
+  addProject(workdir: string): Promise<void>;
+  /** Несколько папок (перетаскивание): ошибки всех неудачных — в `actionError`. */
+  addProjects(workdirs: readonly string[]): Promise<void>;
+  /** Задача только для чтения истории: её папки больше нет. */
+  isReadOnly(workdir: string): boolean;
+}
+
+/** Две буквы имени: первые буквы двух слов или две первые буквы слова. */
+export function initials(name: string): string {
+  const words = name.split(/[\s\-_.]+/u).filter(Boolean);
+  const [first = "", second] = words;
+  const letters = second
+    ? [...first].slice(0, 1).concat([...second].slice(0, 1))
+    : [...first].slice(0, 2);
+  return letters.join("").toLocaleUpperCase("ru-RU");
+}
+
+const DAY_MS = 86_400_000;
+
+/** Время строки задачи: сегодня — «09:05», вчера — «вчера», раньше — «2 дек.». */
+export function formatWhen(updatedSec: number, nowMs: number = Date.now()): string {
+  const when = new Date(updatedSec * 1000);
+  const today = new Date(nowMs);
+  today.setHours(0, 0, 0, 0);
+  const start = today.getTime();
+  if (when.getTime() >= start) {
+    return when.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  }
+  if (when.getTime() >= start - DAY_MS) return "вчера";
+  return when.toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+}
+
+function countOf(rows: readonly SessionStatusRow[]): { waiting: number; running: boolean } {
+  return {
+    waiting: rows.filter((r) => r.status === "waiting").length,
+    running: rows.some((r) => r.status === "running"),
+  };
+}
+
+function railItem(row: ProjectRow): RailItem {
+  return {
+    key: row.kind === "personal" ? PERSONAL_KEY : row.workdir,
+    name: row.name,
+    kind: row.kind,
+    workdir: row.workdir,
+    exists: row.exists,
+    waiting: row.counts.waiting,
+    running: row.counts.running > 0,
+  };
+}
+
+export interface UseProjectsOptions {
+  /** Планировщик уведомлений хранилища; тесты подставляют синхронный. */
+  scheduler?: Scheduler | undefined;
+}
+
+/** Снимок до первого подключения. */
+const EMPTY_VIEW: ProjectsView = Object.freeze({
+  projects: Object.freeze([]),
+  sessions: Object.freeze({}),
+  connected: false,
+  error: null,
+});
+
+const noSubscribe = () => () => {};
+const emptySnapshot = () => EMPTY_VIEW;
+
+const errorText = (err: unknown): string => readable(err instanceof Error ? err : String(err));
+
+/**
+ * Проекты, их задачи и выбор в «Мастерской». Новый клиент — новое хранилище и новый поток;
+ * пока клиента нет (связь потеряна), виден последний снимок, а выбор, открытая задача и
+ * прочее состояние интерфейса сохраняются.
+ */
+export function useProjects(
+  client: LunaClient | null,
+  options: UseProjectsOptions = {},
+): ProjectsApi {
+  const { scheduler } = options;
+  const last = useRef<ProjectsStore | null>(null);
+  const store = useMemo(() => {
+    // без клиента остаётся прежнее (уже остановленное) хранилище с его последним снимком
+    if (client === null) return last.current;
+    // `settings_changed` сервера (в том числе от TUI) — всем перечитать настройки и правила
+    const onSettingsChanged = () => settingsChanged();
+    return new ProjectsStore(
+      scheduler === undefined
+        ? { client, onSettingsChanged }
+        : { client, scheduler, onSettingsChanged },
+    );
+  }, [client, scheduler]);
+  last.current = store;
+  useEffect(() => {
+    if (store === null || client === null) return;
+    store.start();
+    return () => store.stop();
+  }, [store, client]);
+  const view = useSyncExternalStore(
+    store?.subscribe ?? noSubscribe,
+    store?.getSnapshot ?? emptySnapshot,
+    store?.getSnapshot ?? emptySnapshot,
+  );
+
+  const [chosen, setChosen] = useState<string | null>(null);
+  const [opened, setOpened] = useState<OpenTask | null>(null);
+  const [personalDir, setPersonalDir] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [adding, setAdding] = useState(false);
+
+  const rail = useMemo<RailItem[]>(() => {
+    const personalRow = view.projects.find((p) => p.kind === "personal");
+    let personal: RailItem;
+    if (personalRow !== undefined) {
+      personal = railItem(personalRow);
+    } else {
+      // «Личного» ещё нет в /projects: папку знаем только после своей первой беседы
+      const rows = personalDir === null ? [] : (view.sessions[personalDir] ?? []);
+      personal = {
+        key: PERSONAL_KEY,
+        name: "Личное",
+        kind: "personal",
+        workdir: personalDir,
+        exists: true,
+        ...countOf(rows),
+      };
+    }
+    return [personal, ...view.projects.filter((p) => p.kind === "project").map(railItem)];
+  }, [view.projects, view.sessions, personalDir]);
+
+  // выбранный пункт пропал (проект убрали) — берём первый проект
+  const selectedItem =
+    rail.find((item) => item.key === chosen) ??
+    rail.find((item) => item.kind === "project") ??
+    null;
+  const selected = selectedItem?.key ?? null;
+  const tasks = useMemo(
+    () => (selectedItem?.workdir ? (view.sessions[selectedItem.workdir] ?? []) : []),
+    [selectedItem?.workdir, view.sessions],
+  );
+  const busy = tasks.some((t) => BUSY.has(t.status));
+
+  const isReadOnly = useCallback(
+    (workdir: string) => rail.some((item) => item.workdir === workdir && !item.exists),
+    [rail],
+  );
+
+  // проект открытой задачи убрали из списка — закрываем и задачу (по живому снимку)
+  const openedGone =
+    opened !== null && view.connected && !rail.some((item) => item.workdir === opened.workdir);
+  useEffect(() => {
+    if (openedGone) setOpened(null);
+  }, [openedGone]);
+
+  // итог открытой задачи просмотрен: done/error → idle — и при открытии, и когда задача
+  // закончилась, пока открыта; в пропавшей папке сервер не ответит
+  const openedId = opened?.id ?? null;
+  const openedWorkdir = opened?.workdir ?? null;
+  const openedStatus =
+    openedWorkdir === null
+      ? undefined
+      : view.sessions[openedWorkdir]?.find((t) => t.id === openedId)?.status;
+  const openedReadOnly = openedWorkdir !== null && isReadOnly(openedWorkdir);
+  useEffect(() => {
+    if (client === null || openedId === null || openedReadOnly) return;
+    if (openedStatus !== "done" && openedStatus !== "error") return;
+    client.markSeen(openedId).catch(() => {
+      // не критично: строка останется с меткой до следующего открытия
+    });
+  }, [client, openedId, openedStatus, openedReadOnly]);
+
+  const select = useCallback((key: string) => {
+    setChosen(key);
+    setOpened(null);
+    setActionError(null);
+  }, []);
+
+  const openTask = useCallback(
+    (id: string) => {
+      const row = tasks.find((t) => t.id === id);
+      if (row !== undefined) setOpened({ id, workdir: row.workdir });
+    },
+    [tasks],
+  );
+
+  // создание уже идёт: второй щелчок до ответа сервера не создаёт вторую сессию
+  const creating = useRef(false);
+  const newTask = useCallback(async () => {
+    if (client === null || selectedItem === null || !selectedItem.exists) return;
+    if (creating.current) return;
+    creating.current = true;
+    setCreatingTask(true);
+    setActionError(null);
+    try {
+      if (selectedItem.kind === "personal") {
+        // папку материалов создаёт сервер при первой записи — приложение её не трогает
+        const made = await client.createPersonalSession();
+        setPersonalDir(made.workdir);
+        setOpened({ id: made.id, workdir: made.workdir });
+      } else if (selectedItem.workdir !== null) {
+        const id = await client.createSession(selectedItem.workdir);
+        setOpened({ id, workdir: selectedItem.workdir });
+      }
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      creating.current = false;
+      setCreatingTask(false);
+    }
+  }, [client, selectedItem]);
+
+  const openPersonal = useCallback((task: OpenTask) => {
+    setChosen(PERSONAL_KEY);
+    setPersonalDir(task.workdir);
+    setOpened(task);
+    setActionError(null);
+  }, []);
+
+  const addProjects = useCallback(
+    async (workdirs: readonly string[]) => {
+      if (client === null || workdirs.length === 0) return;
+      setActionError(null);
+      setAdding(true);
+      // ошибки копятся по всем папкам: удача следующей не стирает неудачу прежней
+      const errors: string[] = [];
+      let added: string | null = null;
+      for (const workdir of workdirs) {
+        try {
+          added = (await client.addProject(workdir)).workdir;
+        } catch (err) {
+          const name = workdirs.length > 1 ? `${workdir}: ` : "";
+          errors.push(`${name}${errorText(err)}`);
+        }
+      }
+      if (added !== null) {
+        setChosen(added);
+        setOpened(null);
+      }
+      setAdding(false);
+      setActionError(errors.length === 0 ? null : errors.join("\n"));
+    },
+    [client],
+  );
+
+  const addProject = useCallback((workdir: string) => addProjects([workdir]), [addProjects]);
+
+  return {
+    ...view,
+    rail,
+    selected,
+    selectedItem,
+    tasks,
+    selectedTask: opened?.id ?? null,
+    openedTask: opened,
+    busy,
+    actionError,
+    creating: creatingTask,
+    adding,
+    select,
+    openTask,
+    newTask,
+    openPersonal,
+    addProject,
+    addProjects,
+    isReadOnly,
+  };
+}

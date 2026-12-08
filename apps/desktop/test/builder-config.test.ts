@@ -1,0 +1,56 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dirname, "..");
+// biome-ignore lint/suspicious/noExplicitAny: произвольный YAML конфиг
+const cfg = Bun.YAML.parse(readFileSync(join(root, "electron-builder.yml"), "utf8")) as any;
+
+describe("electron-builder.yml", () => {
+  test("идентификаторы приложения", () => {
+    expect(cfg.appId).toBe("dev.luna.desktop");
+    expect(cfg.productName).toBe("Luna");
+  });
+
+  test("бинарник luna едет в ресурсы", () => {
+    expect(cfg.extraResources).toEqual([{ from: "resources/luna", to: "luna" }]);
+  });
+
+  test("macOS: ad-hoc подпись, hardened runtime, dmg для arm64 и x64, без нотаризации", () => {
+    expect(cfg.mac.identity).toBe("-");
+    expect(cfg.mac.hardenedRuntime).toBe(true);
+    expect(cfg.mac.target).toEqual([{ target: "dmg", arch: ["arm64", "x64"] }]);
+    expect(cfg.mac.notarize).toBe(false);
+  });
+
+  test("entitlements: ровно нужный набор", () => {
+    expect(cfg.mac.entitlements).toBe("build/entitlements.mac.plist");
+    expect(cfg.mac.entitlementsInherit).toBe("build/entitlements.mac.plist");
+    const plist = readFileSync(join(root, cfg.mac.entitlements), "utf8");
+    const keys = [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]).sort();
+    expect(keys).toEqual([
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+      "com.apple.security.cs.disable-library-validation",
+    ]);
+  });
+
+  test("Windows: nsis без админа с выбором папки и portable zip", () => {
+    expect(cfg.win.target).toEqual(["nsis", "zip"]);
+    expect(cfg.nsis.perMachine).toBe(false);
+    expect(cfg.nsis.oneClick).toBe(false);
+    expect(cfg.nsis.allowToChangeInstallationDirectory).toBe(true);
+  });
+
+  test("публикация и автообновление отключены", () => {
+    expect("publish" in cfg).toBe(true);
+    expect(cfg.publish).toBeNull();
+    expect(cfg.afterPack).toBeUndefined();
+  });
+
+  test("иконки и entitlements на месте", () => {
+    for (const f of ["icon.png", "icon.icns", "icon.ico", "entitlements.mac.plist"]) {
+      expect(existsSync(join(root, "build", f))).toBe(true);
+    }
+  });
+});
