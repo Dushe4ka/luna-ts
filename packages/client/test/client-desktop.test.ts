@@ -100,7 +100,23 @@ test("stream() разбирает события и прекращается п�
   expect(seen).toEqual(["snapshot", "session_status"]);
 });
 
-test("stream() с кривым событием — ServerError malformed", async () => {
+test("stream() пропускает неизвестное событие и читает дальше", async () => {
+  const { client } = setup(
+    () =>
+      new Response(
+        sse(
+          { event: "snapshot", sessions: [] },
+          { event: "foo_changed", x: 1 },
+          { event: "projects_changed" },
+        ),
+      ),
+  );
+  const seen: string[] = [];
+  for await (const event of client.stream()) seen.push(event.event);
+  expect(seen).toEqual(["snapshot", "projects_changed"]);
+});
+
+test("stream() с известным событием кривой формы — ServerError malformed", async () => {
   const { client } = setup(() => new Response(sse({ event: "snapshot" })));
   const run = async () => {
     for await (const _ of client.stream()) {

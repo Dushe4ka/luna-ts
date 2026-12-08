@@ -4,6 +4,7 @@
  */
 
 import {
+  isKnownStreamEvent,
   ProtocolError,
   parseEvent,
   parseSse,
@@ -172,6 +173,8 @@ export async function* readStreamEvents(
 ): AsyncGenerator<StreamEvent> {
   for await (const message of parseSse(body)) {
     const raw = decode(message.data.trim(), "event", status);
+    // будущие события протокола (аддитивного) пропускаем; кривая форма известного — ошибка
+    if (!isKnownStreamEvent(raw)) continue;
     try {
       yield parseStreamEvent(raw);
     } catch (err) {

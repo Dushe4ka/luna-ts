@@ -51,6 +51,22 @@ export const StreamEvent = z.discriminatedUnion("event", [
 ]);
 export type StreamEvent = z.output<typeof StreamEvent>;
 
+/** Имена известных событий `/stream`; протокол растёт аддитивно, остальные клиент пропускает. */
+export const STREAM_EVENT_NAMES = [
+  "snapshot",
+  "session_status",
+  "session_removed",
+  "projects_changed",
+  "settings_changed",
+] as const;
+
+/** Известно ли имя события (`event`) в сыром объекте; форму полей не проверяет. */
+export function isKnownStreamEvent(raw: unknown): boolean {
+  if (typeof raw !== "object" || raw === null) return false;
+  const name = (raw as { event?: unknown }).event;
+  return typeof name === "string" && (STREAM_EVENT_NAMES as readonly string[]).includes(name);
+}
+
 /** Разобрать событие `/stream`; кривое — `ProtocolError`. */
 export function parseStreamEvent(raw: unknown): StreamEvent {
   const parsed = StreamEvent.safeParse(raw);

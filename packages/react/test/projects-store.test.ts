@@ -187,6 +187,30 @@ describe("ProjectsStore", () => {
     store.stop();
   });
 
+  test("session_status меняет счётчики проекта без нового listProjects", async () => {
+    const scheduler = new ManualScheduler();
+    const { client, calls } = fakeClient([
+      {
+        events: [
+          { event: "snapshot", sessions: [status("a", "running"), status("b", "done", 2)] },
+          { event: "session_status", session: status("a", "waiting", 3) },
+          { event: "session_status", session: status("c", "error", 4, "/other") },
+        ],
+        end: "hang",
+      },
+    ]);
+    const store = new ProjectsStore({ client, scheduler, delay: instantDelay([]) });
+    store.start();
+    await until(() => {
+      scheduler.flush();
+      return store.getSnapshot().sessions["/w"]?.[0]?.status === "waiting";
+    });
+    const counts = store.getSnapshot().projects[0]?.counts;
+    expect(counts).toEqual({ running: 0, queued: 0, waiting: 1, done: 1, error: 0 });
+    expect(calls.listProjects).toBe(1);
+    store.stop();
+  });
+
   test("session_removed убирает строку", async () => {
     const scheduler = new ManualScheduler();
     const { client } = fakeClient([

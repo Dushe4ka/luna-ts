@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ProtocolError, parseStreamEvent, TASK_STATUSES } from "@luna/protocol";
+import { isKnownStreamEvent, ProtocolError, parseStreamEvent, TASK_STATUSES } from "@luna/protocol";
 
 test("StreamEvent: снимок, статус, лишние поля допускаются, чужой статус — ошибка", () => {
   expect(parseStreamEvent({ event: "snapshot", sessions: [] }).event).toBe("snapshot");
@@ -23,4 +23,12 @@ test("StreamEvent: удаление, проекты, настройки; неи�
   expect(parseStreamEvent({ event: "settings_changed", x: 1 }).event).toBe("settings_changed");
   expect(() => parseStreamEvent({ event: "unknown" })).toThrow(ProtocolError);
   expect(TASK_STATUSES).toEqual(["running", "queued", "waiting", "done", "error", "idle"]);
+});
+
+test("isKnownStreamEvent: известное имя — да, будущее и не-объект — нет", () => {
+  expect(isKnownStreamEvent({ event: "snapshot" })).toBe(true);
+  expect(isKnownStreamEvent({ event: "foo_changed" })).toBe(false);
+  expect(isKnownStreamEvent({})).toBe(false);
+  expect(isKnownStreamEvent(null)).toBe(false);
+  expect(isKnownStreamEvent("snapshot")).toBe(false);
 });
