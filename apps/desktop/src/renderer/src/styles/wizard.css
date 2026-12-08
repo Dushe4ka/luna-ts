@@ -1,0 +1,63 @@
+/* Мастер первого запуска: карточка по центру, поля — как в настройках. */
+
+.wizard {
+  --titlebar-h: 0px;
+  --st-panel-max: 560px;
+  --st-check: 16px;
+  --st-track-w: var(--control-h);
+  --st-track-h: var(--space-6);
+  --st-thumb: var(--space-4);
+  --st-thumb-gap: calc((var(--st-track-h) - 2px - var(--st-thumb)) / 2);
+
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: calc(var(--titlebar-h) + var(--space-6)) var(--space-6) var(--space-6);
+  user-select: text;
+}
+
+.wizard[data-platform="darwin"] {
+  --titlebar-h: 28px;
+}
+
+.wizard-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: var(--titlebar-h);
+  -webkit-app-region: drag;
+}
+
+.wizard__card {
+  width: min(100%, var(--st-panel-max));
+  padding: var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+.wizard__step {
+  margin: 0 0 var(--space-2);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.wizard .st-title:focus {
+  outline: none;
+}
+
+.wizard .st-title:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.wizard__nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+}

@@ -61,6 +61,8 @@ export interface ProjectsApi extends ProjectsView {
   select(key: string): void;
   openTask(id: string): void;
   newTask(): Promise<void>;
+  /** Открыть уже созданную задачу «Личного» (после мастера первого запуска). */
+  openPersonal(task: OpenTask): void;
   addProject(workdir: string): Promise<void>;
   /** Несколько папок (перетаскивание): ошибки всех неудачных — в `actionError`. */
   addProjects(workdirs: readonly string[]): Promise<void>;
@@ -262,6 +264,13 @@ export function useProjects(
     }
   }, [client, selectedItem]);
 
+  const openPersonal = useCallback((task: OpenTask) => {
+    setChosen(PERSONAL_KEY);
+    setPersonalDir(task.workdir);
+    setOpened(task);
+    setActionError(null);
+  }, []);
+
   const addProjects = useCallback(
     async (workdirs: readonly string[]) => {
       if (client === null || workdirs.length === 0) return;
@@ -301,6 +310,7 @@ export function useProjects(
     select,
     openTask,
     newTask,
+    openPersonal,
     addProject,
     addProjects,
     isReadOnly,

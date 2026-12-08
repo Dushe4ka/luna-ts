@@ -8,6 +8,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { InfoPanel } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
+import type { StartTarget } from "../state/firstRun.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import {
   type OpenTask,
@@ -43,6 +44,8 @@ interface WorkshopProps {
    * живут); `null`/нет — настройки закрыты.
    */
   renderSettings?: ((task: OpenTask | null) => ReactNode) | null;
+  /** С чего начать (после мастера первого запуска): выбрать проект или открыть задачу. */
+  start?: StartTarget | null;
 }
 
 export function Workshop({
@@ -52,6 +55,7 @@ export function Workshop({
   renderTask,
   onOpenSettings,
   renderSettings = null,
+  start = null,
 }: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
   const compact = useMediaQuery(NARROW_QUERY);
@@ -61,7 +65,13 @@ export function Workshop({
     value: "all",
   });
   const [confirming, setConfirming] = useState(false);
-  const { addProject, addProjects, newTask } = projects;
+  const { addProject, addProjects, newTask, select, openPersonal } = projects;
+  // стартовая цель применяется при появлении: выбор проекта или готовая задача «Личного»
+  useEffect(() => {
+    if (start === null) return;
+    if (start.kind === "project") select(start.workdir);
+    else openPersonal({ id: start.id, workdir: start.workdir });
+  }, [start, select, openPersonal]);
   const filter = filterOf.key === projects.selected ? filterOf.value : "all";
   const setFilter = (value: TaskFilter) => setFilterOf({ key: projects.selected, value });
 

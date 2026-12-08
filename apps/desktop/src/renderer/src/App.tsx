@@ -6,6 +6,7 @@ import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { useAppearance } from "./state/appearance.ts";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
+import { type StartTarget, useFirstRun } from "./state/firstRun.ts";
 import type { OpenTask } from "./state/projects.ts";
 import { useSessionCache } from "./state/session-cache.ts";
 import { useSettings } from "./state/settings.ts";
@@ -13,6 +14,7 @@ import { useTheme } from "./state/theme.ts";
 import { Chat } from "./views/Chat.tsx";
 import { Connecting, LostBanner } from "./views/Connecting.tsx";
 import { Settings, type SettingsSection } from "./views/Settings.tsx";
+import { Wizard } from "./views/Wizard.tsx";
 import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
 
 interface AppProps {
@@ -25,7 +27,18 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   const appearance = useAppearance();
   const { state, client } = useConnection(bridge, makeClient);
   // свои серверы модели — для подсказки под ошибкой «сервер недоступен»
-  const { customProviders } = useSettings(client);
+  const { settings, error: settingsError, customProviders } = useSettings(client);
+  // мастер первого запуска: решение по первым настройкам; после него «Мастерская» начинает
+  // с выбранной папки или новой задачи
+  const firstRun = useFirstRun(settings);
+  const [start, setStart] = useState<StartTarget | null>(null);
+  const finishWizard = useCallback(
+    (target: StartTarget) => {
+      setStart(target);
+      firstRun.finish();
+    },
+    [firstRun.finish],
+  );
   // открытый раздел настроек; `null` — настройки закрыты
   const [section, setSection] = useState<SettingsSection | null>(null);
   const openSettings = useCallback(() => setSection("model"), []);
@@ -85,10 +98,13 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
       {ready ? (
         <>
           {state.kind === "lost" && <LostBanner />}
-          {client === null && !hadClient ? (
+          {(client === null && !hadClient) ||
+          (firstRun.wizard === null && settingsError === null) ? (
             <main className="connecting" aria-busy="true">
               <p className="connecting__title">Подключаюсь к Luna…</p>
             </main>
+          ) : firstRun.wizard === true ? (
+            <Wizard client={client} bridge={bridge} onDone={finishWizard} />
           ) : (
             <Workshop
               client={client}
@@ -96,6 +112,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
               renderTask={renderTask}
               onOpenSettings={openSettings}
               renderSettings={section === null ? null : renderSettings}
+              start={start}
             />
           )}
         </>
