@@ -372,9 +372,9 @@ test("строки несут действующий уровень: full пап
 
 test("строки без уровня сессии — уровень пользовательского конфига", async () => {
   start();
-  expect(
-    (await s.fetch("/settings", { method: "PATCH", json: { access: "auto" } })).status,
-  ).toBe(200);
+  expect((await s.fetch("/settings", { method: "PATCH", json: { access: "auto" } })).status).toBe(
+    200,
+  );
   const id = newSession();
   expect((await row(id))?.access).toBe("auto");
 });

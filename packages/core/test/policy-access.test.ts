@@ -194,9 +194,9 @@ describe("файлы управления Luna (.luna.toml, .luna/**)", () => {
       expect(s.policy.check(tool("write_file"), { file_path: "a.txt", content: "" }).action).toBe(
         "allow",
       );
-      expect(
-        s.policy.check(tool("write_file"), { file_path: ".lunarc", content: "" }).action,
-      ).toBe("allow");
+      expect(s.policy.check(tool("write_file"), { file_path: ".lunarc", content: "" }).action).toBe(
+        "allow",
+      );
       s.done();
     });
   }

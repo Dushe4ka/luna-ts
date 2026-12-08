@@ -5,15 +5,7 @@ import { FakeProvider, SlotGate } from "@luna/core";
 import { configPath } from "../src/config/config.ts";
 import { createApp } from "../src/server/app.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
-import {
-  cleanup,
-  type Env,
-  makeApp,
-  makeEnv,
-  type Served,
-  send,
-  serve,
-} from "./support/server.ts";
+import { cleanup, type Env, makeApp, makeEnv, type Served, send, serve } from "./support/server.ts";
 
 const realFetch = globalThis.fetch;
 
@@ -261,7 +253,9 @@ describe("PATCH /settings", () => {
   test("свой сервер в локальной сети — в NO_PROXY окружения сервера, не процесса тестов", async () => {
     const saved = [process.env.NO_PROXY, process.env.no_proxy];
     try {
-      expect((await patch({ custom: { name: "lan", base_url: "http://10.1.2.3:8000/v1" } })).status).toBe(200);
+      expect(
+        (await patch({ custom: { name: "lan", base_url: "http://10.1.2.3:8000/v1" } })).status,
+      ).toBe(200);
       expect(env.NO_PROXY).toContain("10.1.2.3");
       expect(env.no_proxy).toContain("10.1.2.3");
       expect(process.env.NO_PROXY ?? "").not.toContain("10.1.2.3");
@@ -277,12 +271,14 @@ describe("PATCH /settings", () => {
   });
 
   test("при старте серверы из конфига — в NO_PROXY окружения сервера", async () => {
-    expect((await patch({ custom: { name: "lan", base_url: "http://10.9.9.9:8000/v1" } })).status).toBe(200);
+    expect(
+      (await patch({ custom: { name: "lan", base_url: "http://10.9.9.9:8000/v1" } })).status,
+    ).toBe(200);
     await s.close();
     delete env.NO_PROXY;
     delete env.no_proxy;
     s = serve(makeApp(env));
-    expect(env.NO_PROXY).toContain("10.9.9.9");
+    expect(String(env.NO_PROXY)).toContain("10.9.9.9");
   });
 
   test("сбой записи посередине: 500 write_failed и реальное состояние файла", async () => {
@@ -314,7 +310,7 @@ describe("офлайн без перезагрузки сессии", () => {
     );
     // сеть в тестах запрещена: если бы поиск пошёл в сеть — тест упал бы здесь
     const spy = spyOn(globalThis, "fetch").mockImplementation(((
-      input: RequestInfo | URL,
+      input: string | URL | Request,
       init?: RequestInit,
     ) => {
       const url = input instanceof Request ? input.url : String(input);

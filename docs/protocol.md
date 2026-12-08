@@ -203,8 +203,9 @@ session_busy` (cancel it first).
 ### `GET /sessions?all=1` and session `status`
 
 Desktop clients list every trusted project at once: `?all=1` returns the visible
-sessions of all folders, each row also with `workdir`, and — when set — `access`
-and, for an `error` status, `error` (the message). Every row, in both modes,
+sessions of all folders, each row also with `workdir`, `access` — the effective
+level: the session's own, otherwise the folder's from config (`[agent] access`,
+`[access.projects]`) — and, for an `error` status, `error` (the message). Every row, in both modes,
 carries `status`: `running`, `queued` (waits for a model slot, see
 `[model] max_concurrent`), `waiting` (an approval is pending), `done` and `error`
 (the last run finished and the result has not been seen), `idle`. `POST
@@ -219,7 +220,7 @@ one `data:` line with a JSON object that has an `event` field; the first is alwa
 
 | `event` | Fields | Meaning |
 |---|---|---|
-| `snapshot` | `sessions: [row]` | every visible session; row = `id`, `workdir`, `title`, `status`, `updated`, `error?`, `access?` |
+| `snapshot` | `sessions: [row]` | every visible session; row = `id`, `workdir`, `title`, `status`, `updated`, `error?`, `access` (effective level, as in `?all=1`) |
 | `session_status` | `session: row` | one session changed status |
 | `session_removed` | `id` | the session was deleted |
 | `projects_changed` | — | `/projects` changed: re-read it |
@@ -240,7 +241,9 @@ trusted folders; the personal one (`name: "Личное"`) comes first once it e
 the human; any other body is `400 bad_request`, a missing folder `400
 not_a_directory`) and returns its row. `DELETE ?workdir=` removes the folder from
 the list: `404 not_found` if unknown, `409 session_busy` while it has a running,
-queued or waiting session. Both change events trigger `projects_changed`.
+queued or waiting session; removing a folder also forgets its `[access.projects]`
+level, so adding it again does not restore `full`. Both change events trigger
+`projects_changed`.
 
 ### `GET /settings` and `PATCH /settings`
 
@@ -255,7 +258,10 @@ never shows here. `Settings`: `provider`, `model` (or `null`), `providers: [{"na
 `confirm_full`, `max_concurrent`, `max_cost` (`null` of the last two restores the
 default), `personal_dir` (absolute) and `custom`: `{"name", "base_url",
 "default_model"?, "vision"?}` adds or changes a custom model server,
-`{"name", "remove": true}` removes it. Unknown fields are refused. The whole
+`{"name", "remove": true}` removes it together with its saved key (a new server
+with the same name never receives the old key). A new custom server whose key
+variable (`LUNA_<NAME>_API_KEY`, `-` becomes `_`) another provider already uses is
+`400 invalid_setting`. Unknown fields are refused. The whole
 patch is validated before the first write; an invalid one is `400
 invalid_setting` with `detail`, `access: "full"` without `confirm_full: true` is
 `400 confirm_full_required`, a failed write `500 write_failed`. A successful
@@ -463,7 +469,9 @@ Result fields in short: `text` (markdown to show), `notices` (`{level, text}`),
   keys they do not know.
 
 Commands of kind `"mutate"` are refused with `409 session_busy` while a
-turn runs; `"read"` commands answer mid-turn (`/steer` queues guidance for the
+turn runs — except `/access <level>` that lowers the level (`ask` < `edits` <
+`auto` < `full`): it applies from the next tool call of the running turn, while
+raising stays `409`; `"read"` commands answer mid-turn (`/steer` queues guidance for the
 running turn, `/btw` answers a side question without logging it). `/fork`
 answers `effects: {"session": "<new id>"}` — the client switches to it.
 `/export` writes a project file (refuses existing files without `--force`), so it has kind `"mutate"`. `/background <prompt>` has kind `"ui"`: the client sends the prompt with

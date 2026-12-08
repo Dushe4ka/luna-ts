@@ -3,6 +3,8 @@
  * `AgentManager`, ожиданию слота модели и непросмотренному итогу), поток `GET /stream` (SSE)
  * и `POST /sessions/{id}/seen`.
  */
+
+import type { AccessLevel } from "@luna/core";
 import {
   type AgentManager,
   conversations,
@@ -12,7 +14,6 @@ import {
   type SessionInfo,
 } from "@luna/core";
 import type { SessionStatusRow, StreamEvent, TaskStatus } from "@luna/protocol";
-import type { AccessLevel } from "@luna/core";
 import type { Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { loadConfig } from "../config/config.ts";

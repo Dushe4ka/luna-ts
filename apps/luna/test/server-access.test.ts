@@ -4,15 +4,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider } from "@luna/core";
 import { setProjectAccess } from "../src/config/config.ts";
-import {
-  cleanup,
-  type Env,
-  makeApp,
-  makeEnv,
-  type Served,
-  send,
-  serve,
-} from "./support/server.ts";
+import { cleanup, type Env, makeApp, makeEnv, type Served, send, serve } from "./support/server.ts";
 
 let tmp: string;
 let env: Env;
