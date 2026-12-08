@@ -38,6 +38,7 @@ function fakeBridge(initial: ServerState) {
     openPath: async () => {},
     openExternal: async () => "opened",
     listFiles: async () => [],
+    pathForFile: () => "",
     platform: "darwin",
   };
   // async act: и смена состояния, и последующий `server()` успевают внутри act
@@ -58,6 +59,14 @@ function fakeClients() {
     return {
       close: async () => {
         closed += 1;
+      },
+      // «Мастерская» сразу открывает поток: без событий, до отмены
+      listProjects: async () => [],
+      stream: async function* (signal?: AbortSignal) {
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        yield* [];
       },
     } as unknown as LunaClient;
   };
@@ -113,6 +122,8 @@ describe("экраны подключения", () => {
     expect(clients.made).toEqual([CONN]);
     expect(view.queryByText("Luna запускается…")).toBeNull();
     expect(view.baseElement.innerHTML).not.toContain("SECRET-TOKEN");
+    // клиент готов — открыта «Мастерская»
+    expect(view.getByRole("navigation", { name: "Проекты" })).toBeTruthy();
   });
 
   test("lost — баннер поверх окна, клиент закрыт; ready — новый клиент", async () => {

@@ -1,5 +1,5 @@
 // Мост preload: renderer видит только `window.luna`, без Node и без `ipcRenderer` целиком.
-import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
+import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
 import { IPC, type LunaBridge, type Platform, type ServerState } from "../shared/bridge.ts";
 
 const bridge: LunaBridge = {
@@ -27,6 +27,14 @@ const bridge: LunaBridge = {
   openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
   openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
   listFiles: (workdir, prefix) => ipcRenderer.invoke(IPC.listFiles, workdir, prefix),
+  pathForFile(file) {
+    // не `File` (или подделка из JS) — исключение; для окна это «не с диска»
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return "";
+    }
+  },
   platform: process.platform as Platform,
 };
 

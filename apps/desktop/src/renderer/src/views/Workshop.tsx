@@ -1,0 +1,183 @@
+/** @jsxImportSource react */
+// «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
+import type { LunaClient } from "@luna/client";
+import type { Scheduler } from "@luna/react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
+import type { LunaBridge } from "../../../shared/bridge.ts";
+import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
+import { InfoPanel } from "../components/InfoPanel.tsx";
+import { ProjectRail } from "../components/ProjectRail.tsx";
+import { TaskList } from "../components/TaskList.tsx";
+import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
+import { PERSONAL_KEY, type TaskFilter, useProjects } from "../state/projects.ts";
+
+/** Что получает лента открытой задачи (её добавят следующие задачи). */
+export interface TaskSlot {
+  client: LunaClient;
+  sessionId: string;
+  workdir: string;
+  /** Папка пропала: только история, без ввода. */
+  readOnly: boolean;
+}
+
+interface WorkshopProps {
+  client: LunaClient;
+  bridge: LunaBridge;
+  scheduler?: Scheduler;
+  /** Лента и поле ввода открытой задачи; без неё — заглушка. */
+  renderTask?: (slot: TaskSlot) => ReactNode;
+}
+
+export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProps) {
+  const projects = useProjects(client, { scheduler });
+  const compact = useMediaQuery(NARROW_QUERY);
+  const [filter, setFilter] = useState<TaskFilter>("all");
+  const [confirming, setConfirming] = useState(false);
+  const { addProject, newTask } = projects;
+
+  const pick = useCallback(async () => {
+    const folder = await bridge.pickFolder();
+    if (folder !== null) await addProject(folder);
+  }, [bridge, addProject]);
+
+  const onNew = () => {
+    if (projects.busy) setConfirming(true);
+    else void newTask();
+  };
+
+  // папку бросают куда угодно в окно: слушаем весь документ
+  useEffect(() => {
+    const hasFiles = (event: DragEvent): boolean =>
+      [...(event.dataTransfer?.types ?? [])].includes("Files");
+    const onDragOver = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      // без preventDefault Electron откроет файл вместо окна
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    };
+    const onDrop = (event: DragEvent) => {
+      // бросок уже принял кто-то внутри (например, вложения ленты) — это не проект
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      const paths = [...(event.dataTransfer?.files ?? [])]
+        .map((file) => bridge.pathForFile(file))
+        .filter((path) => path !== "");
+      void (async () => {
+        for (const path of paths) await addProject(path);
+      })();
+    };
+    document.addEventListener("dragover", onDragOver);
+    document.addEventListener("drop", onDrop);
+    return () => {
+      document.removeEventListener("dragover", onDragOver);
+      document.removeEventListener("drop", onDrop);
+    };
+  }, [bridge, addProject]);
+
+  const item = projects.selectedItem;
+  const opened = projects.openedTask;
+  const openedRow =
+    opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
+  const readOnly = opened !== null && projects.isReadOnly(opened.workdir);
+
+  let center: ReactNode;
+  if (item === null) {
+    center = (
+      <div className="empty">
+        <p className="empty__title">Откройте папку или начните в Личном</p>
+        <p className="empty__hint">Папку можно перетащить прямо в окно.</p>
+        <div className="empty__actions">
+          <button type="button" className="btn btn--primary" onClick={() => void pick()}>
+            Выбрать папку
+          </button>
+          <button type="button" className="btn" onClick={() => projects.select(PERSONAL_KEY)}>
+            Начать в Личном
+          </button>
+        </div>
+      </div>
+    );
+  } else if (opened === null) {
+    center = (
+      <div className="empty">
+        <p className="empty__title">
+          {item.exists ? "Выберите задачу или начните новую" : "Папка проекта не найдена"}
+        </p>
+        {!item.exists && (
+          <p className="empty__hint">Старые задачи можно открыть, чтобы прочитать историю.</p>
+        )}
+      </div>
+    );
+  } else {
+    center = renderTask?.({
+      client,
+      sessionId: opened.id,
+      workdir: opened.workdir,
+      readOnly,
+    }) ?? (
+      <div className="empty">
+        <p className="empty__title">{openedRow?.title.trim() || "Новая задача"}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="workshop" data-compact={compact} data-platform={bridge.platform}>
+      <div className="workshop-drag" aria-hidden="true" />
+      <ProjectRail
+        items={projects.rail}
+        selected={projects.selected}
+        onSelect={projects.select}
+        onAdd={() => void pick()}
+      />
+      {item === null ? (
+        <aside className="tasks" aria-label="Задачи проекта">
+          {projects.actionError !== null && (
+            <p className="tasks__error" role="alert">
+              {projects.actionError}
+            </p>
+          )}
+        </aside>
+      ) : (
+        <TaskList
+          title={item.name}
+          tasks={projects.tasks}
+          filter={filter}
+          onFilter={setFilter}
+          selectedTask={projects.selectedTask}
+          onOpen={projects.openTask}
+          onNew={onNew}
+          missing={!item.exists}
+          compact={compact}
+          error={projects.actionError}
+        />
+      )}
+      <main
+        className="workshop-main"
+        data-session={opened?.id}
+        data-workdir={opened?.workdir}
+        data-readonly={opened === null ? undefined : readOnly}
+      >
+        {center}
+      </main>
+      <InfoPanel
+        client={client}
+        task={opened}
+        status={openedRow?.status ?? null}
+        readOnly={readOnly}
+        onReveal={(path) => void bridge.openPath(path)}
+      />
+      {confirming && (
+        <ConfirmDialog
+          title="Задачи правят одни файлы — запустить всё равно?"
+          message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
+          confirmLabel="Запустить"
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            void newTask();
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,655 @@
+/*
+ * «Мастерская»: полоса проектов, задачи, лента, правая панель; кнопки, фильтры, диалог.
+ * Только токены из tokens.css. Все переходы и анимации — на var(--dur): при «меньше
+ * движения» он 0ms.
+ */
+
+/* ---------- Общие элементы ---------- */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--control-h);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    opacity var(--dur) var(--ease);
+}
+
+.btn:hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+.btn--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.btn--primary:hover {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+.btn--danger {
+  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
+  color: var(--danger);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: var(--fs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.link:hover {
+  text-decoration: underline;
+}
+
+/* ---------- Сетка окна ---------- */
+
+.workshop {
+  --titlebar-h: 0px;
+  --rail-w: 64px;
+  --tasks-w: 264px;
+  --info-w: 272px;
+
+  display: grid;
+  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr) var(--info-w);
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* macOS: кнопки окна поверх содержимого (titleBarStyle: hiddenInset). */
+.workshop[data-platform="darwin"] {
+  --titlebar-h: 28px;
+}
+
+.workshop-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: var(--titlebar-h);
+  -webkit-app-region: drag;
+}
+
+/* Узкое окно: задачи — столбец значков, панель уже; при 720 px ничего не обрезается. */
+.workshop[data-compact="true"] {
+  --tasks-w: 64px;
+  --info-w: 232px;
+}
+
+/* ---------- Полоса проектов ---------- */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) 0 var(--space-3);
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.rail-item {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+  -webkit-app-region: no-drag;
+}
+
+.rail-item:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+}
+
+.rail-item[aria-current="true"] {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.rail-item--personal {
+  font-size: var(--fs-16);
+}
+
+/* Папки нет: пунктир и приглушённый текст; словами — в подписи. */
+.rail-item--missing {
+  border-style: dashed;
+  color: var(--text-3);
+}
+
+.rail-item--add {
+  margin-top: var(--space-1);
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-3);
+}
+
+/* Сколько задач ждут решения — синий счётчик. */
+.rail-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border: 2px solid var(--bg);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+
+/* Идёт работа — фиолетовая точка снизу. */
+.rail-run {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--bg);
+  border-radius: 50%;
+  background: var(--ai);
+}
+
+/* ---------- Задачи проекта ---------- */
+
+.tasks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) var(--space-3) var(--space-3);
+  border-right: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.workshop[data-compact="true"] .tasks {
+  align-items: center;
+  padding-inline: var(--space-2);
+}
+
+.tasks__head {
+  display: grid;
+  gap: 2px;
+  padding: 0 var(--space-1);
+}
+
+.tasks__project {
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-14);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks__missing {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  color: var(--warning);
+  font-size: var(--fs-12);
+}
+
+.tasks__missing--compact {
+  text-align: center;
+}
+
+.tasks__new {
+  flex: none;
+  width: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.workshop[data-compact="true"] .tasks__new {
+  width: 44px;
+  padding: 0;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.chip {
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+
+.chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+}
+
+.tasks__error {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--danger);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+
+.workshop[data-compact="true"] .tasks__error {
+  padding: var(--space-2);
+  color: var(--danger);
+}
+
+.tasks__empty {
+  margin: 0;
+  padding: var(--space-2) var(--space-1);
+  color: var(--text-3);
+  font-size: var(--fs-13);
+}
+
+.task-list {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.task:hover {
+  background: var(--surface);
+}
+
+.task[aria-current="true"] {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.workshop[data-compact="true"] .task {
+  position: relative;
+  justify-content: center;
+  align-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+
+.task__body {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task__top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.task__name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.task__status {
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.task__status--running {
+  background: color-mix(in srgb, var(--ai) 16%, transparent);
+  color: var(--ai);
+}
+
+.task__status--queued {
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.task__status--waiting {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.task__status--done {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+}
+
+.task__status--error {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.task__time {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.task__error {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--danger);
+  font-size: var(--fs-12);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* Полный доступ: розовая точка, не путается с ошибкой. */
+.full-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--full-access);
+}
+
+.full-dot--corner {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+
+/* ---------- Точка статуса ---------- */
+
+.status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.status-dot--running {
+  background: var(--ai);
+  animation: status-pulse calc(var(--dur) * 6.4) var(--ease) infinite;
+}
+
+/* В очереди к модели — пустое кольцо. */
+.status-dot--queued {
+  border: 2px solid var(--ai);
+  background: transparent;
+}
+
+.status-dot--waiting {
+  background: var(--accent);
+}
+
+.status-dot--done {
+  background: var(--success);
+}
+
+.status-dot--error {
+  background: var(--danger);
+}
+
+.status-dot--idle {
+  background: color-mix(in srgb, var(--text-3) 60%, transparent);
+}
+
+/* Точка в строке задачи; в узком окне — крупнее, по центру значка. */
+.task > .status-dot {
+  margin-top: 7px;
+}
+
+.workshop[data-compact="true"] .task > .status-dot {
+  width: 10px;
+  height: 10px;
+  margin: 0;
+}
+
+@keyframes status-pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ai) 60%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+
+/* ---------- Лента (слот) и пустые состояния ---------- */
+
+.workshop-main {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  padding-top: var(--titlebar-h);
+}
+
+.empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-3);
+  padding: var(--space-6);
+  text-align: center;
+}
+
+.empty__title {
+  margin: 0;
+  max-width: 32ch;
+  color: var(--text);
+  font-size: var(--fs-20);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.empty__hint {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+/* ---------- Правая панель ---------- */
+
+.info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 0;
+  padding: calc(var(--titlebar-h) + var(--space-3)) var(--space-4) var(--space-3);
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.info__title {
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.info__empty {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+}
+
+.info__list {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.info__list dt {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+
+.info__list dd {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
+.info__path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  user-select: text;
+}
+
+.info__full {
+  color: var(--full-access);
+  font-weight: 600;
+}
+
+/* ---------- Диалог подтверждения ---------- */
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  animation: dialog-fade var(--dur) var(--ease);
+}
+
+.dialog {
+  display: grid;
+  gap: var(--space-3);
+  width: min(440px, 100%);
+  max-height: calc(100vh - 2 * var(--space-4));
+  padding: var(--space-6);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-2);
+  backdrop-filter: var(--glass-blur);
+}
+
+.dialog__title {
+  margin: 0;
+  font-size: var(--fs-16);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.dialog__message {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+@keyframes dialog-fade {
+  from {
+    opacity: 0;
+  }
+}

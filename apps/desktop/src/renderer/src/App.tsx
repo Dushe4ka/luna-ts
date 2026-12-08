@@ -5,6 +5,7 @@ import { ConstellationBackground } from "./components/ConstellationBackground.ts
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
 import { useTheme } from "./state/theme.ts";
 import { Connecting, LostBanner } from "./views/Connecting.tsx";
+import { Workshop } from "./views/Workshop.tsx";
 
 interface AppProps {
   bridge?: LunaBridge;
@@ -22,8 +23,13 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
       {ready ? (
         <>
           {state.kind === "lost" && <LostBanner />}
-          {/* «Мастерская» появится в следующих задачах */}
-          <main className="workshop" data-connected={client !== null} />
+          {client === null ? (
+            <main className="connecting" aria-busy="true">
+              <p className="connecting__title">Подключаюсь к Luna…</p>
+            </main>
+          ) : (
+            <Workshop client={client} bridge={bridge} />
+          )}
         </>
       ) : (
         <Connecting state={state} onRetry={() => void bridge.retryServer()} />

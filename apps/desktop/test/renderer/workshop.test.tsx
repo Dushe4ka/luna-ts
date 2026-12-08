@@ -1,0 +1,481 @@
+/** @jsxImportSource react */
+import { beforeEach, describe, expect, test } from "bun:test";
+import type { LunaClient, ProjectRow, SessionStatusRow, StreamEvent } from "@luna/client";
+import type { Scheduler } from "@luna/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
+import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
+import { formatWhen, initials } from "../../src/renderer/src/state/projects.ts";
+import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
+import type { LunaBridge } from "../../src/shared/bridge.ts";
+import { withDom } from "./setup.ts";
+
+withDom();
+
+const SHOP = "/home/u/shop-api";
+const BLOG = "/home/u/blog";
+const GONE = "/home/u/старое";
+const PERSONAL = "/home/u/Documents/Luna";
+
+/** Уведомления хранилища сразу, без таймера «кадра». */
+const syncScheduler: Scheduler = {
+  schedule(fn) {
+    fn();
+    return () => {};
+  },
+};
+
+const ZERO = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
+
+function project(workdir: string, name: string, extra: Partial<ProjectRow> = {}): ProjectRow {
+  return { workdir, name, kind: "project", exists: true, counts: { ...ZERO }, ...extra };
+}
+
+function task(
+  id: string,
+  workdir: string,
+  status: SessionStatusRow["status"],
+  extra: Partial<SessionStatusRow> = {},
+): SessionStatusRow {
+  return { id, workdir, title: `Задача ${id}`, status, updated: 1_765_000_000, ...extra };
+}
+
+/** Поток событий `/stream`, который наполняет тест. */
+function channel() {
+  const queue: StreamEvent[] = [];
+  let wake: (() => void) | null = null;
+  return {
+    push(event: StreamEvent) {
+      queue.push(event);
+      wake?.();
+      wake = null;
+    },
+    async *iterate(signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+      while (!signal?.aborted) {
+        const next = queue.shift();
+        if (next !== undefined) {
+          yield next;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+    },
+  };
+}
+
+function fakeClient(initial: ProjectRow[]) {
+  let projects = initial;
+  const stream = channel();
+  const calls = {
+    markSeen: [] as string[],
+    createSession: [] as string[],
+    personal: 0,
+    addProject: [] as string[],
+    state: [] as string[],
+  };
+  const client = {
+    listProjects: async () => projects,
+    stream: (signal?: AbortSignal) => stream.iterate(signal),
+    addProject: async (workdir: string) => {
+      calls.addProject.push(workdir);
+      const row = project(workdir, workdir.split("/").at(-1) ?? workdir);
+      projects = [...projects, row];
+      stream.push({ event: "projects_changed" });
+      return row;
+    },
+    createSession: async (workdir: string) => {
+      calls.createSession.push(workdir);
+      return "new-1";
+    },
+    createPersonalSession: async () => {
+      calls.personal += 1;
+      return { id: "p-1", workdir: PERSONAL };
+    },
+    markSeen: async (id: string) => {
+      calls.markSeen.push(id);
+    },
+    state: async (id: string) => {
+      calls.state.push(id);
+      return {
+        provider: "openai",
+        model: "gpt-test",
+        access: "full",
+        usage_summary: "12k in · 3k out · $0.04",
+      };
+    },
+  } as unknown as LunaClient;
+  return { client, calls, stream };
+}
+
+function fakeBridge(picked: string | null = null) {
+  const calls = { pick: 0 };
+  const bridge = {
+    pickFolder: async () => {
+      calls.pick += 1;
+      return picked;
+    },
+    pathForFile: (file: File) => (file.name === "virtual" ? "" : `/home/u/${file.name}`),
+    openPath: async () => {},
+  } as unknown as LunaBridge;
+  return { bridge, calls };
+}
+
+/** Ширина окна для `matchMedia`: запросы `(max-width: Npx)`. */
+function setWidth(width: number) {
+  window.matchMedia = ((query: string) => {
+    const max = /max-width:\s*(\d+)px/.exec(query);
+    return {
+      media: query,
+      matches: max ? width <= Number(max[1]) : false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+  }) as unknown as typeof window.matchMedia;
+}
+
+/** Дать промисам и потоку дойти до конца внутри act. */
+async function settle() {
+  await act(async () => {
+    for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0));
+  });
+}
+
+async function mount(projects: ProjectRow[], sessions: SessionStatusRow[], picked?: string) {
+  const fake = fakeClient(projects);
+  const { bridge, calls: bridgeCalls } = fakeBridge(picked ?? null);
+  let view: ReturnType<typeof render> | undefined;
+  await act(async () => {
+    view = render(<Workshop client={fake.client} bridge={bridge} scheduler={syncScheduler} />);
+  });
+  fake.stream.push({ event: "snapshot", sessions });
+  await settle();
+  if (view === undefined) throw new Error("render не выполнился");
+  return { view, ...fake, bridgeCalls };
+}
+
+beforeEach(() => setWidth(1280));
+
+describe("вспомогательное", () => {
+  test("две буквы имени", () => {
+    expect(initials("shop-api")).toBe("SA");
+    expect(initials("blog")).toBe("BL");
+    expect(initials("Мои проекты")).toBe("МП");
+    expect(initials("x")).toBe("X");
+  });
+
+  test("время: сегодня — часы, вчера, раньше — дата", () => {
+    const now = new Date(2026, 11, 8, 15, 0).getTime();
+    expect(formatWhen(new Date(2026, 11, 8, 9, 5).getTime() / 1000, now)).toBe("09:05");
+    expect(formatWhen(new Date(2026, 11, 7, 23, 0).getTime() / 1000, now)).toBe("вчера");
+    expect(formatWhen(new Date(2026, 11, 2, 10, 0).getTime() / 1000, now)).toMatch(/^2 дек/);
+  });
+});
+
+describe("полоса проектов", () => {
+  test("«Личное» первым, проекты — двумя буквами с полным именем в подписи", async () => {
+    const { view } = await mount([project(SHOP, "shop-api"), project(BLOG, "blog")], []);
+    const rail = view.getByRole("navigation", { name: "Проекты" });
+    const buttons = within(rail).getAllByRole("button");
+    expect(buttons[0]?.getAttribute("aria-label")).toContain("Личное");
+    expect(buttons[1]?.textContent).toContain("SA");
+    expect(buttons[1]?.getAttribute("aria-label")).toContain("shop-api");
+    expect(buttons[1]?.getAttribute("title")).toBe("shop-api");
+    expect(buttons.at(-1)?.getAttribute("aria-label")).toBe("Открыть папку");
+  });
+
+  test("счётчик — ждущие решения, точка — идёт работа (и в подписи текстом)", async () => {
+    const { view } = await mount(
+      [project(SHOP, "shop-api"), project(BLOG, "blog")],
+      [
+        task("a", SHOP, "waiting"),
+        task("b", SHOP, "waiting"),
+        task("c", SHOP, "running"),
+        task("d", BLOG, "done"),
+      ],
+    );
+    const shop = view.getByRole("button", { name: /^shop-api/ });
+    expect(shop.querySelector(".rail-count")?.textContent).toBe("2");
+    expect(shop.querySelector(".rail-run")).not.toBeNull();
+    expect(shop.getAttribute("aria-label")).toBe("shop-api: 2 ждут решения, идёт работа");
+    const blog = view.getByRole("button", { name: /^blog/ });
+    expect(blog.querySelector(".rail-count")).toBeNull();
+    expect(blog.querySelector(".rail-run")).toBeNull();
+  });
+
+  test("«+» — выбор папки и добавление проекта", async () => {
+    const { view, calls, bridgeCalls } = await mount(
+      [project(SHOP, "shop-api")],
+      [],
+      "/home/u/new",
+    );
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Открыть папку" }));
+    });
+    await settle();
+    expect(bridgeCalls.pick).toBe(1);
+    expect(calls.addProject).toEqual(["/home/u/new"]);
+    expect(view.getByRole("button", { name: /^new/ }).getAttribute("aria-current")).toBe("true");
+  });
+
+  test("отмена выбора папки ничего не добавляет", async () => {
+    const { view, calls } = await mount([], []);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Открыть папку" }));
+    });
+    await settle();
+    expect(calls.addProject).toEqual([]);
+  });
+
+  test("папка, перетащенная в окно, добавляется как через «+»", async () => {
+    const { view, calls } = await mount([], []);
+    const root = view.container.querySelector(".workshop") as HTMLElement;
+    const files = [new File([], "сайт"), new File([], "virtual")];
+    await act(async () => {
+      fireEvent.drop(root, { dataTransfer: { files, types: ["Files"] } });
+    });
+    await settle();
+    expect(calls.addProject).toEqual(["/home/u/сайт"]);
+  });
+});
+
+describe("список задач", () => {
+  const rows = [
+    task("run", SHOP, "running"),
+    task("q", SHOP, "queued"),
+    task("w", SHOP, "waiting"),
+    task("ok", SHOP, "done"),
+    task("bad", SHOP, "error", { error: "Модель недоступна" }),
+    task("full", SHOP, "idle", { access: "full" }),
+  ];
+
+  test("статусы текстом, ошибка с текстом, розовая точка у full", async () => {
+    const { view } = await mount([project(SHOP, "shop-api")], rows);
+    const list = view.getByRole("list", { name: "Задачи" });
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(6);
+    const text = (id: string) =>
+      (list.querySelector(`[data-task="${id}"]`) as HTMLElement).textContent ?? "";
+    expect(text("run")).toContain("идёт");
+    expect(text("q")).toContain("в очереди к модели");
+    expect(text("w")).toContain("нужно решение");
+    expect(text("ok")).toContain("готово");
+    expect(text("bad")).toContain("Модель недоступна");
+    const full = list.querySelector('[data-task="full"]') as HTMLElement;
+    expect(within(full).getByLabelText("Полный доступ")).toBeTruthy();
+    expect(list.querySelector('[data-task="run"] [aria-label="Полный доступ"]')).toBeNull();
+  });
+
+  test("фильтр: все / идут / ждут", async () => {
+    const { view } = await mount([project(SHOP, "shop-api")], rows);
+    const list = () => view.getByRole("list", { name: "Задачи" });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Идут/ }));
+    });
+    expect(within(list()).getAllByRole("listitem")).toHaveLength(2);
+    expect(view.getByRole("button", { name: /^Идут/ }).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Ждут/ }));
+    });
+    expect(within(list()).getAllByRole("listitem")).toHaveLength(1);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Все/ }));
+    });
+    expect(within(list()).getAllByRole("listitem")).toHaveLength(6);
+  });
+
+  test("открытие готовой задачи — markSeen и слот ленты", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
+    });
+    await settle();
+    expect(calls.markSeen).toEqual(["ok"]);
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.session).toBe("ok");
+    expect(main.dataset.readonly).toBe("false");
+    expect(view.getByRole("button", { name: /Задача ok/ }).getAttribute("aria-current")).toBe(
+      "true",
+    );
+  });
+
+  test("открытие идущей задачи не вызывает markSeen", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача run/ }));
+    });
+    await settle();
+    expect(calls.markSeen).toEqual([]);
+  });
+
+  test("новая задача без идущих — сразу создаётся и открывается", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "done")]);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    await settle();
+    expect(calls.createSession).toEqual([SHOP]);
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.session).toBe("new-1");
+  });
+
+  test("вторая задача при идущей — предупреждение; отмена не создаёт", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    const dialog = view.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Задачи правят одни файлы — запустить всё равно?");
+    expect(document.activeElement?.textContent).toBe("Отмена");
+    await act(async () => {
+      fireEvent.keyDown(dialog, { key: "Escape" });
+    });
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    expect(calls.createSession).toEqual([]);
+  });
+
+  test("вторая задача при идущей — «Запустить» создаёт", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], rows);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Запустить" }));
+    });
+    await settle();
+    expect(calls.createSession).toEqual([SHOP]);
+    expect(view.queryByRole("alertdialog")).toBeNull();
+  });
+
+  test("«Личное»: новая задача — личная сессия, не createSession", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], []);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /^Личное/ }));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    await settle();
+    expect(calls.personal).toBe(1);
+    expect(calls.createSession).toEqual([]);
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.session).toBe("p-1");
+    expect(main.dataset.workdir).toBe(PERSONAL);
+  });
+
+  test("личные задачи берутся по папке строки «Личное»", async () => {
+    const personal: ProjectRow = { ...project(PERSONAL, "Личное"), kind: "personal" };
+    const { view } = await mount([personal], [task("p", PERSONAL, "waiting")]);
+    const button = view.getByRole("button", { name: /^Личное/ });
+    expect(button.getAttribute("aria-label")).toBe("Личное: 1 ждут решения");
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(view.container.querySelector('[data-task="p"]')).not.toBeNull();
+  });
+});
+
+describe("пустые и особые состояния", () => {
+  test("нет проектов — приглашение открыть папку или начать в Личном", async () => {
+    const { view, bridgeCalls, calls } = await mount([], []);
+    expect(view.getByText("Откройте папку или начните в Личном")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Начать в Личном" }));
+    });
+    expect(view.getByRole("button", { name: /^Личное/ }).getAttribute("aria-current")).toBe("true");
+    expect(calls.personal).toBe(0);
+    expect(bridgeCalls.pick).toBe(0);
+  });
+
+  test("папка не найдена: пометка, новая задача недоступна, задачи только для чтения", async () => {
+    const { view, calls } = await mount(
+      [project(GONE, "старое", { exists: false })],
+      [task("old", GONE, "idle")],
+    );
+    const rail = view.getByRole("button", { name: /^старое/ });
+    expect(rail.getAttribute("aria-label")).toContain("папка не найдена");
+    expect(view.getByText("Папка не найдена")).toBeTruthy();
+    const add = view.getByRole("button", { name: "Новая задача" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача old/ }));
+    });
+    await settle();
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.readonly).toBe("true");
+    expect(calls.createSession).toEqual([]);
+  });
+
+  test("правая панель: папка, модель, доступ, стоимость", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "idle")]);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
+    });
+    await settle();
+    expect(calls.state).toEqual(["ok"]);
+    const panel = view.getByRole("complementary", { name: "О задаче" });
+    expect(panel.textContent).toContain(SHOP);
+    expect(panel.textContent).toContain("gpt-test");
+    expect(panel.textContent).toContain("Полный доступ");
+    expect(panel.textContent).toContain("$0.04");
+  });
+});
+
+describe("узкое окно", () => {
+  test("< 900 px список задач сворачивается в значки, подписи остаются", async () => {
+    setWidth(800);
+    const { view } = await mount([project(SHOP, "shop-api")], [task("w", SHOP, "waiting")]);
+    const root = view.container.querySelector(".workshop") as HTMLElement;
+    expect(root.dataset.compact).toBe("true");
+    const row = view.getByRole("button", { name: /Задача w/ });
+    expect(row.getAttribute("aria-label")).toBe("Задача w — нужно решение");
+    expect(row.getAttribute("title")).toBe("Задача w — нужно решение");
+    expect(view.getByRole("button", { name: "Новая задача" })).toBeTruthy();
+  });
+
+  test("≥ 900 px — полный список", async () => {
+    setWidth(1000);
+    const { view } = await mount([project(SHOP, "shop-api")], []);
+    const root = view.container.querySelector(".workshop") as HTMLElement;
+    expect(root.dataset.compact).toBe("false");
+  });
+});
+
+describe("ConfirmDialog", () => {
+  test("фокус по умолчанию на безопасной кнопке, Tab не выходит из диалога", async () => {
+    let result = "";
+    const view = render(
+      <ConfirmDialog
+        title="Проверка"
+        message="Точно?"
+        confirmLabel="Да"
+        onConfirm={() => {
+          result = "yes";
+        }}
+        onCancel={() => {
+          result = "no";
+        }}
+      />,
+    );
+    const dialog = view.getByRole("alertdialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const cancel = view.getByRole("button", { name: "Отмена" });
+    const yes = view.getByRole("button", { name: "Да" });
+    expect(document.activeElement).toBe(cancel);
+    act(() => {
+      yes.focus();
+      fireEvent.keyDown(dialog, { key: "Tab" });
+    });
+    expect(document.activeElement).toBe(cancel);
+    act(() => {
+      fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    });
+    expect(document.activeElement).toBe(yes);
+    act(() => {
+      fireEvent.keyDown(dialog, { key: "Escape" });
+    });
+    expect(result).toBe("no");
+  });
+});

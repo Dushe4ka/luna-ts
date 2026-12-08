@@ -25,6 +25,11 @@ export interface LunaBridge {
   openExternal(url: string): Promise<"opened" | "copied">;
   /** Файлы для `@`: относительные пути (через `/`) внутри `workdir`, не больше 50. */
   listFiles(workdir: string, prefix: string): Promise<string[]>;
+  /**
+   * Путь на диске для `File` из перетаскивания (`webUtils.getPathForFile`): в sandbox
+   * renderer сам его не видит. Пустая строка — файл не с диска.
+   */
+  pathForFile(file: File): string;
   platform: Platform;
 }
 
