@@ -37,12 +37,16 @@ interface AppProps {
  */
 function useDropGuard(): void {
   useEffect(() => {
+    // только файлы: текст и ссылки в поля ввода перетаскиваются как обычно
+    const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files") ?? false;
     const onDragOver = (event: DragEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || !hasFiles(event)) return;
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
     };
-    const onDrop = (event: DragEvent) => event.preventDefault();
+    const onDrop = (event: DragEvent) => {
+      if (hasFiles(event)) event.preventDefault();
+    };
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("drop", onDrop);
     return () => {

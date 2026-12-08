@@ -156,7 +156,8 @@ try {
   console.error(`smoke-packaged: FAIL: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 } finally {
-  // свой временный сервер не оставляем жить, даже если смоук упал
+  // свой временный сервер не оставляем жить, даже если смоук упал до чтения pid
+  pid ??= serverPid();
   if (pid !== null && alive(pid)) {
     try {
       process.kill(pid);

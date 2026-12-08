@@ -149,6 +149,10 @@ describe("экраны подключения", () => {
     // fireEvent возвращает false, если обработчик вызвал preventDefault
     expect(over).toBe(false);
     expect(drop).toBe(false);
+    // перетаскивание текста не трогаем: поля ввода принимают его как обычно
+    const text = { dataTransfer: { types: ["text/plain"] } };
+    expect(fireEvent.dragOver(target, text)).toBe(true);
+    expect(fireEvent.drop(target, text)).toBe(true);
     view.unmount();
     expect(fireEvent.drop(document.body, { dataTransfer: { files, types: ["Files"] } })).toBe(true);
   });

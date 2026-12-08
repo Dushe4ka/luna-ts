@@ -100,7 +100,8 @@ export const Settings = z.looseObject({
    * Откуда `personal_dir`: `config` (`[personal] dir`), `env` (`LUNA_PERSONAL_DIR` сервера)
    * или `default`. Нет поля — сервер старее.
    */
-  personal_dir_source: z.enum(["config", "env", "default"]).optional(),
+  // строка, а не enum: новый источник у будущего сервера не ломает разбор настроек
+  personal_dir_source: z.string().optional(),
 });
 export type Settings = z.output<typeof Settings>;
 
