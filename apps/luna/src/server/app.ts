@@ -144,7 +144,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     manager,
     runtimes,
     // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
-    status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck }),
+    status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck, env: opts.env }),
     trustCheck: opts.trustCheck,
     slots: opts.slots ?? null,
     providerFetch: opts.providerFetch ?? null,

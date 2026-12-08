@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, toAbsPath } from "@luna/core";
 import { userMessage } from "@luna/protocol";
+import { setProjectAccess } from "../src/config/config.ts";
 import { dbPath } from "../src/store.ts";
 import {
   cleanup,
@@ -352,4 +353,43 @@ test("?all=1 и снимок несут access сессии", async () => {
   expect((await row(id))?.access).toBe("edits");
   const [snap] = await readStream(s, 1);
   expect(snap?.sessions?.find((r) => r.id === id)?.access).toBe("edits");
+});
+
+test("строки несут действующий уровень: full папки из [access.projects], пока его не снимут", async () => {
+  setProjectAccess(wd, "full", env);
+  start();
+  const id = newSession();
+  expect((await row(id))?.access).toBe("full");
+  const [snap] = await readStream(s, 1);
+  expect(snap?.sessions?.find((r) => r.id === id)?.access).toBe("full");
+  // снять full папки: кэш уровня сбрасывается на settings_changed
+  setProjectAccess(wd, null, env);
+  expect((await s.fetch("/settings", { method: "PATCH", json: { offline: false } })).status).toBe(
+    200,
+  );
+  expect((await row(id))?.access).toBe("ask");
+});
+
+test("строки без уровня сессии — уровень пользовательского конфига", async () => {
+  start();
+  expect(
+    (await s.fetch("/settings", { method: "PATCH", json: { access: "auto" } })).status,
+  ).toBe(200);
+  const id = newSession();
+  expect((await row(id))?.access).toBe("auto");
+});
+
+test("/access --project снимает full папки и в строках других сессий", async () => {
+  setProjectAccess(wd, "full", env);
+  start();
+  const a = newSession(wd, "первая");
+  const b = newSession(wd, "вторая");
+  expect((await row(b))?.access).toBe("full");
+  const resp = await s.fetch(`/sessions/${a}/command`, {
+    method: "POST",
+    json: { workdir: wd, line: "/access edits --project" },
+  });
+  expect(resp.status).toBe(200);
+  expect((await row(a))?.access).toBe("edits");
+  expect((await row(b))?.access).toBe("ask");
 });

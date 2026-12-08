@@ -171,7 +171,8 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         ...(all && status === "error"
           ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
           : {}),
-        ...(all && fields?.access ? { access: fields.access } : {}),
+        // действующий уровень: сессии, иначе папки из конфига
+        ...(all ? { access: fields?.access ?? state.status.accessOf(info.workdir) } : {}),
         ...(norm(info.workdir) === personal ? materialsFields(materialsBy.get(info.id)) : {}),
       };
     });

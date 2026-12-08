@@ -209,6 +209,7 @@ export function commandRoutes(app: Hono, state: ServerState): void {
       const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
       const done = await dispatch(env, line);
       runtime.save();
+      state.status.forgetAccess();
       return c.json(toJson(done));
     }
     if (kind === "read") {
@@ -226,6 +227,8 @@ export function commandRoutes(app: Hono, state: ServerState): void {
       runtime.save();
       return done;
     });
+    // `/access --project|--always` пишет пользовательский конфиг: уровни папок в строках
+    if (name === "/access") state.status.forgetAccess();
     return c.json(toJson(result));
   });
 

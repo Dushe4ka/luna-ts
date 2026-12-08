@@ -12,8 +12,10 @@ import {
   type SessionInfo,
 } from "@luna/core";
 import type { SessionStatusRow, StreamEvent, TaskStatus } from "@luna/protocol";
+import type { AccessLevel } from "@luna/core";
 import type { Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import { loadConfig } from "../config/config.ts";
 import type { StatusFields } from "../session-state.ts";
 import type { ServerState } from "./app.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
@@ -34,7 +36,11 @@ export interface StatusHubDeps {
   manager: AgentManager;
   runtimes: RuntimeRegistry;
   trustCheck: TrustCheck | null;
+  /** Окружение сервера (пользовательский конфиг): уровень доступа папки для строк. */
+  env?: Env;
 }
+
+type Env = Record<string, string | undefined>;
 
 /** Строки статусов сессий и подписчики потока `/stream`. */
 export class StatusHub {
@@ -50,6 +56,12 @@ export class StatusHub {
   private readonly spoken = new Set<string>();
   /** Сервер останавливается: запуски, которые сейчас кончатся, прерваны остановкой. */
   private stopping = false;
+  /**
+   * Уровень доступа папки из конфига (пользовательский `[agent] access`, `[access.projects]`,
+   * `.luna.toml`) для строк без уровня сессии; сбрасывается на `settings_changed`,
+   * `projects_changed` и смену `/access`.
+   */
+  private readonly folderAccess = new Map<string, AccessLevel>();
 
   constructor(deps: StatusHubDeps) {
     this.deps = deps;
@@ -108,8 +120,27 @@ export class StatusHub {
     if (status === "error") {
       row.error = fields?.error || this.deps.manager.get(info.id)?.error || "";
     }
-    if (fields?.access) row.access = fields.access;
+    row.access = fields?.access ?? this.accessOf(info.workdir);
     return row;
+  }
+
+  /** Уровень доступа папки из конфига (кэш); неверный конфиг — `ask` (fail closed). */
+  accessOf(workdir: string): AccessLevel {
+    const known = this.folderAccess.get(workdir);
+    if (known !== undefined) return known;
+    let level: AccessLevel = "ask";
+    try {
+      level = loadConfig({ env: this.deps.env ?? process.env, cwd: workdir }).access;
+    } catch {
+      level = "ask";
+    }
+    this.folderAccess.set(workdir, level);
+    return level;
+  }
+
+  /** Забыть уровни папок: конфиг доступа изменился. */
+  forgetAccess(): void {
+    this.folderAccess.clear();
   }
 
   /** Есть ли в сессии сообщение пользователя (как фильтр `conversations`). */
@@ -184,6 +215,9 @@ export class StatusHub {
 
   /** Разослать событие всем потокам `/stream`. */
   publish(event: StreamEvent): void {
+    if (event.event === "settings_changed" || event.event === "projects_changed") {
+      this.forgetAccess();
+    }
     for (const fn of [...this.subscribers]) {
       try {
         fn(event);
