@@ -181,7 +181,7 @@ test("6. «Проверить подключение» — модель вызы
   await expect(settings.getByText(/Окно контекста: 32\s768 токенов/)).toBeVisible();
 });
 
-test("5. «Без интернета» — в строке статуса «● Офлайн»", async () => {
+test("5. «Без интернета» — под полем ввода «Офлайн»", async () => {
   const settings = page.getByRole("region", { name: "Настройки" });
   await settings.getByRole("button", { name: "Без интернета" }).click();
   const toggle = settings.getByRole("switch", { name: "Работать без интернета" });
@@ -191,7 +191,7 @@ test("5. «Без интернета» — в строке статуса «● 
   await settings.getByRole("button", { name: "Назад" }).click();
   await expect(settings).toBeHidden();
   // открыта задача «Личного» из сценария 4
-  await expect(page.locator(".status-line__offline")).toHaveText("● Офлайн");
+  await expect(page.locator(".status-line__offline")).toHaveText("Офлайн");
 });
 
 test("8. сервер упал — баннер поверх «Мастерской», после перезапуска всё работает", async () => {

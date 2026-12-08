@@ -2,9 +2,10 @@
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
 import type { LunaClient } from "@luna/client";
 import type { Scheduler } from "@luna/react";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { InfoPanel } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
@@ -66,6 +67,29 @@ export function Workshop({
     value: "all",
   });
   const [confirming, setConfirming] = useState(false);
+  // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoId = useId();
+  const infoToggle = useRef<HTMLButtonElement>(null);
+  const showInfo = !compact || infoOpen;
+  useEffect(() => {
+    if (!compact) setInfoOpen(false);
+  }, [compact]);
+  const closeInfo = useCallback(() => {
+    setInfoOpen(false);
+    infoToggle.current?.focus();
+  }, []);
+  // Esc закрывает выехавшую панель (диалоги и настройки ловят свой Esc раньше)
+  useEffect(() => {
+    if (!infoOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
+      closeInfo();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [infoOpen, closeInfo]);
   const { addProject, addProjects, newTask, select, openPersonal } = projects;
   // стартовая цель применяется при появлении: выбор проекта или готовая задача «Личного»
   useEffect(() => {
@@ -164,7 +188,7 @@ export function Workshop({
         <p className="empty__hint">Папку можно перетащить прямо в окно.</p>
         <div className="empty__actions">
           <button type="button" className="btn btn--primary" onClick={() => void pick()}>
-            Выбрать папку
+            Открыть папку
           </button>
           <button type="button" className="btn" onClick={() => projects.select(PERSONAL_KEY)}>
             Начать в Личном
@@ -218,6 +242,20 @@ export function Workshop({
         />
         {item === null ? (
           <aside className="tasks" aria-label="Задачи проекта">
+            <div className="tasks__intro">
+              <p className="tasks__intro-title">Здесь будут задачи проекта</p>
+              <p className="tasks__intro-hint">
+                Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn--primary tasks__new"
+              onClick={() => void pick()}
+            >
+              <Icon name="plus" size={16} />
+              <span>Открыть папку</span>
+            </button>
             {notice !== null && (
               <p className="tasks__notice" role="status">
                 {notice}
@@ -239,7 +277,6 @@ export function Workshop({
             onOpen={projects.openTask}
             onNew={onNew}
             missing={!item.exists}
-            compact={compact}
             error={projects.actionError}
             notice={notice}
           />
@@ -250,15 +287,42 @@ export function Workshop({
           data-workdir={opened?.workdir}
           data-readonly={opened === null ? undefined : readOnly}
         >
+          {compact && opened !== null && (
+            <div className="workshop-main__bar">
+              <button
+                ref={infoToggle}
+                type="button"
+                className="btn btn--ghost btn--small info-toggle"
+                aria-expanded={infoOpen}
+                aria-controls={infoOpen ? infoId : undefined}
+                onClick={() => (infoOpen ? closeInfo() : setInfoOpen(true))}
+              >
+                <Icon name="info" size={16} />О задаче
+              </button>
+            </div>
+          )}
           {center}
         </main>
-        <InfoPanel
-          client={client}
-          task={opened}
-          status={openedRow?.status ?? null}
-          readOnly={readOnly}
-          onReveal={(path) => void bridge.openPath(path)}
-        />
+        {compact && infoOpen && (
+          <button
+            type="button"
+            className="info-scrim"
+            aria-label="Закрыть панель «О задаче»"
+            tabIndex={-1}
+            onClick={closeInfo}
+          />
+        )}
+        {showInfo && (
+          <InfoPanel
+            id={infoId}
+            client={client}
+            task={opened}
+            status={openedRow?.status ?? null}
+            readOnly={readOnly}
+            onReveal={(path) => void bridge.openPath(path)}
+            {...(compact ? { onClose: closeInfo } : {})}
+          />
+        )}
         {confirming && (
           <ConfirmDialog
             title="Задачи правят одни файлы — запустить всё равно?"

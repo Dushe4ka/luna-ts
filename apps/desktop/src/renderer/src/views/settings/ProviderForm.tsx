@@ -57,9 +57,25 @@ interface ProviderFormProps {
   client: LunaClient | null;
   settings: Settings | null;
   patch: (patch: SettingsPatch) => Promise<Settings>;
+  /** Подпись главной кнопки (мастер: «Сохранить и продолжить»). */
+  saveLabel?: string;
+  /** Сохранение (и ключ, если вводили) прошло. */
+  onSaved?: () => void;
 }
 
-export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
+/** Подсказка в поле ключа: облаку нужен ключ, своему серверу и ollama — не всегда. */
+export function keyPlaceholder(hasKey: boolean, optional: boolean): string {
+  if (hasKey) return "Новый ключ — чтобы заменить";
+  return optional ? "Ключ, если сервер его требует" : "API-ключ";
+}
+
+export function ProviderForm({
+  client,
+  settings,
+  patch,
+  saveLabel = "Сохранить",
+  onSaved,
+}: ProviderFormProps) {
   const ids = useId();
   const providers = settings?.providers ?? [];
   const [selected, setSelected] = useState<string | null>(null);
@@ -152,6 +168,7 @@ export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
       settingsChanged();
     }
     setOutcome({ kind: "ok", text: "Сохранено" });
+    onSaved?.();
   };
 
   const runCheck = async () => {
@@ -248,15 +265,19 @@ export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
             <label htmlFor={`${ids}-name`}>Название</label>
             <input
               id={`${ids}-name`}
-              className="st-input"
+              className={isNew ? "st-input" : "st-input st-input--readonly"}
               value={form.name}
-              disabled={!isNew}
-              placeholder="work"
+              readOnly={!isNew}
+              placeholder="например, work"
               autoComplete="off"
               spellCheck={false}
               onChange={(event) => set({ name: event.currentTarget.value })}
             />
-            {isNew && <p className="st-hint">Латинские строчные буквы, цифры, «-» и «_».</p>}
+            <p className="st-hint">
+              {isNew
+                ? "Латинские строчные буквы, цифры, «-» и «_»."
+                : "Название сервера не меняется."}
+            </p>
           </div>
           <div className="st-field">
             <label htmlFor={`${ids}-url`}>Адрес</label>
@@ -280,7 +301,7 @@ export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
           className="st-input st-input--mono"
           type="password"
           value={form.key}
-          placeholder={hasKey ? "Новый ключ — чтобы заменить" : "Ключ, если сервер его требует"}
+          placeholder={keyPlaceholder(hasKey, isCustom || entry?.name === "ollama")}
           autoComplete="off"
           spellCheck={false}
           disabled={offline}
@@ -326,7 +347,7 @@ export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
           disabled={offline || busy || choice === null}
           onClick={() => void save()}
         >
-          Сохранить
+          {saveLabel}
         </button>
         <button
           type="button"
@@ -337,20 +358,26 @@ export function ProviderForm({ client, settings, patch }: ProviderFormProps) {
         >
           {checking ? "Проверяю…" : "Проверить подключение"}
         </button>
-        {entry?.kind === "custom" && (
+      </div>
+      <OutcomeLine outcome={outcome} />
+      <CheckResult check={check} error={checkError} />
+      {entry?.kind === "custom" && (
+        <div className="st-danger">
+          <p className="st-hint">
+            {isCurrent
+              ? "Чтобы удалить этот сервер, сначала выберите другой провайдер."
+              : "Адрес и ключ сервера будут удалены."}
+          </p>
           <button
             type="button"
-            className="btn btn--danger"
+            className="btn btn--danger btn--small"
             disabled={offline || busy || isCurrent}
-            title={isCurrent ? "Сначала выберите другой провайдер" : undefined}
             onClick={() => setRemoving(true)}
           >
             Удалить сервер
           </button>
-        )}
-      </div>
-      <OutcomeLine outcome={outcome} />
-      <CheckResult check={check} error={checkError} />
+        </div>
+      )}
       {removing && entry !== undefined && (
         <ConfirmDialog
           title={`Удалить сервер «${entry.name}»?`}

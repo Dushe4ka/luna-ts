@@ -11,9 +11,10 @@
 
   position: relative;
   display: grid;
-  place-items: center;
+  /* карточка прижата к верху: на шагах разной высоты «Назад» и заголовок не прыгают */
+  place-items: start center;
   min-height: 100vh;
-  padding: calc(var(--titlebar-h) + var(--space-6)) var(--space-6) var(--space-6);
+  padding: calc(var(--titlebar-h) + max(var(--space-6), 10vh)) var(--space-6) var(--space-6);
   user-select: text;
 }
 
@@ -43,15 +44,6 @@
   margin: 0 0 var(--space-2);
   color: var(--text-2);
   font-size: var(--fs-12);
-}
-
-.wizard .st-title:focus {
-  outline: none;
-}
-
-.wizard .st-title:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
 }
 
 .wizard__nav {

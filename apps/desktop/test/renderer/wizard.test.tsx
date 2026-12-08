@@ -102,6 +102,17 @@ function fakeClient(opts: FakeOptions = {}) {
         ...(body.provider !== undefined ? { provider: body.provider } : {}),
         ...(body.offline !== undefined ? { offline: body.offline } : {}),
       };
+      // новый свой сервер появляется в списке провайдеров
+      const custom = body.custom;
+      if (custom !== undefined && !settings.providers.some((p) => p.name === custom.name)) {
+        settings = {
+          ...settings,
+          providers: [
+            ...settings.providers,
+            { name: custom.name, kind: "custom", has_key: false } as Settings["providers"][number],
+          ],
+        };
+      }
       return settings;
     },
     setKey: async (provider: string, key: string, workdir?: string) => {
@@ -188,10 +199,12 @@ function type(input: HTMLElement, value: string) {
 }
 const heading = (view: ReturnType<typeof render>) => view.getByRole("heading", { level: 1 });
 
+const SAVE = "Сохранить и продолжить";
+
 /** Первый шаг пройден: ключ введён и сохранён. */
 async function saveKey(view: ReturnType<typeof render>) {
   type(view.getByLabelText("Ключ API"), "sk-test-123");
-  await click(view.getByRole("button", { name: "Сохранить" }));
+  await click(view.getByRole("button", { name: SAVE }));
 }
 
 describe("мастер первого запуска", () => {
@@ -203,13 +216,13 @@ describe("мастер первого запуска", () => {
       <Wizard client={client} bridge={bridge} onDone={(target) => done.push(target)} />,
     );
     expect(heading(view).textContent).toBe("Модель");
-    // без сохранённой модели дальше нельзя
-    expect(view.getByRole("button", { name: "Далее" }).hasAttribute("disabled")).toBe(true);
+    // одна кнопка: «Сохранить» и «Далее» слиты
+    expect(view.queryByRole("button", { name: "Далее" })).toBeNull();
+    expect(view.getByLabelText("Ключ API").getAttribute("placeholder")).toBe("API-ключ");
     await saveKey(view);
     expect(calls.patch[0]).toMatchObject({ provider: "openai" });
     // ключ сохраняется без папки — общий реестр пользователя
     expect(calls.setKey).toEqual([["openai", "sk-test-123", undefined]]);
-    await click(view.getByRole("button", { name: "Далее" }));
 
     expect(heading(view).textContent).toBe("Работать без интернета?");
     await click(view.getByRole("button", { name: /^Нет/ }));
@@ -227,7 +240,7 @@ describe("мастер первого запуска", () => {
     const view = await mount(
       <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
     );
-    await click(view.getByRole("button", { name: "Далее" }));
+    await click(view.getByRole("button", { name: SAVE }));
     await click(view.getByRole("button", { name: /^Да/ }));
     expect(calls.patch.at(-1)).toEqual({ offline: true });
     expect(heading(view).textContent).toBe("С чего начнём?");
@@ -243,7 +256,7 @@ describe("мастер первого запуска", () => {
         onDone={(target) => done.push(target)}
       />,
     );
-    await click(view.getByRole("button", { name: "Далее" }));
+    await click(view.getByRole("button", { name: SAVE }));
     await click(view.getByRole("button", { name: /^Нет/ }));
     await click(view.getByRole("button", { name: "Начать в Личном" }));
     expect(calls.personal).toBe(1);
@@ -261,7 +274,7 @@ describe("мастер первого запуска", () => {
     const view = await mount(
       <Wizard client={client} bridge={picked.bridge} onDone={(target) => done.push(target)} />,
     );
-    await click(view.getByRole("button", { name: "Далее" }));
+    await click(view.getByRole("button", { name: SAVE }));
     await click(view.getByRole("button", { name: /^Нет/ }));
     await click(view.getByRole("button", { name: "Открыть папку" }));
     expect(done).toEqual([]);
@@ -272,7 +285,7 @@ describe("мастер первого запуска", () => {
     const view2 = await mount(
       <Wizard client={client} bridge={bad.bridge} onDone={(target) => done.push(target)} />,
     );
-    await click(view2.getAllByRole("button", { name: "Далее" }).at(-1) as HTMLElement);
+    await click(view2.getAllByRole("button", { name: SAVE }).at(-1) as HTMLElement);
     await click(view2.getAllByRole("button", { name: /^Нет/ }).at(-1) as HTMLElement);
     await click(view2.getAllByRole("button", { name: "Открыть папку" }).at(-1) as HTMLElement);
     expect(done).toEqual([]);
@@ -286,7 +299,7 @@ describe("мастер первого запуска", () => {
     );
     expect(view.queryByRole("button", { name: "Назад" })).toBeNull();
     expect(document.activeElement).toBe(heading(view));
-    await click(view.getByRole("button", { name: "Далее" }));
+    await click(view.getByRole("button", { name: SAVE }));
     expect(heading(view).textContent).toBe("Работать без интернета?");
     expect(document.activeElement).toBe(heading(view));
     await click(view.getByRole("button", { name: /^Нет/ }));
@@ -320,7 +333,18 @@ describe("мастер первого запуска", () => {
     expect(calls.check).toBe(1);
   });
 
-  test("свой сервер без ключа после сохранения открывает «Далее»", async () => {
+  test("облако без ключа: «Сохранить и продолжить» остаётся на шаге и просит ключ", async () => {
+    const { client, calls } = fakeClient();
+    const view = await mount(
+      <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
+    );
+    await click(view.getByRole("button", { name: SAVE }));
+    expect(calls.patch).toHaveLength(1);
+    expect(heading(view).textContent).toBe("Модель");
+    expect(view.getByText(/сохраните ключ API/)).toBeTruthy();
+  });
+
+  test("свой сервер без ключа: «Сохранить и продолжить» ведёт на следующий шаг", async () => {
     const { client, calls } = fakeClient();
     const view = await mount(
       <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
@@ -329,9 +353,13 @@ describe("мастер первого запуска", () => {
     await settle();
     type(view.getByLabelText("Название"), "work");
     type(view.getByLabelText("Адрес"), "http://10.0.0.5:8000/v1");
-    await click(view.getByRole("button", { name: "Сохранить" }));
+    expect(view.getByLabelText("Ключ API").getAttribute("placeholder")).toBe(
+      "Ключ, если сервер его требует",
+    );
+    await click(view.getByRole("button", { name: SAVE }));
     expect(calls.patch[0]).toMatchObject({ provider: "work", custom: { name: "work" } });
     expect(calls.setKey).toEqual([]);
+    expect(heading(view).textContent).toBe("Работать без интернета?");
   });
 });
 

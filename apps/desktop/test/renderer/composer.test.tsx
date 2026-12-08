@@ -302,19 +302,18 @@ describe("поле ввода: автодополнение", () => {
 });
 
 describe("доступ и модель", () => {
-  test("бейджи уровня и модели над полем, строка статуса: модель, сервер, расход", async () => {
+  test("бейджи уровня и модели над полем; модель и расход под полем не повторяются", async () => {
     const m = await mount();
     expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Спрашивать");
     expect(m.ui.getByTitle("Модель задачи").textContent).toBe("qwen3-32b");
-    const status = m.ui.container.querySelector(".status-line");
-    expect(status?.textContent).toContain("qwen3-32b · lmstudio");
-    expect(status?.textContent).toContain("12k in · 3k out · $0.04");
-    expect(status?.textContent).not.toContain("Офлайн");
+    // модель и расход — в бейдже и в панели «О задаче»; строка под полем только для «Офлайн»
+    expect(m.ui.container.querySelector(".status-line")).toBeNull();
+    expect(m.ui.container.textContent).not.toContain("12k in");
   });
 
-  test("офлайн — «● Офлайн» в строке статуса", async () => {
+  test("офлайн — «Офлайн» под полем ввода", async () => {
     const m = await mount({ state: { offline: true } });
-    expect(m.ui.container.querySelector(".status-line")?.textContent).toContain("● Офлайн");
+    expect(m.ui.container.querySelector(".status-line")?.textContent).toBe("Офлайн");
   });
 
   test("меню: четыре уровня; «Правки без спроса» шлёт /access edits и перечитывает состояние", async () => {

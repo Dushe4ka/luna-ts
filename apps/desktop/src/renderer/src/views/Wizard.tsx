@@ -26,6 +26,9 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const [step, setStep] = useState(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
   const [busy, setBusy] = useState(false);
+  // «Сохранить и продолжить» нажато: шаг сменится, как только модель окажется настроенной
+  // (ключ сохраняется отдельно, и настройки перечитываются уже после ответа на сохранение)
+  const [advance, setAdvance] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
 
   // смена шага уводит фокус на заголовок: читалка экрана называет новый шаг
@@ -85,6 +88,13 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const configured = settings !== null && !needsWizard(settings);
   const offlineNow = settings?.offline === true;
 
+  useEffect(() => {
+    if (!advance || !configured || step !== 0) return;
+    setAdvance(false);
+    setOutcome(null);
+    setStep(1);
+  }, [advance, configured, step]);
+
   return (
     <main className="wizard" data-platform={bridge.platform} aria-busy={busy}>
       <div className="wizard-drag" aria-hidden="true" />
@@ -105,28 +115,24 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
               </p>
             </header>
             <div className="st-fields">
-              <ProviderForm client={client} settings={settings} patch={patch} />
+              <ProviderForm
+                client={client}
+                settings={settings}
+                patch={patch}
+                saveLabel="Сохранить и продолжить"
+                onSaved={() => setAdvance(true)}
+              />
+              {advance && !configured && (
+                <p className="st-hint" role="status">
+                  Чтобы продолжить, сохраните ключ API — без него облачная модель не ответит.
+                </p>
+              )}
             </div>
             {error !== null && (
               <p className="st-outcome st-outcome--error" role="alert">
                 {error}
               </p>
             )}
-            <div className="wizard__nav">
-              <button
-                type="button"
-                className="btn btn--primary"
-                disabled={!configured}
-                onClick={() => go(1)}
-              >
-                Далее
-              </button>
-              {!configured && (
-                <p className="st-hint">
-                  Сохраните провайдера (и ключ, если он нужен), чтобы продолжить.
-                </p>
-              )}
-            </div>
           </>
         )}
 

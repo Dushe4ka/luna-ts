@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 // Поле ввода задачи: Enter — отправить, Shift+Enter — перенос; «/» — команды, «@» — файлы;
-// над полем — бейджи доступа и модели, под ним — строка статуса. Во время хода — «Стоп».
+// над полем — бейджи доступа и модели, под ним — «Офлайн», если он включён. Во время хода —
+// «Стоп».
 import type { CommandResultWire, LunaClient } from "@luna/client";
 import { readable } from "@luna/react";
 import {
@@ -28,6 +29,7 @@ import {
   useCommands,
   useTaskState,
 } from "../state/commands.ts";
+import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
 import type { SessionApi } from "../state/session.ts";
@@ -44,6 +46,10 @@ export const FILES_DEBOUNCE_MS = 150;
 export const RAISE_LATER = "Повысить доступ можно после ответа.";
 export const WAIT_ANSWER = "Дождитесь окончания ответа.";
 export const WINDOW_ONLY = "Эта команда работает только в терминале.";
+/** Подсказка в пустом поле; в узком окне — короче, чтобы не переносилась. */
+export const PLACEHOLDER = "Напишите задачу… / — команды, @ — файл";
+export const PLACEHOLDER_SHORT = "Напишите задачу…";
+
 /** Лента ещё загружается: текст остаётся в поле, отправить можно следующим Enter. */
 export const NOT_READY = "Лента ещё загружается — отправьте чуть позже.";
 
@@ -110,6 +116,7 @@ export function Composer({
     `${status}:${view.busy}`,
   );
   const commands = useCommands(client, workdir);
+  const compact = useMediaQuery(NARROW_QUERY);
 
   const [text, setText] = useState("");
   const [caret, setCaret] = useState(0);
@@ -446,7 +453,7 @@ export function Composer({
           className="composer__input"
           rows={1}
           value={text}
-          placeholder="Напишите задачу… / — команды, @ — файл"
+          placeholder={compact ? PLACEHOLDER_SHORT : PLACEHOLDER}
           aria-label="Сообщение для Luna"
           role="combobox"
           aria-autocomplete="list"

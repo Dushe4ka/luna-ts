@@ -1,5 +1,6 @@
 /** @jsxImportSource react */
-// Строка статуса под полем ввода: модель и сервер модели, «● Офлайн», токены и стоимость.
+// Строка под полем ввода: только «Офлайн». Модель — в бейдже над полем, расход — в панели
+// «О задаче»: здесь их не дублируем.
 import type { TaskState } from "../state/commands.ts";
 
 interface StatusLineProps {
@@ -8,14 +9,12 @@ interface StatusLineProps {
 }
 
 export function StatusLine({ state }: StatusLineProps) {
-  if (state === null) return <div className="status-line" aria-hidden="true" />;
-  const where = [state.model, state.provider].filter(Boolean).join(" · ");
+  if (state === null || !state.offline) return null;
   return (
     <div className="status-line">
-      <span className="status-line__model">{where || "модель не выбрана"}</span>
-      <span className="status-line__right">
-        {state.offline && <span className="status-line__offline">● Офлайн</span>}
-        {state.usage !== "" && <span className="status-line__usage">{state.usage}</span>}
+      <span className="status-line__offline" title="Luna не ходит в интернет">
+        <span className="status-line__dot" aria-hidden="true" />
+        Офлайн
       </span>
     </div>
   );

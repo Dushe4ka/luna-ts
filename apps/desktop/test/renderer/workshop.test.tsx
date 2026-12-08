@@ -291,7 +291,11 @@ describe("полоса проектов", () => {
       "/home/u/new",
     );
     await act(async () => {
-      fireEvent.click(view.getByRole("button", { name: "Открыть папку" }));
+      fireEvent.click(
+        within(view.getByRole("navigation", { name: "Проекты" })).getByRole("button", {
+          name: "Открыть папку",
+        }),
+      );
     });
     await settle();
     expect(bridgeCalls.pick).toBe(1);
@@ -302,7 +306,11 @@ describe("полоса проектов", () => {
   test("отмена выбора папки ничего не добавляет", async () => {
     const { view, calls } = await mount([], []);
     await act(async () => {
-      fireEvent.click(view.getByRole("button", { name: "Открыть папку" }));
+      fireEvent.click(
+        within(view.getByRole("navigation", { name: "Проекты" })).getByRole("button", {
+          name: "Открыть папку",
+        }),
+      );
     });
     await settle();
     expect(calls.addProject).toEqual([]);
@@ -546,6 +554,12 @@ describe("пустые и особые состояния", () => {
   test("нет проектов — приглашение открыть папку или начать в Личном", async () => {
     const { view, bridgeCalls, calls } = await mount([], []);
     expect(view.getByText("Откройте папку или начните в Личном")).toBeTruthy();
+    // пустая колонка задач объясняет себя и даёт главное действие
+    const column = view.getByRole("complementary", { name: "Задачи проекта" });
+    expect(within(column).getByText("Здесь будут задачи проекта")).toBeTruthy();
+    expect(within(column).getByRole("button", { name: "Открыть папку" })).toBeTruthy();
+    // один глагол везде: «Открыть папку»
+    expect(view.queryByRole("button", { name: "Выбрать папку" })).toBeNull();
     await act(async () => {
       fireEvent.click(view.getByRole("button", { name: "Начать в Личном" }));
     });
@@ -581,7 +595,9 @@ describe("пустые и особые состояния", () => {
     await settle();
     expect(calls.state).toEqual(["ok"]);
     const panel = view.getByRole("complementary", { name: "О задаче" });
-    expect(panel.textContent).toContain(SHOP);
+    // длинный путь — с многоточием в середине, полный — в подсказке
+    const path = within(panel).getByTitle(SHOP);
+    expect(path.textContent).toBe("~/shop-api");
     expect(panel.textContent).toContain("gpt-test");
     expect(panel.textContent).toContain("Полный доступ");
     expect(panel.textContent).toContain("$0.04");
@@ -589,22 +605,56 @@ describe("пустые и особые состояния", () => {
 });
 
 describe("узкое окно", () => {
-  test("< 900 px список задач сворачивается в значки, подписи остаются", async () => {
+  test("< 900 px названия задач остаются, панель «О задаче» — за кнопкой", async () => {
     setWidth(800);
     const { view } = await mount([project(SHOP, "shop-api")], [task("w", SHOP, "waiting")]);
     const root = view.container.querySelector(".workshop") as HTMLElement;
     expect(root.dataset.compact).toBe("true");
     const row = view.getByRole("button", { name: /Задача w/ });
-    expect(row.getAttribute("aria-label")).toBe("Задача w — нужно решение");
-    expect(row.getAttribute("title")).toBe("Задача w — нужно решение");
+    expect(row.textContent).toContain("Задача w");
+    expect(row.textContent).toContain("нужно решение");
     expect(view.getByRole("button", { name: "Новая задача" })).toBeTruthy();
+    // без открытой задачи кнопки нет, панели тоже
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+    expect(view.queryByRole("button", { name: "О задаче" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    await settle();
+    const toggle = view.getByRole("button", { name: "О задаче" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await settle();
+    const panel = view.getByRole("complementary", { name: "О задаче" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.getAttribute("aria-controls")).toBe(panel.id);
+    // Esc закрывает панель и возвращает фокус на кнопку
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    // «Закрыть» в самой панели
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    await settle();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Закрыть" }));
+    });
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
   });
 
-  test("≥ 900 px — полный список", async () => {
+  test("≥ 900 px — панель «О задаче» на месте, без кнопки", async () => {
     setWidth(1000);
     const { view } = await mount([project(SHOP, "shop-api")], []);
     const root = view.container.querySelector(".workshop") as HTMLElement;
     expect(root.dataset.compact).toBe("false");
+    expect(view.getByRole("complementary", { name: "О задаче" })).toBeTruthy();
+    expect(view.queryByRole("button", { name: "О задаче" })).toBeNull();
   });
 });
 

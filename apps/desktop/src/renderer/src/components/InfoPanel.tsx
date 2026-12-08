@@ -3,10 +3,15 @@
 import type { LunaClient } from "@luna/client";
 import { useEffect, useState } from "react";
 import { accessLabel } from "../lib/access.ts";
+import { shortPath } from "../lib/paths.ts";
 import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
+import { Icon } from "./Icon.tsx";
 
 interface InfoPanelProps {
+  id?: string;
+  /** Узкое окно: панель выехала поверх ленты — кнопка «Закрыть». */
+  onClose?: () => void;
   /** `null` — связь потеряна: остаются последние сведения. */
   client: LunaClient | null;
   task: OpenTask | null;
@@ -26,7 +31,15 @@ type Loaded = { kind: "loading" } | { kind: "ok"; info: Info } | { kind: "failed
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
-export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPanelProps) {
+export function InfoPanel({
+  id: panelId,
+  onClose,
+  client,
+  task,
+  status,
+  readOnly,
+  onReveal,
+}: InfoPanelProps) {
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const id = task?.id ?? null;
   const workdir = task?.workdir ?? null;
@@ -62,8 +75,25 @@ export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPane
   }, [client, id, workdir, status, readOnly, version]);
 
   return (
-    <aside className="info" aria-label="О задаче">
-      <h2 className="info__title">О задаче</h2>
+    <aside
+      id={panelId}
+      className={onClose === undefined ? "info" : "info info--drawer"}
+      aria-label="О задаче"
+    >
+      <div className="info__head">
+        <h2 className="info__title">О задаче</h2>
+        {onClose !== undefined && (
+          <button
+            type="button"
+            className="info__close"
+            aria-label="Закрыть"
+            title="Закрыть"
+            onClick={onClose}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        )}
+      </div>
       {task === null ? (
         <p className="info__empty">Откройте задачу, чтобы увидеть её папку, модель и расход.</p>
       ) : (
@@ -71,7 +101,9 @@ export function InfoPanel({ client, task, status, readOnly, onReveal }: InfoPane
           <div>
             <dt>Папка</dt>
             <dd>
-              <span className="info__path">{task.workdir}</span>
+              <span className="info__path" title={task.workdir}>
+                {shortPath(task.workdir)}
+              </span>
               {!readOnly && (
                 <button type="button" className="link" onClick={() => onReveal(task.workdir)}>
                   Показать в папке

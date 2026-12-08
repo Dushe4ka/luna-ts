@@ -121,10 +121,14 @@
   -webkit-app-region: drag;
 }
 
-/* Узкое окно: задачи — столбец значков, панель уже; при 720 px ничего не обрезается. */
+/*
+ * Узкое окно: задачи уже, но с названиями; панель «О задаче» убрана из сетки и выезжает
+ * поверх ленты по кнопке. При 720 px ничего не обрезается.
+ */
 .workshop[data-compact="true"] {
-  --tasks-w: 64px;
-  --info-w: 232px;
+  --tasks-w: 216px;
+
+  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr);
 }
 
 /* ---------- Полоса проектов ---------- */
@@ -233,11 +237,6 @@
   background: var(--bg-2);
 }
 
-.workshop[data-compact="true"] .tasks {
-  align-items: center;
-  padding-inline: var(--space-2);
-}
-
 .tasks__head {
   display: grid;
   gap: 2px;
@@ -262,19 +261,10 @@
   font-size: var(--fs-12);
 }
 
-.tasks__missing--compact {
-  text-align: center;
-}
-
 .tasks__new {
   flex: none;
   width: 100%;
   -webkit-app-region: no-drag;
-}
-
-.workshop[data-compact="true"] .tasks__new {
-  width: 44px;
-  padding: 0;
 }
 
 .chips {
@@ -318,11 +308,6 @@
   font-size: var(--fs-13);
 }
 
-.workshop[data-compact="true"] .tasks__error {
-  padding: var(--space-2);
-  color: var(--danger);
-}
-
 .tasks__empty {
   margin: 0;
   padding: var(--space-2) var(--space-1);
@@ -363,15 +348,6 @@
 
 .task[aria-current="true"] {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-}
-
-.workshop[data-compact="true"] .task {
-  position: relative;
-  justify-content: center;
-  align-items: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
 }
 
 .task__body {
@@ -417,8 +393,9 @@
   color: var(--ai);
 }
 
+/* В очереди — тот же оттенок, что у «идёт», но тише: ждёт модель. */
 .task__status--queued {
-  background: var(--surface);
+  background: color-mix(in srgb, var(--ai) 10%, transparent);
   color: var(--text-2);
 }
 
@@ -460,12 +437,6 @@
   background: var(--full-access);
 }
 
-.full-dot--corner {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-}
-
 /* ---------- Точка статуса ---------- */
 
 .status-dot {
@@ -503,15 +474,9 @@
   background: color-mix(in srgb, var(--text-3) 60%, transparent);
 }
 
-/* Точка в строке задачи; в узком окне — крупнее, по центру значка. */
+/* Точка в строке задачи — на линии названия. */
 .task > .status-dot {
   margin-top: 7px;
-}
-
-.workshop[data-compact="true"] .task > .status-dot {
-  width: 10px;
-  height: 10px;
-  margin: 0;
 }
 
 @keyframes status-pulse {
@@ -530,6 +495,26 @@
   min-width: 0;
   min-height: 0;
   padding-top: var(--titlebar-h);
+}
+
+/* Узкое окно: строка над лентой с кнопкой «О задаче». */
+.workshop[data-compact="true"] .workshop-main:has(> .workshop-main__bar) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.workshop-main__bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--space-2) var(--space-3) 0;
+}
+
+.info-toggle {
+  -webkit-app-region: no-drag;
+}
+
+.info-toggle[aria-expanded="true"] {
+  background: var(--surface);
+  color: var(--text);
 }
 
 .empty {
@@ -577,10 +562,68 @@
   background: var(--bg-2);
 }
 
+.info__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--space-6);
+}
+
 .info__title {
   margin: 0;
   font-size: var(--fs-14);
   font-weight: 600;
+}
+
+.info__close {
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+  -webkit-app-region: no-drag;
+}
+
+.info__close:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* Узкое окно: панель выезжает справа поверх ленты. */
+.info--drawer {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 4;
+  width: min(var(--info-w), 86vw);
+  box-shadow: var(--shadow-2);
+  animation: info-in var(--dur) var(--ease);
+}
+
+@keyframes info-in {
+  from {
+    transform: translateX(var(--space-6));
+    opacity: 0;
+  }
+}
+
+/* Подложка под выехавшей панелью: щелчок мимо закрывает её. */
+.info-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  padding: 0;
+  border: 0;
+  background: color-mix(in srgb, var(--bg) 45%, transparent);
+  cursor: default;
+  animation: dialog-fade var(--dur) var(--ease);
 }
 
 .info__empty {
@@ -613,6 +656,26 @@
   font-family: var(--font-mono);
   font-size: var(--fs-12);
   user-select: text;
+}
+
+/* Пустая колонка задач: что здесь будет и главное действие. */
+.tasks__intro {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-1) 0;
+}
+
+.tasks__intro-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+.tasks__intro-hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-13);
 }
 
 .info__full {

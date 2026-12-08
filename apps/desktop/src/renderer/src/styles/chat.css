@@ -5,21 +5,56 @@
  * он 0ms.
  */
 
+/*
+ * За лентой «Созвездие» приглушено полосой по ширине ленты: линии не проходят под текстом
+ * реплик, по краям широкого окна звёзды видны. В узком окне полоса занимает всю колонку.
+ */
 .chat {
+  --veil: color-mix(in srgb, var(--bg) 84%, transparent);
+  --veil-from: max(0px, calc(50% - var(--chat-max) / 2 - var(--space-8)));
+  --veil-to: min(100%, calc(50% + var(--chat-max) / 2 + var(--space-8)));
+
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0,
+    var(--veil) var(--veil-from),
+    var(--veil) var(--veil-to),
+    transparent 100%
+  );
 }
 
 /* ---------- Лента ---------- */
 
+/*
+ * Края ленты растворяются: текст не обрезается строкой под заголовком окна и над полем.
+ * Маске важна только непрозрачность: цвет — любой непрозрачный токен.
+ */
 .feed {
+  --fade: var(--space-6);
+
   position: relative;
   min-height: 0;
-  padding: var(--space-6) var(--space-5) var(--space-4);
+  padding: var(--fade) var(--space-5);
   overflow-x: hidden;
   overflow-y: auto;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    var(--bg) var(--fade),
+    var(--bg) calc(100% - var(--fade)),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    var(--bg) var(--fade),
+    var(--bg) calc(100% - var(--fade)),
+    transparent 100%
+  );
 }
 
 .feed__thread {
@@ -47,7 +82,7 @@
 
 .feed__status {
   position: sticky;
-  bottom: 0;
+  bottom: var(--fade);
   width: fit-content;
   max-width: var(--chat-max);
   margin: var(--space-3) auto 0;
@@ -1062,7 +1097,17 @@ button.badge:hover:not(:disabled) {
 }
 
 .status-line__offline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   color: var(--success);
+}
+
+.status-line__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 /* Область «Полного доступа» в диалоге. */
