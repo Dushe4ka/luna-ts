@@ -16,6 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { parse, TomlDate } from "smol-toml";
 import { LunaError } from "../errors.ts";
@@ -97,13 +98,24 @@ const GLOB_PART = /[*?[]/;
  * или коротким именем 8.3 Windows (`C:/Users/RUNNER~1`). Без раскрытия шаблона такое правило
  * молча не срабатывало бы. Раскрывается только начало до первой части с `*?[`; на хосте
  * Windows разделитель шаблона — и `\`, и `/`. Шаблон относительно проекта не трогается.
+ *
+ * `~`, `~/…` (на хосте Windows и `~\…`) — домашний каталог `home` (по умолчанию
+ * `os.homedir()`), раскрытый так же: deny `fs:~/.ssh/**` в `full` ловит настоящий
+ * `<home>/.ssh/id_rsa`. Сам шаблон как записан по-прежнему сверяется отдельно (`<root>/~/…`).
  */
 export function canonicalPattern(
   pattern: string,
-  hostWindows: boolean = process.platform === "win32",
+  opts: { hostWindows?: boolean; home?: string } = {},
 ): string | null {
-  if (!isAbsolute(pattern)) return null;
-  const text = hostWindows ? pattern.replaceAll("\\", "/") : pattern;
+  const hostWindows = opts.hostWindows ?? process.platform === "win32";
+  let source = pattern;
+  if (pattern === "~" || pattern.startsWith("~/") || (hostWindows && pattern.startsWith("~\\"))) {
+    const home = opts.home ?? homedir();
+    if (!isAbsolute(home)) return null;
+    source = home + pattern.slice(1);
+  }
+  if (!isAbsolute(source)) return null;
+  const text = hostWindows ? source.replaceAll("\\", "/") : source;
   const parts = text.split("/");
   let glob = parts.findIndex((part) => GLOB_PART.test(part));
   if (glob < 0) glob = parts.length;
@@ -117,7 +129,7 @@ export function canonicalPattern(
   }
   if (hostWindows) real = real.replaceAll("\\", "/");
   const out = [real.replace(/\/+$/, ""), ...parts.slice(glob)].join("/") || "/";
-  return out === text ? null : out;
+  return out === text && source === pattern ? null : out;
 }
 
 /** Аргумент `args[key]` как Python `args.get(key, fallback)`. */
@@ -132,6 +144,14 @@ function subjectOf(tool: string, args: Record<string, unknown>, platform: Policy
   // Python: `if not raw: return ""`, затем `str(raw)`
   if (!pyTruthy(raw)) return "";
   return relPath(pyStr(raw), platform);
+}
+
+/** Абсолютный ли путь-аргумент (`/…`, `\\…`, `C:/…`, `C:\…`): такой субъект — путь вне проекта. */
+function absoluteSubject(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "execute") return false;
+  const raw = argOr(args, "file_path", argOr(args, "path", argOr(args, "file", "")));
+  if (!pyTruthy(raw)) return false;
+  return /^(?:[\\/]|[A-Za-z]:[\\/])/.test(pyStr(raw));
 }
 
 function toolMatches(ruleTool: string, tool: string): boolean {
@@ -205,6 +225,8 @@ export interface RulesInit {
   ask: string[];
   /** Сравнивать шаблоны путей без учёта регистра (для нечувствительных к регистру проектов). */
   foldCase: boolean;
+  /** Домашний каталог для шаблонов `~/…` (по умолчанию `os.homedir()`; в тестах — временный). */
+  home: string;
 }
 
 type Table = Record<string, unknown>;
@@ -222,6 +244,8 @@ export class Rules {
   deny: string[];
   ask: string[];
   foldCase: boolean;
+  /** Домашний каталог для `~/…`; `undefined` — `os.homedir()` в момент сверки. */
+  readonly home: string | undefined;
   readonly platform: PolicyPlatform;
 
   constructor(init: Partial<RulesInit> = {}, platform: PolicyPlatform = DEFAULT_PLATFORM) {
@@ -229,10 +253,21 @@ export class Rules {
     this.deny = init.deny ?? [];
     this.ask = init.ask ?? [];
     this.foldCase = init.foldCase ?? false;
+    this.home = init.home;
     this.platform = platform;
   }
 
-  private hit(rules: readonly string[], tool: string, subject: string, fold = false): boolean {
+  /**
+   * `outside` — субъект был абсолютным путём (вне проекта): только тогда он сверяется ещё и с
+   * раскрытым шаблоном (`canonicalPattern`), чтобы путь проекта не совпал с `<home>/…` без `/`.
+   */
+  private hit(
+    rules: readonly string[],
+    tool: string,
+    subject: string,
+    fold = false,
+    outside = false,
+  ): boolean {
     for (const rule of rules) {
       const [ruleTool, , raw] = partition(rule, ":");
       if (!toolMatches(ruleTool, tool)) continue;
@@ -240,7 +275,9 @@ export class Rules {
       if (fold && tool === "execute") pattern = foldProgram(pattern, this.platform);
       if (tool !== "execute") {
         // шаблон как записан и, для абсолютного, его настоящий путь (см. `canonicalPattern`)
-        const real = canonicalPattern(raw);
+        const real = outside
+          ? canonicalPattern(raw, this.home !== undefined ? { home: this.home } : {})
+          : null;
         const patterns = real === null ? [raw] : [raw, real];
         for (const candidate of patterns.map((p) => relPath(p, this.platform))) {
           if (this.foldCase) {
@@ -273,8 +310,9 @@ export class Rules {
   match(tool: string, args: Record<string, unknown>): RuleKind | null {
     const subject = subjectOf(tool, args, this.platform);
     if (tool === "execute") return this.matchExecute(subject);
+    const outside = absoluteSubject(tool, args);
     for (const kind of ["deny", "ask", "allow"] as const) {
-      if (this.hit(this[kind], tool, subject)) return kind;
+      if (this.hit(this[kind], tool, subject, false, outside)) return kind;
     }
     return null;
   }

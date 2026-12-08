@@ -154,6 +154,56 @@ describe("уровни доступа", () => {
     s.done();
   });
 
+  test("full: deny `~/.ssh/**` ловит настоящий файл в домашнем каталоге и путь через симлинк", () => {
+    const s = setup("full");
+    // временный домашний каталог вместо настоящего `~`
+    const home = join(s.outside, "дом");
+    mkdirSync(join(home, ".ssh"), { recursive: true });
+    writeFileSync(join(home, ".ssh", "id_rsa"), "k");
+    writeFileSync(join(home, ".env"), "k");
+    symlinkSync(join(home, ".ssh", "id_rsa"), join(s.root, "ключ.txt"));
+    const rules = new Rules({ deny: ["fs:~/.ssh/**", "fs:~/.env"], home });
+    const policy = new Policy({ rules, workspace: s.workspace, access: "full" });
+    const real = realpathSync(home);
+    for (const path of [
+      join(home, ".ssh", "id_rsa"),
+      join(real, ".ssh", "id_rsa"),
+      join(home, ".env"),
+      "ключ.txt",
+    ]) {
+      expect([path, policy.check(tool("read_file"), { file_path: path }).action]).toEqual([
+        path,
+        "deny",
+      ]);
+    }
+    // другие файлы дома и файлы проекта — как раньше
+    expect(policy.check(tool("read_file"), { file_path: join(home, "notes.txt") }).action).toBe(
+      "allow",
+    );
+    expect(policy.check(tool("read_file"), { file_path: ".ssh/id_rsa" }).action).toBe("allow");
+    // шаблон как записан по-прежнему ловит субъект `~/.ssh/…` (через `Workspace` `~` — это
+    // настоящий дом хоста, поэтому сверка прямо правилами)
+    expect(rules.match("read_file", { file_path: "~/.ssh/id_rsa" })).toBe("deny");
+    s.done();
+  });
+
+  test("ниже full правило `~/…` ведёт себя как раньше", () => {
+    const s = setup("auto");
+    const home = join(s.outside, "дом");
+    mkdirSync(join(home, ".ssh"), { recursive: true });
+    const outside = join(home, ".ssh", "id_rsa");
+    const plain = new Policy({ workspace: s.workspace, access: "auto" });
+    const rules = new Rules({ deny: ["fs:~/.ssh/**"], home });
+    const policy = new Policy({ rules, workspace: s.workspace, access: "auto" });
+    for (const path of [outside, ".ssh/id_rsa", "notes.txt"]) {
+      expect([path, policy.check(tool("read_file"), { file_path: path }).action]).toEqual([
+        path,
+        plain.check(tool("read_file"), { file_path: path }).action,
+      ]);
+    }
+    s.done();
+  });
+
   test("edits: MCP с requiresApproval спрашивает", () => {
     const s = setup("edits");
     expect(s.policy.check(tool("crm_create", { requiresApproval: true }), {}).action).toBe("ask");

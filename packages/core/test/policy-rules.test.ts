@@ -1058,6 +1058,10 @@ describe("canonicalPattern", () => {
     expect(canonicalPattern(`${fwd(real)}/**`)).toBeNull();
     expect(canonicalPattern("src/**")).toBeNull();
     expect(canonicalPattern("/*")).toBeNull();
+    // `~` — домашний каталог (временный), раскрытый так же
+    expect(canonicalPattern("~/.ssh/**", { home: fwd(alias) })).toBe(`${fwd(real)}/.ssh/**`);
+    expect(canonicalPattern("~", { home: fwd(alias) })).toBe(fwd(real));
+    expect(canonicalPattern("~user/x", { home: fwd(alias) })).toBeNull();
     rmSync(dir, { recursive: true, force: true });
     rmSync(join(alias, ".."), { recursive: true, force: true });
   });
