@@ -126,6 +126,20 @@ describe("экраны подключения", () => {
     await waitFor(() => expect(calls.retry).toBe(1));
   });
 
+  test("брошенный файл на экране запуска ничего не открывает (default отменён)", () => {
+    const { bridge } = fakeBridge({ kind: "starting" });
+    const view = render(<App bridge={bridge} makeClient={fakeClients().makeClient} />);
+    const target = view.getByText("Luna запускается…");
+    const files = [new File([], "a.txt")];
+    const over = fireEvent.dragOver(target, { dataTransfer: { files, types: ["Files"] } });
+    const drop = fireEvent.drop(target, { dataTransfer: { files, types: ["Files"] } });
+    // fireEvent возвращает false, если обработчик вызвал preventDefault
+    expect(over).toBe(false);
+    expect(drop).toBe(false);
+    view.unmount();
+    expect(fireEvent.drop(document.body, { dataTransfer: { files, types: ["Files"] } })).toBe(true);
+  });
+
   test("ready — клиент из server(), токен не попадает в DOM", async () => {
     const { bridge } = fakeBridge({ kind: "ready", url: CONN.url });
     const clients = fakeClients();

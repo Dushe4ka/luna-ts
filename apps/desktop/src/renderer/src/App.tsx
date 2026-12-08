@@ -22,10 +22,33 @@ interface AppProps {
   makeClient?: MakeClient;
 }
 
+/**
+ * Брошенный в окно файл ничего не делает, пока его не принял кто-то внутри («Мастерская»
+ * слушает документ — он раньше окна): без этого Electron открыл бы файл вместо приложения
+ * (экраны подключения, мастер). Слушаем `window` — уже после всех обработчиков документа.
+ */
+function useDropGuard(): void {
+  useEffect(() => {
+    const onDragOver = (event: DragEvent) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+    };
+    const onDrop = (event: DragEvent) => event.preventDefault();
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, []);
+}
+
 export function App({ bridge = window.luna, makeClient = defaultMakeClient }: AppProps) {
   const theme = useTheme();
   const appearance = useAppearance();
   const { state, client } = useConnection(bridge, makeClient);
+  useDropGuard();
   // свои серверы модели — для подсказки под ошибкой «сервер недоступен»
   const { settings, error: settingsError, customProviders } = useSettings(client);
   // мастер первого запуска: решение по первым настройкам; после него «Мастерская» начинает

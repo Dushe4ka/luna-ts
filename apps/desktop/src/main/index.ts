@@ -41,11 +41,11 @@ import {
   APP_SCHEME,
   corsFor,
   cspFor,
-  isExternalUrl,
   isTrustedSender,
   loadWindowState,
   MIN_HEIGHT,
   MIN_WIDTH,
+  navigationAction,
   resolveAppFile,
   saveWindowState,
   secureWebPreferences,
@@ -387,16 +387,17 @@ function createWindow(): void {
     });
   });
 
-  // Внешние ссылки открываем в системном браузере, окна не плодим.
+  // Окна не плодим; переходы — только внутри своего origin. http(s)/mailto — в системный
+  // браузер, file: (брошенный файл) и прочее — никуда.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isExternalUrl(url, appOrigin)) void openLink(url);
+    if (navigationAction(url, appOrigin) === "external") void openLink(url);
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event, url) => {
-    if (isExternalUrl(url, appOrigin)) {
-      event.preventDefault();
-      void openLink(url);
-    }
+    const action = navigationAction(url, appOrigin);
+    if (action === "allow") return;
+    event.preventDefault();
+    if (action === "external") void openLink(url);
   });
 
   loadedWith.set(id, serverOrigin);
