@@ -23,7 +23,11 @@ let launches: TuiLaunch[];
 let deps: CliDeps;
 let quiet: Mock<typeof console.error>[];
 
+// запуск TUI дописывает локальные хосты в NO_PROXY процесса: вернуть, чтобы не утекали
+let savedNoProxy: [string | undefined, string | undefined];
+
 beforeEach(() => {
+  savedNoProxy = [process.env.NO_PROXY, process.env.no_proxy];
   dir = realpathSync.native(mkdtempSync(join(tmpdir(), "тюи-вход-")));
   project = join(dir, "проект");
   mkdirSync(project);
@@ -70,6 +74,13 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  for (const [name, value] of [
+    ["NO_PROXY", savedNoProxy[0]],
+    ["no_proxy", savedNoProxy[1]],
+  ] as const) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   for (const served of servers) await served.close();
   for (const spy of quiet) spy.mockRestore();
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

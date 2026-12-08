@@ -121,7 +121,7 @@ interface Target {
 /** Проверить сервер; не бросает. */
 export async function checkServer(
   target: Target,
-  deps: { fetch: FetchLike; offline: boolean },
+  deps: { fetch: FetchLike; offline: boolean; env: Record<string, string | undefined> },
 ): Promise<ProviderCheck> {
   const { key } = target;
   const base = withoutUserinfo(target.base);
@@ -129,7 +129,7 @@ export async function checkServer(
     // ни одного запроса: в режиме «Без интернета» облако не трогаем
     return failure(`offline mode: ${target.label} is not on the local network`);
   }
-  bypassProxyFor(base);
+  bypassProxyFor(base, deps.env);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (key) headers.authorization = `Bearer ${key}`;
   const root = base.replace(/\/+$/, "");
@@ -252,7 +252,11 @@ export function providerCheckRoutes(app: Hono, state: ServerState): void {
     if ("error" in resolved) return c.json(failure(resolved.error));
     const fetchFn: FetchLike = state.providerFetch ?? ((url, init) => fetch(url, init));
     return c.json(
-      await checkServer(resolved.target, { fetch: fetchFn, offline: resolved.offline }),
+      await checkServer(resolved.target, {
+        fetch: fetchFn,
+        offline: resolved.offline,
+        env: state.env,
+      }),
     );
   });
 }

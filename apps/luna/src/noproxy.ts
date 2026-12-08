@@ -35,9 +35,11 @@ export function bypassProxyForLocal(env: Env): void {
  * Хост локального/частного адреса (`isLocalUrl`: 10.*, 192.168.*, `*.local`...) — в `NO_PROXY`
  * и `no_proxy` (без повторов): модель на соседней машине не должна идти через прокси. Нелокальные
  * хосты не добавляются никогда. Одна функция для старта сервера, `PATCH /settings` и проверки
- * `POST /providers/check` — чтобы проверка и настоящие ходы вели себя одинаково.
+ * `POST /providers/check` — чтобы проверка и настоящие ходы вели себя одинаково. `env` —
+ * окружение сервера: в работе это `process.env` (его читает `fetch`), в тестах — своё, чтобы
+ * хосты не утекали между файлами тестов.
  */
-export function bypassProxyFor(url: string, env: Env = process.env): void {
+export function bypassProxyFor(url: string, env: Env): void {
   if (!isLocalUrl(url)) return;
   const host = new URL(url).hostname;
   const entries: string[] = [];

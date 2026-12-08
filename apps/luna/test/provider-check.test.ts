@@ -317,11 +317,14 @@ describe("NO_PROXY и учётные данные в адресе", () => {
     }
   });
 
-  test("проверка локального адреса добавляет ровно его хост", async () => {
+  test("проверка локального адреса добавляет ровно его хост — в окружение сервера", async () => {
     fake = fakeModelServer({ tools: true, models: [{ id: "m" }] });
     await check({ base_url: fake.url });
-    expect(process.env.NO_PROXY).toBe("127.0.0.1");
-    expect(process.env.no_proxy).toBe("127.0.0.1");
+    expect(env.NO_PROXY).toBe("127.0.0.1");
+    expect(env.no_proxy).toBe("127.0.0.1");
+    // окружение процесса тестов не трогается: хосты не утекают в другие файлы тестов
+    expect(process.env.NO_PROXY).toBeUndefined();
+    expect(process.env.no_proxy).toBeUndefined();
   });
 
   test("проверка облачного адреса NO_PROXY не меняет", async () => {
@@ -337,6 +340,7 @@ describe("NO_PROXY и учётные данные в адресе", () => {
     try {
       await check({ base_url: "https://api.example.com/v1" }, server);
       expect(calls).toHaveLength(1);
+      expect(env.NO_PROXY).toBeUndefined();
       expect(process.env.NO_PROXY).toBeUndefined();
       expect(process.env.no_proxy).toBeUndefined();
     } finally {
@@ -370,8 +374,9 @@ describe("NO_PROXY и учётные данные в адресе", () => {
       '[provider.custom.lan]\nbase_url = "http://10.1.2.3:8000/v1"\n[provider.custom.cloud]\nbase_url = "https://models.example.com/v1"\n',
     );
     makeApp(env);
-    expect(process.env.NO_PROXY).toBe("10.1.2.3");
-    expect(process.env.no_proxy).toBe("10.1.2.3");
+    expect(env.NO_PROXY).toBe("10.1.2.3");
+    expect(env.no_proxy).toBe("10.1.2.3");
+    expect(process.env.NO_PROXY).toBeUndefined();
   });
 
   test("PATCH /settings: сохранение локального сервера добавляет хост, облачного — нет", async () => {
@@ -379,12 +384,13 @@ describe("NO_PROXY и учётные данные в адресе", () => {
       method: "PATCH",
       json: { custom: { name: "lan", base_url: "http://192.168.0.5:1/v1" } },
     });
-    expect(process.env.NO_PROXY).toBe("192.168.0.5");
+    expect(env.NO_PROXY).toBe("192.168.0.5");
+    expect(process.env.NO_PROXY).toBeUndefined();
     await s.fetch("/settings", {
       method: "PATCH",
       json: { custom: { name: "web", base_url: "https://x.example.com/v1" } },
     });
-    expect(process.env.NO_PROXY).toBe("192.168.0.5");
+    expect(env.NO_PROXY).toBe("192.168.0.5");
   });
 });
 

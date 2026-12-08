@@ -121,7 +121,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   try {
     const user = loadConfig({ env: opts.env, cwd: userConfigDir(opts.env) });
     for (const spec of Object.values(user.customProviders))
-      if (spec.baseUrl) bypassProxyFor(spec.baseUrl);
+      if (spec.baseUrl) bypassProxyFor(spec.baseUrl, opts.env);
   } catch {
     // битый конфиг не мешает старту: ошибку покажет сам `GET /settings`
   }

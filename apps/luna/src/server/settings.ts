@@ -224,7 +224,7 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
             env,
           );
         }
-        if (!("remove" in custom)) bypassProxyFor(custom.base_url.trim());
+        if (!("remove" in custom)) bypassProxyFor(custom.base_url.trim(), env);
         wrote = true;
       }
       // удалённый выбранный сервер заменяется провайдером из патча (проверено выше)

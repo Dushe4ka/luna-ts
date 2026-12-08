@@ -258,6 +258,33 @@ describe("PATCH /settings", () => {
     expect((await patch({ custom: { name: "a-b", base_url: "http://h:3/v1" } })).status).toBe(200);
   });
 
+  test("свой сервер в локальной сети — в NO_PROXY окружения сервера, не процесса тестов", async () => {
+    const saved = [process.env.NO_PROXY, process.env.no_proxy];
+    try {
+      expect((await patch({ custom: { name: "lan", base_url: "http://10.1.2.3:8000/v1" } })).status).toBe(200);
+      expect(env.NO_PROXY).toContain("10.1.2.3");
+      expect(env.no_proxy).toContain("10.1.2.3");
+      expect(process.env.NO_PROXY ?? "").not.toContain("10.1.2.3");
+    } finally {
+      for (const [name, v] of [
+        ["NO_PROXY", saved[0]],
+        ["no_proxy", saved[1]],
+      ] as const) {
+        if (v === undefined) delete process.env[name];
+        else process.env[name] = v;
+      }
+    }
+  });
+
+  test("при старте серверы из конфига — в NO_PROXY окружения сервера", async () => {
+    expect((await patch({ custom: { name: "lan", base_url: "http://10.9.9.9:8000/v1" } })).status).toBe(200);
+    await s.close();
+    delete env.NO_PROXY;
+    delete env.no_proxy;
+    s = serve(makeApp(env));
+    expect(env.NO_PROXY).toContain("10.9.9.9");
+  });
+
   test("сбой записи посередине: 500 write_failed и реальное состояние файла", async () => {
     // `provider` — не таблица: скаляры запишутся, запись своего сервера упадёт
     mkdirSync(dirname(configPath(env)), { recursive: true });
