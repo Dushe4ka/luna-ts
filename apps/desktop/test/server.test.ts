@@ -1,0 +1,177 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  binaryFor,
+  type ChildLike,
+  ServerSupervisor,
+  type SpawnFn,
+  type Timers,
+} from "../src/main/server.ts";
+import type { ServerState } from "../src/shared/bridge.ts";
+
+const READY =
+  '{"ok":true,"url":"http://127.0.0.1:1","token":"SECRET","version":"0.0.1","protocol":1,"started":true}';
+
+let tmp: string;
+let logPath: string;
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "desktop-server-"));
+  logPath = join(tmp, "server.log");
+});
+afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+/** Дочерний процесс, который сразу печатает `stdout`/`stderr` и закрывается с `code`. */
+function fakeChild(stdout: string, code = 0, stderr = ""): ChildLike {
+  const handlers: Record<string, (arg: never) => void> = {};
+  const data: Record<"out" | "err", Array<(c: string) => void>> = { out: [], err: [] };
+  queueMicrotask(() => {
+    for (const cb of data.out) cb(stdout);
+    for (const cb of data.err) cb(stderr);
+    handlers.close?.(code as never);
+  });
+  return {
+    stdout: { on: (_e, cb) => void data.out.push(cb as (c: string) => void) },
+    stderr: { on: (_e, cb) => void data.err.push(cb as (c: string) => void) },
+    on(event: string, cb: (arg: never) => void) {
+      handlers[event] = cb;
+    },
+    kill() {},
+  } as ChildLike;
+}
+
+/** Спавн, отдающий ответы по очереди и запоминающий вызовы. */
+function scripted(...replies: string[]): { spawn: SpawnFn; calls: string[][] } {
+  const calls: string[][] = [];
+  let i = 0;
+  const spawn: SpawnFn = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    const reply = replies[Math.min(i++, replies.length - 1)] ?? "";
+    return fakeChild(reply, reply.includes('"ok":true') ? 0 : 1);
+  };
+  return { spawn, calls };
+}
+
+/** Таймеры, которые не тикают сами: тесты зовут `healthTick`. */
+const noTimers: Timers = {
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+};
+
+function make(
+  spawn: SpawnFn,
+  states: ServerState[],
+  fetch?: (u: string) => Promise<{ ok: boolean }>,
+) {
+  return new ServerSupervisor({
+    binary: ["luna"],
+    env: {},
+    logPath,
+    spawn,
+    timers: noTimers,
+    onState: (s) => states.push(s),
+    ...(fetch ? { fetch } : {}),
+  });
+}
+
+describe("ServerSupervisor", () => {
+  test("ready: состояние и соединение из JSON", async () => {
+    const states: ServerState[] = [];
+    const { spawn, calls } = scripted(READY);
+    const sup = make(spawn, states);
+    expect(await sup.start()).toEqual({
+      url: "http://127.0.0.1:1",
+      token: "SECRET",
+      version: "0.0.1",
+    });
+    expect(states.map((s) => s.kind)).toEqual(["starting", "ready"]);
+    expect(calls[0]).toEqual(["luna", "server", "ensure", "--json"]);
+  });
+
+  test("busy_other_version → busy-other с версией", async () => {
+    const states: ServerState[] = [];
+    const sup = make(
+      scripted('{"ok":false,"error":"busy_other_version","version":"0.0.0"}').spawn,
+      states,
+    );
+    expect(await sup.start()).toBeNull();
+    expect(states.at(-1)).toEqual({ kind: "busy-other", version: "0.0.0" });
+  });
+
+  test("ошибка запуска → failed с путём к логу; stderr в журнал, токен — нет", async () => {
+    const states: ServerState[] = [];
+    const spawn: SpawnFn = () => fakeChild("", 1, "boom\n");
+    const sup = make(spawn, states);
+    expect(await sup.start()).toBeNull();
+    expect(states.at(-1)).toMatchObject({ kind: "failed", logPath });
+    expect(readFileSync(logPath, "utf8")).toContain("boom");
+  });
+
+  test("токен не попадает в журнал", async () => {
+    const sup = make(scripted(READY).spawn, []);
+    await sup.start();
+    let log = "";
+    try {
+      log = readFileSync(logPath, "utf8");
+    } catch {}
+    expect(log).not.toContain("SECRET");
+  });
+
+  test("потеря связи: lost(retrying) → один перезапуск → ready; второй сбой подряд → failed", async () => {
+    const states: ServerState[] = [];
+    const { spawn, calls } = scripted(READY);
+    const sup = make(spawn, states, async () => {
+      throw new Error("down");
+    });
+    await sup.start();
+    await sup.healthTick();
+    expect(states.map((s) => s.kind)).toEqual(["starting", "ready", "lost", "starting", "ready"]);
+    expect(calls).toHaveLength(2);
+    await sup.healthTick();
+    expect(states.at(-1)).toMatchObject({ kind: "failed", logPath });
+    expect(calls).toHaveLength(2);
+  });
+
+  test("успешная проверка сбрасывает счётчик сбоев", async () => {
+    const states: ServerState[] = [];
+    let healthy = false;
+    const { spawn, calls } = scripted(READY);
+    const sup = make(spawn, states, async () => ({ ok: healthy }));
+    await sup.start();
+    await sup.healthTick(); // сбой → перезапуск
+    healthy = true;
+    await sup.healthTick(); // ок: сброс
+    healthy = false;
+    await sup.healthTick(); // снова один перезапуск, не failed
+    expect(calls).toHaveLength(3);
+    expect(states.at(-1)?.kind).toBe("ready");
+  });
+
+  test("stopIfOurs: свой и без работы — останавливает; занятый или чужой — нет", async () => {
+    const mine = scripted(READY, '{"ok":true,"stopped":true}');
+    const a = make(mine.spawn, []);
+    await a.start();
+    await a.stopIfOurs(async () => true);
+    expect(mine.calls).toHaveLength(1);
+    await a.stopIfOurs(async () => false);
+    expect(mine.calls.at(-1)).toEqual(["luna", "server", "stop"]);
+
+    const foreign = scripted(READY.replace('"started":true', '"started":false'));
+    const b = make(foreign.spawn, []);
+    await b.start();
+    await b.stopIfOurs(async () => false);
+    expect(foreign.calls).toHaveLength(1);
+  });
+
+  test("binaryFor: упакованное и разработка, .exe на Windows", () => {
+    expect(binaryFor(true, "/res", "/repo", "linux")).toEqual([join("/res", "luna", "luna")]);
+    expect(binaryFor(true, "C:\\res", "/repo", "win32")[0]).toEndWith("luna.exe");
+    expect(binaryFor(false, "/res", "/repo")).toEqual([
+      "bun",
+      join("/repo", "apps", "luna", "src", "cli.ts"),
+    ]);
+  });
+});
