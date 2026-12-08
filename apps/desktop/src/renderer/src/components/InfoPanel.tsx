@@ -4,6 +4,7 @@ import type { LunaClient } from "@luna/client";
 import { useEffect, useState } from "react";
 import { accessLabel } from "../lib/access.ts";
 import { shortPath } from "../lib/paths.ts";
+import { usageText } from "../lib/usage.ts";
 import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
@@ -61,7 +62,7 @@ export function InfoPanel({
           info: {
             model: provider && model ? `${model} · ${provider}` : model || provider,
             access: str(data.access),
-            usage: str(data.usage_summary),
+            usage: usageText(str(data.usage_summary)),
           },
         });
       },
@@ -138,7 +139,7 @@ export function InfoPanel({
                 </dd>
               </div>
               <div>
-                <dt>Стоимость</dt>
+                <dt>Расход</dt>
                 <dd>{loaded.kind === "ok" ? loaded.info.usage || "пока нет расхода" : "…"}</dd>
               </div>
             </>

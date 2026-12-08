@@ -145,7 +145,9 @@ export function TaskList({
                   <StatusDot status={task.status} />
                   <span className="task__body">
                     <span className="task__top">
-                      <span className="task__name">{name}</span>
+                      <span className="task__name" title={name}>
+                        {name}
+                      </span>
                       {task.access === "full" && (
                         <span
                           className="full-dot"

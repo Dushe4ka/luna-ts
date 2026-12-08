@@ -410,7 +410,7 @@ export function Composer({
           onPick={pickLevel}
         />
         {state !== null && state.model !== "" && (
-          <span className="badge badge--model" title="Модель задачи">
+          <span className="badge badge--model" title={`Модель задачи: ${state.model}`}>
             {state.model}
           </span>
         )}

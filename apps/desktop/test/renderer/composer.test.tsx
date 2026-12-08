@@ -331,7 +331,7 @@ describe("доступ и модель", () => {
   test("бейджи уровня и модели над полем; модель и расход под полем не повторяются", async () => {
     const m = await mount();
     expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Спрашивать");
-    expect(m.ui.getByTitle("Модель задачи").textContent).toBe("qwen3-32b");
+    expect(m.ui.getByTitle("Модель задачи: qwen3-32b").textContent).toBe("qwen3-32b");
     // модель и расход — в бейдже и в панели «О задаче»; строка под полем только для «Офлайн»
     expect(m.ui.container.querySelector(".status-line")).toBeNull();
     expect(m.ui.container.textContent).not.toContain("12k in");

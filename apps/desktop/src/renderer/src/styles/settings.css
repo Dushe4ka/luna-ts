@@ -485,6 +485,14 @@
   min-width: 0;
 }
 
+/* Длинные имя и путь — в одну строку с многоточием; полностью — в подсказке. */
+.st-project__name,
+.st-project__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .st-project__name {
   font-weight: 500;
 }

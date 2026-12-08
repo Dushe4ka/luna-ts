@@ -11,6 +11,7 @@ import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
 import { interruptedText } from "../../src/renderer/src/components/TaskList.tsx";
+import { usageText } from "../../src/renderer/src/lib/usage.ts";
 import { rememberTitle, resetPendingTitles } from "../../src/renderer/src/state/pending-titles.ts";
 import { formatWhen, initials } from "../../src/renderer/src/state/projects.ts";
 import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
@@ -593,7 +594,7 @@ describe("пустые и особые состояния", () => {
     expect(calls.createSession).toEqual([]);
   });
 
-  test("правая панель: папка, модель, доступ, стоимость", async () => {
+  test("правая панель: папка, модель, доступ, расход", async () => {
     const { view, calls } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "idle")]);
     await act(async () => {
       fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
@@ -606,7 +607,14 @@ describe("пустые и особые состояния", () => {
     expect(path.textContent).toBe("~/shop-api");
     expect(panel.textContent).toContain("gpt-test");
     expect(panel.textContent).toContain("Полный доступ");
-    expect(panel.textContent).toContain("$0.04");
+    // расход — словами интерфейса, без «in/out»
+    expect(panel.textContent).toContain("Расход");
+    expect(panel.textContent).toContain("12k на входе · 3k на выходе · $0.04");
+  });
+
+  test("расход меньше тысячи токенов — «<1k», а не «0k»", () => {
+    expect(usageText("0k in · 0k out")).toBe("<1k на входе · <1k на выходе");
+    expect(usageText("")).toBe("");
   });
 });
 

@@ -4,6 +4,7 @@
 import type { LunaClient, ProjectRow } from "@luna/client";
 import { useCallback, useEffect, useId, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
+import { shortPath } from "../../lib/paths.ts";
 import { errorText } from "../../state/settings.ts";
 import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 
@@ -53,8 +54,12 @@ export function Projects({ client }: { client: LunaClient | null }) {
             {rows.map((row) => (
               <li key={row.workdir} className="st-list__row st-project">
                 <span className="st-project__text">
-                  <span className="st-project__name">{row.name}</span>
-                  <span className="st-list__text">{row.workdir}</span>
+                  <span className="st-project__name" title={row.name}>
+                    {row.name}
+                  </span>
+                  <span className="st-list__text st-project__path" title={row.workdir}>
+                    {shortPath(row.workdir, 3)}
+                  </span>
                   <span className="st-hint">
                     {row.exists ? "доверена" : "папка не найдена"}
                     {row.kind === "personal" ? " · беседы «Личного»" : ""}
