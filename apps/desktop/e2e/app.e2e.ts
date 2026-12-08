@@ -181,6 +181,15 @@ test("6. «Проверить подключение» — модель вызы
   await expect(settings.getByText(/Окно контекста: 32\s768 токенов/)).toBeVisible();
 });
 
+test("6б. «Доступ»: правило сохраняется (PUT /permissions проходит CORS окна)", async () => {
+  const settings = page.getByRole("region", { name: "Настройки" });
+  await settings.getByRole("button", { name: "Доступ" }).click();
+  await settings.getByRole("textbox", { name: "Новое правило: разрешено" }).fill("fs:docs/**");
+  await settings.getByRole("button", { name: "Добавить" }).first().click();
+  await expect(settings.getByRole("list", { name: "Разрешено" })).toContainText("fs:docs/**");
+  await expect(settings.getByRole("alert")).toHaveCount(0);
+});
+
 test("5. «Без интернета» — под полем ввода «Офлайн»", async () => {
   const settings = page.getByRole("region", { name: "Настройки" });
   await settings.getByRole("button", { name: "Без интернета" }).click();
