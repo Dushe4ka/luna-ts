@@ -171,19 +171,38 @@ const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FI
 /** Путь из {@link Policy.rel} вне проекта (`full`): абсолютный, у пути проекта такого вида нет. */
 const isOutside = (rel: string): boolean => rel.startsWith("/") || /^[A-Za-z]:\//.test(rel);
 
+/** Короткое имя 8.3 Windows для `.luna` / `.luna.toml`: `LUNA~1`, `LUNA~1.TOM`. */
+const SHORT_CONTROL = /^luna~\d+(?:\.[^.]{0,3})?$/;
+
+/**
+ * Часть пути так, как её поймёт Windows: без NTFS-потока (`a::$DATA`, `a:s` — всё с первого
+ * `:`) и без хвостовых точек и пробелов (Windows отбрасывает их при создании), в нижнем
+ * регистре. `.` и `..` не трогаются.
+ */
+function windowsSegment(segment: string): string {
+  if (segment === "." || segment === "..") return segment;
+  const colon = segment.indexOf(":");
+  const name = (colon < 0 ? segment : segment.slice(0, colon)).replace(/[. ]+$/, "");
+  return (name || segment).toLowerCase();
+}
+
 /**
  * Файл управления Luna в проекте: `.luna.toml` или что угодно под `.luna/` (правила, хуки,
  * MCP, команды). Правка такого файла меняет права самого агента (`[agent] access`,
  * `verify_command`, allow-правила), поэтому ниже `full` она всегда спрашивает. Для `delete`
  * сюда же попадает корень проекта — удаление его целиком сносит и `.luna/`.
+ *
+ * Сравнение — как у Windows на любой ОС: без учёта регистра, без хвостовых точек и пробелов,
+ * без NTFS-потока; короткое имя 8.3 (`LUNA~1.TOM`) тоже считается файлом управления. Иначе
+ * `write_file ".luna.toml."` на Windows создал бы `.luna.toml` без вопроса.
  */
-export function isControlFile(rel: string, opts: { foldCase?: boolean; delete?: boolean } = {}) {
+export function isControlFile(rel: string, opts: { delete?: boolean } = {}): boolean {
   let lo = 0;
   while (lo < rel.length && rel[lo] === "/") lo++;
-  let path = posixNormpath(rel.slice(lo) || ".");
-  if (opts.foldCase) path = path.toLowerCase();
+  const path = posixNormpath(rel.slice(lo) || ".");
   if (opts.delete && path === ".") return true;
-  return path === ".luna.toml" || path === ".luna" || path.startsWith(".luna/");
+  const first = windowsSegment(path.split("/")[0] ?? "");
+  return first === ".luna.toml" || first === ".luna" || SHORT_CONTROL.test(first);
 }
 
 /** Аргумент `args[key]` как Python `args.get(key)` (только собственные поля). */
@@ -320,7 +339,7 @@ export class Policy {
       MUTATING_FILE_TOOLS.has(name) &&
       rel !== "" &&
       !isOutside(rel) &&
-      isControlFile(rel, { foldCase: this.rules.foldCase, delete: name === "delete" });
+      isControlFile(rel, { delete: name === "delete" });
     if (!control && (match === "allow" || level === "full")) return { action: "allow" };
     if (!control && level === "auto" && match !== "ask") return { action: "allow" };
     if (!control && level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {

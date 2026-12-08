@@ -225,3 +225,40 @@ describe("файлы управления Luna (.luna.toml, .luna/**)", () => {
     s.done();
   });
 });
+
+describe("файлы управления: обходы Windows (точки, пробелы, NTFS-потоки, 8.3)", () => {
+  const variants = [
+    ".luna.toml.",
+    ".luna.toml ",
+    ".luna.toml. . ",
+    ".luna./x.toml",
+    ".luna /permissions.toml",
+    ".luna.toml::$DATA",
+    ".luna.toml:stream",
+    ".luna/mcp.json::$DATA",
+    "LUNA~1.TOM",
+    "luna~2",
+    "LUNA~1/permissions.toml",
+    ".LUNA.TOML",
+  ];
+  for (const path of variants) {
+    test(`edits: write_file ${JSON.stringify(path)} спрашивает`, () => {
+      const s = setup("edits");
+      expect(s.policy.check(tool("write_file"), { file_path: path, content: "" }).action).toBe(
+        "ask",
+      );
+      s.done();
+    });
+  }
+
+  test("обычные имена не затронуты", () => {
+    const s = setup("edits");
+    for (const path of ["luna.md", "src/.lunatic.ts", "docs/.luna.toml.md", "luna~x.txt"]) {
+      expect([
+        path,
+        s.policy.check(tool("write_file"), { file_path: path, content: "" }).action,
+      ]).toEqual([path, "allow"]);
+    }
+    s.done();
+  });
+});
