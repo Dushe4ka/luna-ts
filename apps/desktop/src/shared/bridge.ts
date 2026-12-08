@@ -30,6 +30,16 @@ export interface LunaBridge {
    * renderer сам его не видит. Пустая строка — файл не с диска.
    */
   pathForFile(file: File): string;
+  /**
+   * Какая задача открыта в окне (`null` — никакая): о ней главный процесс не шлёт
+   * уведомлений, пока окно в фокусе. Необязательный — моки тестов могут его не задавать.
+   */
+  setOpenTask?(sessionId: string | null): void;
+  /**
+   * Щелчок по системному уведомлению: открыть задачу. Возвращает отписку.
+   * Необязательный — моки тестов могут его не задавать.
+   */
+  onOpenTask?(cb: (task: { id: string; workdir: string }) => void): () => void;
   platform: Platform;
 }
 
@@ -43,4 +53,8 @@ export const IPC = {
   openPath: "luna:open-path",
   openExternal: "luna:open-external",
   listFiles: "luna:list-files",
+  /** renderer → main, без ответа: открытая задача. */
+  setOpenTask: "luna:set-open-task",
+  /** main → renderer: открыть задачу (щелчок по уведомлению). */
+  openTask: "luna:open-task",
 } as const;

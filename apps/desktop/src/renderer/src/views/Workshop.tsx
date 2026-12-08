@@ -2,7 +2,7 @@
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
 import type { LunaClient } from "@luna/client";
 import type { Scheduler } from "@luna/react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { InfoPanel } from "../components/InfoPanel.tsx";
@@ -113,6 +113,34 @@ export function Workshop({
       document.removeEventListener("drop", onDrop);
     };
   }, [bridge, addProjects]);
+
+  // главный процесс: открытая задача (о ней не уведомляет, пока окно в фокусе) и «Открыть»
+  // из уведомления — выбрать проект задачи и открыть её, когда она появится в списке
+  const openedId = projects.openedTask?.id ?? null;
+  useEffect(() => {
+    bridge.setOpenTask?.(openedId);
+  }, [bridge, openedId]);
+  const railRef = useRef(projects.rail);
+  railRef.current = projects.rail;
+  const [reveal, setReveal] = useState<string | null>(null);
+  const { openTask, tasks } = projects;
+  useEffect(
+    () =>
+      bridge.onOpenTask?.((task) => {
+        const owner = railRef.current.find((entry) => entry.workdir === task.workdir);
+        if (owner?.kind === "personal") openPersonal(task);
+        else if (owner !== undefined) {
+          select(owner.key);
+          setReveal(task.id);
+        }
+      }),
+    [bridge, select, openPersonal],
+  );
+  useEffect(() => {
+    if (reveal === null || !tasks.some((task) => task.id === reveal)) return;
+    openTask(reveal);
+    setReveal(null);
+  }, [reveal, tasks, openTask]);
 
   const item = projects.selectedItem;
   const opened = projects.openedTask;

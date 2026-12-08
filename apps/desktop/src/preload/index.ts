@@ -35,6 +35,14 @@ const bridge: LunaBridge = {
       return "";
     }
   },
+  setOpenTask: (sessionId) => ipcRenderer.send(IPC.setOpenTask, sessionId),
+  onOpenTask(cb) {
+    const listener = (_event: IpcRendererEvent, task: { id: string; workdir: string }) => cb(task);
+    ipcRenderer.on(IPC.openTask, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC.openTask, listener);
+    };
+  },
   platform: process.platform as Platform,
 };
 

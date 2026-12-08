@@ -1,0 +1,210 @@
+import { describe, expect, test } from "bun:test";
+import type { ProjectRow, SessionStatusRow, StreamEvent } from "@luna/client";
+import {
+  type NotifierClient,
+  noticeFor,
+  StreamNotifier,
+  type TaskNotice,
+} from "../src/main/notify.ts";
+
+/** Поток, в который тест кладёт события; `end()` обрывает его (как пропажа связи). */
+class FakeStream {
+  private queue: Array<StreamEvent | null> = [];
+  private wake: (() => void) | null = null;
+  opened = 0;
+
+  push(event: StreamEvent | null): void {
+    this.queue.push(event);
+    this.wake?.();
+  }
+
+  end(): void {
+    this.push(null);
+  }
+
+  async *open(signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+    this.opened += 1;
+    const onAbort = () => this.wake?.();
+    signal?.addEventListener("abort", onAbort);
+    try {
+      while (!signal?.aborted) {
+        const next = this.queue.shift();
+        if (next === null) return;
+        if (next !== undefined) {
+          yield next;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          this.wake = resolve;
+        });
+        this.wake = null;
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+const PROJECTS: ProjectRow[] = [
+  {
+    workdir: "/w/site",
+    name: "Сайт",
+    kind: "project",
+    exists: true,
+    counts: { running: 0, queued: 0, waiting: 0, done: 0, error: 0 },
+  },
+];
+
+function client(stream: FakeStream): NotifierClient {
+  return {
+    stream: (signal) => stream.open(signal),
+    listProjects: async () => PROJECTS,
+  };
+}
+
+const row = (
+  id: string,
+  status: SessionStatusRow["status"],
+  extra: Partial<SessionStatusRow> = {},
+): SessionStatusRow => ({
+  id,
+  workdir: "/w/site",
+  title: "Починить вход",
+  status,
+  updated: 1,
+  ...extra,
+});
+
+const status = (session: SessionStatusRow): StreamEvent => ({ event: "session_status", session });
+const snapshot = (...sessions: SessionStatusRow[]): StreamEvent => ({
+  event: "snapshot",
+  sessions,
+});
+
+/** Дать потоку и обработчику пройти. */
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+function setup(focused = true) {
+  const shown: TaskNotice[] = [];
+  const stream = new FakeStream();
+  const state = { focused };
+  const notifier = new StreamNotifier({
+    show: (n) => shown.push(n),
+    focused: () => state.focused,
+    delay: async () => {},
+  });
+  notifier.connect(client(stream));
+  return { shown, stream, notifier, state };
+}
+
+describe("тексты уведомлений", () => {
+  test("решение, готово, ошибка; пустое имя задачи и неизвестный проект", () => {
+    const names = new Map([["/w/site", "Сайт"]]);
+    expect(noticeFor(row("a", "waiting"), names)?.title).toBe(
+      "Нужно решение · Сайт: Починить вход",
+    );
+    expect(noticeFor(row("a", "done"), names)?.title).toBe("Готово · Сайт: Починить вход");
+    const err = noticeFor(row("a", "error", { error: "нет ключа" }), names);
+    expect(err?.title).toBe("Ошибка · Сайт: Починить вход");
+    expect(err?.body).toBe("нет ключа");
+    expect(noticeFor(row("a", "running"), names)).toBeNull();
+    expect(
+      noticeFor(row("a", "done", { title: "  ", workdir: "C:\\work\\shop" }), names)?.title,
+    ).toBe("Готово · shop: Новая задача");
+  });
+});
+
+describe("StreamNotifier", () => {
+  test("переходы дают уведомления, снимок — нет, повтор того же статуса — нет", async () => {
+    const { shown, stream, notifier } = setup(false);
+    stream.push(snapshot(row("a", "waiting"), row("b", "running")));
+    await flush();
+    expect(shown).toEqual([]);
+    expect(notifier.running()).toBe(2);
+
+    stream.push(status(row("b", "waiting")));
+    stream.push(status(row("b", "waiting", { updated: 2 })));
+    stream.push(status(row("b", "running")));
+    stream.push(status(row("b", "done")));
+    stream.push(status(row("b", "done")));
+    stream.push(status(row("a", "error", { error: "сбой" })));
+    await flush();
+    expect(shown.map((n) => [n.kind, n.sessionId])).toEqual([
+      ["waiting", "b"],
+      ["done", "b"],
+      ["error", "a"],
+    ]);
+    expect(shown[0]).toMatchObject({
+      title: "Нужно решение · Сайт: Починить вход",
+      workdir: "/w/site",
+    });
+    expect(notifier.running()).toBe(0);
+    notifier.stop();
+  });
+
+  test("задача, открытая в сфокусированном окне, не уведомляется", async () => {
+    const { shown, stream, notifier, state } = setup(true);
+    stream.push(snapshot(row("a", "running")));
+    notifier.setOpenTask("a");
+    stream.push(status(row("a", "waiting")));
+    await flush();
+    expect(shown).toEqual([]);
+
+    // окно не в фокусе — уведомляем и об открытой
+    state.focused = false;
+    stream.push(status(row("a", "done")));
+    await flush();
+    // другая задача в фокусе — уведомляем
+    state.focused = true;
+    stream.push(status(row("c", "done")));
+    await flush();
+    expect(shown.map((n) => n.sessionId)).toEqual(["a", "c"]);
+
+    notifier.setOpenTask(null);
+    stream.push(status(row("a", "waiting")));
+    await flush();
+    expect(shown.map((n) => n.sessionId)).toEqual(["a", "c", "a"]);
+    notifier.stop();
+  });
+
+  test("обрыв: переподключение; изменения за время обрыва уведомляются по новому снимку", async () => {
+    const { shown, stream, notifier } = setup(false);
+    stream.push(snapshot(row("a", "running")));
+    await flush();
+    stream.end();
+    stream.push(snapshot(row("a", "done"), row("n", "waiting")));
+    await flush();
+    expect(stream.opened).toBe(2);
+    expect(shown.map((n) => [n.kind, n.sessionId])).toEqual([
+      ["done", "a"],
+      ["waiting", "n"],
+    ]);
+    stream.push({ event: "session_removed", id: "n" });
+    await flush();
+    expect(notifier.running()).toBe(0);
+    notifier.stop();
+  });
+
+  test("новое подключение заменяет прежний поток; stop — тишина", async () => {
+    const { shown, stream, notifier } = setup(false);
+    stream.push(snapshot(row("a", "running")));
+    await flush();
+    const second = new FakeStream();
+    notifier.connect(client(second));
+    stream.push(status(row("a", "done")));
+    second.push(snapshot(row("a", "running")));
+    await flush();
+    expect(shown).toEqual([]);
+    second.push(status(row("a", "done")));
+    await flush();
+    expect(shown).toHaveLength(1);
+
+    notifier.stop();
+    second.push(status(row("a", "error")));
+    await flush();
+    expect(shown).toHaveLength(1);
+    expect(notifier.running()).toBe(0);
+  });
+});

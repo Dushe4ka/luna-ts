@@ -11,6 +11,7 @@ import {
   type MainBridge,
   openExternal,
   registerIpc,
+  registerOpenTask,
   serverOffline,
 } from "../src/main/ipc.ts";
 import { isWithin } from "../src/main/paths.ts";
@@ -222,7 +223,9 @@ describe("registerIpc", () => {
 
   test("регистрирует все каналы-запросы", () => {
     const { handlers } = setup();
-    const expected = Object.values(IPC).filter((c) => c !== IPC.serverState);
+    // рассылки main → renderer и одностороннее `setOpenTask` — не запросы
+    const notRequests: string[] = [IPC.serverState, IPC.openTask, IPC.setOpenTask];
+    const expected = Object.values(IPC).filter((c) => !notRequests.includes(c));
     expect([...handlers.keys()].sort()).toEqual([...expected].sort());
   });
 
@@ -255,5 +258,26 @@ describe("registerIpc", () => {
       ).rejects.toThrow("недоверенный");
     }
     expect(used).toEqual([]);
+  });
+});
+
+describe("registerOpenTask", () => {
+  test("открытая задача: только от доверенного отправителя и только строка или null", () => {
+    type Ev = { trusted: boolean };
+    const listeners = new Map<string, (event: Ev, ...args: unknown[]) => void>();
+    const got: Array<string | null> = [];
+    registerOpenTask(
+      { on: (channel, fn) => void listeners.set(channel, fn) },
+      (id) => got.push(id),
+      (event: Ev) => event.trusted,
+    );
+    const send = listeners.get(IPC.setOpenTask);
+    expect(send).toBeDefined();
+    send?.({ trusted: true }, "s1");
+    send?.({ trusted: true }, null);
+    send?.({ trusted: false }, "чужое");
+    send?.({ trusted: true }, 42);
+    send?.({ trusted: true }, "x".repeat(10_000));
+    expect(got).toEqual(["s1", null]);
   });
 });

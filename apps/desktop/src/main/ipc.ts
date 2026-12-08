@@ -183,3 +183,27 @@ export function registerIpc<E>(
     bridge.listFiles(str(workdir, "workdir"), str(prefix, "prefix")),
   );
 }
+
+/** Минимум от `ipcMain` для односторонних сообщений (`send` из renderer). */
+export interface IpcMainOnLike<E = unknown> {
+  on(channel: string, listener: (event: E, ...args: unknown[]) => void): unknown;
+}
+
+/** Длиннее id сессии не бывает: прочее — мусор, а не id. */
+const MAX_ID_LENGTH = 256;
+
+/**
+ * Какая задача открыта в окне (`IPC.setOpenTask`, без ответа): уведомитель не шлёт
+ * уведомлений о ней, пока окно в фокусе. Недоверенный отправитель и не строка/`null` —
+ * сообщение отбрасывается.
+ */
+export function registerOpenTask<E>(
+  ipc: IpcMainOnLike<E>,
+  setOpenTask: (id: string | null) => void,
+  isTrusted: (event: E) => boolean,
+): void {
+  ipc.on(IPC.setOpenTask, (event, id) => {
+    if (!isTrusted(event)) return;
+    if (id === null || (typeof id === "string" && id.length <= MAX_ID_LENGTH)) setOpenTask(id);
+  });
+}

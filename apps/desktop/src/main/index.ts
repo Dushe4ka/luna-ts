@@ -1,20 +1,47 @@
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { LunaClient } from "@luna/client";
 import {
   app,
   BrowserWindow,
   clipboard,
   dialog,
+  type IpcMainEvent,
   type IpcMainInvokeEvent,
   ipcMain,
+  Menu,
+  type MenuItemConstructorOptions,
+  Notification,
+  nativeImage,
   net,
   type OpenDialogOptions,
   protocol,
+  screen,
   session,
   shell,
+  Tray,
 } from "electron";
 import { IPC, type ServerState } from "../shared/bridge.ts";
-import { type ExternalDeps, listFiles, openExternal, registerIpc, serverOffline } from "./ipc.ts";
+import {
+  type ExternalDeps,
+  listFiles,
+  openExternal,
+  registerIpc,
+  registerOpenTask,
+  serverOffline,
+} from "./ipc.ts";
+import {
+  handleClose,
+  loadWindowState,
+  MIN_HEIGHT,
+  MIN_WIDTH,
+  quitServer,
+  readJson,
+  saveWindowState,
+  trayBitmap,
+  writeJson,
+} from "./lifecycle.ts";
+import { StreamNotifier, type TaskNotice } from "./notify.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
@@ -27,6 +54,10 @@ import {
   secureWebPreferences,
   withCsp,
 } from "./window.ts";
+
+// Один экземпляр: второй запуск только показывает окно первого (и второго сервера не будет).
+const primary = app.requestSingleInstanceLock();
+if (!primary) app.quit();
 
 // До `ready`: схема app:// — стандартная и безопасная (свой origin, fetch, модули).
 protocol.registerSchemesAsPrivileged([
@@ -53,6 +84,151 @@ const loadedWith = new Map<number, string | null>();
 /** Надзор за сервером; создаётся в `whenReady` (пути `app.getPath` — после готовности). */
 let supervisor: ServerSupervisor | null = null;
 
+/** Главное окно (одно); при закрытии в док/трей оно прячется, а не уничтожается. */
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+/** Выход начат: окно закрывается, а не прячется. */
+let quitting = false;
+/** Остановка сервера при выходе уже идёт / закончена. */
+let quitStarted = false;
+let quitReady = false;
+
+/** Состояние окна и одноразовых подсказок — файлы в userData. */
+const windowStateFile = () => join(app.getPath("userData"), "window-state.json");
+const prefsFile = () => join(app.getPath("userData"), "desktop-state.json");
+
+/** Клиент потока уведомлений и ключ его подключения (адрес + токен). */
+let streamClient: LunaClient | null = null;
+let streamKey: string | null = null;
+/** Показанные уведомления: без ссылки сборщик мусора убирает обработчики щелчка. */
+const liveNotices = new Set<Notification>();
+
+const notifier = new StreamNotifier({
+  show: showNotice,
+  focused: () => mainWindow?.isVisible() === true && mainWindow.isFocused(),
+});
+
+/** Поток уведомлений идёт к текущему серверу: новое подключение — новый поток. */
+function syncNotifier(state: ServerState): void {
+  const conn = supervisor?.current() ?? null;
+  if (state.kind === "ready" && conn !== null) {
+    const key = `${conn.url}\n${conn.token}`;
+    if (key === streamKey) return;
+    streamKey = key;
+    void streamClient?.close();
+    streamClient = new LunaClient({ baseUrl: conn.url, token: conn.token });
+    notifier.connect(streamClient);
+  } else if (state.kind === "failed" || state.kind === "busy-other") {
+    streamKey = null;
+    void streamClient?.close();
+    streamClient = null;
+    notifier.connect(null);
+  }
+}
+
+/** Системное уведомление о задаче; щелчок (и «Открыть» на macOS) — окно на этой задаче. */
+function showNotice(notice: TaskNotice): void {
+  if (!Notification.isSupported()) return;
+  const n = new Notification({
+    title: notice.title,
+    body: notice.body,
+    // кнопки уведомления Electron поддерживает только на macOS; на Windows — щелчок
+    ...(process.platform === "darwin" ? { actions: [{ type: "button", text: "Открыть" }] } : {}),
+  });
+  const open = () => {
+    liveNotices.delete(n);
+    showWindow();
+    mainWindow?.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
+  };
+  n.on("click", open);
+  n.on("action", open);
+  n.on("close", () => liveNotices.delete(n));
+  liveNotices.add(n);
+  n.show();
+}
+
+/** Показать окно (из дока, трея, уведомления, второго запуска); нет окна — создать. */
+function showWindow(): void {
+  const win = mainWindow;
+  if (win === null || win.isDestroyed()) {
+    if (app.isReady()) createWindow();
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+/** Значок в трее (Windows/Linux): «Открыть Luna», «Выйти»; щелчок — окно. */
+function ensureTray(): void {
+  if (tray !== null) return;
+  const icon = nativeImage.createFromBitmap(trayBitmap(32), {
+    width: 32,
+    height: 32,
+    scaleFactor: 2,
+  });
+  tray = new Tray(icon);
+  tray.setToolTip("Luna");
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: "Открыть Luna", click: () => showWindow() },
+      { type: "separator" },
+      { label: "Выйти", click: () => app.quit() },
+    ]),
+  );
+  tray.on("click", () => showWindow());
+}
+
+/** Подсказка трея: на Windows — всплывающая у значка, иначе — уведомление. */
+function showTrayHint(text: string): void {
+  if (process.platform === "win32" && tray !== null) {
+    tray.displayBalloon({ title: "Luna", content: text });
+  } else if (Notification.isSupported()) {
+    new Notification({ title: "Luna", body: text }).show();
+  }
+}
+
+function saveBounds(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  saveWindowState(windowStateFile(), {
+    ...win.getNormalBounds(),
+    maximized: win.isMaximized(),
+  });
+}
+
+/** Спрятать окно; из полноэкранного режима на macOS — сначала выйти (иначе чёрный экран). */
+function hideWindow(win: BrowserWindow): void {
+  if (win.isFullScreen()) {
+    win.once("leave-full-screen", () => win.hide());
+    win.setFullScreen(false);
+  } else {
+    win.hide();
+  }
+}
+
+/** Меню macOS по-русски: «Выйти» (⌘Q) идёт через `before-quit`, как и «Выйти» трея. */
+function setAppMenu(): void {
+  if (process.platform !== "darwin") return;
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: "about", label: "О программе Luna" },
+        { type: "separator" },
+        { role: "hide", label: "Скрыть Luna" },
+        { role: "hideOthers", label: "Скрыть остальные" },
+        { role: "unhide", label: "Показать все" },
+        { type: "separator" },
+        { role: "quit", label: "Выйти" },
+      ],
+    },
+    { role: "editMenu", label: "Правка" },
+    ...(app.isPackaged ? [] : [{ role: "viewMenu" as const, label: "Вид" }]),
+    { role: "windowMenu", label: "Окно" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function makeSupervisor(): ServerSupervisor {
   return new ServerSupervisor({
     binary: binaryFor(app.isPackaged, process.resourcesPath, repoRoot),
@@ -76,6 +252,7 @@ const externalDeps: ExternalDeps = {
 
 function setServerState(state: ServerState): void {
   serverState = state;
+  syncNotifier(state);
   if (state.kind === "ready") serverOrigin = new URL(state.url).origin;
   for (const win of BrowserWindow.getAllWindows()) {
     const id = win.webContents.id;
@@ -106,18 +283,41 @@ const originOf = (url: string): string | null => {
 };
 
 function createWindow(): void {
+  const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
   const win = new BrowserWindow({
-    width: 1100,
-    height: 760,
-    minWidth: 720,
-    minHeight: 520,
+    ...(saved.x !== undefined && saved.y !== undefined ? { x: saved.x, y: saved.y } : {}),
+    width: saved.width,
+    height: saved.height,
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
     show: false,
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : {}),
     webPreferences: secureWebPreferences(join(import.meta.dirname, "../preload/index.cjs")),
   });
+  if (saved.maximized) win.maximize();
+  mainWindow = win;
   win.once("ready-to-show", () => win.show());
   const id = win.webContents.id;
-  win.on("closed", () => loadedWith.delete(id));
+  win.on("closed", () => {
+    loadedWith.delete(id);
+    if (mainWindow === win) mainWindow = null;
+  });
+  // закрытие: macOS — в док, Windows с задачами — в трей (подсказка один раз), иначе выход
+  win.on("close", (event) => {
+    saveBounds(win);
+    handleClose({
+      platform: process.platform,
+      running: () => notifier.running(),
+      quitting: () => quitting,
+      preventDefault: () => event.preventDefault(),
+      hide: () => hideWindow(win),
+      toTray: ensureTray,
+      hintShown: () => readJson(prefsFile()).trayHintShown === true,
+      markHintShown: () =>
+        writeJson(prefsFile(), { ...readJson(prefsFile()), trayHintShown: true }),
+      showHint: showTrayHint,
+    });
+  });
 
   // Внешние ссылки открываем в системном браузере, окна не плодим.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -159,8 +359,24 @@ function serveRenderer(): void {
   });
 }
 
-void app.whenReady().then(async () => {
+/** Доверенный отправитель IPC: только главный кадр своего окна (app:// или dev-сервер). */
+const trustedEvent = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
+  isTrustedSender(
+    event.senderFrame && {
+      url: event.senderFrame.url,
+      isMainFrame: event.senderFrame.parent === null,
+    },
+    appOrigin,
+  );
+
+if (primary) {
+  app.on("second-instance", () => showWindow());
+  void app.whenReady().then(onReady);
+}
+
+async function onReady(): Promise<void> {
   supervisor = makeSupervisor();
+  setAppMenu();
   const sup = supervisor;
   serveRenderer();
   // Один обработчик заголовков на сессию: dev-страница — CSP из cspFor (прежний, в любом
@@ -201,28 +417,52 @@ void app.whenReady().then(async () => {
       openExternal: (url) => openExternal(url, externalDeps),
       listFiles,
     },
-    // только главный кадр своего окна (app:// или dev-сервер)
-    (event: IpcMainInvokeEvent) =>
-      isTrustedSender(
-        event.senderFrame && {
-          url: event.senderFrame.url,
-          isMainFrame: event.senderFrame.parent === null,
-        },
-        appOrigin,
-      ),
+    trustedEvent,
   );
+  registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();
   await Promise.race([started, new Promise((r) => setTimeout(r, FIRST_WINDOW_WAIT_MS))]);
   createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
-});
+  // macOS: щелчок по значку в доке возвращает спрятанное окно
+  app.on("activate", () => showWindow());
+}
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("before-quit", () => supervisor?.stopHealthLoop());
+/**
+ * Выход (меню, ⌘Q, трей): остановить свой сервер, если в нём не идут задачи (`stopIfOurs`),
+ * не дольше `QUIT_TIMEOUT_MS`; затем выйти по-настоящему.
+ */
+app.on("before-quit", (event) => {
+  quitting = true;
+  if (quitReady || supervisor === null) {
+    supervisor?.stopHealthLoop();
+    return;
+  }
+  event.preventDefault();
+  if (quitStarted) return;
+  quitStarted = true;
+  if (mainWindow !== null) saveBounds(mainWindow);
+  notifier.stop();
+  const conn = supervisor.current();
+  const client = conn === null ? null : new LunaClient({ baseUrl: conn.url, token: conn.token });
+  const list = async () => {
+    if (client === null) throw new Error("Сервер Luna недоступен");
+    return client.listAllSessions();
+  };
+  void quitServer(supervisor, list).finally(() => {
+    void client?.close();
+    void streamClient?.close();
+    quitReady = true;
+    app.quit();
+  });
+});
+
+app.on("will-quit", () => {
+  tray?.destroy();
+  tray = null;
+});
