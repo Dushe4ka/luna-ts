@@ -2,15 +2,19 @@
  * `luna server ensure [--json]`: найти работающий локальный сервер или запустить его и
  * напечатать адрес/токен одной строкой JSON. Нужна десктопу (Electron), который сам не
  * тянет `@luna/core`. Работающий сервер другого кода без идущей работы перезапускается,
- * с идущей — не трогается (`busy_other_version`).
+ * с идущей — не трогается (`busy_other_version`). `--replace` перезапускает его и занятым:
+ * десктоп передаёт флаг только после явного подтверждения пользователя («Остановить другую
+ * версию»). В JSON всегда есть `log` — журнал фонового сервера.
  */
 import { PROTOCOL_VERSION } from "@luna/protocol";
 import type { CliDeps } from "../cli.ts";
 import { readTokenFile } from "../server/auth.ts";
-import { BusyOtherVersionError, type EnsureRunningOptions } from "../server/run.ts";
+import { BusyOtherVersionError, type EnsureRunningOptions, logPath } from "../server/run.ts";
 import { VERSION } from "../version.ts";
 
-const USAGE = "usage: luna server {ensure [--json],stop}";
+const USAGE = "usage: luna server {ensure [--json] [--replace],stop}";
+
+const ENSURE_FLAGS = new Set(["--json", "--replace"]);
 
 /** Подмены для тестов: всё, что принимает `ensureRunning` (fingerprint, spawn, kill, …). */
 export type ServerCommandExtras = Partial<Omit<EnsureRunningOptions, "env" | "refuseBusyRestart">>;
@@ -34,11 +38,13 @@ export async function runServerCommand(
     deps.out(`${JSON.stringify({ ok: true, stopped })}\n`);
     return 0;
   }
-  if (sub !== "ensure" || rest.some((a) => a !== "--json")) {
+  if (sub !== "ensure" || rest.some((a) => !ENSURE_FLAGS.has(a))) {
     deps.err(`${USAGE}\n`);
     return 2;
   }
   const json = rest.includes("--json");
+  const replace = rest.includes("--replace");
+  const log = logPath(deps.env);
   const { ensureRunning } = await import("../server/run.ts");
   // токен сервера, который работал до вызова: тот же токен после — значит `started: false`
   const before = new Set<string>();
@@ -50,7 +56,7 @@ export async function runServerCommand(
       onWarn: (text) => deps.err(`${text}\n`),
       ...extras,
       env: deps.env,
-      refuseBusyRestart: true,
+      refuseBusyRestart: !replace,
     });
     const started = !before.has(info.token);
     const result = {
@@ -60,14 +66,22 @@ export async function runServerCommand(
       version: VERSION,
       protocol: PROTOCOL_VERSION,
       started,
+      log,
     };
     deps.out(json ? `${JSON.stringify(result)}\n` : `${info.url}\n`);
     return 0;
   } catch (err) {
     const body =
       err instanceof BusyOtherVersionError
-        ? { ok: false, error: "busy_other_version", version: err.version }
-        : { ok: false, error: err instanceof Error ? err.message : String(err) };
+        ? {
+            ok: false,
+            error: "busy_other_version",
+            version: err.version,
+            // `unknown` — старый сервер не сообщает о работе: повтор не поможет
+            work: err.unknownWork ? "unknown" : "running",
+            log,
+          }
+        : { ok: false, error: err instanceof Error ? err.message : String(err), log };
     if (json) deps.out(`${JSON.stringify(body)}\n`);
     else deps.err(`luna: ${body.error}\n`);
     return 1;

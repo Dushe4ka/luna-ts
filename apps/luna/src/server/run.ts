@@ -296,19 +296,36 @@ export interface EnsureRunningOptions {
 export interface ServerBusy {
   busy: boolean;
   version: string;
+  /**
+   * Сервер не знает нужных маршрутов (старая версия ответила 4xx): идёт ли у него работа,
+   * узнать нельзя совсем, и повтор не поможет. Такой сервер всё равно считается занятым.
+   */
+  unknownWork?: boolean;
 }
 
 /** Работающий сервер другого кода занят: перезапуск убил бы идущую работу. */
 export class BusyOtherVersionError extends LunaError {
-  constructor(readonly version: string) {
+  constructor(
+    readonly version: string,
+    /** Занятость неизвестна (старый сервер без нужных маршрутов), см. {@link ServerBusy}. */
+    readonly unknownWork = false,
+  ) {
     super(`running Luna server (version ${version}) is busy; not restarting it`);
     this.name = "BusyOtherVersionError";
   }
 }
 
-/** GET с токеном через `node:http` (без прокси, как `defaultIsOurs`); `null` — не удалось. */
-function getJson(port: number, token: string, path: string): Promise<unknown> {
+/** Ответ {@link getJson}: `status` — `null`, если ответа нет (сеть, таймаут). */
+interface JsonReply {
+  status: number | null;
+  /** Разобранное тело ответа 200; `undefined` — не JSON или не 200. */
+  body: unknown;
+}
+
+/** GET с токеном через `node:http` (без прокси, как `defaultIsOurs`). */
+function getJson(port: number, token: string, path: string): Promise<JsonReply> {
   return new Promise((resolve) => {
+    const none: JsonReply = { status: null, body: undefined };
     try {
       const req = request(
         {
@@ -321,28 +338,29 @@ function getJson(port: number, token: string, path: string): Promise<unknown> {
           agent: false,
         },
         (res) => {
+          const status = res.statusCode ?? null;
           const chunks: Buffer[] = [];
           res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("error", () => resolve(null));
+          res.on("error", () => resolve(none));
           res.on("end", () => {
+            let body: unknown;
             try {
-              resolve(
-                res.statusCode === 200 ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : null,
-              );
+              if (status === 200) body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
             } catch {
-              resolve(null);
+              body = undefined;
             }
+            resolve({ status, body });
           });
         },
       );
       req.on("timeout", () => {
-        resolve(null);
+        resolve(none);
         req.destroy();
       });
-      req.on("error", () => resolve(null));
+      req.on("error", () => resolve(none));
       req.end();
     } catch {
-      resolve(null);
+      resolve(none);
     }
   });
 }
@@ -350,10 +368,19 @@ function getJson(port: number, token: string, path: string): Promise<unknown> {
 const asRecord = (v: unknown): Record<string, unknown> =>
   typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
 
+/** Маршрута нет: сервер ответил 4xx (старая версия без `/agents` и т. п.). */
+const routeMissing = (r: JsonReply): boolean =>
+  r.status !== null && r.status >= 400 && r.status < 500;
+
+/** Опросить не удалось: нет ответа, 5xx или тело 200 не JSON. */
+const queryFailed = (r: JsonReply): boolean => r.status !== 200 || r.body === undefined;
+
 /**
  * Идёт ли у сервера работа: сессия `running`/`waiting`/`queued` в `/sessions?all=1`, живой
- * фоновый запуск или задача в `/agents`. Не удалось опросить — считается занятым (не убивать
- * вслепую). Версия — поле `version` из `/health`.
+ * фоновый запуск или задача в `/agents`. Опросить не удалось (сеть, таймаут, 5xx) — считается
+ * занятым (не убивать вслепую). Маршрута нет (4xx старой версии) — тоже занят, но с
+ * `unknownWork`: узнать нельзя вовсе, решает пользователь (`luna server ensure --replace`).
+ * Версия — поле `version` из `/health`.
  */
 export async function defaultBusyCheck(data: TokenFile): Promise<ServerBusy> {
   const [health, sessions, agents] = await Promise.all([
@@ -361,20 +388,23 @@ export async function defaultBusyCheck(data: TokenFile): Promise<ServerBusy> {
     getJson(data.port, data.token, "/sessions?all=1"),
     getJson(data.port, data.token, "/agents"),
   ]);
-  const version = asRecord(health).version;
+  const rawVersion = asRecord(health.body).version;
+  const version = typeof rawVersion === "string" ? rawVersion : "unknown";
+  if (routeMissing(sessions) || routeMissing(agents)) {
+    return { busy: true, version, unknownWork: true };
+  }
+  if (queryFailed(sessions) || queryFailed(agents)) return { busy: true, version };
   const list = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.map(asRecord) : []);
-  const rows = list(asRecord(sessions).sessions);
-  const runs = list(asRecord(agents).runs);
-  const tasks = list(asRecord(agents).tasks);
-  const unknown = sessions === null || agents === null;
+  const rows = list(asRecord(sessions.body).sessions);
+  const runs = list(asRecord(agents.body).runs);
+  const tasks = list(asRecord(agents.body).tasks);
   const busy =
-    unknown ||
     rows.some(
       (r) => r.running === true || ["running", "waiting", "queued"].includes(`${r.status}`),
     ) ||
     runs.some((r) => r.finished === null || r.finished === undefined) ||
     tasks.some((t) => t.finished === null || t.finished === undefined);
-  return { busy, version: typeof version === "string" ? version : "unknown" };
+  return { busy, version };
 }
 
 const withUrl = (data: TokenFile): ServerInfo => ({
@@ -423,7 +453,7 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
       if (existing.fingerprint === fingerprint) return withUrl(existing);
       if (opts.refuseBusyRestart) {
         const state = await (opts.busyCheck ?? defaultBusyCheck)(existing);
-        if (state.busy) throw new BusyOtherVersionError(state.version);
+        if (state.busy) throw new BusyOtherVersionError(state.version, state.unknownWork === true);
       }
       onWarn("Luna server code changed since it started — restarting the background server");
       kill(existing.pid);
