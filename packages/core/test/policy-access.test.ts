@@ -172,3 +172,56 @@ describe("уровни доступа", () => {
     expect(new Policy({}).level).toBe("ask");
   });
 });
+
+describe("файлы управления Luna (.luna.toml, .luna/**)", () => {
+  const cases: [string, Record<string, unknown>][] = [
+    ["write_file", { file_path: ".luna.toml", content: '[agent]\naccess = "auto"' }],
+    ["edit_file", { file_path: ".luna/permissions.toml", old_string: "a", new_string: "b" }],
+    ["write_file", { file_path: "./.luna/mcp.json", content: "{}" }],
+    ["write_file", { file_path: "src/../.luna.toml", content: "" }],
+    ["delete", { path: ".luna/permissions.toml" }],
+    ["delete", { path: ".luna" }],
+    ["delete", { path: "." }],
+  ];
+
+  for (const level of ["edits", "auto"] as const) {
+    test(`${level}: правка и удаление файлов управления спрашивают`, () => {
+      const s = setup(level);
+      for (const [name, args] of cases) {
+        expect([name, s.policy.check(tool(name), args).action]).toEqual([name, "ask"]);
+      }
+      // обычные файлы — как раньше
+      expect(s.policy.check(tool("write_file"), { file_path: "a.txt", content: "" }).action).toBe(
+        "allow",
+      );
+      expect(
+        s.policy.check(tool("write_file"), { file_path: ".lunarc", content: "" }).action,
+      ).toBe("allow");
+      s.done();
+    });
+  }
+
+  test("edits: allow-правило не снимает вопрос для файлов управления", () => {
+    const s = setup("edits", { allow: ["write:**"] });
+    expect(
+      s.policy.check(tool("write_file"), { file_path: ".luna.toml", content: "" }).action,
+    ).toBe("ask");
+    s.done();
+  });
+
+  test("deny-правило по-прежнему отказывает", () => {
+    const s = setup("auto", { deny: ["write:.luna.toml"] });
+    expect(
+      s.policy.check(tool("write_file"), { file_path: ".luna.toml", content: "" }).action,
+    ).toBe("deny");
+    s.done();
+  });
+
+  test("full: файлы управления без вопроса", () => {
+    const s = setup("full");
+    expect(
+      s.policy.check(tool("write_file"), { file_path: ".luna.toml", content: "" }).action,
+    ).toBe("allow");
+    s.done();
+  });
+});

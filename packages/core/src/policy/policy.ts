@@ -171,6 +171,21 @@ const ANCHORED_TOOLS: ReadonlySet<string> = new Set(["read_file", ...MUTATING_FI
 /** Путь из {@link Policy.rel} вне проекта (`full`): абсолютный, у пути проекта такого вида нет. */
 const isOutside = (rel: string): boolean => rel.startsWith("/") || /^[A-Za-z]:\//.test(rel);
 
+/**
+ * Файл управления Luna в проекте: `.luna.toml` или что угодно под `.luna/` (правила, хуки,
+ * MCP, команды). Правка такого файла меняет права самого агента (`[agent] access`,
+ * `verify_command`, allow-правила), поэтому ниже `full` она всегда спрашивает. Для `delete`
+ * сюда же попадает корень проекта — удаление его целиком сносит и `.luna/`.
+ */
+export function isControlFile(rel: string, opts: { foldCase?: boolean; delete?: boolean } = {}) {
+  let lo = 0;
+  while (lo < rel.length && rel[lo] === "/") lo++;
+  let path = posixNormpath(rel.slice(lo) || ".");
+  if (opts.foldCase) path = path.toLowerCase();
+  if (opts.delete && path === ".") return true;
+  return path === ".luna.toml" || path === ".luna" || path.startsWith(".luna/");
+}
+
 /** Аргумент `args[key]` как Python `args.get(key)` (только собственные поля). */
 const arg = (args: Record<string, unknown>, key: string): unknown =>
   Object.hasOwn(args, key) ? args[key] : undefined;
@@ -298,12 +313,20 @@ export class Policy {
       };
     }
     const level = this.level;
-    if (match === "allow" || level === "full") return { action: "allow" };
-    if (level === "auto" && match !== "ask") return { action: "allow" };
-    if (level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {
+    // ниже `full` правка файлов управления Luna — всегда вопрос, даже при allow-правиле:
+    // иначе `edits` / `auto` повышают себе доступ, переписав `.luna.toml` или `.luna/**`
+    const control =
+      level !== "full" &&
+      MUTATING_FILE_TOOLS.has(name) &&
+      rel !== "" &&
+      !isOutside(rel) &&
+      isControlFile(rel, { foldCase: this.rules.foldCase, delete: name === "delete" });
+    if (!control && (match === "allow" || level === "full")) return { action: "allow" };
+    if (!control && level === "auto" && match !== "ask") return { action: "allow" };
+    if (!control && level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {
       return { action: "allow" };
     }
-    if (match === "ask" || needsApproval) {
+    if (control || match === "ask" || needsApproval) {
       const request: ApprovalRequest = {
         call_id: "",
         name,

@@ -1,9 +1,18 @@
 // apps/luna/test/server-access.test.ts
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { FakeProvider } from "@luna/core";
 import { setProjectAccess } from "../src/config/config.ts";
-import { cleanup, type Env, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
+import {
+  cleanup,
+  type Env,
+  makeApp,
+  makeEnv,
+  type Served,
+  send,
+  serve,
+} from "./support/server.ts";
 
 let tmp: string;
 let env: Env;
@@ -76,4 +85,46 @@ test("без access сессия следует конфигу", async () => {
   expect((await state(id)).access).toBe("ask");
   writeFileSync(join(wd, ".luna.toml"), '[agent]\naccess = "edits"\n');
   expect((await state(id)).access).toBe("edits");
+});
+
+test("уровень из конфига фиксируется на ход: правка .luna.toml посреди хода — со следующего", async () => {
+  await s.close();
+  let edited = false;
+  s = serve(
+    makeApp(env, {
+      default: [
+        FakeProvider.call("write_file", { file_path: "a.txt", content: "x" }, "w1"),
+        FakeProvider.text("отказано"),
+        FakeProvider.call("write_file", { file_path: "b.txt", content: "x" }, "w2"),
+        FakeProvider.text("готово"),
+      ],
+      turnDeps: {
+        // ручная правка конфига уже после подготовки хода
+        beforeTurn: async () => {
+          if (edited) return;
+          edited = true;
+          writeFileSync(join(wd, ".luna.toml"), '[agent]\naccess = "edits"\n');
+        },
+      },
+    }),
+  );
+  const { id } = (await (await create({})).json()) as { id: string };
+  const first = await send(s, id, wd, "раз", { decide: { type: "reject" } });
+  expect(first.events.some((e) => e.event === "approval_needed")).toBe(true);
+  expect(existsSync(join(wd, "a.txt"))).toBe(false);
+  const second = await send(s, id, wd, "два");
+  expect(second.events.some((e) => e.event === "approval_needed")).toBe(false);
+  expect(existsSync(join(wd, "b.txt"))).toBe(true);
+});
+
+test("/access сессии действует сразу, без нового хода", async () => {
+  await s.close();
+  const app = makeApp(env, {});
+  s = serve(app);
+  const { id } = (await (await create({})).json()) as { id: string };
+  const runtime = await app.state.runtimes.get(id, wd);
+  runtime.beginTurn();
+  expect(runtime.turnAccess()).toBe("ask");
+  runtime.setAccess("edits");
+  expect(runtime.turnAccess()).toBe("edits");
 });

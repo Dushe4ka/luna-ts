@@ -141,6 +141,10 @@ export class SessionRuntime {
   private readonly waitListeners = new Set<(waiting: boolean) => void>();
   /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
   private lastGood: LunaConfig | null = null;
+  /** Уровень доступа из конфига при последнем удачном чтении (без уровня сессии). */
+  private lastConfigAccess: AccessLevel | null = null;
+  /** Уровень доступа из конфига, закреплённый подготовкой хода ({@link beginTurn}). */
+  private turnConfigAccess: AccessLevel | null = null;
 
   constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
     this.state = state;
@@ -226,11 +230,32 @@ export class SessionRuntime {
    * заменяется конфигом по умолчанию.
    */
   config(): LunaConfig {
-    const cfg = this.withSession(
-      loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir }),
-    );
+    const base = loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir });
+    const cfg = this.withSession(base);
     this.lastGood = cfg;
+    this.lastConfigAccess = base.access;
     return cfg;
+  }
+
+  /**
+   * Подготовка хода: свежий конфиг (неверный — {@link LunaConfigError}, ход не начинается)
+   * и уровень доступа из конфига, закреплённый до следующего хода. Ручная правка
+   * `.luna.toml` посреди хода уровень не меняет, а политика не перечитывает конфиг на каждом
+   * вызове инструмента.
+   */
+  beginTurn(): LunaConfig {
+    const cfg = this.config();
+    this.turnConfigAccess = this.lastConfigAccess;
+    return cfg;
+  }
+
+  /**
+   * Уровень доступа для политики и рабочей папки агента: уровень сессии (`/access` действует
+   * сразу), иначе уровень из конфига, закреплённый подготовкой хода; до первого хода — из
+   * конфига сейчас.
+   */
+  turnAccess(): AccessLevel {
+    return this.state.access ?? this.turnConfigAccess ?? this.displayConfig().access;
   }
 
   /**
@@ -266,9 +291,8 @@ export class SessionRuntime {
 
   /**
    * Действующий уровень доступа: уровень сессии, иначе из конфига (папка из
-   * `[access.projects]`, пользовательский и проектный конфиг). Политика и рабочая папка
-   * агента читают его на каждом вызове, поэтому `/access` действует без пересборки. Неверный
-   * конфиг даёт `ask` (fail closed).
+   * `[access.projects]`, пользовательский и проектный конфиг) — свежий, для показа. Политика
+   * берёт {@link turnAccess}. Неверный конфиг даёт `ask` (fail closed).
    */
   access(): AccessLevel {
     return this.state.access ?? this.displayConfig().access;
@@ -765,8 +789,9 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
       planFlag: () => runtime.state.plan,
       extraSystem: () => runtime.personalNote(),
-      // уровень доступа сессии: `/access` действует со следующего вызова инструмента
-      accessLevel: () => runtime.access(),
+      // уровень доступа сессии: `/access` действует со следующего вызова инструмента, уровень
+      // из конфига закреплён на ход (`beginTurn`)
+      accessLevel: () => runtime.turnAccess(),
       // хуки pipeline берут последний удачный конфиг; удачного не было — pipeline молчит
       hooks: makeHooks(
         () => (runtime.hadGoodConfig ? runtime.state : null),

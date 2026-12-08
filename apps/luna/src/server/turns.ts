@@ -175,8 +175,8 @@ async function launch(
       throw new TypeError("content must be a string");
     }
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
-    // уже собран с прежним
-    runtime.config();
+    // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
+    runtime.beginTurn();
     // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
     bundle = await runtime.bundle();
     prepared = deps.prepareTurn(runtime.state, body.content, {
