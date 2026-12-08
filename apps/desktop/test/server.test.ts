@@ -91,6 +91,27 @@ describe("ServerSupervisor", () => {
     expect(calls[0]).toEqual(["luna", "server", "ensure", "--json"]);
   });
 
+  test("current(): соединение доступно уже в onState(ready), после неудачи — null", async () => {
+    const seen: Array<string | null> = [];
+    const sup: ServerSupervisor = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      spawn: scripted(READY).spawn,
+      timers: noTimers,
+      onState: (s) => {
+        if (s.kind === "ready") seen.push(sup.current()?.token ?? null);
+      },
+    });
+    expect(sup.current()).toBeNull();
+    await sup.start();
+    expect(seen).toEqual(["SECRET"]);
+    expect(sup.current()?.url).toBe("http://127.0.0.1:1");
+    const busy = make(scripted('{"ok":false,"error":"busy_other_version"}').spawn, []);
+    await busy.start();
+    expect(busy.current()).toBeNull();
+  });
+
   test("busy_other_version → busy-other с версией", async () => {
     const states: ServerState[] = [];
     const sup = make(

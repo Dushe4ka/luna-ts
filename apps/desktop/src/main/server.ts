@@ -89,6 +89,11 @@ export class ServerSupervisor {
     };
   }
 
+  /** Текущее подключение (уже выставлено к моменту `onState(ready)`); `null` — сервера нет. */
+  current(): ServerConnection | null {
+    return this.connection;
+  }
+
   /** Запустить (или найти) сервер. `null` — сервера нет (состояние уже сообщено). */
   async start(): Promise<ServerConnection | null> {
     const { onState, logPath } = this.opts;

@@ -1,7 +1,33 @@
-import { contextBridge } from "electron";
-import type { LunaBridge } from "../shared/bridge.ts";
+// Мост preload: renderer видит только `window.luna`, без Node и без `ipcRenderer` целиком.
+import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
+import { IPC, type LunaBridge, type Platform, type ServerState } from "../shared/bridge.ts";
 
-// Заглушка моста: реальные методы появятся в следующих задачах.
-const bridge: Partial<LunaBridge> = {};
+const bridge: LunaBridge = {
+  server: () => ipcRenderer.invoke(IPC.server),
+  onServerState(cb) {
+    // `fresh` — рассылка уже пришла: ответ на запрос текущего состояния устарел
+    let fresh = false;
+    let active = true;
+    const listener = (_event: IpcRendererEvent, state: ServerState) => {
+      fresh = true;
+      cb(state);
+    };
+    ipcRenderer.on(IPC.serverState, listener);
+    // текущее состояние — сразу: рассылка могла пройти до подписки
+    void ipcRenderer.invoke(IPC.getServerState).then((state: ServerState) => {
+      if (active && !fresh) cb(state);
+    });
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(IPC.serverState, listener);
+    };
+  },
+  retryServer: () => ipcRenderer.invoke(IPC.retryServer),
+  pickFolder: () => ipcRenderer.invoke(IPC.pickFolder),
+  openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
+  openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
+  listFiles: (workdir, prefix) => ipcRenderer.invoke(IPC.listFiles, workdir, prefix),
+  platform: process.platform as Platform,
+};
 
 contextBridge.exposeInMainWorld("luna", bridge);

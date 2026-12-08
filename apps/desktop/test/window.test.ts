@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { cspFor, isExternalUrl, secureWebPreferences } from "../src/main/window.ts";
+import { join } from "node:path";
+import {
+  APP_ORIGIN,
+  appAssetPath,
+  corsFor,
+  cspFor,
+  isExternalUrl,
+  secureWebPreferences,
+  withCsp,
+} from "../src/main/window.ts";
 
 describe("окно", () => {
   test("безопасные webPreferences", () => {
@@ -38,5 +47,78 @@ describe("окно", () => {
     expect(isExternalUrl("file:///app/index.html")).toBe(false);
     expect(isExternalUrl("http://localhost:5173/x", "http://localhost:5173")).toBe(false);
     expect(isExternalUrl("http://localhost:5174/x", "http://localhost:5173")).toBe(true);
+  });
+});
+
+describe("протокол app://", () => {
+  const dir = join("/opt", "Luna", "renderer");
+  test("корень и файлы из каталога сборки", () => {
+    expect(APP_ORIGIN).toBe("app://bundle");
+    expect(appAssetPath(dir, "app://bundle/")).toBe(join(dir, "index.html"));
+    expect(appAssetPath(dir, "app://bundle/index.html")).toBe(join(dir, "index.html"));
+    expect(appAssetPath(dir, "app://bundle/assets/index-abc.js?x=1#y")).toBe(
+      join(dir, "assets", "index-abc.js"),
+    );
+    expect(appAssetPath(dir, "app://bundle/fonts/%D0%A8%D1%80%D0%B8%D1%84%D1%82.woff2")).toBe(
+      join(dir, "fonts", "Шрифт.woff2"),
+    );
+  });
+  test("выход за каталог и чужой хост отклоняются", () => {
+    // буквальные `..`/`%2e%2e` сворачивает парсер URL: результат остаётся внутри каталога
+    expect(appAssetPath(dir, "app://bundle/../secret")).toBe(join(dir, "secret"));
+    expect(appAssetPath(dir, "app://bundle/%2e%2e/%2e%2e/etc/passwd")).toBe(
+      join(dir, "etc", "passwd"),
+    );
+    expect(appAssetPath(dir, "app://bundle/assets/..%2f..%2f..%2fetc%2fpasswd")).toBeNull();
+    expect(appAssetPath(dir, "app://bundle/assets/..%5c..%5csecret")).toBeNull();
+    expect(appAssetPath(dir, "app://bundle/a%00.js")).toBeNull();
+    expect(appAssetPath(dir, "app://other/index.html")).toBeNull();
+    expect(appAssetPath(dir, "https://bundle/index.html")).toBeNull();
+    expect(appAssetPath(dir, "app://bundle/%E0%A4%A")).toBeNull();
+    expect(appAssetPath(dir, "не url")).toBeNull();
+  });
+});
+
+describe("заголовок CSP", () => {
+  test("старый CSP в любом регистре убирается, ставится наш", () => {
+    const headers = withCsp(
+      {
+        "content-security-policy": ["default-src *"],
+        "Content-Security-Policy-Report-Only": ["x"],
+        "CONTENT-SECURITY-POLICY": ["y"],
+        "Content-Type": ["text/html"],
+      },
+      "default-src 'self'",
+    );
+    expect(headers).toEqual({
+      "Content-Security-Policy-Report-Only": ["x"],
+      "Content-Type": ["text/html"],
+      "Content-Security-Policy": ["default-src 'self'"],
+    });
+    expect(withCsp(undefined, "a")).toEqual({ "Content-Security-Policy": ["a"] });
+  });
+});
+
+describe("CORS ответов сервера для окна", () => {
+  test("ответ получает разрешение только для origin окна", () => {
+    const r = corsFor(
+      "GET",
+      { "content-type": ["application/json"], "access-control-allow-origin": ["*"] },
+      "app://bundle",
+    );
+    expect(r.statusLine).toBeUndefined();
+    expect(r.responseHeaders).toEqual({
+      "content-type": ["application/json"],
+      "Access-Control-Allow-Origin": ["app://bundle"],
+      "Access-Control-Allow-Headers": ["Authorization, Content-Type"],
+      "Access-Control-Allow-Methods": ["GET, POST, PATCH, DELETE"],
+      "Access-Control-Max-Age": ["600"],
+      Vary: ["Origin"],
+    });
+  });
+  test("preflight OPTIONS (сервер ответил 401 без токена) — 204", () => {
+    const r = corsFor("OPTIONS", { "Content-Type": ["application/json"] }, "app://bundle");
+    expect(r.statusLine).toBe("HTTP/1.1 204 No Content");
+    expect(r.responseHeaders["Access-Control-Allow-Origin"]).toEqual(["app://bundle"]);
   });
 });

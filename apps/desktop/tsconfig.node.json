@@ -6,6 +6,6 @@
     "jsx": "react-jsx",
     "jsxImportSource": "react"
   },
-  "exclude": ["node_modules", "out"],
+  "exclude": ["node_modules", "out", "test/renderer"],
   "include": ["electron.vite.config.ts", "src/main", "src/preload", "src/shared", "test"]
 }

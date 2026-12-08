@@ -6,6 +6,8 @@ import { isDir, isFile, isWithin, isWithinReal } from "@luna/core";
 
 const repo = join(import.meta.dir, "../../..");
 const HOME = "packages/core/src/util/fsx.ts";
+// десктоп (Electron) не может импортировать @luna/core: одна копия, равенство — в его тестах
+const DESKTOP_COPY = "apps/desktop/src/main/paths.ts";
 const BODY = /startsWith\(`\.\.\$\{sep\}`\)/;
 
 describe("fsx", () => {
@@ -64,7 +66,8 @@ describe("fsx", () => {
       const rel = file.replaceAll("\\", "/");
       const text = readFileSync(join(repo, file), "utf8");
       // и копия тела (метод `under`, лямбда): проверка «не выходит через `..`»
-      if (rel !== HOME && (copy.test(text) || BODY.test(text))) offenders.push(rel);
+      if (rel === HOME || rel === DESKTOP_COPY) continue;
+      if (copy.test(text) || BODY.test(text)) offenders.push(rel);
     }
     expect(offenders).toEqual([]);
   });
