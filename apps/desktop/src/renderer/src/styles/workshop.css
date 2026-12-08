@@ -386,6 +386,11 @@
   background: color-mix(in srgb, var(--accent) 8%, var(--surface));
 }
 
+/* Список обрезает края по ширине: рамка фокуса — внутри строки, а не за краем. */
+.task:focus-visible {
+  outline-offset: -2px;
+}
+
 .task[aria-current="true"] {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
@@ -533,6 +538,17 @@
 /* Точка в строке задачи — на линии названия. */
 .task > .status-dot {
   margin-top: 7px;
+}
+
+/* «Меньше движения» в настройках окна: точка «идёт» неподвижна, как при системной. */
+@media (prefers-reduced-motion: reduce) {
+  .status-dot--running {
+    animation: none;
+  }
+}
+
+:root[data-motion="reduce"] .status-dot--running {
+  animation: none;
 }
 
 @keyframes status-pulse {

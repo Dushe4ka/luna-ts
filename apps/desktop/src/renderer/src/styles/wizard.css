@@ -154,3 +154,7 @@
     animation: none;
   }
 }
+
+:root[data-motion="reduce"] .connecting__title--pending {
+  animation: none;
+}

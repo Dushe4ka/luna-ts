@@ -777,6 +777,11 @@ details[open] > .disclosure::before {
   }
 }
 
+:root[data-motion="reduce"] .thinking__dots i,
+:root[data-motion="reduce"] .step__pulse {
+  animation: none;
+}
+
 /* ---------- Место под поле ввода ---------- */
 
 .chat__bottom {
