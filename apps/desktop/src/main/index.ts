@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LunaClient } from "@luna/client";
@@ -50,6 +50,15 @@ import {
   secureWebPreferences,
   withCsp,
 } from "./window.ts";
+
+// e2e (и отладка): свой каталог данных окна вместо настоящего — до lock'а одного экземпляра,
+// он лежит в userData. Журналы — туда же (на macOS они иначе идут в ~/Library/Logs).
+const dataDir = process.env.LUNA_DESKTOP_DATA_DIR;
+if (dataDir !== undefined && dataDir !== "") {
+  app.setPath("userData", dataDir);
+  mkdirSync(join(dataDir, "logs"), { recursive: true });
+  app.setAppLogsPath(join(dataDir, "logs"));
+}
 
 // Один экземпляр: второй запуск только показывает окно первого (и второго сервера не будет).
 const primary = app.requestSingleInstanceLock();

@@ -1,0 +1,197 @@
+// e2e: настоящее окно Electron (собранное, app:// с CSP) + настоящий сервер Luna + поддельная
+// модель. Один запуск приложения на все сценарии: они идут по порядку и продолжают друг друга.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type ElectronApplication, expect, type Locator, type Page, test } from "@playwright/test";
+import {
+  alive,
+  cleanup,
+  type E2eEnv,
+  launchApp,
+  makeEnv,
+  serverPid,
+  stubFolderDialog,
+} from "./fixtures.ts";
+
+test.describe.configure({ mode: "serial" });
+
+let e2e: E2eEnv;
+let app: ElectronApplication;
+let page: Page;
+let failed = false;
+/** Приложение уже закрыто (сценарий 7). */
+let closed = false;
+/** pid сервера Luna этого запуска — для проверки после выхода. */
+let pid: number | null = null;
+
+test.beforeAll(async () => {
+  e2e = await makeEnv();
+  ({ app, page } = await launchApp(e2e));
+  await app.context().tracing.start({ screenshots: true, snapshots: true });
+});
+
+test.afterEach(async ({}, testInfo) => {
+  if (testInfo.status !== testInfo.expectedStatus) failed = true;
+});
+
+test.afterAll(async ({}, testInfo) => {
+  if (app !== undefined && !closed) {
+    await stopTrace(testInfo.outputPath("electron-trace.zip"));
+    await app.close().catch(() => {});
+  }
+  // свой сервер Luna — только он, по pid этого запуска
+  if (pid !== null && alive(pid)) {
+    try {
+      process.kill(pid);
+    } catch {
+      // уже завершился
+    }
+  }
+  await e2e?.fake.close();
+  if (e2e !== undefined) cleanup(e2e);
+});
+
+/** Остановить трассу; сохранить — только если что-то упало (CI выкладывает её артефактом). */
+async function stopTrace(path: string): Promise<void> {
+  await app
+    .context()
+    .tracing.stop(failed ? { path } : {})
+    .catch(() => {});
+}
+
+const rail = () => page.getByRole("navigation", { name: "Проекты" });
+/** Кнопка проекта в полосе: подпись начинается с имени (дальше — «: идёт работа» и т. п.). */
+const railItem = (name: string) =>
+  rail().getByRole("button", { name: new RegExp(`^${name}(:|$)`) });
+const tasks = () => page.getByRole("list", { name: "Задачи" });
+const taskRow = (n: number) => tasks().getByRole("listitem").nth(n).getByRole("button");
+const composer = () => page.getByRole("combobox", { name: "Сообщение для Luna" });
+const feed = () => page.getByRole("log", { name: "Лента задачи" });
+
+async function send(text: string): Promise<void> {
+  const box = composer();
+  await expect(box).toBeEnabled();
+  await box.fill(text);
+  await box.press("Enter");
+}
+
+async function addFolder(path: string, name: string): Promise<Locator> {
+  await stubFolderDialog(app, path);
+  await rail().getByRole("button", { name: "Открыть папку" }).click();
+  const item = railItem(name);
+  await expect(item).toBeVisible();
+  return item;
+}
+
+test("1. запуск без мастера, «+» добавляет папку с кириллицей и пробелом", async () => {
+  // продакшен-путь окна: app:// (не dev-сервер Vite)
+  expect(page.url()).toMatch(/^app:\/\//);
+  await expect(rail()).toBeVisible({ timeout: 30_000 });
+  // модель настроена (свой сервер) — мастера нет, сразу «Мастерская»
+  await expect(page.getByText("Откройте папку или начните в Личном")).toBeVisible();
+  // данные окна и сервер — только временные: не настоящий userData и не чужой сервер
+  const userData = await app.evaluate(({ app: electronApp }) => electronApp.getPath("userData"));
+  expect(userData).toBe(e2e.appData);
+  pid = serverPid(e2e);
+  expect(pid).not.toBeNull();
+
+  const site = await addFolder(e2e.site, "сайт");
+  await expect(site).toHaveAttribute("aria-current", "true");
+  await expect(page.getByRole("heading", { name: "сайт" })).toBeVisible();
+});
+
+test("2. задача пишет файл после «Разрешить»; done → открыть → idle", async () => {
+  const gate = e2e.fake.holdAfterTool();
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await send("напиши файл hello.txt");
+  const card = page.locator("fieldset.approval");
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "Разрешить" }).click();
+  await expect.poll(() => existsSync(join(e2e.site, "hello.txt"))).toBe(true);
+  expect(readFileSync(join(e2e.site, "hello.txt"), "utf8")).toBe("привет из e2e\n");
+
+  // уйти из задачи, пока модель не ответила: итог увидим в списке как «готово»
+  await railItem("сайт").click();
+  await expect(page.getByText("Выберите задачу или начните новую")).toBeVisible();
+  gate.open();
+  const row = taskRow(0);
+  await expect(row).toHaveClass(/task--done/, { timeout: 20_000 });
+  await expect(row).toContainText("готово");
+
+  await row.click();
+  await expect(feed()).toContainText("Готово: файл записан.");
+  await expect(taskRow(0)).toHaveClass(/task--idle/);
+});
+
+test("3. две задачи в двух проектах идут параллельно и обе готовы", async () => {
+  const gate = e2e.fake.hold("параллельно");
+  // проект «сайт» уже выбран: новая задача в нём
+  await railItem("сайт").click();
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await send("первая задача параллельно");
+  await expect.poll(() => e2e.fake.inFlight()).toBe(1);
+
+  await addFolder(e2e.second, "второй проект");
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await send("вторая задача параллельно");
+  // обе задачи ждут модель одновременно
+  await expect.poll(() => e2e.fake.inFlight()).toBe(2);
+  expect(e2e.fake.maxInFlight()).toBeGreaterThanOrEqual(2);
+
+  // закрыть открытую задачу, чтобы итог остался «готово», и отпустить модель
+  await railItem("второй проект").click();
+  gate.open();
+  await expect(taskRow(0)).toHaveClass(/task--done/, { timeout: 20_000 });
+  await railItem("сайт").click();
+  await expect(tasks().locator(".task--done")).toHaveCount(1, { timeout: 20_000 });
+  await expect(tasks().locator(".task--done")).toContainText("первая задача параллельно");
+});
+
+test("4. «Личное»: вопрос-ответ не создаёт папку материалов", async () => {
+  await railItem("Личное").click();
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await send("Сколько будет 2+2?");
+  await expect(feed()).toContainText("Ответ Luna: Сколько будет 2+2?");
+  // папка «Личного» есть (с кириллицей в пути), но папки беседы в ней нет
+  expect(existsSync(e2e.personal)).toBe(true);
+  const dirs = readdirSync(e2e.personal, { withFileTypes: true }).filter(
+    (d) => d.isDirectory() && !d.name.startsWith("."),
+  );
+  expect(dirs.map((d) => d.name)).toEqual([]);
+});
+
+test("6. «Проверить подключение» — модель вызывает инструменты", async () => {
+  await rail().getByRole("button", { name: "Настройки" }).click();
+  const settings = page.getByRole("region", { name: "Настройки" });
+  await expect(settings).toBeVisible();
+  await settings.getByRole("button", { name: "Модель и сервер" }).click();
+  await settings.getByRole("button", { name: "Проверить подключение" }).click();
+  await expect(settings.getByText("Модель вызывает инструменты")).toBeVisible();
+  await expect(settings.getByText(/Окно контекста: 32\s768 токенов/)).toBeVisible();
+});
+
+test("5. «Без интернета» — в строке статуса «● Офлайн»", async () => {
+  const settings = page.getByRole("region", { name: "Настройки" });
+  await settings.getByRole("button", { name: "Без интернета" }).click();
+  const toggle = settings.getByRole("switch", { name: "Работать без интернета" });
+  // щелчок по подписи, как у человека: сам флажок прикрыт нарисованной дорожкой
+  await settings.getByText("Работать без интернета").click();
+  await expect(toggle).toBeChecked();
+  await settings.getByRole("button", { name: "Назад" }).click();
+  await expect(settings).toBeHidden();
+  // открыта задача «Личного» из сценария 4
+  await expect(page.locator(".status-line__offline")).toHaveText("● Офлайн");
+});
+
+test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {
+  const appPid = app.process().pid;
+  expect(pid).not.toBeNull();
+  expect(alive(pid as number)).toBe(true);
+  await stopTrace(testInfo.outputPath("electron-trace.zip"));
+  closed = true;
+  await app.close();
+  await expect.poll(() => alive(pid as number), { timeout: 15_000 }).toBe(false);
+  if (appPid !== undefined) expect(alive(appPid)).toBe(false);
+  // сервер убрал за собой server.json
+  expect(serverPid(e2e)).toBeNull();
+});

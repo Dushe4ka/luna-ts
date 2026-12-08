@@ -18,7 +18,8 @@
     "smoke": "bash scripts/ci/smoke-untrusted.sh dist/luna && bash scripts/ci/smoke-server.sh dist/luna && bash scripts/ci/smoke-tui.sh dist/luna",
     "desktop:dev": "bun run --cwd apps/desktop dev",
     "desktop:build": "bun run --cwd apps/desktop build",
-    "desktop:dist": "bun scripts/desktop/dist.ts"
+    "desktop:dist": "bun scripts/desktop/dist.ts",
+    "desktop:e2e": "bun run desktop:build && bun run --cwd apps/desktop e2e"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9",

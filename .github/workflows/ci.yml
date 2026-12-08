@@ -47,4 +47,12 @@ jobs:
       - run: bun run typecheck
       - run: bun test apps/desktop
       - run: bun run desktop:dist -- --dir
-      # e2e (Playwright + Electron) добавляется задачей 12
+      # e2e: собранное окно (app://) + сервер `bun apps/luna/src/cli.ts` + поддельная модель
+      # на 127.0.0.1; временные HOME/XDG/APPDATA — настоящие настройки раннера не трогаются
+      - run: bun run desktop:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: desktop-e2e-${{ matrix.os }}
+          path: apps/desktop/test-results/
+          retention-days: 7
