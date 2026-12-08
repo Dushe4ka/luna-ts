@@ -125,8 +125,16 @@ function fakeClient(initial: ProjectRow[], streamFails = false) {
 }
 
 function fakeBridge(picked: string | null = null) {
-  const calls = { pick: 0 };
+  const calls = { pick: 0, opened: [] as (string | null)[] };
+  const listeners = new Set<(task: { id: string; workdir: string }) => void>();
   const bridge = {
+    setOpenTask: (id: string | null) => {
+      calls.opened.push(id);
+    },
+    onOpenTask: (cb: (task: { id: string; workdir: string }) => void) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
     pickFolder: async () => {
       calls.pick += 1;
       return picked;
@@ -134,7 +142,11 @@ function fakeBridge(picked: string | null = null) {
     pathForFile: (file: File) => (file.name === "virtual" ? "" : `/home/u/${file.name}`),
     openPath: async () => {},
   } as unknown as LunaBridge;
-  return { bridge, calls };
+  /** Уведомление из трея/системы: открыть задачу. */
+  const openFromOutside = (task: { id: string; workdir: string }) => {
+    for (const cb of listeners) cb(task);
+  };
+  return { bridge, calls, openFromOutside };
 }
 
 /** Ширина окна для `matchMedia`: запросы `(max-width: Npx)`. */
@@ -164,7 +176,7 @@ async function mount(
   streamFails = false,
 ) {
   const fake = fakeClient(projects, streamFails);
-  const { bridge, calls: bridgeCalls } = fakeBridge(picked ?? null);
+  const { bridge, calls: bridgeCalls, openFromOutside } = fakeBridge(picked ?? null);
   let view: ReturnType<typeof render> | undefined;
   await act(async () => {
     view = render(<Workshop client={fake.client} bridge={bridge} scheduler={syncScheduler} />);
@@ -172,7 +184,7 @@ async function mount(
   fake.stream.push({ event: "snapshot", sessions });
   await settle();
   if (view === undefined) throw new Error("render не выполнился");
-  return { view, ...fake, bridgeCalls };
+  return { view, ...fake, bridgeCalls, openFromOutside };
 }
 
 beforeEach(() => setWidth(1280));
@@ -423,6 +435,36 @@ describe("список задач", () => {
     await settle();
     expect(calls.createSession).toEqual([SHOP]);
     expect(view.queryByRole("alertdialog")).toBeNull();
+  });
+
+  test("onOpenTask: задача проекта открывается; сообщает мосту открытую задачу", async () => {
+    const { view, openFromOutside, bridgeCalls } = await mount(
+      [project(SHOP, "shop-api"), project(BLOG, "blog")],
+      [task("a", SHOP, "done"), task("b", BLOG, "done")],
+    );
+    await act(async () => {
+      openFromOutside({ id: "b", workdir: BLOG });
+    });
+    await settle();
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.session).toBe("b");
+    expect(main.dataset.workdir).toBe(BLOG);
+    expect(bridgeCalls.opened.at(-1)).toBe("b");
+  });
+
+  test("onOpenTask: задача «Личного» идёт путём openPersonal", async () => {
+    const personal: ProjectRow = { ...project(PERSONAL, "Личное"), kind: "personal" };
+    const { view, openFromOutside } = await mount(
+      [personal, project(SHOP, "shop-api")],
+      [task("p", PERSONAL, "done")],
+    );
+    await act(async () => {
+      openFromOutside({ id: "p", workdir: PERSONAL });
+    });
+    await settle();
+    const main = view.container.querySelector("main.workshop-main") as HTMLElement;
+    expect(main.dataset.session).toBe("p");
+    expect(view.getByRole("button", { name: /^Личное/ }).getAttribute("aria-current")).toBe("true");
   });
 
   test("«Личное»: новая задача — личная сессия, не createSession", async () => {

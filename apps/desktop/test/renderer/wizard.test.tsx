@@ -7,6 +7,7 @@ import { act, fireEvent, render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { App } from "../../src/renderer/src/App.tsx";
 import { needsWizard, type StartTarget } from "../../src/renderer/src/state/firstRun.ts";
+import { settingsChanged } from "../../src/renderer/src/state/settings.ts";
 import { Wizard } from "../../src/renderer/src/views/Wizard.tsx";
 import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
 import type { LunaBridge, ServerState } from "../../src/shared/bridge.ts";
@@ -145,6 +146,8 @@ function fakeBridge(picked: string | null = SHOP) {
       return picked;
     },
     pathForFile: () => "",
+    setOpenTask: () => {},
+    onOpenTask: () => () => {},
     platform: "darwin",
   } as unknown as LunaBridge;
   return { bridge, calls };
@@ -340,10 +343,9 @@ describe("первый запуск в приложении", () => {
     },
   };
 
-  test("мастер открывается вместо «Мастерской», когда модель не настроена", async () => {
-    const { client } = fakeClient();
+  const appBridge = () => {
     const state: ServerState = { kind: "ready", url: "http://127.0.0.1:1" };
-    const bridge = {
+    return {
       server: async () => ({ url: "http://127.0.0.1:1", token: "t", version: "1" }),
       onServerState: (cb: (s: ServerState) => void) => {
         cb(state);
@@ -352,16 +354,76 @@ describe("первый запуск в приложении", () => {
       retryServer: async () => {},
       pickFolder: async () => null,
       pathForFile: () => "",
+      setOpenTask: () => {},
+      onOpenTask: () => () => {},
       platform: "darwin",
     } as unknown as LunaBridge;
+  };
+
+  /** Клиент с «Мастерской»; настройки отдаёт `getSettings`. */
+  const appClient = (getSettings: () => Promise<Settings>) =>
+    ({
+      close: async () => {},
+      getSettings,
+      listProjects: async () => [],
+      stream: async function* (signal?: AbortSignal): AsyncGenerator<StreamEvent> {
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    }) as unknown as LunaClient;
+
+  const projectsNav = (view: ReturnType<typeof render>) =>
+    view.queryByRole("navigation", { name: "Проекты" });
+
+  test("мастер открывается вместо «Мастерской», когда модель не настроена", async () => {
+    const { client } = fakeClient();
     const view = await mount(
       <App
-        bridge={bridge}
+        bridge={appBridge()}
         makeClient={() => ({ ...client, close: async () => {} }) as LunaClient}
       />,
     );
     expect(heading(view).textContent).toBe("Модель");
-    expect(view.queryByRole("navigation", { name: "Проекты" })).toBeNull();
+    expect(projectsNav(view)).toBeNull();
+  });
+
+  test("настройки не прочитались — «Мастерская», без мастера и заставки", async () => {
+    const client = appClient(async () => {
+      throw new ServerError("HTTP 500: boom");
+    });
+    const view = await mount(<App bridge={appBridge()} makeClient={() => client} />);
+    expect(projectsNav(view)).not.toBeNull();
+    expect(view.queryByText("Подключаюсь к Luna…")).toBeNull();
+    expect(view.queryByRole("heading", { level: 1 })).toBeNull();
+  });
+
+  test("пользователь CLI (ключ есть) и ollama без ключа — сразу «Мастерская»", async () => {
+    const keyed = settingsOf({ providers: [{ name: "openai", kind: "preset", has_key: true }] });
+    for (const settings of [keyed, settingsOf({ provider: "ollama" })]) {
+      const client = appClient(async () => settings);
+      const view = await mount(<App bridge={appBridge()} makeClient={() => client} />);
+      expect(projectsNav(view)).not.toBeNull();
+      expect(view.queryByRole("heading", { level: 1 })).toBeNull();
+      view.unmount();
+    }
+  });
+
+  test("первое чтение упало: поздний успех с ненастроенной моделью не вызывает мастер", async () => {
+    let fail = true;
+    const client = appClient(async () => {
+      if (fail) throw new ServerError("HTTP 500: boom");
+      return settingsOf();
+    });
+    const view = await mount(<App bridge={appBridge()} makeClient={() => client} />);
+    expect(projectsNav(view)).not.toBeNull();
+    fail = false;
+    await act(async () => {
+      settingsChanged();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(projectsNav(view)).not.toBeNull();
+    expect(view.queryByRole("heading", { level: 1 })).toBeNull();
   });
 
   test("«Мастерская» открывает задачу, с которой начали в мастере", async () => {

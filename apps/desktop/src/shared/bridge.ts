@@ -34,12 +34,12 @@ export interface LunaBridge {
    * Какая задача открыта в окне (`null` — никакая): о ней главный процесс не шлёт
    * уведомлений, пока окно в фокусе. Необязательный — моки тестов могут его не задавать.
    */
-  setOpenTask?(sessionId: string | null): void;
+  setOpenTask(sessionId: string | null): void;
   /**
    * Щелчок по системному уведомлению: открыть задачу. Возвращает отписку.
    * Необязательный — моки тестов могут его не задавать.
    */
-  onOpenTask?(cb: (task: { id: string; workdir: string }) => void): () => void;
+  onOpenTask(cb: (task: { id: string; workdir: string }) => void): () => void;
   platform: Platform;
 }
 

@@ -30,7 +30,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   const { settings, error: settingsError, customProviders } = useSettings(client);
   // мастер первого запуска: решение по первым настройкам; после него «Мастерская» начинает
   // с выбранной папки или новой задачи
-  const firstRun = useFirstRun(settings);
+  const firstRun = useFirstRun(settings, settingsError);
   const [start, setStart] = useState<StartTarget | null>(null);
   const finishWizard = useCallback(
     (target: StartTarget) => {

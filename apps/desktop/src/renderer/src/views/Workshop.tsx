@@ -118,7 +118,7 @@ export function Workshop({
   // из уведомления — выбрать проект задачи и открыть её, когда она появится в списке
   const openedId = projects.openedTask?.id ?? null;
   useEffect(() => {
-    bridge.setOpenTask?.(openedId);
+    bridge.setOpenTask(openedId);
   }, [bridge, openedId]);
   const railRef = useRef(projects.rail);
   railRef.current = projects.rail;
@@ -126,7 +126,7 @@ export function Workshop({
   const { openTask, tasks } = projects;
   useEffect(
     () =>
-      bridge.onOpenTask?.((task) => {
+      bridge.onOpenTask((task) => {
         const owner = railRef.current.find((entry) => entry.workdir === task.workdir);
         if (owner?.kind === "personal") openPersonal(task);
         else if (owner !== undefined) {

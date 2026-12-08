@@ -34,6 +34,8 @@ function fakeBridge(initial: ServerState) {
     retryServer: async () => {
       calls.retry += 1;
     },
+    setOpenTask: () => {},
+    onOpenTask: () => () => {},
     pickFolder: async () => null,
     openPath: async () => {},
     openExternal: async () => "opened",

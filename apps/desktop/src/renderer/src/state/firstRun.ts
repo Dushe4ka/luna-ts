@@ -29,12 +29,14 @@ export interface FirstRun {
 /**
  * Решение «показывать мастер» принимается один раз по первым пришедшим настройкам и держится:
  * сохранив ключ на первом шаге, человек не должен потерять мастер посреди пути. «Готово»
- * ставит только {@link FirstRun.finish}; закрыли окно раньше — на следующем запуске модель
+ * ставит только {@link FirstRun.finish}; ошибка первого чтения — «мастера нет» насовсем; закрыли окно раньше — на следующем запуске модель
  * всё ещё не настроена, и мастер откроется снова.
  */
-export function useFirstRun(settings: Settings | null): FirstRun {
+export function useFirstRun(settings: Settings | null, error: string | null = null): FirstRun {
   const [wizard, setWizard] = useState<boolean | null>(null);
   if (wizard === null && settings !== null) setWizard(needsWizard(settings));
+  // первое чтение настроек упало: «Мастерская» уже открыта, и поздний успех её не заменит
+  else if (wizard === null && error !== null) setWizard(false);
   const finish = useCallback(() => setWizard(false), []);
   return { wizard, finish };
 }
