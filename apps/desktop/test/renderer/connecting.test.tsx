@@ -62,6 +62,8 @@ function fakeClients(projects: ProjectRow[] | null = null) {
       },
       // «Мастерская» сразу открывает поток: без событий, до отмены
       listProjects: async () => projects ?? [],
+      // App читает настройки (свои серверы модели — для подсказки под ошибкой хода)
+      getSettings: async () => ({ providers: [] }),
       stream: async function* (signal?: AbortSignal) {
         if (projects !== null) yield { event: "snapshot", sessions: [] };
         await new Promise<void>((resolve) => {

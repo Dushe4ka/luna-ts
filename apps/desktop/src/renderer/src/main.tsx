@@ -6,6 +6,7 @@ import "./styles/tokens.css";
 import "./styles/base.css";
 import "./styles/workshop.css";
 import "./styles/chat.css";
+import "./styles/settings.css";
 import { App } from "./App.tsx";
 
 const root = document.getElementById("root");

@@ -22,6 +22,7 @@ import { bypassProxyFor } from "../noproxy.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { permissionRoutes } from "./permissions.ts";
 import { projectRoutes } from "./projects.ts";
 import { providerCheckRoutes } from "./provider-check.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
@@ -177,6 +178,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   statusRoutes(app, state);
   projectRoutes(app, state);
   settingsRoutes(app, state);
+  permissionRoutes(app, state);
   providerCheckRoutes(app, state);
   opts.routes?.(app, state);
   app.notFound((c) => c.json({ error: "not_found" }, 404));

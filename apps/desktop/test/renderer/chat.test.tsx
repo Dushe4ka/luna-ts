@@ -150,6 +150,9 @@ async function settle() {
 interface MountOptions extends FakeOptions {
   readOnly?: boolean;
   status?: TaskStatus | null;
+  /** Свои серверы модели и «Проверить подключение» (как в App). */
+  customProviders?: ReadonlySet<string>;
+  onCheckConnection?: () => void;
 }
 
 interface HarnessProps {
@@ -160,6 +163,8 @@ interface HarnessProps {
   openExternal: (url: string) => Promise<"opened" | "copied">;
   onSession: (s: SessionApi) => void;
   onCache?: (c: SessionCache | null) => void;
+  customProviders?: ReadonlySet<string> | undefined;
+  onCheckConnection?: (() => void) | undefined;
 }
 
 /** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
@@ -171,6 +176,8 @@ function Harness({
   openExternal,
   onSession,
   onCache,
+  customProviders,
+  onCheckConnection,
 }: HarnessProps) {
   const cache = useSessionCache(client, microScheduler);
   onCache?.(cache);
@@ -188,6 +195,8 @@ function Harness({
         onSession(s);
         return <span data-testid="composer-slot" />;
       }}
+      {...(customProviders !== undefined ? { customProviders } : {})}
+      {...(onCheckConnection !== undefined ? { onCheckConnection } : {})}
     />
   );
 }
@@ -219,6 +228,8 @@ async function mount(opts: MountOptions = {}) {
       onCache={(c) => {
         cache = c;
       }}
+      customProviders={opts.customProviders}
+      onCheckConnection={opts.onCheckConnection}
     />
   );
   let view: ReturnType<typeof render> | undefined;
@@ -339,6 +350,43 @@ describe("лента", () => {
     const bubble = view.getByText("Модель недоступна").closest(".msg");
     expect(bubble?.classList.contains("msg--error")).toBe(true);
     expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
+  });
+
+  test("свой сервер модели недоступен — подсказка и «Проверить подключение»", async () => {
+    const opened: string[] = [];
+    const { view, turn, session } = await mount({
+      customProviders: new Set(["work"]),
+      onCheckConnection: () => opened.push("model"),
+    });
+    await act(async () => {
+      void session().send("сделай");
+    });
+    const message = "network problem talking to work: network error: Unable to connect";
+    turn.push({ event: "error", message, kind: "network" });
+    turn.close();
+    await settle();
+    const bubble = view.getByText(message).closest(".msg") as HTMLElement;
+    expect(within(bubble).getByText("Свой сервер модели недоступен")).toBeTruthy();
+    expect(within(bubble).getByText("Проверьте адрес в Настройки → Модель и сервер.")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(within(bubble).getByRole("button", { name: "Проверить подключение" }));
+    });
+    expect(opened).toEqual(["model"]);
+  });
+
+  test("сетевая ошибка облачного провайдера — без подсказки про свой сервер", async () => {
+    const { view, turn, session } = await mount({ customProviders: new Set(["work"]) });
+    await act(async () => {
+      void session().send("сделай");
+    });
+    turn.push({
+      event: "error",
+      message: "network problem talking to openai: network error: x",
+      kind: "network",
+    });
+    turn.close();
+    await settle();
+    expect(view.queryByText("Свой сервер модели недоступен")).toBeNull();
   });
 
   test("задача идёт без нашего хода — «думает»; закончилась — история перечитана", async () => {

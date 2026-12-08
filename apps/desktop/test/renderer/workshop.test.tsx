@@ -193,6 +193,49 @@ describe("вспомогательное", () => {
   });
 });
 
+describe("настройки из «Мастерской»", () => {
+  test("шестерёнка в полосе открывает настройки; поверх — слой, «Мастерская» остаётся", async () => {
+    const fake = fakeClient([project(SHOP, "shop-api")]);
+    const { bridge } = fakeBridge();
+    let opened = 0;
+    const ui = (open: boolean) => (
+      <Workshop
+        client={fake.client}
+        bridge={bridge}
+        scheduler={syncScheduler}
+        onOpenSettings={() => {
+          opened += 1;
+        }}
+        renderSettings={open ? (t) => <p>Настройки для {t?.id ?? "—"}</p> : null}
+      />
+    );
+    let view: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      view = render(ui(false));
+    });
+    fake.stream.push({ event: "snapshot", sessions: [] });
+    await settle();
+    const v = view as ReturnType<typeof render>;
+    const rail = v.getByRole("navigation", { name: "Проекты" });
+    await act(async () => {
+      fireEvent.click(within(rail).getByRole("button", { name: "Настройки" }));
+    });
+    expect(opened).toBe(1);
+    expect(v.container.querySelector(".settings-layer")).toBeNull();
+    await act(async () => {
+      v.rerender(ui(true));
+    });
+    expect(v.getByText("Настройки для —")).toBeTruthy();
+    // «Мастерская» не размонтирована, но недоступна, пока открыты настройки
+    expect(v.container.querySelector(".workshop")?.hasAttribute("inert")).toBe(true);
+    await act(async () => {
+      v.rerender(ui(false));
+    });
+    expect(v.container.querySelector(".settings-layer")).toBeNull();
+    expect(v.container.querySelector(".workshop")?.hasAttribute("inert")).toBe(false);
+  });
+});
+
 describe("полоса проектов", () => {
   test("«Личное» первым, проекты — двумя буквами с полным именем в подписи", async () => {
     const { view } = await mount([project(SHOP, "shop-api"), project(BLOG, "blog")], []);
@@ -203,6 +246,8 @@ describe("полоса проектов", () => {
     expect(buttons[1]?.getAttribute("aria-label")).toContain("shop-api");
     expect(buttons[1]?.getAttribute("title")).toBe("shop-api");
     expect(buttons.at(-1)?.getAttribute("aria-label")).toBe("Открыть папку");
+    // без обработчика шестерёнки нет
+    expect(within(rail).queryByRole("button", { name: "Настройки" })).toBeNull();
   });
 
   test("счётчик — ждущие решения, точка — идёт работа (и в подписи текстом)", async () => {

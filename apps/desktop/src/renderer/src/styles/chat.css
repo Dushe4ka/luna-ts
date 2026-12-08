@@ -106,6 +106,32 @@
   color: var(--danger);
 }
 
+.msg__body {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Подсказка под ошибкой: что случилось словами и куда идти. */
+.msg__hint {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.msg__hint-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.msg__hint-text {
+  margin: 0 0 var(--space-1);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
 .note {
   max-width: var(--bubble-max);
   margin: 0;

@@ -9,26 +9,34 @@ import { Markdown } from "./Markdown.tsx";
 /** Пометка ошибки загрузки в системных строках хранилища (`⚠ текст`). */
 const WARN_MARK = /^⚠\s*/;
 
-export function ErrorBubble({ text }: { text: string }) {
+export function ErrorBubble({ text, children }: { text: string; children?: ReactNode }) {
   return (
     <div className="msg msg--luna msg--error">
       <Icon name="alert" size={18} />
-      <p className="msg__text">
-        <span className="visually-hidden">Ошибка: </span>
-        {text}
-      </p>
+      <div className="msg__body">
+        <p className="msg__text">
+          <span className="visually-hidden">Ошибка: </span>
+          {text}
+        </p>
+        {children}
+      </div>
     </div>
   );
 }
+
+/** Подсказка под ошибкой хода (например, «свой сервер модели недоступен»); `null` — нет. */
+export type ErrorHint = (text: string) => ReactNode;
 
 type BubbleItem = Exclude<Item, { kind: "tool" }>;
 
 export const Bubble = memo(function Bubble({
   item,
   onLink,
+  errorHint,
 }: {
   item: BubbleItem;
   onLink: (url: string) => void;
+  errorHint?: ErrorHint | undefined;
 }): ReactNode {
   switch (item.kind) {
     case "user":
@@ -45,7 +53,9 @@ export const Bubble = memo(function Bubble({
         </div>
       );
     case "notice":
-      if (item.level === "error") return <ErrorBubble text={item.text} />;
+      if (item.level === "error") {
+        return <ErrorBubble text={item.text}>{errorHint?.(item.text)}</ErrorBubble>;
+      }
       return <p className={`note note--${item.level}`}>{item.text}</p>;
     case "system":
       if (WARN_MARK.test(item.text)) return <ErrorBubble text={item.text.replace(WARN_MARK, "")} />;

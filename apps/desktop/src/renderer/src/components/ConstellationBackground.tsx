@@ -15,6 +15,8 @@ export interface ConstellationBackgroundProps {
   density: Density;
   /** Настройка «Фон»: выключенный фон не рисуется. */
   enabled?: boolean;
+  /** Настройка «Меньше движения»: один неподвижный кадр, как при системной настройке. */
+  still?: boolean;
 }
 
 const MAX_DT = 0.05; // секунд: после паузы звёзды не «прыгают»
@@ -32,6 +34,7 @@ const canvasStyle: CSSProperties = {
 export function ConstellationBackground({
   density,
   enabled = true,
+  still = false,
 }: ConstellationBackgroundProps): ReactElement {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -94,7 +97,7 @@ export function ConstellationBackground({
       }
     };
 
-    const shouldAnimate = (): boolean => !document.hidden && !reducedQuery.matches;
+    const shouldAnimate = (): boolean => !document.hidden && !reducedQuery.matches && !still;
 
     const tick = (now: number): void => {
       const dt = Math.min(MAX_DT, (now - last) / 1000);
@@ -174,7 +177,7 @@ export function ConstellationBackground({
       document.removeEventListener("visibilitychange", sync);
       reducedQuery.removeEventListener("change", sync);
     };
-  }, [density, enabled]);
+  }, [density, enabled, still]);
 
   // biome-ignore lint/a11y/noAriaHiddenOnFocusable: canvas не фокусируется, правило срабатывает ложно
   return <canvas ref={canvasRef} style={canvasStyle} aria-hidden="true" />;

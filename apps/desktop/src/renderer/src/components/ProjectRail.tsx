@@ -9,6 +9,8 @@ interface ProjectRailProps {
   selected: string | null;
   onSelect: (key: string) => void;
   onAdd: () => void;
+  /** Шестерёнка внизу полосы: открыть настройки. */
+  onSettings?: () => void;
 }
 
 /** Подпись кнопки: полное имя и состояние словами. */
@@ -20,7 +22,7 @@ export function railLabel(item: RailItem): string {
   return parts.length === 0 ? item.name : `${item.name}: ${parts.join(", ")}`;
 }
 
-export function ProjectRail({ items, selected, onSelect, onAdd }: ProjectRailProps) {
+export function ProjectRail({ items, selected, onSelect, onAdd, onSettings }: ProjectRailProps) {
   return (
     <nav className="rail" aria-label="Проекты">
       {items.map((item) => {
@@ -57,6 +59,17 @@ export function ProjectRail({ items, selected, onSelect, onAdd }: ProjectRailPro
       >
         <Icon name="plus" size={18} />
       </button>
+      {onSettings !== undefined && (
+        <button
+          type="button"
+          className="rail-item rail-item--settings"
+          aria-label="Настройки"
+          title="Настройки"
+          onClick={onSettings}
+        >
+          <Icon name="settings" size={18} />
+        </button>
+      )}
     </nav>
   );
 }

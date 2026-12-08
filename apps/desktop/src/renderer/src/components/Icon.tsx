@@ -20,7 +20,8 @@ export type IconName =
   | "moon"
   | "sun"
   | "check"
-  | "alert";
+  | "alert"
+  | "back";
 
 /** Контуры иконок в сетке 24×24. Цвет — от текста (currentColor). */
 const PATHS: Record<IconName, ReactElement> = {
@@ -75,6 +76,7 @@ const PATHS: Record<IconName, ReactElement> = {
     </>
   ),
   close: <path d="M6 6l12 12M18 6 6 18" />,
+  back: <path d="M15 5.5 8.5 12l6.5 6.5" />,
   sidebar: (
     <>
       <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />

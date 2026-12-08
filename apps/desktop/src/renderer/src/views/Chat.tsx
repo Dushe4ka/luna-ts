@@ -2,6 +2,7 @@
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Feed } from "../components/Feed.tsx";
+import { isCustomServerDown } from "../lib/model-error.ts";
 import { WORKING_STATUSES } from "../state/projects.ts";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
 import type { SessionCache } from "../state/session-cache.ts";
@@ -17,7 +18,15 @@ export interface ChatProps extends TaskSlot {
   cache: SessionCache | null;
   /** Поле ввода под лентой; получает действия ленты. */
   composer?: (session: SessionApi) => ReactNode;
+  /** Имена своих серверов модели: их сетевая ошибка получает подсказку. */
+  customProviders?: ReadonlySet<string>;
+  /** «Проверить подключение»: открыть Настройки → Модель и сервер. */
+  onCheckConnection?: () => void;
 }
+
+/** Подсказка под ошибкой недоступного своего сервера модели (спека «Ошибки»). */
+export const SERVER_DOWN_TITLE = "Свой сервер модели недоступен";
+export const SERVER_DOWN_HINT = "Проверьте адрес в Настройки → Модель и сервер.";
 
 export function Chat({
   client,
@@ -28,6 +37,8 @@ export function Chat({
   openExternal,
   cache,
   composer,
+  customProviders,
+  onCheckConnection,
 }: ChatProps) {
   const session = useSession(cache, sessionId, workdir, { readOnly, status });
   const { view, decide } = session;
@@ -79,6 +90,24 @@ export function Chat({
     [openExternal],
   );
 
+  const errorHint = useCallback(
+    (text: string): ReactNode => {
+      if (customProviders === undefined || !isCustomServerDown(text, customProviders)) return null;
+      return (
+        <div className="msg__hint">
+          <p className="msg__hint-title">{SERVER_DOWN_TITLE}</p>
+          <p className="msg__hint-text">{SERVER_DOWN_HINT}</p>
+          {onCheckConnection !== undefined && (
+            <button type="button" className="btn btn--small" onClick={onCheckConnection}>
+              Проверить подключение
+            </button>
+          )}
+        </div>
+      );
+    },
+    [customProviders, onCheckConnection],
+  );
+
   const last = view.items.at(-1);
   const writing =
     (last?.kind === "assistant" && !last.done && last.text.trim() !== "") ||
@@ -100,6 +129,7 @@ export function Chat({
         onDecide={onDecide}
         onLink={onLink}
         status={note}
+        errorHint={errorHint}
       />
       <div className="chat__bottom">{composer?.(session)}</div>
     </section>

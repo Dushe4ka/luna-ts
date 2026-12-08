@@ -3,6 +3,7 @@
 import type { CommandInfo, LunaClient } from "@luna/client";
 import { FALLBACK_COMMANDS } from "@luna/react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { onSettingsChanged } from "./settings.ts";
 
 /** Уровни доступа по возрастанию (как на сервере: `ask < edits < auto < full`). */
 export const ACCESS_ORDER = ["ask", "edits", "auto", "full"] as const;
@@ -160,7 +161,7 @@ export function taskStateChanged(sessionId: string): void {
   for (const listener of listeners) listener(sessionId);
 }
 
-/** Счётчик изменений состояния задачи: повод перечитать `/state`. */
+/** Счётчик изменений состояния задачи (команда или настройки): повод перечитать `/state`. */
 export function useTaskStateVersion(sessionId: string | null): number {
   const [version, setVersion] = useState(0);
   useEffect(() => {
@@ -169,8 +170,11 @@ export function useTaskStateVersion(sessionId: string | null): number {
       if (changed === sessionId) setVersion((v) => v + 1);
     };
     listeners.add(listener);
+    // смена настроек (офлайн, модель, уровень по умолчанию) меняет `/state` всех задач
+    const offSettings = onSettingsChanged(() => setVersion((v) => v + 1));
     return () => {
       listeners.delete(listener);
+      offSettings();
     };
   }, [sessionId]);
   return version;

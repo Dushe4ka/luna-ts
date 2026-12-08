@@ -4,11 +4,15 @@ import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge } from "../../shared/bridge.ts";
 import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
+import { useAppearance } from "./state/appearance.ts";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
+import type { OpenTask } from "./state/projects.ts";
 import { useSessionCache } from "./state/session-cache.ts";
+import { useSettings } from "./state/settings.ts";
 import { useTheme } from "./state/theme.ts";
 import { Chat } from "./views/Chat.tsx";
 import { Connecting, LostBanner } from "./views/Connecting.tsx";
+import { Settings, type SettingsSection } from "./views/Settings.tsx";
 import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
 
 interface AppProps {
@@ -17,8 +21,15 @@ interface AppProps {
 }
 
 export function App({ bridge = window.luna, makeClient = defaultMakeClient }: AppProps) {
-  useTheme();
+  const theme = useTheme();
+  const appearance = useAppearance();
   const { state, client } = useConnection(bridge, makeClient);
+  // свои серверы модели — для подсказки под ошибкой «сервер недоступен»
+  const { customProviders } = useSettings(client);
+  // открытый раздел настроек; `null` — настройки закрыты
+  const [section, setSection] = useState<SettingsSection | null>(null);
+  const openSettings = useCallback(() => setSection("model"), []);
+  const closeSettings = useCallback(() => setSection(null), []);
   const ready = state.kind === "ready" || state.kind === "lost";
   // после первого клиента «Мастерская» не размонтируется при потере связи: выбор, открытая
   // задача и фильтр переживают переподключение, новый клиент просто подменяет старый
@@ -42,14 +53,35 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
         cache={sessions}
         openExternal={openExternal}
         composer={(session) => <Composer {...slot} session={session} listFiles={listFiles} />}
+        customProviders={customProviders}
+        onCheckConnection={openSettings}
       />
     ),
-    [sessions, openExternal, listFiles],
+    [sessions, openExternal, listFiles, customProviders, openSettings],
+  );
+  const { mode, setMode } = theme;
+  const renderSettings = useCallback(
+    (task: OpenTask | null) =>
+      section === null ? null : (
+        <Settings
+          client={client}
+          section={section}
+          onSection={setSection}
+          onClose={closeSettings}
+          theme={{ mode, setMode }}
+          appearance={appearance}
+          task={task}
+        />
+      ),
+    [client, section, closeSettings, mode, setMode, appearance],
   );
   return (
     <div className="app">
-      {/* Настройка «Фон» появится вместе с настройками; пока включён, средняя плотность */}
-      <ConstellationBackground density="medium" />
+      <ConstellationBackground
+        density={appearance.appearance.density}
+        enabled={appearance.appearance.background}
+        still={appearance.appearance.reduceMotion}
+      />
       {ready ? (
         <>
           {state.kind === "lost" && <LostBanner />}
@@ -58,7 +90,13 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
               <p className="connecting__title">Подключаюсь к Luna…</p>
             </main>
           ) : (
-            <Workshop client={client} bridge={bridge} renderTask={renderTask} />
+            <Workshop
+              client={client}
+              bridge={bridge}
+              renderTask={renderTask}
+              onOpenSettings={openSettings}
+              renderSettings={section === null ? null : renderSettings}
+            />
           )}
         </>
       ) : (

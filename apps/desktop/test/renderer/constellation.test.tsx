@@ -112,6 +112,12 @@ describe("ConstellationBackground", () => {
     expect(env.fills).toBe(40);
   });
 
+  test("настройка «меньше движения» (still) — один неподвижный кадр без цикла", () => {
+    render(<ConstellationBackground density="few" still />);
+    expect(env.raf).toBe(0);
+    expect(env.fills).toBe(40);
+  });
+
   test("document.hidden останавливает цикл, возвращение — запускает", () => {
     const view = render(<ConstellationBackground density="medium" />);
     const before = env.raf;

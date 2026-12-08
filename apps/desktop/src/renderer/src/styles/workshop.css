@@ -52,6 +52,12 @@
   background: color-mix(in srgb, var(--accent) 88%, var(--text));
 }
 
+.btn--small {
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  font-size: var(--fs-13);
+}
+
 .btn--danger {
   border-color: color-mix(in srgb, var(--danger) 60%, transparent);
   color: var(--danger);

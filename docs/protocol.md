@@ -75,7 +75,8 @@ session belongs to another project) / `workdir_not_trusted` (403),
 decision). Desktop routes add: `confirm_full_required` (400 — `full` access
 without `confirm_full: true`), `not_a_directory` (400 — `POST /projects` path is
 not an existing folder), `invalid_setting` (400, with `detail` — `PATCH /settings`
-refused the whole patch, nothing is written), `invalid_request` (400 —
+refused the whole patch, nothing is written; `PUT /permissions` — an invalid
+rule), `invalid_request` (400 —
 `POST /providers/check` body), `not_found` (404), `trust_failed` /
 `write_failed` / `personal_failed` / `config_invalid` (500, with `detail` — the
 trust store, `config.toml` or the personal folder could not be written or read).
@@ -104,6 +105,8 @@ an absolute, trusted project path.
 | DELETE | `/projects` | `?workdir=` | `{"removed": true}` |
 | GET | `/settings` | — | `Settings` |
 | PATCH | `/settings` | any subset of the settings fields | `Settings` |
+| GET | `/permissions` | — | `Permissions` |
+| PUT | `/permissions` | `{"allow", "ask", "deny"}` (all three lists) | `Permissions` |
 | POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
@@ -266,6 +269,20 @@ patch is validated before the first write; an invalid one is `400
 invalid_setting` with `detail`, `access: "full"` without `confirm_full: true` is
 `400 confirm_full_required`, a failed write `500 write_failed`. A successful
 patch answers with the new `Settings` and emits `settings_changed` on `/stream`.
+
+### `GET /permissions` and `PUT /permissions`
+
+The user's access rules: the `[permissions]` table of the user `config.toml` — the
+same table the agent loads, so a rule saved here works like one written by hand.
+`Permissions`: `{"allow": [rule], "ask": [rule], "deny": [rule]}`, a rule is
+`<tool or group>:<pattern>` (`fs:.env`, `execute:rm -rf *`). `PUT` replaces all three
+lists (unknown or missing fields are `400 bad_request`). Every rule is checked
+before the write: the `tool:pattern` form without control characters, and for
+`allow` the same safety check as "always allow" (no rule matching every path or
+running any command); an invalid rule is `400 invalid_setting` with `detail`, and
+the file is not touched. Rules are trimmed and de-duplicated; empty lists are
+removed from the file; other sections and comments are kept (atomic write). A
+successful `PUT` answers with the rules as written and emits `settings_changed`.
 
 ### `POST /providers/check`
 

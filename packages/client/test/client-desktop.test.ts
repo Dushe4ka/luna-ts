@@ -219,3 +219,23 @@ test("getSettings отдаёт настройки; patchSettings шлёт PATCH"
   expect(calls[1]?.method).toBe("PATCH");
   expect(calls[1]?.body).toEqual({ offline: true });
 });
+
+test("getPermissions читает правила; putPermissions шлёт PUT с тем же телом", async () => {
+  const rules = { allow: [], ask: ["write:src/**"], deny: ["fs:.env"] };
+  const { client, calls } = setup(() => Response.json(rules));
+  expect(await client.getPermissions()).toEqual(rules);
+  expect(await client.putPermissions(rules)).toEqual(rules);
+  expect(calls[0]).toMatchObject({ method: "GET", path: "/permissions" });
+  expect(calls[1]).toMatchObject({ method: "PUT", path: "/permissions", body: rules });
+});
+
+test("putPermissions 400 → ServerError invalid_setting с текстом", async () => {
+  const { client } = setup(() =>
+    Response.json({ error: "invalid_setting", detail: "bad rule" }, { status: 400 }),
+  );
+  const err = await client
+    .putPermissions({ allow: [], ask: [], deny: ["x"] })
+    .catch((e: unknown) => e);
+  expect((err as ServerError).code).toBe("invalid_setting");
+  expect((err as ServerError).detail).toBe("bad rule");
+});

@@ -19,12 +19,15 @@ const SCOPES: readonly { value: AccessScope; label: string }[] = [
 interface FullAccessDialogProps {
   /** Область, выбранная заранее (набранное `/access full --project`); по умолчанию — задача. */
   initialScope?: AccessScope;
+  /** Область уже задана (уровень по умолчанию в настройках — «всегда»): выбора нет. */
+  hideScope?: boolean;
   onConfirm: (scope: AccessScope) => void;
   onCancel: () => void;
 }
 
 export function FullAccessDialog({
   initialScope = "task",
+  hideScope = false,
   onConfirm,
   onCancel,
 }: FullAccessDialogProps) {
@@ -39,23 +42,25 @@ export function FullAccessDialog({
       onConfirm={() => onConfirm(scope)}
       onCancel={onCancel}
     >
-      <div className="scope" role="radiogroup" aria-labelledby={legendId}>
-        <span id={legendId} className="scope__legend">
-          Для чего включить
-        </span>
-        {SCOPES.map((item) => (
-          <label key={item.value} className="scope__option">
-            <input
-              type="radio"
-              name={`scope-${legendId}`}
-              value={item.value}
-              checked={scope === item.value}
-              onChange={() => setScope(item.value)}
-            />
-            {item.label}
-          </label>
-        ))}
-      </div>
+      {!hideScope && (
+        <div className="scope" role="radiogroup" aria-labelledby={legendId}>
+          <span id={legendId} className="scope__legend">
+            Для чего включить
+          </span>
+          {SCOPES.map((item) => (
+            <label key={item.value} className="scope__option">
+              <input
+                type="radio"
+                name={`scope-${legendId}`}
+                value={item.value}
+                checked={scope === item.value}
+                onChange={() => setScope(item.value)}
+              />
+              {item.label}
+            </label>
+          ))}
+        </div>
+      )}
     </ConfirmDialog>
   );
 }

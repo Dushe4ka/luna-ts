@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { isKnownStreamEvent, ProtocolError, parseStreamEvent, TASK_STATUSES } from "@luna/protocol";
+import {
+  isKnownStreamEvent,
+  ProtocolError,
+  parsePermissions,
+  parseStreamEvent,
+  TASK_STATUSES,
+} from "@luna/protocol";
 
 test("StreamEvent: снимок, статус, лишние поля допускаются, чужой статус — ошибка", () => {
   expect(parseStreamEvent({ event: "snapshot", sessions: [] }).event).toBe("snapshot");
@@ -31,4 +37,12 @@ test("isKnownStreamEvent: известное имя — да, будущее и 
   expect(isKnownStreamEvent({})).toBe(false);
   expect(isKnownStreamEvent(null)).toBe(false);
   expect(isKnownStreamEvent("snapshot")).toBe(false);
+});
+
+test("Permissions: три списка строк; лишнее поле или не строка — ошибка", () => {
+  const body = { allow: ["execute:git status"], ask: [], deny: ["fs:.env"] };
+  expect(parsePermissions(body)).toEqual(body);
+  expect(() => parsePermissions({ allow: [], ask: [] })).toThrow(ProtocolError);
+  expect(() => parsePermissions({ allow: [1], ask: [], deny: [] })).toThrow(ProtocolError);
+  expect(() => parsePermissions({ allow: [], ask: [], deny: [], x: [] })).toThrow(ProtocolError);
 });

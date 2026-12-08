@@ -177,3 +177,22 @@ export function parseProviderCheckRequest(raw: unknown): ProviderCheckRequest {
   }
   return parsed.data;
 }
+
+/**
+ * Правила доступа пользователя (`GET/PUT /permissions`): таблица `[permissions]`
+ * пользовательского `config.toml`, правила вида `<инструмент или группа>:<шаблон>`. Строгая
+ * схема: тело `PUT` с опечаткой в имени списка не должно молча стереть правила.
+ */
+export const Permissions = z.strictObject({
+  allow: z.array(z.string()),
+  ask: z.array(z.string()),
+  deny: z.array(z.string()),
+});
+export type Permissions = z.output<typeof Permissions>;
+
+/** Разобрать правила доступа (ответ или тело `PUT /permissions`); кривые — `ProtocolError`. */
+export function parsePermissions(raw: unknown): Permissions {
+  const parsed = Permissions.safeParse(raw);
+  if (!parsed.success) throw new ProtocolError(`permissions: ${z.prettifyError(parsed.error)}`);
+  return parsed.data;
+}

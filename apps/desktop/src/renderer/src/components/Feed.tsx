@@ -6,7 +6,7 @@ import type { Item } from "@luna/react";
 import { type ReactNode, useLayoutEffect, useRef } from "react";
 import type { DecisionKind } from "../state/session.ts";
 import { ApprovalCard } from "./ApprovalCard.tsx";
-import { Bubble } from "./Bubble.tsx";
+import { Bubble, type ErrorHint } from "./Bubble.tsx";
 import { type ToolItem, ToolSummary } from "./ToolSummary.tsx";
 
 /** Насколько близко к низу (px) считается «внизу». */
@@ -67,6 +67,8 @@ export interface FeedProps {
   onLink: (url: string) => void;
   /** Строка над низом ленты (например, «ссылка скопирована»). */
   status?: string | null;
+  /** Подсказка под ошибкой хода. */
+  errorHint?: ErrorHint | undefined;
 }
 
 export function Feed({
@@ -81,6 +83,7 @@ export function Feed({
   onDecide,
   onLink,
   status = null,
+  errorHint,
 }: FeedProps): ReactNode {
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -112,7 +115,7 @@ export function Feed({
               key={row.key}
               className={`feed__row feed__row--${row.item.kind === "user" ? "user" : "luna"}`}
             >
-              <Bubble item={row.item} onLink={onLink} />
+              <Bubble item={row.item} onLink={onLink} errorHint={errorHint} />
             </div>
           ),
         )}

@@ -10,12 +10,14 @@
 import {
   type CommandInfo,
   type CommandResultWire,
+  type Permissions,
   ProjectRow,
   ProtocolError,
   ProviderCheck,
   type ProviderCheckRequest,
   parseCommandList,
   parseCommandResult,
+  parsePermissions,
   parseProviderCheckRequest,
   parseSettings,
   parseSettingsPatch,
@@ -41,9 +43,11 @@ import {
 export type {
   CommandInfo,
   CommandResultWire,
+  Permissions,
   ProjectRow,
   ProviderCheck,
   ProviderCheckRequest,
+  ProviderEntry,
   SessionStatusRow,
   Settings,
   SettingsPatch,
@@ -298,6 +302,19 @@ export class LunaClient {
     const body = parseSettingsPatch(patch) as JsonObject;
     const data = await this.json("PATCH", "/settings", { body });
     return checked(() => parseSettings(data), "settings");
+  }
+
+  /** Правила доступа пользователя «разрешено / спрашивать / запрещено» (`GET /permissions`). */
+  async getPermissions(): Promise<Permissions> {
+    const data = await this.json("GET", "/permissions");
+    return checked(() => parsePermissions(data), "permissions");
+  }
+
+  /** Заменить правила доступа целиком (`PUT /permissions`); возвращает записанные правила. */
+  async putPermissions(rules: Permissions): Promise<Permissions> {
+    const body = parsePermissions(rules) as unknown as JsonObject;
+    const data = await this.json("PUT", "/permissions", { body });
+    return checked(() => parsePermissions(data), "permissions");
   }
 
   /**

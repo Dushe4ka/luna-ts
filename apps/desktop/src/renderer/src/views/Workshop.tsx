@@ -9,7 +9,13 @@ import { InfoPanel } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
-import { PERSONAL_KEY, type TaskFilter, type TaskStatus, useProjects } from "../state/projects.ts";
+import {
+  type OpenTask,
+  PERSONAL_KEY,
+  type TaskFilter,
+  type TaskStatus,
+  useProjects,
+} from "../state/projects.ts";
 
 /** Что получает лента открытой задачи. */
 export interface TaskSlot {
@@ -30,9 +36,23 @@ interface WorkshopProps {
   scheduler?: Scheduler;
   /** Лента и поле ввода открытой задачи; без неё — заглушка. */
   renderTask?: (slot: TaskSlot) => ReactNode;
+  /** Шестерёнка в полосе проектов. */
+  onOpenSettings?: () => void;
+  /**
+   * Открытые настройки (поверх «Мастерской»; она остаётся смонтированной, ленты и ходы
+   * живут); `null`/нет — настройки закрыты.
+   */
+  renderSettings?: ((task: OpenTask | null) => ReactNode) | null;
 }
 
-export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProps) {
+export function Workshop({
+  client,
+  bridge,
+  scheduler,
+  renderTask,
+  onOpenSettings,
+  renderSettings = null,
+}: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
   const compact = useMediaQuery(NARROW_QUERY);
   // фильтр — свой у выбранного проекта: при переключении снова «Все»
@@ -69,8 +89,8 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
       // бросок уже принял кто-то внутри (например, вложения ленты) — это не проект
       if (event.defaultPrevented) return;
       event.preventDefault();
-      // открыт модальный диалог — окно за ним не принимает папки
-      if (document.querySelector('[aria-modal="true"]') !== null) return;
+      // открыт модальный диалог или настройки — окно за ними не принимает папки
+      if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
       const paths = [...(event.dataTransfer?.files ?? [])]
         .map((file) => bridge.pathForFile(file))
         .filter((path) => path !== "");
@@ -136,70 +156,84 @@ export function Workshop({ client, bridge, scheduler, renderTask }: WorkshopProp
     );
   }
 
+  const settingsOpen = renderSettings !== null;
   return (
-    <div className="workshop" data-compact={compact} data-platform={bridge.platform}>
-      <div className="workshop-drag" aria-hidden="true" />
-      <ProjectRail
-        items={projects.rail}
-        selected={projects.selected}
-        onSelect={projects.select}
-        onAdd={() => void pick()}
-      />
-      {item === null ? (
-        <aside className="tasks" aria-label="Задачи проекта">
-          {notice !== null && (
-            <p className="tasks__notice" role="status">
-              {notice}
-            </p>
-          )}
-          {projects.actionError !== null && (
-            <p className="tasks__error" role="alert">
-              {projects.actionError}
-            </p>
-          )}
-        </aside>
-      ) : (
-        <TaskList
-          title={item.name}
-          tasks={projects.tasks}
-          filter={filter}
-          onFilter={setFilter}
-          selectedTask={projects.selectedTask}
-          onOpen={projects.openTask}
-          onNew={onNew}
-          missing={!item.exists}
-          compact={compact}
-          error={projects.actionError}
-          notice={notice}
-        />
-      )}
-      <main
-        className="workshop-main"
-        data-session={opened?.id}
-        data-workdir={opened?.workdir}
-        data-readonly={opened === null ? undefined : readOnly}
+    <>
+      <div
+        className="workshop"
+        data-compact={compact}
+        data-platform={bridge.platform}
+        inert={settingsOpen}
       >
-        {center}
-      </main>
-      <InfoPanel
-        client={client}
-        task={opened}
-        status={openedRow?.status ?? null}
-        readOnly={readOnly}
-        onReveal={(path) => void bridge.openPath(path)}
-      />
-      {confirming && (
-        <ConfirmDialog
-          title="Задачи правят одни файлы — запустить всё равно?"
-          message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
-          confirmLabel="Запустить"
-          onCancel={() => setConfirming(false)}
-          onConfirm={() => {
-            setConfirming(false);
-            void newTask();
-          }}
+        <div className="workshop-drag" aria-hidden="true" />
+        <ProjectRail
+          items={projects.rail}
+          selected={projects.selected}
+          onSelect={projects.select}
+          onAdd={() => void pick()}
+          {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
         />
+        {item === null ? (
+          <aside className="tasks" aria-label="Задачи проекта">
+            {notice !== null && (
+              <p className="tasks__notice" role="status">
+                {notice}
+              </p>
+            )}
+            {projects.actionError !== null && (
+              <p className="tasks__error" role="alert">
+                {projects.actionError}
+              </p>
+            )}
+          </aside>
+        ) : (
+          <TaskList
+            title={item.name}
+            tasks={projects.tasks}
+            filter={filter}
+            onFilter={setFilter}
+            selectedTask={projects.selectedTask}
+            onOpen={projects.openTask}
+            onNew={onNew}
+            missing={!item.exists}
+            compact={compact}
+            error={projects.actionError}
+            notice={notice}
+          />
+        )}
+        <main
+          className="workshop-main"
+          data-session={opened?.id}
+          data-workdir={opened?.workdir}
+          data-readonly={opened === null ? undefined : readOnly}
+        >
+          {center}
+        </main>
+        <InfoPanel
+          client={client}
+          task={opened}
+          status={openedRow?.status ?? null}
+          readOnly={readOnly}
+          onReveal={(path) => void bridge.openPath(path)}
+        />
+        {confirming && (
+          <ConfirmDialog
+            title="Задачи правят одни файлы — запустить всё равно?"
+            message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
+            confirmLabel="Запустить"
+            onCancel={() => setConfirming(false)}
+            onConfirm={() => {
+              setConfirming(false);
+              void newTask();
+            }}
+          />
+        )}
+      </div>
+      {settingsOpen && (
+        <div className="settings-layer" data-platform={bridge.platform}>
+          {renderSettings(opened)}
+        </div>
       )}
-    </div>
+    </>
   );
 }
