@@ -21,7 +21,12 @@ import {
   toJson,
   type UserCommand,
 } from "../commands/index.ts";
-import { type LunaConfig, setConfigValues, setProjectAccess } from "../config/config.ts";
+import {
+  type LunaConfig,
+  projectAccessOf,
+  setConfigValues,
+  setProjectAccess,
+} from "../config/config.ts";
 import type { ServerState } from "./app.ts";
 import { runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
@@ -106,8 +111,16 @@ export class ServerEnv implements CommandEnv {
     this.cached = null;
   }
 
-  folderAccess(): AccessLevel | null {
-    return this.rt.configAccess();
+  folderAccess(): { level: AccessLevel; source: "project" | "config" } | null {
+    const level = this.rt.configAccess();
+    if (level === null) return null;
+    let entry: AccessLevel | null = null;
+    try {
+      entry = projectAccessOf(this.workdir, this.rt.env);
+    } catch {
+      entry = null;
+    }
+    return { level, source: entry !== null && entry === level ? "project" : "config" };
   }
 
   liveTasks(): boolean {

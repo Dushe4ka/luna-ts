@@ -506,14 +506,21 @@ register(
       return notices("error", `/access failed: ${errorText(err)}`);
     }
     const out = accessNotices(level, scope);
-    // ниже full, а `[access.projects]` держит full папки: новые сессии здесь начнутся с full
-    if (level !== "full" && env.folderAccess?.() === "full") {
+    // ниже full, а конфиг держит full: новые сессии здесь начнутся с full — сказать откуда
+    const folder = level !== "full" ? (env.folderAccess?.() ?? null) : null;
+    if (folder?.level === "full") {
       out.push(
-        notice(
-          "warn",
-          "this folder still has full access for new sessions ([access.projects] in the " +
-            `user config); run /access ${level} --project to clear it`,
-        ),
+        folder.source === "project"
+          ? notice(
+              "warn",
+              "this folder still has full access for new sessions ([access.projects] in the " +
+                `user config); run /access ${level} --project to clear it`,
+            )
+          : notice(
+              "warn",
+              "new sessions still get full access — set globally in [agent] access " +
+                `(user config or LUNA_ACCESS); run /access ${level} --always to change it`,
+            ),
       );
     }
     return commandResult({ notices: out, effects: { access: level } });

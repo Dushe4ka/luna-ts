@@ -136,10 +136,11 @@ export interface CommandEnv {
    */
   setAccess(level: AccessLevel, scope: AccessScope): void;
   /**
-   * Уровень папки из конфига без уровня сессии (то, с чем начнутся новые сессии здесь);
-   * нет или конфиг не читается — `null`.
+   * Уровень, с которым начнутся новые сессии в этой папке (конфиг без уровня сессии), и его
+   * источник: `project` — запись папки в `[access.projects]`, `config` — остальное
+   * (`[agent] access`, окружение); конфиг не читается — `null`.
    */
-  folderAccess?(): AccessLevel | null;
+  folderAccess?(): { level: AccessLevel; source: "project" | "config" } | null;
   /** Пересобрать агента; неверный конфиг — исключение. */
   rebuild(): Promise<void>;
   /** Модель для этой сессии; при сбое возвращается прежняя и бросается исключение. */

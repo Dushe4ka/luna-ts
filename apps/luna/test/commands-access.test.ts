@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider } from "@luna/core";
 import { assistantMessage } from "@luna/protocol";
-import { configPath, loadConfig } from "../src/config/config.ts";
+import { configPath, loadConfig, setConfigValues } from "../src/config/config.ts";
 import type { LunaApp } from "../src/server/app.ts";
 import { cleanup, type Env, makeApp, makeEnv, type Served, serve, turn } from "./support/server.ts";
 
@@ -160,4 +160,14 @@ test("/access ниже full при full папки: уведомление, чт
   expect(cleared.notices.map((n: { text: string }) => n.text).join("\n")).not.toContain(
     "still has full access",
   );
+});
+
+test("/access ниже full при глобальном [agent] access = full: источник — глобальная настройка", async () => {
+  setConfigValues({ "agent.access": "full" }, env);
+  const r = await run(id, "/access ask");
+  const texts = r.notices.map((n: { text: string }) => n.text).join("\n");
+  expect(texts).toContain("globally in [agent] access");
+  expect(texts).toContain("/access ask --always");
+  expect(texts).not.toContain("--project");
+  expect(texts).not.toContain("[access.projects]");
 });

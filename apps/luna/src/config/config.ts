@@ -754,6 +754,13 @@ export function configAccess(cfg: Pick<LunaConfig, "access" | "yolo">): AccessLe
   return cfg.access === "ask" && cfg.yolo ? "auto" : cfg.access;
 }
 
+/** Уровень папки в `[access.projects]` пользовательского конфига; нет записи — `null`. */
+export function projectAccessOf(workdir: string, env: Env): AccessLevel | null {
+  const key = toAbsPath(resolve(workdir));
+  const projects = asTable(asTable(asTable(userSettingTable(env)).access).projects);
+  return Object.hasOwn(projects, key) ? parseAccess(projects[key]) : null;
+}
+
 /** Запоминает (`level`) или забывает (`null`) уровень доступа для папки в `[access.projects]`. */
 export function setProjectAccess(workdir: string, level: AccessLevel | null, env: Env): string {
   const key = toAbsPath(resolve(workdir));
