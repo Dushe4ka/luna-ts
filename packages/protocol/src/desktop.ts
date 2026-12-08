@@ -96,6 +96,11 @@ export const Settings = z.looseObject({
   max_concurrent_effective: z.number(),
   max_cost: z.number().nullable(),
   personal_dir: z.string().nullable(),
+  /**
+   * Откуда `personal_dir`: `config` (`[personal] dir`), `env` (`LUNA_PERSONAL_DIR` сервера)
+   * или `default`. Нет поля — сервер старее.
+   */
+  personal_dir_source: z.enum(["config", "env", "default"]).optional(),
 });
 export type Settings = z.output<typeof Settings>;
 

@@ -256,7 +256,9 @@ never shows here. `Settings`: `provider`, `model` (or `null`), `providers: [{"na
 (a key is never returned, only `has_key`), `offline`, `access`, `max_concurrent`
 (`null` = default) and `max_concurrent_effective`, `max_cost` (or `null`),
 `personal_dir` — the effective personal folder (`[personal] dir`, else
-`LUNA_PERSONAL_DIR`, else `<home>/Documents/Luna`; it may not exist yet).
+`LUNA_PERSONAL_DIR`, else `<home>/Documents/Luna`; it may not exist yet) and
+`personal_dir_source`: `"config"`, `"env"` or `"default"` — where it came from
+(older servers omit the field).
 
 `PATCH` takes any subset of `provider`, `model`, `offline`, `access`,
 `confirm_full`, `max_concurrent`, `max_cost` (`null` of the last two restores the
