@@ -1,15 +1,19 @@
-// Лента открытой задачи: SessionStore из @luna/react, его снимок и действия.
-import type { LunaClient, WireDecision } from "@luna/client";
-import { type Scheduler, type SendTurnOptions, SessionStore, type SessionView } from "@luna/react";
+// Лента открытой задачи: хранилище из кэша (SessionCache), его снимок и действия.
+import type { WireDecision } from "@luna/client";
+import type { SendTurnOptions, SessionStore, SessionView } from "@luna/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { TaskStatus } from "./projects.ts";
+import { type SessionCache, sessionKey } from "./session-cache.ts";
 
 /** Решение по карточке подтверждения. */
 export type DecisionKind = "approve" | "reject" | "always";
 
 export interface SessionApi {
   view: SessionView;
-  /** Есть живое хранилище с клиентом: действия доступны. */
+  /**
+   * Действия доступны: есть живое хранилище, и его история загружена. Пока `false`, лента
+   * может показывать снимок прежнего клиента — его карточки не кликаются.
+   */
   live: boolean;
   send(text: string, opts?: SendTurnOptions): Promise<void>;
   cancel(): Promise<void>;
@@ -18,8 +22,6 @@ export interface SessionApi {
 }
 
 export interface UseSessionOptions {
-  /** Планировщик уведомлений хранилища; тесты подставляют синхронный. */
-  scheduler?: Scheduler | undefined;
   /** Только история: без наблюдения за подтверждениями. */
   readOnly?: boolean;
   /** Статус задачи из списка задач (поток `/stream`). */
@@ -46,11 +48,6 @@ const EMPTY_VIEW: SessionView = Object.freeze({
 const noSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY_VIEW;
 
-interface Shown {
-  store: SessionStore;
-  key: string;
-}
-
 /** Решение в форме провода; `null` — «всегда» без правила (решить так нельзя). */
 export function wireDecision(kind: DecisionKind, rule: string): WireDecision | null {
   if (kind === "reject") return { type: "reject" };
@@ -58,92 +55,93 @@ export function wireDecision(kind: DecisionKind, rule: string): WireDecision | n
   return rule === "" ? null : { type: "approve", always: rule };
 }
 
+interface Opened {
+  cache: SessionCache;
+  key: string;
+  store: SessionStore;
+}
+
 /**
- * Хранилище ленты задачи. Новый клиент или другая задача — новое хранилище: история,
- * затем наблюдение вне хода. Без клиента (связь потеряна) остаётся последний снимок той же
- * задачи, действия ничего не делают. После переподключения прежний снимок виден, пока не
- * пришла свежая история, — лента не мигает пустотой.
+ * Лента задачи из кэша: уход на другую задачу хранилище не закрывает (идущий ход продолжает
+ * писаться). Без клиента кэш закрыт — виден последний снимок, действий нет. После
+ * переподключения виден снимок прежнего клиента, пока новое хранилище не загрузило историю.
  */
 export function useSession(
-  client: LunaClient | null,
+  cache: SessionCache | null,
   sessionId: string,
   workdir: string,
   options: UseSessionOptions = {},
 ): SessionApi {
-  const { scheduler, readOnly = false, status = null } = options;
-  const key = `${sessionId}\n${workdir}`;
-  const [shown, setShown] = useState<Shown | null>(null);
-  const live = useRef<SessionStore | null>(null);
-  /** Ход начат отсюда: конец задачи не перечитывает историю поверх живой ленты. */
-  const sent = useRef(false);
-  const readOnlyRef = useRef(readOnly);
-  readOnlyRef.current = readOnly;
+  const { readOnly = false, status = null } = options;
+  const key = sessionKey(sessionId, workdir);
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const [loaded, setLoaded] = useState<SessionStore | null>(null);
 
   useEffect(() => {
-    if (client === null) return;
-    const store = new SessionStore({
-      client,
-      sessionId,
-      workdir,
-      ...(scheduler === undefined ? {} : { scheduler }),
-    });
-    const storeKey = `${sessionId}\n${workdir}`;
-    live.current = store;
-    sent.current = false;
+    if (cache === null || cache.disposed) return;
+    const store = cache.open(sessionId, workdir, readOnly);
+    setOpened({ cache, key: sessionKey(sessionId, workdir), store });
     let alive = true;
-    // другая задача — сразу её (пустая) лента; та же задача — прежний снимок до истории
-    setShown((prev) => (prev?.key === storeKey ? prev : { store, key: storeKey }));
-    void store.loadHistory().then(() => {
-      if (!alive) return;
-      setShown({ store, key: storeKey });
-      if (!readOnlyRef.current) store.startWatching();
+    void cache.whenLoaded(store).then(() => {
+      if (alive) setLoaded(store);
     });
     return () => {
       alive = false;
-      if (live.current === store) live.current = null;
-      // поток хода закрывается, сам ход на сервере продолжается
-      store.dispose();
+      cache.leave(sessionId, workdir);
     };
-  }, [client, sessionId, workdir, scheduler]);
+  }, [cache, sessionId, workdir, readOnly]);
 
-  // снимок — только своей задачи: при потере связи могли открыть другую
-  const current = shown?.key === key ? shown.store : null;
+  const own = opened !== null && opened.cache === cache && opened.key === key ? opened.store : null;
+  const ready =
+    own !== null && cache !== null && !cache.disposed && (loaded === own || cache.isLoaded(own));
+  let shown: SessionStore | null;
+  if (ready) shown = own;
+  else if (own !== null) shown = cache?.fallback(key) ?? own;
+  else shown = cache?.peek(key) ?? cache?.fallback(key) ?? null;
+
   const view = useSyncExternalStore(
-    current?.subscribe ?? noSubscribe,
-    current?.getSnapshot ?? emptySnapshot,
-    current?.getSnapshot ?? emptySnapshot,
+    shown?.subscribe ?? noSubscribe,
+    shown?.getSnapshot ?? emptySnapshot,
+    shown?.getSnapshot ?? emptySnapshot,
   );
+
+  const live = useRef<SessionStore | null>(null);
+  live.current = ready ? own : null;
+  const sendable = useRef<SessionStore | null>(null);
+  sendable.current = own !== null && cache !== null && !cache.disposed ? own : null;
 
   // задача работает (в том числе запущенная до открытия ленты): наблюдение вне хода
   // продлевается, чтобы её подтверждения дошли до карточек
   const active = status !== null && ACTIVE.has(status);
+  const watched = ready && !readOnly ? own : null;
   useEffect(() => {
-    const store = live.current;
-    if (!active || readOnly || store === null || client === null) return;
-    store.startWatching();
-    const timer = setInterval(() => store.startWatching(), WATCH_EVERY_MS);
+    if (!active || watched === null) return;
+    watched.startWatching();
+    const timer = setInterval(() => watched.startWatching(), WATCH_EVERY_MS);
     return () => clearInterval(timer);
-  }, [active, readOnly, client]);
+  }, [active, watched]);
 
-  // задача закончилась не нашим ходом — перечитать историю, чтобы показать её итог
+  // ход этой ленты: его конец не перечитывает историю поверх живой ленты. Задача стала
+  // активной без нашего хода (запуск другого клиента) — пометка сбрасывается, и конец этого
+  // запуска перечитает историю
+  const ownRun = useRef(false);
+  if (view.busy) ownRun.current = true;
   const wasActive = useRef(active);
   useEffect(() => {
     const before = wasActive.current;
     wasActive.current = active;
     const store = live.current;
-    if (!before || active || store === null || sent.current) return;
+    if (active && !before && !(store?.getSnapshot().busy ?? false)) ownRun.current = false;
+    if (!before || active || store === null || ownRun.current) return;
     void store.loadHistory();
   }, [active]);
 
   const send = useCallback(async (text: string, opts?: SendTurnOptions) => {
-    const store = live.current;
-    if (store === null) return;
-    sent.current = true;
-    await store.send(text, opts);
+    await sendable.current?.send(text, opts);
   }, []);
 
   const cancel = useCallback(async () => {
-    await live.current?.cancel();
+    await sendable.current?.cancel();
   }, []);
 
   const approvals = view.approvals;
@@ -159,5 +157,5 @@ export function useSession(
     [approvals],
   );
 
-  return { view, live: client !== null && current !== null, send, cancel, decide };
+  return { view, live: ready, send, cancel, decide };
 }

@@ -58,6 +58,8 @@ export interface FeedProps {
   thought: string;
   /** Кнопки решений недоступны (нет связи). */
   offline: boolean;
+  /** Действия ещё недоступны (снимок прежнего клиента, история не загружена). */
+  locked?: boolean;
   readOnly: boolean;
   /** Решения, уже отправленные и ещё не снятые сервером. */
   pending: ReadonlySet<string>;
@@ -73,6 +75,7 @@ export function Feed({
   thinking,
   thought,
   offline,
+  locked = false,
   readOnly,
   pending,
   onDecide,
@@ -118,7 +121,7 @@ export function Feed({
             <ApprovalCard
               request={request}
               readOnly={readOnly}
-              disabled={offline || pending.has(request.call_id)}
+              disabled={offline || locked || pending.has(request.call_id)}
               autoFocus={index === 0}
               hint={offline ? "Нет связи с Luna — решить можно после переподключения." : null}
               onDecide={onDecide}

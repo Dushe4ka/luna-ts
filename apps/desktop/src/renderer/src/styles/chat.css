@@ -403,6 +403,13 @@
   margin: 0;
   color: var(--text-3);
   font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+
+/* Правила «Всегда для папки» — справа, под своей кнопкой. */
+.approval__rules {
+  font-family: var(--font-mono);
+  text-align: right;
 }
 
 /* ---------- Diff ---------- */

@@ -1,9 +1,9 @@
 /** @jsxImportSource react */
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
-import type { Scheduler } from "@luna/react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Feed } from "../components/Feed.tsx";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
+import type { SessionCache } from "../state/session-cache.ts";
 import type { TaskSlot } from "./Workshop.tsx";
 
 /** Сколько висит строка «ссылка скопирована», мс. */
@@ -15,7 +15,8 @@ const WORKING: ReadonlySet<string> = new Set(["running", "queued"]);
 export interface ChatProps extends TaskSlot {
   /** Открыть ссылку системным браузером (в офлайне — копируется). */
   openExternal: (url: string) => Promise<"opened" | "copied">;
-  scheduler?: Scheduler | undefined;
+  /** Хранилища лент на время жизни клиента (`useSessionCache`). */
+  cache: SessionCache | null;
   /** Поле ввода под лентой; получает действия ленты. */
   composer?: (session: SessionApi) => ReactNode;
 }
@@ -27,12 +28,14 @@ export function Chat({
   readOnly,
   status,
   openExternal,
-  scheduler,
+  cache,
   composer,
 }: ChatProps) {
-  const session = useSession(client, sessionId, workdir, { scheduler, readOnly, status });
+  const session = useSession(cache, sessionId, workdir, { readOnly, status });
   const { view, decide } = session;
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+  // отправленные решения — и в ref: второй щелчок до перерисовки не шлёт второе решение
+  const sending = useRef(new Set<string>());
   const [note, setNote] = useState<string | null>(null);
 
   // отправленное решение снято сервером — кнопки той карточки больше не ждут
@@ -52,15 +55,18 @@ export function Chat({
 
   const onDecide = useCallback(
     (callId: string, kind: DecisionKind) => {
+      if (sending.current.has(callId)) return;
+      sending.current.add(callId);
       setPending((prev) => new Set(prev).add(callId));
-      void decide(callId, kind).finally(() =>
+      void decide(callId, kind).finally(() => {
+        sending.current.delete(callId);
         // не доставлено — запрос остаётся, решить можно снова
         setPending((prev) => {
           const next = new Set(prev);
           next.delete(callId);
           return next;
-        }),
-      );
+        });
+      });
     },
     [decide],
   );
@@ -90,6 +96,7 @@ export function Chat({
         thinking={thinking}
         thought={view.thought}
         offline={client === null}
+        locked={!session.live}
         readOnly={readOnly}
         pending={pending}
         onDecide={onDecide}

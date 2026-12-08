@@ -46,14 +46,29 @@ function describe(request: ApprovalRequest): { title: string; body: ReactNode } 
   }
 }
 
-/** Фокус в поле ввода (пользователь печатает) — карточка его не забирает. */
-function typing(): boolean {
+/**
+ * Можно ли забрать фокус: он ни у чего (на `body`) или внутри ленты задачи — но не в поле
+ * ввода, где пользователь печатает. Фокус в других частях окна (список задач, диалог)
+ * карточка не трогает.
+ */
+function mayTakeFocus(card: HTMLElement | null): boolean {
   const active = document.activeElement;
-  return (
+  if (active === null || active === document.body) return true;
+  if (
     active instanceof HTMLTextAreaElement ||
     active instanceof HTMLInputElement ||
     (active instanceof HTMLElement && active.isContentEditable)
-  );
+  ) {
+    return false;
+  }
+  return card?.closest(".chat")?.contains(active) ?? false;
+}
+
+/** Правила, которые сохранит «Всегда для папки» (агент сохраняет их все). */
+export function alwaysRules(request: ApprovalRequest): string[] {
+  const listed = request.suggested_rules;
+  if (listed !== undefined && listed.length > 0) return [...listed];
+  return request.suggested_rule === "" ? [] : [request.suggested_rule];
 }
 
 export interface ApprovalCardProps {
@@ -78,16 +93,22 @@ export const ApprovalCard = memo(function ApprovalCard({
   onDecide,
 }: ApprovalCardProps): ReactNode {
   const titleId = useId();
+  const rulesId = useId();
   const reject = useRef<HTMLButtonElement>(null);
+  const card = useRef<HTMLFieldSetElement>(null);
   const { title, body } = describe(request);
+  const rules = alwaysRules(request);
 
+  // и когда кнопки снова стали доступны (переподключение)
   useEffect(() => {
-    if (autoFocus && !typing()) reject.current?.focus({ preventScroll: true });
-  }, [autoFocus]);
+    if (autoFocus && !disabled && mayTakeFocus(card.current)) {
+      reject.current?.focus({ preventScroll: true });
+    }
+  }, [autoFocus, disabled]);
 
   const decide = (kind: DecisionKind) => onDecide(request.call_id, kind);
   return (
-    <fieldset className="approval" aria-labelledby={titleId}>
+    <fieldset ref={card} className="approval" aria-labelledby={titleId}>
       <p id={titleId} className="approval__title">
         {`Luna хочет ${title}`}
       </p>
@@ -111,7 +132,7 @@ export const ApprovalCard = memo(function ApprovalCard({
               <button
                 type="button"
                 className="btn"
-                title={`Правило: ${request.suggested_rule}`}
+                aria-describedby={rulesId}
                 disabled={disabled}
                 onClick={() => decide("always")}
               >
@@ -127,6 +148,11 @@ export const ApprovalCard = memo(function ApprovalCard({
               Разрешить
             </button>
           </div>
+          {request.suggested_rule !== "" && (
+            <p id={rulesId} className="approval__hint approval__rules">
+              {`Будет сохранено: ${rules.join(", ")}`}
+            </p>
+          )}
           {hint !== null && <p className="approval__hint">{hint}</p>}
         </>
       )}

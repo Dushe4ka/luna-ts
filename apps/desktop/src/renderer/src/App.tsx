@@ -1,13 +1,14 @@
 /** @jsxImportSource react */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge } from "../../shared/bridge.ts";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
+import { useSessionCache } from "./state/session-cache.ts";
 import { useTheme } from "./state/theme.ts";
 import { Chat } from "./views/Chat.tsx";
 import { Connecting, LostBanner } from "./views/Connecting.tsx";
-import { Workshop } from "./views/Workshop.tsx";
+import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
 
 interface AppProps {
   bridge?: LunaBridge;
@@ -24,6 +25,16 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   useEffect(() => {
     if (client !== null) setHadClient(true);
   }, [client]);
+  // ленты задач живут, пока жив клиент: переключение задач не обрывает идущий ход
+  const sessions = useSessionCache(client);
+  // одна функция на мост: Markdown не пересобирает настройки на каждую перерисовку
+  const openExternal = useCallback((url: string) => bridge.openExternal(url), [bridge]);
+  const renderTask = useCallback(
+    (slot: TaskSlot) => (
+      <Chat key={slot.sessionId} {...slot} cache={sessions} openExternal={openExternal} />
+    ),
+    [sessions, openExternal],
+  );
   return (
     <div className="app">
       {/* Настройка «Фон» появится вместе с настройками; пока включён, средняя плотность */}
@@ -36,17 +47,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
               <p className="connecting__title">Подключаюсь к Luna…</p>
             </main>
           ) : (
-            <Workshop
-              client={client}
-              bridge={bridge}
-              renderTask={(slot) => (
-                <Chat
-                  key={slot.sessionId}
-                  {...slot}
-                  openExternal={(url) => bridge.openExternal(url)}
-                />
-              )}
-            />
+            <Workshop client={client} bridge={bridge} renderTask={renderTask} />
           )}
         </>
       ) : (

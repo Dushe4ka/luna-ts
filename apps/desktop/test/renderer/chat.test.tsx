@@ -13,6 +13,11 @@ import {
 } from "../../src/renderer/src/components/ToolSummary.tsx";
 import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
+import {
+  SessionCache,
+  sessionKey,
+  useSessionCache,
+} from "../../src/renderer/src/state/session-cache.ts";
 import { Chat } from "../../src/renderer/src/views/Chat.tsx";
 import { withDom } from "./setup.ts";
 
@@ -72,31 +77,67 @@ function channel() {
   };
 }
 
-function fakeClient(history: Record<string, unknown>[] = []) {
-  const turn = channel();
+interface FakeOptions {
+  history?: Record<string, unknown>[];
+  /** Сколько первых `decide` падает. */
+  failDecides?: number;
+}
+
+function fakeClient(opts: FakeOptions = {}) {
+  const history = opts.history ?? [];
+  let failDecides = opts.failDecides ?? 0;
+  const turns = new Map<string, ReturnType<typeof channel>>();
+  const turnOf = (id: string) => {
+    let ch = turns.get(id);
+    if (ch === undefined) {
+      ch = channel();
+      turns.set(id, ch);
+    }
+    return ch;
+  };
   const watch = channel();
   const calls = {
     decide: [] as [string, string, WireDecision][],
     send: [] as string[],
     history: 0,
+    /** Сигналы потоков хода по задачам: закрытое хранилище обрывает свой. */
+    signals: new Map<string, AbortSignal>(),
   };
+  /** Ответ `history` можно придержать (переподключение). */
+  let gate: Promise<void> | null = null;
   const client = {
     history: async () => {
       calls.history += 1;
+      if (gate !== null) await gate;
       return history;
     },
-    send: (_id: string, text: string, opts: { signal?: AbortSignal }) => {
+    send: (id: string, text: string, o: { signal?: AbortSignal }) => {
       calls.send.push(text);
-      return turn.iterate(opts.signal);
+      if (o.signal) calls.signals.set(id, o.signal);
+      return turnOf(id).iterate(o.signal);
     },
-    attach: (_id: string, opts: { signal?: AbortSignal }) => watch.iterate(opts.signal),
+    attach: (_id: string, o: { signal?: AbortSignal }) => watch.iterate(o.signal),
     decide: async (id: string, callId: string, decision: WireDecision) => {
       calls.decide.push([id, callId, decision]);
+      if (failDecides > 0) {
+        failDecides -= 1;
+        throw new Error("сбой сети");
+      }
     },
     cancel: async () => {},
     runCommand: async () => ({}),
   } as unknown as LunaClient;
-  return { client, calls, turn, watch };
+  const hold = () => {
+    let release = () => {};
+    gate = new Promise<void>((r) => {
+      release = () => {
+        gate = null;
+        r();
+      };
+    });
+    return () => release();
+  };
+  return { client, calls, turn: turnOf(SID), turnOf, watch, hold };
 }
 
 /** Дать промисам и потокам дойти до конца внутри act. */
@@ -106,42 +147,94 @@ async function settle() {
   });
 }
 
-interface MountOptions {
-  history?: Record<string, unknown>[];
+interface MountOptions extends FakeOptions {
   readOnly?: boolean;
   status?: TaskStatus | null;
 }
 
+interface HarnessProps {
+  client: LunaClient | null;
+  sessionId: string;
+  status: TaskStatus | null;
+  readOnly: boolean;
+  openExternal: (url: string) => Promise<"opened" | "copied">;
+  onSession: (s: SessionApi) => void;
+  onCache?: (c: SessionCache | null) => void;
+}
+
+/** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
+function Harness({
+  client,
+  sessionId,
+  status,
+  readOnly,
+  openExternal,
+  onSession,
+  onCache,
+}: HarnessProps) {
+  const cache = useSessionCache(client, microScheduler);
+  onCache?.(cache);
+  return (
+    <Chat
+      key={sessionId}
+      client={client}
+      sessionId={sessionId}
+      workdir={WORKDIR}
+      readOnly={readOnly}
+      status={status}
+      cache={cache}
+      openExternal={openExternal}
+      composer={(s) => {
+        onSession(s);
+        return <span data-testid="composer-slot" />;
+      }}
+    />
+  );
+}
+
 async function mount(opts: MountOptions = {}) {
-  const fake = fakeClient(opts.history);
+  const fake = fakeClient(opts);
   const links: string[] = [];
   const openExternal = async (url: string) => {
     links.push(url);
     return "opened" as const;
   };
   let session: SessionApi | null = null;
-  const ui = (client: LunaClient | null, status: TaskStatus | null = opts.status ?? null) => (
-    <Chat
-      client={client}
-      sessionId={SID}
-      workdir={WORKDIR}
+  let cache: SessionCache | null = null;
+  const state = {
+    client: fake.client as LunaClient | null,
+    sessionId: SID,
+    status: opts.status ?? null,
+  };
+  const ui = () => (
+    <Harness
+      client={state.client}
+      sessionId={state.sessionId}
+      status={state.status}
       readOnly={opts.readOnly ?? false}
-      status={status}
-      scheduler={microScheduler}
       openExternal={openExternal}
-      composer={(s) => {
+      onSession={(s) => {
         session = s;
-        return <span data-testid="composer-slot" />;
+      }}
+      onCache={(c) => {
+        cache = c;
       }}
     />
   );
   let view: ReturnType<typeof render> | undefined;
   await act(async () => {
-    view = render(ui(fake.client));
+    view = render(ui());
   });
   await settle();
   if (view === undefined) throw new Error("render не выполнился");
   const rendered = view;
+  const update = async (patch: Partial<typeof state>) => {
+    Object.assign(state, patch);
+    await act(async () => {
+      rendered.rerender(ui());
+    });
+    await settle();
+  };
   return {
     view: rendered,
     ...fake,
@@ -150,12 +243,10 @@ async function mount(opts: MountOptions = {}) {
       if (session === null) throw new Error("нет сессии");
       return session;
     },
-    rerender: async (client: LunaClient | null, status?: TaskStatus | null) => {
-      await act(async () => {
-        rendered.rerender(ui(client, status));
-      });
-      await settle();
-    },
+    cache: () => cache,
+    update,
+    rerender: (client: LunaClient | null, status?: TaskStatus | null) =>
+      update(status === undefined ? { client } : { client, status }),
   };
 }
 
@@ -418,5 +509,224 @@ describe("diff и Markdown", () => {
     const view = render(<Markdown text="[x](javascript:alert(1))" onLink={() => {}} />);
     expect(view.queryByRole("link")).toBeNull();
     expect(view.getByText("x")).toBeTruthy();
+  });
+});
+
+describe("кэш лент", () => {
+  test("ушли с задачи посреди хода и вернулись — ответ дописывается в то же хранилище", async () => {
+    const m = await mount();
+    await act(async () => {
+      void m.session().send("сделай");
+    });
+    m.turn.push({ event: "text_delta", text: "Первая часть. " });
+    await settle();
+    await m.update({ sessionId: "s-2" });
+    expect(m.view.container.textContent).not.toContain("Первая часть");
+    m.turn.push({ event: "text_delta", text: "Вторая часть." });
+    await settle();
+    expect(m.calls.signals.get(SID)?.aborted).toBe(false);
+    await m.update({ sessionId: SID });
+    expect(m.view.container.textContent).toContain("Первая часть. Вторая часть.");
+    m.turn.push({ event: "text_delta", text: " Третья." });
+    await settle();
+    expect(m.view.container.textContent).toContain("Вторая часть. Третья.");
+    m.turn.close();
+    await settle();
+  });
+
+  test("не больше трёх живых потоков: вытесняется давно не открытая идущая задача", async () => {
+    const fake = fakeClient();
+    const cache = new SessionCache(fake.client, { scheduler: microScheduler });
+    for (const id of ["a", "b", "c"]) {
+      const store = cache.open(id, WORKDIR, false);
+      await settle();
+      void store.send("x");
+      await settle();
+      cache.leave(id, WORKDIR);
+    }
+    cache.open("d", WORKDIR, false);
+    await settle();
+    expect(cache.has(sessionKey("a", WORKDIR))).toBe(false);
+    expect(fake.calls.signals.get("a")?.aborted).toBe(true);
+    expect(cache.has(sessionKey("b", WORKDIR))).toBe(true);
+    expect(fake.calls.signals.get("b")?.aborted).toBe(false);
+    cache.dispose();
+    expect(fake.calls.signals.get("b")?.aborted).toBe(true);
+    expect(fake.calls.signals.get("c")?.aborted).toBe(true);
+  });
+
+  test("сверх лимита хранилищ первыми уходят простаивающие", async () => {
+    const fake = fakeClient();
+    const cache = new SessionCache(fake.client, { scheduler: microScheduler, maxStores: 2 });
+    const busy = cache.open("a", WORKDIR, false);
+    await settle();
+    void busy.send("x");
+    await settle();
+    cache.leave("a", WORKDIR);
+    cache.open("b", WORKDIR, false);
+    await settle();
+    cache.leave("b", WORKDIR);
+    cache.open("c", WORKDIR, false);
+    await settle();
+    expect(cache.has(sessionKey("a", WORKDIR))).toBe(true);
+    expect(cache.has(sessionKey("b", WORKDIR))).toBe(false);
+    expect(cache.size).toBe(2);
+    cache.dispose();
+  });
+
+  test("смена клиента и размонтирование закрывают хранилища", async () => {
+    const m = await mount();
+    await act(async () => {
+      void m.session().send("сделай");
+    });
+    await settle();
+    const first = m.calls.signals.get(SID);
+    expect(first?.aborted).toBe(false);
+    const other = fakeClient();
+    await m.update({ client: other.client });
+    expect(first?.aborted).toBe(true);
+    await act(async () => {
+      void m.session().send("ещё");
+    });
+    await settle();
+    const second = other.calls.signals.get(SID);
+    expect(second?.aborted).toBe(false);
+    m.view.unmount();
+    expect(second?.aborted).toBe(true);
+  });
+
+  test("свой ход не перечитывает историю, запуск другого клиента — перечитывает", async () => {
+    const m = await mount({ status: "idle" });
+    expect(m.calls.history).toBe(1);
+    await act(async () => {
+      void m.session().send("сделай");
+    });
+    await m.update({ status: "running" });
+    m.turn.push({ event: "text_delta", text: "Готово" });
+    m.turn.close();
+    await settle();
+    await m.update({ status: "done" });
+    expect(m.calls.history).toBe(1);
+    await m.update({ status: "running" });
+    await m.update({ status: "done" });
+    expect(m.calls.history).toBe(2);
+  });
+});
+
+describe("подтверждение: решения", () => {
+  async function asked(request: Record<string, unknown>, opts: MountOptions = {}) {
+    const m = await mount(opts);
+    m.watch.push({ event: "approval_needed", value: { action_requests: [request] } } as TurnEvent);
+    await settle();
+    return m;
+  }
+
+  test("двойной щелчок шлёт одно решение", async () => {
+    const { view, calls } = await asked(EDIT_REQUEST);
+    const allow = view.getByRole("button", { name: "Разрешить" });
+    await act(async () => {
+      fireEvent.click(allow);
+      fireEvent.click(allow);
+    });
+    await settle();
+    expect(calls.decide).toHaveLength(1);
+  });
+
+  test("без предложенного правила «Всегда для папки» нет", async () => {
+    const { view } = await asked({ ...EDIT_REQUEST, suggested_rule: "" });
+    expect(view.queryByRole("button", { name: /Всегда для папки/ })).toBeNull();
+    expect(view.queryByText(/Будет сохранено/)).toBeNull();
+  });
+
+  test("видно, какие правила сохранит «Всегда для папки»", async () => {
+    const { view } = await asked({
+      ...EDIT_REQUEST,
+      suggested_rules: ["edit_file(src/**)", "write_file(src/**)"],
+    });
+    expect(view.getByText("Будет сохранено: edit_file(src/**), write_file(src/**)")).toBeTruthy();
+    const single = await asked(EDIT_REQUEST);
+    expect(single.view.getByText("Будет сохранено: edit_file(src/**)")).toBeTruthy();
+  });
+
+  test("решение не доставлено — карточка остаётся, кнопки снова доступны", async () => {
+    const { view, calls } = await asked(EDIT_REQUEST, { failDecides: 1 });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Разрешить" }));
+    });
+    await settle();
+    expect(calls.decide).toHaveLength(1);
+    const allow = view.getByRole("button", { name: "Разрешить" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(false);
+    expect(view.getByText(/Решение не принято/)).toBeTruthy();
+  });
+
+  test("после переподключения карточки старого снимка недоступны до загрузки истории", async () => {
+    const m = await asked(EDIT_REQUEST);
+    await m.update({ client: null });
+    const next = fakeClient();
+    const release = next.hold();
+    await m.update({ client: next.client });
+    const allow = m.view.getByRole("button", { name: "Разрешить" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(allow);
+    });
+    expect(next.calls.decide).toEqual([]);
+    release();
+    await settle();
+    // свежая история: подтверждение старого клиента больше не показывается
+    expect(m.view.queryByRole("button", { name: "Разрешить" })).toBeNull();
+  });
+
+  test("фокус вне ленты карточка не забирает", async () => {
+    const outside = document.createElement("button");
+    outside.textContent = "снаружи";
+    document.body.append(outside);
+    const m = await mount();
+    outside.focus();
+    m.watch.push({
+      event: "approval_needed",
+      value: { action_requests: [EDIT_REQUEST] },
+    } as TurnEvent);
+    await settle();
+    expect(m.view.getByRole("button", { name: "Отклонить" })).toBeTruthy();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
+describe("прокрутка", () => {
+  test("за новым текстом — только если пользователь внизу", async () => {
+    const m = await mount();
+    const feed = m.view.container.querySelector(".feed") as HTMLElement;
+    let top = 0;
+    Object.defineProperty(feed, "scrollHeight", { configurable: true, get: () => 1000 });
+    Object.defineProperty(feed, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(feed, "scrollTop", {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => {
+        top = v;
+      },
+    });
+    await act(async () => {
+      void m.session().send("сделай");
+    });
+    await settle();
+    expect(top).toBe(1000);
+    // пользователь прокрутил вверх — лента не дёргается
+    top = 100;
+    fireEvent.scroll(feed);
+    m.turn.push({ event: "text_delta", text: "текст" });
+    await settle();
+    expect(top).toBe(100);
+    // вернулся вниз — снова держимся низа
+    top = 790;
+    fireEvent.scroll(feed);
+    m.turn.push({ event: "text_delta", text: " ещё" });
+    await settle();
+    expect(top).toBe(1000);
+    m.turn.close();
+    await settle();
   });
 });
