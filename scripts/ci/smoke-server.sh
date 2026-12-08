@@ -3,7 +3,8 @@
 # `luna serve` во временных HOME/XDG, ход идёт к поддельному OpenAI-совместимому endpoint'у на
 # 127.0.0.1 (свой провайдер `[provider.custom.mock]`). Проверяется: ответ и правка с `--yes`,
 # отказ с подсказкой `--yes` без терминала, переиспользование того же сервера, сервер жив после
-# выхода `luna run`.
+# выхода `luna run`; затем маршруты десктоп-клиента: `/projects`, `/stream`, `/settings`,
+# `/providers/check`.
 # Использование: scripts/ci/smoke-server.sh [путь к бинарнику, по умолчанию dist/luna]
 set -euo pipefail
 
@@ -29,14 +30,35 @@ fail() {
   exit 1
 }
 
-# Поддельный chat/completions: без результата инструмента в истории — вызов write_file,
-# с ним — текст «готово».
+# Поддельный OpenAI-совместимый endpoint. `GET /models` — список моделей. Проверка провайдера
+# (`Call the ping tool.`, без стриминга) — обычный JSON с `tool_calls`. Остальное: без
+# результата инструмента в истории — вызов write_file, с ним — текст «готово».
 cat >"$tmp/mock.ts" <<'EOF'
 const port = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(req) {
-    const body = (await req.json()) as { messages: { role: string }[] };
+    if (new URL(req.url).pathname.endsWith("/models")) {
+      return Response.json({ data: [{ id: "mock-model" }] });
+    }
+    const body = (await req.json()) as { messages: { role: string; content?: unknown }[] };
+    if (body.messages.some((m) => m.content === "Call the ping tool.")) {
+      return Response.json({
+        choices: [
+          {
+            index: 0,
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                { id: "p1", type: "function", function: { name: "ping", arguments: "{}" } },
+              ],
+            },
+          },
+        ],
+      });
+    }
     const answered = body.messages.some((m) => m.role === "tool");
     const delta = answered
       ? { content: "готово" }
@@ -114,4 +136,39 @@ grep -q "write_file needs approval; rerun with --yes to allow changes" "$tmp/err
 [[ ! -e "$proj/hello.txt" ]] || fail "a write without --yes was not rejected"
 [[ "$(server_pid)" == "$first" ]] || fail "the running server was not reused"
 kill -0 "$first" 2>/dev/null || fail "luna run stopped the shared server"
+
+# --- маршруты десктоп-клиента: тот же сервер, токен и порт из server.json
+api_port="$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).port)' "$tmp/cfg/luna/server.json")"
+api_token="$(bun -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).token)' "$tmp/cfg/luna/server.json")"
+api="http://127.0.0.1:$api_port"
+# curl ходит мимо прокси: адрес локальный (--noproxy есть и в curl из Git Bash)
+call() {
+  curl -sS --noproxy '*' --max-time 10 -H "Authorization: Bearer $api_token" \
+    -H "Content-Type: application/json" "$@"
+}
+
+# POST /projects: папка добавляется и доверяется (клиент уже спросил человека)
+mkdir -p "$tmp/proj2"
+proj2="$(cd "$tmp/proj2" && pwd -P)"
+added="$(call -X POST "$api/projects" -d "$(bun -e 'console.log(JSON.stringify({workdir: process.argv[1], trust: true}))' "$proj2")")" ||
+  fail "POST /projects: curl failed"
+[[ "$added" == *'"kind":"project"'* && "$added" == *'"exists":true'* ]] || fail "POST /projects: $added"
+listed="$(call "$api/projects")" || fail "GET /projects: curl failed"
+[[ "$listed" == *'"projects"'* && "$listed" == *"proj2"* ]] || fail "GET /projects: $listed"
+
+# GET /stream: первым приходит снимок (читаем пару секунд; выход curl по таймауту не ошибка)
+call -N --max-time 2 "$api/stream" >"$tmp/stream.txt" 2>/dev/null || true
+first_data="$(grep -m1 '^data:' "$tmp/stream.txt" || true)"
+[[ "$first_data" == *'"event":"snapshot"'* ]] || fail "GET /stream: first event is not a snapshot: $(cat "$tmp/stream.txt")"
+
+# PATCH /settings: «Без интернета» включается и читается обратно
+patched="$(call -X PATCH "$api/settings" -d '{"offline": true}')" || fail "PATCH /settings: curl failed"
+[[ "$patched" == *'"offline":true'* ]] || fail "PATCH /settings: $patched"
+got="$(call "$api/settings")" || fail "GET /settings: curl failed"
+[[ "$got" == *'"offline":true'* ]] || fail "GET /settings: $got"
+
+# POST /providers/check к поддельному endpoint'у (он локальный, офлайн его не блокирует)
+checked="$(call -X POST "$api/providers/check" -d "{\"base_url\": \"http://127.0.0.1:$port/v1\"}")" ||
+  fail "POST /providers/check: curl failed"
+[[ "$checked" == *'"ok":true'* && "$checked" == *'"tools":"yes"'* ]] || fail "POST /providers/check: $checked"
 echo "smoke-server: ok"
