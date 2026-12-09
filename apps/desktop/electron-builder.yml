@@ -14,9 +14,11 @@ npmRebuild: false
 mac:
   category: public.app-category.developer-tools
   icon: build/icon.icns
+  # архитектура не задаётся здесь: её выбирает desktop:dist флагом --arm64/--x64 по хосту.
+  # Явный arch в конфиге перебивает флаг, и каждый раннер собирал оба dmg (с luna не той
+  # архитектуры), а одноимённые файлы двух раннеров портили друг друга в релизе.
   target:
-    - target: dmg
-      arch: [arm64, x64]
+    - dmg
   # ad-hoc подпись без сертификата (приложение и вложенные бинарники)
   identity: "-"
   hardenedRuntime: true
