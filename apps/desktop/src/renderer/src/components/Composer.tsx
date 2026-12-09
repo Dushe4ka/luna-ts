@@ -410,9 +410,17 @@ export function Composer({
           onPick={pickLevel}
         />
         {state !== null && state.model !== "" && (
-          <span className="badge badge--model" title={`Модель задачи: ${state.model}`}>
+          // щелчок — /model: список моделей подключённых провайдеров, текущий — первым
+          <button
+            type="button"
+            className="badge badge--model"
+            aria-label={`Сменить модель: ${state.model}`}
+            title="Сменить модель"
+            disabled={disabled || working}
+            onClick={() => void run("/model")}
+          >
             {state.model}
-          </span>
+          </button>
         )}
         {hint !== null && (
           <span className="composer__hint" role="status">

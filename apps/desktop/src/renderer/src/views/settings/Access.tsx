@@ -8,7 +8,7 @@ import { FullAccessDialog } from "../../components/FullAccessDialog.tsx";
 import { ACCESS_LABELS } from "../../lib/access.ts";
 import { ACCESS_ORDER, type AccessLevel } from "../../state/commands.ts";
 import { errorText, onSettingsChanged } from "../../state/settings.ts";
-import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
+import { Card, type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 
 /** Что разрешает уровень (спека «Уровни доступа»). */
 const LEVEL_HINTS: Readonly<Record<AccessLevel, string>> = {
@@ -165,30 +165,32 @@ export function Access({ client, settings, patch }: AccessProps) {
         lead="Что Luna делает без спроса. Уровень можно сменить и для одной задачи — бейджем над полем ввода."
       />
       <div className="st-fields">
-        <fieldset className="st-group" disabled={settings === null || client === null || busy}>
-          <legend className="st-label">Уровень по умолчанию</legend>
-          <div className="st-radios">
-            {ACCESS_ORDER.map((value) => (
-              <label
-                key={value}
-                className={value === "full" ? "st-radio st-radio--full" : "st-radio"}
-              >
-                <input
-                  type="radio"
-                  name={`${ids}-level`}
-                  value={value}
-                  checked={level === value}
-                  onChange={() => choose(value)}
-                />
-                <span className="st-radio__text">
-                  <span>{ACCESS_LABELS[value]}</span>
-                  <span className="st-hint">{LEVEL_HINTS[value]}</span>
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-        <OutcomeLine outcome={levelOutcome} />
+        <Card>
+          <fieldset className="st-group" disabled={settings === null || client === null || busy}>
+            <legend className="st-label">Уровень по умолчанию</legend>
+            <div className="st-radios">
+              {ACCESS_ORDER.map((value) => (
+                <label
+                  key={value}
+                  className={value === "full" ? "st-radio st-radio--full" : "st-radio"}
+                >
+                  <input
+                    type="radio"
+                    name={`${ids}-level`}
+                    value={value}
+                    checked={level === value}
+                    onChange={() => choose(value)}
+                  />
+                  <span className="st-radio__text">
+                    <span>{ACCESS_LABELS[value]}</span>
+                    <span className="st-hint">{LEVEL_HINTS[value]}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <OutcomeLine outcome={levelOutcome} />
+        </Card>
 
         {offer && (
           <section className="st-offer" aria-labelledby={`${ids}-offer`}>
@@ -224,25 +226,26 @@ export function Access({ client, settings, patch }: AccessProps) {
           </section>
         )}
 
-        <div className="st-divider" />
         <p className="st-hint">
           Правило — инструмент или группа и шаблон: <code>fs:.env</code>, <code>write:src/**</code>,{" "}
           <code>execute:git status</code>. Запреты действуют на любом уровне, даже при полном
           доступе. Правила применяются к новым задачам; открытые задачи увидят их после{" "}
           <code>/reload</code>.
         </p>
-        {KINDS.map(({ kind, title, hint }) => (
-          <RuleList
-            key={kind}
-            title={title}
-            hint={hint}
-            rules={rules?.[kind] ?? null}
-            disabled={client === null || rules === null || rulesOutcome?.kind === "busy"}
-            onAdd={(rule) => addRule(kind, rule)}
-            onRemove={(rule) => removeRule(kind, rule)}
-          />
-        ))}
-        <OutcomeLine outcome={rulesOutcome} />
+        <Card>
+          {KINDS.map(({ kind, title, hint }) => (
+            <RuleList
+              key={kind}
+              title={title}
+              hint={hint}
+              rules={rules?.[kind] ?? null}
+              disabled={client === null || rules === null || rulesOutcome?.kind === "busy"}
+              onAdd={(rule) => addRule(kind, rule)}
+              onRemove={(rule) => removeRule(kind, rule)}
+            />
+          ))}
+          <OutcomeLine outcome={rulesOutcome} />
+        </Card>
       </div>
       {asking && (
         <FullAccessDialog

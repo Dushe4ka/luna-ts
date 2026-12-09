@@ -125,9 +125,13 @@
   overflow: hidden;
 }
 
-/* macOS: кнопки окна поверх содержимого (titleBarStyle: hiddenInset). */
+/*
+ * macOS: кнопки окна в общей полосе заголовка над проектами и задачами (как в Codex):
+ * у полосы один фон, разделитель между колонками начинается под ней. Положение кнопок —
+ * trafficLightPosition в главном процессе.
+ */
 .workshop[data-platform="darwin"] {
-  --titlebar-h: 28px;
+  --titlebar-h: 44px;
 }
 
 .workshop-drag {
@@ -158,8 +162,11 @@
   min-height: 0;
   padding: calc(var(--titlebar-h) + var(--space-3)) 0 var(--space-3);
   overflow-y: auto;
-  border-right: 1px solid var(--border);
-  background: var(--bg);
+  /* разделитель с задачами — только под полосой заголовка */
+  background:
+    linear-gradient(var(--border), var(--border)) right bottom / 1px calc(100% - var(--titlebar-h))
+    no-repeat,
+    var(--bg-2);
 }
 
 .rail-item {
@@ -303,7 +310,8 @@
 
 .chip {
   min-height: 28px;
-  padding: 0 var(--space-3);
+  /* три фильтра со счётчиками помещаются в одну строку колонки задач */
+  padding: 0 var(--space-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--surface);

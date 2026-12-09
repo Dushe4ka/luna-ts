@@ -331,7 +331,9 @@ describe("доступ и модель", () => {
   test("бейджи уровня и модели над полем; модель и расход под полем не повторяются", async () => {
     const m = await mount();
     expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Спрашивать");
-    expect(m.ui.getByTitle("Модель задачи: qwen3-32b").textContent).toBe("qwen3-32b");
+    expect(m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" }).textContent).toBe(
+      "qwen3-32b",
+    );
     // модель и расход — в бейдже и в панели «О задаче»; строка под полем только для «Офлайн»
     expect(m.ui.container.querySelector(".status-line")).toBeNull();
     expect(m.ui.container.textContent).not.toContain("12k in");
@@ -581,5 +583,33 @@ describe("доработки ревью", () => {
     await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
     expect(m.ui.getByText("Доступ: Полный доступ (всегда)")).toBeTruthy();
+  });
+});
+
+describe("плашка модели", () => {
+  const MODELS = result({
+    choice: {
+      title: "Модель",
+      options: [
+        ["", "lmstudio"],
+        ["lmstudio qwen3-32b", "qwen3-32b  ✓ текущая"],
+        ["lmstudio gemma-3-27b", "gemma-3-27b"],
+      ],
+      resubmit: "/model {value}",
+    },
+  });
+
+  test("щелчок — список моделей, выбор меняет модель задачи", async () => {
+    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+    await m.click(m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" }));
+    expect(m.calls.run).toEqual(["/model"]);
+    await m.click(m.ui.getByRole("button", { name: "gemma-3-27b" }));
+    expect(m.calls.run).toEqual(["/model", "/model lmstudio gemma-3-27b"]);
+  });
+
+  test("пока Luna работает над задачей, модель не меняется", async () => {
+    const m = await mount({ busy: true });
+    const chip = m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" });
+    expect((chip as HTMLButtonElement).disabled).toBe(true);
   });
 });

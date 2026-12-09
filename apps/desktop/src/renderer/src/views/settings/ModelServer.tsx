@@ -4,7 +4,7 @@
 import type { LunaClient, Settings, SettingsPatch } from "@luna/client";
 import { useEffect, useId, useState } from "react";
 import { errorText } from "../../state/settings.ts";
-import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
+import { Card, type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 import { ProviderForm } from "./ProviderForm.tsx";
 
 export { KEY_SAVED, TOOLS_NO } from "./ProviderForm.tsx";
@@ -72,47 +72,53 @@ export function ModelServer({ client, settings, patch }: ModelServerProps) {
         lead="Облачный провайдер с ключом или свой сервер, совместимый с OpenAI."
       />
       <div className="st-fields">
-        <ProviderForm client={client} settings={settings} patch={patch} />
-
-        <div className="st-divider" />
-
-        <div className="st-row">
-          <div className="st-field">
-            <label htmlFor={`${ids}-concurrent`}>Одновременных запросов к модели</label>
-            <input
-              id={`${ids}-concurrent`}
-              className="st-input st-input--short"
-              inputMode="numeric"
-              value={concurrent}
-              placeholder={
-                settings === null ? "" : `по умолчанию ${settings.max_concurrent_effective}`
-              }
-              onChange={(event) => setConcurrent(event.currentTarget.value)}
-            />
+        <Card>
+          <div className="st-fields">
+            <ProviderForm client={client} settings={settings} patch={patch} />
           </div>
-          <div className="st-field">
-            <label htmlFor={`${ids}-cost`}>Лимит стоимости задачи, $</label>
-            <input
-              id={`${ids}-cost`}
-              className="st-input st-input--short"
-              inputMode="decimal"
-              value={cost}
-              placeholder="без лимита"
-              onChange={(event) => setCost(event.currentTarget.value)}
-            />
+        </Card>
+
+        <Card>
+          <div className="st-fields">
+            <div className="st-row">
+              <div className="st-field">
+                <label htmlFor={`${ids}-concurrent`}>Одновременных запросов к модели</label>
+                <input
+                  id={`${ids}-concurrent`}
+                  className="st-input st-input--short"
+                  inputMode="numeric"
+                  value={concurrent}
+                  placeholder={
+                    settings === null ? "" : `по умолчанию ${settings.max_concurrent_effective}`
+                  }
+                  onChange={(event) => setConcurrent(event.currentTarget.value)}
+                />
+              </div>
+              <div className="st-field">
+                <label htmlFor={`${ids}-cost`}>Лимит стоимости задачи, $</label>
+                <input
+                  id={`${ids}-cost`}
+                  className="st-input st-input--short"
+                  inputMode="decimal"
+                  value={cost}
+                  placeholder="без лимита"
+                  onChange={(event) => setCost(event.currentTarget.value)}
+                />
+              </div>
+            </div>
+            <div className="st-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={offline || limitsOutcome?.kind === "busy"}
+                onClick={() => void saveLimits()}
+              >
+                Сохранить лимиты
+              </button>
+            </div>
+            <OutcomeLine outcome={limitsOutcome} />
           </div>
-        </div>
-        <div className="st-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={offline || limitsOutcome?.kind === "busy"}
-            onClick={() => void saveLimits()}
-          >
-            Сохранить лимиты
-          </button>
-        </div>
-        <OutcomeLine outcome={limitsOutcome} />
+        </Card>
       </div>
     </section>
   );

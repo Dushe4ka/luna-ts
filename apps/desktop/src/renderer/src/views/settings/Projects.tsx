@@ -6,7 +6,7 @@ import { useCallback, useEffect, useId, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { shortPath } from "../../lib/paths.ts";
 import { errorText } from "../../state/settings.ts";
-import { type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
+import { Card, type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 
 export function Projects({ client }: { client: LunaClient | null }) {
   const ids = useId();
@@ -50,35 +50,37 @@ export function Projects({ client }: { client: LunaClient | null }) {
       <div className="st-fields">
         {rows !== null && rows.length === 0 && <p className="st-hint">Проектов пока нет.</p>}
         {rows !== null && rows.length > 0 && (
-          <ul className="st-list" aria-label="Проекты">
-            {rows.map((row) => (
-              <li key={row.workdir} className="st-list__row st-project">
-                <span className="st-project__text">
-                  <span className="st-project__name" title={row.name}>
-                    {row.name}
+          <Card>
+            <ul className="st-list" aria-label="Проекты">
+              {rows.map((row) => (
+                <li key={row.workdir} className="st-list__row st-project">
+                  <span className="st-project__text">
+                    <span className="st-project__name" title={row.name}>
+                      {row.name}
+                    </span>
+                    <span className="st-list__text st-project__path" title={row.workdir}>
+                      {shortPath(row.workdir, 3)}
+                    </span>
+                    <span className="st-hint">
+                      {row.exists ? "доверена" : "папка не найдена"}
+                      {row.kind === "personal" ? " · беседы «Личного»" : ""}
+                    </span>
                   </span>
-                  <span className="st-list__text st-project__path" title={row.workdir}>
-                    {shortPath(row.workdir, 3)}
-                  </span>
-                  <span className="st-hint">
-                    {row.exists ? "доверена" : "папка не найдена"}
-                    {row.kind === "personal" ? " · беседы «Личного»" : ""}
-                  </span>
-                </span>
-                {row.kind === "project" && (
-                  <button
-                    type="button"
-                    className="btn btn--small"
-                    disabled={client === null || outcome?.kind === "busy"}
-                    aria-label={`Убрать из списка: ${row.name}`}
-                    onClick={() => setRemoving(row)}
-                  >
-                    Убрать из списка
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
+                  {row.kind === "project" && (
+                    <button
+                      type="button"
+                      className="btn btn--small"
+                      disabled={client === null || outcome?.kind === "busy"}
+                      aria-label={`Убрать из списка: ${row.name}`}
+                      onClick={() => setRemoving(row)}
+                    >
+                      Убрать из списка
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </Card>
         )}
         <OutcomeLine outcome={outcome} />
       </div>

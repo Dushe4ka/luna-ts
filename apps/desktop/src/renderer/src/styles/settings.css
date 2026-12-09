@@ -201,11 +201,6 @@
   font-family: var(--font-mono);
 }
 
-.st-divider {
-  height: 1px;
-  background: var(--border);
-}
-
 .st-actions,
 .st-inline {
   display: flex;
@@ -575,4 +570,79 @@
 .st-offer__title {
   margin: 0;
   font-weight: 600;
+}
+
+/* ---------- Группы-карточки ---------- */
+
+/*
+ * Группа-карточка: пункты внутри — строки, между ними тонкие линии. Рамки самих пунктов
+ * (варианты уровня, строки списков) внутри карточки снимаются: карточек в карточке нет.
+ */
+.st-panel > .st-fields {
+  gap: var(--space-6);
+}
+
+.st-card {
+  display: grid;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+}
+
+.st-card__row {
+  min-width: 0;
+  padding: var(--space-4) var(--space-5);
+}
+
+/* пункт ничего не показал (итог действия ещё не случился) — строки нет */
+.st-card__row:empty {
+  display: none;
+}
+
+.st-card__row:not(:empty) ~ .st-card__row {
+  border-top: 1px solid var(--border);
+}
+
+.st-card .st-radios:not(.st-radios--inline) {
+  gap: var(--space-1);
+  margin-inline: calc(-1 * var(--space-3));
+}
+
+.st-card .st-radios:not(.st-radios--inline) .st-radio {
+  border-color: transparent;
+  background: transparent;
+}
+
+.st-card .st-radios:not(.st-radios--inline) .st-radio:hover {
+  border-color: transparent;
+  background: var(--surface-strong);
+}
+
+.st-card .st-radios:not(.st-radios--inline) .st-radio:has(input:checked) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.st-card .st-radios:not(.st-radios--inline) .st-radio--full:has(input:checked) {
+  background: color-mix(in srgb, var(--full-access) 12%, transparent);
+}
+
+.st-card .st-radios:not(.st-radios--inline) .st-radio:has(input:focus-visible) {
+  border-color: var(--focus);
+}
+
+.st-card .st-list {
+  gap: 0;
+}
+
+.st-card .st-list__row {
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.st-card .st-list__row + .st-list__row {
+  border-top: 1px solid var(--border);
 }

@@ -110,8 +110,8 @@ export function TaskList({
       <fieldset className="chips">
         <legend className="visually-hidden">Показать</legend>
         {chip("all", "Все", 0)}
-        {chip("active", "Идут", active)}
-        {chip("waiting", "Ждут", waiting)}
+        {chip("active", "В работе", active)}
+        {chip("waiting", "Ждут тебя", waiting)}
       </fieldset>
       {notice !== null && (
         <p className="tasks__notice" role="status">

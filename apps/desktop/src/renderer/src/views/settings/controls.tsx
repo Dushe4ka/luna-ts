@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 // Общие элементы разделов настроек: переключатель, итог действия, заголовок раздела.
-import type { ReactNode } from "react";
+import { Children, type ReactNode } from "react";
 
 interface SwitchProps {
   label: string;
@@ -49,6 +49,22 @@ export function OutcomeLine({ outcome }: { outcome: Outcome }) {
     <p className={`st-outcome st-outcome--${outcome.kind}`} role="status">
       {outcome.text}
     </p>
+  );
+}
+
+/**
+ * Группа настроек — одна карточка, как в Системных настройках macOS: пункты внутри идут
+ * строками и разделены тонкими линиями. Карточки внутри карточки не бывает.
+ */
+export function Card({ children }: { children: ReactNode }) {
+  // каждый пункт — своя строка: fieldset внутри строки, а не сам строка, иначе его legend
+  // ложится на верхний край и линию-разделитель
+  return (
+    <div className="st-card">
+      {Children.map(children, (child) =>
+        child === null || child === false ? null : <div className="st-card__row">{child}</div>,
+      )}
+    </div>
   );
 }
 

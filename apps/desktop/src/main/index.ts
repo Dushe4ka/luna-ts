@@ -403,7 +403,10 @@ function createWindow(): void {
     minWidth: MIN_WIDTH,
     minHeight: MIN_HEIGHT,
     show: false,
-    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const } : {}),
+    // кнопки окна — в полосе заголовка «Мастерской» (её высота — --titlebar-h в workshop.css)
+    ...(process.platform === "darwin"
+      ? { titleBarStyle: "hidden" as const, trafficLightPosition: { x: 18, y: 16 } }
+      : {}),
     webPreferences: secureWebPreferences(join(import.meta.dirname, "../preload/index.cjs")),
   });
   if (saved.maximized) win.maximize();
