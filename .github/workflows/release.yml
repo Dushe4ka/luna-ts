@@ -27,6 +27,14 @@ jobs:
       # версия приложения берётся из тега desktop-vX.Y.Z
       - run: bun run desktop:dist -- --publish never -c.extraMetadata.version=${GITHUB_REF_NAME#desktop-v}
         shell: bash
+      # битый образ не должен попасть в релиз; на раннере должен быть ровно один dmg
+      - if: runner.os == 'macOS'
+        run: |
+          shopt -s nullglob
+          dmgs=(apps/desktop/dist/*.dmg)
+          [ ${#dmgs[@]} -eq 1 ] || { echo "ожидался один dmg, есть: ${dmgs[*]}"; exit 1; }
+          hdiutil verify "${dmgs[0]}"
+        shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

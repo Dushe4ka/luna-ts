@@ -16,10 +16,12 @@ describe("electron-builder.yml", () => {
     expect(cfg.extraResources).toEqual([{ from: "resources/luna", to: "luna" }]);
   });
 
-  test("macOS: ad-hoc подпись, hardened runtime, dmg для arm64 и x64, без нотаризации", () => {
+  test("macOS: ad-hoc подпись, hardened runtime, dmg без явной архитектуры, без нотаризации", () => {
     expect(cfg.mac.identity).toBe("-");
     expect(cfg.mac.hardenedRuntime).toBe(true);
-    expect(cfg.mac.target).toEqual([{ target: "dmg", arch: ["arm64", "x64"] }]);
+    // архитектуру выбирает desktop:dist флагом по хосту; явный arch его перебивал,
+    // и раннеры собирали оба dmg, которые портили друг друга в релизе
+    expect(cfg.mac.target).toEqual(["dmg"]);
     expect(cfg.mac.notarize).toBe(false);
   });
 
