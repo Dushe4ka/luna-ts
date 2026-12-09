@@ -410,12 +410,14 @@ describe("список задач", () => {
     const { view } = await mount([project(SHOP, "shop-api")], rows);
     const list = () => view.getByRole("list", { name: "Задачи" });
     await act(async () => {
-      fireEvent.click(view.getByRole("button", { name: /^Идут/ }));
+      fireEvent.click(view.getByRole("button", { name: /^В работе/ }));
     });
     expect(within(list()).getAllByRole("listitem")).toHaveLength(2);
-    expect(view.getByRole("button", { name: /^Идут/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByRole("button", { name: /^В работе/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
     await act(async () => {
-      fireEvent.click(view.getByRole("button", { name: /^Ждут/ }));
+      fireEvent.click(view.getByRole("button", { name: /^Ждут тебя/ }));
     });
     expect(within(list()).getAllByRole("listitem")).toHaveLength(1);
     await act(async () => {
@@ -794,9 +796,11 @@ describe("доработки", () => {
       [task("w", SHOP, "waiting"), task("d", BLOG, "idle")],
     );
     await act(async () => {
-      fireEvent.click(view.getByRole("button", { name: /^Ждут/ }));
+      fireEvent.click(view.getByRole("button", { name: /^Ждут тебя/ }));
     });
-    expect(view.getByRole("button", { name: /^Ждут/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByRole("button", { name: /^Ждут тебя/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
     await act(async () => {
       fireEvent.click(view.getByRole("button", { name: "blog" }));
     });

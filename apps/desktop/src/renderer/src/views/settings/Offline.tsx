@@ -5,7 +5,7 @@ import type { LunaClient, Settings, SettingsPatch } from "@luna/client";
 import { useEffect, useId, useState } from "react";
 import type { OpenTask } from "../../state/projects.ts";
 import { errorText, onSettingsChanged } from "../../state/settings.ts";
-import { type Outcome, OutcomeLine, SectionHead, Switch } from "./controls.tsx";
+import { Card, type Outcome, OutcomeLine, SectionHead, Switch } from "./controls.tsx";
 
 /** Что выключает режим (спека). */
 export const OFFLINE_EFFECTS: readonly string[] = [
@@ -90,39 +90,43 @@ export function Offline({ client, settings, patch, task }: OfflineProps) {
         lead="Для закрытого контура: Luna не ходит в интернет сама. Настройка общая — действует и в окне, и в терминале."
       />
       <div className="st-fields">
-        <Switch
-          label="Работать без интернета"
-          checked={offline}
-          disabled={client === null || settings === null || outcome?.kind === "busy"}
-          onChange={(next) => void toggle(next)}
-        />
-        <OutcomeLine outcome={outcome} />
-        <div className="st-field">
-          <p className="st-label">{offline ? "Выключено" : "Что выключится"}</p>
-          <ul className="st-bullets">
-            {OFFLINE_EFFECTS.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </div>
-        {offline && (
+        <Card>
+          <Switch
+            label="Работать без интернета"
+            checked={offline}
+            disabled={client === null || settings === null || outcome?.kind === "busy"}
+            onChange={(next) => void toggle(next)}
+          />
+          <OutcomeLine outcome={outcome} />
+        </Card>
+        <Card>
           <div className="st-field">
-            <p className="st-label">Предупреждения</p>
-            {warnings === null ? (
-              <p className="st-hint">Предупреждения для проекта видны, когда открыта задача.</p>
-            ) : warnings.length === 0 ? (
-              <p className="st-hint">Предупреждений нет.</p>
-            ) : (
-              <ul className="st-warnings">
-                {warnings.map((w) => (
-                  <li key={w} className="st-warn">
-                    {warningText(w)}
-                  </li>
-                ))}
-              </ul>
-            )}
+            <p className="st-label">{offline ? "Выключено" : "Что выключится"}</p>
+            <ul className="st-bullets">
+              {OFFLINE_EFFECTS.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
           </div>
-        )}
+          {offline && (
+            <div className="st-field">
+              <p className="st-label">Предупреждения</p>
+              {warnings === null ? (
+                <p className="st-hint">Предупреждения для проекта видны, когда открыта задача.</p>
+              ) : warnings.length === 0 ? (
+                <p className="st-hint">Предупреждений нет.</p>
+              ) : (
+                <ul className="st-warnings">
+                  {warnings.map((w) => (
+                    <li key={w} className="st-warn">
+                      {warningText(w)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </Card>
       </div>
     </section>
   );

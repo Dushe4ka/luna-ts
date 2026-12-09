@@ -5,26 +5,12 @@
  * он 0ms.
  */
 
-/*
- * За лентой «Созвездие» приглушено полосой по ширине ленты: линии не проходят под текстом
- * реплик, по краям широкого окна звёзды видны. В узком окне полоса занимает всю колонку.
- */
+/* За лентой «Созвездие» не приглушается: звёзды такие же, как на пустом экране. */
 .chat {
-  --veil: color-mix(in srgb, var(--bg) 84%, transparent);
-  --veil-from: max(0px, calc(50% - var(--chat-max) / 2 - var(--space-8)));
-  --veil-to: min(100%, calc(50% + var(--chat-max) / 2 + var(--space-8)));
-
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
   min-width: 0;
   min-height: 0;
-  background: linear-gradient(
-    90deg,
-    transparent 0,
-    var(--veil) var(--veil-from),
-    var(--veil) var(--veil-to),
-    transparent 100%
-  );
 }
 
 /* ---------- Лента ---------- */
@@ -1160,7 +1146,8 @@ button.badge:active:not(:disabled) {
 .scope__item {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  /* по центру строки: у радиокнопки своя базовая линия, подпись по ней «проседала» */
+  align-items: center;
   column-gap: var(--space-2);
 }
 
