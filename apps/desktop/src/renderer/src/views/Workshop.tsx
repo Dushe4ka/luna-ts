@@ -61,6 +61,8 @@ export function Workshop({
 }: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
   const compact = useMediaQuery(NARROW_QUERY);
+  const opened = projects.openedTask;
+  const openedId = opened?.id ?? null;
   // фильтр — свой у выбранного проекта: при переключении снова «Все»
   const [filterOf, setFilterOf] = useState<{ key: string | null; value: TaskFilter }>({
     key: null,
@@ -69,16 +71,24 @@ export function Workshop({
   const [confirming, setConfirming] = useState(false);
   // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
   const [infoOpen, setInfoOpen] = useState(false);
+  const [infoCollapsed, setInfoCollapsed] = useState(false);
   const infoId = useId();
   const infoToggle = useRef<HTMLButtonElement>(null);
-  const showInfo = !compact || infoOpen;
+  const restoreInfoFocus = useRef(false);
+  const showInfo = opened !== null && (compact ? infoOpen : !infoCollapsed);
   useEffect(() => {
     if (!compact) setInfoOpen(false);
   }, [compact]);
   const closeInfo = useCallback(() => {
-    setInfoOpen(false);
+    restoreInfoFocus.current = true;
+    if (compact) setInfoOpen(false);
+    else setInfoCollapsed(true);
+  }, [compact]);
+  useEffect(() => {
+    if (showInfo || !restoreInfoFocus.current) return;
     infoToggle.current?.focus();
-  }, []);
+    restoreInfoFocus.current = false;
+  }, [showInfo]);
   // Esc закрывает выехавшую панель (диалоги и настройки ловят свой Esc раньше)
   useEffect(() => {
     if (!infoOpen) return;
@@ -141,8 +151,8 @@ export function Workshop({
 
   // главный процесс: открытая задача (о ней не уведомляет, пока окно в фокусе) и «Открыть»
   // из уведомления — выбрать проект задачи и открыть её, когда она появится в списке
-  const openedId = projects.openedTask?.id ?? null;
   useEffect(() => {
+    setInfoOpen(false);
     bridge.setOpenTask(openedId);
   }, [bridge, openedId]);
   const railRef = useRef(projects.rail);
@@ -170,7 +180,6 @@ export function Workshop({
   }, [reveal, tasks, openTask]);
 
   const item = projects.selectedItem;
-  const opened = projects.openedTask;
   const openedRow =
     opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
   const readOnly = opened !== null && projects.isReadOnly(opened.workdir);
@@ -234,6 +243,7 @@ export function Workshop({
       <div
         className="workshop"
         data-compact={compact}
+        data-info={!compact && showInfo ? "open" : "closed"}
         data-platform={bridge.platform}
         inert={settingsOpen}
       >
@@ -296,15 +306,20 @@ export function Workshop({
           data-workdir={opened?.workdir}
           data-readonly={opened === null ? undefined : readOnly}
         >
-          {compact && opened !== null && (
+          {opened !== null && (compact || infoCollapsed) && (
             <div className="workshop-main__bar">
               <button
                 ref={infoToggle}
                 type="button"
                 className="btn btn--small info-toggle"
-                aria-expanded={infoOpen}
-                aria-controls={infoOpen ? infoId : undefined}
-                onClick={() => (infoOpen ? closeInfo() : setInfoOpen(true))}
+                aria-expanded={compact ? infoOpen : !infoCollapsed}
+                aria-controls={showInfo ? infoId : undefined}
+                onClick={() => {
+                  if (compact) {
+                    if (infoOpen) closeInfo();
+                    else setInfoOpen(true);
+                  } else setInfoCollapsed(false);
+                }}
               >
                 <Icon name="info" size={16} />О задаче
               </button>
@@ -328,8 +343,9 @@ export function Workshop({
             task={opened}
             status={openedRow?.status ?? null}
             readOnly={readOnly}
+            drawer={compact}
+            onClose={closeInfo}
             onReveal={(path) => void bridge.openPath(path)}
-            {...(compact ? { onClose: closeInfo } : {})}
           />
         )}
         {confirming && (

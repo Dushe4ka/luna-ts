@@ -125,6 +125,10 @@
   overflow: hidden;
 }
 
+.workshop[data-info="closed"] {
+  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr);
+}
+
 /*
  * macOS: кнопки окна в общей полосе заголовка над проектами и задачами (как в Codex):
  * у полосы один фон, разделитель между колонками начинается под ней. Положение кнопок —
@@ -577,8 +581,8 @@
   padding-top: var(--titlebar-h);
 }
 
-/* Узкое окно: строка над лентой с кнопкой «О задаче». */
-.workshop[data-compact="true"] .workshop-main:has(> .workshop-main__bar) {
+/* Строка над лентой с кнопкой «О задаче»: в узком окне и после сворачивания панели. */
+.workshop-main:has(> .workshop-main__bar) {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
@@ -651,13 +655,14 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  min-height: var(--space-6);
+  min-height: var(--space-5);
 }
 
 .info__title {
   margin: 0;
   font-size: var(--fs-14);
   font-weight: 600;
+  line-height: var(--space-5);
 }
 
 .info__close {
@@ -874,7 +879,8 @@
  */
 .btn::after,
 .composer__btn::after,
-.info__close::after {
+.info__close::after,
+.model-picker__close::after {
   content: "";
   position: absolute;
   top: 50%;

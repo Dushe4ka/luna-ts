@@ -273,6 +273,29 @@ for (const { id: theme, label } of THEMES) {
       await expect(settings).toBeHidden();
     });
 
+    test("5b. выбор модели и свёрнутая панель задачи", async () => {
+      await row("Сделай обзор проекта").click();
+      const model = page().getByRole("button", { name: /^Сменить модель:/ });
+      await expect(model).toBeEnabled();
+      await model.click();
+      const picker = page().getByRole("dialog", { name: "Выбор модели" });
+      await expect(picker).toBeVisible();
+      await expect(picker.getByRole("searchbox", { name: "Поиск модели" })).toBeFocused();
+      await shoot(run, "05b-model-picker", theme);
+      await model.click();
+      await expect(picker).toBeHidden();
+
+      await page().getByRole("button", { name: "Свернуть панель «О задаче»" }).click();
+      await expect(page().getByRole("complementary", { name: "О задаче" })).toBeHidden();
+      const reopen = page().getByRole("button", { name: "О задаче" });
+      await expect(reopen).toBeVisible();
+      await expect.poll(async () => (await reopen.boundingBox())?.height).toBeLessThan(48);
+      await shoot(run, "05c-info-collapsed", theme);
+      await reopen.click();
+      await expect(page().getByRole("complementary", { name: "О задаче" })).toBeVisible();
+      await row("Расскажи про проект").click();
+    });
+
     test("7. узкое окно 720×520: «Мастерская» и лента", async () => {
       await resize(run, NARROW);
       await expect(page().locator(".workshop[data-compact='true']")).toBeVisible();

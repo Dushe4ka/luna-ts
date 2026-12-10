@@ -59,7 +59,7 @@
 
 .settings__inner {
   max-width: calc(var(--st-nav-w) + var(--st-panel-max) + var(--space-8));
-  margin: 0 auto;
+  margin: 0;
 }
 
 .settings__bar {

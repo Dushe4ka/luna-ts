@@ -588,6 +588,7 @@ describe("доработки ревью", () => {
 
 describe("плашка модели", () => {
   const MODELS = result({
+    text: "model: qwen3-32b (lmstudio)",
     choice: {
       title: "Модель",
       options: [
@@ -599,12 +600,66 @@ describe("плашка модели", () => {
     },
   });
 
-  test("щелчок — список моделей, выбор меняет модель задачи", async () => {
-    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+  const openModels = async (m: Awaited<ReturnType<typeof mount>>) => {
     await m.click(m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" }));
+  };
+
+  test("открывает отдельное окно с текущей моделью и поиском; повторный щелчок закрывает", async () => {
+    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+    await openModels(m);
     expect(m.calls.run).toEqual(["/model"]);
-    await m.click(m.ui.getByRole("button", { name: "gemma-3-27b" }));
+    const dialog = m.ui.getByRole("dialog", { name: "Выбор модели" });
+    expect(dialog.textContent).toContain("Текущая модель: qwen3-32b");
+    expect(within(dialog).getByRole("searchbox", { name: "Поиск модели" })).toBeTruthy();
+    expect(m.ui.queryByText(/model: qwen3-32b/)).toBeNull();
+    await openModels(m);
+    expect(m.ui.queryByRole("dialog", { name: "Выбор модели" })).toBeNull();
+  });
+
+  test("поиск фильтрует модели, выбор закрывает окно без уведомления", async () => {
+    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+    await openModels(m);
+    const search = m.ui.getByRole("searchbox", { name: "Поиск модели" });
+    await act(async () => {
+      fireEvent.change(search, { target: { value: "gemma" } });
+      fireEvent.keyUp(search, { key: "Unidentified" });
+    });
+    const dialog = m.ui.getByRole("dialog", { name: "Выбор модели" });
+    expect(within(dialog).queryByRole("button", { name: /qwen3-32b/ })).toBeNull();
+    await m.click(within(dialog).getByRole("button", { name: "gemma-3-27b" }));
     expect(m.calls.run).toEqual(["/model", "/model lmstudio gemma-3-27b"]);
+    expect(m.ui.queryByRole("dialog", { name: "Выбор модели" })).toBeNull();
+    expect(m.ui.queryByRole("button", { name: "Скрыть" })).toBeNull();
+    expect(m.ui.queryByText(/model:/)).toBeNull();
+  });
+
+  test("Esc закрывает выбор модели и возвращает фокус на плашку", async () => {
+    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+    const chip = m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" });
+    await openModels(m);
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(m.ui.queryByRole("dialog", { name: "Выбор модели" })).toBeNull();
+    expect(document.activeElement).toBe(chip);
+  });
+
+  test("стрелки переходят по моделям; закрытие крестиком возвращает фокус на плашку", async () => {
+    const m = await mount({ commandResult: (line) => (line === "/model" ? MODELS : result()) });
+    const chip = m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" });
+    await openModels(m);
+    const search = m.ui.getByRole("searchbox", { name: "Поиск модели" });
+    await act(async () => {
+      fireEvent.keyDown(search, { key: "ArrowDown" });
+    });
+    const current = m.ui.getByRole("button", { name: /qwen3-32b.*текущая/ });
+    expect(document.activeElement).toBe(current);
+    await act(async () => {
+      fireEvent.keyDown(current, { key: "ArrowDown" });
+    });
+    expect(document.activeElement).toBe(m.ui.getByRole("button", { name: "gemma-3-27b" }));
+    await m.click(m.ui.getByRole("button", { name: "Закрыть выбор модели" }));
+    expect(document.activeElement).toBe(chip);
   });
 
   test("пока Luna работает над задачей, модель не меняется", async () => {
