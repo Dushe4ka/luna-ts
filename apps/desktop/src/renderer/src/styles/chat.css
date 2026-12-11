@@ -248,7 +248,7 @@ details[open] > .disclosure::before {
 .md p,
 .md ul,
 .md ol,
-.md pre,
+.md-code,
 .md blockquote,
 .md table {
   margin: 0 0 var(--space-2);
@@ -291,9 +291,15 @@ details[open] > .disclosure::before {
 }
 
 /* Блок кода: длинные строки прокручиваются внутри, а не раздвигают ленту. */
+.md-code {
+  position: relative;
+  max-width: 100%;
+}
+
 .md pre {
   max-width: 100%;
-  padding: var(--space-3);
+  margin: 0;
+  padding: calc(var(--space-8) + var(--space-2)) var(--space-3) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
@@ -304,6 +310,54 @@ details[open] > .disclosure::before {
   padding: 0;
   background: none;
   white-space: pre;
+}
+
+.md-code__copy {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface-strong);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-12);
+  cursor: pointer;
+  transition:
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease);
+}
+
+/* Визуально компактная кнопка сохраняет область нажатия 44px. */
+.md-code__copy::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.md-code__copy:hover {
+  border-color: color-mix(in srgb, var(--text-3) 50%, var(--border));
+  color: var(--text);
+}
+
+.md-code__copy:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.md-code__copy--copied {
+  color: var(--success);
+}
+
+.md-code__copy--failed {
+  color: var(--danger);
 }
 
 .md table {

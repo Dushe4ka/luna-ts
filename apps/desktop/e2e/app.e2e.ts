@@ -171,6 +171,32 @@ test("4. «Личное»: вопрос-ответ не создаёт папк�
   expect(materials()).toEqual([]);
 });
 
+test("4б. кнопка копирует блок кода в системный буфер", async () => {
+  const previous = await app.evaluate(({ clipboard }) => clipboard.readText());
+  try {
+    await railItem("сайт").click();
+    await page.getByRole("button", { name: "Новая задача" }).click();
+    await send("Расскажи про проект");
+    const copy = feed().getByRole("button", { name: "Копировать" });
+    await expect(copy).toBeVisible();
+    await copy.click();
+    await expect(feed().getByRole("button", { name: "Скопировано" })).toBeVisible();
+    const copied = await app.evaluate(({ clipboard }) => clipboard.readText());
+    expect(copied).toBe(
+      [
+        "export async function build(pages: string[]): Promise<void> {",
+        "  for (const page of pages) {",
+        "    const html = await render(page);",
+        '    await write(join("dist", page), minify(html));',
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+  } finally {
+    await app.evaluate(({ clipboard }, text) => clipboard.writeText(text), previous);
+  }
+});
+
 test("6. «Проверить подключение» — модель вызывает инструменты", async () => {
   await rail().getByRole("button", { name: "Настройки" }).click();
   const settings = page.getByRole("region", { name: "Настройки" });

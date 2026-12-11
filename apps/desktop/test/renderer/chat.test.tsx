@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { LunaClient, WireDecision } from "@luna/client";
 import type { TurnEvent } from "@luna/protocol";
 import type { Item, Scheduler } from "@luna/react";
@@ -585,6 +585,77 @@ describe("diff и Markdown", () => {
     const view = render(<Markdown text="[x](javascript:alert(1))" onLink={() => {}} />);
     expect(view.queryByRole("link")).toBeNull();
     expect(view.getByText("x")).toBeTruthy();
+  });
+
+  describe("копирование блоков кода", () => {
+    let original: PropertyDescriptor | undefined;
+
+    beforeEach(() => {
+      original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    });
+
+    afterEach(() => {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    });
+
+    function clipboardWith(writeText: (text: string) => Promise<void>): void {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+    }
+
+    test("кнопка копирует код без Markdown-ограждений и подтверждает успех", async () => {
+      const writes: string[] = [];
+      clipboardWith(async (text) => {
+        writes.push(text);
+      });
+      const view = render(
+        <Markdown
+          text={"```ts\nconst answer = 42;\nconsole.log(answer);\n```"}
+          onLink={() => {}}
+        />,
+      );
+
+      fireEvent.click(view.getByRole("button", { name: "Копировать" }));
+
+      expect(await view.findByRole("button", { name: "Скопировано" })).toBeTruthy();
+      expect(writes).toEqual(["const answer = 42;\nconsole.log(answer);"]);
+    });
+
+    test("у каждого блока своё состояние, копируется выбранный блок", async () => {
+      const writes: string[] = [];
+      clipboardWith(async (text) => {
+        writes.push(text);
+      });
+      const view = render(
+        <Markdown text={"```\nfirst\n```\n\n```\nsecond\n```"} onLink={() => {}} />,
+      );
+      const buttons = view.getAllByRole("button", { name: "Копировать" });
+      const [first, second] = buttons;
+      if (!first || !second) throw new Error("ожидались две кнопки копирования");
+
+      fireEvent.click(second);
+
+      expect(await view.findByRole("button", { name: "Скопировано" })).toBeTruthy();
+      expect(writes).toEqual(["second"]);
+      expect(first.textContent).toBe("Копировать");
+    });
+
+    test("у inline-кода кнопки нет", () => {
+      const view = render(<Markdown text="Просто `код` в строке" onLink={() => {}} />);
+      expect(view.queryByRole("button")).toBeNull();
+    });
+
+    test("ошибка буфера обмена видна на кнопке", async () => {
+      clipboardWith(() => Promise.reject(new Error("denied")));
+      const view = render(<Markdown text={"```\nconst x = 1;\n```"} onLink={() => {}} />);
+
+      fireEvent.click(view.getByRole("button", { name: "Копировать" }));
+
+      expect(await view.findByRole("button", { name: "Не удалось" })).toBeTruthy();
+    });
   });
 });
 

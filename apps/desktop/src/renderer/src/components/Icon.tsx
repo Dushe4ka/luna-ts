@@ -20,6 +20,7 @@ export type IconName =
   | "moon"
   | "sun"
   | "check"
+  | "copy"
   | "alert"
   | "back"
   | "shield"
@@ -93,6 +94,12 @@ const PATHS: Record<IconName, ReactElement> = {
     </>
   ),
   check: <path d="m5 12.5 4.5 4.5L19 7.5" />,
+  copy: (
+    <>
+      <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
+      <path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+    </>
+  ),
   alert: (
     <>
       <circle cx="12" cy="12" r="8.5" />
