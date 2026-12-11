@@ -96,8 +96,8 @@ function CodeBlock({ children, ...props }: HTMLAttributes<HTMLPreElement>) {
         aria-live="polite"
         onClick={copy}
       >
-        <Icon name={icon} size={14} />
-        <span>{label}</span>
+        <Icon name={icon} size={16} />
+        <span className="visually-hidden">{label}</span>
       </button>
     </div>
   );

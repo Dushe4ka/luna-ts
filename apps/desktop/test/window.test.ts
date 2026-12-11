@@ -42,6 +42,10 @@ describe("окно", () => {
     expect(csp).toContain("object-src 'none'");
     expect(cspFor(null)).toContain("connect-src 'self';");
   });
+  test("CSP разрешает локальные blob-превью вложений", () => {
+    const csp = cspFor("http://127.0.0.1:51234");
+    expect(csp).toContain("img-src 'self' data: blob:;");
+  });
   test("прод-CSP не содержит чужих http(s) origin", () => {
     const csp = cspFor("http://127.0.0.1:51234");
     const origins = csp.match(/https?:\/\/[^\s;]+/g) ?? [];

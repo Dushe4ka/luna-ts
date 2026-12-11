@@ -588,7 +588,7 @@ function SessionComposer({
         )}
       </div>
       <AttachmentCards
-        cards={draft.cards}
+        cards={sendingFiles ? [] : draft.cards}
         disabled={disabled || draftLocked}
         onRemove={(card) => {
           attachButton.current?.focus();
@@ -692,7 +692,7 @@ function SessionComposer({
           ref={field}
           className="composer__input"
           rows={1}
-          value={text}
+          value={sendingFiles ? "" : text}
           placeholder={compact ? PLACEHOLDER_SHORT : PLACEHOLDER}
           aria-label="Сообщение для Luna"
           role="combobox"

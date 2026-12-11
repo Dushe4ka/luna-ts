@@ -620,7 +620,9 @@ describe("diff и Markdown", () => {
         />,
       );
 
-      fireEvent.click(view.getByRole("button", { name: "Копировать" }));
+      const copy = view.getByRole("button", { name: "Копировать" });
+      expect(copy.querySelector("span")?.classList.contains("visually-hidden")).toBe(true);
+      fireEvent.click(copy);
 
       expect(await view.findByRole("button", { name: "Скопировано" })).toBeTruthy();
       expect(writes).toEqual(["const answer = 42;\nconsole.log(answer);"]);

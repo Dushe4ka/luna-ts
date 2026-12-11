@@ -201,9 +201,19 @@ test("D2. Таблица и вставленный снимок в контек�
   const draft = page.getByRole("list", { name: "Вложения черновика" });
   await expect(draft).toContainText("Данные.csv");
   await expect(draft).toContainText("Снимок.png");
+  const preview = draft.locator('img[alt="Предпросмотр Снимок.png"]');
+  await expect(preview).toBeVisible();
+  await expect(preview).toHaveJSProperty("naturalWidth", 1);
+  const cards = draft.locator(".material-row--draft");
+  await expect(cards).toHaveCount(2);
+  for (const card of await cards.all()) {
+    expect((await card.boundingBox())?.width).toBeLessThanOrEqual(220);
+  }
   const submit = page.getByRole("button", { name: "Отправить", exact: true });
   await expect(submit).toBeEnabled();
   await submit.click();
+  await expect(composer()).toHaveValue("");
+  await expect(page.getByRole("list", { name: "Вложения черновика" })).toHaveCount(0);
   const approval = page.locator("fieldset.approval");
   await approval.getByRole("button", { name: "Разрешить" }).click();
   await expect(feed()).toContainText("Готово: файл записан.");
@@ -228,11 +238,13 @@ test("D2. Таблица и вставленный снимок в контек�
   await app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
     if (!win) throw new Error("Нет окна Electron");
-    win.focus();
+    const isFocused = win.isFocused;
+    win.isFocused = () => true;
     const { webContents } = win;
     const startDrag = webContents.startDrag;
     webContents.startDrag = () => {
       webContents.startDrag = startDrag;
+      win.isFocused = isFocused;
       throw new Error("Системное перетаскивание недоступно");
     };
   });
@@ -252,6 +264,22 @@ test("4б. кнопка копирует блок кода в системный
     await send("Расскажи про проект");
     const copy = feed().getByRole("button", { name: "Копировать" });
     await expect(copy).toBeVisible();
+    expect((await copy.boundingBox())?.width).toBeLessThanOrEqual(44);
+    const codePadding = await feed()
+      .locator(".md-code pre")
+      .evaluate((block) => {
+        const element = block as unknown as {
+          ownerDocument: {
+            defaultView: {
+              getComputedStyle: (value: unknown) => { paddingTop: string };
+            };
+          };
+        };
+        return Number.parseFloat(
+          element.ownerDocument.defaultView.getComputedStyle(element).paddingTop,
+        );
+      });
+    expect(codePadding).toBeLessThanOrEqual(24);
     await copy.click();
     await expect(feed().getByRole("button", { name: "Скопировано" })).toBeVisible();
     const copied = await app.evaluate(({ clipboard }) => clipboard.readText());
@@ -269,6 +297,30 @@ test("4б. кнопка копирует блок кода в системный
   } finally {
     await app.evaluate(({ clipboard }, text) => clipboard.writeText(text), previous);
   }
+});
+
+test("4в. свёрнутая панель «О задаче» не добавляет строку над чатом", async () => {
+  await railItem("Личное").click();
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  await expect(page.getByRole("complementary", { name: "О задаче" })).toBeVisible();
+  await page.getByRole("button", { name: "Свернуть панель «О задаче»" }).click();
+  const toggle = page.getByRole("button", { name: "О задаче", exact: true });
+  await expect(toggle).toBeVisible();
+  await expect(page.locator(".workshop-main__bar")).toHaveCSS("position", "absolute");
+  const rows = await page.locator(".workshop-main").evaluate((main) => {
+    const element = main as unknown as {
+      ownerDocument: {
+        defaultView: {
+          getComputedStyle: (value: unknown) => { gridTemplateRows: string };
+        };
+      };
+    };
+    return element.ownerDocument.defaultView.getComputedStyle(element).gridTemplateRows.split(" ")
+      .length;
+  });
+  expect(rows).toBe(1);
+  await toggle.click();
+  await expect(page.getByRole("complementary", { name: "О задаче" })).toBeVisible();
 });
 
 test("6. «Проверить подключение» — модель вызывает инструменты", async () => {

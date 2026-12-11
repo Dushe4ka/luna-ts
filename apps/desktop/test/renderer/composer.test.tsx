@@ -126,7 +126,10 @@ interface MountOptions extends FakeOptions {
   status?: TaskStatus | null;
   readOnly?: boolean;
   noClient?: boolean;
-  onSend?: (text: string, options: SendTurnOptions | undefined) => SubmissionResult | undefined;
+  onSend?: (
+    text: string,
+    options: SendTurnOptions | undefined,
+  ) => SubmissionResult | undefined | Promise<SubmissionResult | undefined>;
 }
 
 async function mount(opts: MountOptions = {}) {
@@ -720,6 +723,15 @@ describe("вложения в поле ввода", () => {
       "Снимок.png",
       "Заметки.md",
     ]);
+    const preview = view.container.querySelector(
+      '.material-row--draft img[alt="Предпросмотр Снимок.png"]',
+    );
+    expect(preview?.getAttribute("src")).toMatch(/^blob:/);
+    expect(
+      view.container.querySelector(
+        '.material-row--draft[data-name="Отчёт.txt"] .material__file-icon',
+      ),
+    ).not.toBeNull();
     const remove = view.getByRole("button", { name: "Удалить Таблица.csv" });
     remove.focus();
     expect(remove.ownerDocument.activeElement).toBe(remove);
@@ -760,6 +772,31 @@ function selectFiles(view: ReturnType<typeof render>, ...files: File[]) {
   if (!picker) throw new Error("Нет поля выбора файлов");
   fireEvent.change(picker, { target: { files } });
 }
+
+test("D2: текст и вложения скрываются сразу при отправке, не дожидаясь ответа", async () => {
+  const f = fake();
+  const file = new File(["изображение"], "Снимок.png", { type: "image/png" });
+  const material = readyFile(SID, file);
+  const pending = Promise.withResolvers<SubmissionResult | undefined>();
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async () => material,
+  });
+  const form = await mount({ reuse: f, onSend: () => pending.promise });
+  selectFiles(form.ui, file);
+  await settle();
+  await form.type("Что на снимке?");
+  await form.key("Enter");
+
+  expect(f.calls.send).toHaveLength(1);
+  expect(form.input().value).toBe("");
+  expect(form.ui.queryByRole("list", { name: "Вложения черновика" })).toBeNull();
+
+  pending.resolve({ status: "accepted", materialIds: [material.id] });
+  await settle();
+  expect(form.input().value).toBe("");
+  expect(form.ui.queryByText(file.name)).toBeNull();
+});
 
 test("D2: отмена отдельной загрузки и повтор с тем же ключом после обрыва", async () => {
   const f = fake();

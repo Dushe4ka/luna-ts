@@ -38,7 +38,7 @@ export function cspFor(serverOrigin: string | null, dev?: { origin: string }): s
     "default-src 'self'",
     `script-src ${script.join(" ")}`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
+    "img-src 'self' data: blob:",
     "font-src 'self'",
     `connect-src ${connect.join(" ")}`,
     "object-src 'none'",

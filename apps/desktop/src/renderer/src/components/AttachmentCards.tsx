@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import type { Material } from "@luna/protocol";
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { Icon } from "./Icon.tsx";
 import type { DraftCard } from "./useAttachmentDraft.ts";
 
@@ -32,7 +32,9 @@ export function MaterialDetails({
   const format = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toUpperCase() ?? type ?? "Файл";
   return (
     <div className="material__details">
-      <bdi className="material__name">{name}</bdi>
+      <bdi className="material__name" title={name}>
+        {name}
+      </bdi>
       <span className="material__meta">
         {format} · {fileSize(size)}
       </span>
@@ -65,22 +67,51 @@ function AttachmentCard({
   onRetry: () => void;
 }) {
   const statusId = useId();
+  const [preview, setPreview] = useState<string | null>(null);
+  const file = card.file;
+  const image = /\.(png|jpe?g)$/i.test(card.name);
+  useEffect(() => {
+    if (!file || !image) {
+      setPreview(null);
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file, image]);
   return (
-    <li className="material-row material-row--draft">
-      <MaterialDetails name={card.name} size={card.size} type={card.material?.mediaType} />
-      <span
-        id={statusId}
-        role={card.phase === "failed" ? "alert" : "status"}
-        className={card.phase === "failed" ? "material__error" : "material__meta"}
-      >
-        <span className="visually-hidden">{card.name}: </span>
-        {card.error ?? PHASE[card.phase]}
-      </span>
+    <li className="material-row material-row--draft" data-name={card.name}>
+      <div className="material__preview">
+        {preview ? (
+          <img src={preview} alt={`Предпросмотр ${card.name}`} />
+        ) : (
+          <span className="material__file-icon">
+            <Icon name="journal" size={30} />
+          </span>
+        )}
+      </div>
+      <div className="material__body">
+        <MaterialDetails name={card.name} size={card.size} type={card.material?.mediaType} />
+        <span
+          id={statusId}
+          role={card.phase === "failed" ? "alert" : "status"}
+          className={
+            card.phase === "failed"
+              ? "material__error"
+              : card.phase === "ready"
+                ? "visually-hidden"
+                : "material__meta"
+          }
+        >
+          <span className="visually-hidden">{card.name}: </span>
+          {card.error ?? PHASE[card.phase]}
+        </span>
+      </div>
       <div className="material__actions">
         {card.phase === "failed" && card.retryable && (
           <button
             type="button"
-            className="btn btn--small material__action"
+            className="btn btn--small material__action material__retry"
             aria-label={`Повторить загрузку ${card.name}`}
             aria-describedby={statusId}
             disabled={disabled}
@@ -91,7 +122,7 @@ function AttachmentCard({
         )}
         <button
           type="button"
-          className="btn btn--small material__action"
+          className="btn btn--small material__action material__remove"
           aria-label={`Удалить ${card.name}`}
           aria-describedby={statusId}
           title="Удалить файл"

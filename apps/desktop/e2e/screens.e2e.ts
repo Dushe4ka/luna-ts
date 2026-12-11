@@ -1,7 +1,7 @@
 // Снимки экранов для дизайн-прохода (`bun run desktop:screens`, в CI не идёт): настоящее окно,
 // настоящий сервер Luna и поддельная модель; обе темы, 1100×760 (узкое окно — 720×520).
 // Итог — docs/superpowers/notes/desktop-screens/<имя>-<тема>.png.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ElectronApplication, expect, type Page, test } from "@playwright/test";
 import { IPC, type ServerState } from "../src/shared/bridge.ts";
@@ -193,8 +193,24 @@ for (const { id: theme, label } of THEMES) {
           mimeType: "text/csv",
           buffer: Buffer.from("месяц,заказы\nмарт,42\n"),
         });
+      const pasted = readFileSync(
+        new URL("../../luna/test/fixtures/materials/pixel.png", import.meta.url),
+        "base64",
+      );
+      await composer().focus();
+      await page().evaluate(`(() => {
+        const clipboard = new DataTransfer();
+        const bytes = Uint8Array.from(atob(${JSON.stringify(pasted)}), (value) => value.charCodeAt(0));
+        clipboard.items.add(new File([bytes], "Снимок.png", { type: "image/png" }));
+        document.activeElement.dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }),
+        );
+      })()`);
       const draft = page().getByRole("list", { name: "Вложения черновика" });
-      await expect(draft.getByText("Готово", { exact: false })).toBeVisible();
+      await expect(draft.getByText("Готово", { exact: false })).toHaveCount(2);
+      const preview = draft.locator('img[alt="Предпросмотр Снимок.png"]');
+      await expect(preview).toBeVisible();
+      await expect(preview).toHaveJSProperty("naturalWidth", 1);
       await composer().fill("Посмотри квартальный отчёт");
       await shoot(run, "d2-attachments", theme);
       await send("Посмотри квартальный отчёт");
