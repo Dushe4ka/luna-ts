@@ -182,7 +182,8 @@ test("4б. кнопка копирует блок кода в системный
     await copy.click();
     await expect(feed().getByRole("button", { name: "Скопировано" })).toBeVisible();
     const copied = await app.evaluate(({ clipboard }) => clipboard.readText());
-    expect(copied).toBe(
+    // Windows хранит многострочный текст в буфере с CRLF; содержимое кода при этом то же.
+    expect(copied.replaceAll("\r\n", "\n")).toBe(
       [
         "export async function build(pages: string[]): Promise<void> {",
         "  for (const page of pages) {",
