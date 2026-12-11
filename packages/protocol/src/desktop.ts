@@ -202,3 +202,78 @@ export function parsePermissions(raw: unknown): Permissions {
   if (!parsed.success) throw new ProtocolError(`permissions: ${z.prettifyError(parsed.error)}`);
   return parsed.data;
 }
+
+export const MATERIAL_ERROR_CODES = [
+  "corrupt",
+  "password_required",
+  "no_text",
+  "limit",
+  "timeout",
+  "interrupted",
+] as const;
+export const MaterialErrorCode = z.enum(MATERIAL_ERROR_CODES);
+export type MaterialErrorCode = z.output<typeof MaterialErrorCode>;
+
+export const MaterialId = z.uuid();
+export const SubmissionKey = z.uuid();
+const materialName = z.string().min(1).max(255);
+
+export const Material = z.looseObject({
+  id: MaterialId,
+  sessionId: z.string().min(1).max(128),
+  kind: z.enum(["input", "result"]),
+  displayName: materialName,
+  mediaType: z.string().min(1).max(255),
+  byteSize: z.int().nonnegative(),
+  createdAt: z.number().nonnegative(),
+  status: z.enum(["processing", "ready", "failed"]),
+  errorCode: MaterialErrorCode.optional(),
+  locatorCount: z.int().nonnegative().optional(),
+});
+export type Material = z.output<typeof Material>;
+
+export const MaterialList = z.looseObject({
+  draft: z.array(Material),
+  inputs: z.array(Material),
+  results: z.array(Material),
+});
+export type MaterialList = z.output<typeof MaterialList>;
+
+export const Submission = z.looseObject({
+  status: z.enum(["reserved", "accepted", "interrupted"]),
+  turnId: z.string().min(1).max(128).optional(),
+});
+export type Submission = z.output<typeof Submission>;
+
+export const MaterialUploadQuery = z.object({
+  name: materialName,
+  requestId: SubmissionKey,
+});
+export type MaterialUploadQuery = z.output<typeof MaterialUploadQuery>;
+
+/** Общие поля POST messages и background. Порядок входов сохраняется. */
+export const MaterialSendFields = z
+  .object({
+    material_ids: z
+      .array(MaterialId)
+      .max(10)
+      .refine(
+        (ids) => new Set(ids.map((id) => id.toLowerCase())).size === ids.length,
+        "Duplicate material IDs",
+      )
+      .optional(),
+    client_message_id: SubmissionKey.optional(),
+  })
+  .refine((body) => body.material_ids === undefined || body.client_message_id !== undefined, {
+    path: ["client_message_id"],
+    message: "Required with material_ids",
+  });
+export type MaterialSendFields = z.output<typeof MaterialSendFields>;
+
+/** Строка истории UI. Блоки Message и события TurnEvent идут по прежней схеме. */
+export const UserHistoryMessage = z.looseObject({
+  role: z.literal("user"),
+  content: z.string(),
+  materials: z.array(Material).max(10).optional(),
+});
+export type UserHistoryMessage = z.output<typeof UserHistoryMessage>;

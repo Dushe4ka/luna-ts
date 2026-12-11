@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CommandInfo, CommandResultWire, LunaClient } from "@luna/client";
-import type { SendTurnOptions, SessionView } from "@luna/react";
+import type { Material } from "@luna/protocol";
+import type { SendTurnOptions, SessionView, SubmissionResult } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { useState } from "react";
 import {
@@ -125,6 +126,7 @@ interface MountOptions extends FakeOptions {
   status?: TaskStatus | null;
   readOnly?: boolean;
   noClient?: boolean;
+  onSend?: (text: string, options: SendTurnOptions | undefined) => SubmissionResult | undefined;
 }
 
 async function mount(opts: MountOptions = {}) {
@@ -134,6 +136,7 @@ async function mount(opts: MountOptions = {}) {
     live: !opts.notLive,
     send: async (text, o) => {
       f.calls.send.push([text, o]);
+      return opts.onSend?.(text, o);
     },
     cancel: async () => {
       f.calls.cancel += 1;
@@ -667,4 +670,251 @@ describe("плашка модели", () => {
     const chip = m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" });
     expect((chip as HTMLButtonElement).disabled).toBe(true);
   });
+});
+
+describe("вложения в поле ввода", () => {
+  test("выбор, вставка и перетаскивание сохраняют порядок, удаление работает с клавиатуры", async () => {
+    const f = fake();
+    const uploads: string[] = [];
+    Object.assign(f.client, {
+      listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+      uploadMaterial: async (sessionId: string, file: File) => {
+        uploads.push(file.name);
+        return {
+          id: file.name,
+          sessionId,
+          kind: "input",
+          displayName: file.name,
+          mediaType: file.type,
+          byteSize: file.size,
+          createdAt: 0,
+          status: "ready",
+        };
+      },
+      deleteDraftMaterial: async () => {},
+    });
+    const { ui: view, key } = await mount({
+      reuse: f,
+      onSend: (_text, options) => ({
+        status: "accepted",
+        materialIds: options?.materialIds ?? [],
+      }),
+    });
+    const input = view.container.querySelector('input[type="file"]');
+    expect(input).not.toBeNull();
+    const document = new File(["данные"], "Отчёт.txt", { type: "text/plain" });
+    const table = new File(["1"], "Таблица.csv", { type: "text/csv" });
+    const slides = new File(["1"], "Слайды.pptx");
+    const screenshot = new File(["1"], "Снимок.png", { type: "image/png" });
+    const dropped = new File(["1"], "Заметки.md");
+    fireEvent.change(input as HTMLInputElement, { target: { files: [document, table, slides] } });
+    const field = view.getByRole("combobox");
+    expect(fireEvent.paste(field, { clipboardData: { files: [] } })).toBe(true);
+    expect(fireEvent.paste(field, { clipboardData: { files: [screenshot] } })).toBe(false);
+    fireEvent.drop(field, { dataTransfer: { files: [dropped] } });
+    await settle();
+    expect(uploads).toEqual([
+      "Отчёт.txt",
+      "Таблица.csv",
+      "Слайды.pptx",
+      "Снимок.png",
+      "Заметки.md",
+    ]);
+    const remove = view.getByRole("button", { name: "Удалить Таблица.csv" });
+    remove.focus();
+    expect(remove.ownerDocument.activeElement).toBe(remove);
+    fireEvent.click(remove, { detail: 0 });
+    await settle();
+    expect(view.queryByText("Таблица.csv")).toBeNull();
+    expect((view.getByRole("button", { name: "Отправить" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    field.focus();
+    await key("Enter");
+    expect(f.calls.send[0]?.[0]).toBe("");
+    expect(f.calls.send[0]?.[1]?.materialIds).toEqual([
+      "Отчёт.txt",
+      "Слайды.pptx",
+      "Снимок.png",
+      "Заметки.md",
+    ]);
+    expect(view.queryByRole("list", { name: "Вложения черновика" })).toBeNull();
+  });
+});
+
+function readyFile(sessionId: string, file: File): Material {
+  return {
+    id: crypto.randomUUID(),
+    sessionId,
+    kind: "input",
+    displayName: file.name,
+    mediaType: file.type || "text/plain",
+    byteSize: file.size,
+    createdAt: 0,
+    status: "ready",
+  };
+}
+
+function selectFiles(view: ReturnType<typeof render>, ...files: File[]) {
+  const picker = view.container.querySelector('input[type="file"]');
+  if (!picker) throw new Error("Нет поля выбора файлов");
+  fireEvent.change(picker, { target: { files } });
+}
+
+test("D2: отмена отдельной загрузки и повтор с тем же ключом после обрыва", async () => {
+  const f = fake();
+  const ids: string[] = [];
+  const deleted: string[] = [];
+  let cancelledId: string | undefined;
+  const removed = readyFile(SID, new File(["a"], "Отмена.txt"));
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async (id: string, file: File, requestId: string, signal: AbortSignal) => {
+      if (file.name === removed.displayName) {
+        cancelledId = requestId;
+        return new Promise<Material>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      ids.push(requestId);
+      if (ids.length === 1) throw new Error("broken transport");
+      return readyFile(id, file);
+    },
+    cancelMaterialUpload: async (_id: string, requestId: string) => deleted.push(requestId),
+  });
+  const { ui } = await mount({ reuse: f });
+  selectFiles(ui, new File(["a"], removed.displayName), new File(["b"], "Повтор.txt"));
+  await settle();
+  await act(async () => {
+    fireEvent.click(ui.getByRole("button", { name: "Удалить Отмена.txt" }));
+  });
+  await settle();
+  expect(deleted).toHaveLength(1);
+  expect(deleted[0]).toBe(cancelledId);
+  expect(ui.queryByText(removed.displayName)).toBeNull();
+  expect(ui.getByRole("alert").textContent).toContain("Не удалось загрузить файл");
+  fireEvent.click(ui.getByRole("button", { name: "Повторить загрузку Повтор.txt" }));
+  await settle();
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", false);
+});
+
+test("D2: удаление после потери ответа отменяет сохранённый черновик по ключу", async () => {
+  const f = fake();
+  const file = new File(["a"], "Без ответа.txt");
+  const records = new Map<string, Material>();
+  const cancelled: string[] = [];
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [...records.values()], inputs: [], results: [] }),
+    uploadMaterial: async (sessionId: string, file: File, requestId: string) => {
+      records.set(requestId, readyFile(sessionId, file));
+      throw new Error("lost upload response");
+    },
+    cancelMaterialUpload: async (sessionId: string, requestId: string) => {
+      expect(sessionId).toBe(SID);
+      cancelled.push(requestId);
+      records.delete(requestId);
+    },
+  });
+  const form = await mount({ reuse: f });
+  selectFiles(form.ui, file);
+  await settle();
+  expect(form.ui.getByRole("alert").textContent).toContain("Не удалось загрузить файл");
+  const [requestId] = records.keys();
+  expect(requestId).toBeDefined();
+  await form.click(form.ui.getByRole("button", { name: `Удалить ${file.name}` }));
+  await settle();
+  expect(cancelled).toHaveLength(1);
+  expect(cancelled[0]).toBe(requestId);
+  expect(form.ui.queryByText(file.name)).toBeNull();
+  form.ui.unmount();
+
+  const remounted = await mount({ reuse: f });
+  expect(remounted.ui.queryByText(file.name)).toBeNull();
+});
+
+test("D2: завершившаяся после переключения загрузка восстанавливается только в исходной задаче", async () => {
+  const f = fake();
+  const uploads = Promise.withResolvers<void>();
+  const records: Material[] = [];
+  Object.assign(f.client, {
+    listMaterials: async (sessionId: string) => ({
+      draft: records.filter((row) => row.sessionId === sessionId),
+      inputs: [],
+      results: [],
+    }),
+    uploadMaterial: async (sessionId: string, file: File) => {
+      await uploads.promise;
+      const material = readyFile(sessionId, file);
+      records.push(material);
+      return material;
+    },
+  });
+  const session: SessionApi = {
+    live: true,
+    view: VIEW,
+    send: async () => {},
+    cancel: async () => {},
+    decide: async () => {},
+  };
+  const composer = (sessionId: string) => (
+    <Composer
+      client={f.client}
+      session={session}
+      sessionId={sessionId}
+      workdir={WORKDIR}
+      status={null}
+      readOnly={false}
+      listFiles={f.listFiles}
+    />
+  );
+  const view = render(composer("a"));
+  selectFiles(view, new File(["строка"], "Только A.txt"));
+  view.rerender(composer("b"));
+  uploads.resolve();
+  await settle();
+  expect(view.queryByText("Только A.txt")).toBeNull();
+  view.rerender(composer("a"));
+  await settle();
+  expect(view.getByText("Только A.txt")).toBeTruthy();
+});
+
+test("D2: отказ сохраняет подпись, неизвестный исход сверяется по ключу", async () => {
+  const f = fake();
+  const file = new File(["таблица"], "Данные.csv");
+  const material = readyFile(SID, file);
+  const checked: string[] = [];
+  let attempts = 0;
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async () => material,
+    getSubmission: async (_id: string, key: string) => {
+      checked.push(key);
+      return { status: "accepted" };
+    },
+  });
+  const form = await mount({
+    reuse: f,
+    onSend: () => ({ status: ++attempts === 1 ? "rejected" : "unknown" }),
+  });
+  selectFiles(form.ui, file);
+  await settle();
+  await form.type("Посчитай");
+  await form.key("Enter", { shiftKey: true });
+  expect(f.calls.send).toHaveLength(0);
+  await form.key("Enter");
+  expect(form.input().value).toBe("Посчитай");
+  expect(form.ui.getByText(file.name)).toBeTruthy();
+  await form.key("Enter");
+  expect(checked).toEqual([]);
+  const options = f.calls.send[1]?.[1];
+  expect(options?.materialIds).toEqual([material.id]);
+  expect(options?.materials).toEqual([material]);
+  await form.click(form.ui.getByRole("button", { name: "Проверить отправку" }));
+  expect(checked).toHaveLength(1);
+  expect(checked[0]).toBe(options?.clientMessageId);
+  expect(f.calls.send).toHaveLength(2);
+  expect(form.input().value).toBe("");
+  expect(form.ui.queryByText(file.name)).toBeNull();
 });

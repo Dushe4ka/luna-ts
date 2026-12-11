@@ -339,6 +339,7 @@ export function Workshop({
         {showInfo && (
           <InfoPanel
             id={infoId}
+            bridge={bridge}
             client={client}
             task={opened}
             status={openedRow?.status ?? null}

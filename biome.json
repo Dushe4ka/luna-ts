@@ -26,6 +26,7 @@
       "!**/node_modules",
       "!**/dist",
       "!**/out",
+      "!apps/desktop/resources/luna",
       "!**/test-results",
       "!**/schema/*.json",
       "!packages/protocol/test/fixtures/python-wire.json",

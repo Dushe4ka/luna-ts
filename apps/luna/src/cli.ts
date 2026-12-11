@@ -169,6 +169,14 @@ function parseCliArgs(args: string[]) {
 export { SIGNAL_EXIT };
 
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
+  if (argv[0] === "__material-parse") {
+    const { runMaterialParser } = await import("./materials/extract.ts");
+    return runMaterialParser(argv.slice(1), deps.out);
+  }
+  if (argv[0] === "__material-parser-hang") {
+    setInterval(() => {}, 1000);
+    await new Promise<never>(() => {});
+  }
   if (argv[0] === "--version" || argv[0] === "-V") {
     deps.out(`luna ${VERSION}\n`);
     return 0;

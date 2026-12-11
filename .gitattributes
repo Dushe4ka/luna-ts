@@ -3,3 +3,7 @@
 *.jpg binary
 *.ico binary
 packages/core/test/fixtures/policy/*.gz binary
+apps/luna/test/fixtures/materials/*.pdf binary
+apps/luna/test/fixtures/materials/*.docx binary
+apps/luna/test/fixtures/materials/*.xlsx binary
+apps/luna/test/fixtures/materials/*.pptx binary

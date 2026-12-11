@@ -110,6 +110,14 @@ function decide(body: Json): Reply {
   if (last?.role === "tool") return { text: "Готово: файл записан." };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (said.includes("Опубликуй контрольный отчёт")) {
+    const hasImage =
+      Array.isArray(user?.content) && user.content.some((part: Json) => part?.type === "image_url");
+    if (!said.includes("D2-421") || !hasImage || !tools.includes("publish_file")) {
+      return { text: "Отсутствует таблица, изображение или инструмент публикации." };
+    }
+    return { tool: "publish_file", args: { path: "report.txt" } };
+  }
   const file = /напиши файл\s+(\S+)/i.exec(said);
   if (file !== null && tools.includes("write_file")) {
     const content = file[1]?.endsWith(".md") ? NOTES_MD : "привет из e2e\n";

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { IndexedTurnEvent, WireDecision } from "@luna/client";
+import type { IndexedTurnEvent, Submission, WireDecision } from "@luna/client";
 import { ServerError } from "@luna/client";
 import { emptyUsage, type TurnEvent, type Usage } from "@luna/protocol";
 import {
@@ -45,6 +45,7 @@ interface FakeOptions {
   hold?: Promise<void>;
   throwAfter?: Error;
   history?: Record<string, unknown>[];
+  submission?: Submission;
   attach?: IndexedTurnEvent[];
 }
 
@@ -52,6 +53,7 @@ interface FakeOptions {
 function fakeClient(opts: FakeOptions = {}) {
   const calls = {
     send: [] as { sessionId: string; text: string; options: unknown }[],
+    submission: [] as { sessionId: string; key: string }[],
     decide: [] as { sessionId: string; callId: string; decision: WireDecision }[],
     cancel: [] as string[],
     attach: [] as { sessionId: string; after: number | undefined }[],
@@ -62,6 +64,11 @@ function fakeClient(opts: FakeOptions = {}) {
       for (const event of opts.events ?? []) yield event;
       if (opts.hold) await opts.hold;
       if (opts.throwAfter) throw opts.throwAfter;
+    },
+    async getSubmission(sessionId: string, key: string) {
+      calls.submission.push({ sessionId, key });
+      if (opts.submission === undefined) throw new ServerError("not found", { status: 404 });
+      return opts.submission;
     },
     async decide(sessionId, callId, decision) {
       calls.decide.push({ sessionId, callId, decision });
@@ -1082,6 +1089,95 @@ describe("SessionStore: ошибки наблюдателя (R6)", () => {
       console.error = original;
     }
     expect(logged).toHaveLength(1);
+    store.dispose();
+  });
+});
+
+describe("SessionStore: приём вложений D2", () => {
+  const clientMessageId = crypto.randomUUID();
+  const material = {
+    id: crypto.randomUUID(),
+    sessionId: "s1",
+    kind: "input",
+    displayName: "x.txt",
+    mediaType: "text/plain",
+    byteSize: 1,
+    createdAt: 1,
+    status: "ready",
+  } as const;
+  const materialIds = [material.id];
+  const options = { clientMessageId, materialIds, materials: [material] };
+
+  test("HTTP 409 отклоняет отправку, даже если такой ключ уже был принят", async () => {
+    const error = new ServerError("busy", { status: 409, code: "session_busy" });
+    const { store, calls } = makeStore({ throwAfter: error, submission: { status: "accepted" } });
+    expect(await store.send("подпись", options)).toEqual({ status: "rejected", error });
+    expect(calls.submission).toEqual([]);
+    expect(store.getSnapshot().items.some((item) => item.kind === "user")).toBe(false);
+    store.dispose();
+  });
+
+  test("обрыв сверяется по ключу, первый текст и reserved сохраняют unknown", async () => {
+    const { store, calls } = makeStore({
+      events: [{ event: "text_delta", text: "токен" }],
+      throwAfter: new ServerError("connection dropped"),
+      submission: { status: "reserved" },
+    });
+    expect(await store.send("", options)).toEqual({ status: "unknown" });
+    expect(calls.submission).toEqual([{ sessionId: "s1", key: clientMessageId }]);
+    expect(calls.send).toHaveLength(1);
+    store.dispose();
+  });
+
+  test("accepted возвращает отправленный набор, история заменяет живые карточки", async () => {
+    const hold = gate();
+    const { store, calls } = makeStore({
+      events: [{ event: "text_delta", text: "ответ" }],
+      history: [{ role: "user", content: "", materials: [material] }],
+      submission: { status: "accepted", turnId: "t" },
+      hold: hold.wait,
+    });
+    const selected = [material.id];
+    const send = store.send("", { ...options, materialIds: selected });
+    selected.push(crypto.randomUUID());
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "user", text: "", materials: [material] },
+    ]);
+    hold.open();
+    expect(await send).toEqual({ status: "accepted", materialIds, turnId: "t" });
+    expect(calls.send[0]?.options).toMatchObject({ clientMessageId, materialIds });
+    await store.loadHistory();
+    await store.loadHistory();
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "user", text: "", materials: [material] },
+    ]);
+    store.dispose();
+  });
+
+  test("точный повтор сверяет submission_exists и показывает запись истории один раз", async () => {
+    const { store, calls } = makeStore({
+      throwAfter: new ServerError("exists", { status: 409, code: "submission_exists" }),
+      history: [{ role: "user", content: "", materials: [material] }],
+      submission: { status: "accepted", turnId: "t" },
+    });
+    await store.loadHistory();
+    expect(await store.send("", options)).toEqual({ status: "accepted", materialIds, turnId: "t" });
+    expect(calls.send).toHaveLength(1);
+    expect(calls.submission).toHaveLength(1);
+    expect(shape(store.getSnapshot().items)).toEqual([
+      { kind: "user", text: "", materials: [material] },
+    ]);
+    store.dispose();
+  });
+
+  test("после обрыва может подтвердить принятый запрос без повторной отправки", async () => {
+    const { store, calls } = makeStore({
+      throwAfter: new ServerError("connection dropped"),
+      submission: { status: "accepted" },
+    });
+    expect(await store.send("", options)).toEqual({ status: "accepted", materialIds });
+    expect(calls.send).toHaveLength(1);
+    expect(calls.submission).toHaveLength(1);
     store.dispose();
   });
 });

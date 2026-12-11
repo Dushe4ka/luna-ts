@@ -101,7 +101,8 @@ export function Chat({
   const thinking = working && !writing && view.approvals.length === 0;
 
   // «Повторить» под последней ошибкой: отправить последнюю реплику пользователя ещё раз
-  const lastAsk = view.items.findLast((item) => item.kind === "user")?.text ?? null;
+  const lastUser = view.items.findLast((item) => item.kind === "user");
+  const lastAsk = lastUser?.materials?.length ? null : (lastUser?.text ?? null);
   const canRetry = lastAsk !== null && !working && !readOnly && client !== null && session.live;
   const { send } = session;
   const retry = useCallback(() => {

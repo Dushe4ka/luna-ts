@@ -1,6 +1,6 @@
 // Лента открытой задачи: хранилище из кэша (SessionCache), его снимок и действия.
 import type { WireDecision } from "@luna/client";
-import type { SendTurnOptions, SessionStore, SessionView } from "@luna/react";
+import type { SendTurnOptions, SessionStore, SessionView, SubmissionResult } from "@luna/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type TaskStatus, WORKING_STATUSES } from "./projects.ts";
 import { type SessionCache, sessionKey } from "./session-cache.ts";
@@ -15,7 +15,11 @@ export interface SessionApi {
    * может показывать снимок прежнего клиента — его карточки не кликаются.
    */
   live: boolean;
-  send(text: string, opts?: SendTurnOptions): Promise<void>;
+  /** Для отправки с clientMessageId возвращает подтверждённый результат приёма. */
+  // biome-ignore lint/suspicious/noConfusingVoidType: прежние клиенты возвращают Promise<void>.
+  send(text: string, opts?: SendTurnOptions): Promise<SubmissionResult | void>;
+  /** Перечитать ленту после явной сверки принятой отправки. */
+  reloadHistory?(): Promise<void>;
   cancel(): Promise<void>;
   /** Ответ на подтверждение `callId`; «всегда» — правило из запроса (`suggested_rule`). */
   decide(callId: string, kind: DecisionKind): Promise<void>;
@@ -73,6 +77,8 @@ export function useSession(
   const key = sessionKey(sessionId, workdir);
   const [opened, setOpened] = useState<Opened | null>(null);
   const [loaded, setLoaded] = useState<SessionStore | null>(null);
+  const sendable = useRef<SessionStore | null>(null);
+  const live = useRef<SessionStore | null>(null);
 
   useEffect(() => {
     if (cache === null || cache.disposed) return;
@@ -84,6 +90,8 @@ export function useSession(
     });
     return () => {
       alive = false;
+      if (sendable.current === store) sendable.current = null;
+      if (live.current === store) live.current = null;
       cache.leave(sessionId, workdir);
     };
   }, [cache, sessionId, workdir, readOnly]);
@@ -102,9 +110,7 @@ export function useSession(
     shown?.getSnapshot ?? emptySnapshot,
   );
 
-  const live = useRef<SessionStore | null>(null);
   live.current = ready ? own : null;
-  const sendable = useRef<SessionStore | null>(null);
   sendable.current = own !== null && cache !== null && !cache.disposed ? own : null;
 
   // задача работает (в том числе запущенная до открытия ленты): наблюдение вне хода
@@ -133,9 +139,20 @@ export function useSession(
     void store.loadHistory();
   }, [active]);
 
-  const send = useCallback(async (text: string, opts?: SendTurnOptions) => {
-    await sendable.current?.send(text, opts);
-  }, []);
+  const send = useCallback(
+    async (text: string, opts?: SendTurnOptions) => {
+      const d2 = opts?.clientMessageId !== undefined || opts?.materialIds !== undefined;
+      if (own === null || sendable.current !== own || (d2 && readOnly)) {
+        return d2 ? { status: "rejected" as const } : undefined;
+      }
+      return own.send(text, opts);
+    },
+    [own, readOnly],
+  );
+
+  const reloadHistory = useCallback(async () => {
+    if (own !== null && live.current === own) await own.loadHistory();
+  }, [own]);
 
   const cancel = useCallback(async () => {
     await sendable.current?.cancel();
@@ -154,5 +171,5 @@ export function useSession(
     [approvals],
   );
 
-  return { view, live: ready, send, cancel, decide };
+  return { view, live: ready, send, reloadHistory, cancel, decide };
 }

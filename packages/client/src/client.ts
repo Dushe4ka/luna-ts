@@ -10,6 +10,8 @@
 import {
   type CommandInfo,
   type CommandResultWire,
+  Material,
+  MaterialList,
   type Permissions,
   ProjectRow,
   ProtocolError,
@@ -26,6 +28,7 @@ import {
   type Settings,
   type SettingsPatch,
   type StreamEvent,
+  Submission,
   type TurnEvent,
   type WireDecision,
 } from "@luna/protocol";
@@ -43,6 +46,9 @@ import {
 export type {
   CommandInfo,
   CommandResultWire,
+  Material,
+  MaterialErrorCode,
+  MaterialList,
   Permissions,
   ProjectRow,
   ProviderCheck,
@@ -52,6 +58,7 @@ export type {
   Settings,
   SettingsPatch,
   StreamEvent,
+  Submission,
 } from "@luna/protocol";
 export type { JsonObject } from "./sse.ts";
 export { ServerError } from "./sse.ts";
@@ -78,7 +85,12 @@ export interface LunaClientOptions {
   fetch?: FetchLike;
 }
 
-export interface SendOptions {
+export interface MaterialSendOptions {
+  materialIds?: readonly string[];
+  clientMessageId?: string;
+}
+
+export interface SendOptions extends MaterialSendOptions {
   workdir: string;
   images?: readonly WireImage[];
   /** Перечитать конфигурацию агента после хода (`reload_after`). */
@@ -134,9 +146,15 @@ interface Call {
   done(): void;
 }
 
-interface RequestSpec {
-  query?: Record<string, string>;
-  body?: JsonObject;
+type RequestSpec = { query?: Record<string, string> } & ({ file: File } | { body?: JsonObject });
+
+function materialFields(options: MaterialSendOptions): JsonObject {
+  return {
+    ...(options.materialIds === undefined ? {} : { material_ids: [...options.materialIds] }),
+    ...(options.clientMessageId === undefined
+      ? {}
+      : { client_message_id: options.clientMessageId }),
+  };
 }
 
 /** Тело `POST /sessions`: общие поля новой сессии. */
@@ -333,6 +351,46 @@ export class LunaClient {
     return field(await this.json("GET", path, { query: { workdir } }), "messages") as JsonObject[];
   }
 
+  /** Черновики, отправленные входы и опубликованные результаты. */
+  async listMaterials(sessionId: string): Promise<MaterialList> {
+    const path = `/sessions/${seg(sessionId)}/materials`;
+    return validated(MaterialList, await this.json("GET", path), "material list");
+  }
+
+  /** Передать оригинальные байты файла. При повторе загрузки после обрыва сохраните requestId. */
+  async uploadMaterial(
+    sessionId: string,
+    file: File,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<Material> {
+    const path = `/sessions/${seg(sessionId)}/materials`;
+    const spec = { query: { name: file.name, requestId }, file };
+    const data = await this.json("POST", path, spec, REQUEST_TIMEOUT_MS, signal);
+    return validated(Material, data, "material");
+  }
+
+  async getMaterial(sessionId: string, id: string): Promise<Material> {
+    const path = `/sessions/${seg(sessionId)}/materials/${seg(id)}`;
+    return validated(Material, await this.json("GET", path), "material");
+  }
+
+  async deleteDraftMaterial(sessionId: string, id: string): Promise<void> {
+    await this.requestText("DELETE", `/sessions/${seg(sessionId)}/materials/${seg(id)}`, {});
+  }
+
+  /** Отменить загрузку, в том числе если ответ с ID материала потерян. */
+  async cancelMaterialUpload(sessionId: string, requestId: string): Promise<void> {
+    await this.requestText("DELETE", `/sessions/${seg(sessionId)}/materials`, {
+      query: { requestId },
+    });
+  }
+
+  async getSubmission(sessionId: string, key: string): Promise<Submission> {
+    const path = `/sessions/${seg(sessionId)}/submissions/${seg(key)}`;
+    return validated(Submission, await this.json("GET", path), "submission");
+  }
+
   /** Состояние строки статуса сессии. */
   state(sessionId: string, workdir: string): Promise<JsonObject> {
     return this.json("GET", `/sessions/${seg(sessionId)}/state`, { query: { workdir } });
@@ -340,7 +398,11 @@ export class LunaClient {
 
   /** Запустить ход; отдаёт события провода, пока ход не закончится. */
   send(sessionId: string, text: string, options: SendOptions): AsyncGenerator<TurnEvent> {
-    const body: JsonObject = { content: text, workdir: options.workdir };
+    const body: JsonObject = {
+      content: text,
+      workdir: options.workdir,
+      ...materialFields(options),
+    };
     if (options.images?.length) body.images = [...options.images];
     if (options.reloadAfter) body.reload_after = true;
     return this.openStream(
@@ -393,9 +455,16 @@ export class LunaClient {
   }
 
   /** Запустить ход в фоне, отдельно от этого клиента. */
-  background(sessionId: string, text: string, workdir: string): Promise<JsonObject> {
+  background(
+    sessionId: string,
+    text: string,
+    workdir: string,
+    options: MaterialSendOptions = {},
+  ): Promise<JsonObject> {
     const path = `/sessions/${seg(sessionId)}/background`;
-    return this.json("POST", path, { body: { content: text, workdir } });
+    return this.json("POST", path, {
+      body: { content: text, workdir, ...materialFields(options) },
+    });
   }
 
   /** Фоновые запуски и задачи. */
@@ -428,19 +497,32 @@ export class LunaClient {
     path: string,
     spec: RequestSpec = {},
     timeoutMs: number | null = REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
   ): Promise<JsonObject> {
-    const call = this.open(timeoutMs, undefined);
+    const { text, status } = await this.requestText(method, path, spec, timeoutMs, signal);
+    return decode(text, "answer", status);
+  }
+
+  private async requestText(
+    method: string,
+    path: string,
+    spec: RequestSpec,
+    timeoutMs: number | null = REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; status: number }> {
+    const call = this.open(timeoutMs, signal);
     try {
       let response: Response;
       let text: string;
       try {
+        if (call.signal.aborted) throw call.signal.reason;
         response = await this.fetchImpl(this.url(path, spec.query), this.init(method, spec, call));
         text = await response.text();
       } catch (err) {
         throw this.failure("cannot reach the Luna server", err, call);
       }
       if (response.status >= 400) throw httpError(response, text);
-      return decode(text, "answer", response.status);
+      return { text, status: response.status };
     } finally {
       call.done();
     }
@@ -501,7 +583,10 @@ export class LunaClient {
   private init(method: string, spec: RequestSpec, call: Call): RequestInit {
     const headers: Record<string, string> = { ...this.headers };
     const init: RequestInit = { method, headers, signal: call.signal };
-    if (spec.body !== undefined) {
+    if ("file" in spec) {
+      headers["Content-Type"] = spec.file.type || "application/octet-stream";
+      init.body = spec.file;
+    } else if (spec.body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(spec.body);
     }
@@ -515,7 +600,8 @@ export class LunaClient {
     this.live.add(controller);
     let timedOut = false;
     const abort = () => controller.abort();
-    external?.addEventListener("abort", abort, { once: true });
+    if (external?.aborted) abort();
+    else external?.addEventListener("abort", abort, { once: true });
     const timer: ReturnType<typeof setTimeout> | undefined =
       timeoutMs === null
         ? undefined

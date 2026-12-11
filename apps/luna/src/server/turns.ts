@@ -8,6 +8,7 @@
  * конца, пишется в журнал, а его завершение выполняет `afterTurn`. Подтверждения — обычный
  * JSON-вызов (`POST /approve`); открытый поток продолжается.
  */
+import { createHash, randomUUID } from "node:crypto";
 import {
   type AgentManager,
   argsPreview,
@@ -16,6 +17,7 @@ import {
   type EventRecord,
   type IndexedEvent,
   LunaError,
+  MaterialStoreError,
   makeTitle,
   pySlice,
   pyTruthy,
@@ -28,18 +30,21 @@ import {
 } from "@luna/core";
 import {
   ImageBlock,
+  type Material,
+  MaterialSendFields,
   Message,
   messageText,
   resultText,
   type TurnEvent,
   toolCalls,
+  UserHistoryMessage,
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
-import { LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
+import { attachmentContext, LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
 import { trustError } from "./trust.ts";
 
@@ -118,6 +123,49 @@ function bodyImages(raw: unknown): ImageBlock[] | null {
   return out;
 }
 
+interface MaterialRequest {
+  key: string;
+  ids: string[];
+  fingerprint: string;
+}
+
+function materialRequest(
+  body: Record<string, unknown>,
+  images: ImageBlock[],
+): MaterialRequest | Response | null {
+  if (!("material_ids" in body || "client_message_id" in body)) return null;
+  const parsed = MaterialSendFields.safeParse(body);
+  if (!parsed.success || typeof body.content !== "string" || !parsed.data.client_message_id) {
+    return Response.json({ error: "bad_request" }, { status: 400 });
+  }
+  const ids = (parsed.data.material_ids ?? []).map((id) => id.toLowerCase());
+  if (!body.content.trim() && ids.length === 0 && images.length === 0) {
+    return Response.json({ error: "bad_request" }, { status: 400 });
+  }
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify([body.content, ids, images]))
+    .digest("hex");
+  return { key: parsed.data.client_message_id.toLowerCase(), ids, fingerprint };
+}
+
+function materialError(err: unknown): Response | null {
+  return err instanceof MaterialStoreError
+    ? Response.json({ error: err.code }, { status: err.status })
+    : null;
+}
+
+function submissionReplay(
+  { materials }: ServerState,
+  sessionId: string,
+  request: MaterialRequest,
+): Response | null {
+  const previous = materials.getSubmission(sessionId, request.key);
+  if (previous === null || previous.status === "interrupted") return null;
+  // Повтор проверяет отпечаток. Вложения этого хода могут быть уже привязаны.
+  materials.reserveSubmission(sessionId, request.key, request.fingerprint, request.ids);
+  return Response.json({ error: "submission_exists", submission: previous }, { status: 409 });
+}
+
 type Started = { runtime: SessionRuntime; info: RunInfo };
 /** Итог подготовки и старта: запуск, ответ-отказ или строка ошибки подготовки. */
 type Launched = Started | Response | string;
@@ -140,17 +188,37 @@ async function start(
   if (error !== null) return error;
   const images = bodyImages(body.images);
   if (images === null) return Response.json({ error: "bad_request" }, { status: 400 });
+  const submission = materialRequest(body, images);
+  if (submission instanceof Response) return submission;
+  if (submission !== null && state.log.info(sessionId) === null) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
   const workdir = typeof body.workdir === "string" ? body.workdir : ".";
   const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
   if (runtime instanceof Response) return runtime;
   follower?.attach(runtime);
   if (runtime.lock.locked || state.runtimes.running(sessionId)) {
+    if (submission !== null) {
+      try {
+        const replay = submissionReplay(state, sessionId, submission);
+        if (replay !== null) return replay;
+      } catch (err) {
+        const response = materialError(err);
+        if (response !== null) return response;
+        throw err;
+      }
+    }
     return Response.json({ error: "session_busy" }, { status: 409 });
   }
   // свободная блокировка берётся синхронно, без уступки циклу событий: нет TOCTOU
   const launched = runtime.lock.run(() =>
-    launch(state, runtime, body, images, sessionId, follower, origin),
+    launch(state, runtime, body, images, sessionId, follower, origin, submission),
   );
+  if (submission !== null) {
+    // Для новых клиентов проверки вложений возвращают HTTP-ошибку до открытия SSE.
+    const result = await launched;
+    if (result instanceof Response) return result;
+  }
   return { launched };
 }
 
@@ -163,8 +231,17 @@ async function launch(
   sessionId: string,
   follower: Follower | null,
   origin: "message" | "background",
+  submission: MaterialRequest | null,
 ): Promise<Launched> {
   const deps = state.turnDeps;
+  const store = state.materials;
+  const turnId = randomUUID();
+  let materials: Material[] = [];
+  let reserved = false;
+  const interrupt = () => {
+    if (submission !== null && reserved)
+      store.interruptSubmission(sessionId, submission.key, turnId);
+  };
   let prepared: ReturnType<typeof prepareTurn>;
   let bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
   try {
@@ -173,6 +250,11 @@ async function launch(
     }
     if (typeof body.content !== "string") {
       throw new TypeError("content must be a string");
+    }
+    if (submission !== null) {
+      const replay = submissionReplay(state, sessionId, submission);
+      if (replay !== null) return replay;
+      materials = store.resolveAttachments(sessionId, submission.ids);
     }
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
@@ -183,31 +265,93 @@ async function launch(
       workdir: runtime.workdir,
       subagentNames: bundle.subagents.names(),
     });
+    if (submission !== null) {
+      if (
+        (materials.some((item) => item.mediaType.startsWith("image/")) ||
+          images.length > 0 ||
+          prepared.images.length > 0) &&
+        !bundle.agent.supportsTurnImages()
+      )
+        return Response.json({ error: "vision_required" }, { status: 422 });
+      const reservation = store.reserveSubmission(
+        sessionId,
+        submission.key,
+        submission.fingerprint,
+        submission.ids,
+        turnId,
+      );
+      if (!reservation.created) {
+        return Response.json(
+          { error: "submission_exists", submission: reservation.submission },
+          { status: 409 },
+        );
+      }
+      reserved = true;
+      const attachments = await attachmentContext(store, sessionId, materials).catch(() => {
+        throw new MaterialStoreError(500, "material_read_failed");
+      });
+      prepared.text += attachments.text;
+      images.push(...attachments.images);
+    }
     await deps.beforeTurn(runtime.state);
   } catch (err) {
+    interrupt();
+    const response = materialError(err);
+    if (response !== null) return response;
     // сообщается пользователю, ход не начат
     console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
     return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
   }
-  runtime.reloadAfterTurn = pyTruthy(body.reload_after);
-  runtime.reloadRequested = false;
-  if (!runtime.session.title) {
-    state.log.setTitle(sessionId, makeTitle(prepared.titleLine));
-  }
-  // уведомления берёт только ход, который стримит клиент: фоновый запуск, за которым
-  // никто не следит, оставляет их следующему ходу, который пользователь увидит
-  const agent: RunnableAgent =
-    origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
   try {
-    const info = state.manager.start(agent, runtime.session, prepared.text, {
+    runtime.reloadAfterTurn = pyTruthy(body.reload_after);
+    runtime.reloadRequested = false;
+    const titleLine =
+      submission !== null && !String(body.content).trim()
+        ? (materials[0]?.displayName ?? prepared.titleLine)
+        : prepared.titleLine;
+    const label = makeTitle(titleLine);
+    if (!runtime.session.title) state.log.setTitle(sessionId, label);
+    // Уведомления стримящего запуска; фон оставляет их следующему видимому ходу.
+    const agent: RunnableAgent =
+      origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
+    const submitted =
+      submission === null
+        ? agent
+        : ({
+            run(session, input, signal) {
+              return agent.run(
+                session,
+                {
+                  ...input,
+                  submission: {
+                    turnId,
+                    originalText: body.content as string,
+                    materials,
+                    accept: () => store.acceptSubmission(sessionId, submission.key, turnId),
+                  },
+                },
+                signal,
+              );
+            },
+          } satisfies RunnableAgent);
+    const info = state.manager.start(submitted, runtime.session, prepared.text, {
       images: [...prepared.images, ...images],
-      label: makeTitle(prepared.titleLine),
+      label,
       origin,
     });
-    // синхронно со стартом: всё, что в очереди раньше, — от прежнего запуска
+    if (submission !== null) {
+      // wait покрывает и отмену в очереди, когда Agent.run ещё не был вызван.
+      void state.manager
+        .wait(sessionId)
+        .then(interrupt)
+        .catch(() => {
+          console.error(`could not finalize submission for ${sessionId}`);
+        });
+    }
     follower?.follow(info);
     return { runtime, info };
   } catch (err) {
+    interrupt();
     if (err instanceof LunaError) return Response.json({ error: "session_busy" }, { status: 409 });
     throw err;
   }
@@ -511,7 +655,8 @@ function hiddenTurns(records: readonly EventRecord[]): Set<string> {
 }
 
 export type HistoryEntry =
-  | { role: "user" | "assistant"; content: string }
+  | UserHistoryMessage
+  | { role: "assistant"; content: string }
   | { role: "tool"; name: string; args_preview: string; ok: boolean; detail: string }
   | { role: "notice"; level: string; text: string };
 
@@ -572,7 +717,17 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
     const message = Message.parse(rec.payload.message);
     if (message.role === "user" || message.role === "assistant") {
       const text = messageText(message);
-      if (text) entries.push({ role: message.role, content: text });
+      if (message.role === "user") {
+        const parsed = UserHistoryMessage.safeParse({
+          role: "user",
+          content: text,
+          ...(rec.payload.materials === undefined ? {} : { materials: rec.payload.materials }),
+        });
+        if (parsed.success && (text || parsed.data.materials?.length)) entries.push(parsed.data);
+        else if (text) entries.push({ role: "user", content: text });
+      } else if (text) {
+        entries.push({ role: "assistant", content: text });
+      }
       for (const call of toolCalls(message))
         calls.set(call.id, { name: call.name, args: call.args });
       continue;
@@ -580,10 +735,14 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
     for (const result of message.content) {
       if (result.type !== "tool_result") continue;
       const call = calls.get(result.call_id) ?? {};
-      const text = strip(resultText(result));
+      const name = result.name || call.name || "";
+      const text =
+        name === "read_attachment" && !result.is_error
+          ? "прочитано вложение"
+          : strip(resultText(result));
       entries.push({
         role: "tool",
-        name: result.name || call.name || "",
+        name,
         args_preview: argsPreview(call.args ?? {}),
         ok: !result.is_error,
         detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",

@@ -251,6 +251,11 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
    */
   app.delete("/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
+    const session = state.log.info(sessionId);
+    if (session) {
+      const error = trustError(state.trustCheck, session.workdir);
+      if (error !== null) return error;
+    }
     const files = c.req.query("files") ?? "keep";
     if (files !== "keep" && files !== "delete") return c.json({ error: "bad_request" }, 400);
     const materials = state.runtimes.store.materials(sessionId);
@@ -267,7 +272,10 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     } finally {
       for (const sid of ids) registry.deleting.delete(sid);
     }
-    if (deleted) state.status.removed(sessionId);
+    if (deleted) {
+      state.materialJobs.cancelSessions(ids);
+      state.status.removed(sessionId);
+    }
     // файлы только после удаления сессии и только внутри папки «Личного»
     let filesDeleted = false;
     if (deleted && files === "delete" && materials !== null && existsSync(materials)) {

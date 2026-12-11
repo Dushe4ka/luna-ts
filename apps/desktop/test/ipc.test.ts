@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { IGNORED_DIRS as CORE_IGNORED_DIRS, isWithin as coreIsWithin } from "@luna/core";
 import { IGNORED_DIRS } from "../src/main/ignored.ts";
 import {
@@ -11,6 +21,7 @@ import {
   listFiles,
   type MainBridge,
   openExternal,
+  ResultExports,
   registerIpc,
   registerOpenTask,
   serverOffline,
@@ -215,17 +226,20 @@ describe("serverOffline", () => {
 });
 
 describe("registerIpc", () => {
-  function setup(overrides: Partial<MainBridge> = {}) {
-    type Ev = { trusted: boolean };
+  type Ev = { trusted: boolean };
+  function setup(overrides: Partial<MainBridge<Ev>> = {}) {
     const handlers = new Map<string, (event: Ev, ...args: unknown[]) => unknown>();
     const ipc: IpcMainLike<Ev> = { handle: (channel, fn) => handlers.set(channel, fn) };
     const used: string[] = [];
-    const bridge: MainBridge = {
+    const bridge: MainBridge<Ev> = {
       server: () => ({ url: "http://127.0.0.1:1", token: "T", version: "1" }),
       serverState: () => ({ kind: "starting" }),
       retryServer: async () => {},
       replaceServer: async () => {},
       pickFolder: async () => "/x",
+      prepareResultExport: async () => ({ handle: "handle", expiresAt: 3_600_000 }),
+      saveResultAs: async () => "saved",
+      startResultDrag: () => false,
       openPath: async () => {},
       openExternal: async () => "opened",
       listFiles: async () => ["a"],
@@ -241,7 +255,7 @@ describe("registerIpc", () => {
           return (fn as (...a: unknown[]) => unknown)(...args);
         },
       ]),
-    ) as unknown as MainBridge;
+    ) as unknown as MainBridge<Ev>;
     registerIpc(ipc, spied, (event) => event.trusted);
     const callAs = (event: Ev, channel: string, ...args: unknown[]) => {
       const fn = handlers.get(channel);
@@ -273,6 +287,8 @@ describe("registerIpc", () => {
     await expect(Promise.resolve().then(() => call(IPC.openPath, {}))).rejects.toThrow();
     await expect(Promise.resolve().then(() => call(IPC.openExternal))).rejects.toThrow();
     expect(seen).toEqual([]);
+    expect(() => call(IPC.prepareResultExport, "../s", "m")).toThrow();
+    expect(() => call(IPC.saveResultAs, "s", 42)).toThrow();
     expect(await call(IPC.listFiles, "/w", "p")).toEqual([]);
     expect(seen).toEqual([["/w", "p"]]);
     await expect(Promise.resolve().then(() => call(IPC.fileExists, "/w", 5))).rejects.toThrow();
@@ -282,6 +298,16 @@ describe("registerIpc", () => {
   test("server() без готового сервера — ошибка", async () => {
     const { call } = setup({ server: () => null });
     await expect(Promise.resolve().then(() => call(IPC.server))).rejects.toThrow();
+  });
+
+  test("drag IPC сразу возвращает результат запуска и проверяет handle", () => {
+    const { call, used } = setup({
+      startResultDrag: (_event, handle) => handle === "valid-handle",
+    });
+    expect(() => call(IPC.startResultDrag, {})).toThrow();
+    expect(used).toEqual([]);
+    expect(call(IPC.startResultDrag, "expired-handle")).toBe(false);
+    expect(call(IPC.startResultDrag, "valid-handle")).toBe(true);
   });
 
   test("недоверенный отправитель: любой канал отклоняется, мост не вызывается", async () => {
@@ -313,5 +339,184 @@ describe("registerOpenTask", () => {
     send?.({ trusted: true }, 42);
     send?.({ trusted: true }, "x".repeat(10_000));
     expect(got).toEqual(["s1", null]);
+  });
+});
+
+describe("result exports", () => {
+  const conn = { url: "http://127.0.0.1:1234", token: "secret", version: "1" };
+  const materialId = "451fa467-93d1-4929-b5e0-0ea4270602d9";
+  const material = {
+    id: materialId,
+    sessionId: "s1",
+    kind: "result",
+    displayName: "Готовый отчёт.pdf",
+    status: "ready",
+    byteSize: 4,
+    createdAt: 1,
+    mediaType: "application/pdf",
+  };
+  const bytes = new Uint8Array([0, 41, 255, 13]);
+
+  function setup(overrides: { metadata?: unknown; body?: () => Response } = {}) {
+    const owner = {};
+    const calls: Array<{ url: string; auth: string | null; redirect?: RequestInit["redirect"] }> =
+      [];
+    let now = 1;
+    let connection: ServerConnection | null = conn;
+    const exports = new ResultExports({
+      connection: () => connection,
+      cacheRoot: join(tmp, "exports"),
+      now: () => now,
+      fetch: async (url, init) => {
+        calls.push({
+          url,
+          auth: new Headers(init.headers).get("authorization"),
+          redirect: init.redirect,
+        });
+        return url.endsWith("/content")
+          ? (overrides.body?.() ?? new Response(bytes))
+          : Response.json(overrides.metadata ?? material);
+      },
+    });
+    return {
+      calls,
+      exports,
+      owner,
+      expire: (ms = 24 * 60 * 60 * 1000) => {
+        now += ms;
+      },
+      setConnection: (value: ServerConnection | null) => {
+        connection = value;
+      },
+    };
+  }
+
+  test("подготавливает снимок с видимым именем и выдаёт непрозрачный handle", async () => {
+    const { calls, exports, owner, expire } = setup();
+    const { handle, expiresAt } = await exports.prepare(owner, "s1", materialId);
+    expect(expiresAt).toBe(3_600_001);
+    const path = exports.dragPath(owner, handle);
+    expect(path).toBeDefined();
+    if (path === undefined) throw new Error("нет подготовленного файла");
+    expect(path).toEndWith("Готовый отчёт.pdf");
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(handle).not.toContain(path);
+    expect(exports.dragPath({}, handle)).toBeUndefined();
+    expect(calls).toEqual([
+      {
+        url: `${conn.url}/sessions/s1/materials/${materialId}`,
+        auth: "Bearer secret",
+        redirect: "error",
+      },
+      {
+        url: `${conn.url}/sessions/s1/materials/${materialId}/content`,
+        auth: "Bearer secret",
+        redirect: "error",
+      },
+    ]);
+    expire(3_600_000);
+    expect(exports.dragPath(owner, handle)).toBeUndefined();
+    const renewed = await exports.prepare(owner, "s1", materialId);
+    expect(renewed.handle).not.toBe(handle);
+    expect(renewed.expiresAt).toBe(expiresAt + 3_600_000);
+    expect(exports.dragPath(owner, renewed.handle)).toBe(path);
+    expect(calls.filter(({ url }) => url.endsWith("/content"))).toHaveLength(1);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+  });
+
+  test("параллельная подготовка сохраняет один снимок с безопасным именем", async () => {
+    const { calls, exports, owner } = setup({
+      metadata: { ...material, displayName: "../CON.pdf" },
+    });
+    const [{ handle: a }, { handle: b }] = await Promise.all([
+      exports.prepare(owner, "s1", materialId),
+      exports.prepare(owner, "s1", materialId),
+    ]);
+    expect(a).not.toBe(b);
+    expect(exports.dragPath(owner, a)).toBe(exports.dragPath(owner, b));
+    expect(exports.dragPath(owner, a)).toEndWith("_CON.pdf");
+    expect(calls.filter(({ url }) => url.endsWith("/content"))).toHaveLength(1);
+  });
+
+  test("при запуске чистятся только старые каталоги снимков", async () => {
+    const { exports, owner, expire } = setup();
+    const cache = join(tmp, "exports");
+    const { handle } = await exports.prepare(owner, "s1", materialId);
+    const path = exports.dragPath(owner, handle);
+    if (path === undefined) throw new Error("нет подготовленного файла");
+    const snapshot = dirname(path);
+    utimesSync(snapshot, 0, 0);
+    const other = join(cache, "other");
+    mkdirSync(other);
+    utimesSync(other, 0, 0);
+    await exports.cleanOld();
+    expect(readdirSync(cache)).toHaveLength(2);
+    expire();
+    await exports.cleanOld();
+    expect(readdirSync(cache)).toEqual(["other"]);
+  });
+
+  test("отменённый диалог не скачивает содержимое, успешный атомарно заменяет файл", async () => {
+    const { calls, exports } = setup();
+    const path = join(root, "Моя копия.pdf");
+    writeFileSync(path, "старые байты");
+    expect(
+      await exports.save("s1", materialId, async (name) => {
+        expect(name).toBe(material.displayName);
+        return null;
+      }),
+    ).toBe("cancelled");
+    expect(calls).toHaveLength(1);
+    expect(readFileSync(path, "utf8")).toBe("старые байты");
+    expect(await exports.save("s1", materialId, async () => path)).toBe("saved");
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(readdirSync(root)).toEqual(["Моя копия.pdf"]);
+  });
+
+  for (const body of [
+    () => new Response(bytes.slice(0, 1)),
+    () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            controller.error(new Error("обрыв"));
+          },
+        }),
+      ),
+  ]) {
+    test("после неполного скачивания прежний файл и каталог назначения целы", async () => {
+      const { exports, owner } = setup({ body });
+      const path = join(root, "existing.pdf");
+      writeFileSync(path, "original");
+      await expect(exports.save("s1", materialId, async () => path)).rejects.toThrow();
+      expect(readFileSync(path, "utf8")).toBe("original");
+      expect(readdirSync(root)).toEqual(["existing.pdf"]);
+      await expect(exports.prepare(owner, "s1", materialId)).rejects.toThrow();
+      expect(readdirSync(join(tmp, "exports"))).toEqual([]);
+    });
+  }
+
+  test("отсекает вход, незавершённый материал и результаты соседней сессии", async () => {
+    for (const metadata of [
+      { ...material, kind: "input" },
+      { ...material, status: "processing" },
+      { ...material, sessionId: "s2" },
+      { ...material, id: "74e44fc8-f5ca-4ab2-9c8c-3f697ac18cc5" },
+    ]) {
+      const { calls, exports, owner } = setup({ metadata });
+      await expect(exports.prepare(owner, "s1", materialId)).rejects.toThrow();
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  test("соединение должно оставаться локальным и принадлежать тому же серверу", async () => {
+    const { calls, exports, owner, setConnection } = setup();
+    setConnection({ ...conn, url: "https://example.com" });
+    await expect(exports.prepare(owner, "s1", materialId)).rejects.toThrow();
+    expect(calls).toEqual([]);
+    setConnection(conn);
+    const { handle } = await exports.prepare(owner, "s1", materialId);
+    setConnection({ ...conn, token: "other" });
+    expect(exports.dragPath(owner, handle)).toBeUndefined();
   });
 });

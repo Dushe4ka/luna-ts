@@ -7,23 +7,31 @@
  * раза за «кадр».
  */
 
-import { type LunaClient, ServerError, type WireDecision, type WireImage } from "@luna/client";
+import {
+  type LunaClient,
+  type MaterialSendOptions,
+  ServerError,
+  type WireDecision,
+  type WireImage,
+} from "@luna/client";
 import {
   type ApprovalRequest,
   addUsage,
   assertNever,
   emptyUsage,
+  type Material,
   NOTICE_LEVELS,
   type NoticeLevel,
   type TurnEvent,
   type Usage,
+  UserHistoryMessage,
 } from "@luna/protocol";
 import { readable } from "./errors.ts";
 import { frameScheduler, type Scheduler } from "./scheduler.ts";
 
 /** Элемент ленты. */
 export type Item =
-  | { kind: "user"; id: string; text: string }
+  | { kind: "user"; id: string; text: string; materials?: readonly Material[] }
   | { kind: "assistant"; id: string; text: string; done: boolean }
   | {
       kind: "tool";
@@ -62,7 +70,8 @@ export interface SessionView {
 export type SessionClient = Pick<
   LunaClient,
   "send" | "decide" | "cancel" | "history" | "attach" | "runCommand"
->;
+> &
+  Partial<Pick<LunaClient, "getSubmission">>;
 
 export interface SessionStoreOptions {
   client: SessionClient;
@@ -89,7 +98,9 @@ export type FeedEntry =
   | { kind: "notice"; level: NoticeLevel; text: string };
 
 /** Настройки `send`. */
-export interface SendTurnOptions {
+export interface SendTurnOptions extends MaterialSendOptions {
+  /** Снимки прикреплённых файлов для живой ленты, в порядке materialIds. */
+  materials?: readonly Material[];
   images?: WireImage[];
   /** Перечитать конфигурацию агента после хода (эффект `reload_after_turn`, `/init`). */
   reloadAfter?: boolean;
@@ -99,6 +110,12 @@ export interface SendTurnOptions {
    */
   echo?: boolean;
 }
+
+/** Результат записи пользовательского сообщения с ключом D2. */
+export type SubmissionResult =
+  | { status: "accepted"; materialIds: readonly string[]; turnId?: string }
+  | { status: "rejected"; error?: ServerError }
+  | { status: "unknown" };
 
 /** Часы и сон цикла наблюдателя; тесты подставляют поддельные. */
 export interface WatchTimers {
@@ -203,6 +220,7 @@ export class SessionStore {
   private readonly announced = new Set<string>();
 
   private nextId = 0;
+  private historyVersion = 0;
   private snapshot: SessionView;
   private dirty = false;
   /** Кадр запланирован; флаг ставится до `schedule`, чтобы синхронный планировщик не застрял. */
@@ -260,16 +278,18 @@ export class SessionStore {
    */
   async loadHistory(): Promise<void> {
     if (this.disposed || this.turnActive()) return;
+    const version = ++this.historyVersion;
+    const stale = () => this.disposed || this.turnActive() || version !== this.historyVersion;
     let messages: Record<string, unknown>[];
     try {
       messages = await this.client.history(this.sessionId, this.workdir);
     } catch (err) {
-      if (this.disposed || this.turnActive()) return;
+      if (stale()) return;
       this.resetFeed();
       this.push({ kind: "system", id: this.id(), text: `⚠ ${errorText(err)}` });
       return;
     }
-    if (this.disposed || this.turnActive()) return;
+    if (stale()) return;
     this.resetFeed();
     for (const m of messages) this.items.push(this.historyItem(m));
     this.changed();
@@ -287,13 +307,27 @@ export class SessionStore {
   /** Очистить ленту (`/clear`). Во время хода ничего не делает: стёрся бы живой ответ. */
   clear(): void {
     if (this.disposed || this.turnActive()) return;
+    this.historyVersion += 1;
     this.resetFeed();
     this.changed();
   }
 
-  /** Отправить сообщение и стримить ход в ленту. */
-  async send(text: string, opts: SendTurnOptions = {}): Promise<void> {
-    if (this.disposed) return;
+  /** Отправить сообщение и стримить ход в ленту. Для D2 вернуть итог сверки с сервером. */
+  send(
+    text: string,
+    opts: SendTurnOptions & { clientMessageId: string },
+  ): Promise<SubmissionResult>;
+  send(
+    text: string,
+    opts?: SendTurnOptions & { clientMessageId?: undefined; materialIds?: undefined },
+  ): Promise<void>;
+  send(text: string, opts?: SendTurnOptions): Promise<SubmissionResult | undefined>;
+  // biome-ignore lint/suspicious/noConfusingVoidType: реализация покрывает прежний Promise<void>.
+  async send(text: string, opts: SendTurnOptions = {}): Promise<SubmissionResult | void> {
+    const { clientMessageId } = opts;
+    const d2 = clientMessageId !== undefined || opts.materialIds !== undefined;
+    const rejected = d2 ? { status: "rejected" as const } : undefined;
+    if (this.disposed) return rejected;
     if (this.turnActive()) {
       this.push({
         kind: "notice",
@@ -301,23 +335,46 @@ export class SessionStore {
         level: "warn",
         text: "Дождитесь окончания ответа.",
       });
-      return;
+      return rejected;
     }
-    // один поток на сессию: наблюдатель вне хода закрывается на время хода (Python
-    // `stop_watching` в `_send`) и снова запускается после него
+    if (d2 && clientMessageId === undefined) return rejected;
+
+    // Один поток на сессию. Ответ от начатой ранее загрузки истории мог устареть.
     this.stopWatching();
-    if (opts.echo !== false) this.push({ kind: "user", id: this.id(), text });
+    this.historyVersion += 1;
+    const materialIds = Object.freeze([...(opts.materialIds ?? [])]);
+    const byId = new Map(opts.materials?.map((material) => [material.id, material]));
+    const materials = Object.freeze(
+      materialIds.flatMap((id) => {
+        const material = byId.get(id);
+        return material?.sessionId === this.sessionId ? [{ ...material }] : [];
+      }),
+    );
+
     this.busy = true;
     this.error = null;
     this.turnUsage = emptyUsage();
     const abort = new AbortController();
     this.turnAbort = abort;
+
+    let echoId: string | undefined;
+    if (opts.echo !== false) {
+      echoId = this.id();
+      this.push({ kind: "user", id: echoId, text, ...(materials.length ? { materials } : {}) });
+    } else {
+      this.changed();
+    }
+
+    let result: SubmissionResult | undefined;
+    let replay = false;
     try {
       const stream = this.client.send(this.sessionId, text, {
         workdir: this.workdir,
         signal: abort.signal,
         ...(opts.images ? { images: opts.images } : {}),
         ...(opts.reloadAfter ? { reloadAfter: true } : {}),
+        ...(opts.materialIds === undefined ? {} : { materialIds }),
+        ...(clientMessageId === undefined ? {} : { clientMessageId }),
       });
       for await (const event of stream) {
         if (this.disposed) break;
@@ -326,12 +383,56 @@ export class SessionStore {
         this.apply(event);
       }
     } catch (err) {
-      this.fail(errorText(err));
+      replay =
+        d2 && err instanceof ServerError && err.status === 409 && err.code === "submission_exists";
+      if (!replay) {
+        this.fail(errorText(err));
+        if (
+          d2 &&
+          err instanceof ServerError &&
+          err.status !== undefined &&
+          err.status >= 400 &&
+          err.status < 500
+        ) {
+          result = { status: "rejected", error: err };
+        }
+      }
     } finally {
-      this.finishTurn();
+      if (clientMessageId !== undefined && result === undefined) {
+        result = await this.reconcileSubmission(clientMessageId, materialIds);
+      }
+      this.finishTurn(
+        replay || (result !== undefined && result.status !== "accepted") ? echoId : undefined,
+      );
     }
+    if (replay && result?.status === "accepted") await this.loadHistory();
     // Python снова включает наблюдателя опросом; здесь — само хранилище
     this.startWatching();
+    return result;
+  }
+
+  /** Сверить отправку по прежнему ключу, даже после обрыва. Выполняет только GET. */
+  async reconcileSubmission(
+    clientMessageId: string,
+    materialIds: readonly string[],
+  ): Promise<SubmissionResult> {
+    if (this.disposed) return { status: "unknown" };
+    const sent = Object.freeze([...materialIds]);
+    try {
+      const submission = await this.client.getSubmission?.(this.sessionId, clientMessageId);
+      if (submission?.status === "accepted") {
+        const { turnId } = submission;
+        return {
+          status: "accepted",
+          materialIds: sent,
+          ...(turnId === undefined ? {} : { turnId }),
+        };
+      }
+      if (submission?.status === "interrupted") return { status: "rejected" };
+    } catch (err) {
+      if (!(err instanceof ServerError)) this.onError(err);
+    }
+    return { status: "unknown" };
   }
 
   /**
@@ -613,8 +714,16 @@ export class SessionStore {
   private historyItem(m: Record<string, unknown>): Item {
     const id = this.id();
     switch (m.role) {
-      case "user":
-        return { kind: "user", id, text: str(m.content) };
+      case "user": {
+        const parsed = UserHistoryMessage.safeParse(m);
+        const materials = parsed.success ? parsed.data.materials : undefined;
+        return {
+          kind: "user",
+          id,
+          text: str(m.content),
+          ...(materials === undefined ? {} : { materials: Object.freeze(materials) }),
+        };
+      }
       case "tool":
         return {
           kind: "tool",
@@ -724,11 +833,13 @@ export class SessionStore {
    * хода снимаются и без финального события (решать их уже некому); пришедшие вне хода
    * остаются.
    */
-  private finishTurn(): void {
+  private finishTurn(rejectedEchoId?: string): void {
     this.dropThought();
     this.closeAssistant();
     this.clearApprovals("turn");
     for (const callId of [...this.running.keys()]) this.finishTool(callId, false, INTERRUPTED);
+    if (rejectedEchoId !== undefined)
+      this.items = this.items.filter((i) => i.id !== rejectedEchoId);
     this.turnAbort = null;
     this.busy = false;
     this.changed();

@@ -1,6 +1,6 @@
 // Кладёт бинарник luna (bun build --compile) для текущей ОС и архитектуры в apps/desktop/resources/luna/.
 // Флаги те же, что в корневом скрипте `build`. Для mac arm64 и x64 собирать на раннерах своей архитектуры (desktop:dist упаковывает только архитектуру хоста).
-import { mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dirname, "../..");
@@ -29,4 +29,16 @@ if (proc.exitCode !== 0) {
   console.error("prepare-luna: bun build --compile завершился с ошибкой");
   process.exit(proc.exitCode ?? 1);
 }
-console.log(`prepare-luna: ${outfile}`);
+// Разрешаем зависимости из workspace Luna, в котором Bun закрепил их версии.
+const dependencies = join(root, "apps/luna/node_modules");
+const pdf = join(dependencies, "pdfjs-dist");
+copyFileSync(join(pdf, "build/pdf.worker.min.mjs"), join(outDir, "pdf.worker.mjs"));
+for (const resource of ["cmaps", "standard_fonts"]) {
+  cpSync(join(pdf, resource), join(outDir, resource), { recursive: true });
+}
+const licenses = join(outDir, "licenses");
+mkdirSync(licenses);
+for (const name of ["pdfjs-dist", "fflate", "fast-xml-parser"]) {
+  copyFileSync(join(dependencies, name, "LICENSE"), join(licenses, `${name}.txt`));
+}
+console.log(`prepare-luna: ${outfile} + ресурсы парсеров`);

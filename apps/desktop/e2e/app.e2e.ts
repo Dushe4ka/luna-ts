@@ -1,6 +1,6 @@
 // e2e: настоящее окно Electron (собранное, app:// с CSP) + настоящий сервер Luna + поддельная
 // модель. Один запуск приложения на все сценарии: они идут по порядку и продолжают друг друга.
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ElectronApplication, expect, type Locator, type Page, test } from "@playwright/test";
 import {
@@ -171,6 +171,79 @@ test("4. «Личное»: вопрос-ответ не создаёт папк�
   expect(materials()).toEqual([]);
 });
 
+test("D2. Таблица и вставленный снимок в контексте модели, экспорт результата", async () => {
+  await railItem("сайт").click();
+  await page.getByRole("button", { name: "Новая задача" }).click();
+  const report = join(e2e.site, "report.txt");
+  const exported = join(e2e.root, "Копия отчёта.txt");
+  writeFileSync(report, "Результат D2\n");
+
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "Данные.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("код,значение\nD2-421,42\n"),
+  });
+  const pasted = readFileSync(
+    new URL("../../luna/test/fixtures/materials/pixel.png", import.meta.url),
+    "base64",
+  );
+  await composer().fill("Опубликуй контрольный отчёт");
+  await composer().focus();
+  // Событие создаётся внутри Chromium, где доступны конструкторы буфера обмена.
+  await page.evaluate(`(() => {
+    const clipboard = new DataTransfer();
+    const bytes = Uint8Array.from(atob(${JSON.stringify(pasted)}), (value) => value.charCodeAt(0));
+    clipboard.items.add(new File([bytes], "Снимок.png", { type: "image/png" }));
+    document.activeElement.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }),
+    );
+  })()`);
+  const draft = page.getByRole("list", { name: "Вложения черновика" });
+  await expect(draft).toContainText("Данные.csv");
+  await expect(draft).toContainText("Снимок.png");
+  const submit = page.getByRole("button", { name: "Отправить", exact: true });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  const approval = page.locator("fieldset.approval");
+  await approval.getByRole("button", { name: "Разрешить" }).click();
+  await expect(feed()).toContainText("Готово: файл записан.");
+  await expect(feed()).toContainText("Данные.csv");
+  await expect(feed()).toContainText("Снимок.png");
+
+  writeFileSync(report, "Следующая версия");
+  await app.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = (async () => ({
+      canceled: false,
+      filePath,
+    })) as typeof dialog.showSaveDialog;
+  }, exported);
+  await page.getByText("Материалы", { exact: true }).click();
+  const save = page.getByRole("button", { name: /Сохранить как/ });
+  await save.click();
+  await expect.poll(() => existsSync(exported)).toBe(true);
+  expect(readFileSync(exported, "utf8")).toBe("Результат D2\n");
+
+  const result = page.locator(".material-row").filter({ has: save });
+  await expect(result).toHaveAttribute("draggable", "true");
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (!win) throw new Error("Нет окна Electron");
+    win.focus();
+    const { webContents } = win;
+    const startDrag = webContents.startDrag;
+    webContents.startDrag = () => {
+      webContents.startDrag = startDrag;
+      throw new Error("Системное перетаскивание недоступно");
+    };
+  });
+  await result.dispatchEvent("dragstart");
+  await expect(result.getByRole("alert")).toContainText("Не удалось перетащить файл");
+  await expect(save).toBeEnabled();
+  expect(readFileSync(join(e2e.appData, "logs", "main.log"), "utf8")).toContain(
+    "Не удалось начать системное перетаскивание результата",
+  );
+});
+
 test("4б. кнопка копирует блок кода в системный буфер", async () => {
   const previous = await app.evaluate(({ clipboard }) => clipboard.readText());
   try {
@@ -257,6 +330,14 @@ test("8. сервер упал — баннер поверх «Мастерск�
   expect(seen.startupScreen).toBeUndefined();
   expect(alive(pid as number)).toBe(true);
   expect(alive(old)).toBe(false);
+
+  await railItem("сайт").click();
+  const d2 = tasks().getByRole("button", { name: /Опубликуй контрольный отчёт/ });
+  await d2.click();
+  await expect(feed()).toContainText("Данные.csv");
+  await expect(feed()).toContainText("Снимок.png");
+  await page.getByText("Материалы", { exact: true }).click();
+  await expect(page.getByRole("button", { name: /Сохранить как.*report\.txt/ })).toBeVisible();
 });
 
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {

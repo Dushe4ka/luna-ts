@@ -5,6 +5,7 @@ import {
   addUsage,
   emptyUsage,
   type ImageBlock,
+  type Material,
   type Message,
   messageText,
   type ToolCallBlock,
@@ -103,6 +104,8 @@ export interface AgentOptions {
   roles?: ModelRoles | undefined;
   /** Пользовательские записи каталога моделей (окно, цены, vision). */
   modelOverrides?: CatalogEntries | undefined;
+  /** Провайдер явно поддерживает изображения для моделей вне каталога. */
+  providerVision?: (provider: Provider) => boolean;
   /** Цены из кэша OpenRouter (`luna models update`): между overrides и `models.toml`. */
   priceCache?: PricingCache | null | undefined;
   /** Сводка старой истории перед вызовом модели, когда контекст заполняется. */
@@ -118,6 +121,12 @@ export interface AgentOptions {
 export interface TurnInput {
   text: string;
   images?: ImageBlock[];
+  submission?: {
+    turnId: string;
+    originalText: string;
+    materials: readonly Material[];
+    accept: () => void;
+  };
 }
 
 /** Ответ на побочный вопрос `/btw` (Python `SideAnswer`). */
@@ -464,16 +473,42 @@ export class Agent implements CompactionHost {
     };
   }
 
+  private turnModel(images: boolean) {
+    const { provider, model, roles, modelOverrides } = this.opts;
+    return (
+      roles?.forTurn(provider, model, {
+        images,
+        plan: this.opts.policy.planning,
+        ...(modelOverrides === undefined ? {} : { overrides: modelOverrides }),
+      }) ?? { provider, model, role: null }
+    );
+  }
+
+  /** Возможность принимать изображения у модели, выбранной для этого хода. */
+  supportsTurnImages(): boolean {
+    const { provider, model, role } = this.turnModel(true);
+    return this.modelAcceptsImages(provider, model, role);
+  }
+
+  private modelAcceptsImages(provider: Provider, model: string, role: Role | null): boolean {
+    return (
+      role === "vision" ||
+      this.opts.providerVision?.(provider) === true ||
+      lookup(model, this.opts.modelOverrides, this.opts.priceCache ?? null, provider.name).vision
+    );
+  }
+
   private async *turn(
     session: Session,
     input: TurnInput,
     signal: AbortSignal,
     st: TurnState,
   ): AsyncGenerator<TurnEvent> {
-    const { roles, modelOverrides, maxCost } = this.opts;
+    const { modelOverrides, maxCost } = this.opts;
     const undo = session.undoJournal;
     const first = !session.hasUserMessages;
-    const turnId = newId();
+    const { submission } = input;
+    const turnId = submission?.turnId ?? newId();
     st.turnId = turnId;
     session.append("turn_started", { turn_id: turnId });
     yield { event: "turn_started", turn_id: turnId };
@@ -498,23 +533,27 @@ export class Agent implements CompactionHost {
       for (const note of outcome.notices) yield info(note);
       if (outcome.context) user.content.push(textBlock(`\n\n${outcome.context}`));
     }
-    let provider = this.opts.provider;
-    let model = this.opts.model;
-    let role: Role | null = null;
-    if (roles !== undefined) {
-      ({ provider, model, role } = roles.forTurn(provider, model, {
-        images: images.length > 0,
-        plan: this.opts.policy.planning,
-        ...(modelOverrides === undefined ? {} : { overrides: modelOverrides }),
-      }));
-      if (role)
-        yield { event: "notice", level: "dim", text: `${role} model for this turn: ${model}` };
-    }
+    const { provider, model, role } = this.turnModel(images.length > 0);
+    if (role)
+      yield { event: "notice", level: "dim", text: `${role} model for this turn: ${model}` };
     const modelInfo = lookup(model, modelOverrides, this.opts.priceCache ?? null, provider.name);
-    if (images.length > 0 && role !== "vision" && !modelInfo.vision) {
+    if (images.length > 0 && !this.modelAcceptsImages(provider, model, role)) {
       yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
     }
-    session.append("user", { message: user });
+    if (submission !== undefined) {
+      if (signal.aborted) {
+        yield this.cancelled(session, turnId, st);
+        return;
+      }
+      session.appendSubmission(
+        userMessage(submission.originalText),
+        user,
+        submission.materials,
+        submission.accept,
+      );
+    } else {
+      session.append("user", { message: user });
+    }
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
     // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;
     // `invalidateSystem` посреди хода — пересборка перед следующим шагом
@@ -937,6 +976,7 @@ export class Agent implements CompactionHost {
     signal: AbortSignal,
   ): Promise<ToolOutput> {
     let out = output;
+    const attachment = call.name === "read_attachment";
     // после отмены хуки ждутся не дольше `_GRACE`: закрытие генератора ждёт всех вызовов
     const grace = withGrace(signal, POST_TOOL_GRACE_MS);
     try {
@@ -947,7 +987,7 @@ export class Agent implements CompactionHost {
           tool: call.name,
           args,
           ok: !out.isError,
-          output: pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
+          output: attachment ? out.detail : pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
         },
         { tool: call.name, signal: grace.signal },
       );
@@ -964,7 +1004,8 @@ export class Agent implements CompactionHost {
     } finally {
       grace.dispose();
     }
-    out = await this.clip(out, call.id);
+    // read_attachment сам ограничивает окно. Не пишем его содержимое в файлы переполнения.
+    if (!attachment) out = await this.clip(out, call.id);
     try {
       this.opts.policy.after(call.name, args, !out.isError);
       if (call.name === "write_todos" && !out.isError) {

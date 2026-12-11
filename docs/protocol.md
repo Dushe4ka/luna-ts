@@ -110,6 +110,13 @@ an absolute, trusted project path.
 | POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
+| POST | `/sessions/{id}/materials` | binary body, `?name=&requestId=` | `202 Material` |
+| DELETE | `/sessions/{id}/materials` | `?requestId=` | `204 No Content` |
+| GET | `/sessions/{id}/materials` | — | `MaterialList` |
+| GET | `/sessions/{id}/materials/{materialId}` | — | `Material` |
+| GET | `/sessions/{id}/materials/{materialId}/content` | — | original bytes |
+| DELETE | `/sessions/{id}/materials/{materialId}` | — | `204 No Content` |
+| GET | `/sessions/{id}/submissions/{key}` | — | `Submission` or `404` |
 | POST | `/sessions/{id}/approve` | `{"call_id", "decision"}` | `{"ok": true}` (the open turn stream continues) |
 | POST | `/sessions/{id}/cancel` | — | `{"cancelled": bool}` |
 | GET | `/sessions/{id}/state` | `?workdir=` | status-bar state |
@@ -324,6 +331,66 @@ model's context — except undone turns. An id the server has never seen is crea
     {"role": "assistant", "content": "The repo root has 3 entries."}
   ]}
 ```
+
+### Session materials and submissions (Desktop D2)
+
+All routes require the same bearer authentication. The server scopes each
+operation to the session in the URL and returns `404` for a session or
+material outside that scope. A `Material` contains `id` (server-generated UUID),
+`sessionId`, `kind` (`input` or `result`), `displayName`, `mediaType`,
+`byteSize` (nonnegative integer), `createdAt` (Unix seconds), and `status`
+(`processing`, `ready`, or `failed`). It can also contain `locatorCount`
+(nonnegative integer) and `errorCode`. Processing failure codes are
+`corrupt`, `password_required`, `no_text`, `limit`, `timeout`, and
+`interrupted`.
+
+- Upload sends the original bytes as the request body. Encode `name`
+  (1–255 UTF-16 code units) and the operation UUID `requestId` with
+  `URLSearchParams`. Use the file's media type in `Content-Type` when known,
+  or `application/octet-stream`. A repeated upload with the same operation
+  ID and content returns the existing material. Reuse with different
+  content returns `409`.
+- Cancel by `requestId` when the material ID is unknown. Cancellation is
+  scoped to the session. The route requires a UUID in the `requestId`
+  query parameter and returns `400 bad_request` if it is missing or invalid.
+  A successful cancellation returns `204 No Content`, including on repeats
+  and before the upload reaches the server. It stops matching uploads and
+  removes the draft if it exists. Replaying a cancelled upload returns
+  `409 upload_cancelled`. Cancelling a reserved or accepted input returns
+  `409 material_bound`.
+- The list returns `{draft, inputs, results}` with material arrays for
+  unattached inputs, accepted inputs, and published results. Poll metadata
+  while a material is `processing`.
+- The content route returns the original bytes with
+  `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+  Delete succeeds only for an unattached input. Deleting an attached input
+  or a result returns `409`.
+- The user row in the transcript can contain `materials`, an ordered array
+  of metadata snapshots taken when the message was accepted. Earlier
+  rows may omit it. The model message and turn-event schemas stay the same.
+
+`POST /messages` and `POST /background` both accept optional
+`material_ids` (up to ten unique material UUIDs in submission order) and
+`client_message_id` (a UUID, required whenever `material_ids` is present).
+A message can have empty text when it has an attachment. A submission
+key is scoped to its session. An exact replay of a reserved or accepted
+request returns `409 submission_exists`. Use the submission lookup for
+its current status. Reusing the key with different text or a different
+ordered list returns `409 submission_conflict`. Requests without these
+fields retain their existing behavior.
+
+`GET /sessions/{id}/submissions/{key}` returns
+`{status: "reserved" | "accepted" | "interrupted", turnId?: string}`.
+Acceptance means the user message and its inputs were recorded together.
+An open stream, `turn_started`, and text deltas carry no acceptance receipt.
+After a disconnect, check the same key before offering an explicit retry.
+A missing or reserved key leaves the outcome unresolved. An interrupted
+reservation permits an explicit retry with the same key and payload.
+
+Request errors use `400` for invalid fields, `404` for unavailable objects,
+`409` for conflicts or inputs that are still processing, `413` for size or
+quota, `415` for unsupported formats, and `422` for a model that cannot
+accept an image.
 
 ### `POST /sessions/{id}/messages`
 
@@ -594,8 +661,8 @@ route.
 Starts a turn detached from the calling client: the session keeps running
 after this request returns, and any client can attach to it later with
 `GET /sessions/{id}/events`. The response is run info, not a stream. The
-body takes the same optional `images` / `reload_after` as `/messages`; a
-session that already runs is `409 session_busy`.
+body takes the same optional `images` / `reload_after` and D2 submission fields
+as `/messages`. A session that already runs is `409 session_busy`.
 
 ```json
 → POST /sessions/s1/background {"workdir": "/repo", "content": "run the full test suite"}

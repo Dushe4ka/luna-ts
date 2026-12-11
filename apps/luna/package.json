@@ -12,7 +12,10 @@
     "@luna/react": "workspace:*",
     "@opentui/core": "0.9.13",
     "@opentui/react": "0.9.13",
+    "fast-xml-parser": "5.12.1",
+    "fflate": "0.8.4",
     "hono": "4.13.19",
+    "pdfjs-dist": "4.8.69",
     "react": "19.2.9",
     "smol-toml": "1.9.1"
   },

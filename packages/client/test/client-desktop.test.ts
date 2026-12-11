@@ -247,3 +247,114 @@ test("setKey без папки не шлёт workdir; с папкой — шлё
   expect(calls[0]?.body).toEqual({ provider: "work", key: "k-1" });
   expect(calls[1]?.body).toEqual({ provider: "work", key: "k-2", workdir: "/w" });
 });
+
+test("D2 использует двоичное тело, авторизацию и маршруты материалов", async () => {
+  const id = crypto.randomUUID();
+  const requestId = crypto.randomUUID();
+  const key = crypto.randomUUID();
+  const sessionId = "сессия/1";
+  const path = `/sessions/${encodeURIComponent(sessionId)}/materials`;
+  const file = new File([Uint8Array.of(65, 0, 255)], "отчёт & 1.txt", { type: "text/plain" });
+  const material = {
+    id,
+    sessionId,
+    kind: "input",
+    displayName: file.name,
+    mediaType: file.type,
+    byteSize: file.size,
+    createdAt: 1,
+    status: "ready",
+  } as const;
+  const signal = new AbortController();
+  const methods: string[] = [];
+  const client = new LunaClient({
+    baseUrl: "http://example.test",
+    token: "tok",
+    async fetch(raw, init) {
+      const url = new URL(raw);
+      const headers = new Headers(init.headers);
+      methods.push(`${init.method} ${url.pathname}`);
+      expect(headers.get("Authorization")).toBe("Bearer tok");
+      if (init.method === "POST") {
+        expect(Object.fromEntries(url.searchParams)).toEqual({ name: file.name, requestId });
+        expect(headers.get("Content-Type")).toBe(file.type);
+        expect(init.body).toBe(file);
+        expect(init.signal?.aborted).toBe(false);
+        return Response.json(material, { status: 202 });
+      }
+      if (init.method === "DELETE") {
+        const query = Object.fromEntries(url.searchParams);
+        expect(query).toEqual(url.pathname === path ? { requestId } : {});
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === path)
+        return Response.json({ draft: [material], inputs: [], results: [] });
+      if (url.pathname === `${path}/${id}`) return Response.json(material);
+      return Response.json({ status: "accepted", turnId: "turn1" });
+    },
+  });
+  clients.push(client);
+  expect(await client.uploadMaterial(sessionId, file, requestId, signal.signal)).toEqual(material);
+  expect((await client.listMaterials(sessionId)).draft).toEqual([material]);
+  expect(await client.getMaterial(sessionId, id)).toEqual(material);
+  await client.deleteDraftMaterial(sessionId, id);
+  await client.cancelMaterialUpload(sessionId, requestId);
+  expect(await client.getSubmission(sessionId, key)).toEqual({
+    status: "accepted",
+    turnId: "turn1",
+  });
+  expect(methods).toEqual([
+    `POST ${path}`,
+    `GET ${path}`,
+    `GET ${path}/${id}`,
+    `DELETE ${path}/${id}`,
+    `DELETE ${path}`,
+    `GET /sessions/${encodeURIComponent(sessionId)}/submissions/${key}`,
+  ]);
+});
+
+test("D2 upload обрывается по сигналу и пропускает предварительно отменённый вызов", async () => {
+  const abort = new AbortController();
+  let calls = 0;
+  const client = new LunaClient({
+    baseUrl: "http://example.test",
+    token: "tok",
+    async fetch(_url, { signal }) {
+      calls += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  clients.push(client);
+  const file = new File(["x"], "x.txt");
+  const key = crypto.randomUUID();
+  const pending = client.uploadMaterial("s", file, key, abort.signal);
+  abort.abort();
+  await expect(pending).rejects.toThrow("AbortError");
+  await expect(client.uploadMaterial("s", file, key, abort.signal)).rejects.toThrow("AbortError");
+  expect(calls).toBe(1);
+});
+
+test("messages и background передают D2-поля только при явной отправке", async () => {
+  const { client, calls } = setup((request) =>
+    request.url.endsWith("/messages")
+      ? new Response(sse({ event: "turn_started", turn_id: "t" }))
+      : Response.json({ status: "running" }),
+  );
+  const materialIds = [crypto.randomUUID(), crypto.randomUUID()];
+  const clientMessageId = crypto.randomUUID();
+  const workdir = "/w";
+  for await (const _ of client.send("s", "старое", { workdir })) {
+    /* исчерпать поток */
+  }
+  for await (const _ of client.send("s", "", { workdir, materialIds, clientMessageId })) {
+    /* исчерпать поток */
+  }
+  await client.background("s", "", workdir, { materialIds, clientMessageId });
+  expect(calls.map(({ body }) => body)).toEqual([
+    { content: "старое", workdir },
+    { content: "", workdir, material_ids: materialIds, client_message_id: clientMessageId },
+    { content: "", workdir, material_ids: materialIds, client_message_id: clientMessageId },
+  ]);
+});
