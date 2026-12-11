@@ -37,6 +37,7 @@ import { AccessBadge } from "./AccessBadge.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { FullAccessDialog } from "./FullAccessDialog.tsx";
 import { Icon } from "./Icon.tsx";
+import { ModelPicker } from "./ModelPicker.tsx";
 import { StatusLine } from "./StatusLine.tsx";
 
 /** Пауза перед запросом файлов для «@», мс: не спрашивать на каждую букву. */
@@ -126,9 +127,11 @@ export function Composer({
   const [files, setFiles] = useState<{ from: number; query: string; list: string[] } | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [note, setNote] = useState<Note | null>(null);
+  const [modelChoice, setModelChoice] = useState<CommandResultWire["choice"]>(null);
   const [fullAsk, setFullAsk] = useState<FullAsk | null>(null);
   const [confirm, setConfirm] = useState<CommandResultWire["confirm"]>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  const modelButton = useRef<HTMLButtonElement>(null);
   const nextCaret = useRef<number | null>(null);
   const listId = useId();
   const reasonId = useId();
@@ -231,7 +234,9 @@ export function Composer({
   const run = useCallback(
     async (line: string, access?: { level: AccessLevel; scope: AccessScope }) => {
       if (client === null) return;
+      const modelCommand = line === "/model" || line.startsWith("/model ");
       setNote(null);
+      if (modelCommand) setModelChoice(null);
       let result: CommandResultWire;
       try {
         result = await client.runCommand(sessionId, line, workdir);
@@ -259,7 +264,10 @@ export function Composer({
       } else if (result.confirm !== null) {
         setConfirm(result.confirm);
       }
-      if (lines.length > 0 || result.choice !== null) {
+      if (modelCommand) {
+        if (result.choice !== null) setModelChoice(result.choice);
+        if (failed.length > 0) setNote({ level: "error", lines: failed, choice: null });
+      } else if (lines.length > 0 || result.choice !== null) {
         setNote({
           level: access !== undefined && failed.length > 0 ? "error" : "info",
           lines,
@@ -323,6 +331,7 @@ export function Composer({
     if (disabled) return;
     const line = text.trim();
     if (line === "") return;
+    setModelChoice(null);
     setHint(null);
     if (line.startsWith("/")) {
       const name = commandName(line);
@@ -400,6 +409,7 @@ export function Composer({
   };
 
   const full = state?.access === "full";
+  const closeModel = useCallback(() => setModelChoice(null), []);
   const optionId = (index: number) => `${listId}-${index}`;
   return (
     <div className="composer" data-access={state?.access || undefined}>
@@ -412,12 +422,17 @@ export function Composer({
         {state !== null && state.model !== "" && (
           // щелчок — /model: список моделей подключённых провайдеров, текущий — первым
           <button
+            ref={modelButton}
             type="button"
             className="badge badge--model"
             aria-label={`Сменить модель: ${state.model}`}
+            aria-expanded={modelChoice !== null}
             title="Сменить модель"
             disabled={disabled || working}
-            onClick={() => void run("/model")}
+            onClick={() => {
+              if (modelChoice !== null) setModelChoice(null);
+              else void run("/model");
+            }}
           >
             {state.model}
           </button>
@@ -498,6 +513,19 @@ export function Composer({
           </button>
         )}
       </div>
+      {modelChoice !== null && state !== null && (
+        <ModelPicker
+          choice={modelChoice}
+          current={state.model}
+          anchor={modelButton}
+          onPick={(value) => {
+            const resubmit = modelChoice.resubmit;
+            setModelChoice(null);
+            void run(resubmit.replaceAll("{value}", value));
+          }}
+          onClose={closeModel}
+        />
+      )}
       {reason !== null && (
         <p id={reasonId} className="composer__reason">
           {reason}

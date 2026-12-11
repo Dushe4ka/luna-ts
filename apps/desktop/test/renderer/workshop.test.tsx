@@ -708,13 +708,27 @@ describe("узкое окно", () => {
     expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
   });
 
-  test("≥ 900 px — панель «О задаче» на месте, без кнопки", async () => {
+  test("≥ 900 px — панель появляется с задачей, сворачивается и открывается снова", async () => {
     setWidth(1000);
-    const { view } = await mount([project(SHOP, "shop-api")], []);
+    const { view } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "idle")]);
     const root = view.container.querySelector(".workshop") as HTMLElement;
     expect(root.dataset.compact).toBe("false");
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
+    });
+    await settle();
     expect(view.getByRole("complementary", { name: "О задаче" })).toBeTruthy();
-    expect(view.queryByRole("button", { name: "О задаче" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Свернуть панель «О задаче»" }));
+    });
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+    const toggle = view.getByRole("button", { name: "О задаче" });
+    expect(document.activeElement).toBe(toggle);
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(view.getByRole("complementary", { name: "О задаче" })).toBeTruthy();
   });
 });
 

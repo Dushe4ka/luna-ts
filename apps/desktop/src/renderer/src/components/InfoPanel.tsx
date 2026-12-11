@@ -11,6 +11,8 @@ import { Icon } from "./Icon.tsx";
 
 interface InfoPanelProps {
   id?: string;
+  /** Панель выехала поверх ленты в узком окне. */
+  drawer?: boolean;
   /** Узкое окно: панель выехала поверх ленты — кнопка «Закрыть». */
   onClose?: () => void;
   /** `null` — связь потеряна: остаются последние сведения. */
@@ -34,6 +36,7 @@ const str = (value: unknown): string => (typeof value === "string" ? value : "")
 
 export function InfoPanel({
   id: panelId,
+  drawer = false,
   onClose,
   client,
   task,
@@ -76,22 +79,18 @@ export function InfoPanel({
   }, [client, id, workdir, status, readOnly, version]);
 
   return (
-    <aside
-      id={panelId}
-      className={onClose === undefined ? "info" : "info info--drawer"}
-      aria-label="О задаче"
-    >
+    <aside id={panelId} className={drawer ? "info info--drawer" : "info"} aria-label="О задаче">
       <div className="info__head">
         <h2 className="info__title">О задаче</h2>
         {onClose !== undefined && (
           <button
             type="button"
             className="info__close"
-            aria-label="Закрыть"
-            title="Закрыть"
+            aria-label={drawer ? "Закрыть" : "Свернуть панель «О задаче»"}
+            title={drawer ? "Закрыть" : "Свернуть панель"}
             onClick={onClose}
           >
-            <Icon name="close" size={16} />
+            <Icon name={drawer ? "close" : "sidebar"} size={16} />
           </button>
         )}
       </div>
