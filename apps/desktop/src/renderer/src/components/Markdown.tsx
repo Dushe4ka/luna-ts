@@ -3,7 +3,18 @@
 // выводится текстом; картинки не грузятся (окно в сеть не ходит) — вместо них ссылка;
 // ссылки открываются системным браузером через мост, окно никуда не переходит.
 import MarkdownToJsx, { type MarkdownToJSX } from "markdown-to-jsx/react";
-import { Fragment, type MouseEvent, memo, type ReactNode, useMemo } from "react";
+import {
+  Fragment,
+  type HTMLAttributes,
+  type MouseEvent,
+  memo,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Icon } from "./Icon.tsx";
 
 /** Какие ссылки можно отдать системе: только веб и почта. */
 const EXTERNAL = /^(?:https?:|mailto:)/i;
@@ -49,6 +60,49 @@ function ImageLink({ src, alt, onLink }: ImageProps) {
   );
 }
 
+type CopyState = "idle" | "copied" | "failed";
+
+function CodeBlock({ children, ...props }: HTMLAttributes<HTMLPreElement>) {
+  const pre = useRef<HTMLPreElement>(null);
+  const [state, setState] = useState<CopyState>("idle");
+
+  useEffect(() => {
+    if (state === "idle") return;
+    const timer = window.setTimeout(() => setState("idle"), 2000);
+    return () => window.clearTimeout(timer);
+  }, [state]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(pre.current?.textContent ?? "");
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+  };
+
+  const label =
+    state === "copied" ? "Скопировано" : state === "failed" ? "Не удалось" : "Копировать";
+  const icon = state === "copied" ? "check" : state === "failed" ? "alert" : "copy";
+  return (
+    <div className="md-code">
+      <pre ref={pre} {...props}>
+        {children}
+      </pre>
+      <button
+        type="button"
+        className={`md-code__copy${state === "idle" ? "" : ` md-code__copy--${state}`}`}
+        title={state === "failed" ? "Не удалось скопировать код" : "Скопировать код"}
+        aria-live="polite"
+        onClick={copy}
+      >
+        <Icon name={icon} size={14} />
+        <span>{label}</span>
+      </button>
+    </div>
+  );
+}
+
 export const Markdown = memo(function Markdown({
   text,
   streaming = false,
@@ -67,6 +121,7 @@ export const Markdown = memo(function Markdown({
       overrides: {
         a: { component: ExternalLink, props: { onLink } },
         img: { component: ImageLink, props: { onLink } },
+        pre: { component: CodeBlock },
       },
     }),
     [streaming, onLink],
