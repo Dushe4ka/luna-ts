@@ -47,6 +47,7 @@ export class MaterialJobs {
     Promise<Material>,
     {
       sessionId: string;
+      requestId: string;
       controller: AbortController;
     }
   >();
@@ -81,11 +82,12 @@ export class MaterialJobs {
     const task = this.store
       .upload(sessionId, metadata, uploadBytes(request.body, signal), signal, expected)
       .then((item) => {
+        controller.signal.throwIfAborted();
         if (item.status === "processing") this.schedule(item);
         return item;
       })
       .finally(() => this.uploads.delete(task));
-    this.uploads.set(task, { sessionId, controller });
+    this.uploads.set(task, { sessionId, requestId: metadata.requestId, controller });
     return task;
   }
 
@@ -123,6 +125,16 @@ export class MaterialJobs {
 
   cancel(id: string): void {
     this.jobs.get(id)?.controller.abort();
+  }
+
+  cancelUpload(sessionId: string, requestId: string): void {
+    const id = this.store.cancelUpload(sessionId, requestId);
+    for (const upload of this.uploads.values()) {
+      if (upload.sessionId === sessionId && upload.requestId === requestId) {
+        upload.controller.abort(new MaterialStoreError(409, "upload_cancelled"));
+      }
+    }
+    if (id !== null) this.cancel(id);
   }
 
   cancelSessions(ids: readonly string[]): void {
@@ -280,6 +292,15 @@ export function materialRoutes(app: Hono, state: ServerState): void {
           "Cache-Control": "no-store",
         },
       });
+    }),
+  );
+  app.delete(
+    path,
+    checked(state, (c, sessionId) => {
+      const requestId = SubmissionKey.safeParse(c.req.query("requestId"));
+      if (!requestId.success) return c.json({ error: "bad_request" }, 400);
+      state.materialJobs.cancelUpload(sessionId, requestId.data.toLowerCase());
+      return c.body(null, 204);
     }),
   );
   app.delete(

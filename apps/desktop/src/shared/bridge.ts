@@ -24,6 +24,8 @@ export type ServerState =
 
 export type Platform = "darwin" | "win32" | "linux";
 
+export type ResultDragHandle = { handle: string; expiresAt: number };
+
 export interface LunaBridge {
   /** Адрес и токен сервера; отклоняется, пока сервер не готов. */
   server(): Promise<ServerConnection>;
@@ -41,11 +43,11 @@ export interface LunaBridge {
    * Методы экспорта присутствуют в Electron. Моки моста могут их опустить.
    * Подготовить снимок до dragstart. Handle действует час и привязан к окну и серверу.
    */
-  prepareResultExport?(sessionId: string, id: string): Promise<string>;
+  prepareResultExport?(sessionId: string, id: string): Promise<ResultDragHandle>;
   /** Сохранить снимок результата в путь, выбранный в системном диалоге. */
   saveResultAs?(sessionId: string, id: string): Promise<"saved" | "cancelled">;
-  /** Вызывать непосредственно в обработчике dragstart. */
-  startResultDrag?(handle: string): void;
+  /** Вызвать сразу из dragstart. false — main отклонил запуск перетаскивания. */
+  startResultDrag?(handle: string): Promise<boolean>;
   /** «Показать в папке». */
   openPath(path: string): Promise<void>;
   /** Открыть ссылку в системном браузере; в офлайне — скопировать в буфер обмена. */

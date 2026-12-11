@@ -218,9 +218,30 @@ test("D2. Таблица и вставленный снимок в контек�
     })) as typeof dialog.showSaveDialog;
   }, exported);
   await page.getByText("Материалы", { exact: true }).click();
-  await page.getByRole("button", { name: /Сохранить как/ }).click();
+  const save = page.getByRole("button", { name: /Сохранить как/ });
+  await save.click();
   await expect.poll(() => existsSync(exported)).toBe(true);
   expect(readFileSync(exported, "utf8")).toBe("Результат D2\n");
+
+  const result = page.locator(".material-row").filter({ has: save });
+  await expect(result).toHaveAttribute("draggable", "true");
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (!win) throw new Error("Нет окна Electron");
+    win.focus();
+    const { webContents } = win;
+    const startDrag = webContents.startDrag;
+    webContents.startDrag = () => {
+      webContents.startDrag = startDrag;
+      throw new Error("Системное перетаскивание недоступно");
+    };
+  });
+  await result.dispatchEvent("dragstart");
+  await expect(result.getByRole("alert")).toContainText("Не удалось перетащить файл");
+  await expect(save).toBeEnabled();
+  expect(readFileSync(join(e2e.appData, "logs", "main.log"), "utf8")).toContain(
+    "Не удалось начать системное перетаскивание результата",
+  );
 });
 
 test("4б. кнопка копирует блок кода в системный буфер", async () => {

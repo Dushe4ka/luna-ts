@@ -13,7 +13,8 @@ export interface DraftCard {
   size: number;
   phase: "uploading" | "processing" | "ready" | "failed" | "removing";
   file?: File;
-  material?: Material;
+  material?: Material | undefined;
+  requestId?: string | undefined;
   error?: string | undefined;
   retryable?: boolean;
 }
@@ -88,7 +89,7 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
   const [notice, setNotice] = useState<string | null>(null);
   const current = useRef<DraftCard[]>([]);
   const removed = useRef(new Set<string>());
-  const cancelUpload = useRef(new Set<string>());
+  const uploads = useRef(new Map<string, AbortController>());
   const canLoad = client !== null && typeof client.listMaterials === "function";
 
   const updateCards = useCallback((apply: (all: DraftCard[]) => DraftCard[]) => {
@@ -165,7 +166,9 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
               );
           } catch (error) {
             if (active && error instanceof ServerError && error.status === 404) {
-              updateCards((all) => all.filter((entry) => entry.key !== card.key));
+              updateCards((all) =>
+                all.filter((entry) => entry.key !== card.key || entry.phase !== "processing"),
+              );
             }
           }
         }),
@@ -187,45 +190,33 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
     updateCards((all) => all.filter((card) => card.material?.id !== id));
   };
 
-  const upload = (card: DraftCard, file: File) => {
+  const upload = (card: DraftCard, file: File, requestId: string) => {
     if (client === null) return;
+    const controller = new AbortController();
+    uploads.current.set(card.key, controller);
     enqueue(client, sessionId, async () => {
-      let existing = card.material;
       try {
-        if (existing) {
-          await client.deleteDraftMaterial(sessionId, existing.id);
-          removed.current.add(existing.id);
-          existing = undefined;
+        if (controller.signal.aborted) return;
+        if (card.material) {
+          await client.deleteDraftMaterial(sessionId, card.material.id);
+          removed.current.add(card.material.id);
+          replace(card.key, (entry) => ({ ...entry, material: undefined }));
         }
-        if (!cancelUpload.current.has(card.key)) {
-          existing = await client.uploadMaterial(sessionId, file, card.key);
-        }
-        if (cancelUpload.current.has(card.key)) {
-          if (existing) {
-            await client.deleteDraftMaterial(sessionId, existing.id);
-            removed.current.add(existing.id);
-          }
-          updateCards((all) => all.filter((item) => item.key !== card.key));
-        } else if (existing) {
-          const uploaded = existing;
-          replace(card.key, () => cardFor(uploaded, card));
+        if (controller.signal.aborted) return;
+        const item = await client.uploadMaterial(sessionId, file, requestId, controller.signal);
+        if (!controller.signal.aborted) {
+          replace(card.key, (entry) => cardFor(item, { ...entry, requestId: undefined }));
         }
       } catch (error) {
-        const material = existing;
-        replace(card.key, () => ({
-          key: card.key,
-          name: file.name,
-          size: file.size,
-          file,
-          ...(material ? { material } : {}),
+        if (controller.signal.aborted) return;
+        replace(card.key, (entry) => ({
+          ...entry,
           phase: "failed",
           retryable: true,
-          error: cancelUpload.current.has(card.key)
-            ? "Не удалось удалить файл. Повторите попытку."
-            : uploadError(error),
+          error: uploadError(error),
         }));
       } finally {
-        cancelUpload.current.delete(card.key);
+        uploads.current.delete(card.key);
       }
     });
   };
@@ -233,8 +224,10 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
   const add = (files: File[]) => {
     const next = files.map((file): DraftCard => {
       const error = validationError(file);
+      const key = crypto.randomUUID();
       return {
-        key: crypto.randomUUID(),
+        key,
+        requestId: error ? undefined : key,
         name: file.name,
         size: file.size,
         file,
@@ -243,35 +236,48 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
       };
     });
     updateCards((all) => [...all, ...next]);
-    for (const card of next) if (card.phase === "uploading" && card.file) upload(card, card.file);
+    for (const card of next) {
+      if (card.file && card.requestId) upload(card, card.file, card.requestId);
+    }
   };
 
   const remove = (card: DraftCard) => {
     if (client === null || card.phase === "removing") return;
     setNotice(null);
-    if (card.phase === "uploading") {
-      cancelUpload.current.add(card.key);
-      replace(card.key, (entry) => ({ ...entry, error: undefined, phase: "removing" }));
-      return;
-    }
-    const material = card.material;
-    if (!material) {
+    if (!card.material && !card.requestId) {
       updateCards((all) => all.filter((item) => item.key !== card.key));
       return;
     }
     replace(card.key, (entry) => ({ ...entry, error: undefined, phase: "removing" }));
+    const cancellation = card.requestId
+      ? client.cancelMaterialUpload(sessionId, card.requestId).then(
+          () => true,
+          (error: unknown) => error instanceof ServerError && error.status === 404,
+        )
+      : undefined;
+    uploads.current.get(card.key)?.abort();
     enqueue(client, sessionId, async () => {
+      const entry = current.current.find((item) => item.key === card.key) ?? card;
       try {
-        await client.deleteDraftMaterial(sessionId, material.id);
-        forget(material.id);
-      } catch (error) {
-        if (error instanceof ServerError && error.status === 404) forget(material.id);
-        else {
-          replace(card.key, () => card);
-          setNotice(`Не удалось удалить «${card.name}». Повторите попытку.`);
+        if (cancellation && !(await cancellation)) throw new Error("Upload cancellation failed");
+        if (entry.material) {
+          try {
+            await client.deleteDraftMaterial(sessionId, entry.material.id);
+          } catch (error) {
+            if (!(error instanceof ServerError && error.status === 404)) throw error;
+          }
+          forget(entry.material.id);
         }
+        updateCards((all) => all.filter((item) => item.key !== card.key));
+      } catch {
+        replace(card.key, () =>
+          entry.requestId ? { ...entry, phase: "failed", retryable: false } : card,
+        );
+        setNotice(`Не удалось удалить «${card.name}». Повторите попытку.`);
       }
     });
+    // Обновление дождётся отмены, включая случай, когда список уже запросили.
+    if (card.requestId) setVersion((revision) => revision + 1);
   };
 
   const retry = (card: DraftCard, file: File | undefined = card.file) => {
@@ -281,8 +287,10 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
       replace(card.key, (entry) => ({ ...entry, error }));
       return;
     }
+    const requestId = card.requestId ?? crypto.randomUUID();
     const next: DraftCard = {
-      key: card.material ? crypto.randomUUID() : card.key,
+      key: requestId,
+      requestId,
       name: file.name,
       size: file.size,
       file,
@@ -290,7 +298,7 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
       ...(card.material ? { material: card.material } : {}),
     };
     replace(card.key, () => next);
-    upload(next, file);
+    upload(next, file, requestId);
   };
 
   return {

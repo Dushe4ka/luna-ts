@@ -765,27 +765,32 @@ test("D2: отмена отдельной загрузки и повтор с т
   const f = fake();
   const ids: string[] = [];
   const deleted: string[] = [];
-  const cancelled = Promise.withResolvers<Material>();
+  let cancelledId: string | undefined;
   const removed = readyFile(SID, new File(["a"], "Отмена.txt"));
   Object.assign(f.client, {
     listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
-    uploadMaterial: async (id: string, file: File, requestId: string) => {
-      if (file.name === removed.displayName) return cancelled.promise;
+    uploadMaterial: async (id: string, file: File, requestId: string, signal: AbortSignal) => {
+      if (file.name === removed.displayName) {
+        cancelledId = requestId;
+        return new Promise<Material>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
       ids.push(requestId);
       if (ids.length === 1) throw new Error("broken transport");
       return readyFile(id, file);
     },
-    deleteDraftMaterial: async (_id: string, id: string) => deleted.push(id),
+    cancelMaterialUpload: async (_id: string, requestId: string) => deleted.push(requestId),
   });
   const { ui } = await mount({ reuse: f });
   selectFiles(ui, new File(["a"], removed.displayName), new File(["b"], "Повтор.txt"));
   await settle();
   await act(async () => {
     fireEvent.click(ui.getByRole("button", { name: "Удалить Отмена.txt" }));
-    cancelled.resolve(removed);
   });
   await settle();
-  expect(deleted).toEqual([removed.id]);
+  expect(deleted).toHaveLength(1);
+  expect(deleted[0]).toBe(cancelledId);
   expect(ui.queryByText(removed.displayName)).toBeNull();
   expect(ui.getByRole("alert").textContent).toContain("Не удалось загрузить файл");
   fireEvent.click(ui.getByRole("button", { name: "Повторить загрузку Повтор.txt" }));
@@ -793,6 +798,40 @@ test("D2: отмена отдельной загрузки и повтор с т
   expect(ids).toHaveLength(2);
   expect(ids[1]).toBe(ids[0]);
   expect(ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", false);
+});
+
+test("D2: удаление после потери ответа отменяет сохранённый черновик по ключу", async () => {
+  const f = fake();
+  const file = new File(["a"], "Без ответа.txt");
+  const records = new Map<string, Material>();
+  const cancelled: string[] = [];
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [...records.values()], inputs: [], results: [] }),
+    uploadMaterial: async (sessionId: string, file: File, requestId: string) => {
+      records.set(requestId, readyFile(sessionId, file));
+      throw new Error("lost upload response");
+    },
+    cancelMaterialUpload: async (sessionId: string, requestId: string) => {
+      expect(sessionId).toBe(SID);
+      cancelled.push(requestId);
+      records.delete(requestId);
+    },
+  });
+  const form = await mount({ reuse: f });
+  selectFiles(form.ui, file);
+  await settle();
+  expect(form.ui.getByRole("alert").textContent).toContain("Не удалось загрузить файл");
+  const [requestId] = records.keys();
+  expect(requestId).toBeDefined();
+  await form.click(form.ui.getByRole("button", { name: `Удалить ${file.name}` }));
+  await settle();
+  expect(cancelled).toHaveLength(1);
+  expect(cancelled[0]).toBe(requestId);
+  expect(form.ui.queryByText(file.name)).toBeNull();
+  form.ui.unmount();
+
+  const remounted = await mount({ reuse: f });
+  expect(remounted.ui.queryByText(file.name)).toBeNull();
 });
 
 test("D2: завершившаяся после переключения загрузка восстанавливается только в исходной задаче", async () => {

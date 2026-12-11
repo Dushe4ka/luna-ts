@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { Material } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
@@ -178,6 +179,7 @@ export class EventLog {
     atSeq: number | null,
     opts: { workdir?: AbsPath; title?: string } = {},
   ): string {
+    const copiedFiles: string[] = [];
     const write = this.db.transaction(() => {
       const src = this.db
         .query<SessionRow, [string]>("SELECT * FROM sessions WHERE id = ?")
@@ -210,11 +212,43 @@ export class EventLog {
       let seq = 0;
       for (const row of rows) {
         seq += 1;
-        insert.run(childId, seq, ts, row.type, row.payload, EVENT_SCHEMA_VERSION);
+        const payload =
+          row.type === "user"
+            ? this.forkUserPayload(row.payload, sessionId, childId, copiedFiles)
+            : row.payload;
+        insert.run(childId, seq, ts, row.type, payload, EVENT_SCHEMA_VERSION);
       }
       return childId;
     });
-    return write.immediate();
+    try {
+      return write.immediate();
+    } catch (err) {
+      if (copiedFiles.length > 0) this.materialStore().removeDeletedFiles(copiedFiles);
+      throw err;
+    }
+  }
+
+  private forkUserPayload(
+    raw: string,
+    parentId: string,
+    childId: string,
+    copiedFiles: string[],
+  ): string {
+    const payload = JSON.parse(raw) as Record<string, unknown>;
+    if (!Array.isArray(payload.materials) || payload.materials.length === 0) return raw;
+    const store = this.materialStore();
+    const materials = payload.materials.map((card: unknown) => {
+      const parsed = Material.safeParse(card);
+      if (
+        parsed.success &&
+        parsed.data.kind === "input" &&
+        store.copyInputForFork(parentId, childId, parsed.data.id, copiedFiles)
+      ) {
+        return { ...parsed.data, sessionId: childId };
+      }
+      return card;
+    });
+    return JSON.stringify({ ...payload, materials });
   }
 
   info(id: string): SessionInfo | null {

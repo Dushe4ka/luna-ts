@@ -282,7 +282,11 @@ test("D2 использует двоичное тело, авторизацию 
         expect(init.signal?.aborted).toBe(false);
         return Response.json(material, { status: 202 });
       }
-      if (init.method === "DELETE") return new Response(null, { status: 204 });
+      if (init.method === "DELETE") {
+        const query = Object.fromEntries(url.searchParams);
+        expect(query).toEqual(url.pathname === path ? { requestId } : {});
+        return new Response(null, { status: 204 });
+      }
       if (url.pathname === path)
         return Response.json({ draft: [material], inputs: [], results: [] });
       if (url.pathname === `${path}/${id}`) return Response.json(material);
@@ -294,6 +298,7 @@ test("D2 использует двоичное тело, авторизацию 
   expect((await client.listMaterials(sessionId)).draft).toEqual([material]);
   expect(await client.getMaterial(sessionId, id)).toEqual(material);
   await client.deleteDraftMaterial(sessionId, id);
+  await client.cancelMaterialUpload(sessionId, requestId);
   expect(await client.getSubmission(sessionId, key)).toEqual({
     status: "accepted",
     turnId: "turn1",
@@ -303,6 +308,7 @@ test("D2 использует двоичное тело, авторизацию 
     `GET ${path}`,
     `GET ${path}/${id}`,
     `DELETE ${path}/${id}`,
+    `DELETE ${path}`,
     `GET /sessions/${encodeURIComponent(sessionId)}/submissions/${key}`,
   ]);
 });

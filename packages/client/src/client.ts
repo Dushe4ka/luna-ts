@@ -379,6 +379,13 @@ export class LunaClient {
     await this.requestText("DELETE", `/sessions/${seg(sessionId)}/materials/${seg(id)}`, {});
   }
 
+  /** Отменить загрузку, в том числе если ответ с ID материала потерян. */
+  async cancelMaterialUpload(sessionId: string, requestId: string): Promise<void> {
+    await this.requestText("DELETE", `/sessions/${seg(sessionId)}/materials`, {
+      query: { requestId },
+    });
+  }
+
   async getSubmission(sessionId: string, key: string): Promise<Submission> {
     const path = `/sessions/${seg(sessionId)}/submissions/${seg(key)}`;
     return validated(Submission, await this.json("GET", path), "submission");

@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  constants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -39,6 +41,7 @@ export class MaterialStoreError extends Error {
 
 interface MaterialRow {
   id: string;
+  forkId?: string | null;
   sessionId: string;
   kind: "input" | "result";
   displayName: string;
@@ -74,6 +77,11 @@ export function initMaterialSchema(db: Database): void {
     requestId TEXT, digest TEXT, turnId TEXT, errorCode TEXT, locatorCount INTEGER,
     indexSize INTEGER NOT NULL DEFAULT 0, UNIQUE(sessionId, requestId))`);
   db.run("CREATE INDEX IF NOT EXISTS materials_by_session ON materials(sessionId, createdAt)");
+  db.run(`CREATE TABLE IF NOT EXISTS cancelled_material_uploads(
+    sessionId TEXT NOT NULL, requestId TEXT NOT NULL, PRIMARY KEY(sessionId, requestId))`);
+  db.run(`CREATE TRIGGER IF NOT EXISTS delete_session_cancelled_uploads AFTER DELETE ON sessions BEGIN
+    DELETE FROM cancelled_material_uploads WHERE sessionId = OLD.id;
+  END`);
   db.run(`CREATE TABLE IF NOT EXISTS submissions(
     sessionId TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
     status TEXT NOT NULL, turnId TEXT, PRIMARY KEY(sessionId, key))`);
@@ -81,6 +89,12 @@ export function initMaterialSchema(db: Database): void {
     sessionId TEXT NOT NULL, key TEXT NOT NULL, materialId TEXT NOT NULL, position INTEGER NOT NULL,
     PRIMARY KEY(sessionId, key, position), UNIQUE(sessionId, key, materialId))`);
   db.run("CREATE INDEX IF NOT EXISTS material_links ON submission_materials(materialId)");
+  db.run(`CREATE TABLE IF NOT EXISTS fork_materials(
+    sessionId TEXT NOT NULL, id TEXT NOT NULL, materialId TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(sessionId, id))`);
+  db.run(`CREATE TRIGGER IF NOT EXISTS delete_fork_material AFTER DELETE ON materials BEGIN
+    DELETE FROM fork_materials WHERE materialId = OLD.id;
+  END`);
   db.run(`CREATE TRIGGER IF NOT EXISTS delete_session_materials AFTER DELETE ON sessions BEGIN
     DELETE FROM submission_materials WHERE sessionId = OLD.id;
     DELETE FROM submissions WHERE sessionId = OLD.id;
@@ -90,7 +104,7 @@ export function initMaterialSchema(db: Database): void {
 
 function material(row: MaterialRow & { status: Material["status"] }): Material {
   return {
-    id: row.id,
+    id: row.forkId ?? row.id,
     sessionId: row.sessionId,
     kind: row.kind,
     displayName: row.displayName,
@@ -140,10 +154,14 @@ export class MaterialStore {
 
   private row(sessionId: string, id: string): MaterialRow | null {
     return this.db
-      .query<MaterialRow, [string, string]>(
-        "SELECT * FROM materials WHERE sessionId = ? AND id = ?",
+      .query<MaterialRow, [string, string, string]>(
+        `SELECT m.*, f.id AS forkId FROM materials m
+        LEFT JOIN fork_materials f ON f.materialId = m.id
+        WHERE m.sessionId = ? AND m.id = COALESCE(
+          (SELECT materialId FROM fork_materials WHERE sessionId = m.sessionId AND id = ?), ?
+        )`,
       )
-      .get(sessionId, id);
+      .get(sessionId, id, id);
   }
 
   get(sessionId: string, id: string): Material | null {
@@ -158,7 +176,9 @@ export class MaterialStore {
     const list: MaterialList = { draft: [], inputs: [], results: [] };
     const rows = this.db
       .query<MaterialRow, [string]>(
-        "SELECT * FROM materials WHERE sessionId = ? AND status <> 'writing' ORDER BY createdAt, rowid",
+        `SELECT m.*, f.id AS forkId FROM materials m
+        LEFT JOIN fork_materials f ON f.materialId = m.id
+        WHERE m.sessionId = ? AND m.status <> 'writing' ORDER BY m.createdAt, m.rowid`,
       )
       .all(sessionId);
     for (const row of rows) {
@@ -181,6 +201,31 @@ export class MaterialStore {
     if (total + extra > this.quota) throw limit();
   }
 
+  private uploadRow(sessionId: string, requestId: string): MaterialRow | null {
+    return this.db
+      .query<MaterialRow, [string, string]>(
+        "SELECT * FROM materials WHERE sessionId = ? AND requestId = ?",
+      )
+      .get(sessionId, requestId);
+  }
+
+  private requireActiveUpload(sessionId: string, requestId: string): void {
+    if (
+      this.db
+        .query("SELECT 1 FROM cancelled_material_uploads WHERE sessionId = ? AND requestId = ?")
+        .get(sessionId, requestId)
+    ) {
+      throw new MaterialStoreError(409, "upload_cancelled");
+    }
+  }
+
+  private markUploadCancelled(sessionId: string, requestId: string): void {
+    this.db.run("INSERT OR IGNORE INTO cancelled_material_uploads VALUES (?, ?)", [
+      sessionId,
+      requestId,
+    ]);
+  }
+
   async upload(
     sessionId: string,
     metadata: FileMetadata & { requestId: string },
@@ -191,17 +236,14 @@ export class MaterialStore {
     const max = metadata.mediaType.startsWith("image/") ? IMAGE_LIMIT : DOCUMENT_LIMIT;
     const key = JSON.stringify([sessionId, metadata.requestId]);
     for (;;) {
-      const previous = this.pending.get(key);
-      if (!previous) break;
-      await previous.catch(() => undefined);
+      this.requireActiveUpload(sessionId, metadata.requestId);
       signal?.throwIfAborted();
+      const pending = this.pending.get(key);
+      if (!pending) break;
+      await pending.catch(() => undefined);
     }
     this.requireSession(sessionId);
-    const previous = this.db
-      .query<MaterialRow, [string, string]>(
-        "SELECT * FROM materials WHERE sessionId = ? AND requestId = ?",
-      )
-      .get(sessionId, metadata.requestId);
+    const previous = this.uploadRow(sessionId, metadata.requestId);
     if (previous) {
       const hash = createHash("sha256");
       let size = 0;
@@ -212,6 +254,7 @@ export class MaterialStore {
         hash.update(chunk);
       }
       signal?.throwIfAborted();
+      this.requireActiveUpload(sessionId, metadata.requestId);
       if (expectedSize !== undefined && size !== expectedSize) {
         throw new MaterialStoreError(400, "bad_request");
       }
@@ -260,6 +303,7 @@ export class MaterialStore {
     this.db
       .transaction(() => {
         this.requireSession(sessionId);
+        if (!result) this.requireActiveUpload(sessionId, metadata.requestId);
         this.db.run(
           `INSERT INTO materials(id, sessionId, kind, displayName, mediaType, byteSize, createdAt,
           updatedAt, status, requestId, turnId) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'writing', ?, ?)`,
@@ -315,6 +359,7 @@ export class MaterialStore {
       const item = this.db
         .transaction(() => {
           this.requireSession(sessionId);
+          if (!result) this.requireActiveUpload(sessionId, metadata.requestId);
           renameSync(temp, this.path(id, "bin"));
           this.db.run("UPDATE materials SET status = ?, digest = ?, updatedAt = ? WHERE id = ?", [
             result ? "ready" : "processing",
@@ -377,19 +422,20 @@ export class MaterialStore {
   }
 
   async readIndex(sessionId: string, id: string): Promise<MaterialSegment[]> {
-    const item = this.get(sessionId, id);
+    const item = this.row(sessionId, id);
     if (item?.kind !== "input" || item.status !== "ready") throw missing();
     if (!item.locatorCount) return [];
-    return JSON.parse(await readFile(this.path(id, "json"), "utf8")) as MaterialSegment[];
+    return JSON.parse(await readFile(this.path(item.id, "json"), "utf8")) as MaterialSegment[];
   }
 
   content(
     sessionId: string,
     id: string,
   ): { material: Material; file: ReturnType<typeof Bun.file> } {
-    const item = this.get(sessionId, id);
-    if (!item) throw missing();
-    return { material: item, file: Bun.file(this.path(item.id, "bin")) };
+    const row = this.row(sessionId, id);
+    const item = visible(row);
+    if (!row || !item) throw missing();
+    return { material: item, file: Bun.file(this.path(row.id, "bin")) };
   }
 
   async readBytes(sessionId: string, id: string): Promise<Uint8Array> {
@@ -403,9 +449,12 @@ export class MaterialStore {
           `SELECT 1 FROM submission_materials m JOIN submissions s
         ON s.sessionId = m.sessionId AND s.key = m.key
         WHERE m.sessionId = ? AND m.materialId = ?
-        AND s.status IN ('accepted', ?) LIMIT 1`,
+        AND s.status IN ('accepted', ?)
+        UNION ALL SELECT 1 FROM fork_materials f JOIN materials m ON m.id = f.materialId
+        WHERE f.sessionId = ? AND (f.id = ? OR f.materialId = ?) AND m.kind = 'input'
+        LIMIT 1`,
         )
-        .get(sessionId, id, acceptedOnly ? "accepted" : "reserved") !== null
+        .get(sessionId, id, acceptedOnly ? "accepted" : "reserved", sessionId, id, id) !== null
     );
   }
 
@@ -413,22 +462,79 @@ export class MaterialStore {
     return this.linked(sessionId, id, true);
   }
 
+  /** Вызывается в транзакции форка. Публичный ID нужен сохранённому контексту модели. */
+  copyInputForFork(parentId: string, childId: string, id: string, copiedFiles: string[]): boolean {
+    if (this.isAcceptedInput(childId, id)) return true;
+    const source = this.row(parentId, id);
+    if (source?.kind !== "input" || source.status !== "ready") return false;
+    if (!this.isAcceptedInput(parentId, id)) return false;
+
+    const copyId = randomUUID();
+    this.db.run(
+      `INSERT INTO materials(id, sessionId, kind, displayName, mediaType, byteSize, createdAt,
+        updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize)
+      SELECT ?, ?, kind, displayName, mediaType, byteSize, createdAt,
+        updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize
+      FROM materials WHERE id = ?`,
+      [copyId, childId, source.id],
+    );
+    this.db.run("INSERT INTO fork_materials(sessionId, id, materialId) VALUES (?, ?, ?)", [
+      childId,
+      id,
+      copyId,
+    ]);
+    copiedFiles.push(copyId);
+    copyFileSync(this.path(source.id, "bin"), this.path(copyId, "bin"), constants.COPYFILE_EXCL);
+    if (source.indexSize > 0) {
+      copyFileSync(
+        this.path(source.id, "json"),
+        this.path(copyId, "json"),
+        constants.COPYFILE_EXCL,
+      );
+    }
+    return true;
+  }
+
+  private removeDraftRow(item: MaterialRow): void {
+    const { sessionId, id } = item;
+    if (item.kind !== "input" || this.linked(sessionId, id)) {
+      throw new MaterialStoreError(409, "material_bound");
+    }
+    if (item.requestId !== null) this.markUploadCancelled(sessionId, item.requestId);
+    this.db.run("DELETE FROM submission_materials WHERE sessionId = ? AND materialId = ?", [
+      sessionId,
+      id,
+    ]);
+    this.db.run("DELETE FROM materials WHERE id = ?", [id]);
+  }
+
   deleteDraft(sessionId: string, id: string): void {
     this.db
       .transaction(() => {
-        const item = this.get(sessionId, id);
-        if (!item) throw missing();
-        if (item.kind !== "input" || this.linked(sessionId, id)) {
-          throw new MaterialStoreError(409, "material_bound");
-        }
-        this.db.run("DELETE FROM submission_materials WHERE sessionId = ? AND materialId = ?", [
-          sessionId,
-          id,
-        ]);
-        this.db.run("DELETE FROM materials WHERE id = ?", [id]);
+        const item = this.row(sessionId, id);
+        if (!item || item.status === "writing") throw missing();
+        this.removeDraftRow(item);
       })
       .immediate();
     this.removeFiles(id);
+  }
+
+  cancelUpload(sessionId: string, requestId: string): string | null {
+    const id = this.db
+      .transaction(() => {
+        this.requireSession(sessionId);
+        const item = this.uploadRow(sessionId, requestId);
+        // Временный файл остаётся у загрузчика, пока тот не закончит очистку.
+        if (!item || item.status === "writing") {
+          this.markUploadCancelled(sessionId, requestId);
+          return null;
+        }
+        this.removeDraftRow(item);
+        return item.id;
+      })
+      .immediate();
+    if (id !== null) this.removeFiles(id);
+    return id;
   }
 
   resolveAttachments(sessionId: string, materialIds: readonly string[]): Material[] {

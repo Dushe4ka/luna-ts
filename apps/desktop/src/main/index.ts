@@ -31,7 +31,6 @@ import {
   ResultExports,
   registerIpc,
   registerOpenTask,
-  registerResultDrag,
   serverOffline,
 } from "./ipc.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
@@ -583,6 +582,20 @@ async function onReady(): Promise<void> {
           throw new Error("Не удалось сохранить результат");
         }
       },
+      startResultDrag: (event: IpcMainInvokeEvent, handle) => {
+        const frame = event.senderFrame;
+        if (!frame || !mainWindow?.isFocused()) return false;
+        const file = resultExports.dragPath(frame, handle);
+        if (file === undefined) return false;
+        try {
+          // Запускаем системный жест сразу, пока обрабатывается dragstart.
+          event.sender.startDrag({ file, icon: dragIcon });
+          return true;
+        } catch {
+          logMain("Не удалось начать системное перетаскивание результата");
+          return false;
+        }
+      },
       openPath: async (path) => {
         shell.showItemInFolder(path);
       },
@@ -593,21 +606,6 @@ async function onReady(): Promise<void> {
     trustedEvent,
   );
   registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
-  registerResultDrag(
-    ipcMain,
-    (event: IpcMainEvent, handle) => {
-      const frame = event.senderFrame;
-      if (!frame || !mainWindow?.isFocused()) return;
-      const file = resultExports.dragPath(frame, handle);
-      if (file === undefined) return;
-      try {
-        event.sender.startDrag({ file, icon: dragIcon });
-      } catch {
-        logMain("Не удалось начать системное перетаскивание результата");
-      }
-    },
-    trustedEvent,
-  );
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();

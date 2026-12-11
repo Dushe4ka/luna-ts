@@ -111,6 +111,7 @@ an absolute, trusted project path.
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
 | POST | `/sessions/{id}/materials` | binary body, `?name=&requestId=` | `202 Material` |
+| DELETE | `/sessions/{id}/materials` | `?requestId=` | `204 No Content` |
 | GET | `/sessions/{id}/materials` | — | `MaterialList` |
 | GET | `/sessions/{id}/materials/{materialId}` | — | `Material` |
 | GET | `/sessions/{id}/materials/{materialId}/content` | — | original bytes |
@@ -349,6 +350,14 @@ material outside that scope. A `Material` contains `id` (server-generated UUID),
   or `application/octet-stream`. A repeated upload with the same operation
   ID and content returns the existing material. Reuse with different
   content returns `409`.
+- Cancel by `requestId` when the material ID is unknown. Cancellation is
+  scoped to the session. The route requires a UUID in the `requestId`
+  query parameter and returns `400 bad_request` if it is missing or invalid.
+  A successful cancellation returns `204 No Content`, including on repeats
+  and before the upload reaches the server. It stops matching uploads and
+  removes the draft if it exists. Replaying a cancelled upload returns
+  `409 upload_cancelled`. Cancelling a reserved or accepted input returns
+  `409 material_bound`.
 - The list returns `{draft, inputs, results}` with material arrays for
   unattached inputs, accepted inputs, and published results. Poll metadata
   while a material is `processing`.

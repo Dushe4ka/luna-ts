@@ -21,7 +21,7 @@ function setup(materialExtractor?: CreateAppOptions["materialExtractor"]) {
 }
 
 const auth = { authorization: "Bearer t" };
-const query = (key = crypto.randomUUID(), name = "пример.txt") =>
+const query = (key: string = crypto.randomUUID(), name = "пример.txt") =>
   new URLSearchParams({ requestId: key, name }).toString();
 
 test("uploads once, extracts, downloads original bytes, and isolates sessions", async () => {
@@ -103,6 +103,89 @@ test("deleting a processing draft aborts its extraction", async () => {
     expect((await app.request(url, { method: "DELETE", headers: auth })).status).toBe(204);
     expect(signal.aborted).toBe(true);
     expect((await app.request(url, { headers: auth })).status).toBe(404);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cancels a saved upload without its response and rejects a replay", async () => {
+  const { app, tmp, path } = setup(async () => []);
+  const http = serve(app);
+  try {
+    const requestId = crypto.randomUUID();
+    const upload = (url = path) =>
+      http.fetch(`${url}?${query(requestId)}`, { method: "POST", body: "text" });
+    expect((await upload()).status).toBe(202); // The client never learns the material ID.
+    const cancel = () => http.fetch(`${path}?requestId=${requestId}`, { method: "DELETE" });
+    expect((await cancel()).status).toBe(204);
+    expect((await cancel()).status).toBe(204);
+    const replay = await upload();
+    expect(replay.status).toBe(409);
+    expect(await replay.json()).toEqual({ error: "upload_cancelled" });
+    expect(MaterialList.parse(await (await http.fetch(path)).json()).draft).toEqual([]);
+    const other = app.state.log.create(toAbsPath(tmp));
+    expect((await upload(`/sessions/${other}/materials`)).status).toBe(202);
+  } finally {
+    await http.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cancels before upload and protects reserved or accepted inputs", async () => {
+  const { app, tmp, id, path } = setup(async () => []);
+  try {
+    const cancel = (requestId: string) =>
+      app.request(`${path}?requestId=${requestId}`, { method: "DELETE", headers: auth });
+    const upload = (requestId: string) =>
+      app.request(`${path}?${query(requestId)}`, { method: "POST", body: "text", headers: auth });
+    expect((await cancel("invalid")).status).toBe(400);
+    const early = crypto.randomUUID();
+    expect((await cancel(early.toUpperCase())).status).toBe(204);
+    const rejected = await upload(early);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toEqual({ error: "upload_cancelled" });
+
+    const requestId = crypto.randomUUID();
+    const { id: materialId } = Material.parse(await (await upload(requestId)).json());
+    app.state.materials.finishExtraction(id, materialId, []);
+    const key = crypto.randomUUID();
+    app.state.materials.reserveSubmission(id, key, "fingerprint", [materialId], "turn");
+    expect(await (await cancel(requestId)).json()).toEqual({ error: "material_bound" });
+    app.state.materials.acceptSubmission(id, key, "turn");
+    expect(await (await cancel(requestId)).json()).toEqual({ error: "material_bound" });
+    expect((await upload(requestId)).status).toBe(202);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("request cancellation stops an active upload and its concurrent replay", async () => {
+  const { app, tmp, path } = setup(async () => []);
+  const reading = Promise.withResolvers<void>();
+  try {
+    const requestId = crypto.randomUUID();
+    const url = `${path}?${query(requestId)}`;
+    const upload = (body: string | ReadableStream<Uint8Array>) =>
+      app.request(url, { headers: auth, method: "POST", body });
+    const first = upload(
+      new ReadableStream({ pull: () => reading.resolve() }, { highWaterMark: 0 }),
+    );
+    await reading.promise;
+    const second = upload("replay");
+    const cancel = await app.request(`${path}?requestId=${requestId}`, {
+      headers: auth,
+      method: "DELETE",
+    });
+    expect(cancel.status).toBe(204);
+    for (const response of await Promise.all([first, second, upload("late")])) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "upload_cancelled" });
+    }
+    expect(
+      MaterialList.parse(await (await app.request(path, { headers: auth })).json()).draft,
+    ).toEqual([]);
   } finally {
     await shutdown(app);
     rmSync(tmp, { recursive: true, force: true });

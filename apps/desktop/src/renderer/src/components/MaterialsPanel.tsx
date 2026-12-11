@@ -10,35 +10,50 @@ type ExportBridge = Pick<LunaBridge, "prepareResultExport" | "saveResultAs" | "s
 function ResultRow({
   file,
   bridge,
-  online,
+  client,
 }: {
   file: Material;
   bridge: ExportBridge;
-  online: boolean;
+  client: LunaClient | null;
 }) {
   const { id, sessionId } = file;
+  const { prepareResultExport, startResultDrag } = bridge;
+  const online = client !== null;
   const [handle, setHandle] = useState<string | null>(null);
+  const [dragError, setDragError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
 
   useEffect(() => {
-    if (!online || file.status !== "ready" || !bridge.prepareResultExport) return;
-    let active = true;
     setHandle(null);
-    void bridge.prepareResultExport(sessionId, id).then(
-      (value) => {
-        if (active) setHandle(value);
-      },
-      () => {
+    setDragError(null);
+    if (client === null || file.status !== "ready" || !prepareResultExport) return;
+    let active = true;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const prepare = async () => {
+      try {
+        const value = await prepareResultExport(sessionId, id);
+        if (!active) return;
+        setHandle(value.handle);
+        refreshTimer = setTimeout(
+          () => {
+            setHandle(null);
+            void prepare();
+          },
+          Math.max(0, value.expiresAt - Date.now()),
+        );
+      } catch {
         if (active) {
-          setMessage({ error: true, text: "Перетаскивание недоступно. Можно сохранить файл." });
+          setDragError("Перетаскивание недоступно. Можно сохранить файл.");
         }
-      },
-    );
+      }
+    };
+    void prepare();
     return () => {
       active = false;
+      clearTimeout(refreshTimer);
     };
-  }, [bridge, file.status, id, online, sessionId]);
+  }, [client, file.status, id, prepareResultExport, sessionId]);
 
   const save = async () => {
     if (!bridge.saveResultAs) return;
@@ -55,22 +70,22 @@ function ResultRow({
     }
   };
 
-  const draggable = online && handle !== null && bridge.startResultDrag !== undefined;
+  const draggable =
+    online && file.status === "ready" && handle !== null && startResultDrag !== undefined;
   return (
     <li
       className="material-row"
       draggable={draggable}
-      onDragStart={(event) => {
+      onDragStart={async (event) => {
         event.preventDefault();
         if (!draggable) return;
+        setDragError(null);
         try {
-          bridge.startResultDrag?.(handle);
+          if (await startResultDrag(handle)) return;
         } catch {
-          setMessage({
-            error: true,
-            text: "Не удалось перетащить файл. Сохраните его через диалог.",
-          });
+          // IPC может быть недоступен, например при закрытии окна.
         }
+        setDragError("Не удалось перетащить файл. Сохраните его через диалог.");
       }}
     >
       <MaterialDetails name={file.displayName} size={file.byteSize} type={file.mediaType} />
@@ -83,6 +98,11 @@ function ResultRow({
       >
         {saving ? "Сохранение…" : "Сохранить как…"}
       </button>
+      {dragError && (
+        <span className="material__error" role="alert">
+          {dragError}
+        </span>
+      )}
       {message && (
         <span
           className={message.error ? "material__error" : "material__meta"}
@@ -192,12 +212,7 @@ export function MaterialsPanel({
                   ) : (
                     <ul className="material-list">
                       {files.results.map((file) => (
-                        <ResultRow
-                          key={file.id}
-                          file={file}
-                          bridge={bridge}
-                          online={client !== null}
-                        />
+                        <ResultRow key={file.id} file={file} bridge={bridge} client={client} />
                       ))}
                     </ul>
                   )}

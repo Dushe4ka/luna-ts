@@ -24,7 +24,6 @@ import {
   ResultExports,
   registerIpc,
   registerOpenTask,
-  registerResultDrag,
   serverOffline,
 } from "../src/main/ipc.ts";
 import { isWithin } from "../src/main/paths.ts";
@@ -238,8 +237,9 @@ describe("registerIpc", () => {
       retryServer: async () => {},
       replaceServer: async () => {},
       pickFolder: async () => "/x",
-      prepareResultExport: async () => "handle",
+      prepareResultExport: async () => ({ handle: "handle", expiresAt: 3_600_000 }),
       saveResultAs: async () => "saved",
+      startResultDrag: () => false,
       openPath: async () => {},
       openExternal: async () => "opened",
       listFiles: async () => ["a"],
@@ -270,12 +270,7 @@ describe("registerIpc", () => {
   test("регистрирует все каналы-запросы", () => {
     const { handlers } = setup();
     // рассылки main → renderer и одностороннее `setOpenTask` — не запросы
-    const notRequests: string[] = [
-      IPC.serverState,
-      IPC.openTask,
-      IPC.setOpenTask,
-      IPC.startResultDrag,
-    ];
+    const notRequests: string[] = [IPC.serverState, IPC.openTask, IPC.setOpenTask];
     const expected = Object.values(IPC).filter((c) => !notRequests.includes(c));
     expect([...handlers.keys()].sort()).toEqual([...expected].sort());
   });
@@ -303,6 +298,16 @@ describe("registerIpc", () => {
   test("server() без готового сервера — ошибка", async () => {
     const { call } = setup({ server: () => null });
     await expect(Promise.resolve().then(() => call(IPC.server))).rejects.toThrow();
+  });
+
+  test("drag IPC сразу возвращает результат запуска и проверяет handle", () => {
+    const { call, used } = setup({
+      startResultDrag: (_event, handle) => handle === "valid-handle",
+    });
+    expect(() => call(IPC.startResultDrag, {})).toThrow();
+    expect(used).toEqual([]);
+    expect(call(IPC.startResultDrag, "expired-handle")).toBe(false);
+    expect(call(IPC.startResultDrag, "valid-handle")).toBe(true);
   });
 
   test("недоверенный отправитель: любой канал отклоняется, мост не вызывается", async () => {
@@ -377,8 +382,8 @@ describe("result exports", () => {
       calls,
       exports,
       owner,
-      expire: () => {
-        now += 24 * 60 * 60 * 1000;
+      expire: (ms = 24 * 60 * 60 * 1000) => {
+        now += ms;
       },
       setConnection: (value: ServerConnection | null) => {
         connection = value;
@@ -388,7 +393,8 @@ describe("result exports", () => {
 
   test("подготавливает снимок с видимым именем и выдаёт непрозрачный handle", async () => {
     const { calls, exports, owner, expire } = setup();
-    const handle = await exports.prepare(owner, "s1", materialId);
+    const { handle, expiresAt } = await exports.prepare(owner, "s1", materialId);
+    expect(expiresAt).toBe(3_600_001);
     const path = exports.dragPath(owner, handle);
     expect(path).toBeDefined();
     if (path === undefined) throw new Error("нет подготовленного файла");
@@ -408,8 +414,13 @@ describe("result exports", () => {
         redirect: "error",
       },
     ]);
-    expire();
+    expire(3_600_000);
     expect(exports.dragPath(owner, handle)).toBeUndefined();
+    const renewed = await exports.prepare(owner, "s1", materialId);
+    expect(renewed.handle).not.toBe(handle);
+    expect(renewed.expiresAt).toBe(expiresAt + 3_600_000);
+    expect(exports.dragPath(owner, renewed.handle)).toBe(path);
+    expect(calls.filter(({ url }) => url.endsWith("/content"))).toHaveLength(1);
     expect(readFileSync(path)).toEqual(Buffer.from(bytes));
   });
 
@@ -417,7 +428,7 @@ describe("result exports", () => {
     const { calls, exports, owner } = setup({
       metadata: { ...material, displayName: "../CON.pdf" },
     });
-    const [a, b] = await Promise.all([
+    const [{ handle: a }, { handle: b }] = await Promise.all([
       exports.prepare(owner, "s1", materialId),
       exports.prepare(owner, "s1", materialId),
     ]);
@@ -430,7 +441,7 @@ describe("result exports", () => {
   test("при запуске чистятся только старые каталоги снимков", async () => {
     const { exports, owner, expire } = setup();
     const cache = join(tmp, "exports");
-    const handle = await exports.prepare(owner, "s1", materialId);
+    const { handle } = await exports.prepare(owner, "s1", materialId);
     const path = exports.dragPath(owner, handle);
     if (path === undefined) throw new Error("нет подготовленного файла");
     const snapshot = dirname(path);
@@ -504,25 +515,8 @@ describe("result exports", () => {
     await expect(exports.prepare(owner, "s1", materialId)).rejects.toThrow();
     expect(calls).toEqual([]);
     setConnection(conn);
-    const handle = await exports.prepare(owner, "s1", materialId);
+    const { handle } = await exports.prepare(owner, "s1", materialId);
     setConnection({ ...conn, token: "other" });
     expect(exports.dragPath(owner, handle)).toBeUndefined();
-  });
-
-  test("односторонний drag IPC проверяет отправителя до использования handle", () => {
-    type Event = { trusted: boolean };
-    const listeners = new Map<string, (event: Event, ...args: unknown[]) => void>();
-    const called: unknown[] = [];
-    registerResultDrag(
-      { on: (channel, listener) => listeners.set(channel, listener) },
-      (_event, handle) => called.push(handle),
-      (event: Event) => event.trusted,
-    );
-    const send = listeners.get(IPC.startResultDrag);
-    expect(send).toBeDefined();
-    send?.({ trusted: false }, "handle");
-    send?.({ trusted: true }, {});
-    send?.({ trusted: true }, "handle");
-    expect(called).toEqual(["handle"]);
   });
 });

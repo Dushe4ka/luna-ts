@@ -16,7 +16,12 @@ import {
 } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { LunaClient } from "@luna/client";
-import { IPC, type ServerConnection, type ServerState } from "../shared/bridge.ts";
+import {
+  IPC,
+  type ResultDragHandle,
+  type ServerConnection,
+  type ServerState,
+} from "../shared/bridge.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
 
@@ -193,8 +198,9 @@ export interface MainBridge<E = unknown> {
   /** «Остановить другую версию»: надзор сам проверяет, что сейчас `busy-other`. */
   replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
-  prepareResultExport(event: E, sessionId: string, id: string): Promise<string>;
+  prepareResultExport(event: E, sessionId: string, id: string): Promise<ResultDragHandle>;
   saveResultAs(event: E, sessionId: string, id: string): Promise<"saved" | "cancelled">;
+  startResultDrag(event: E, handle: string): boolean;
   openPath(path: string): Promise<void>;
   openExternal(url: string): Promise<"opened" | "copied">;
   listFiles(workdir: string, prefix: string): Promise<string[]>;
@@ -239,6 +245,9 @@ export function registerIpc<E>(
   handleEvent(IPC.saveResultAs, (event, sessionId, id) =>
     bridge.saveResultAs(event, resultId(sessionId), resultId(id)),
   );
+  handleEvent(IPC.startResultDrag, (event, handle) =>
+    bridge.startResultDrag(event, resultId(handle)),
+  );
   handle(IPC.openPath, (path) => bridge.openPath(str(path, "path")));
   handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));
   handle(IPC.listFiles, (workdir, prefix) =>
@@ -278,19 +287,6 @@ function resultId(value: unknown): string {
     throw new TypeError("Некорректный идентификатор результата или задачи");
   }
   return value;
-}
-
-/** Нативное перетаскивание должно начаться из текущего dragstart, без ожидания диска или сети. */
-export function registerResultDrag<E>(
-  ipc: IpcMainOnLike<E>,
-  start: (event: E, handle: string) => void,
-  isTrusted: (event: E) => boolean,
-): void {
-  ipc.on(IPC.startResultDrag, (event, handle) => {
-    if (isTrusted(event) && typeof handle === "string" && handle.length <= MAX_ID_LENGTH) {
-      start(event, handle);
-    }
-  });
 }
 
 const MAX_RESULT_BYTES = 100 * 1024 * 1024;
@@ -463,7 +459,7 @@ export class ResultExports {
     }
   }
 
-  async prepare(owner: object, sessionId: string, id: string): Promise<string> {
+  async prepare(owner: object, sessionId: string, id: string): Promise<ResultDragHandle> {
     const source = await this.source(sessionId, id);
     const key = JSON.stringify([
       source.connection,
@@ -491,8 +487,9 @@ export class ResultExports {
       if (item.expires <= now) handles.delete(handle);
     }
     const handle = randomUUID();
-    handles.set(handle, { file, connection: source.connection, expires: now + HANDLE_TTL_MS });
-    return handle;
+    const expiresAt = now + HANDLE_TTL_MS;
+    handles.set(handle, { file, connection: source.connection, expires: expiresAt });
+    return { handle, expiresAt };
   }
 
   dragPath(owner: object, handle: string): string | undefined {

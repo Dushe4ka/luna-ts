@@ -3,7 +3,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { userMessage } from "@luna/protocol";
 import { toAbsPath } from "../src/platform/paths.ts";
+import { Session } from "../src/session.ts";
 import { EventLog } from "../src/store/eventlog.ts";
 
 const input = { displayName: "a.txt", mediaType: "text/plain" };
@@ -11,6 +13,109 @@ const input = { displayName: "a.txt", mediaType: "text/plain" };
 async function* bytes(text: string) {
   yield new TextEncoder().encode(text);
 }
+
+test("fork owns the attachments referenced by its history after the parent is deleted", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "luna-materials-fork-"));
+  const path = join(directory, "state.db");
+  const log = new EventLog(path);
+  try {
+    const store = log.materialStore();
+    const parent = Session.create(log, toAbsPath(directory));
+    const upload = async (value: string) => {
+      const item = await store.upload(
+        parent.id,
+        { ...input, requestId: crypto.randomUUID() },
+        bytes(value),
+      );
+      store.finishExtraction(parent.id, item.id, [{ locator: "text", text: value }]);
+      return item.id;
+    };
+    const submit = (id: string, turnId: string) => {
+      const key = crypto.randomUUID();
+      const materials = store.resolveAttachments(parent.id, [id]);
+      store.reserveSubmission(parent.id, key, "fingerprint", [id], turnId);
+      parent.appendSubmission(
+        userMessage("question"),
+        userMessage(`Attachment ${id}`),
+        materials,
+        () => store.acceptSubmission(parent.id, key, turnId),
+      );
+    };
+    const accepted = await upload("accepted");
+    submit(accepted, "turn");
+    const cutoff = parent.records().at(-1)?.seq ?? 0;
+    const draft = await upload("draft");
+    const future = await upload("future");
+    submit(future, "later");
+    const child = parent.fork(cutoff);
+    expect(store.isAcceptedInput(child.id, accepted)).toBe(true);
+    expect(log.delete(parent.id)).toBe(true);
+    const grandchild = child.fork();
+    expect(log.delete(child.id)).toBe(true);
+    expect(grandchild.records()[0]?.payload).toMatchObject({
+      materials: [{ id: accepted, sessionId: grandchild.id }],
+      model_message: userMessage(`Attachment ${accepted}`),
+    });
+    const reopened = new EventLog(path);
+    try {
+      const persisted = reopened.materialStore();
+      persisted.recover();
+      expect(persisted.list(grandchild.id)).toMatchObject({
+        draft: [],
+        inputs: [{ id: accepted, sessionId: grandchild.id }],
+        results: [],
+      });
+      expect(persisted.isAcceptedInput(grandchild.id, accepted)).toBe(true);
+      expect(await persisted.readIndex(grandchild.id, accepted)).toEqual([
+        { locator: "text", text: "accepted" },
+      ]);
+      expect(await persisted.content(grandchild.id, accepted).file.text()).toBe("accepted");
+      for (const excluded of [draft, future]) {
+        expect(persisted.get(grandchild.id, excluded)).toBeNull();
+      }
+      expect(persisted.get(reopened.create(toAbsPath(directory)), accepted)).toBeNull();
+      expect(reopened.delete(grandchild.id)).toBe(true);
+      expect(readdirSync(`${path}.materials`)).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    log.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failed fork rolls back its session and removes copied files", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "luna-materials-fork-rollback-"));
+  const path = join(directory, "state.db");
+  const log = new EventLog(path);
+  try {
+    const store = log.materialStore();
+    const parent = Session.create(log, toAbsPath(directory));
+    const { id } = await store.upload(
+      parent.id,
+      { ...input, requestId: crypto.randomUUID() },
+      bytes("accepted"),
+    );
+    store.finishExtraction(parent.id, id, [{ locator: "text", text: "accepted" }]);
+    const key = crypto.randomUUID();
+    const materials = store.resolveAttachments(parent.id, [id]);
+    store.reserveSubmission(parent.id, key, "fingerprint", [id], "turn");
+    const message = userMessage("question");
+    parent.appendSubmission(message, message, materials, () =>
+      store.acceptSubmission(parent.id, key, "turn"),
+    );
+    const root = `${path}.materials`;
+    rmSync(join(root, `${id}.json`));
+    expect(() => parent.fork()).toThrow(/ENOENT/);
+    expect(log.list().map((session) => session.id)).toEqual([parent.id]);
+    expect(readdirSync(root)).toEqual([`${id}.bin`]);
+    expect(await store.content(parent.id, id).file.text()).toBe("accepted");
+  } finally {
+    log.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("reserves actual bytes against concurrent uploads and releases a failed write", async () => {
   const log = new EventLog(":memory:");

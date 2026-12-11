@@ -35,7 +35,7 @@ const bridge: Required<LunaBridge> = {
   prepareResultExport: (sessionId, id) =>
     ipcRenderer.invoke(IPC.prepareResultExport, sessionId, id),
   saveResultAs: (sessionId, id) => ipcRenderer.invoke(IPC.saveResultAs, sessionId, id),
-  startResultDrag: (handle) => ipcRenderer.send(IPC.startResultDrag, handle),
+  startResultDrag: (handle) => ipcRenderer.invoke(IPC.startResultDrag, handle),
   openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),
   openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
   listFiles: (workdir, prefix) => ipcRenderer.invoke(IPC.listFiles, workdir, prefix),
