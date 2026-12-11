@@ -17,7 +17,9 @@ import {
   stubFolderDialog,
 } from "./fixtures.ts";
 
-const OUT = join(APP_DIR, "..", "..", "docs", "superpowers", "notes", "desktop-screens");
+const OUT =
+  process.env.LUNA_SCREENSHOTS_DIR ??
+  join(APP_DIR, "..", "..", "docs", "superpowers", "notes", "desktop-screens");
 
 /** Темы: тёмная «Лунный свет» и светлая. */
 const THEMES = [
@@ -179,6 +181,32 @@ for (const { id: theme, label } of THEMES) {
       const pid = serverPid(run.e2e);
       if (pid !== null) run.pids.add(pid);
       await shoot(run, "01-empty", theme);
+    });
+
+    test("D2. Вложения и материалы на широком и узком экранах", async () => {
+      await railItem("Личное").click();
+      await newTask();
+      await page()
+        .locator('input[type="file"]')
+        .setInputFiles({
+          name: "Продажи — квартальный отчёт.csv",
+          mimeType: "text/csv",
+          buffer: Buffer.from("месяц,заказы\nмарт,42\n"),
+        });
+      const draft = page().getByRole("list", { name: "Вложения черновика" });
+      await expect(draft.getByText("Готово", { exact: false })).toBeVisible();
+      await composer().fill("Посмотри квартальный отчёт");
+      await shoot(run, "d2-attachments", theme);
+      await send("Посмотри квартальный отчёт");
+      await expect(feed().getByRole("list", { name: "Вложения сообщения" })).toBeVisible();
+
+      await resize(run, NARROW);
+      await page().getByRole("button", { name: "О задаче" }).click();
+      await page().getByText("Материалы", { exact: true }).click();
+      await expect(page().getByRole("heading", { name: "От вас" })).toBeVisible();
+      await shoot(run, "d2-materials-narrow", theme);
+      await page().keyboard.press("Escape");
+      await resize(run, WIDE);
     });
 
     test("2–4. задачи во всех статусах, лента, полный доступ", async () => {

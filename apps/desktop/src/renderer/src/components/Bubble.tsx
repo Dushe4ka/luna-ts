@@ -5,6 +5,7 @@
 import type { Item } from "@luna/react";
 import { memo, type ReactNode } from "react";
 import { modelErrorText } from "../lib/model-error.ts";
+import { AttachedMaterials } from "./AttachmentCards.tsx";
 import { Icon } from "./Icon.tsx";
 import { Markdown } from "./Markdown.tsx";
 
@@ -58,7 +59,8 @@ export const Bubble = memo(function Bubble({
     case "user":
       return (
         <div className="msg msg--user">
-          <p className="msg__text">{item.text}</p>
+          {item.text !== "" && <p className="msg__text">{item.text}</p>}
+          <AttachedMaterials materials={item.materials ?? []} />
         </div>
       );
     case "assistant":

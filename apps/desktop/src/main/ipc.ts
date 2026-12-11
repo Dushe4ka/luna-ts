@@ -1,8 +1,21 @@
 // Обработчики моста в главном процессе. Правило R1: рантайм-импорта `electron` нет —
 // `ipcMain`, `shell`, `dialog`, `clipboard` подставляет index.ts.
+import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { LunaClient } from "@luna/client";
 import { IPC, type ServerConnection, type ServerState } from "../shared/bridge.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
@@ -172,7 +185,7 @@ export interface IpcMainLike<E = unknown> {
 }
 
 /** Реализация моста в главном процессе (собирает index.ts). */
-export interface MainBridge {
+export interface MainBridge<E = unknown> {
   /** Текущее подключение; `null` — сервер не готов. */
   server(): ServerConnection | null;
   serverState(): ServerState;
@@ -180,6 +193,8 @@ export interface MainBridge {
   /** «Остановить другую версию»: надзор сам проверяет, что сейчас `busy-other`. */
   replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
+  prepareResultExport(event: E, sessionId: string, id: string): Promise<string>;
+  saveResultAs(event: E, sessionId: string, id: string): Promise<"saved" | "cancelled">;
   openPath(path: string): Promise<void>;
   openExternal(url: string): Promise<"opened" | "copied">;
   listFiles(workdir: string, prefix: string): Promise<string[]>;
@@ -199,14 +214,16 @@ function str(value: unknown, name: string): string {
  */
 export function registerIpc<E>(
   ipc: IpcMainLike<E>,
-  bridge: MainBridge,
+  bridge: MainBridge<E>,
   isTrusted: (event: E) => boolean,
 ): void {
-  const handle = (channel: string, fn: (...args: unknown[]) => unknown) =>
+  const handleEvent = (channel: string, fn: (event: E, ...args: unknown[]) => unknown) =>
     ipc.handle(channel, (event, ...args) => {
       if (!isTrusted(event)) throw new Error(`${channel}: недоверенный отправитель`);
-      return fn(...args);
+      return fn(event, ...args);
     });
+  const handle = (channel: string, fn: (...args: unknown[]) => unknown) =>
+    handleEvent(channel, (_event, ...args) => fn(...args));
   handle(IPC.server, () => {
     const conn = bridge.server();
     if (conn === null) throw new Error("Сервер Luna ещё не готов");
@@ -216,6 +233,12 @@ export function registerIpc<E>(
   handle(IPC.retryServer, () => bridge.retryServer());
   handle(IPC.replaceServer, () => bridge.replaceServer());
   handle(IPC.pickFolder, () => bridge.pickFolder());
+  handleEvent(IPC.prepareResultExport, (event, sessionId, id) =>
+    bridge.prepareResultExport(event, resultId(sessionId), resultId(id)),
+  );
+  handleEvent(IPC.saveResultAs, (event, sessionId, id) =>
+    bridge.saveResultAs(event, resultId(sessionId), resultId(id)),
+  );
   handle(IPC.openPath, (path) => bridge.openPath(str(path, "path")));
   handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));
   handle(IPC.listFiles, (workdir, prefix) =>
@@ -248,4 +271,254 @@ export function registerOpenTask<E>(
     if (!isTrusted(event)) return;
     if (id === null || (typeof id === "string" && id.length <= MAX_ID_LENGTH)) setOpenTask(id);
   });
+}
+
+function resultId(value: unknown): string {
+  if (typeof value !== "string" || value.length > MAX_ID_LENGTH || !/^[\w-]+$/.test(value)) {
+    throw new TypeError("Некорректный идентификатор результата или задачи");
+  }
+  return value;
+}
+
+/** Нативное перетаскивание должно начаться из текущего dragstart, без ожидания диска или сети. */
+export function registerResultDrag<E>(
+  ipc: IpcMainOnLike<E>,
+  start: (event: E, handle: string) => void,
+  isTrusted: (event: E) => boolean,
+): void {
+  ipc.on(IPC.startResultDrag, (event, handle) => {
+    if (isTrusted(event) && typeof handle === "string" && handle.length <= MAX_ID_LENGTH) {
+      start(event, handle);
+    }
+  });
+}
+
+const MAX_RESULT_BYTES = 100 * 1024 * 1024;
+const RESULT_TIMEOUT_MS = 60_000;
+const HANDLE_TTL_MS = 60 * 60 * 1000;
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_PREFIX = "snapshot-";
+
+interface ResultExportDeps {
+  connection(): ServerConnection | null;
+  cacheRoot: string;
+  fetch?: FetchFn;
+  now?: () => number;
+}
+
+interface ResultSource {
+  connection: ServerConnection;
+  contentUrl: string;
+  name: string;
+  size: number;
+  version: number;
+}
+
+interface ResultHandle {
+  file: string;
+  connection: ServerConnection;
+  expires: number;
+}
+
+function localServer(conn: ServerConnection | null): conn is ServerConnection {
+  return conn !== null && /^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(conn.url) && conn.token !== "";
+}
+
+function sameServer(a: ServerConnection, b: ServerConnection | null): boolean {
+  return b !== null && a.url === b.url && a.token === b.token && a.version === b.version;
+}
+
+/** Имя для Finder/Explorer, включая случай экспорта Linux → Windows. */
+function exportName(displayName: string): string {
+  const leaf = displayName.split(/[\\/]/).at(-1) ?? "";
+  const name = leaf
+    .replace(/[<>:"|?*\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "_")
+    .trim()
+    .replace(/[. ]+$/, "");
+  if (name === "") return "Результат";
+  const safe = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(name)
+    ? `_${name}`
+    : name;
+  const extension = extname(safe);
+  const suffix = Buffer.byteLength(extension) <= 40 ? extension : "";
+  let base = "";
+  for (const char of suffix ? safe.slice(0, -suffix.length) : safe) {
+    if (Buffer.byteLength(base + char + suffix) > 220) break;
+    base += char;
+  }
+  return (base + suffix).replace(/[. ]+$/, "");
+}
+
+async function* resultChunks(body: ReadableStream<Uint8Array>, size: number) {
+  const reader = body.getReader();
+  let seen = 0;
+  try {
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      seen += chunk.value.byteLength;
+      if (seen > size) throw new Error("Размер результата изменился");
+      yield chunk.value;
+    }
+    if (seen !== size) throw new Error("Результат скачан не полностью");
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+/** Экспортирует только опубликованные снимки, полученные через авторизованные маршруты Luna. */
+export class ResultExports {
+  private readonly files = new Map<string, Promise<string>>();
+  private readonly handles = new WeakMap<object, Map<string, ResultHandle>>();
+
+  constructor(private readonly deps: ResultExportDeps) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private async cacheRoot(): Promise<void> {
+    await mkdir(this.deps.cacheRoot, { recursive: true, mode: 0o700 });
+    if (!(await lstat(this.deps.cacheRoot)).isDirectory()) {
+      throw new Error("Кэш экспорта Luna недоступен");
+    }
+    if (process.platform !== "win32") await chmod(this.deps.cacheRoot, 0o700);
+  }
+
+  /** Чистим только на старте. Снимок остаётся на диске после жеста и закрытия приложения. */
+  async cleanOld(): Promise<void> {
+    await this.cacheRoot();
+    const entries = await readdir(this.deps.cacheRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(CACHE_PREFIX)) continue;
+      const path = join(this.deps.cacheRoot, entry.name);
+      if ((await stat(path)).mtimeMs + CACHE_TTL_MS <= this.now()) {
+        await rm(path, { recursive: true, force: true });
+      }
+    }
+  }
+
+  private async request(conn: ServerConnection, url: string): Promise<Response> {
+    if (!sameServer(conn, this.deps.connection())) throw new Error("Соединение с Luna изменилось");
+    const response = await (this.deps.fetch ?? fetch)(url, {
+      headers: { Authorization: `Bearer ${conn.token}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(RESULT_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("Результат недоступен");
+    }
+    return response;
+  }
+
+  private async source(sessionId: string, id: string): Promise<ResultSource> {
+    const conn = this.deps.connection();
+    if (!localServer(conn)) throw new Error("Локальный сервер Luna недоступен");
+    const session = resultId(sessionId);
+    const material = resultId(id);
+    const client = new LunaClient({
+      baseUrl: conn.url,
+      token: conn.token,
+      fetch: (url, init) => (this.deps.fetch ?? fetch)(url, { ...init, redirect: "error" }),
+    });
+    const row = await client.getMaterial(session, material);
+    if (
+      row.sessionId !== session ||
+      row.id !== material ||
+      row.kind !== "result" ||
+      row.status !== "ready" ||
+      row.byteSize > MAX_RESULT_BYTES
+    ) {
+      throw new Error("Готовый результат не найден в этой задаче");
+    }
+    return {
+      connection: conn,
+      contentUrl: `${conn.url}/sessions/${session}/materials/${material}/content`,
+      name: exportName(row.displayName),
+      size: row.byteSize,
+      version: row.createdAt,
+    };
+  }
+
+  private async download(source: ResultSource, path: string): Promise<void> {
+    const response = await this.request(source.connection, source.contentUrl);
+    if (response.body === null) throw new Error("Отсутствует содержимое результата");
+    try {
+      await writeFile(path, resultChunks(response.body, source.size), { flag: "wx", mode: 0o600 });
+    } finally {
+      await response.body.cancel().catch(() => {});
+    }
+  }
+
+  private async cache(source: ResultSource): Promise<string> {
+    await this.cacheRoot();
+    const dir = await mkdtemp(join(this.deps.cacheRoot, CACHE_PREFIX));
+    const path = join(dir, source.name);
+    try {
+      await this.download(source, path);
+      return path;
+    } catch (err) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async prepare(owner: object, sessionId: string, id: string): Promise<string> {
+    const source = await this.source(sessionId, id);
+    const key = JSON.stringify([
+      source.connection,
+      source.contentUrl,
+      source.version,
+      source.size,
+      source.name,
+    ]);
+    let pending = this.files.get(key);
+    if (!pending) {
+      pending = this.cache(source).catch((err) => {
+        this.files.delete(key);
+        throw err;
+      });
+      this.files.set(key, pending);
+    }
+    const file = await pending;
+    const now = this.now();
+    let handles = this.handles.get(owner);
+    if (handles === undefined) {
+      handles = new Map();
+      this.handles.set(owner, handles);
+    }
+    for (const [handle, item] of handles) {
+      if (item.expires <= now) handles.delete(handle);
+    }
+    const handle = randomUUID();
+    handles.set(handle, { file, connection: source.connection, expires: now + HANDLE_TTL_MS });
+    return handle;
+  }
+
+  dragPath(owner: object, handle: string): string | undefined {
+    const item = this.handles.get(owner)?.get(handle);
+    if (item && item.expires > this.now() && sameServer(item.connection, this.deps.connection())) {
+      return item.file;
+    }
+  }
+
+  async save(
+    sessionId: string,
+    id: string,
+    choose: (name: string) => Promise<string | null>,
+  ): Promise<"saved" | "cancelled"> {
+    const source = await this.source(sessionId, id);
+    const destination = await choose(source.name);
+    if (destination === null) return "cancelled";
+    if (!isAbsolute(destination)) throw new Error("Некорректный путь сохранения");
+    const dir = await mkdtemp(join(dirname(destination), ".luna-export-"));
+    const temporary = join(dir, "result");
+    try {
+      await this.download(source, temporary);
+      await rename(temporary, destination);
+      return "saved";
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }

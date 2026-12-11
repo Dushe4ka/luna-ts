@@ -9,6 +9,7 @@ import {
   AgentManager,
   EventLog,
   type FetchLike,
+  type MaterialStore,
   type RunInfo,
   type SlotGate,
   userConfigDir,
@@ -22,6 +23,7 @@ import { bypassProxyFor } from "../noproxy.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
 import { permissionRoutes } from "./permissions.ts";
 import { projectRoutes } from "./projects.ts";
 import { providerCheckRoutes } from "./provider-check.ts";
@@ -47,6 +49,8 @@ type Env = Record<string, string | undefined>;
 export interface ServerState {
   readonly env: Env;
   readonly log: EventLog;
+  readonly materials: MaterialStore;
+  readonly materialJobs: MaterialJobs;
   readonly manager: AgentManager;
   readonly runtimes: RuntimeRegistry;
   /** `null` — проверки доверия нет (тесты, встраивание). */
@@ -111,6 +115,8 @@ export interface CreateAppOptions {
   slots?: SlotGate;
   /** Подменить `fetch` проверки сервера модели (`POST /providers/check`); для тестов. */
   providerFetch?: FetchLike;
+  /** Позволяет тестировать очередь без подпроцесса разбора. */
+  materialExtractor?: MaterialExtractor;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -127,6 +133,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     // битый конфиг не мешает старту: ошибку покажет сам `GET /settings`
   }
   const log = opts.log ?? new EventLog(dbPath(opts.env));
+  const materials = log.materialStore();
+  materials.recover();
+  const materialJobs = new MaterialJobs(materials, opts.materialExtractor);
   let state: ServerState;
   const manager = new AgentManager({
     onDone: (info) => state.onRunDone?.(info),
@@ -136,12 +145,15 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   const runtimes = new RuntimeRegistry(opts.build, {
     log,
     manager,
+    materialStore: materials,
     env: opts.env,
     ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
   });
   state = {
     env: opts.env,
     log,
+    materials,
+    materialJobs,
     manager,
     runtimes,
     // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
@@ -171,6 +183,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   });
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
+  materialRoutes(app, state);
   credentialRoutes(app, state);
   turnRoutes(app, state);
   stateRoutes(app, state);
@@ -254,6 +267,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   // фоновый анализ, который успел запустить последний запуск субагента
   await stopBackground();
   state.trustCheck?.close?.();
+  await state.materialJobs.stop();
   if (state.ownsLog) state.log.close();
   closeJournals();
 }

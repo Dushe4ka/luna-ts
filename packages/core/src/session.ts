@@ -4,6 +4,7 @@
  */
 import {
   emptyUsage,
+  type Material,
   type Message,
   messageText,
   resultText,
@@ -112,6 +113,19 @@ export class Session {
     return seq;
   }
 
+  /** Сохранить исходное сообщение и отдельно контекст, подготовленный для модели. */
+  appendSubmission(
+    message: Message,
+    modelMessage: Message,
+    materials: readonly Material[],
+    accept: () => void,
+  ): void {
+    this.log.transaction(() => {
+      this.append("user", { message, model_message: modelMessage, materials });
+      accept();
+    });
+  }
+
   /** Все события. */
   records(): EventRecord[] {
     return this.log.records(this.id);
@@ -122,14 +136,22 @@ export class Session {
     return this.log.info(this.id)?.title ?? "";
   }
 
-  /** Видимые сообщения (после компакции и отмен) с позициями. */
+  /** Видимые сообщения модели (после компакции и отмен) с позициями. */
   entries(): ContextEntry[] {
-    return contextEntries(this.records());
+    return contextEntries(this.modelRecords());
   }
 
   /** Контекст модели: сводка (если была компакция) и видимые сообщения, вызовы закрыты. */
   messages(): Message[] {
-    return buildContext(this.records());
+    return buildContext(this.modelRecords());
+  }
+
+  private modelRecords(): EventRecord[] {
+    return this.records().map((record) =>
+      record.type === "user" && record.payload.model_message !== undefined
+        ? { ...record, payload: { ...record.payload, message: record.payload.model_message } }
+        : record,
+    );
   }
 
   /** Записано ли хоть одно сообщение пользователя. */

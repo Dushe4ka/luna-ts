@@ -1,13 +1,15 @@
 /** @jsxImportSource react */
 // Правая панель D1: сведения о задаче — папка, модель, доступ, расход (`GET /state`).
 import type { LunaClient } from "@luna/client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { LunaBridge } from "../../../shared/bridge.ts";
 import { accessLabel } from "../lib/access.ts";
 import { shortPath } from "../lib/paths.ts";
 import { usageText } from "../lib/usage.ts";
 import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
+import { MaterialsPanel } from "./MaterialsPanel.tsx";
 
 interface InfoPanelProps {
   id?: string;
@@ -22,6 +24,7 @@ interface InfoPanelProps {
   status: string | null;
   readOnly: boolean;
   onReveal: (path: string) => void;
+  bridge?: LunaBridge;
 }
 
 interface Info {
@@ -43,7 +46,12 @@ export function InfoPanel({
   status,
   readOnly,
   onReveal,
+  bridge,
 }: InfoPanelProps) {
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (drawer) closeButton.current?.focus();
+  }, [drawer]);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const id = task?.id ?? null;
   const workdir = task?.workdir ?? null;
@@ -84,6 +92,7 @@ export function InfoPanel({
         <h2 className="info__title">О задаче</h2>
         {onClose !== undefined && (
           <button
+            ref={closeButton}
             type="button"
             className="info__close"
             aria-label={drawer ? "Закрыть" : "Свернуть панель «О задаче»"}
@@ -144,6 +153,9 @@ export function InfoPanel({
             </>
           )}
         </dl>
+      )}
+      {id !== null && bridge !== undefined && (
+        <MaterialsPanel key={id} client={client} sessionId={id} status={status} bridge={bridge} />
       )}
     </aside>
   );

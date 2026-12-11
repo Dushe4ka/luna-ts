@@ -22,9 +22,11 @@ import {
   detectLanguage,
   discover,
   expandEnv,
+  fail,
   findServer,
   gated,
   Hooks,
+  jsonTool,
   LocalSandbox,
   type LspPool,
   limited,
@@ -32,11 +34,16 @@ import {
   loadCommandHooks,
   loadPricingCache,
   lspTools,
+  type MaterialSegment,
+  type MaterialStore,
+  MaterialStoreError,
   McpManager,
   type McpManagerOptions,
   type McpServerSpec,
+  ok,
   Policy,
   type Provider,
+  publishFileTool,
   pyRepr,
   RateGate,
   Rules,
@@ -50,6 +57,7 @@ import {
   skillTool,
   specRedactions,
   type Tool,
+  ToolError,
   taskCancelTool,
   taskStatusTool,
   taskTool,
@@ -146,6 +154,7 @@ export interface BuildAgentOptions {
   planFlag?: () => boolean;
   /** Дополнительная строка системного промпта (папка материалов «Личного»); `null` — нет. */
   extraSystem?: () => string | null;
+  materials?: { store: MaterialStore; personalRoot: () => string | null };
   /**
    * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
    * `config`.
@@ -270,6 +279,78 @@ function extraLine(extra: (() => string | null) | undefined): string {
   return line ? `\n${line}\n` : "";
 }
 
+export const ATTACHMENT_TEXT_LIMIT = 8000;
+
+/** Окно индекса в Unicode code points. Сегменты разделены переводом строки. */
+export function attachmentWindow(
+  segments: readonly MaterialSegment[],
+  offset: number,
+  limit: number,
+) {
+  const parts: string[] = [];
+  const locators = new Set<string>();
+  let position = 0;
+  for (const [index, segment] of segments.entries()) {
+    const text = index + 1 === segments.length ? segment.text : `${segment.text}\n`;
+    for (const char of text) {
+      if (position === offset + limit) {
+        return { text: parts.join(""), nextOffset: position, locators: [...locators] };
+      }
+      if (position >= offset) {
+        parts.push(char);
+        locators.add(segment.locator);
+      }
+      position++;
+    }
+  }
+  return { text: parts.join(""), nextOffset: null, locators: [...locators] };
+}
+
+function readAttachmentTool(store: MaterialStore): Tool {
+  return jsonTool({
+    name: "read_attachment",
+    description: "Read an accepted document attachment by ID. Use nextOffset to continue.",
+    properties: {
+      id: { type: "string" },
+      offset: { type: "integer", minimum: 0, default: 0 },
+      limit: { type: "integer", minimum: 1, default: ATTACHMENT_TEXT_LIMIT },
+    },
+    required: ["id"],
+    mutating: false,
+    describe: (args) => `Read attachment ${args.id}`,
+    async run({ id, offset = 0, limit = ATTACHMENT_TEXT_LIMIT }, { sessionId }) {
+      if (
+        typeof id !== "string" ||
+        typeof offset !== "number" ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        typeof limit !== "number" ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1
+      )
+        return fail("invalid attachment ID, offset or limit");
+      if (!store.isAcceptedInput(sessionId, id)) return fail("attachment not found");
+      if (store.get(sessionId, id)?.mediaType.startsWith("image/")) {
+        return fail("image attachments are provided as image blocks");
+      }
+      try {
+        return ok(
+          JSON.stringify(
+            attachmentWindow(
+              await store.readIndex(sessionId, id),
+              offset,
+              Math.min(limit, ATTACHMENT_TEXT_LIMIT),
+            ),
+          ),
+          "прочитано вложение",
+        );
+      } catch {
+        return fail("could not read the attachment");
+      }
+    },
+  });
+}
+
 /**
  * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`,
  * `.luna/mcp.json`) могут запускать код, поэтому агента собирают только для доверенной папки.
@@ -339,6 +420,20 @@ export async function buildAgent(
     ),
     ...makeExtensionTools(lateLive, { env, offline: config.offline }),
   ];
+  if (opts.materials) {
+    const { store, personalRoot } = opts.materials;
+    tools.push(
+      readAttachmentTool(store),
+      publishFileTool(async (sessionId, metadata, body, signal) => {
+        try {
+          return await store.publishResult(sessionId, metadata, body, signal);
+        } catch (err) {
+          if (err instanceof MaterialStoreError) throw new ToolError(err.code);
+          throw err;
+        }
+      }, personalRoot),
+    );
+  }
   const { gate } = opts;
   /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */
   let baseProvider: Provider | undefined;
@@ -476,6 +571,8 @@ export async function buildAgent(
       maxCost: config.maxCost ?? undefined,
       compactor: new Compactor({ provider: summarize.provider, model: summarize.model }),
       modelOverrides: pricing,
+      providerVision: (selected) =>
+        registry[selected === provider ? config.provider : selected.name]?.vision === true,
       priceCache: loadPricingCache(configDir),
       roles,
       background,

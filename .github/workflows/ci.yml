@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +50,7 @@ jobs:
       - run: bun run desktop:dist -- --dir
       # упакованный luna из ресурсов приложения: ensure → /health → stop, временные HOME/XDG/APPDATA
       - run: bun run desktop:smoke
+      - run: bun scripts/desktop/smoke-materials.ts
       # e2e: собранное окно (app://) + сервер `bun apps/luna/src/cli.ts` + поддельная модель
       # на 127.0.0.1; временные HOME/XDG/APPDATA — настоящие настройки раннера не трогаются
       - run: bun run desktop:e2e

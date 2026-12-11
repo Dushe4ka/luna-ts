@@ -421,3 +421,275 @@ describe("approvals (PY tests/test_server_approvals.py)", () => {
     expect(text).toContain("not now");
   });
 });
+
+async function uploadReady(s: Served, base: string, name: string, content: string | Buffer) {
+  const query = new URLSearchParams({ name, requestId: crypto.randomUUID() });
+  const uploaded = await s.fetch(`${base}/materials?${query}`, { method: "POST", body: content });
+  expect(uploaded.status).toBe(202);
+  const { id } = (await uploaded.json()) as { id: string };
+  for (let i = 0; i < 120; i++) {
+    const status = (await (await s.fetch(`${base}/materials/${id}`)).json()) as { status: string };
+    if (status.status === "ready") return id;
+    expect(status.status).toBe("processing");
+    await Bun.sleep(25);
+  }
+  throw new Error("material did not become ready");
+}
+
+test("принимает сообщение с материалами один раз и восстанавливает исходную подпись", async () => {
+  const providers = new Map<string, FakeProvider>();
+  const { app, s } = start({ providers });
+  const created = await s.fetch("/sessions", { method: "POST", json: { workdir: project } });
+  const { id } = (await created.json()) as { id: string };
+  const base = `/sessions/${id}`;
+  const materialIds = [
+    await uploadReady(s, base, "первый.txt", "один 🐈"),
+    await uploadReady(s, base, "второй.txt", "два"),
+  ];
+  const key = crypto.randomUUID();
+  const request = {
+    workdir: project,
+    content: "Подпись",
+    material_ids: materialIds,
+    client_message_id: key,
+  };
+  const response = await s.fetch(`${base}/messages`, { method: "POST", json: request });
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain("turn_done");
+  const status = await s.fetch(`${base}/submissions/${key}`);
+  expect(await status.json()).toMatchObject({ status: "accepted" });
+  const duplicate = await s.fetch(`${base}/messages`, { method: "POST", json: request });
+  expect(duplicate.status).toBe(409);
+  expect(await duplicate.json()).toMatchObject({
+    error: "submission_exists",
+    submission: { status: "accepted" },
+  });
+  const conflict = await s.fetch(`${base}/messages`, {
+    method: "POST",
+    json: { ...request, material_ids: [...materialIds].reverse() },
+  });
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toEqual({ error: "submission_conflict" });
+  expect(providers.get(id)?.requests).toHaveLength(1);
+  const sent = providers.get(id)?.requests[0]?.messages.at(-1);
+  const stored = app.state.log.records(id).find((record) => record.type === "user");
+  expect(stored?.payload.message).toEqual(userMessage("Подпись"));
+  const compactable = Session.open(app.state.log, id).entries()[0]?.message;
+  expect(compactable).toEqual(sent);
+  expect(JSON.stringify(sent)).toMatch(/один 🐈.*два/s);
+  await s.close();
+  const restarted = start();
+  const history = await restarted.s.fetch(
+    `${base}/messages?workdir=${encodeURIComponent(project)}`,
+  );
+  expect(await history.json()).toMatchObject({
+    messages: [
+      {
+        role: "user",
+        content: "Подпись",
+        materials: materialIds.map((materialId) => ({ id: materialId })),
+      },
+      { role: "assistant" },
+    ],
+  });
+});
+
+test("принятие сообщения только с изображением учитывает vision своего провайдера", async () => {
+  const config = join(env.XDG_CONFIG_HOME as string, "luna");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(
+    join(config, "config.toml"),
+    [
+      "[provider.custom.fake]",
+      'base_url = "http://127.0.0.1:9/v1"',
+      'default_model = "test-model"',
+      "vision = true",
+    ].join("\n"),
+  );
+  const providers = new Map<string, FakeProvider>();
+  const { app, s } = start({ providers });
+  const png = readFileSync(new URL("./fixtures/materials/pixel.png", import.meta.url));
+
+  for (const provider of ["fake", "openai"]) {
+    const created = await s.fetch("/sessions", {
+      method: "POST",
+      json: { workdir: project, provider, model: "test-model" },
+    });
+    expect(created.status).toBe(200);
+    const { id } = (await created.json()) as { id: string };
+    const base = `/sessions/${id}`;
+    const imageId = await uploadReady(s, base, "Кадр.png", png);
+    const key = crypto.randomUUID();
+    const response = await s.fetch(`${base}/background`, {
+      method: "POST",
+      json: { workdir: project, content: "", material_ids: [imageId], client_message_id: key },
+    });
+    if (provider === "openai") {
+      expect(response.status).toBe(422);
+      expect(await response.json()).toEqual({ error: "vision_required" });
+      expect(providers.get(id)?.requests).toHaveLength(0);
+      expect(await (await s.fetch(`${base}/submissions/${key}`)).status).toBe(404);
+      expect(await (await s.fetch(`${base}/materials`)).json()).toMatchObject({
+        draft: [{ id: imageId }],
+      });
+      continue;
+    }
+    expect(response.status).toBe(200);
+    expect((await app.state.manager.wait(id)).status).toBe("done");
+    expect(providers.get(id)?.requests[0]?.messages.at(-1)?.content).toContainEqual({
+      type: "image",
+      media_type: "image/png",
+      data: png.toString("base64"),
+    });
+    expect(app.state.log.info(id)?.title).toBe("Кадр.png");
+    const history = await s.fetch(`${base}/messages?workdir=${encodeURIComponent(project)}`);
+    expect(await history.json()).toMatchObject({
+      messages: [
+        { role: "user", content: "", materials: [{ id: imageId }] },
+        { role: "assistant" },
+        { role: "notice" },
+      ],
+    });
+  }
+});
+
+test("публикует снимок только после подтверждения и сохраняет исходные байты", async () => {
+  const report = join(project, "report.txt");
+  writeFileSync(report, "первая версия");
+  const { s } = start({
+    default: [
+      FakeProvider.call("publish_file", { path: "report.txt" }, "publish"),
+      FakeProvider.text("готово"),
+    ],
+  });
+  const created = await s.fetch("/sessions", { method: "POST", json: { workdir: project } });
+  const { id } = (await created.json()) as { id: string };
+  const { events } = await send(s, id, project, "Приложи отчёт", {
+    decide: { type: "approve" },
+  });
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      event: "approval_needed",
+      value: expect.objectContaining({
+        action_requests: [expect.objectContaining({ name: "publish_file" })],
+      }),
+    }),
+  );
+  writeFileSync(report, "вторая версия");
+  const base = `/sessions/${id}/materials`;
+  const listed = (await (await s.fetch(base)).json()) as { results: Array<{ id: string }> };
+  expect(listed.results).toMatchObject([{ displayName: "report.txt", kind: "result" }]);
+  const download = await s.fetch(`${base}/${listed.results[0]?.id}/content`);
+  expect(await download.text()).toBe("первая версия");
+});
+
+test("read_attachment читает по Unicode code points и закрывает доступ к черновику", async () => {
+  const scripts: Record<string, ReturnType<typeof FakeProvider.call | typeof FakeProvider.text>[]> =
+    {};
+  const providers = new Map<string, FakeProvider>();
+  const { s } = start({ scripts, providers });
+  const created = await s.fetch("/sessions", { method: "POST", json: { workdir: project } });
+  const { id } = (await created.json()) as { id: string };
+  const base = `/sessions/${id}`;
+  const accepted = await uploadReady(s, base, "текст.txt", "A🐈BC");
+  const draft = await uploadReady(s, base, "черновик.txt", "не передавать");
+  scripts[id] = [
+    FakeProvider.call("read_attachment", { id: accepted, offset: 1, limit: 2 }, "read"),
+    FakeProvider.call("read_attachment", { id: draft }, "draft"),
+    FakeProvider.text("готово"),
+  ];
+  await send(s, id, project, "Прочти", {
+    extra: {
+      client_message_id: crypto.randomUUID(),
+      material_ids: [accepted],
+    },
+  });
+  const history = await s.fetch(`${base}/messages?workdir=${encodeURIComponent(project)}`);
+  const { messages } = (await history.json()) as { messages: Record<string, unknown>[] };
+  expect(messages.filter(({ role }) => role === "tool")).toEqual([
+    expect.objectContaining({
+      ok: true,
+      detail: "прочитано вложение",
+    }),
+    expect.objectContaining({ ok: false, detail: "attachment not found" }),
+  ]);
+  const readResult = providers.get(id)?.requests[1]?.messages.find(({ role }) => role === "tool");
+  expect(readResult?.content[0]).toMatchObject({
+    content: [{ type: "text", text: '{"text":"🐈B","nextOffset":3,"locators":["text"]}' }],
+  });
+});
+
+test("сбой до записи сообщения оставляет черновик и позволяет повтор после сверки", async () => {
+  let failPreparation = true;
+  const providers = new Map<string, FakeProvider>();
+  const { s } = start({
+    providers,
+    turnDeps: {
+      beforeTurn: async () => {
+        if (failPreparation) throw new Error("preparation failed");
+      },
+    },
+  });
+  const created = await s.fetch("/sessions", { method: "POST", json: { workdir: project } });
+  const { id } = (await created.json()) as { id: string };
+  const base = `/sessions/${id}`;
+  const materialId = await uploadReady(s, base, "файл.txt", "текст");
+  const key = crypto.randomUUID();
+  const request = {
+    workdir: project,
+    content: "",
+    material_ids: [materialId],
+    client_message_id: key,
+  };
+  const failed = await s.fetch(`${base}/background`, { method: "POST", json: request });
+  expect(failed.status).toBe(500);
+  expect(await (await s.fetch(`${base}/submissions/${key}`)).json()).toMatchObject({
+    status: "interrupted",
+  });
+  expect(await (await s.fetch(`${base}/materials`)).json()).toMatchObject({
+    draft: [{ id: materialId }],
+  });
+  expect(providers.get(id)?.requests).toHaveLength(0);
+  failPreparation = false;
+  const retry = await s.fetch(`${base}/messages`, { method: "POST", json: request });
+  expect(await retry.text()).toContain("turn_done");
+  expect(await (await s.fetch(`${base}/submissions/${key}`)).json()).toMatchObject({
+    status: "accepted",
+  });
+  expect(providers.get(id)?.requests).toHaveLength(1);
+});
+
+test("publish_file соблюдает режим плана и корень даже при полном доступе", async () => {
+  const inside = join(project, "report.txt");
+  const outside = join(tmp, "outside.txt");
+  writeFileSync(inside, "workspace");
+  writeFileSync(outside, "outside workspace");
+  const { app, s } = start({
+    scripts: {
+      planned: [FakeProvider.call("publish_file", { path: inside }), FakeProvider.text("ok")],
+      outside: [FakeProvider.call("publish_file", { path: outside }), FakeProvider.text("ok")],
+    },
+  });
+  const checks = [
+    { id: "planned", plan: true, detail: "plan mode is on" },
+    { id: "outside", plan: false, detail: "file is outside the allowed workspace" },
+  ];
+  for (const { id, plan, detail } of checks) {
+    const runtime = await app.state.runtimes.get(id, project);
+    runtime.state.plan = plan;
+    runtime.state.access = "full";
+    await send(s, id, project, "Опубликуй файл");
+    const base = `/sessions/${id}`;
+    const history = await s.fetch(`${base}/messages?workdir=${encodeURIComponent(project)}`);
+    const { messages } = (await history.json()) as { messages: Record<string, unknown>[] };
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        role: "tool",
+        name: "publish_file",
+        ok: false,
+        detail: expect.stringContaining(detail),
+      }),
+    );
+    expect(await (await s.fetch(`${base}/materials`)).json()).toMatchObject({ results: [] });
+  }
+});

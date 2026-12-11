@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { initMaterialSchema, MaterialStore } from "./materials.ts";
 import { openSqlite } from "./sqlite.ts";
 
 export const EVENT_SCHEMA_VERSION = 1;
@@ -108,17 +109,35 @@ function parseMeta(raw: string | null): Record<string, unknown> {
 /** Append-only журнал сессий в SQLite (WAL, одна транзакция IMMEDIATE на запись). */
 export class EventLog {
   private readonly db: Database;
+  private readonly path: string;
+  private materials: MaterialStore | null = null;
 
   constructor(path: string) {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.path = path === ":memory:" ? path : resolve(path);
+    if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
     // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
-    this.db = openSqlite(path, {
+    this.db = openSqlite(this.path, {
       wal: true,
       schema: (db) => {
         for (const statement of DDL) db.run(statement);
+        initMaterialSchema(db);
       },
       after: migrate,
     });
+  }
+
+  /** Материалы и журнал используют одно соединение для атомарной записи хода. */
+  materialStore(options: { quota?: number } = {}): MaterialStore {
+    this.materials ??= new MaterialStore(
+      this.db,
+      this.path === ":memory:" ? null : `${this.path}.materials`,
+      options.quota,
+    );
+    return this.materials;
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
   }
 
   create(
@@ -244,7 +263,7 @@ export class EventLog {
    */
   delete(id: string): boolean {
     const write = this.db.transaction(() => {
-      if (!this.db.query("SELECT 1 FROM sessions WHERE id = ?").get(id)) return false;
+      if (!this.db.query("SELECT 1 FROM sessions WHERE id = ?").get(id)) return null;
       const doomed = [id];
       for (let i = 0; i < doomed.length; i++) {
         const kids = this.db
@@ -263,7 +282,12 @@ export class EventLog {
       const journal = this.db
         .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subagent_runs'")
         .get();
+      const materialIds: string[] = [];
+      const materialsBySession = this.db.query<{ id: string }, [string]>(
+        "SELECT id FROM materials WHERE sessionId = ?",
+      );
       for (const sid of doomed.reverse()) {
+        for (const material of materialsBySession.all(sid)) materialIds.push(material.id);
         this.db.query("DELETE FROM events WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM sessions WHERE id = ?").run(sid);
         if (journal) {
@@ -272,9 +296,14 @@ export class EventLog {
             .run(sid, sid);
         }
       }
-      return true;
+      return materialIds;
     });
-    return write.immediate();
+    const removed = write.immediate();
+    if (removed === null) return false;
+    if (removed.length > 0 && !this.db.inTransaction) {
+      this.materialStore().removeDeletedFiles(removed);
+    }
+    return true;
   }
 
   /** Удалить сессии, не обновлявшиеся `olderThanDays` дней; возвращает сколько. */
@@ -326,6 +355,7 @@ export class EventLog {
   }
 
   close(): void {
+    if (this.path === ":memory:") this.materials?.closeMemory();
     this.db.close();
   }
 }

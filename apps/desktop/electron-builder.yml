@@ -6,7 +6,8 @@ directories:
 files:
   - out/**
   - package.json
-# бинарник luna кладёт scripts/desktop/prepare-luna.ts (для архитектуры раннера)
+# scripts/desktop/prepare-luna.ts готовит бинарник для архитектуры раннера,
+# PDF worker, таблицы символов, стандартные шрифты и лицензии.
 extraResources:
   - from: resources/luna
     to: luna

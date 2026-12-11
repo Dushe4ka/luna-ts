@@ -2,7 +2,8 @@
 // Поле ввода задачи: Enter — отправить, Shift+Enter — перенос; «/» — команды, «@» — файлы;
 // над полем — бейджи доступа и модели, под ним — «Офлайн», если он включён. Во время хода —
 // «Стоп».
-import type { CommandResultWire, LunaClient } from "@luna/client";
+import { type CommandResultWire, type LunaClient, ServerError } from "@luna/client";
+import type { Material } from "@luna/protocol";
 import { readable } from "@luna/react";
 import {
   type ChangeEvent,
@@ -34,11 +35,13 @@ import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
+import { AttachmentCards } from "./AttachmentCards.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { FullAccessDialog } from "./FullAccessDialog.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { StatusLine } from "./StatusLine.tsx";
+import { type DraftCard, FILE_ACCEPT, useAttachmentDraft } from "./useAttachmentDraft.ts";
 
 /** Пауза перед запросом файлов для «@», мс: не спрашивать на каждую букву. */
 export const FILES_DEBOUNCE_MS = 150;
@@ -96,7 +99,19 @@ interface Note {
   choice: { title: string; options: [string, string][]; resubmit: string } | null;
 }
 
-export function Composer({
+export function Composer(props: ComposerProps) {
+  return <SessionComposer key={props.sessionId} {...props} />;
+}
+
+interface SubmissionDraft {
+  key: string;
+  text: string;
+  ids: string[];
+}
+
+const pendingSubmissions = new Map<string, SubmissionDraft>();
+
+function SessionComposer({
   client,
   session,
   sessionId,
@@ -119,7 +134,16 @@ export function Composer({
   const commands = useCommands(client, workdir);
   const compact = useMediaQuery(NARROW_QUERY);
 
-  const [text, setText] = useState("");
+  const draft = useAttachmentDraft(readOnly ? null : client, sessionId);
+  const [text, setText] = useState(() => pendingSubmissions.get(sessionId)?.text ?? "");
+  const [sendingFiles, setSendingFiles] = useState(false);
+  const [unknown, setUnknown] = useState(() => pendingSubmissions.get(sessionId) ?? null);
+  const [retryKey, setRetryKey] = useState<SubmissionDraft | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const replacement = useRef<DraftCard | null>(null);
+  const submissionBusy = useRef(false);
+  const attachButton = useRef<HTMLButtonElement>(null);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   /** Текст, для которого список закрыли Esc: до следующей правки не открывается. */
@@ -143,6 +167,8 @@ export function Composer({
         ? "Папка проекта не найдена — задача открыта только для чтения."
         : null;
   const disabled = reason !== null;
+  const attachmentsReady = draft.cards.every((card) => card.phase === "ready");
+  const draftLocked = sendingFiles || unknown !== null;
 
   // ---------- подсказки ----------
 
@@ -192,7 +218,7 @@ export function Composer({
       to: caret,
     };
   }
-  if (dismissed === text || disabled) popup = null;
+  if (dismissed === text || disabled || draft.cards.length > 0) popup = null;
   const shownActive = popup === null ? 0 : Math.min(active, popup.options.length - 1);
   const popupKey =
     popup === null ? "" : `${popup.kind}:${popup.options.map((o) => o.value).join("|")}`;
@@ -327,13 +353,92 @@ export function Composer({
 
   // ---------- отправка ----------
 
+  const acceptSubmission = (ids: readonly string[]) => {
+    pendingSubmissions.delete(sessionId);
+    draft.accepted(ids);
+    setUnknown(null);
+    setRetryKey(null);
+    setHint(null);
+    edit("", 0);
+  };
+
+  const checkSubmission = async () => {
+    if (client === null || unknown === null || submissionBusy.current) return;
+    submissionBusy.current = true;
+    setSendingFiles(true);
+    try {
+      const result = await client.getSubmission(sessionId, unknown.key);
+      if (result.status === "accepted") {
+        acceptSubmission(unknown.ids);
+        await session.reloadHistory?.();
+      } else if (result.status === "interrupted") {
+        pendingSubmissions.delete(sessionId);
+        setUnknown(null);
+        setRetryKey(null);
+        setHint("Отправка прервалась. Можно отправить сообщение снова.");
+      } else {
+        setHint("Luna ещё принимает сообщение. Проверьте отправку чуть позже.");
+      }
+    } catch (error) {
+      if (error instanceof ServerError && error.status === 404) {
+        pendingSubmissions.delete(sessionId);
+        setRetryKey(unknown);
+        setUnknown(null);
+        setHint("Приём сообщения не подтверждён. Можно повторить отправку.");
+      } else {
+        setHint("Не удалось проверить отправку. Повторите проверку.");
+      }
+    } finally {
+      submissionBusy.current = false;
+      setSendingFiles(false);
+    }
+  };
+
+  const submitFiles = async (materials: Material[]) => {
+    const ids = materials.map((file) => file.id);
+    const previous = retryKey;
+    const same = previous?.text === text && previous.ids.join() === ids.join();
+    const submission = { key: same ? previous.key : crypto.randomUUID(), text, ids };
+    pendingSubmissions.set(sessionId, submission);
+    submissionBusy.current = true;
+    setSendingFiles(true);
+    setNote(null);
+    rememberTitle(sessionId, text.trim() ? text : (draft.cards[0]?.name ?? ""));
+    try {
+      const result = await send(text, {
+        materialIds: ids,
+        clientMessageId: submission.key,
+        materials,
+      });
+      if (result?.status === "accepted") acceptSubmission(result.materialIds);
+      else if (result?.status === "rejected") {
+        pendingSubmissions.delete(sessionId);
+        setRetryKey(null);
+        setHint(
+          result.error?.status === 422
+            ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
+            : "Не удалось отправить вложения. Черновик сохранён.",
+        );
+      } else {
+        setUnknown(submission);
+        setHint("Нужно проверить, приняла ли Luna сообщение.");
+      }
+    } catch {
+      setUnknown(submission);
+      setHint("Нужно проверить, приняла ли Luna сообщение.");
+    } finally {
+      submissionBusy.current = false;
+      setSendingFiles(false);
+    }
+  };
+
   const submit = () => {
-    if (disabled) return;
+    if (disabled || draftLocked || submissionBusy.current) return;
     const line = text.trim();
-    if (line === "") return;
+    if (line === "" && draft.cards.length === 0) return;
     setModelChoice(null);
     setHint(null);
-    if (line.startsWith("/")) {
+    if (draft.cards.length === 0 && line.startsWith("/")) {
       const name = commandName(line);
       if (commands.some((c) => c.name === name && c.kind === "ui")) {
         setNote({ level: "info", lines: [WINDOW_ONLY], choice: null });
@@ -356,6 +461,19 @@ export function Composer({
     if (!session.live) {
       // хранилище ленты ещё не готово: текст не теряется, отправит следующий Enter
       setHint(NOT_READY);
+      return;
+    }
+    if (draft.loading) {
+      setHint("Загружается черновик вложений. Попробуйте чуть позже.");
+      return;
+    }
+    if (draft.cards.length > 0) {
+      if (!attachmentsReady) {
+        setHint("Дождитесь обработки файлов или удалите вложения с ошибками.");
+        return;
+      }
+      const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
+      void submitFiles(materials);
       return;
     }
     edit("", 0);
@@ -412,7 +530,33 @@ export function Composer({
   const closeModel = useCallback(() => setModelChoice(null), []);
   const optionId = (index: number) => `${listId}-${index}`;
   return (
-    <div className="composer" data-access={state?.access || undefined}>
+    // biome-ignore lint/a11y/noStaticElementInteractions: выбор и удаление доступны с клавиатуры через кнопки
+    <div
+      className="composer"
+      data-access={state?.access || undefined}
+      data-file-drag={draggingFiles || undefined}
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const accepts = !disabled && !draftLocked;
+        event.dataTransfer.dropEffect = accepts ? "copy" : "none";
+        setDraggingFiles(accepts);
+      }}
+      onDragLeave={(event) => {
+        if (
+          !(event.relatedTarget instanceof Node) ||
+          !event.currentTarget.contains(event.relatedTarget)
+        ) {
+          setDraggingFiles(false);
+        }
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDraggingFiles(false);
+        if (!disabled && !draftLocked) draft.add(Array.from(event.dataTransfer.files));
+      }}
+    >
       <div className="composer__meta">
         <AccessBadge
           level={state === null ? null : state.access || null}
@@ -443,6 +587,46 @@ export function Composer({
           </span>
         )}
       </div>
+      <AttachmentCards
+        cards={draft.cards}
+        disabled={disabled || draftLocked}
+        onRemove={(card) => {
+          attachButton.current?.focus();
+          draft.remove(card);
+        }}
+        onRetry={(card) => {
+          if (card.file) draft.retry(card);
+          else {
+            replacement.current = card;
+            filePicker.current?.click();
+          }
+        }}
+      />
+      {draft.notice && (
+        <p className="material__error" role="alert">
+          {draft.notice}
+        </p>
+      )}
+      {draft.failed && (
+        <div className="material__actions">
+          <span className="material__error" role="alert">
+            Не удалось загрузить черновик файлов.
+          </span>
+          <button type="button" className="btn btn--small material__action" onClick={draft.reload}>
+            Обновить
+          </button>
+        </div>
+      )}
+      {unknown && (
+        <button
+          type="button"
+          className="btn btn--small material__action"
+          disabled={disabled || sendingFiles}
+          onClick={() => void checkSubmission()}
+        >
+          Проверить отправку
+        </button>
+      )}
       <div className={full ? "composer__field composer__field--full" : "composer__field"}>
         {popup !== null && (
           <div
@@ -471,6 +655,39 @@ export function Composer({
             ))}
           </div>
         )}
+        <input
+          ref={filePicker}
+          type="file"
+          multiple
+          hidden
+          accept={FILE_ACCEPT}
+          onChange={(event) => {
+            const files = Array.from(event.currentTarget.files ?? []);
+            const card = replacement.current;
+            replacement.current = null;
+            if (!disabled && !draftLocked) {
+              if (card) {
+                draft.retry(card, files[0]);
+                draft.add(files.slice(1));
+              } else draft.add(files);
+            }
+            event.currentTarget.value = "";
+          }}
+        />
+        <button
+          ref={attachButton}
+          type="button"
+          className="composer__btn composer__btn--attach"
+          aria-label="Добавить файлы"
+          title="Добавить файлы"
+          disabled={disabled || draftLocked}
+          onClick={() => {
+            replacement.current = null;
+            filePicker.current?.click();
+          }}
+        >
+          <Icon name="plus" size={18} />
+        </button>
         <textarea
           ref={field}
           className="composer__input"
@@ -487,7 +704,21 @@ export function Composer({
           disabled={disabled}
           onChange={onChange}
           onSelect={onSelect}
+          readOnly={draftLocked}
           onKeyDown={onKeyDown}
+          onPaste={(event) => {
+            const data = event.clipboardData;
+            const files = Array.from(data.files ?? []);
+            if (files.length === 0) {
+              for (const item of data.items ?? []) {
+                const file = item.kind === "file" ? item.getAsFile() : null;
+                if (file) files.push(file);
+              }
+            }
+            if (files.length === 0) return;
+            event.preventDefault();
+            if (!disabled && !draftLocked) draft.add(files);
+          }}
         />
         {working ? (
           <button
@@ -506,7 +737,13 @@ export function Composer({
             className="composer__btn composer__btn--send"
             aria-label="Отправить"
             title="Отправить (Enter)"
-            disabled={disabled || text.trim() === ""}
+            disabled={
+              disabled ||
+              draftLocked ||
+              !attachmentsReady ||
+              (draft.loading && !text.trimStart().startsWith("/")) ||
+              (text.trim() === "" && draft.cards.length === 0)
+            }
             onClick={submit}
           >
             <Icon name="send" />

@@ -1,10 +1,16 @@
 import { expect, test } from "bun:test";
 import {
   isKnownStreamEvent,
+  Material,
+  MaterialList,
+  MaterialSendFields,
+  MaterialUploadQuery,
   ProtocolError,
   parsePermissions,
   parseStreamEvent,
+  Submission,
   TASK_STATUSES,
+  UserHistoryMessage,
 } from "@luna/protocol";
 
 test("StreamEvent: снимок, статус, лишние поля допускаются, чужой статус — ошибка", () => {
@@ -45,4 +51,57 @@ test("Permissions: три списка строк; лишнее поле или 
   expect(() => parsePermissions({ allow: [], ask: [] })).toThrow(ProtocolError);
   expect(() => parsePermissions({ allow: [1], ask: [], deny: [] })).toThrow(ProtocolError);
   expect(() => parsePermissions({ allow: [], ask: [], deny: [], x: [] })).toThrow(ProtocolError);
+});
+
+test("D2: старые строки истории и снимки метаданных", () => {
+  const id = crypto.randomUUID();
+  const material = {
+    id,
+    sessionId: "s1",
+    kind: "input",
+    displayName: "пустой.txt",
+    mediaType: "text/plain",
+    byteSize: 0,
+    createdAt: 1,
+    status: "ready",
+  } as const;
+  expect(UserHistoryMessage.parse({ role: "user", content: "старое" })).toEqual({
+    role: "user",
+    content: "старое",
+  });
+  expect(
+    UserHistoryMessage.parse({ role: "user", content: "", materials: [material] }),
+  ).toMatchObject({ materials: [material] });
+  expect(MaterialList.parse({ draft: [material], inputs: [], results: [] }).draft).toEqual([
+    material,
+  ]);
+  expect(Material.safeParse({ ...material, byteSize: -1 }).success).toBe(false);
+  expect(Material.safeParse({ ...material, errorCode: "internal_error" }).success).toBe(false);
+  expect(Submission.parse({ status: "accepted", turnId: "turn1" }).status).toBe("accepted");
+});
+
+test("D2: проверяет длину имени, UUID операции и упорядоченный список входов", () => {
+  const key = crypto.randomUUID();
+  const ids = Array.from({ length: 11 }, () => crypto.randomUUID());
+  const first = ids[0] as string;
+  expect(MaterialUploadQuery.safeParse({ name: "отчёт.xlsx", requestId: key }).success).toBe(true);
+  expect(MaterialUploadQuery.safeParse({ name: "x".repeat(256), requestId: key }).success).toBe(
+    false,
+  );
+  expect(MaterialUploadQuery.safeParse({ name: "x", requestId: "bad" }).success).toBe(false);
+  expect(MaterialSendFields.parse({})).toEqual({});
+  expect(
+    MaterialSendFields.parse({ material_ids: ids.slice(0, 10), client_message_id: key })
+      .material_ids,
+  ).toEqual(ids.slice(0, 10));
+  for (const body of [
+    { material_ids: ids, client_message_id: key },
+    { material_ids: [first, first], client_message_id: key },
+    { material_ids: [first, first.toUpperCase()], client_message_id: key },
+    { material_ids: [first] },
+    { material_ids: ["bad"], client_message_id: key },
+    { client_message_id: "bad" },
+  ]) {
+    expect(MaterialSendFields.safeParse(body).success).toBe(false);
+  }
 });

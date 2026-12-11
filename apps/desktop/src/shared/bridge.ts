@@ -37,6 +37,15 @@ export interface LunaBridge {
    */
   replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
+  /**
+   * Методы экспорта присутствуют в Electron. Моки моста могут их опустить.
+   * Подготовить снимок до dragstart. Handle действует час и привязан к окну и серверу.
+   */
+  prepareResultExport?(sessionId: string, id: string): Promise<string>;
+  /** Сохранить снимок результата в путь, выбранный в системном диалоге. */
+  saveResultAs?(sessionId: string, id: string): Promise<"saved" | "cancelled">;
+  /** Вызывать непосредственно в обработчике dragstart. */
+  startResultDrag?(handle: string): void;
   /** «Показать в папке». */
   openPath(path: string): Promise<void>;
   /** Открыть ссылку в системном браузере; в офлайне — скопировать в буфер обмена. */
@@ -74,6 +83,9 @@ export const IPC = {
   retryServer: "luna:retry-server",
   replaceServer: "luna:replace-server",
   pickFolder: "luna:pick-folder",
+  prepareResultExport: "luna:prepare-result-export",
+  saveResultAs: "luna:save-result-as",
+  startResultDrag: "luna:start-result-drag",
   openPath: "luna:open-path",
   openExternal: "luna:open-external",
   listFiles: "luna:list-files",

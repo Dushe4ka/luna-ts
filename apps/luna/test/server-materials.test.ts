@@ -1,0 +1,200 @@
+import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { DOCUMENT_LIMIT, IMAGE_LIMIT, toAbsPath } from "@luna/core";
+import { Material, MaterialList } from "@luna/protocol";
+import { type CreateAppOptions, createApp, shutdown } from "../src/server/app.ts";
+import { makeEnv, serve } from "./support/server.ts";
+
+function setup(materialExtractor?: CreateAppOptions["materialExtractor"]) {
+  const { tmp, env } = makeEnv();
+  const app = createApp({
+    token: "t",
+    ...(materialExtractor ? { materialExtractor } : {}),
+    env,
+    trustCheck: (path) => path === toAbsPath(tmp),
+    build: async () => {
+      throw new Error("materials must not build a provider");
+    },
+  });
+  const id = app.state.log.create(toAbsPath(tmp));
+  return { tmp, app, id, path: `/sessions/${id}/materials` };
+}
+
+const auth = { authorization: "Bearer t" };
+const query = (key = crypto.randomUUID(), name = "пример.txt") =>
+  new URLSearchParams({ requestId: key, name }).toString();
+
+test("uploads once, extracts, downloads original bytes, and isolates sessions", async () => {
+  const { app, tmp, path } = setup();
+  const http = serve(app);
+  try {
+    const params = query();
+    const upload = () => http.fetch(`${path}?${params}`, { method: "POST", body: "привет\n" });
+    expect(
+      (await app.request(`${path}?${params}`, { method: "POST", body: "привет" })).status,
+    ).toBe(401);
+    const response = await upload();
+    expect(response.status).toBe(202);
+    const item = Material.parse(await response.json());
+    expect(item.status).toBe("processing");
+    expect(Material.parse(await (await upload()).json()).id).toBe(item.id);
+    expect(
+      (await http.fetch(`${path}?${params}`, { method: "POST", body: "другие байты" })).status,
+    ).toBe(409);
+    const url = `${path}/${item.id}`;
+    let status = item.status;
+    for (let i = 0; i < 200 && status === "processing"; i++) {
+      await Bun.sleep(15);
+      status = Material.parse(await (await http.fetch(url)).json()).status;
+    }
+    expect(status).toBe("ready");
+    const download = await http.fetch(`${url}/content`);
+    expect(download.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(download.headers.get("content-disposition")).toContain("filename*=UTF-8''");
+    expect(await download.text()).toBe("привет\n");
+    const other = app.state.log.create(toAbsPath(tmp), { meta: { kind: "personal" } });
+    expect((await http.fetch(`/sessions/${other}/materials/${item.id}/content`)).status).toBe(404);
+    const untrusted = app.state.log.create(toAbsPath(`${tmp}/elsewhere`));
+    expect((await http.fetch(`/sessions/${untrusted}/materials`)).status).toBe(403);
+    expect((await http.fetch(url, { method: "DELETE" })).status).toBe(204);
+    expect(MaterialList.parse(await (await http.fetch(path)).json()).draft).toEqual([]);
+  } finally {
+    await http.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("rejects a short, empty or unsupported upload without keeping a draft", async () => {
+  const { app, tmp, path } = setup();
+  try {
+    const request = (body: string, headers: Record<string, string> = auth, params = query()) =>
+      app.request(`${path}?${params}`, { method: "POST", body, headers });
+    expect((await request("partial", { ...auth, "content-length": "50" })).status).toBe(400);
+    expect((await request("")).status).toBe(400);
+    expect((await request("hello", auth, query(crypto.randomUUID(), "a.exe"))).status).toBe(415);
+    expect(
+      MaterialList.parse(await (await app.request(path, { headers: auth })).json()).draft,
+    ).toEqual([]);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("deleting a processing draft aborts its extraction", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  const { app, tmp, path } = setup(async (_path, _mediaType, signal) => {
+    started.resolve(signal);
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+    return [];
+  });
+  try {
+    const response = await app.request(`${path}?${query()}`, {
+      headers: auth,
+      method: "POST",
+      body: "text",
+    });
+    const item = Material.parse(await response.json());
+    expect(item.status).toBe("processing");
+    const signal = await started.promise;
+    const url = `${path}/${item.id}`;
+    expect((await app.request(url, { method: "DELETE", headers: auth })).status).toBe(204);
+    expect(signal.aborted).toBe(true);
+    expect((await app.request(url, { headers: auth })).status).toBe(404);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function streamBytes(sizes: number[]): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    pull(controller) {
+      const size = sizes.shift();
+      if (size === undefined) controller.close();
+      else controller.enqueue(new Uint8Array(size));
+    },
+  });
+}
+
+test("applies streaming upload limits at the actual HTTP boundary", async () => {
+  const { app, tmp, path } = setup(async () => []);
+  const http = serve(app);
+  try {
+    const doc = await http.fetch(`${path}?${query()}`, {
+      method: "POST",
+      body: streamBytes(Array.from({ length: 25 }, () => DOCUMENT_LIMIT / 25)),
+    });
+    expect(doc.status).toBe(202);
+    expect(Material.parse(await doc.json()).byteSize).toBe(DOCUMENT_LIMIT);
+    const image = await http.fetch(`${path}?${query(crypto.randomUUID(), "a.png")}`, {
+      method: "POST",
+      body: streamBytes([IMAGE_LIMIT, 1]),
+    });
+    expect(image.status).toBe(413);
+    await image.text();
+    const credentials = await http.fetch("/credentials", {
+      method: "POST",
+      body: streamBytes([8 * 1024, 1]),
+      headers: { "content-type": "application/json" },
+    });
+    expect(credentials.status).toBe(413);
+    await credentials.text();
+  } finally {
+    await http.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cleans up after a body stream disconnect", async () => {
+  const { app, tmp, path } = setup(async () => []);
+  try {
+    const params = query();
+    const response = await app.request(`${path}?${params}`, {
+      method: "POST",
+      headers: auth,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+        },
+        pull(controller) {
+          controller.error(new Error("connection closed"));
+        },
+      }),
+    });
+    expect(response.status).toBe(400);
+    const retry = await app.request(`${path}?${params}`, {
+      method: "POST",
+      headers: auth,
+      body: "retry",
+    });
+    expect(retry.status).toBe(202);
+    const list = MaterialList.parse(await (await app.request(path, { headers: auth })).json());
+    expect(list.draft).toHaveLength(1);
+    expect(list.draft[0]?.byteSize).toBe(5);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("reads submission status only within its own trusted session", async () => {
+  const { app, tmp, id } = setup();
+  try {
+    const key = crypto.randomUUID();
+    const url = `/sessions/${id}/submissions/${key}`;
+    const get = (path = url) => app.request(path, { headers: auth });
+    expect((await get()).status).toBe(404);
+    app.state.materials.reserveSubmission(id, key, "fingerprint", [], "turn");
+    expect(await (await get()).json()).toEqual({ status: "reserved", turnId: "turn" });
+    app.state.materials.acceptSubmission(id, key, "turn");
+    expect(await (await get()).json()).toEqual({ status: "accepted", turnId: "turn" });
+    const neighbor = app.state.log.create(toAbsPath(tmp));
+    expect((await get(`/sessions/${neighbor}/submissions/${key}`)).status).toBe(404);
+  } finally {
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

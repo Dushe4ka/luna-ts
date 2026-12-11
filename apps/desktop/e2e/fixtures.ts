@@ -79,6 +79,7 @@ export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
         "[provider.custom.fake]",
         `base_url = "${fake.baseUrl}"`,
         `default_model = "${FAKE_MODEL}"`,
+        "vision = true",
         "",
       ].join("\n"),
     );

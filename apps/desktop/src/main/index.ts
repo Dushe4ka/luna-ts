@@ -28,8 +28,10 @@ import {
   fileExists,
   listFiles,
   openExternal,
+  ResultExports,
   registerIpc,
   registerOpenTask,
+  registerResultDrag,
   serverOffline,
 } from "./ipc.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
@@ -495,6 +497,8 @@ function serveRenderer(): void {
 
 /** Доверенный отправитель IPC: только главный кадр своего окна (app:// или dev-сервер). */
 const trustedEvent = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
+  mainWindow !== null &&
+  event.sender === mainWindow.webContents &&
   isTrustedSender(
     event.senderFrame && {
       url: event.senderFrame.url,
@@ -514,6 +518,12 @@ async function onReady(): Promise<void> {
   supervisor = makeSupervisor();
   setAppMenu();
   const sup = supervisor;
+  const resultExports = new ResultExports({
+    connection: () => sup.current(),
+    cacheRoot: join(app.getPath("userData"), "result-exports"),
+  });
+  void resultExports.cleanOld().catch(() => logMain("Не удалось очистить кэш результатов"));
+  const dragIcon = nativeImage.createFromBitmap(trayBitmap(32), { width: 32, height: 32 });
   serveRenderer();
   // Один обработчик заголовков на сессию: dev-страница — CSP из cspFor (прежний, в любом
   // регистре, убирается); ответы своего сервера окну — CORS. Остальное не трогаем.
@@ -550,6 +560,29 @@ async function onReady(): Promise<void> {
           : dialog.showOpenDialog(options));
         return result.canceled ? null : (result.filePaths[0] ?? null);
       },
+      prepareResultExport: async (event: IpcMainInvokeEvent, sessionId, id) => {
+        const frame = event.senderFrame;
+        if (!frame) throw new Error("Окно Luna закрыто");
+        try {
+          return await resultExports.prepare(frame, sessionId, id);
+        } catch {
+          throw new Error("Не удалось подготовить результат для перетаскивания");
+        }
+      },
+      saveResultAs: async (event: IpcMainInvokeEvent, sessionId, id) => {
+        const frame = event.senderFrame;
+        try {
+          return await resultExports.save(sessionId, id, async (defaultPath) => {
+            if (!frame || event.senderFrame !== frame || !trustedEvent(event) || !mainWindow) {
+              return null;
+            }
+            const result = await dialog.showSaveDialog(mainWindow, { defaultPath });
+            return result.canceled ? null : (result.filePath ?? null);
+          });
+        } catch {
+          throw new Error("Не удалось сохранить результат");
+        }
+      },
       openPath: async (path) => {
         shell.showItemInFolder(path);
       },
@@ -560,6 +593,21 @@ async function onReady(): Promise<void> {
     trustedEvent,
   );
   registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
+  registerResultDrag(
+    ipcMain,
+    (event: IpcMainEvent, handle) => {
+      const frame = event.senderFrame;
+      if (!frame || !mainWindow?.isFocused()) return;
+      const file = resultExports.dragPath(frame, handle);
+      if (file === undefined) return;
+      try {
+        event.sender.startDrag({ file, icon: dragIcon });
+      } catch {
+        logMain("Не удалось начать системное перетаскивание результата");
+      }
+    },
+    trustedEvent,
+  );
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();

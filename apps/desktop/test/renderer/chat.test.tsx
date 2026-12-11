@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { LunaClient, WireDecision } from "@luna/client";
+import type { LunaClient, Submission, WireDecision } from "@luna/client";
 import type { TurnEvent } from "@luna/protocol";
 import type { Item, Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
@@ -80,6 +80,7 @@ function channel() {
 
 interface FakeOptions {
   history?: Record<string, unknown>[];
+  submission?: Submission;
   /** Сколько первых `decide` падает. */
   failDecides?: number;
 }
@@ -117,6 +118,7 @@ function fakeClient(opts: FakeOptions = {}) {
       if (o.signal) calls.signals.set(id, o.signal);
       return turnOf(id).iterate(o.signal);
     },
+    getSubmission: async () => opts.submission,
     attach: (_id: string, o: { signal?: AbortSignal }) => watch.iterate(o.signal),
     decide: async (id: string, callId: string, decision: WireDecision) => {
       calls.decide.push([id, callId, decision]);
@@ -933,4 +935,29 @@ describe("прокрутка", () => {
     m.turn.close();
     await settle();
   });
+});
+
+test("D2: useSession передаёт подтверждение приёма", async () => {
+  const { session, turn, calls } = await mount({ submission: { status: "accepted", turnId: "t" } });
+  const clientMessageId = crypto.randomUUID();
+  const materialIds = [crypto.randomUUID()];
+  await act(async () => {
+    const pending = session().send("", { clientMessageId, materialIds });
+    turn.push({ event: "turn_started", turn_id: "t" });
+    turn.close();
+    expect(await pending).toEqual({ status: "accepted", materialIds, turnId: "t" });
+  });
+  expect(calls.send).toEqual([""]);
+});
+
+test("D2: действие закрытой задачи отклоняется после переключения", async () => {
+  const { session, update, calls } = await mount();
+  const staleSend = session().send;
+  await update({ sessionId: "s-neighbor" });
+  await act(async () => {
+    expect(await staleSend("подпись", { clientMessageId: crypto.randomUUID() })).toEqual({
+      status: "rejected",
+    });
+  });
+  expect(calls.send).toEqual([]);
 });
