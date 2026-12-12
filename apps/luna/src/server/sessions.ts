@@ -254,7 +254,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         tree = await git.createTaskTree(workdir, state.env);
         const denied = trustError(state.trustCheck, tree.projectRoot);
         if (denied) return denied;
-        if (tree.projectRoot !== workdir || realpathSync(tree.workdir) !== tree.workdir) {
+        if (tree.projectRoot !== workdir || realpathSync.native(tree.workdir) !== tree.workdir) {
           return c.json({ error: "worktree_failed" }, 500);
         }
         workdir = tree.workdir as AbsPath;

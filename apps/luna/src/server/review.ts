@@ -31,7 +31,7 @@ export function withTaskTrust(check: TrustCheck | null, log: EventLog): TrustChe
         const key = resolve(path) as AbsPath;
         const tree = treeForPath(log, key);
         if (!tree) return check(path);
-        return realpathSync(key) === key && check(tree.projectRoot);
+        return realpathSync.native(key) === key && check(tree.projectRoot);
       } catch {
         return false;
       }

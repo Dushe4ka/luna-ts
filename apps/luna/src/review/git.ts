@@ -1,13 +1,14 @@
 /** D4. Снимок рабочего дерева и публикация только по отдельному действию review. */
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import {
+  realpath as asyncRealpath,
   constants,
   copyFile,
   mkdir,
   mkdtemp,
   open,
   readFile,
-  realpath,
   rename,
   rm,
   stat,
@@ -88,6 +89,11 @@ function runner(cwd: string, env: Env, extra: Env = {}) {
   return { run, git, gh };
 }
 type Repo = ReturnType<typeof runner>;
+
+// В Windows путь 8.3 и полное имя должны давать один ключ, как в toAbsPath.
+async function realpath(path: string): Promise<string> {
+  return process.platform === "win32" ? realpathSync.native(path) : asyncRealpath(path);
+}
 
 async function repository(root: string, env: Env) {
   const cwd = await realpath(root).catch(() => {

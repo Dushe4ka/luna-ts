@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AbsPath, runArgv } from "@luna/core";
+import { type AbsPath, runArgv, toAbsPath } from "@luna/core";
 import { createTaskTree, performReview, readReview } from "../src/review/git.ts";
 
 let dir: string, root: string, env: Record<string, string>;
@@ -95,7 +95,9 @@ test("worktree starts at HEAD, rejects subdirectories and unsafe PRs", async () 
   await expect(createTaskTree(join(root, "sub"), env)).rejects.toThrow("not_git");
   await write("a", "dirty");
   const tree = await createTaskTree(root, env);
-  expect(tree.workdir.startsWith(join(dir, "luna", "worktrees"))).toBe(true);
+  expect(tree.projectRoot).toBe(toAbsPath(root));
+  expect(tree.workdir).toBe(toAbsPath(tree.workdir));
+  expect(tree.workdir.startsWith(join(toAbsPath(dir), "luna", "worktrees"))).toBe(true);
   root = tree.workdir;
   expect(await readFile(join(root, "a"), "utf8")).toBe("base\n");
   await write("x", "file");

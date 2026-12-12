@@ -33,8 +33,8 @@ const remove = () => req(`/projects?workdir=${encodeURIComponent(root)}`, undefi
 
 beforeEach(async () => {
   ({ tmp, env } = makeEnv("review-"));
-  root = join(realpathSync(tmp), "project");
-  wd = join(realpathSync(tmp), "task");
+  root = join(realpathSync.native(tmp), "project");
+  wd = join(realpathSync.native(tmp), "task");
   mkdirSync(root);
   mkdirSync(wd);
   app = makeApp(env, { trustCheck: makeTrustCheck(env) });
