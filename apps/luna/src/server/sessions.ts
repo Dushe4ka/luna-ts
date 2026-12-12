@@ -2,7 +2,7 @@
  * Маршруты сессий поверх журнала событий ядра: список, создание, удаление (порт
  * `PY/luna/server/sessions.py`).
  */
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   type AbsPath,
@@ -14,10 +14,13 @@ import {
   toAbsPath,
 } from "@luna/core";
 import type { Hono } from "hono";
+import type { TaskTree } from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
+import { gitError, taskTree, treeForPath } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
+import { sessionTitle } from "./status.ts";
 import { trustError } from "./trust.ts";
 
 const MONTHS = [
@@ -135,7 +138,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
    * Сессии папки, новые первыми, со статусом задачи. Дочерние запуски субагентов и фоновых
    * задач и сессии, в которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии
-   * в CLI). `all=1` — сессии всех доверенных папок, каждая строка ещё и с `workdir`.
+   * в CLI). `all=1` — задачи всех доверенных папок с `workdir`, включая новые worktree.
    */
   app.get("/sessions", (c) => {
     const all = c.req.query("all") === "1";
@@ -154,13 +157,15 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     const personal = personalKey(state.env);
     const materialsBy = state.runtimes.store.allMaterials();
     const sessions = infos.map((info) => {
+      const tree = taskTree(info);
       const running = state.runtimes.running(info.id);
       const fields = saved.get(info.id) ?? null;
       const status = state.status.statusOf(info.id, fields);
       return {
         id: info.id,
         ...(all ? { workdir: info.workdir } : {}),
-        title: info.title || "(new session)",
+        ...(tree ? { projectRoot: tree.projectRoot } : {}),
+        title: sessionTitle(info),
         created: info.created,
         updated: info.updated,
         group: sessionGroup(info.updated, now),
@@ -190,6 +195,13 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
     const personal = body.personal === true;
+    const isolated = body.isolated === true;
+    if (
+      (body.isolated !== undefined && typeof body.isolated !== "boolean") ||
+      (isolated && (personal || typeof body.workdir !== "string" || !body.workdir))
+    ) {
+      return c.json({ error: "bad_request" }, 400);
+    }
     if (body.personal !== undefined && typeof body.personal !== "boolean") {
       return c.json({ error: "bad_request" }, 400);
     }
@@ -234,12 +246,32 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       const raw = typeof body.workdir === "string" && body.workdir ? body.workdir : ".";
       workdir = toAbsPath(resolve(raw));
     }
-    const id = state.log.create(workdir);
+    let tree: TaskTree | undefined = personal ? undefined : treeForPath(state.log, workdir);
+    if (isolated) {
+      if (tree) return gitError(new Error("unsafe_branch"));
+      try {
+        const git = state.reviewGit;
+        tree = await git.createTaskTree(workdir, state.env);
+        const denied = trustError(state.trustCheck, tree.projectRoot);
+        if (denied) return denied;
+        if (tree.projectRoot !== workdir || realpathSync.native(tree.workdir) !== tree.workdir) {
+          return c.json({ error: "worktree_failed" }, 500);
+        }
+        workdir = tree.workdir as AbsPath;
+      } catch (err) {
+        return gitError(err, "worktree_failed");
+      }
+    }
+    const id = state.log.create(workdir, tree ? { meta: { taskTree: tree } } : {});
     state.runtimes.configure(id, workdir, {
       provider,
       model,
       access: access ?? (yolo ? "auto" : null),
     });
+    if (tree) {
+      state.status.refresh(id, true);
+      return c.json({ id, workdir, projectRoot: tree.projectRoot });
+    }
     return c.json(personal ? { id, workdir } : { id });
   });
 
@@ -261,7 +293,10 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     const materials = state.runtimes.store.materials(sessionId);
     const registry = state.runtimes;
     const ids = [sessionId, ...descendants(state.log, sessionId)];
-    if (ids.some((sid) => busy(registry, sid))) {
+    if (
+      (session && state.reviewing.has(session.workdir)) ||
+      ids.some((sid) => busy(registry, sid))
+    ) {
       return c.json({ error: "session_busy" }, 409);
     }
     for (const sid of ids) registry.deleting.add(sid);

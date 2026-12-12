@@ -17,7 +17,7 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 - `packages/core` — ядро: `platform/` (пути, процессы), `store/` (журнал), `tools/`, `loop.ts`
   - `policy/` — правила доступа (`rules.ts`: `Rules.load`, `appendRule`), вердикты `policy.ts` (`Policy`, yolo, план, якоря), разбор команд (`shellsplit.ts`, `shlex.ts`, `fnmatch.ts`) — перенос 1:1 с Python, сверка с фикстурами
   - `undo.ts` — `UndoJournal`: снимки на каждый ход (теневой git-репозиторий Luna или журнал файлов) в `userStateDir()/undo/<хеш проекта>/`, вне рабочего дерева
-  - `platform/git.ts` — `runGit`: единственный запуск git самой Luna (только свой `GIT_DIR`, без конфига, хуков, подмодулей и секретов пользователя)
+  - `platform/git.ts` — `runGit`: запуск внутреннего git ядра (только свой `GIT_DIR`, без конфига, хуков, подмодулей и секретов пользователя)
   - `platform/env.ts` — `SECRET_ENV_PATTERNS`, `scrubEnv`; `sandbox.ts` — `LocalSandbox` / `DockerSandbox` для `execute`
   - `store/projects.ts` — `ProjectIndex`: доверие к папкам в `luna.db` (ключ — realpath, ошибка базы — не доверена)
   - `platform/filelock.ts` — межпроцессный lock-файл (sync и async): атомарное создание, время создания внутри файла, захват устаревшего lock под маркером `.break`
@@ -53,7 +53,8 @@ Luna — CLI-агент для кода на TypeScript (Bun). Перенос Py
 - Дочерние процессы только через `packages/core/src/platform/process.ts`.
 - Тесты не ходят в сеть: `FakeProvider` и подменённый `fetch`. stdio-сервер MCP для тестов — `packages/core/test/fixtures/mcp-echo-server.ts` (сервер `echo`: `echo_echo`, `echo_readonly_echo`, …); сквозной сценарий — `apps/luna/test/mcp-e2e.test.ts`.
 - Каждый `switch` по событиям заканчивается `assertNever`.
-- git над `.git` пользователя не запускается — worktree субагентов живут в репозитории Luna (`<state>/subagents/<хеш>/repo.git`), изменения возвращаются patch-файлом `.luna/worktrees/<session>.patch`; git — только через `platform/git.ts` `runGit`.
+- В D4 явные операции Desktop с пользовательским Git реализованы в `apps/luna/src/review/git.ts` через `runArgv`, `gitEnv` и `gitHardening`. Изолированная задача использует настоящий Git worktree. Коммит и отправка ветки требуют отдельных подтверждений.
+- Для автономных операций ядра git над `.git` пользователя не запускается — worktree субагентов живут в репозитории Luna (`<state>/subagents/<хеш>/repo.git`), изменения возвращаются patch-файлом `.luna/worktrees/<session>.patch`; git — только через `platform/git.ts` `runGit`.
 - Сквозной сценарий субагентов через сервер — `apps/luna/test/subagents-e2e.test.ts` (провайдер раздаёт сценарии по тексту задачи, как `Routing` в `packages/core/test/support/subagents.ts`).
 - Пути агента — только через `Workspace` (типы `AbsPath`/`RelPath`); `\` в них — разделитель на любой ОС.
 - `packages/protocol/test/fixtures/python-wire.json` генерируется Python-экспортёром и исключён из biome.

@@ -5,9 +5,10 @@ import { type Scheduler, useAgentActivity } from "@luna/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { Agents } from "../components/Agents.tsx";
+import { CommandPalette } from "../components/CommandPalette.tsx";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { Icon } from "../components/Icon.tsx";
-import { InfoPanel } from "../components/InfoPanel.tsx";
+import { InfoPanel, type InfoTab } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import type { StartTarget } from "../state/firstRun.ts";
@@ -74,6 +75,14 @@ export function Workshop({
   // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoCollapsed, setInfoCollapsed] = useState(false);
+  const [section, setSection] = useState<{ id: string | null; tab: InfoTab } | null>(null);
+  const tab = section?.id === openedId ? section.tab : "О задаче";
+  const chooseTab = (tab: InfoTab) => setSection({ id: openedId, tab });
+  const showTab = (tab: InfoTab) => {
+    chooseTab(tab);
+    if (compact) setInfoOpen(true);
+    else setInfoCollapsed(false);
+  };
   const infoId = useId();
   const infoToggle = useRef<HTMLButtonElement>(null);
   const restoreInfoFocus = useRef(false);
@@ -117,6 +126,16 @@ export function Workshop({
     if (folder !== null) await addProject(folder);
   }, [bridge, addProject]);
 
+  const [isolationRoot, setIsolationRoot] = useState<string | null>(null);
+  useEffect(() => {
+    if (isolationRoot !== projects.selected) setIsolationRoot(null);
+  }, [isolationRoot, projects.selected]);
+  const onNewIsolated = () => {
+    const project = projects.selectedItem;
+    if (project?.kind === "project" && project.exists && !projects.creating) {
+      setIsolationRoot(project.key);
+    }
+  };
   const onNew = () => {
     if (projects.busy) setConfirming(true);
     else void newTask();
@@ -157,34 +176,31 @@ export function Workshop({
     setInfoOpen(false);
     bridge.setOpenTask(openedId);
   }, [bridge, openedId]);
-  const railRef = useRef(projects.rail);
+  const [reveal, setReveal] = useState<OpenTask | null>(null);
+  const { openTask, tasks, sessions, rail, selected } = projects;
+  useEffect(() => bridge.onOpenTask(setReveal), [bridge]);
   useEffect(() => {
-    railRef.current = projects.rail;
-  }, [projects.rail]);
-  const [reveal, setReveal] = useState<string | null>(null);
-  const { openTask, tasks } = projects;
-  useEffect(
-    () =>
-      bridge.onOpenTask((task) => {
-        const owner = railRef.current.find((entry) => entry.workdir === task.workdir);
-        if (owner?.kind === "personal") openPersonal(task);
-        else if (owner !== undefined) {
-          select(owner.key);
-          setReveal(task.id);
-        }
-      }),
-    [bridge, select, openPersonal],
-  );
-  useEffect(() => {
-    if (reveal === null || !tasks.some((task) => task.id === reveal)) return;
-    openTask(reveal);
+    if (!reveal) return;
+    // Уведомление может прийти раньше снимка с исходной папкой worktree.
+    const root =
+      Object.keys(sessions).find((key) => sessions[key]?.some((row) => row.id === reveal.id)) ??
+      reveal.projectRoot ??
+      reveal.workdir;
+    const owner = rail.find((entry) => entry.workdir === root);
+    if (!owner) return;
+    if (owner.kind === "personal") openPersonal(reveal);
+    else if (selected !== owner.key) {
+      select(owner.key);
+      return;
+    } else if (tasks.some((row) => row.id === reveal.id)) openTask(reveal.id);
+    else return;
     setReveal(null);
-  }, [reveal, tasks, openTask]);
+  }, [reveal, sessions, rail, selected, tasks, openTask, select, openPersonal]);
 
   const item = projects.selectedItem;
   const openedRow =
     opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
-  const readOnly = opened !== null && projects.isReadOnly(opened.workdir);
+  const readOnly = opened !== null && projects.isReadOnly(opened.projectRoot ?? opened.workdir);
   // поток статусов не работает (а связь с сервером есть) — список может быть устаревшим
   const notice =
     client !== null && !projects.connected && projects.error !== null
@@ -240,11 +256,38 @@ export function Workshop({
   }
 
   const settingsOpen = renderSettings !== null;
+  const commands: { label: string; run: () => void }[] = [
+    { label: "Открыть папку", run: () => void pick() },
+  ];
+  if (item?.exists && client && !projects.creating)
+    commands.push({ label: "Новая задача", run: onNew });
+  if (item?.kind === "project" && item.exists && client && !projects.creating)
+    commands.push({ label: "Изолированная задача", run: onNewIsolated });
+  if (opened) {
+    if (item?.kind === "project")
+      commands.push({ label: "Изменения", run: () => showTab("Изменения") });
+    commands.push(
+      { label: "Агенты", run: () => showTab("Агенты") },
+      { label: "О задаче", run: () => showTab("О задаче") },
+    );
+  }
+  if (onOpenSettings) commands.push({ label: "Настройки", run: onOpenSettings });
+  for (const task of projects.tasks)
+    commands.push({
+      label: `Открыть задачу · ${displayTitle(task)}`,
+      run: () => projects.openTask(task.id),
+    });
+
   return (
     <Agents.Provider value={activity}>
+      <CommandPalette
+        commands={commands}
+        disabled={settingsOpen || confirming || isolationRoot !== null}
+      />
       <div
         className="workshop"
         data-compact={compact}
+        data-review={showInfo && tab === "Изменения"}
         data-info={!compact && showInfo ? "open" : "closed"}
         data-platform={bridge.platform}
         inert={settingsOpen}
@@ -296,6 +339,7 @@ export function Workshop({
             selectedTask={projects.selectedTask}
             onOpen={projects.openTask}
             onNew={onNew}
+            onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
             creating={projects.creating}
             missing={!item.exists}
             error={projects.actionError}
@@ -340,6 +384,9 @@ export function Workshop({
         )}
         {showInfo && (
           <InfoPanel
+            tab={tab}
+            onTab={chooseTab}
+            personal={item?.kind === "personal"}
             id={infoId}
             bridge={bridge}
             client={client}
@@ -349,6 +396,18 @@ export function Workshop({
             drawer={compact}
             onClose={closeInfo}
             onReveal={(path) => void bridge.openPath(path)}
+          />
+        )}
+        {isolationRoot !== null && isolationRoot === item?.key && (
+          <ConfirmDialog
+            title="Создать изолированную задачу?"
+            message="Luna создаст отдельную ветку и рабочую копию от текущего коммита (HEAD). Несохранённые изменения и правки без коммита в неё не попадут."
+            confirmLabel="Создать"
+            onCancel={() => setIsolationRoot(null)}
+            onConfirm={() => {
+              setIsolationRoot(null);
+              void projects.newIsolatedTask();
+            }}
           />
         )}
         {confirming && (

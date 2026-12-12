@@ -610,3 +610,38 @@ test("agentActivity, stopAgent: адресная отмена и валидац�
     client(serve(() => Response.json({ runs: [{}] }))).agentActivity("a"),
   ).rejects.toThrow();
 });
+
+test("изолированная сессия и ревью используют текущий снимок, без передачи рабочего пути в review", async () => {
+  const calls: Call[] = [];
+  const session = { id: "a/b", workdir: "/isolated", projectRoot: "/project" };
+  const snapshot = {
+    branch: "topic",
+    isolated: true,
+    files: [],
+    revision: "hash",
+    canPr: false,
+    commits: 0,
+    truncated: false,
+  };
+  const api = client(
+    serve(
+      (req) => Response.json(new URL(req.url).pathname === "/sessions" ? session : snapshot),
+      calls,
+    ),
+  );
+  expect(await api.createIsolatedSession("/project")).toEqual(session);
+  expect(await api.review(session.id)).toEqual(snapshot);
+  const input = {
+    action: "commit",
+    paths: ["one.ts"],
+    message: "First",
+    revision: "hash",
+  } as const;
+  await api.reviewAction(session.id, { ...input, paths: [...input.paths] });
+  await expect(api.reviewAction(session.id, { ...input, paths: [] })).rejects.toThrow();
+  expect(calls.map((c) => [c.method, c.path, c.body])).toEqual([
+    ["POST", "/sessions", { isolated: true, workdir: "/project" }],
+    ["GET", "/sessions/a%2Fb/review", null],
+    ["POST", "/sessions/a%2Fb/review", input],
+  ]);
+});

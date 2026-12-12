@@ -1,5 +1,6 @@
 // e2e: настоящее окно Electron (собранное, app:// с CSP) + настоящий сервер Luna + поддельная
 // модель. Один запуск приложения на все сценарии: они идут по порядку и продолжают друг друга.
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ElectronApplication, expect, type Locator, type Page, test } from "@playwright/test";
@@ -450,6 +451,79 @@ test("D3.2. Карточка, остановка исследователя и �
   } finally {
     gate.open();
   }
+});
+
+test("D4. Изоляция от незакоммиченного файла, комментарий и выборочный коммит", async () => {
+  const root = join(e2e.home, "Пример Git");
+  mkdirSync(root);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      env: {
+        ...Object.fromEntries(Object.entries(e2e.env).filter(([k]) => !/^GIT_/i.test(k))),
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    }).trim();
+  git(root, "init", "-b", "main");
+  git(root, "config", "user.email", "test@example.invalid");
+  git(root, "config", "user.name", "Fixture");
+  const file = "sample.txt";
+  writeFileSync(join(root, file), "base\n");
+  git(root, "add", file);
+  git(root, "commit", "-m", "baseline");
+  writeFileSync(join(root, file), "unsaved\n");
+  await addFolder(root, "Пример Git");
+  await page.getByRole("button", { name: "Изолированная задача", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Создать", exact: true }).click();
+  const slot = page.locator("[data-workdir][data-session]");
+  await expect(slot).toHaveAttribute("data-workdir", /worktrees/);
+  await expect(taskRow(0)).toHaveAttribute("data-isolated", "true");
+  const dir = await slot.getAttribute("data-workdir");
+  if (!dir) throw new Error("Missing worktree");
+  expect(readFileSync(join(dir, file), "utf8").trim()).toBe("base");
+  writeFileSync(join(dir, file), "changed\n");
+  writeFileSync(join(dir, "later.txt"), "later\n");
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox", { name: "Поиск команд" }).fill("Изменения");
+  await page.keyboard.press("Enter");
+  const review = page.getByRole("region", { name: "Ревью изменений" });
+  await review.locator("summary").filter({ hasText: file }).click();
+  await review.getByRole("button", { name: "Комментировать sample.txt:1", exact: true }).click();
+  await review.getByLabel("Комментарий", { exact: true }).fill("D4-comment");
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "d4-review.png") });
+  await review.getByRole("button", { name: "Отправить агенту" }).click();
+  await expect(feed()).toContainText("D4-comment");
+  await expect(feed()).toContainText("Ответ Luna");
+  const selected = review.getByLabel("Включить в коммит sample.txt");
+  await expect(selected).toBeEnabled();
+  await selected.check();
+  await review.getByLabel("Включить в коммит later.txt").uncheck();
+  await review.getByRole("button", { name: "Коммит (1)" }).click();
+  await review.getByLabel("Сообщение коммита").fill("D4 sample");
+  await review.getByRole("button", { name: "Подтвердить коммит" }).click();
+  await expect(review).toContainText("Коммит создан");
+  expect(git(dir, "log", "-1", "--format=%s")).toBe("D4 sample");
+  expect(git(dir, "status", "--porcelain")).toBe("?? later.txt");
+  expect(git(root, "log", "-1", "--format=%s")).toBe("baseline");
+  expect(readFileSync(join(root, file), "utf8")).toBe("unsaved\n");
+  await railItem("Пример Git").click();
+  await taskRow(0).click();
+  await expect(slot).toHaveAttribute("data-workdir", dir);
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win?.isMaximized()) win.unmaximize();
+    win?.setContentSize(800, 620);
+  });
+  await expect(page.locator(".workshop")).toHaveAttribute("data-compact", "true");
+  await page.getByRole("button", { name: "О задаче", exact: true }).click();
+  await page.getByRole("tab", { name: "Изменения" }).click();
+  await expect(review).toContainText("later.txt");
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "d4-drawer.png") });
+  await page.keyboard.press("Escape");
+  await expect(review).toBeHidden();
 });
 
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {

@@ -80,6 +80,7 @@ function fakeClient(initial: ProjectRow[], streamFails = false) {
   const stream = channel();
   const calls = {
     markSeen: [] as string[],
+    isolated: [] as string[],
     createSession: [] as string[],
     personal: 0,
     addProject: [] as string[],
@@ -98,6 +99,10 @@ function fakeClient(initial: ProjectRow[], streamFails = false) {
       projects = [...projects, row];
       stream.push({ event: "projects_changed" });
       return row;
+    },
+    createIsolatedSession: async (projectRoot: string) => {
+      calls.isolated.push(projectRoot);
+      return { id: "tree", projectRoot, workdir: "/tree" };
     },
     createSession: async (workdir: string) => {
       calls.createSession.push(workdir);
@@ -450,6 +455,78 @@ describe("список задач", () => {
     expect(calls.markSeen).toEqual([]);
   });
 
+  test("изоляция при занятом проекте подтверждает HEAD и открывает рабочую копию", async () => {
+    const { view, calls } = await mount([project(SHOP, "shop")], [task("a", SHOP, "running")]);
+    fireEvent.click(view.getByRole("button", { name: "Изолированная задача" }));
+    const dialog = view.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("HEAD");
+    expect(dialog.textContent).toContain("Несохранённые изменения");
+    expect(calls.isolated).toEqual([]);
+    await act(async () => {
+      fireEvent.click(within(dialog).getByText("Создать"));
+    });
+    await settle();
+    expect(calls.isolated).toEqual([SHOP]);
+    expect(calls.createSession).toEqual([]);
+    expect(view.container.querySelector("main")?.getAttribute("data-workdir")).toBe("/tree");
+  });
+
+  test("уведомление до статуса выбирает исходный проект, изоляция не мешает обычной задаче", async () => {
+    const { view, calls, openFromOutside, stream } = await mount(
+      [project(BLOG, "blog"), project(SHOP, "shop")],
+      [],
+    );
+    await act(async () => {
+      openFromOutside({ id: "tree", workdir: "/tree" });
+    });
+    const row = task("tree", "/tree", "running", { projectRoot: SHOP });
+    stream.push({ event: "session_status", session: row });
+    await settle();
+    expect(view.getByText("Изолирована").closest("button")?.getAttribute("aria-current")).toBe(
+      "true",
+    );
+    expect(view.container.querySelector("main")?.getAttribute("data-workdir")).toBe("/tree");
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+    });
+    expect(calls.createSession).toEqual([SHOP]);
+    stream.push({ event: "session_status", session: { ...row, status: "done" } });
+    await settle();
+    await act(async () => {
+      fireEvent.click(view.getByText("Изолирована"));
+    });
+    expect(calls.markSeen).toEqual(["tree"]);
+  });
+
+  test("отказ Git не создаёт обычную задачу", async () => {
+    const { view, client, calls } = await mount([project(SHOP, "shop")], []);
+    client.createIsolatedSession = async () => {
+      throw new ServerError("HTTP 400", { code: "not_git" });
+    };
+    fireEvent.click(view.getByRole("button", { name: "Изолированная задача" }));
+    await act(async () => {
+      fireEvent.click(view.getByText("Создать"));
+    });
+    expect(view.getByRole("alert").textContent).toContain("репозиторий Git");
+    expect(calls.createSession).toEqual([]);
+  });
+
+  test("после смены проекта запоздавший ответ не открывает чужой worktree", async () => {
+    const { view, client } = await mount([project(SHOP, "shop"), project(BLOG, "blog")], []);
+    let finish = () => {};
+    client.createIsolatedSession = (projectRoot) =>
+      new Promise((resolve) => {
+        finish = () => resolve({ projectRoot, id: "tree", workdir: "/tree" });
+      });
+    fireEvent.click(view.getByRole("button", { name: "Изолированная задача" }));
+    fireEvent.click(view.getByText("Создать"));
+    fireEvent.click(view.getByRole("button", { name: /^blog/ }));
+    await act(async () => {
+      finish();
+    });
+    expect(view.container.querySelector("main")?.getAttribute("data-session")).toBeNull();
+  });
+
   test("новая задача без идущих — сразу создаётся и открывается", async () => {
     const { view, calls } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "done")]);
     await act(async () => {
@@ -584,6 +661,7 @@ describe("список задач", () => {
       fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
     });
     await settle();
+    expect(view.queryByRole("button", { name: "Изолированная задача" })).toBeNull();
     expect(calls.personal).toBe(1);
     expect(calls.createSession).toEqual([]);
     const main = view.container.querySelector("main.workshop-main") as HTMLElement;

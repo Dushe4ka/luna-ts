@@ -967,3 +967,23 @@ test("Попросить Luna дополняет только свой черн�
   expect(input().value).toBe("Мой текст\n\nПомоги подключить скил или MCP: ");
   expect(calls.send).toHaveLength(0);
 });
+
+test("D4: комментарий отдельно от черновика, отказ сохраняет ключ до подтверждения", async () => {
+  const { sendReviewComment } = await import("../../src/renderer/src/state/review-comment.ts");
+  let attempt = 0;
+  const { type, input, calls } = await mount({
+    onSend: (_text, options) => {
+      if (++attempt === 1) return { status: "rejected" };
+      options?.onAccepted?.();
+      return undefined;
+    },
+  });
+  await type("Не отправлять черновик");
+  expect(await sendReviewComment("other", "review")).toBe(false);
+  expect(await sendReviewComment(SID, "review")).toBe(false);
+  expect(await sendReviewComment(SID, "review")).toBe(true);
+  expect(calls.send.map(([text]) => text)).toEqual(["review", "review"]);
+  expect(calls.send[0]?.[1]?.clientMessageId).toBeTruthy();
+  expect(calls.send[0]?.[1]?.clientMessageId).toEqual(calls.send[1]?.[1]?.clientMessageId);
+  expect(input().value).toBe("Не отправлять черновик");
+});

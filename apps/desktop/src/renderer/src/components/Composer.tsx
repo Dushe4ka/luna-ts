@@ -34,6 +34,7 @@ import { listenForExtensionDraft } from "../state/extension-draft.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
+import { listenForReviewComment } from "../state/review-comment.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
 import { AttachmentCards } from "./AttachmentCards.tsx";
@@ -170,6 +171,33 @@ function SessionComposer({
   const disabled = reason !== null;
   const attachmentsReady = draft.cards.every((card) => card.phase === "ready");
   const draftLocked = sendingFiles || unknown !== null;
+  const pendingComment = useRef<{ text: string; key: string; id: string } | null>(null);
+  useEffect(() => {
+    if (disabled || draftLocked || working || !session.live) return;
+    return listenForReviewComment(
+      sessionId,
+      (comment) =>
+        new Promise<boolean>((resolve) => {
+          const prev = pendingComment.current;
+          const current =
+            prev?.text === comment && prev.id === sessionId
+              ? prev
+              : { text: comment, key: crypto.randomUUID(), id: sessionId };
+          pendingComment.current = current;
+          const accepted = () => {
+            if (pendingComment.current === current) pendingComment.current = null;
+            resolve(true);
+          };
+          void send(comment, { clientMessageId: current.key, onAccepted: accepted }).then(
+            (result) => {
+              if (result?.status === "accepted") accepted();
+              else resolve(false);
+            },
+            () => resolve(false),
+          );
+        }),
+    );
+  }, [disabled, draftLocked, working, session.live, sessionId, send]);
   useEffect(() => {
     if (disabled || draftLocked) return;
     return listenForExtensionDraft(sessionId, () => {

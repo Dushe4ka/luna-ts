@@ -100,6 +100,8 @@ export type FeedEntry =
 
 /** Настройки `send`. */
 export interface SendTurnOptions extends MaterialSendOptions {
+  /** Ответ модели подтверждает запись сообщения в журнал. */
+  onAccepted?: () => void;
   /** Снимки прикреплённых файлов для живой ленты, в порядке materialIds. */
   materials?: readonly Material[];
   images?: WireImage[];
@@ -367,6 +369,7 @@ export class SessionStore {
     }
 
     let result: SubmissionResult | undefined;
+    let onAccepted = opts.onAccepted;
     let replay = false;
     try {
       const stream = this.client.send(this.sessionId, text, {
@@ -379,6 +382,21 @@ export class SessionStore {
       });
       for await (const event of stream) {
         if (this.disposed) break;
+        // turn_started предшествует appendSubmission. До первого действия модели
+        // принятие подтверждает только сверка по clientMessageId в finally.
+        if (
+          onAccepted &&
+          [
+            "text_delta",
+            "thinking_delta",
+            "tool_started",
+            "approval_needed",
+            "usage_delta",
+          ].includes(event.event)
+        ) {
+          onAccepted();
+          onAccepted = undefined;
+        }
         this.track(event);
         this.origin = "turn";
         this.apply(event);

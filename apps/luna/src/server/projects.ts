@@ -11,6 +11,7 @@ import { setProjectAccess } from "../config/config.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { personalKey } from "./personal.ts";
+import { taskTree } from "./review.ts";
 import { absolute } from "./trust.ts";
 
 const BUSY = new Set(["running", "queued", "waiting"]);
@@ -41,7 +42,7 @@ function withIndex<T>(state: ServerState, fn: (index: ProjectIndex) => T): T {
 function rowOf(state: ServerState, path: string, snapshot = state.status.snapshot()): ProjectRow {
   const counts = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
   for (const session of snapshot) {
-    if (norm(session.workdir) !== path) continue;
+    if (norm(session.projectRoot ?? session.workdir) !== path) continue;
     if (session.status !== "idle") counts[session.status] += 1;
   }
   const personal = path === personalKey(state.env);
@@ -57,14 +58,19 @@ function rowOf(state: ServerState, path: string, snapshot = state.status.snapsho
 
 /** Идёт ли в папке работа: сессия в статусе running/queued/waiting или занятый runtime. */
 function folderBusy(state: ServerState, path: string): boolean {
-  if (state.status.snapshot().some((s) => norm(s.workdir) === path && BUSY.has(s.status))) {
+  if ([...state.reviewing.values()].includes(path)) return true;
+  if (
+    state.status
+      .snapshot()
+      .some((s) => norm(s.projectRoot ?? s.workdir) === path && BUSY.has(s.status))
+  ) {
     return true;
   }
   return state.runtimes
     .all()
     .some(
       (r) =>
-        norm(r.workdir) === path &&
+        (norm(r.workdir) === path || taskTree(state.log.info(r.id))?.projectRoot === path) &&
         (state.runtimes.running(r.id) || r.lock.locked || r.hasLiveTasks),
     );
 }

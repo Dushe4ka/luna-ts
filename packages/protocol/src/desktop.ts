@@ -13,6 +13,7 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const SessionStatusRow = z.looseObject({
   id: z.string(),
   workdir: z.string(),
+  projectRoot: z.string().optional(),
   title: z.string(),
   status: z.enum(TASK_STATUSES),
   updated: z.number(),

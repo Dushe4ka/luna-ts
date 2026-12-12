@@ -212,7 +212,10 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     const userCommands = loadUserCommands(runtime.workdir, { env: state.env, trusted: true });
     const kind = commandKind(name, userCommands);
     if (kind === "ui") return c.json({ error: "client_command" }, 400);
-    const busy = runtime.lock.locked || state.runtimes.running(sessionId);
+    const busy =
+      state.reviewing.has(runtime.workdir) ||
+      runtime.lock.locked ||
+      state.runtimes.running(sessionId);
     // понизить уровень доступа можно и посреди хода (политика берёт его со следующего
     // вызова инструмента); повысить — только между ходами
     const lowering = busy && name === "/access" && lowersAccess(line, runtime.turnAccess());

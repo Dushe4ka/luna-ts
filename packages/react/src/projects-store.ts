@@ -196,9 +196,10 @@ export class ProjectsStore {
   private build(): ProjectsView {
     const grouped: Record<string, SessionStatusRow[]> = {};
     for (const row of this.rows.values()) {
-      const list = grouped[row.workdir] ?? [];
+      const root = row.projectRoot ?? row.workdir;
+      const list = grouped[root] ?? [];
       list.push(row);
-      grouped[row.workdir] = list;
+      grouped[root] = list;
     }
     const sessions: Record<string, readonly SessionStatusRow[]> = {};
     for (const [workdir, list] of Object.entries(grouped)) {

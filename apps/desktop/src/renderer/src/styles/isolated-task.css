@@ -1,0 +1,15 @@
+.tasks .tasks__isolated {
+  min-height: 44px;
+  padding-inline: var(--space-1);
+  font-size: var(--fs-12);
+}
+
+.task[data-isolated] .task__meta {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
+}
+
+.task__isolation {
+  color: var(--text);
+  font-weight: 500;
+}
