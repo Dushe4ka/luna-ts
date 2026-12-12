@@ -595,3 +595,18 @@ test("extensions: id сессии, проверка команд и фильтр
     ["POST", "/sessions/a%2Fb/extensions", change],
   ]);
 });
+
+test("agentActivity, stopAgent: адресная отмена и валидация снимка", async () => {
+  const calls: Call[] = [];
+  const data = { runs: [], maxParallel: 4 };
+  const api = client(serve(() => Response.json(data), calls));
+  expect(await api.agentActivity("a/b")).toEqual(data);
+  expect(await api.stopAgent("a/b", "c/d")).toEqual(data);
+  expect(calls.map((c) => [c.method, c.path])).toEqual([
+    ["GET", "/sessions/a%2Fb/agents"],
+    ["POST", "/sessions/a%2Fb/agents/c%2Fd/stop"],
+  ]);
+  await expect(
+    client(serve(() => Response.json({ runs: [{}] }))).agentActivity("a"),
+  ).rejects.toThrow();
+});

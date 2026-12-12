@@ -26,6 +26,7 @@ export const ToolCallBlock = z.object({
 export const ResultPart = z.discriminatedUnion("type", [TextBlock, ImageBlock]);
 export const ToolResultBlock = z.object({
   type: z.literal("tool_result"),
+  run_id: z.string().optional(),
   call_id: z.string(),
   content: z.array(ResultPart),
   is_error: z.boolean().default(false),

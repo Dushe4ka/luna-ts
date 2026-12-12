@@ -332,6 +332,24 @@ model's context — except undone turns. An id the server has never seen is crea
   ]}
 ```
 
+### Session agent activity (Desktop D3.2)
+
+`GET /sessions/:id/agents` returns a snapshot of the trusted session's subagent
+runs and the current `maxParallel` limit. The existing global `GET /agents`
+remains unchanged. Reading the snapshot does not start a model or an MCP server.
+
+Each entry in `runs` has a unique run `id` even when a child is resumed.
+`sessionId` identifies the owning session. `childId`, `parentId` (parent run)
+and `callId` (task tool call) may be null. For task calls, `tool_started` and tool history carry
+`run_id` to match cards to runs even when a model reuses `call_id`. The UI shows `name`, `dynamic`, `background`, `steps`
+and `maxSteps`. Times `createdAt`, `startedAt` and `endedAt` use Unix milliseconds.
+Missing start or end times are null. Status is one of `queued`, `running`,
+`done`, `error`, `cancelled`.
+
+`POST /sessions/:id/agents/:runId/stop` requests cancellation and returns a
+snapshot. Cancellation is asynchronous. A repeated request for a known run
+is safe. Unknown runs and runs belonging to another session return 404.
+
 ### Session extensions (Desktop D3.1)
 
 `GET /sessions/:id/extensions` reads the trusted session's extension list without

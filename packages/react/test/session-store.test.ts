@@ -558,6 +558,32 @@ describe("SessionStore: отмена", () => {
 });
 
 describe("SessionStore: события вне хода", () => {
+  test("отмена убирает только подтверждение остановленного субагента", async () => {
+    const requests = ["a:c1", "b:c1"].map((call_id) => ({
+      call_id,
+      name: "execute",
+      args: {},
+      description: "",
+      suggested_rule: "",
+    }));
+    const { store } = makeStore({
+      attach: [
+        { event: "approval_needed", value: { action_requests: requests } },
+        {
+          event: "tool_finished",
+          call_id: "a:c1",
+          name: "execute",
+          ok: false,
+          detail: "cancelled",
+          duration: 0,
+        },
+        { event: "background_done", handle: "bg1", ok: false, summary: "" },
+      ],
+    });
+    await store.watchOutOfTurn(new AbortController().signal);
+    expect(store.getSnapshot().approvals.map((a) => a.call_id)).toEqual(["b:c1"]);
+  });
+
   test("approval_needed вне хода попадает в approvals, background_done — уведомление", async () => {
     const request = {
       call_id: "c9",

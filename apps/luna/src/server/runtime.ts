@@ -33,6 +33,7 @@ import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts"
 import { LunaConfigError } from "../config/credentials.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
+import { ActivityTracker } from "./activity.ts";
 import { materialsName, personalKey } from "./personal.ts";
 
 type Env = Record<string, string | undefined>;
@@ -140,6 +141,7 @@ export interface SessionRuntimeOptions {
 export class SessionRuntime {
   readonly state: SessionState;
   readonly session: Session;
+  readonly activity: ActivityTracker;
   readonly env: Env;
   readonly materialStore: MaterialStore | undefined;
   /** Блокировка мутирующих команд сессии. */
@@ -199,6 +201,7 @@ export class SessionRuntime {
   constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
     this.state = state;
     this.session = session;
+    this.activity = new ActivityTracker(session.id, session.log);
     this.store = opts.store;
     this.build = async (runtime) => {
       // Изменение во время асинхронной сборки должно остаться до следующего хода.
@@ -597,6 +600,7 @@ export class SessionRuntime {
       await Promise.all(this.liveOwners(bundle).map((o) => this.background.settled(o)));
       if (bundle !== null) await bundle.close();
     } finally {
+      this.activity.dispose();
       await Promise.all([...this.closing]);
     }
   }
@@ -870,6 +874,7 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(opts.slots ? { slots: { gate: opts.slots, onWait: runtime.noteModelWait } } : {}),
       // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
       background: runtime.background,
+      onActivity: (run, stop) => runtime.activity.observe(run, stop),
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
       previous: runtime.currentBundle,
       onWarn: (text) => {

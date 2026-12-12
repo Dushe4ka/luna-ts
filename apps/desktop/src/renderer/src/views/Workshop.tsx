@@ -1,9 +1,10 @@
 /** @jsxImportSource react */
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
 import type { LunaClient } from "@luna/client";
-import type { Scheduler } from "@luna/react";
+import { type Scheduler, useAgentActivity } from "@luna/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { Agents } from "../components/Agents.tsx";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { InfoPanel } from "../components/InfoPanel.tsx";
@@ -63,6 +64,7 @@ export function Workshop({
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
+  const activity = useAgentActivity(client, openedId);
   // фильтр — свой у выбранного проекта: при переключении снова «Все»
   const [filterOf, setFilterOf] = useState<{ key: string | null; value: TaskFilter }>({
     key: null,
@@ -239,7 +241,7 @@ export function Workshop({
 
   const settingsOpen = renderSettings !== null;
   return (
-    <>
+    <Agents.Provider value={activity}>
       <div
         className="workshop"
         data-compact={compact}
@@ -367,6 +369,6 @@ export function Workshop({
           {renderSettings(opened)}
         </div>
       )}
-    </>
+    </Agents.Provider>
   );
 }

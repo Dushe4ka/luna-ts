@@ -65,6 +65,7 @@ import {
   userStateDir,
   Workspace,
 } from "@luna/core";
+import type { AgentRun } from "@luna/protocol";
 import { configAccess, type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
@@ -129,6 +130,7 @@ export interface AgentBundle {
   readonly subagents: SubagentCatalog;
   /** Раннер инструмента `task`. */
   readonly runner: SubagentRunner;
+  readonly maxParallel: number;
   /**
    * Закрыть MCP-серверы и песочницу (контейнер Docker); ошибка первого не мешает закрыть
    * второе и бросается после. Свои фоновые задачи (`background` не передан) сначала
@@ -146,6 +148,7 @@ interface McpSlot {
 const MCP_SLOTS = new WeakMap<AgentBundle, McpSlot>();
 
 export interface BuildAgentOptions {
+  onActivity?: (run: AgentRun, stop: () => void) => void;
   /**
    * Подменённый адаптер (тесты — `FakeProvider`); модель тогда — `config.model` или
    * `"fake-model"`. Функция вызывается только после проверки правил и ролей.
@@ -461,6 +464,7 @@ export async function buildAgent(
   const runner = new SubagentRunner({
     specs: () => subagents.current(),
     maxParallel: config.maxParallel,
+    ...(opts.onActivity ? { onActivity: opts.onActivity } : {}),
     dynamic: {
       enabled: config.subagentsDynamic,
       allowWrite: config.subagentsAllowWrite,
@@ -609,6 +613,7 @@ export async function buildAgent(
       live: hot,
       subagents,
       runner,
+      maxParallel: config.maxParallel,
       close: async () => {
         // свои фоновые задачи (`luna run --no-server`) — до песочницы и MCP, которыми они
         // пользуются: `shutdown` только отменяет, а `settled` ждёт, пока раннер доведёт уборку

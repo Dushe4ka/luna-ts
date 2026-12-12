@@ -771,8 +771,10 @@ export class Agent implements CompactionHost {
     const tasks = approved.map(({ call, tool, args }) =>
       this.pathLocks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
+        const runId = call.name === "task" ? crypto.randomUUID() : undefined;
         channel.push({
           event: "tool_started",
+          ...(runId ? { run_id: runId } : {}),
           call_id: call.id,
           name: call.name,
           args: args as Extract<TurnEvent, { event: "tool_started" }>["args"],
@@ -791,6 +793,7 @@ export class Agent implements CompactionHost {
                 signal,
                 sessionId: session.id,
                 callId: call.id,
+                ...(runId ? { runId } : {}),
                 state,
                 sandbox: this.sandbox,
                 emit: push,
@@ -810,6 +813,7 @@ export class Agent implements CompactionHost {
           results.set(call.id, {
             type: "tool_result",
             call_id: call.id,
+            ...(runId ? { run_id: runId } : {}),
             content: output.content,
             is_error: output.isError,
             name: call.name,

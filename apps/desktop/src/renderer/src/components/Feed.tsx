@@ -3,8 +3,9 @@
 // Прокрутка вниз за новым текстом — только если пользователь и так был внизу.
 import type { ApprovalRequest } from "@luna/protocol";
 import type { Item } from "@luna/react";
-import { type ReactNode, useLayoutEffect, useRef } from "react";
+import { type ReactNode, useContext, useLayoutEffect, useRef } from "react";
 import type { DecisionKind } from "../state/session.ts";
+import { AgentCard, Agents } from "./Agents.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { Bubble, type ErrorHint } from "./Bubble.tsx";
 import { type ToolItem, ToolSummary } from "./ToolSummary.tsx";
@@ -91,13 +92,16 @@ export function Feed({
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const rows = groupItems(items);
+  const activity = useContext(Agents);
+  const runs = activity?.data?.runs;
+  const cards = new Map(runs?.map((run) => [run.id, run]));
 
   // новый текст, шаг или карточка: держимся низа, только если пользователь там и был
   // biome-ignore lint/correctness/useExhaustiveDependencies: зависимости — триггеры прокрутки
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el !== null && stick.current) el.scrollTop = el.scrollHeight;
-  }, [items, approvals, thinking]);
+  }, [items, approvals, thinking, runs]);
 
   return (
     <div
@@ -111,6 +115,14 @@ export function Feed({
         {rows.map((row, index) =>
           row.kind === "tools" ? (
             <div key={row.key} className="feed__row feed__row--luna">
+              {row.items.map((item) => {
+                // callId повторяется между ходами, а task может завершиться ещё до запуска.
+                if (item.name !== "task" || item.runId === undefined) return null;
+                const run = cards.get(item.runId);
+                return (
+                  run && <AgentCard key={run.id} run={run} locked={offline || readOnly || locked} />
+                );
+              })}
               <ToolSummary items={row.items} />
             </div>
           ) : (

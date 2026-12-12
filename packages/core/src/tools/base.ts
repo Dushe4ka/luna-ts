@@ -44,6 +44,7 @@ export interface ToolContext {
   signal: AbortSignal;
   sessionId: string;
   callId: string;
+  runId?: string;
   state: ToolState;
   /** Где идут команды `execute`. */
   sandbox: Sandbox;

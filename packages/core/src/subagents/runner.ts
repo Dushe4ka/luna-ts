@@ -14,7 +14,7 @@
  */
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
-import { assertNever, messageText, type TurnEvent } from "@luna/protocol";
+import { type AgentRun, assertNever, messageText, type TurnEvent } from "@luna/protocol";
 import { buildSystemPrompt } from "../context.ts";
 import { Agent } from "../loop.ts";
 import { LSP_TOOL_NAMES } from "../lsp/tools.ts";
@@ -62,6 +62,7 @@ export interface SubagentRunnerOptions {
    * открывается, пока субагенты не запускались).
    */
   journal?: AssemblyLog | (() => AssemblyLog | null) | null;
+  onActivity?: (run: AgentRun, stop: () => void) => void;
   onRecorded?: (record: RunRecord, session: Session) => void;
   /** Каталог состояния для `SubagentRepo` (тесты). */
   stateDir?: string;
@@ -73,12 +74,77 @@ export interface SubagentRunnerOptions {
 }
 
 export interface SubagentRunOptions {
+  runId?: string;
+  callId?: string;
+  background?: boolean;
   isolation?: string;
   emit?: (event: TurnEvent) => void;
   signal?: AbortSignal;
   turnId?: string;
   dynamic?: boolean;
   resume?: string | null;
+}
+
+/** Ресурсы одного запуска. Готовые снимки не меняются при следующих переходах. */
+class RunState {
+  private readonly controller = new AbortController();
+  signal: AbortSignal;
+  reserved: string | null = null;
+  acquired = false;
+  private run?: AgentRun;
+
+  constructor(
+    private readonly observe: SubagentRunnerOptions["onActivity"],
+    private readonly options: SubagentRunOptions,
+  ) {
+    const { signal } = this.controller;
+    this.signal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
+  }
+
+  private readonly stop = () => {
+    if (this.run?.endedAt === null) this.controller.abort();
+  };
+
+  queue(sessionId: string, spec: SubagentSpec, dynamic: boolean): void {
+    if (!this.observe || this.run) return;
+    this.run = {
+      id: this.options.runId ?? crypto.randomUUID(),
+      sessionId,
+      parentId: null, // task запрещён дочерним агентам
+      childId: this.options.resume ?? null,
+      callId: this.options.callId ?? null,
+      name: spec.name,
+      dynamic,
+      background: this.options.background ?? false,
+      status: "queued",
+      createdAt: Date.now(),
+      startedAt: null,
+      endedAt: null,
+      maxSteps: spec.maxSteps,
+      steps: 0,
+    };
+    this.publish();
+  }
+
+  publish(change: Partial<AgentRun> = {}): void {
+    if (!this.run) return;
+    Object.assign(this.run, change);
+    try {
+      this.observe?.({ ...this.run }, this.stop);
+    } catch (err) {
+      console.warn(`luna: onActivity failed: ${errorText(err)}`);
+    }
+  }
+
+  step(): void {
+    if (this.run) this.publish({ steps: this.run.steps + 1 });
+  }
+
+  finish(result: SubagentResult | undefined): void {
+    if (!this.run) return;
+    const status = result?.cancelled ? "cancelled" : result?.ok ? "done" : "error";
+    this.publish({ status, endedAt: Date.now(), steps: result?.steps ?? this.run.steps });
+  }
 }
 
 /** Что дал один дочерний ход (Python `_Outcome`). */
@@ -282,14 +348,78 @@ export class SubagentRunner {
     task: string,
     opts: SubagentRunOptions = {},
   ): Promise<SubagentResult> {
-    const reserved: string[] = [];
+    return this.startForeground(parent, session, spec, task, opts).running;
+  }
+
+  /** Таймер отмены task и дочерний ход слушают один и тот же сигнал. */
+  startForeground(
+    parent: Agent,
+    session: Session,
+    spec: string | SubagentSpec,
+    task: string,
+    opts: SubagentRunOptions,
+  ) {
+    const state = new RunState(this.opts.onActivity, opts);
+    return {
+      signal: state.signal,
+      running: this.execute(parent, session, spec, task, opts, state),
+    };
+  }
+
+  /** Внешняя очередь BackgroundTasks может отменить задачу, даже не вызвав её фабрику. */
+  prepareBackground(
+    parent: Agent,
+    session: Session,
+    spec: SubagentSpec,
+    task: string,
+    opts: SubagentRunOptions,
+    cancel: () => void,
+  ) {
+    const state = new RunState(this.opts.onActivity, opts);
+    let pending = true;
+    state.signal.addEventListener("abort", cancel, { once: true });
+    // Пока нет слота, только читаем профиль. Право на resume проверяем заново в runInner.
+    if (this.opts.onActivity && opts.resume) {
+      const info = session.log.info(opts.resume);
+      if (info?.parentId === session.id && info.meta.kind === "subagent") {
+        const restored = this.restore(parent, info, spec.name);
+        if (!("ok" in restored)) state.queue(session.id, restored, Boolean(info.meta.dynamic));
+      }
+    } else {
+      state.queue(session.id, spec, opts.dynamic ?? false);
+    }
+    return {
+      start: (signal: AbortSignal) => {
+        pending = false;
+        state.signal.removeEventListener("abort", cancel);
+        state.signal = AbortSignal.any([state.signal, signal]);
+        return this.execute(parent, session, spec, task, opts, state);
+      },
+      settled: () => {
+        if (pending) state.finish(cancelledBeforeStart(spec.name, spec, opts.dynamic ?? false));
+      },
+    };
+  }
+
+  private async execute(
+    parent: Agent,
+    session: Session,
+    spec: string | SubagentSpec,
+    task: string,
+    opts: SubagentRunOptions,
+    state: RunState,
+  ): Promise<SubagentResult> {
+    let result: SubagentResult | undefined;
     try {
-      const result = await this.runInner(parent, session, spec, task, opts, reserved);
+      result = await this.runInner(parent, session, spec, task, opts, state);
       this.journal(parent, session, task, result);
       return result;
     } finally {
       // зарезервированный id освобождает только тот, кто его зарезервировал
-      for (const id of reserved) this.running.delete(id);
+      if (state.reserved) this.running.delete(state.reserved);
+      // Сначала публикуем итог, затем передаём слот следующему в очереди.
+      state.finish(result);
+      if (state.acquired) this.slots.release();
     }
   }
 
@@ -349,9 +479,10 @@ export class SubagentRunner {
     requested: string | SubagentSpec,
     task: string,
     opts: SubagentRunOptions,
-    reserved: string[],
+    state: RunState,
   ): Promise<SubagentResult> {
-    const { resume, signal } = opts;
+    const { resume } = opts;
+    const { signal } = state;
     let dynamic = opts.dynamic ?? false;
     let resumed: SessionInfo | null = null;
     let spec: SubagentSpec;
@@ -377,7 +508,7 @@ export class SubagentRunner {
       }
       // резерв до первого await: параллельное продолжение той же сессии получит отказ
       this.running.add(resume);
-      reserved.push(resume);
+      state.reserved = resume;
       const restored = this.restore(parent, resumed, label);
       if ("ok" in restored) return restored;
       spec = restored;
@@ -398,6 +529,8 @@ export class SubagentRunner {
       spec = requested;
     }
     const name = spec.name;
+    state.queue(session.id, spec, dynamic);
+    if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
     let skillBodies: Array<[string, string]>;
     try {
       skillBodies = this.skillBodies(spec);
@@ -453,103 +586,103 @@ export class SubagentRunner {
       }
     }
     if (!(await this.slots.acquire(signal))) return cancelledBeforeStart(name, spec, dynamic);
-    try {
-      // соседи, которые шли, пока этот ждал слота, могли потратить бюджет
-      if (maxCost !== undefined && session.cost() >= maxCost) {
-        return overBudget(name, maxCost, spec);
-      }
-      const subId = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
-      const message = `luna subagent ${name}: ${pySlice(task, 0, 60)}`;
-      let worktree: Worktree | null = null;
-      let prevTip: string | null = null;
-      let workspace = parent.workspace;
-      let out: Outcome;
-      this.activeSubIds.add(subId);
-      try {
-        if (repo !== null) {
-          try {
-            worktree = await repo.create(subId, {
-              branch: resumedBranch,
-              base: resumedBase,
-              active: { subIds: new Set(this.activeSubIds), sessions: new Set(this.running) },
-            });
-            workspace = worktreeWorkspace(repo, worktree);
-          } catch (err) {
-            if (worktree !== null) await finishQuietly(repo, worktree, message);
-            return worktreeFailed(name, err, spec, dynamic);
-          }
-          if (resumedBranch !== null && resumedBranch === worktree.branch) {
-            // продолжение существующей ветки: новая работа начинается с этой вершины
-            prevTip = await repo.branchTip(worktree.branch);
-          }
-        }
-        if (signal?.aborted) {
-          if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
-          return cancelledBeforeStart(name, spec, dynamic);
-        }
-        try {
-          out = await this.drive(parent, session, spec, task, workspace, useWorktree, {
-            emit,
-            signal,
-            skillBodies,
-            dynamic,
-            resume: resume ?? null,
-          });
-        } catch (err) {
-          // упал: сделанное всё равно коммитится, worktree убирается; ошибка уборки не прячет
-          // исходную
-          if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
-          throw err;
-        }
-      } finally {
-        this.activeSubIds.delete(subId);
-      }
-      let { ok, error } = out;
-      const extra: Partial<SubagentResult> = {};
-      if (repo !== null && worktree !== null) {
-        let diffstat = "";
-        let diff = "";
-        try {
-          ({ diffstat, diff } = await repo.finish(worktree, message));
-        } catch (err) {
-          if (!(err instanceof WorktreeCommitError)) throw err;
-          ok = false;
-          error = err.message;
-        }
-        if (diffstat) {
-          extra.branch = worktree.branch;
-          extra.base = worktree.base;
-          extra.diffstat = diffstat;
-          extra.gitProject = hasGit(root);
-          session.log.setMeta(out.childId, { branch: worktree.branch, base: worktree.base });
-          try {
-            extra.patch = await this.writePatch(parent, out.childId, "patch", diff);
-            if (prevTip !== null) {
-              extra.prevTip = prevTip;
-              const fresh = await repo.diff(prevTip, worktree.branch);
-              extra.newPatch = await this.writePatch(parent, out.childId, "new.patch", fresh);
-            }
-          } catch (err) {
-            ok = false;
-            error =
-              `could not write the patch file (${errorText(err)}); the changes are kept on ` +
-              `branch ${worktree.branch} in Luna's subagent repository`;
-          }
-        }
-      }
-      return subagentResult(name, ok, out.text, error, {
-        ...extra,
-        sessionId: out.childId,
-        steps: out.steps,
-        cost: out.cost,
-        hitMaxSteps: out.hitMaxSteps,
-        cancelled: out.cancelled,
-        dynamic,
-        spec,
-      });
-    } finally {
-      this.slots.release();
+    state.acquired = true;
+    if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
+    state.publish({ status: "running", startedAt: Date.now() });
+    if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
+    // соседи, которые шли, пока этот ждал слота, могли потратить бюджет
+    if (maxCost !== undefined && session.cost() >= maxCost) {
+      return overBudget(name, maxCost, spec);
     }
+    const subId = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+    const message = `luna subagent ${name}: ${pySlice(task, 0, 60)}`;
+    let worktree: Worktree | null = null;
+    let prevTip: string | null = null;
+    let workspace = parent.workspace;
+    let out: Outcome;
+    this.activeSubIds.add(subId);
+    try {
+      if (repo !== null) {
+        try {
+          worktree = await repo.create(subId, {
+            branch: resumedBranch,
+            base: resumedBase,
+            active: { subIds: new Set(this.activeSubIds), sessions: new Set(this.running) },
+          });
+          workspace = worktreeWorkspace(repo, worktree);
+        } catch (err) {
+          if (worktree !== null) await finishQuietly(repo, worktree, message);
+          return worktreeFailed(name, err, spec, dynamic);
+        }
+        if (resumedBranch !== null && resumedBranch === worktree.branch) {
+          // продолжение существующей ветки: новая работа начинается с этой вершины
+          prevTip = await repo.branchTip(worktree.branch);
+        }
+      }
+      if (signal?.aborted) {
+        if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
+        return cancelledBeforeStart(name, spec, dynamic);
+      }
+      try {
+        out = await this.drive(parent, session, spec, task, workspace, useWorktree, {
+          emit,
+          state,
+          skillBodies,
+          dynamic,
+          resume: resume ?? null,
+        });
+      } catch (err) {
+        // упал: сделанное всё равно коммитится, worktree убирается; ошибка уборки не прячет
+        // исходную
+        if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
+        throw err;
+      }
+    } finally {
+      this.activeSubIds.delete(subId);
+    }
+    let { ok, error } = out;
+    const extra: Partial<SubagentResult> = {};
+    if (repo !== null && worktree !== null) {
+      let diffstat = "";
+      let diff = "";
+      try {
+        ({ diffstat, diff } = await repo.finish(worktree, message));
+      } catch (err) {
+        if (!(err instanceof WorktreeCommitError)) throw err;
+        ok = false;
+        error = err.message;
+      }
+      if (diffstat) {
+        extra.branch = worktree.branch;
+        extra.base = worktree.base;
+        extra.diffstat = diffstat;
+        extra.gitProject = hasGit(root);
+        session.log.setMeta(out.childId, { branch: worktree.branch, base: worktree.base });
+        try {
+          extra.patch = await this.writePatch(parent, out.childId, "patch", diff);
+          if (prevTip !== null) {
+            extra.prevTip = prevTip;
+            const fresh = await repo.diff(prevTip, worktree.branch);
+            extra.newPatch = await this.writePatch(parent, out.childId, "new.patch", fresh);
+          }
+        } catch (err) {
+          ok = false;
+          error =
+            `could not write the patch file (${errorText(err)}); the changes are kept on ` +
+            `branch ${worktree.branch} in Luna's subagent repository`;
+        }
+      }
+    }
+    return subagentResult(name, ok, out.text, error, {
+      ...extra,
+      sessionId: out.childId,
+      steps: out.steps,
+      cost: out.cost,
+      hitMaxSteps: out.hitMaxSteps,
+      cancelled: out.cancelled,
+      dynamic,
+      spec,
+    });
   }
 
   /** `<root>/.luna/worktrees/<session>.<suffix>` через `writeProjectFileAsync`; путь от корня. */
@@ -581,13 +714,14 @@ export class SubagentRunner {
     useWorktree: boolean,
     opts: {
       emit: (event: TurnEvent) => void;
-      signal: AbortSignal | undefined;
+      state: RunState;
       skillBodies: Array<[string, string]>;
       dynamic: boolean;
       resume: string | null;
     },
   ): Promise<Outcome> {
-    const { emit, signal, resume } = opts;
+    const { emit, state, resume } = opts;
+    const { signal } = state;
     const name = spec.name;
     const { provider, model } = this.model(parent, spec);
     const wanted = spec.tools.filter((t) => !CHILD_FORBIDDEN.has(t));
@@ -651,6 +785,7 @@ export class SubagentRunner {
     let ok = true;
     let error = "";
     let hitMaxSteps = false;
+    const approvals = new Map<string, string>();
     let cancelled = false;
     let before = 0;
     let costBefore = 0;
@@ -658,9 +793,12 @@ export class SubagentRunner {
       before = childSession.messages().length;
       costBefore = childSession.cost();
       session.adopt(childSession);
+      if (!resume) state.publish({ childId });
       for await (const event of child.run(childSession, { text: task }, signal)) {
         switch (event.event) {
           case "approval_needed":
+            for (const request of event.value.action_requests)
+              approvals.set(request.call_id, request.name);
             // префикс: родитель и дети нумеруют вызовы одинаково
             emit({
               ...event,
@@ -674,7 +812,11 @@ export class SubagentRunner {
               },
             });
             break;
+          case "tool_finished":
+            approvals.delete(event.call_id);
+            break;
           case "tool_started":
+            approvals.delete(event.call_id);
             emit(notice("dim", `${name} › ${event.name} ${event.args_preview}`.trimEnd()));
             break;
           case "turn_done":
@@ -689,13 +831,14 @@ export class SubagentRunner {
             error = "cancelled";
             cancelled = true;
             break;
+          case "usage_delta":
+            state.step();
+            break;
           case "turn_started":
           case "text_delta":
           case "thinking_delta":
-          case "tool_finished":
           case "todos":
           case "notice":
-          case "usage_delta":
           case "compacted":
           case "background_done":
           case "reload_requested":
@@ -707,6 +850,19 @@ export class SubagentRunner {
     } finally {
       if (owned) this.running.delete(childId);
       session.release(childSession);
+      // При отмене до старта инструмента цикл не выдаёт tool_finished для его запроса.
+      if (cancelled || signal.aborted) {
+        for (const [id, name] of approvals) {
+          emit({
+            event: "tool_finished",
+            call_id: `${childId}:${id}`,
+            name,
+            ok: false,
+            detail: "cancelled",
+            duration: 0,
+          });
+        }
+      }
     }
     const messages = childSession.messages().slice(before);
     const answers = messages.filter((m) => m.role === "assistant" && messageText(m));

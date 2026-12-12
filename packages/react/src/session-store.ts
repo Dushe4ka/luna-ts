@@ -37,6 +37,7 @@ export type Item =
       kind: "tool";
       id: string;
       callId: string;
+      runId?: string;
       name: string;
       preview: string;
       status: "running" | "ok" | "failed";
@@ -557,6 +558,7 @@ export class SessionStore {
           kind: "tool",
           id: this.id(),
           callId: event.call_id,
+          ...(event.run_id ? { runId: event.run_id } : {}),
           name: event.name,
           preview: event.args_preview,
           status: "running",
@@ -728,7 +730,8 @@ export class SessionStore {
         return {
           kind: "tool",
           id,
-          callId: "",
+          callId: str(m.call_id),
+          ...(typeof m.run_id === "string" ? { runId: m.run_id } : {}),
           name: str(m.name),
           preview: str(m.args_preview),
           status: m.ok === true ? "ok" : "failed",

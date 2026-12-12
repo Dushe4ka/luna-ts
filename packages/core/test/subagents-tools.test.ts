@@ -8,6 +8,7 @@ import {
   type Agent,
   BackgroundTasks,
   BUILTIN_SUBAGENTS,
+  DEFAULT_DYNAMIC,
   FakeProvider,
   MAX_SESSION_BACKGROUND,
   type ModelRequest,
@@ -23,7 +24,7 @@ import {
   taskStatusTool,
   taskTool,
 } from "@luna/core";
-import { type Message, messageText, type TurnEvent } from "@luna/protocol";
+import { AgentRun, type Message, messageText, type TurnEvent } from "@luna/protocol";
 import { drain, makeParent, Routing, results, useFixture } from "./support/subagents.ts";
 
 const fx = useFixture();
@@ -424,5 +425,343 @@ describe("background", () => {
     const [kid] = fx.log.children(session.id);
     expect(seen.some((e) => (e as TurnEvent).event === "approval_needed")).toBe(true);
     expect(JSON.stringify(seen)).toContain(`${kid?.id}:k1`);
+  });
+});
+
+describe("subagent activity", () => {
+  function capture() {
+    const runs: AgentRun[] = [];
+    const stops = new Map<string, () => void>();
+    const onActivity = (run: AgentRun, stop: () => void) => {
+      runs.push(run);
+      stops.set(run.callId ?? "", stop);
+    };
+    return { runs, stops, onActivity };
+  }
+
+  test("task reports immutable snapshots, completed steps and the real resume profile", async () => {
+    const { runs, stops, onActivity } = capture();
+    const child = new FakeProvider([
+      FakeProvider.call("ls", {}),
+      FakeProvider.text("ok"),
+      FakeProvider.text("again"),
+    ]);
+    const { agent, runner } = makeParent(fx, [], child, { runner: { onActivity } });
+    const session = newSession();
+    const tool = taskTool(runner);
+    await tool.invoke(
+      { ...ctxFor(agent, session), runId: "foreground-id" },
+      {
+        description: "go",
+        subagent_type: "researcher",
+        tools: ["ls"],
+        max_steps: 3,
+      },
+    );
+    expect(runs.map((r) => [r.status, r.steps])).toEqual([
+      ["queued", 0],
+      ["running", 0],
+      ["running", 0],
+      ["running", 1],
+      ["running", 2],
+      ["done", 2],
+    ]);
+    const first = runs.at(-1) as AgentRun;
+    expect(first.childId).toBeTruthy();
+    expect(first.startedAt).toBeGreaterThanOrEqual(first.createdAt);
+    expect(first.endedAt).toBeGreaterThanOrEqual(first.startedAt as number);
+    for (const run of runs) {
+      expect(AgentRun.parse(run)).toMatchObject({
+        id: "foreground-id",
+        sessionId: session.id,
+        parentId: null,
+        callId: "c1",
+        dynamic: true,
+        background: false,
+        maxSteps: 3,
+        name: "researcher",
+      });
+    }
+    runs.length = 0;
+    await tool.invoke(
+      { ...ctxFor(agent, session), callId: "c2" },
+      { description: "again", resume: first.childId },
+    );
+    stops.get("c1")?.();
+    expect(runs[0]).toMatchObject({
+      childId: first.childId,
+      name: "researcher",
+      dynamic: true,
+      callId: "c2",
+      maxSteps: 3,
+      steps: 0,
+      status: "queued",
+    });
+    expect(runs[0]?.id).not.toBe(first.id);
+    expect(runs.at(-1)).toMatchObject({ status: "done", steps: 1 });
+  });
+
+  test("background resume uses today's ceiling from the first queued snapshot", async () => {
+    const { runs, onActivity } = capture();
+    const background = new BackgroundTasks(1);
+    const child = new FakeProvider([FakeProvider.text("first"), FakeProvider.text("again")]);
+    const { agent, runner } = makeParent(fx, [], child, { background });
+    const session = newSession();
+    const spec = makeSpec("saved", "d", "p", { maxSteps: 9 });
+    const first = await runner.run(agent, session, spec, "first", { dynamic: true });
+    const limited = new SubagentRunner({
+      specs: () => BUILTIN_SUBAGENTS,
+      modelFor: () => ({ model: "m", provider: child }),
+      dynamic: { ...DEFAULT_DYNAMIC, maxSteps: 2 },
+      onActivity,
+    });
+    await taskTool(limited).invoke(
+      { ...ctxFor(agent, session), runId: "background-id" },
+      {
+        description: "again",
+        background: true,
+        resume: first.sessionId,
+      },
+    );
+    await background.settled(agent);
+    expect(runs.map((r) => r.status)).toEqual(["queued", "running", "running", "done"]);
+    for (const r of runs)
+      expect(r).toMatchObject({
+        id: "background-id",
+        name: "saved",
+        dynamic: true,
+        childId: first.sessionId,
+        maxSteps: 2,
+      });
+  });
+
+  test("targeted stop bounds foreground wait but keeps a hung tool tracked", async () => {
+    const { runs, stops, onActivity } = capture();
+    const background = new BackgroundTasks();
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const stuck: Tool = {
+      name: "stuck",
+      description: "Ignores cancellation",
+      mutating: false,
+      spec: { name: "stuck", description: "Ignores cancellation", parameters: { type: "object" } },
+      describe: () => "stuck",
+      async invoke() {
+        entered.resolve();
+        await gate.promise;
+        return { content: [], isError: false, detail: "" };
+      },
+    };
+    const { agent, runner } = makeParent(
+      fx,
+      [],
+      new FakeProvider([FakeProvider.call("stuck", {})]),
+      {
+        background,
+        tools: [stuck],
+        specs: { s: makeSpec("s", "stuck", "p", { tools: ["stuck"] }) },
+        runner: { onActivity },
+      },
+    );
+    const ctx = ctxFor(agent, newSession());
+    const work = taskTool(runner, { cancelGraceMs: 20 }).invoke(ctx, {
+      description: "go",
+      subagent_type: "s",
+    });
+    const timeout = setTimeout(() => gate.resolve(), 1000);
+    try {
+      await entered.promise;
+      stops.get(ctx.callId)?.();
+      expect(textOf(await work)).toBe("task cancelled by the user");
+      expect(ctx.signal.aborted).toBe(false);
+      expect(runs.at(-1)?.status).toBe("running");
+      expect(background.busy(agent)).toBe(true);
+    } finally {
+      clearTimeout(timeout);
+      gate.resolve();
+      await background.settled(agent);
+    }
+    expect(runs.at(-1)?.status).toBe("cancelled");
+  });
+
+  test("background stop dismisses the pending approval with its prefixed call id", async () => {
+    if (Bun.which("git") === null) return;
+    const { runs, stops, onActivity } = capture();
+    const background = new BackgroundTasks();
+    const child = new FakeProvider([FakeProvider.call("execute", { command: "echo hi" }, "k1")]);
+    const specs = { x: makeSpec("x", "runner", "p", { tools: ["execute"], unsafe: true }) };
+    const { agent, runner } = makeParent(fx, [], child, {
+      specs,
+      yolo: false,
+      background,
+      runner: { onActivity },
+    });
+    const session = newSession();
+    const events: TurnEvent[] = [];
+    session.subscribe((e) => {
+      const event = e as TurnEvent;
+      if (event.event === "approval_needed") {
+        events.push(event);
+        queueMicrotask(() => stops.get("c1")?.());
+      } else if (event.event === "tool_finished") events.push(event);
+    });
+    await taskTool(runner).invoke(ctxFor(agent, session), {
+      description: "run",
+      subagent_type: "x",
+      background: true,
+    });
+    await background.settled(agent);
+    expect(runs.at(-1)?.status).toBe("cancelled");
+    const call_id = `${runs.at(-1)?.childId}:k1`;
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      event: "approval_needed",
+      value: { action_requests: [{ call_id, name: "execute" }] },
+    });
+    expect(events[1]).toEqual({
+      event: "tool_finished",
+      call_id,
+      name: "execute",
+      ok: false,
+      detail: "cancelled",
+      duration: 0,
+    });
+  });
+
+  test("a thrown setup error releases the only slot and ends once", async () => {
+    const { runs, onActivity } = capture();
+    const child = new FakeProvider([FakeProvider.text("ok")]);
+    let fail = true;
+    const { agent, runner } = makeParent(fx, [], child, {
+      maxParallel: 1,
+      runner: {
+        onActivity,
+        modelFor: () => {
+          if (fail) {
+            fail = false;
+            throw new Error("setup failed");
+          }
+          return { provider: child, model: "m" };
+        },
+      },
+    });
+    const session = newSession();
+    const first = runner.run(agent, session, "researcher", "first");
+    const second = runner.run(agent, session, "researcher", "second");
+    await expect(first).rejects.toThrow("setup failed");
+    expect((await second).ok).toBe(true);
+    expect(runs.filter((r) => r.endedAt !== null).map((r) => r.status)).toEqual(["error", "done"]);
+  });
+
+  test("queued stop, external abort and active stop preserve FIFO and capacity", async () => {
+    const { runs, stops, onActivity } = capture();
+    const started = Promise.withResolvers<void>();
+    const child = new Hanging();
+    const next = new FakeProvider([FakeProvider.text("ok")]);
+    const { agent, runner } = makeParent(fx, [], child, {
+      maxParallel: 1,
+      runner: {
+        onActivity,
+        modelFor: () => ({
+          model: "m",
+          provider: child.requests.length
+            ? next
+            : {
+                name: "fake",
+                stream(request) {
+                  started.resolve();
+                  return child.stream(request);
+                },
+              },
+        }),
+      },
+    });
+    const session = newSession();
+    const controller = new AbortController();
+    const start = (callId: string, signal = controller.signal) =>
+      runner.run(agent, session, "researcher", "task", { callId, signal });
+    const one = start("one");
+    await started.promise;
+    const two = start("two");
+    const external = new AbortController();
+    const three = start("three", external.signal);
+    const four = start("four");
+    stops.get("two")?.();
+    stops.get("two")?.();
+    external.abort();
+    expect((await two).cancelled).toBe(true);
+    expect((await three).cancelled).toBe(true);
+    expect(runs.filter((r) => r.status === "cancelled").map((r) => r.startedAt)).toEqual([
+      null,
+      null,
+    ]);
+    expect(next.requests).toHaveLength(0);
+    stops.get("one")?.();
+    expect((await one).cancelled).toBe(true);
+    expect(controller.signal.aborted).toBe(false);
+    expect((await four).ok).toBe(true);
+    expect(runs.filter((r) => r.endedAt !== null).map((r) => r.callId)).toEqual([
+      "two",
+      "three",
+      "one",
+      "four",
+    ]);
+  });
+
+  test("both stop paths cancel tasks before the background factory starts", async () => {
+    const { runs, stops, onActivity } = capture();
+    const background = new BackgroundTasks(1);
+    const child = new FakeProvider([]);
+    const { agent, runner } = makeParent(fx, [], child, { background, runner: { onActivity } });
+    const session = newSession();
+    const gate = Promise.withResolvers<void>();
+    const blocker = background.start("busy", () => gate.promise, { session });
+    try {
+      for (const callId of ["local", "external"]) {
+        await taskTool(runner).invoke(
+          { ...ctxFor(agent, session), callId },
+          { description: callId, background: true },
+        );
+        const handle = background.list(session.id).find((t) => t.label.endsWith(callId))
+          ?.handle as string;
+        expect(runs.at(-1)).toMatchObject({ callId, status: "queued", background: true });
+        if (callId === "local") stops.get(callId)?.();
+        else background.cancel(handle);
+        expect((await background.wait(handle)).status).toBe("cancelled");
+        await background.settled(agent);
+        expect(runs.at(-1)).toMatchObject({
+          callId,
+          status: "cancelled",
+          startedAt: null,
+          childId: null,
+        });
+      }
+      expect(runs).toHaveLength(4);
+      expect(child.requests).toHaveLength(0);
+    } finally {
+      gate.resolve();
+      await background.wait(blocker);
+    }
+  });
+
+  test("background stop reaches task status; the next provider error is terminal", async () => {
+    const { runs, onActivity } = capture();
+    const background = new BackgroundTasks(1);
+    const { agent, runner } = makeParent(fx, [], new FakeProvider([[new Error("failed")]]), {
+      background,
+      runner: {
+        onActivity(run, stop) {
+          onActivity(run, stop);
+          if (run.background && run.status === "running") stop();
+        },
+      },
+    });
+    const session = newSession();
+    await taskTool(runner).invoke(ctxFor(agent, session), { description: "bg", background: true });
+    await background.settled(agent);
+    expect(runs.at(-1)).toMatchObject({ callId: "c1", background: true, status: "cancelled" });
+    expect(background.list(session.id)[0]?.status).toBe("cancelled");
+    await runner.run(agent, session, "researcher", "oops");
+    expect(runs.at(-1)).toMatchObject({ status: "error", steps: 0 });
   });
 });
