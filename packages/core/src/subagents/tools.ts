@@ -197,6 +197,10 @@ export function taskTool(
       throw err;
     }
     const isolation = argStr(args.isolation) || "auto";
+    const identity = {
+      callId: ctx.callId,
+      ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
+    };
     if (args.background) {
       const background = parent.background;
       if (background === undefined) return fail("background tasks are not enabled in this host");
@@ -210,25 +214,40 @@ export function taskTool(
       const handle = background.start(
         `${spec.name}: ${pySlice(description, 0, 60)}`,
         async (signal) => {
-          const result = await runner.run(parent, session, spec, description, {
-            isolation,
-            // запрос подтверждения вне хода: сервер хранит его до ответа
-            emit: (event) => session.notify(event),
-            signal,
-            dynamic,
-            resume,
-          });
+          const result = await queued.start(signal);
+          if (result.cancelled) background.cancel(handle);
           return { ...result, render: () => renderResult(result) };
         },
         { session, owner: parent },
       );
+      // Фабрика выполняется асинхронно, после получения фонового слота.
+      const queued = runner.prepareBackground(
+        parent,
+        session,
+        spec,
+        description,
+        {
+          ...identity,
+          background: true,
+          isolation,
+          emit: (event) => session.notify(event),
+          dynamic,
+          resume,
+        },
+        () => {
+          background.cancel(handle);
+        },
+      );
+      void background.wait(handle).then(queued.settled);
       return ok(
         `started background task ${handle}; its result arrives in a later message. ` +
           "Check it with task_status.",
         `background ${handle}`,
       );
     }
-    const running = runner.run(parent, session, spec, description, {
+    const { running, signal } = runner.startForeground(parent, session, spec, description, {
+      ...identity,
+      background: false,
       isolation,
       emit: ctx.emit,
       signal: ctx.signal,
@@ -236,7 +255,7 @@ export function taskTool(
       dynamic,
       resume,
     });
-    const result = await withinGrace(running, ctx.signal, graceMs);
+    const result = await withinGrace(running, signal, graceMs);
     if (result === null) {
       // ребёнок не уложился в отсрочку: ход родителя закрывается, уборка доходит в фоне
       running.catch(() => {});

@@ -1,13 +1,14 @@
 /** @jsxImportSource react */
 // Правая панель D1: сведения о задаче — папка, модель, доступ, расход (`GET /state`).
 import type { LunaClient } from "@luna/client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { accessLabel } from "../lib/access.ts";
 import { shortPath } from "../lib/paths.ts";
 import { usageText } from "../lib/usage.ts";
 import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
+import { AgentsPanel } from "./Agents.tsx";
 import { Icon } from "./Icon.tsx";
 import { MaterialsPanel } from "./MaterialsPanel.tsx";
 
@@ -48,6 +49,8 @@ export function InfoPanel({
   onReveal,
   bridge,
 }: InfoPanelProps) {
+  const [agents, setAgents] = useState(false);
+  const contentId = useId();
   const closeButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (drawer) closeButton.current?.focus();
@@ -89,7 +92,38 @@ export function InfoPanel({
   return (
     <aside id={panelId} className={drawer ? "info info--drawer" : "info"} aria-label="О задаче">
       <div className="info__head">
-        <h2 className="info__title">О задаче</h2>
+        {task === null ? (
+          <h2 className="info__title">О задаче</h2>
+        ) : (
+          <div className="agent-tabs" role="tablist" aria-label="Раздел задачи">
+            {["О задаче", "Агенты"].map((label, index) => {
+              const selected = Number(agents) === index;
+              return (
+                <button
+                  type="button"
+                  key={label}
+                  role="tab"
+                  aria-controls={contentId}
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => setAgents(index === 1)}
+                  onKeyDown={(event) => {
+                    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                    event.preventDefault();
+                    const next =
+                      event.key === "Home" ? false : event.key === "End" ? true : !agents;
+                    setAgents(next);
+                    event.currentTarget.parentElement
+                      ?.querySelectorAll("button")
+                      [Number(next)]?.focus();
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
         {onClose !== undefined && (
           <button
             ref={closeButton}
@@ -103,60 +137,85 @@ export function InfoPanel({
           </button>
         )}
       </div>
-      {task === null ? (
-        <p className="info__empty">Откройте задачу, чтобы увидеть её папку, модель и расход.</p>
-      ) : (
-        <dl className="info__list">
-          <div>
-            <dt>Папка</dt>
-            <dd>
-              <span className="info__path" title={task.workdir}>
-                {shortPath(task.workdir)}
-              </span>
-              {!readOnly && (
-                <button type="button" className="link" onClick={() => onReveal(task.workdir)}>
-                  Показать в папке
-                </button>
-              )}
-            </dd>
-          </div>
-          {readOnly ? (
-            <div>
-              <dt>Состояние</dt>
-              <dd>Папка не найдена — история только для чтения</dd>
-            </div>
-          ) : loaded.kind === "failed" ? (
-            <div>
-              <dt>Сведения</dt>
-              <dd>Не удалось получить сведения о задаче</dd>
-            </div>
-          ) : (
-            <>
-              <div>
-                <dt>Модель</dt>
-                <dd>{loaded.kind === "ok" ? loaded.info.model || "—" : "…"}</dd>
-              </div>
-              <div>
-                <dt>Доступ</dt>
-                <dd
-                  className={
-                    loaded.kind === "ok" && loaded.info.access === "full" ? "info__full" : undefined
-                  }
-                >
-                  {loaded.kind === "ok" ? accessLabel(loaded.info.access) || "—" : "…"}
-                </dd>
-              </div>
-              <div>
-                <dt>Расход</dt>
-                <dd>{loaded.kind === "ok" ? loaded.info.usage || "пока нет расхода" : "…"}</dd>
-              </div>
-            </>
-          )}
-        </dl>
-      )}
-      {id !== null && bridge !== undefined && (
-        <MaterialsPanel key={id} client={client} sessionId={id} status={status} bridge={bridge} />
-      )}
+      <div
+        className="info-content"
+        id={contentId}
+        role="tabpanel"
+        aria-label={agents && task ? "Агенты" : "О задаче"}
+      >
+        {agents && task ? (
+          <AgentsPanel locked={readOnly || client === null} />
+        ) : (
+          <>
+            {task === null ? (
+              <p className="info__empty">
+                Откройте задачу, чтобы увидеть её папку, модель и расход.
+              </p>
+            ) : (
+              <dl className="info__list">
+                <div>
+                  <dt>Папка</dt>
+                  <dd>
+                    <span className="info__path" title={task.workdir}>
+                      {shortPath(task.workdir)}
+                    </span>
+                    {!readOnly && (
+                      <button type="button" className="link" onClick={() => onReveal(task.workdir)}>
+                        Показать в папке
+                      </button>
+                    )}
+                  </dd>
+                </div>
+                {readOnly ? (
+                  <div>
+                    <dt>Состояние</dt>
+                    <dd>Папка не найдена — история только для чтения</dd>
+                  </div>
+                ) : loaded.kind === "failed" ? (
+                  <div>
+                    <dt>Сведения</dt>
+                    <dd>Не удалось получить сведения о задаче</dd>
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <dt>Модель</dt>
+                      <dd>{loaded.kind === "ok" ? loaded.info.model || "—" : "…"}</dd>
+                    </div>
+                    <div>
+                      <dt>Доступ</dt>
+                      <dd
+                        className={
+                          loaded.kind === "ok" && loaded.info.access === "full"
+                            ? "info__full"
+                            : undefined
+                        }
+                      >
+                        {loaded.kind === "ok" ? accessLabel(loaded.info.access) || "—" : "…"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Расход</dt>
+                      <dd>
+                        {loaded.kind === "ok" ? loaded.info.usage || "пока нет расхода" : "…"}
+                      </dd>
+                    </div>
+                  </>
+                )}
+              </dl>
+            )}
+            {id !== null && bridge !== undefined && (
+              <MaterialsPanel
+                key={id}
+                client={client}
+                sessionId={id}
+                status={status}
+                bridge={bridge}
+              />
+            )}
+          </>
+        )}
+      </div>
     </aside>
   );
 }

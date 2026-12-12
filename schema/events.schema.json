@@ -61,6 +61,9 @@
           "type": "string",
           "const": "tool_started"
         },
+        "run_id": {
+          "type": "string"
+        },
         "call_id": {
           "type": "string"
         },

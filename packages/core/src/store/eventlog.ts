@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { Material } from "@luna/protocol";
+import { AgentRun, Material } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
@@ -47,6 +47,9 @@ export interface EventRecord {
 }
 
 const DDL = [
+  `CREATE TABLE IF NOT EXISTS agent_activity(
+    session_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (session_id,run_id))`,
   `CREATE TABLE IF NOT EXISTS sessions(
      id TEXT PRIMARY KEY, workdir TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
      created REAL NOT NULL, updated REAL NOT NULL, parent_id TEXT, fork_seq INTEGER,
@@ -135,6 +138,32 @@ export class EventLog {
       options.quota,
     );
     return this.materials;
+  }
+
+  /** Отдельно от событий модели. Запоздалое завершение не воскрешает удалённую сессию. */
+  recordActivity(run: AgentRun): void {
+    this.db
+      .query(`INSERT OR REPLACE INTO agent_activity(session_id,run_id,payload)
+      SELECT id, ?, ? FROM sessions WHERE id = ?`)
+      .run(run.id, JSON.stringify(AgentRun.parse(run)), run.sessionId);
+  }
+
+  activity(id: string): AgentRun[] {
+    const rows = this.db
+      .query<{ payload: string }, [string]>(
+        "SELECT payload FROM agent_activity WHERE session_id = ?",
+      )
+      .all(id);
+    return rows
+      .flatMap(({ payload }) => {
+        try {
+          const run = AgentRun.parse(JSON.parse(payload));
+          return run.sessionId === id ? [run] : [];
+        } catch {
+          return [];
+        }
+      })
+      .sort((a, b) => a.createdAt - b.createdAt);
   }
 
   transaction<T>(fn: () => T): T {
@@ -322,6 +351,7 @@ export class EventLog {
       );
       for (const sid of doomed.reverse()) {
         for (const material of materialsBySession.all(sid)) materialIds.push(material.id);
+        this.db.query("DELETE FROM agent_activity WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM events WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM sessions WHERE id = ?").run(sid);
         if (journal) {

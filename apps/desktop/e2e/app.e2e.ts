@@ -431,6 +431,27 @@ test("8. сервер упал — баннер поверх «Мастерск�
   await expect(page.getByRole("button", { name: /Сохранить как.*report\.txt/ })).toBeVisible();
 });
 
+test("D3.2. Карточка, остановка исследователя и восстановление истории", async () => {
+  const gate = e2e.fake.hold("D32-child");
+  try {
+    await page.getByRole("button", { name: "Новая задача" }).click();
+    await send("D32-start");
+    await expect(feed().locator(".agent")).toContainText("researcher");
+    await page.getByRole("tab", { name: "Агенты" }).click();
+    const panel = page.getByRole("region", { name: "Активность агентов" });
+    await panel.getByRole("button", { name: /Остановить агента researcher/ }).click();
+    await expect(panel.locator(".agent")).toHaveAttribute("data-status", "cancelled");
+    await expect(feed()).toContainText("Готово: файл записан.");
+    await railItem("сайт").click();
+    await tasks()
+      .getByRole("button", { name: /D32-start/ })
+      .click();
+    await expect(feed().locator(".agent")).toHaveAttribute("data-status", "cancelled");
+  } finally {
+    gate.open();
+  }
+});
+
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {
   const appPid = app.process().pid;
   expect(pid).not.toBeNull();

@@ -658,7 +658,15 @@ function hiddenTurns(records: readonly EventRecord[]): Set<string> {
 export type HistoryEntry =
   | UserHistoryMessage
   | { role: "assistant"; content: string }
-  | { role: "tool"; name: string; args_preview: string; ok: boolean; detail: string }
+  | {
+      role: "tool";
+      name: string;
+      call_id?: string;
+      run_id?: string;
+      args_preview: string;
+      ok: boolean;
+      detail: string;
+    }
   | { role: "notice"; level: string; text: string };
 
 const isCancelledNotice = (e: HistoryEntry | undefined) =>
@@ -744,6 +752,12 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
       entries.push({
         role: "tool",
         name,
+        ...(name === "task"
+          ? {
+              call_id: result.call_id,
+              ...(result.run_id !== undefined ? { run_id: result.run_id } : {}),
+            }
+          : {}),
         args_preview: argsPreview(call.args ?? {}),
         ok: !result.is_error,
         detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",
@@ -937,6 +951,28 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     if (runtime instanceof Response) return runtime;
     return c.json({ messages: historyEntries(runtime.session.records()) });
   });
+
+  // Папку берём только из журнала. Чтение истории не должно запускать MCP и модель.
+  async function activity(sessionId: string, stopId?: string): Promise<Response> {
+    const session = state.log.info(sessionId);
+    if (!session) return Response.json({ error: "session_not_found" }, { status: 404 });
+    const error = trustError(state.trustCheck, session.workdir);
+    if (error) return error;
+    const runtime = await runtimeFor(state.runtimes, sessionId, session.workdir);
+    if (runtime instanceof Response) return runtime;
+    if (stopId !== undefined && !runtime.activity.stop(stopId)) {
+      return Response.json({ error: "agent_not_found" }, { status: 404 });
+    }
+    return Response.json({
+      runs: runtime.activity.snapshot(),
+      maxParallel: runtime.currentBundle?.maxParallel ?? runtime.displayConfig().maxParallel,
+    });
+  }
+
+  app.get("/sessions/:id/agents", (c) => activity(c.req.param("id")));
+  app.post("/sessions/:id/agents/:runId/stop", (c) =>
+    activity(c.req.param("id"), c.req.param("runId")),
+  );
 
   /** Фоновые запуски и фоновые задачи загруженных сессий. */
   app.get("/agents", (c) =>

@@ -8,6 +8,7 @@
  */
 
 import {
+  AgentActivity,
   type CommandInfo,
   type CommandResultWire,
   ExtensionChange,
@@ -353,6 +354,16 @@ export class LunaClient {
   async history(sessionId: string, workdir: string): Promise<JsonObject[]> {
     const path = `/sessions/${seg(sessionId)}/messages`;
     return field(await this.json("GET", path, { query: { workdir } }), "messages") as JsonObject[];
+  }
+
+  async agentActivity(sessionId: string): Promise<AgentActivity> {
+    const path = `/sessions/${seg(sessionId)}/agents`;
+    return validated(AgentActivity, await this.json("GET", path), "agent activity");
+  }
+
+  async stopAgent(sessionId: string, runId: string): Promise<AgentActivity> {
+    const path = `/sessions/${seg(sessionId)}/agents/${seg(runId)}/stop`;
+    return validated(AgentActivity, await this.json("POST", path, { body: {} }), "agent activity");
   }
 
   async extensions(sessionId: string): Promise<ExtensionList> {

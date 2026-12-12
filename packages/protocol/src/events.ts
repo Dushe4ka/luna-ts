@@ -24,6 +24,7 @@ export const TurnStarted = wireEvent("turn_started", { turn_id: z.string() });
 export const TextDeltaEvent = wireEvent("text_delta", { text: z.string() });
 export const ThinkingDeltaEvent = wireEvent("thinking_delta", { text: z.string() });
 export const ToolStarted = wireEvent("tool_started", {
+  run_id: z.string().optional(),
   call_id: z.string(),
   name: z.string(),
   args: JsonObject,
