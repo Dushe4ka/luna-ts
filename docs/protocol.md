@@ -332,6 +332,29 @@ model's context — except undone turns. An id the server has never seen is crea
   ]}
 ```
 
+### Isolated tasks and review (Desktop D4)
+
+`POST /sessions` with `{workdir, isolated: true}` creates a Git worktree from
+HEAD in a trusted project. The response includes `id`, the new `workdir` and
+`projectRoot` for grouping. Use the actual workdir when sending messages.
+An isolated task appears in the desktop task list even before its first message.
+
+`GET /sessions/:id/review` returns a bounded working tree snapshot. Fields include
+`branch`, `isolated`, `revision`, `files`, `truncated`, `commits`, `canPr` and optional
+`prTarget`, `baseBranch`, `prUrl`. A file carries path, status, unified diff and
+binary/truncation flags. Comments are ordinary session messages with a path and line.
+
+`POST /sessions/:id/review` accepts the last revision with one explicit action.
+
+- `commit` requires a message and a nonempty list of selected paths in `paths`.
+- `pr` requires a title and body. It pushes the isolated branch and requests a draft PR.
+  On `pr_failed_after_push`, check GitHub before retrying.
+
+Both actions return a new snapshot. A 409 indicates a state conflict. For
+`review_changed` refresh before asking for confirmation again. Resolve
+`staged_conflict` in Git first. The server derives paths from the trusted
+session and checks the selection against its own snapshot.
+
 ### Session agent activity (Desktop D3.2)
 
 `GET /sessions/:id/agents` returns a snapshot of the trusted session's subagent

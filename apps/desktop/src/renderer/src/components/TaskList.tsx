@@ -10,6 +10,8 @@ import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./StatusDot.tsx";
 import { plural } from "./ToolSummary.tsx";
 
+import "../styles/isolated-task.css";
+
 interface TaskListProps {
   title: string;
   tasks: readonly SessionStatusRow[];
@@ -18,6 +20,7 @@ interface TaskListProps {
   selectedTask: string | null;
   onOpen: (id: string) => void;
   onNew: () => void;
+  onNewIsolated?: (() => void) | undefined;
   /** Новая задача создаётся: кнопка ждёт ответа сервера. */
   creating?: boolean;
   /** Папка проекта пропала: новая задача недоступна. */
@@ -65,6 +68,7 @@ export function TaskList({
   selectedTask,
   onOpen,
   onNew,
+  onNewIsolated,
   creating = false,
   missing,
   error,
@@ -100,13 +104,24 @@ export function TaskList({
         type="button"
         className="btn btn--primary tasks__new"
         onClick={onNew}
-        disabled={missing}
+        disabled={missing || creating}
         aria-busy={creating || undefined}
         title={missing ? "Папка проекта не найдена" : undefined}
       >
         <Icon name="plus" size={16} />
         <span>Новая задача</span>
       </button>
+      {onNewIsolated && (
+        <button
+          type="button"
+          className="btn tasks__new tasks__isolated"
+          disabled={missing || creating}
+          onClick={onNewIsolated}
+          aria-haspopup="dialog"
+        >
+          Изолированная задача
+        </button>
+      )}
       <fieldset className="chips">
         <legend className="visually-hidden">Показать</legend>
         {chip("all", "Все", 0)}
@@ -143,6 +158,7 @@ export function TaskList({
                   type="button"
                   className={`task task--${task.status}`}
                   data-task={task.id}
+                  data-isolated={task.projectRoot !== undefined || undefined}
                   aria-current={task.id === selectedTask ? "true" : undefined}
                   onClick={() => onOpen(task.id)}
                 >
@@ -162,6 +178,11 @@ export function TaskList({
                       )}
                     </span>
                     <span className="task__meta">
+                      {task.projectRoot !== undefined && (
+                        <span className="task__isolation" title={task.workdir}>
+                          Изолирована
+                        </span>
+                      )}
                       {status && (
                         <span className={`task__status task__status--${task.status}`}>
                           {interrupted(task)

@@ -197,7 +197,11 @@ async function start(
   const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
   if (runtime instanceof Response) return runtime;
   follower?.attach(runtime);
-  if (runtime.lock.locked || state.runtimes.running(sessionId)) {
+  if (
+    state.reviewing.has(runtime.workdir) ||
+    runtime.lock.locked ||
+    state.runtimes.running(sessionId)
+  ) {
     if (submission !== null) {
       try {
         const replay = submissionReplay(state, sessionId, submission);

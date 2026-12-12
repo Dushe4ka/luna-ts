@@ -649,6 +649,7 @@
 }
 
 .info__head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -895,8 +896,9 @@
   min-width: 0;
 }
 .agent-tabs {
+  font-size: var(--fs-12);
   display: flex;
-  gap: var(--space-3);
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 .agent-tabs button,
@@ -981,4 +983,11 @@
 }
 .agent[data-status="done"] .agent__title span {
   color: var(--success);
+}
+
+.workshop[data-review="true"] {
+  --info-w: clamp(340px, 36vw, 620px);
+}
+.workshop[data-review="true"][data-compact="true"] .info--drawer {
+  width: min(560px, 92vw);
 }

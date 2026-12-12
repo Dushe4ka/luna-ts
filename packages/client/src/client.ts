@@ -13,6 +13,7 @@ import {
   type CommandResultWire,
   ExtensionChange,
   ExtensionList,
+  IsolatedSession,
   Material,
   MaterialList,
   type Permissions,
@@ -27,6 +28,8 @@ import {
   parseSettings,
   parseSettingsPatch,
   pyTruthy,
+  Review,
+  ReviewAction,
   SessionStatusRow,
   type Settings,
   type SettingsPatch,
@@ -245,6 +248,31 @@ export class LunaClient {
   async createSession(workdir: string, options: SessionOptions = {}): Promise<string> {
     const body = sessionBody({ workdir }, options);
     return field(await this.json("POST", "/sessions", { body }), "id") as string;
+  }
+
+  async createIsolatedSession(workdir: string): Promise<IsolatedSession> {
+    return validated(
+      IsolatedSession,
+      await this.json("POST", "/sessions", { body: { workdir, isolated: true } }, 120_000),
+      "isolated session",
+    );
+  }
+
+  async review(sessionId: string): Promise<Review> {
+    return validated(
+      Review,
+      await this.json("GET", `/sessions/${seg(sessionId)}/review`, {}, 60_000),
+      "review",
+    );
+  }
+
+  async reviewAction(sessionId: string, input: ReviewAction): Promise<Review> {
+    const body = validated(ReviewAction, input, "review action");
+    return validated(
+      Review,
+      await this.json("POST", `/sessions/${seg(sessionId)}/review`, { body }, 180_000),
+      "review",
+    );
   }
 
   /** Создать сессию в личной папке («Личное»): сервер сам выбирает папку и возвращает её. */

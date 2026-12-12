@@ -8,11 +8,18 @@ import { shortPath } from "../lib/paths.ts";
 import { usageText } from "../lib/usage.ts";
 import { useTaskStateVersion } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
+import { WORKING_STATUSES } from "../state/projects.ts";
+import { sendReviewComment } from "../state/review-comment.ts";
 import { AgentsPanel } from "./Agents.tsx";
 import { Icon } from "./Icon.tsx";
 import { MaterialsPanel } from "./MaterialsPanel.tsx";
+import { ReviewPanel } from "./ReviewPanel.tsx";
 
+export type InfoTab = "О задаче" | "Агенты" | "Изменения";
 interface InfoPanelProps {
+  tab?: InfoTab;
+  onTab?: (tab: InfoTab) => void;
+  personal?: boolean;
   id?: string;
   /** Панель выехала поверх ленты в узком окне. */
   drawer?: boolean;
@@ -40,6 +47,9 @@ const str = (value: unknown): string => (typeof value === "string" ? value : "")
 
 export function InfoPanel({
   id: panelId,
+  tab,
+  onTab,
+  personal = false,
   drawer = false,
   onClose,
   client,
@@ -49,7 +59,11 @@ export function InfoPanel({
   onReveal,
   bridge,
 }: InfoPanelProps) {
-  const [agents, setAgents] = useState(false);
+  const [local, setLocal] = useState<InfoTab>("О задаче");
+  const tabs: InfoTab[] = personal ? ["О задаче", "Агенты"] : ["О задаче", "Агенты", "Изменения"];
+  const current = tab ?? local;
+  const active = task && tabs.includes(current) ? current : "О задаче";
+  const choose = onTab ?? setLocal;
   const contentId = useId();
   const closeButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -96,8 +110,8 @@ export function InfoPanel({
           <h2 className="info__title">О задаче</h2>
         ) : (
           <div className="agent-tabs" role="tablist" aria-label="Раздел задачи">
-            {["О задаче", "Агенты"].map((label, index) => {
-              const selected = Number(agents) === index;
+            {tabs.map((label, index) => {
+              const selected = active === label;
               return (
                 <button
                   type="button"
@@ -106,16 +120,19 @@ export function InfoPanel({
                   aria-controls={contentId}
                   aria-selected={selected}
                   tabIndex={selected ? 0 : -1}
-                  onClick={() => setAgents(index === 1)}
+                  onClick={() => choose(label)}
                   onKeyDown={(event) => {
                     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
                     event.preventDefault();
                     const next =
-                      event.key === "Home" ? false : event.key === "End" ? true : !agents;
-                    setAgents(next);
-                    event.currentTarget.parentElement
-                      ?.querySelectorAll("button")
-                      [Number(next)]?.focus();
+                      event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? tabs.length - 1
+                          : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) %
+                            tabs.length;
+                    choose(tabs[next] ?? "О задаче");
+                    event.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
                   }}
                 >
                   {label}
@@ -137,13 +154,20 @@ export function InfoPanel({
           </button>
         )}
       </div>
-      <div
-        className="info-content"
-        id={contentId}
-        role="tabpanel"
-        aria-label={agents && task ? "Агенты" : "О задаче"}
-      >
-        {agents && task ? (
+      <div className="info-content" id={contentId} role="tabpanel" aria-label={active}>
+        {active === "Изменения" && task ? (
+          <ReviewPanel
+            key={task.id}
+            task={task}
+            client={client}
+            locked={readOnly || !client || WORKING_STATUSES.has(status ?? "")}
+            onComment={async (text) => {
+              const sent = await sendReviewComment(task.id, text);
+              if (sent && drawer) onClose?.();
+              return sent;
+            }}
+          />
+        ) : active === "Агенты" && task ? (
           <AgentsPanel locked={readOnly || client === null} />
         ) : (
           <>

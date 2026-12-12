@@ -1,5 +1,5 @@
 // Проекты и задачи «Мастерской»: поток статусов ProjectsStore, выбор проекта и задачи.
-import type { LunaClient, ProjectRow, SessionStatusRow } from "@luna/client";
+import { type LunaClient, type ProjectRow, ServerError, type SessionStatusRow } from "@luna/client";
 import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { settingsChanged } from "./settings.ts";
@@ -42,6 +42,7 @@ export interface RailItem {
 export interface OpenTask {
   id: string;
   workdir: string;
+  projectRoot?: string;
 }
 
 export type TaskFilter = "all" | "active" | "waiting";
@@ -66,6 +67,7 @@ export interface ProjectsApi extends ProjectsView {
   select(key: string): void;
   openTask(id: string): void;
   newTask(): Promise<void>;
+  newIsolatedTask(): Promise<void>;
   /** Открыть уже созданную задачу «Личного» (после мастера первого запуска). */
   openPersonal(task: OpenTask): void;
   addProject(workdir: string): Promise<void>;
@@ -208,7 +210,7 @@ export function useProjects(
     () => (selectedItem?.workdir ? (view.sessions[selectedItem.workdir] ?? []) : []),
     [selectedItem?.workdir, view.sessions],
   );
-  const busy = tasks.some((t) => BUSY.has(t.status));
+  const busy = tasks.some((t) => t.projectRoot === undefined && BUSY.has(t.status));
 
   const isReadOnly = useCallback(
     (workdir: string) => rail.some((item) => item.workdir === workdir && !item.exists),
@@ -217,7 +219,9 @@ export function useProjects(
 
   // проект открытой задачи убрали из списка — закрываем и задачу (по живому снимку)
   const openedGone =
-    opened !== null && view.connected && !rail.some((item) => item.workdir === opened.workdir);
+    opened !== null &&
+    view.connected &&
+    !rail.some((item) => item.workdir === (opened.projectRoot ?? opened.workdir));
   useEffect(() => {
     if (openedGone) setOpened(null);
   }, [openedGone]);
@@ -225,7 +229,7 @@ export function useProjects(
   // итог открытой задачи просмотрен: done/error → idle — и при открытии, и когда задача
   // закончилась, пока открыта; в пропавшей папке сервер не ответит
   const openedId = opened?.id ?? null;
-  const openedWorkdir = opened?.workdir ?? null;
+  const openedWorkdir = opened?.projectRoot ?? opened?.workdir ?? null;
   const openedStatus =
     openedWorkdir === null
       ? undefined
@@ -248,36 +252,65 @@ export function useProjects(
   const openTask = useCallback(
     (id: string) => {
       const row = tasks.find((t) => t.id === id);
-      if (row !== undefined) setOpened({ id, workdir: row.workdir });
+      if (row !== undefined)
+        setOpened(
+          row.projectRoot === undefined
+            ? { id, workdir: row.workdir }
+            : { id, workdir: row.workdir, projectRoot: row.projectRoot },
+        );
     },
     [tasks],
   );
 
   // создание уже идёт: второй щелчок до ответа сервера не создаёт вторую сессию
+  const activeProject = useRef(selected);
+  useEffect(() => {
+    activeProject.current = selected;
+  }, [selected]);
   const creating = useRef(false);
-  const newTask = useCallback(async () => {
-    if (client === null || selectedItem === null || !selectedItem.exists) return;
-    if (creating.current) return;
-    creating.current = true;
-    setCreatingTask(true);
-    setActionError(null);
-    try {
-      if (selectedItem.kind === "personal") {
-        // папку материалов создаёт сервер при первой записи — приложение её не трогает
-        const made = await client.createPersonalSession();
-        setPersonalDir(made.workdir);
-        setOpened({ id: made.id, workdir: made.workdir });
-      } else if (selectedItem.workdir !== null) {
-        const id = await client.createSession(selectedItem.workdir);
-        setOpened({ id, workdir: selectedItem.workdir });
+  const createTask = useCallback(
+    async (isolated: boolean) => {
+      if (isolated && selectedItem?.kind !== "project") return;
+      if (client === null || selectedItem === null || !selectedItem.exists) return;
+      if (creating.current) return;
+      creating.current = true;
+      setCreatingTask(true);
+      setActionError(null);
+      try {
+        if (selectedItem.kind === "personal") {
+          // папку материалов создаёт сервер при первой записи — приложение её не трогает
+          const made = await client.createPersonalSession();
+          setPersonalDir(made.workdir);
+          setOpened({ id: made.id, workdir: made.workdir });
+        } else if (selectedItem.workdir !== null) {
+          if (isolated) {
+            const made = await client.createIsolatedSession(selectedItem.workdir);
+            if (activeProject.current === selectedItem.key) setOpened(made);
+            return;
+          }
+          const id = await client.createSession(selectedItem.workdir);
+          setOpened({ id, workdir: selectedItem.workdir });
+        }
+      } catch (err) {
+        if (isolated && activeProject.current !== selectedItem.key) return;
+        const code = err instanceof ServerError ? err.code : undefined;
+        if (isolated && code === "not_git") {
+          setActionError(
+            "Для изолированной задачи нужен репозиторий Git хотя бы с одним коммитом.",
+          );
+        } else if (isolated && (code === "worktree_failed" || code === "git_failed")) {
+          setActionError("Git не смог создать рабочую копию. Проверьте доступ к папке проекта.");
+        } else setActionError(errorText(err));
+      } finally {
+        creating.current = false;
+        setCreatingTask(false);
       }
-    } catch (err) {
-      setActionError(errorText(err));
-    } finally {
-      creating.current = false;
-      setCreatingTask(false);
-    }
-  }, [client, selectedItem]);
+    },
+    [client, selectedItem],
+  );
+
+  const newTask = useCallback(() => createTask(false), [createTask]);
+  const newIsolatedTask = useCallback(() => createTask(true), [createTask]);
 
   const openPersonal = useCallback((task: OpenTask) => {
     setChosen(PERSONAL_KEY);
@@ -329,6 +362,7 @@ export function useProjects(
     select,
     openTask,
     newTask,
+    newIsolatedTask,
     openPersonal,
     addProject,
     addProjects,

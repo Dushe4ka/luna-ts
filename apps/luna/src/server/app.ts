@@ -20,6 +20,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { loadConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { bypassProxyFor } from "../noproxy.ts";
+import * as reviewGit from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
@@ -28,6 +29,7 @@ import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./material
 import { permissionRoutes } from "./permissions.ts";
 import { projectRoutes } from "./projects.ts";
 import { providerCheckRoutes } from "./provider-check.ts";
+import { reviewRoutes, withTaskTrust } from "./review.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { settingsRoutes } from "./settings.ts";
@@ -50,6 +52,8 @@ type Env = Record<string, string | undefined>;
 export interface ServerState {
   readonly env: Env;
   readonly log: EventLog;
+  readonly reviewing: Map<string, string>;
+  reviewGit: typeof reviewGit;
   readonly materials: MaterialStore;
   readonly materialJobs: MaterialJobs;
   readonly manager: AgentManager;
@@ -150,7 +154,10 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     env: opts.env,
     ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
   });
+  const trustCheck = withTaskTrust(opts.trustCheck, log);
   state = {
+    reviewing: new Map(),
+    reviewGit,
     env: opts.env,
     log,
     materials,
@@ -158,8 +165,8 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     manager,
     runtimes,
     // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
-    status: new StatusHub({ log, manager, runtimes, trustCheck: opts.trustCheck, env: opts.env }),
-    trustCheck: opts.trustCheck,
+    status: new StatusHub({ log, manager, runtimes, trustCheck, env: opts.env }),
+    trustCheck,
     slots: opts.slots ?? null,
     providerFetch: opts.providerFetch ?? null,
     onRunDone: null,
@@ -184,6 +191,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   });
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
+  reviewRoutes(app, state);
   extensionRoutes(app, state);
   materialRoutes(app, state);
   credentialRoutes(app, state);

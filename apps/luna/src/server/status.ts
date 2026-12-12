@@ -7,7 +7,6 @@
 import type { AccessLevel } from "@luna/core";
 import {
   type AgentManager,
-  conversations,
   type EventLog,
   isConversation,
   type RunInfo,
@@ -19,6 +18,7 @@ import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { loadConfig } from "../config/config.ts";
 import type { StatusFields } from "../session-state.ts";
 import type { ServerState } from "./app.ts";
+import { taskTree } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
 import { type TrustCheck, trustError } from "./trust.ts";
 
@@ -42,6 +42,11 @@ export interface StatusHubDeps {
 }
 
 type Env = Record<string, string | undefined>;
+
+/** Не записываем заглушку в журнал: первый ход сам установит название задачи. */
+export function sessionTitle(info: SessionInfo): string {
+  return info.title || (taskTree(info) ? "Новая задача" : "(new session)");
+}
 
 /** Строки статусов сессий и подписчики потока `/stream`. */
 export class StatusHub {
@@ -114,10 +119,12 @@ export class StatusHub {
     const row: SessionStatusRow = {
       id: info.id,
       workdir: info.workdir,
-      title: info.title || "(new session)",
+      title: sessionTitle(info),
       status,
       updated: info.updated,
     };
+    const tree = taskTree(info);
+    if (tree) row.projectRoot = tree.projectRoot;
     if (status === "error") {
       row.error = fields?.error || this.deps.manager.get(info.id)?.error || "";
     }
@@ -161,13 +168,13 @@ export class StatusHub {
   /**
    * Видна ли сессия в списке задач — одно правило для снимка, `?all=1` и `session_status`:
    * разговор (не дочерний запуск) доверенной папки, в котором есть сообщение пользователя
-   * или идёт запуск.
+   * либо идёт запуск или уже создан worktree.
    */
   private shown(info: SessionInfo, cache?: Map<string, boolean>): boolean {
     return (
       isConversation(info) &&
       this.trusted(info.workdir, cache) &&
-      (this.live(info.id) || this.hasSpoken(info.id))
+      (taskTree(info) !== undefined || this.live(info.id) || this.hasSpoken(info.id))
     );
   }
 
@@ -178,15 +185,14 @@ export class StatusHub {
     return this.toRow(info, this.deps.runtimes.store.status(sessionId));
   }
 
-  /**
-   * Видимые сессии всех доверенных папок, новые первыми: разговоры, как `GET /sessions`, и
-   * сессии с идущим запуском, чьё первое сообщение ещё не записано.
-   */
+  /** Сначала отбор, затем лимит. Пустые изолированные задачи видны и после перезапуска. */
   visible(): SessionInfo[] {
     const cache = new Map<string, boolean>();
-    const out = conversations(this.deps.log, undefined, ALL_LIMIT).filter((info) =>
-      this.trusted(info.workdir, cache),
-    );
+    const out: SessionInfo[] = [];
+    for (const info of this.deps.log.list(undefined, -1)) {
+      if (this.shown(info, cache)) out.push(info);
+      if (out.length >= ALL_LIMIT) break;
+    }
     const known = new Set(out.map((info) => info.id));
     for (const id of this.deps.manager.liveSessions()) {
       if (known.has(id)) continue;
