@@ -5,7 +5,7 @@
 import { pyFixed, type Session } from "@luna/core";
 import type { Hono } from "hono";
 import { loadMcp } from "../extensions/mcp.ts";
-import { offlineWarnings } from "../offline.ts";
+import { offlineLauncher, offlineWarnings } from "../offline.ts";
 import type { ServerState } from "./app.ts";
 import { runtimeFor } from "./runtime.ts";
 import { trustError } from "./trust.ts";
@@ -22,11 +22,12 @@ export function usageSummary(session: Session): string {
 /** Строки запуска MCP-серверов сессии (для предупреждений офлайн-режима). */
 function mcpCommands(workdir: string, env: ServerState["env"]): string[] {
   try {
-    return Object.values(loadMcp(workdir, env)).flatMap((spec) =>
-      typeof spec.command === "string"
-        ? [[spec.command, ...(Array.isArray(spec.args) ? spec.args.map(String) : [])].join(" ")]
-        : [],
-    );
+    return Object.values(loadMcp(workdir, env)).flatMap((spec) => {
+      if (typeof spec.command !== "string") return [];
+      const first = Array.isArray(spec.args) ? spec.args[0] : undefined;
+      const launcher = offlineLauncher(first === "dlx" ? `${spec.command} dlx` : spec.command);
+      return launcher ? [launcher] : [];
+    });
   } catch {
     return [];
   }

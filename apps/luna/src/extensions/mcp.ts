@@ -14,6 +14,7 @@ import {
   userConfigDir,
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
+import { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -24,8 +25,26 @@ export function mcpFiles(workdir: string, env: Env): [string, string] {
 
 /** Слитая карта `mcpServers` с развёрнутыми `${VAR}` (проектный побеждает). */
 export function loadMcp(workdir: string, env: Env): Record<string, McpServerSpec> {
+  return mcpSnapshot(workdir, env).servers;
+}
+
+/** Учитывать проектные имена и при горячем добавлении пользовательского сервера. */
+export function mcpSnapshot(
+  workdir: string,
+  env: Env,
+  enabled = switches(workdir, env),
+  trusted = true,
+) {
   try {
-    return loadMcpConfig(mcpFiles(workdir, env), env);
+    const [user, project] = mcpFiles(workdir, env);
+    const local = trusted ? loadMcpConfig([project], env) : {};
+    const merged = { ...loadMcpConfig([user], env), ...local };
+    const configured = new Set(Object.keys(merged));
+    for (const name of configured) {
+      const scope = Object.hasOwn(local, name) ? "project" : "user";
+      if (!enabled({ kind: "mcp", scope, name })) delete merged[name];
+    }
+    return { servers: merged, configured, projectNames: new Set(Object.keys(local)) };
   } catch (err) {
     if (err instanceof McpConfigError) throw new LunaConfigError(err.message);
     throw err;

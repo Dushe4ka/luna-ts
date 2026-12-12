@@ -31,7 +31,7 @@ import { type AbsPath, realpathLoose } from "./platform/paths.ts";
 import { type RunOptions, type RunResult, runArgv } from "./platform/process.ts";
 import { comparePy, pyRepr, pyStr, pyTruthy, rstrip, strip } from "./policy/pystr.ts";
 import { argsPreview, fail, failure, ok, type Tool } from "./tools/base.ts";
-import { isDir, isFile, isWithin } from "./util/fsx.ts";
+import { isDir, isFile, isWithin, isWithinReal } from "./util/fsx.ts";
 import { ensureProjectDir, writeProjectFile } from "./util/projectwrite.ts";
 import { PY_UNPRINTABLE, pyYamlDump, pyYamlLoad } from "./util/pyyaml.ts";
 import { Workspace } from "./workspace.ts";
@@ -75,6 +75,8 @@ export interface SkillDest {
 /** Каталог скилов с областью; более поздний в списке перекрывает имя из раннего. */
 export interface SkillDir extends SkillDest {
   readonly scope: SkillScope;
+  readonly included?: ReadonlySet<string>;
+  readonly enabled?: (name: string) => boolean;
 }
 
 /** Запуск `git clone` (подменяется в тестах); по умолчанию — `runArgv`. */
@@ -204,12 +206,18 @@ function scan(dirs: readonly SkillDir[]): Found[] {
     if (base === null || !isDir(base)) continue;
     const realRoot = project ? realpathLoose(dir.root) : null;
     for (const child of readdirSync(base).sort(comparePy)) {
+      if (dir.included && !dir.included.has(child)) continue;
       const md = skillFile(join(base, child), realRoot);
       if (md === null) continue;
       // Python: `errors="replace"` — битые байты не прячут скил
       const { name, description } = parseFrontmatter(readCapped(md, MAX_SKILL)).meta;
       if (typeof name !== "string" || typeof description !== "string") continue;
       const path = join(dir.dir, child);
+      // Выключенный проектный скил всё равно скрывает одноимённый пользовательский.
+      if (dir.enabled && !dir.enabled(child)) {
+        found.delete(child);
+        continue;
+      }
       found.set(child, {
         info: { name: child, description: strip(description), path, scope: dir.scope },
         realRoot,
@@ -440,6 +448,11 @@ function cloneArgv(source: Source, into: string): string[] {
 }
 
 export interface InstallOptions {
+  /** Не заменять существующую установку. */
+  createOnly?: boolean;
+  onInstalled?: (name: string) => void;
+  /** Копировать локальную папку без git clone. */
+  localFolder?: boolean;
   /** Имя установленного скила вместо имени из источника. */
   name?: string;
   /** Запуск `git clone`; по умолчанию `runArgv` (stdin не наследуется). */
@@ -459,28 +472,34 @@ export async function install(
   opts: InstallOptions = {},
 ): Promise<string> {
   const parsed = parseSource(source, opts.resolve);
+  const folder = opts.localFolder ? expandUser(source) : undefined;
+  if (folder && (!parsed.local || !isDir(folder))) throw new SkillError("expected local folder");
   const skillName = opts.name || parsed.name;
   validateName(skillName);
   const run = opts.run ?? runArgv;
   const tmp = mkdtempSync(join(tmpdir(), "luna-skill-"));
   try {
-    const repo = join(tmp, "repo");
-    const result = await run(cloneArgv(parsed, repo), {
-      // относительный локальный источник — от каталога процесса, как у Python
-      cwd: process.cwd() as AbsPath,
-      timeoutMs: CLONE_TIMEOUT_MS,
-      env: gitEnv(),
-      stderr: "separate",
-    });
-    const stderr = result.stderrText ?? result.output;
-    if (result.exitCode === 127 && stderr.startsWith("failed to start ")) {
-      throw new SkillError("git is required to install skills");
+    const repo = folder ?? join(tmp, "repo");
+    if (!folder) {
+      const result = await run(cloneArgv(parsed, repo), {
+        // относительный локальный источник — от каталога процесса, как у Python
+        cwd: process.cwd() as AbsPath,
+        timeoutMs: CLONE_TIMEOUT_MS,
+        env: gitEnv(),
+        stderr: "separate",
+      });
+      const stderr = result.stderrText ?? result.output;
+      if (result.exitCode === 127 && stderr.startsWith("failed to start ")) {
+        throw new SkillError("git is required to install skills");
+      }
+      if (result.exitCode !== 0) {
+        const why = result.timedOut
+          ? "timed out"
+          : strip(stderr) || `exit status ${result.exitCode}`;
+        throw new SkillError(`git clone failed: ${why}`);
+      }
     }
-    if (result.exitCode !== 0) {
-      const why = result.timedOut ? "timed out" : strip(stderr) || `exit status ${result.exitCode}`;
-      throw new SkillError(`git clone failed: ${why}`);
-    }
-    const src = join(repo, parsed.subdir ?? "");
+    const src = folder ?? join(repo, parsed.subdir ?? "");
     if (!isWithin(realpathLoose(src), realpathLoose(repo))) {
       throw new SkillError(`${pyRepr(source)} points outside the cloned repository`);
     }
@@ -499,11 +518,15 @@ export async function install(
     if (target === null || isLink(target)) {
       throw new SkillError(`${pyRepr(skillName)} escapes the destination directory`);
     }
-    rmSync(target, { recursive: true, force: true });
+    if (folder && isWithinReal(target, src)) {
+      throw new SkillError("destination inside source");
+    }
+    if (!opts.createOnly && !folder) rmSync(target, { recursive: true, force: true });
     copyTree(src, target);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+  opts.onInstalled?.(skillName);
   return `installed skill ${pyRepr(skillName)}`;
 }
 

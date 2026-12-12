@@ -14,8 +14,6 @@ import { resolve } from "node:path";
 import {
   envRedactions,
   expandEnv,
-  loadMcpConfig,
-  McpConfigError,
   McpManager,
   type McpServerSpec,
   pyRepr,
@@ -26,8 +24,9 @@ import { pyTruthy } from "@luna/protocol";
 import { type CliDeps, NOT_TRUSTED_MESSAGE, SIGNAL_EXIT } from "../cli.ts";
 import { loadConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
-import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "../extensions/mcp.ts";
+import { addMcpServer, mcpFiles, mcpSnapshot, removeMcpServer } from "../extensions/mcp.ts";
 import { knownMcp, resolveMcp } from "../extensions/registry.ts";
+import { switches } from "../extensions/switches.ts";
 import { mcpOfflineWarning } from "../offline.ts";
 import { isTrusted } from "../trust.ts";
 import { VERSION } from "../version.ts";
@@ -61,14 +60,8 @@ const MCP: GroupSpec = {
 };
 
 /** Слитые серверы: в доверенной папке — оба файла, иначе только пользовательский. */
-function configured(workdir: string, env: Env, trusted: boolean): Record<string, McpServerSpec> {
-  if (trusted) return loadMcp(workdir, env);
-  try {
-    return loadMcpConfig([mcpFiles(workdir, env)[0]], env);
-  } catch (err) {
-    if (err instanceof McpConfigError) throw new LunaConfigError(err.message);
-    throw err;
-  }
+function configured(workdir: string, env: Env, trusted: boolean) {
+  return mcpSnapshot(workdir, env, switches(workdir, env), trusted);
 }
 
 /** Сигналы, на которые `luna mcp test` закрывает сервер, прежде чем выйти. */
@@ -141,7 +134,7 @@ export async function runMcp(argv: string[], deps: CliDeps): Promise<number> {
   }
   switch (parsed.cmd) {
     case "list": {
-      const names = Object.keys(configured(workdir, env, isTrusted(workdir, env)));
+      const names = Object.keys(configured(workdir, env, isTrusted(workdir, env)).servers);
       deps.out(`configured: ${names.join(", ") || "(none)"}\n`);
       deps.out(`known:      ${knownMcp(env).join(", ")}\n`);
       return 0;
@@ -155,7 +148,7 @@ export async function runMcp(argv: string[], deps: CliDeps): Promise<number> {
     case "test": {
       const name = parsed.args.name as string;
       const trusted = isTrusted(workdir, env);
-      const servers = configured(workdir, env, trusted);
+      const { servers, configured: installed } = configured(workdir, env, trusted);
       // Python `configured.get(name) or resolve_mcp(name)`
       let spec = Object.hasOwn(servers, name) ? servers[name] : undefined;
       if (!pyTruthy(spec)) spec = undefined;
@@ -171,6 +164,11 @@ export async function runMcp(argv: string[], deps: CliDeps): Promise<number> {
         // сервер только в проектном файле недоверенной папки: не запускать его код
         if (!trusted && existsSync(mcpFiles(workdir, env)[1])) {
           deps.err(`${NOT_TRUSTED_MESSAGE}\n`);
+          return 1;
+        }
+        // Не подменять выключенную запись одноимённым сервером из каталога.
+        if (installed.has(name)) {
+          deps.err("MCP server disabled\n");
           return 1;
         }
         const entry = resolveMcp(name, env);

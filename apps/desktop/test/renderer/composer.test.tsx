@@ -955,3 +955,15 @@ test("D2: отказ сохраняет подпись, неизвестный �
   expect(form.input().value).toBe("");
   expect(form.ui.queryByText(file.name)).toBeNull();
 });
+
+test("Попросить Luna дополняет только свой черновик без отправки", async () => {
+  const { requestExtensionDraft } = await import("../../src/renderer/src/state/extension-draft.ts");
+  const { input, type, calls } = await mount();
+  await type("Мой текст");
+  expect(requestExtensionDraft("another")).toBe(false);
+  await act(async () => {
+    expect(requestExtensionDraft(SID)).toBe(true);
+  });
+  expect(input().value).toBe("Мой текст\n\nПомоги подключить скил или MCP: ");
+  expect(calls.send).toHaveLength(0);
+});

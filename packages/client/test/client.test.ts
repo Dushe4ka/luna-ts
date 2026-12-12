@@ -564,3 +564,34 @@ describe("portability guard", () => {
     for (const code of good) expect(FORBIDDEN.test(code)).toBe(false);
   });
 });
+
+test("extensions: id сессии, проверка команд и фильтрация лишних полей ответа", async () => {
+  const calls: Call[] = [];
+  const item = {
+    name: "docs",
+    kind: "mcp",
+    scope: "project",
+    enabled: true,
+    shadowed: false,
+  } as const;
+  const api = client(
+    serve(
+      () => Response.json({ items: [{ ...item, env: { KEY: "private" } }], offline: false }),
+      calls,
+    ),
+  );
+  expect(await api.extensions("a/b")).toEqual({ items: [item], offline: false });
+  const change = {
+    action: "connect",
+    scope: "user",
+    mode: "command",
+    name: "local",
+    value: "local-server",
+  } as const;
+  await api.changeExtension("a/b", change);
+  await expect(api.changeExtension("a/b", { ...change, value: "  " })).rejects.toThrow();
+  expect(calls.map(({ method, path, body }) => [method, path, body])).toEqual([
+    ["GET", "/sessions/a%2Fb/extensions", null],
+    ["POST", "/sessions/a%2Fb/extensions", change],
+  ]);
+});

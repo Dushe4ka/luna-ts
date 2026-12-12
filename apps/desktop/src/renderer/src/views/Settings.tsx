@@ -10,16 +10,24 @@ import type { OpenTask } from "../state/projects.ts";
 import { useSettings } from "../state/settings.ts";
 import { Access } from "./settings/Access.tsx";
 import { Appearance, type ThemeControl } from "./settings/Appearance.tsx";
+import { Extensions } from "./settings/Extensions.tsx";
 import { ModelServer } from "./settings/ModelServer.tsx";
 import { Offline } from "./settings/Offline.tsx";
 import { Projects } from "./settings/Projects.tsx";
 
-export type SettingsSection = "model" | "offline" | "access" | "projects" | "appearance";
+export type SettingsSection =
+  | "extensions"
+  | "model"
+  | "offline"
+  | "access"
+  | "projects"
+  | "appearance";
 
 export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
   { id: "model", label: "Модель и сервер" },
   { id: "offline", label: "Без интернета" },
   { id: "access", label: "Доступ" },
+  { id: "extensions", label: "Скилы и MCP" },
   { id: "projects", label: "Проекты" },
   { id: "appearance", label: "Внешний вид" },
 ];
@@ -68,6 +76,9 @@ export function Settings({
       break;
     case "access":
       panel = <Access client={client} settings={settings} patch={patch} />;
+      break;
+    case "extensions":
+      panel = <Extensions key={task?.id} client={client} task={task} onClose={onClose} />;
       break;
     case "projects":
       panel = <Projects client={client} />;

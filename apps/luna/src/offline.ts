@@ -31,9 +31,14 @@ export function isRemoteSource(source: string, cwd: string): boolean {
   return !existsSync(resolve(cwd, source));
 }
 
+/** В состояние Desktop передаём только известное имя, без аргументов и секретов. */
+export function offlineLauncher(cmd: string): string | undefined {
+  return FETCHERS.exec(cmd.trim())?.[0];
+}
+
 /** Предупреждение про команду MCP-сервера, которая качает пакет (`npx`/`uvx`), или `null`. */
 export function mcpOfflineWarning(cmd: string): string | null {
-  if (!FETCHERS.test(cmd.trim())) return null;
+  if (!offlineLauncher(cmd)) return null;
   return `MCP server command "${cmd}" needs the internet unless the package is already downloaded`;
 }
 

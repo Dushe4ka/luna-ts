@@ -259,6 +259,7 @@ async function launch(
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
     runtime.beginTurn();
+    if (runtime.extensionsPending && runtime.currentBundle) await runtime.rebuild();
     // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
     bundle = await runtime.bundle();
     prepared = deps.prepareTurn(runtime.state, body.content, {

@@ -30,6 +30,7 @@ import {
   useCommands,
   useTaskState,
 } from "../state/commands.ts";
+import { listenForExtensionDraft } from "../state/extension-draft.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
@@ -169,6 +170,17 @@ function SessionComposer({
   const disabled = reason !== null;
   const attachmentsReady = draft.cards.every((card) => card.phase === "ready");
   const draftLocked = sendingFiles || unknown !== null;
+  useEffect(() => {
+    if (disabled || draftLocked) return;
+    return listenForExtensionDraft(sessionId, () => {
+      const prompt = "Помоги подключить скил или MCP: ";
+      const value = text ? `${text}\n\n${prompt}` : prompt;
+      setText(value);
+      setCaret(value.length);
+      nextCaret.current = value.length;
+      requestAnimationFrame(() => field.current?.focus());
+    });
+  }, [disabled, draftLocked, sessionId, text]);
 
   // ---------- подсказки ----------
 

@@ -33,6 +33,7 @@ export interface ExtensionToolsOptions {
   fetch?: typeof fetch;
   /** Запуск `git` при установке скила (тесты). */
   skillRunner?: SkillRunner;
+  skills?: () => { scope: string; name: string }[];
   /** Режим «Без интернета»: нет `web_search`, скилы по сети не ставятся. */
   offline?: boolean;
 }
@@ -162,6 +163,7 @@ function manageSkills(
   env: Env,
   run: SkillRunner | undefined,
   offline: boolean,
+  skills: ExtensionToolsOptions["skills"],
 ): Tool {
   return jsonTool({
     name: "manage_skills",
@@ -187,14 +189,26 @@ function manageSkills(
       const name = optStr(args, "name");
       const source = optStr(args, "source");
       if (args.action === "list") {
-        const installed = listSkills(root, env)
-          .map(([scope, skill]) => `${skill} (${scope})`)
+        const installed = (
+          skills?.() ?? listSkills(root, env).map(([scope, name]) => ({ scope, name }))
+        )
+          .map(({ scope, name }) => `${name} (${scope})`)
           .join(", ");
         return ok(`installed: ${installed || "(none)"}\nknown: ${knownSkills(env).join(", ")}`);
       }
       if (args.action === "remove") {
-        if (name && removeSkill(name, { workdir: root, env })) {
-          live.skillsChanged();
+        const scope = skills?.().find((skill) => skill.name === name)?.scope;
+        const onlyScope = scope === "user" || scope === "project" ? scope : undefined;
+        if (
+          name &&
+          (!skills || onlyScope) &&
+          removeSkill(name, {
+            ...(onlyScope ? { onlyScope } : {}),
+            workdir: root,
+            env,
+            onRemoved: (scope) => live.skillsChanged({ scope, name, removed: true }),
+          })
+        ) {
           return ok(`removed ${pyRepr(name)}`);
         }
         return fail(`${name === undefined ? "None" : pyRepr(name)} is not installed`);
@@ -205,6 +219,7 @@ function manageSkills(
       let message: string;
       try {
         message = await installSkill(target, {
+          onInstalled: (name) => live.skillsChanged({ scope: "user", name }),
           name: source ? name : undefined,
           workdir: root,
           env,
@@ -214,7 +229,6 @@ function manageSkills(
         if (err instanceof LunaConfigError) return fail(err.message);
         throw err;
       }
-      live.skillsChanged();
       return ok(message);
     },
   });
@@ -224,7 +238,10 @@ function manageSkills(
 export function makeExtensionTools(live: LiveExtensions, opts: ExtensionToolsOptions = {}): Tool[] {
   const env = opts.env ?? process.env;
   const offline = opts.offline === true;
-  const tools = [manageMcp(live, env, offline), manageSkills(live, env, opts.skillRunner, offline)];
+  const tools = [
+    manageMcp(live, env, offline),
+    manageSkills(live, env, opts.skillRunner, offline, opts.skills),
+  ];
   if (!offline) {
     tools.push(
       makeWebSearch({

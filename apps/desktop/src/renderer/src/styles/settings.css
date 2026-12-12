@@ -646,3 +646,29 @@
 .st-card .st-list__row + .st-list__row {
   border-top: 1px solid var(--border);
 }
+
+.extensions,
+.extension-preview {
+  overflow-wrap: anywhere;
+}
+
+.extensions .st-fields {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.extensions .st-switch {
+  max-width: 100%;
+}
+
+.extensions .st-switch,
+.extensions .btn,
+.extensions .st-field .st-input {
+  min-height: 44px;
+}
+
+.extension-preview {
+  max-height: 45vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  user-select: text;
+}
