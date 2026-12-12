@@ -293,6 +293,12 @@ describe("offline: /state", () => {
       join(e.XDG_CONFIG_HOME as string, "luna", "config.toml"),
       '[network]\noffline = true\n\n[model]\nprovider = "anthropic"\n',
     );
+    writeFileSync(
+      join(e.XDG_CONFIG_HOME as string, "luna", "mcp.json"),
+      JSON.stringify({
+        mcpServers: { docs: { command: "npx", args: ["--key", "private-demo-value"] } },
+      }),
+    );
     const s = serve(makeApp(e, {}));
     try {
       const created = await s.fetch("/sessions", {
@@ -302,6 +308,8 @@ describe("offline: /state", () => {
       const { id } = (await created.json()) as { id: string };
       const resp = await s.fetch(`/sessions/${id}/state?workdir=${encodeURIComponent(wd)}`);
       const body = (await resp.json()) as { offline: boolean; warnings: string[] };
+      expect(body.warnings.join(" ")).toContain("npx");
+      expect(JSON.stringify(body)).not.toContain("private-demo-value");
       expect(body.offline).toBe(true);
       expect(body.warnings).toContain(
         'provider "anthropic" is not on the local network — it will not work offline',

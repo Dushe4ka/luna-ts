@@ -161,6 +161,18 @@ export class SessionRuntime {
   private readonly store: SessionStateStore;
   private readonly build: SessionBuild;
   private readonly materialsOf: () => string | null;
+  private extensionVersion = 0;
+  private builtVersion = 0;
+
+  /** Текущий ход и его фоновые задачи продолжают работать со старым агентом. */
+  invalidateExtensions(): void {
+    this.extensionVersion++;
+  }
+
+  get extensionsPending(): boolean {
+    return this.extensionVersion !== this.builtVersion;
+  }
+
   private bundleValue: AgentBundle | null = null;
   private readonly bundleLock = new AsyncLock();
   /** Закрытия старых бандлов, отложенные до конца их фоновых задач. */
@@ -188,7 +200,13 @@ export class SessionRuntime {
     this.state = state;
     this.session = session;
     this.store = opts.store;
-    this.build = opts.build;
+    this.build = async (runtime) => {
+      // Изменение во время асинхронной сборки должно остаться до следующего хода.
+      const version = this.extensionVersion;
+      const bundle = await opts.build(runtime);
+      this.builtVersion = version;
+      return bundle;
+    };
     this.env = opts.env;
     this.materialStore = opts.materialStore;
     this.undoOff = opts.undoOff ?? null;
@@ -854,7 +872,15 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       background: runtime.background,
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
       previous: runtime.currentBundle,
-      onWarn: (text) => console.warn(`${runtime.id}: ${text}`),
+      onWarn: (text) => {
+        // Сохраняем имя и стадию сбоя без stderr процесса, URL и аргументов.
+        const summary = /^MCP server '[\w.-]+' (?:did not start|stopped|needs authorisation)/.exec(
+          text,
+        );
+        console.warn(
+          `${runtime.id}: ${text.startsWith("MCP ") ? (summary?.[0] ?? "MCP warning") : text}`,
+        );
+      },
       planFlag: () => runtime.state.plan,
       extraSystem: () => runtime.personalNote(),
       ...(runtime.materialStore

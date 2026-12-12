@@ -75,9 +75,10 @@ import {
   makeOnRecorded,
   openJournal,
 } from "./extensions/autoprofiles.ts";
-import { loadMcp, mcpRedactions } from "./extensions/mcp.ts";
-import { skillDirs } from "./extensions/skills.ts";
+import { mcpRedactions, mcpSnapshot } from "./extensions/mcp.ts";
+import { type SkillChange, skillDirs, skillSnapshot } from "./extensions/skills.ts";
 import { SubagentCatalog } from "./extensions/subagents.ts";
+import { switches } from "./extensions/switches.ts";
 import { makeExtensionTools } from "./extensions/tools.ts";
 import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
 import { VERSION } from "./version.ts";
@@ -115,7 +116,7 @@ export interface LiveExtensions {
    */
   mcpRemoved(name: string): Promise<{ error: string } | undefined>;
   /** Скилы изменились: системный промпт пересобирается перед следующим шагом. */
-  skillsChanged(): void;
+  skillsChanged(change?: SkillChange): void;
 }
 
 /** Агент и ресурсы, которые закрываются вместе с ним. */
@@ -231,7 +232,7 @@ function reusableManager(
 }
 
 /** Обёртка инструмента: после успешного вызова — `after()` (память, скил → промпт). */
-function onSuccess(tool: Tool, after: () => void): Tool {
+function onSuccess(tool: Tool, after: (args: Record<string, unknown>) => void): Tool {
   return {
     name: tool.name,
     description: tool.description,
@@ -240,7 +241,7 @@ function onSuccess(tool: Tool, after: () => void): Tool {
     describe: (args) => tool.describe(args),
     async invoke(ctx, args) {
       const out = await tool.invoke(ctx, args);
-      if (!out.isError) after();
+      if (!out.isError) after(args);
       return out;
     },
   };
@@ -395,7 +396,8 @@ export async function buildAgent(
       appendRule(projectRules, rule, "allow", undefined, wholeTools);
     },
   });
-  const dirs = () => skillDirs(workdir, env);
+  const enabled = switches(workdir, env);
+  const { dirs, refresh } = skillSnapshot(workdir, env, enabled);
   // агент появляется ниже; инструменты и горячее подключение обращаются к нему при вызове
   let built: Agent | undefined;
   let live: LiveExtensions | undefined;
@@ -404,7 +406,7 @@ export async function buildAgent(
   const lateLive: LiveExtensions = {
     mcpAdded: (name, spec) => (live as LiveExtensions).mcpAdded(name, spec),
     mcpRemoved: (name) => (live as LiveExtensions).mcpRemoved(name),
-    skillsChanged: () => live?.skillsChanged(),
+    skillsChanged: (change) => live?.skillsChanged(change),
   };
   // новая заметка памяти или скил — в системном промпте со следующего шага
   const tools: Tool[] = [
@@ -416,9 +418,17 @@ export async function buildAgent(
         const { dir, root } = dirs()[project ? 1 : 0] as SkillDir;
         return { dir, root };
       }),
-      invalidate,
+      (args) =>
+        lateLive.skillsChanged({
+          scope: args.project === false ? "user" : "project",
+          name: String(args.name),
+        }),
     ),
-    ...makeExtensionTools(lateLive, { env, offline: config.offline }),
+    ...makeExtensionTools(lateLive, {
+      env,
+      offline: config.offline,
+      skills: () => discover(dirs()),
+    }),
   ];
   if (opts.materials) {
     const { store, personalRoot } = opts.materials;
@@ -504,7 +514,7 @@ export async function buildAgent(
     baseProvider = provider;
   }
   provider = wrap(provider);
-  const servers = loadMcp(workdir, env);
+  const { servers, projectNames } = mcpSnapshot(workdir, env, enabled);
   const mcpOptions: McpManagerOptions = {
     onWarn,
     redactions: mcpRedactions(workdir, env),
@@ -584,6 +594,9 @@ export async function buildAgent(
       slot,
       mcpTools,
       makeManager,
+      projectNames,
+      refresh,
+      enabled,
       onWarn,
       env,
     });
@@ -637,6 +650,9 @@ async function closeBundle(slot: McpSlot, sandbox: Sandbox): Promise<void> {
 }
 
 interface LiveDeps {
+  projectNames: ReadonlySet<string>;
+  refresh: LiveExtensions["skillsChanged"];
+  enabled: ReturnType<typeof switches>;
   agent: Agent;
   slot: McpSlot;
   mcpTools: Set<Tool>;
@@ -659,6 +675,8 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
   };
   return {
     async mcpAdded(name, spec) {
+      if (deps.projectNames.has(name)) return { error: "MCP shadowed by project" };
+      if (!deps.enabled({ kind: "mcp", scope: "user", name })) return { error: "MCP disabled" };
       if (slot.closed) return { error: CLOSED };
       if (slot.manager === undefined) slot.manager = deps.makeManager({});
       const manager = slot.manager;
@@ -681,9 +699,11 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
     },
     async mcpRemoved(name) {
       if (slot.closed) return { error: CLOSED };
+      if (deps.projectNames.has(name)) return;
       if (slot.manager !== undefined) await detach(slot.manager, name);
     },
-    skillsChanged() {
+    skillsChanged(change) {
+      deps.refresh(change);
       agent.invalidateSystem();
     },
   };

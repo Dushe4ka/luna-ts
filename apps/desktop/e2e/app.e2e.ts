@@ -1,6 +1,6 @@
 // e2e: настоящее окно Electron (собранное, app:// с CSP) + настоящий сервер Luna + поддельная
 // модель. Один запуск приложения на все сценарии: они идут по порядку и продолжают друг друга.
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ElectronApplication, expect, type Locator, type Page, test } from "@playwright/test";
 import {
@@ -342,6 +342,34 @@ test("6б. «Доступ»: правило сохраняется (PUT /permiss
   await expect(settings.getByRole("alert")).toHaveCount(0);
 });
 
+test("D3.1. Установка локального скила после подтверждения и сохранение переключателя", async () => {
+  const source = join(e2e.root, "demo-skill");
+  mkdirSync(source);
+  writeFileSync(
+    join(source, "SKILL.md"),
+    "---\nname: demo-skill\ndescription: Local example\n---\nExample",
+  );
+  const settings = page.getByRole("region", { name: "Настройки" });
+  const open = settings.getByRole("button", { name: "Скилы и MCP" });
+  await open.click();
+  await settings.getByRole("button", { name: "Подключить", exact: true }).click();
+  await settings.getByLabel("Способ").selectOption("install");
+  await settings.getByLabel("Путь к папке").fill(source);
+  await settings.getByRole("button", { name: "Проверить", exact: true }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText(source);
+  const toggle = settings.getByRole("switch", { name: /demo-skill/ });
+  await expect(toggle).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Установить" }).click();
+  await expect(toggle).toBeChecked();
+  await settings.getByText("demo-skill", { exact: true }).click();
+  await expect(toggle).not.toBeChecked();
+  await settings.getByRole("button", { name: "Доступ" }).click();
+  await open.click();
+  await expect(toggle).toBeAttached();
+  await expect(toggle).not.toBeChecked();
+});
+
 test("5. «Без интернета» — под полем ввода «Офлайн»", async () => {
   const settings = page.getByRole("region", { name: "Настройки" });
   await settings.getByRole("button", { name: "Без интернета" }).click();
@@ -353,6 +381,17 @@ test("5. «Без интернета» — под полем ввода «Офл
   await expect(settings).toBeHidden();
   // открыта задача «Личного» из сценария 4
   await expect(page.locator(".status-line__offline")).toHaveText("Офлайн");
+});
+
+test("D3.1. Просьба к Luna дополняет черновик без отправки", async () => {
+  await composer().fill("Мой текст");
+  await rail().getByRole("button", { name: "Настройки" }).click();
+  const settings = page.getByRole("region", { name: "Настройки" });
+  await settings.getByRole("button", { name: "Скилы и MCP" }).click();
+  await settings.getByRole("button", { name: "Попросить Luna" }).click();
+  await expect(settings).toBeHidden();
+  await expect(composer()).toHaveValue(/^Мой текст\s+Помоги подключить/);
+  await composer().fill("");
 });
 
 test("8. сервер упал — баннер поверх «Мастерской», после перезапуска всё работает", async () => {

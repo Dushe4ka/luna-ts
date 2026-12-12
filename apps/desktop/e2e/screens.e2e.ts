@@ -298,6 +298,7 @@ for (const { id: theme, label } of THEMES) {
         ["model", "Модель и сервер"],
         ["offline", "Без интернета"],
         ["access", "Доступ"],
+        ["extensions", "Скилы и MCP"],
         ["projects", "Проекты"],
         ["appearance", "Внешний вид"],
       ] as const;

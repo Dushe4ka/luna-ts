@@ -332,6 +332,27 @@ model's context — except undone turns. An id the server has never seen is crea
   ]}
 ```
 
+### Session extensions (Desktop D3.1)
+
+`GET /sessions/:id/extensions` reads the trusted session's extension list without
+starting a model or MCP server. The response contains `offline` and `items`.
+Each item identifies a `kind` (`skill` or `mcp`), a `scope` (`user` or `project`)
+and a `name`. Use `enabled` for the saved switch and `shadowed` for name
+collisions. Optional MCP status is `pending`, `connected`, `error` or `offline`.
+Commands, environment variables, URLs and process output are omitted.
+
+`POST /sessions/:id/extensions` accepts one operation and returns the updated
+list. All operations require a scope.
+
+| action | other fields |
+| --- | --- |
+| `toggle` | `kind`, `name`, `enabled` (boolean) |
+| `connect` | MCP `name`, `mode` (`command`, `fastmcp` or `url`), `value` |
+| `install` | skill source in `value` |
+
+Changes apply to subsequent turns. Refresh the list after a lost response
+before retrying an installation.
+
 ### Session materials and submissions (Desktop D2)
 
 All routes require the same bearer authentication. The server scopes each

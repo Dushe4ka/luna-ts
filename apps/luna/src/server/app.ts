@@ -23,6 +23,7 @@ import { bypassProxyFor } from "../noproxy.ts";
 import { dbPath } from "../store.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { extensionRoutes } from "./extensions.ts";
 import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
 import { permissionRoutes } from "./permissions.ts";
 import { projectRoutes } from "./projects.ts";
@@ -183,6 +184,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   });
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
+  extensionRoutes(app, state);
   materialRoutes(app, state);
   credentialRoutes(app, state);
   turnRoutes(app, state);

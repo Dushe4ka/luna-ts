@@ -10,6 +10,8 @@
 import {
   type CommandInfo,
   type CommandResultWire,
+  ExtensionChange,
+  ExtensionList,
   Material,
   MaterialList,
   type Permissions,
@@ -46,6 +48,8 @@ import {
 export type {
   CommandInfo,
   CommandResultWire,
+  ExtensionChange,
+  ExtensionList,
   Material,
   MaterialErrorCode,
   MaterialList,
@@ -349,6 +353,17 @@ export class LunaClient {
   async history(sessionId: string, workdir: string): Promise<JsonObject[]> {
     const path = `/sessions/${seg(sessionId)}/messages`;
     return field(await this.json("GET", path, { query: { workdir } }), "messages") as JsonObject[];
+  }
+
+  async extensions(sessionId: string): Promise<ExtensionList> {
+    const path = `/sessions/${seg(sessionId)}/extensions`;
+    return validated(ExtensionList, await this.json("GET", path), "extensions");
+  }
+
+  async changeExtension(sessionId: string, change: ExtensionChange): Promise<ExtensionList> {
+    const path = `/sessions/${seg(sessionId)}/extensions`;
+    const body = validated(ExtensionChange, change, "extension change");
+    return validated(ExtensionList, await this.json("POST", path, { body }, 120_000), "extensions");
   }
 
   /** Черновики, отправленные входы и опубликованные результаты. */

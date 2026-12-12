@@ -17,6 +17,7 @@ import {
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
 import { resolveSkill } from "./registry.ts";
+import type { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -38,6 +39,9 @@ export function listSkills(workdir: string, env: Env): Array<[string, string, st
 }
 
 export interface InstallOptions {
+  onInstalled?: (name: string) => void;
+  createOnly?: boolean;
+  localFolder?: boolean;
   name?: string | undefined;
   project?: boolean;
   workdir: string;
@@ -58,6 +62,9 @@ export async function installSkill(source: string, opts: InstallOptions): Promis
       source,
       { dir, root },
       {
+        ...(opts.onInstalled ? { onInstalled: opts.onInstalled } : {}),
+        createOnly: !!opts.createOnly,
+        localFolder: !!opts.localFolder,
         ...(opts.name ? { name: opts.name } : {}),
         ...(opts.run ? { run: opts.run } : {}),
         resolve: (name) => resolveSkill(name, opts.env),
@@ -70,16 +77,59 @@ export async function installSkill(source: string, opts: InstallOptions): Promis
   return `${message} (${scope}).`;
 }
 
-/** Удалить скил: сначала из выбранной области, затем из другой. Был ли он. */
+/** При onlyScope удалять строго из указанной области. CLI сохраняет поиск в обеих. */
 export function removeSkill(
   name: string,
-  opts: { project?: boolean; workdir: string; env: Env },
+  opts: {
+    project?: boolean;
+    onlyScope?: SkillDir["scope"];
+    workdir: string;
+    env: Env;
+    onRemoved?: (scope: SkillDir["scope"]) => void;
+  },
 ): boolean {
   const dirs = skillDirs(opts.workdir, opts.env);
   try {
-    return removeCore(name, opts.project ? [...dirs].reverse() : dirs);
+    for (const dir of opts.project ? [...dirs].reverse() : dirs) {
+      if (opts.onlyScope && dir.scope !== opts.onlyScope) continue;
+      if (removeCore(name, [dir])) {
+        opts.onRemoved?.(dir.scope);
+        return true;
+      }
+    }
+    return false;
   } catch (err) {
     if (err instanceof SkillError) return false;
     throw err;
   }
+}
+
+export interface SkillChange {
+  scope: SkillDir["scope"];
+  name: string;
+  removed?: boolean;
+}
+
+/** Новые каталоги Desktop видны после пересборки, установки инструментами — сразу. */
+export function skillSnapshot(workdir: string, env: Env, enabled: ReturnType<typeof switches>) {
+  const sources = skillDirs(workdir, env);
+  const names = { user: new Set<string>(), project: new Set<string>() };
+  const refresh = (change?: SkillChange) => {
+    if (change) {
+      const scope = names[change.scope];
+      if (change.removed) scope.delete(change.name);
+      else scope.add(change.name);
+      return;
+    }
+    for (const dir of sources)
+      names[dir.scope] = new Set(discover([dir]).map((skill) => skill.name));
+  };
+  refresh();
+  const dirs = () =>
+    sources.map((dir) => ({
+      ...dir,
+      included: names[dir.scope],
+      enabled: (name: string) => enabled({ kind: "skill", scope: dir.scope, name }),
+    }));
+  return { dirs, refresh };
 }
