@@ -15,6 +15,8 @@ export function withDom(): void {
   });
   afterEach(() => cleanup());
   afterAll(async () => {
+    // После cleanup React Scheduler ещё может читать window.event в очереди setImmediate.
+    await new Promise<void>((resolve) => setImmediate(resolve));
     if (GlobalRegistrator.isRegistered) await GlobalRegistrator.unregister();
   });
 }

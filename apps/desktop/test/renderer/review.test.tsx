@@ -87,11 +87,15 @@ test("Коммит только выбранного файла после по�
   fireEvent.click(ui.getByText("Коммит (1)"));
   fireEvent.input(ui.getByLabelText("Сообщение коммита"), { target: { value: " fix " } });
   expect(calls).toHaveLength(0);
-  fireEvent.click(ui.getByText("Подтвердить коммит"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Подтвердить коммит"));
+  });
   expect((await ui.findByRole("alert")).textContent).toContain("устарели");
   expect(calls).toEqual([{ action: "commit", paths: ["a b.ts"], revision: "rev", message: "fix" }]);
   expect((ui.getByText("Подтвердить коммит") as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(ui.getByText("Обновить"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Обновить"));
+  });
   await ui.findByText("Коммит (0)");
 });
 
@@ -113,9 +117,13 @@ test("Отправка ветки и черновик PR только по по�
   fireEvent.input(ui.getByLabelText("Заголовок PR"), { target: { value: "Fix" } });
   fireEvent.input(ui.getByLabelText("Описание PR"), { target: { value: "Details" } });
   expect(calls).toHaveLength(0);
-  fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  });
   expect((await ui.findByRole("alert")).textContent).toContain("офлайн");
-  fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  });
   await ui.findByText(/example.test/);
   expect(calls).toEqual(
     Array(2).fill({ action: "pr", title: "Fix", body: "Details", revision: "rev" }),
@@ -205,7 +213,9 @@ test("Конфликт индекса объясняется, после обн�
   await commit();
   expect((await ui.findByRole("alert")).textContent).toContain("индекс Git");
   conflict = false;
-  fireEvent.click(ui.getByText("Обновить"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Обновить"));
+  });
   await ui.findByText("Коммит (0)");
   await commit();
   await ui.findByText("Коммит создан.");
@@ -231,7 +241,9 @@ test("До отправки видны репозиторий и базовая 
   expect(ui.getByText("release/next")).toBeTruthy();
   expect(calls).toBe(0);
   fireEvent.input(ui.getByLabelText("Заголовок PR"), { target: { value: "Fix" } });
-  fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  await act(async () => {
+    fireEvent.click(ui.getByText("Отправить ветку и создать черновик PR"));
+  });
   const alert = await ui.findByRole("alert");
   expect(alert.textContent).toContain("Ветка уже отправлена");
   expect(alert.textContent).toContain("проверьте PR на GitHub");
