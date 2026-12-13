@@ -15,6 +15,16 @@ export const ReviewFile = z.object({
   truncated: z.boolean(),
 });
 export type ReviewFile = z.output<typeof ReviewFile>;
+
+const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const offset = z.number().int().nonnegative().max(1_000_000);
+export const ReviewQuery = z.discriminatedUnion("view", [
+  z.strictObject({ view: z.literal("task") }),
+  z.strictObject({ view: z.literal("history"), offset: offset.optional() }),
+  z.strictObject({ view: z.literal("commit"), oid }),
+]);
+export type ReviewQuery = z.output<typeof ReviewQuery>;
+
 export const Review = z.object({
   branch: z.string(),
   isolated: z.boolean(),
@@ -24,6 +34,21 @@ export const Review = z.object({
   prUrl: z.string().optional(),
   prTarget: z.string().optional(),
   baseBranch: z.string().optional(),
+  history: z
+    .array(
+      z.object({
+        oid,
+        subject: z.string(),
+        author: z.string(),
+        time: z.number().int(),
+      }),
+    )
+    .max(30)
+    .optional(),
+  nextOffset: offset.optional(),
+  base: z.union([oid, z.literal("")]).optional(),
+  initialDirty: z.boolean().optional(),
+  historyHead: oid.optional(),
   commits: z.number().int().nonnegative(),
   truncated: z.boolean(),
 });

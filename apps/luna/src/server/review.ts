@@ -1,10 +1,10 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AbsPath, EventLog, SessionInfo } from "@luna/core";
-import { ReviewAction } from "@luna/protocol";
+import { ReviewAction, ReviewQuery } from "@luna/protocol";
 import type { Hono } from "hono";
 import { userOffline } from "../config/config.ts";
-import type { TaskTree } from "../review/git.ts";
+import type { ReviewBase, TaskTree } from "../review/git.ts";
 import type { ServerState } from "./app.ts";
 import { type TrustCheck, trustError } from "./trust.ts";
 
@@ -41,6 +41,9 @@ export function withTaskTrust(check: TrustCheck | null, log: EventLog): TrustChe
 }
 
 const errors = new Map<string, number>([
+  ["review_base_missing", 409],
+  ["review_diverged", 409],
+  ["invalid_commit", 400],
   ["not_git", 400],
   ["offline_pr", 403],
   ["git_failed", 500],
@@ -62,6 +65,20 @@ export function gitError(err: unknown, fallback = "git_failed"): Response {
 export function reviewRoutes(app: Hono, state: ServerState): void {
   app.on(["GET", "POST"], "/sessions/:id/review", async (c) => {
     const post = c.req.method === "POST";
+    const params = new URL(c.req.url).searchParams;
+    let query: ReviewQuery | undefined;
+    if (params.size) {
+      const values = Object.fromEntries(params);
+      const parsed = ReviewQuery.safeParse({
+        ...values,
+        ...(values.offset !== undefined && /^\d+$/.test(values.offset)
+          ? { offset: Number(values.offset) }
+          : {}),
+      });
+      if (post || params.size !== Object.keys(values).length || !parsed.success)
+        return c.json({ error: "bad_request" }, 400);
+      query = parsed.data;
+    }
     const input = post ? ReviewAction.safeParse(await c.req.raw.json().catch(() => null)) : null;
     if (input && !input.success) return c.json({ error: "bad_request" }, 400);
     const id = c.req.param("id");
@@ -100,7 +117,13 @@ export function reviewRoutes(app: Hono, state: ServerState): void {
       const git = state.reviewGit;
       const review = input
         ? await git.performReview(workdir, state.env, input.data, tree)
-        : await git.readReview(workdir, state.env, tree);
+        : await git.readReview(
+            workdir,
+            state.env,
+            tree,
+            query,
+            info.meta.reviewBase as ReviewBase | undefined,
+          );
       return c.json(review.canPr && userOffline(state.env) ? { ...review, canPr: false } : review);
     } catch (err) {
       return gitError(err);

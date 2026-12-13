@@ -645,3 +645,48 @@ test("изолированная сессия и ревью используют
     ["POST", "/sessions/a%2Fb/review", input],
   ]);
 });
+
+test("review передаёт параметры режима, сохраняя нулевое смещение и метаданные", async () => {
+  const calls: Call[] = [];
+  const oid = "ab".repeat(32);
+  const page = {
+    branch: "main",
+    isolated: false,
+    files: [],
+    revision: "rev",
+    canPr: false,
+    commits: 1,
+    truncated: false,
+    history: [{ oid, subject: "first", author: "Alice", time: 1700000000 }],
+    nextOffset: 30,
+    historyHead: oid,
+    base: "",
+    initialDirty: true,
+  };
+  const api = client(serve(() => Response.json(page), calls));
+  await api.review("a/b");
+  await api.review("a/b", { view: "task" });
+  expect(await api.review("a/b", { view: "history" })).toEqual(page);
+  await api.review("a/b", { view: "history", offset: page.nextOffset });
+  await api.review("a/b", { view: "commit", oid });
+  await expect(api.review("a/b", { view: "history", offset: -1 })).rejects.toThrow();
+  await expect(api.review("a/b", { view: "commit", oid: "HEAD" })).rejects.toThrow();
+  const extra = { view: "task", oid } as const;
+  await expect(api.review("a/b", extra)).rejects.toThrow();
+  expect(calls.map((c) => c.params)).toEqual([
+    {},
+    { view: "task" },
+    { view: "history", offset: "0" },
+    { view: "history", offset: "30" },
+    { view: "commit", oid },
+  ]);
+  for (const call of calls)
+    expect([call.method, call.path, call.body]).toEqual(["GET", "/sessions/a%2Fb/review", null]);
+});
+
+test("review сохраняет коды ошибок просмотра", async () => {
+  for (const error of ["review_base_missing", "review_diverged", "invalid_commit"]) {
+    const api = client(serve(() => Response.json({ error }, { status: 409 })));
+    expect((await caught(api.review("s", { view: "task" }))).code).toBe(error);
+  }
+});

@@ -53,7 +53,7 @@ export interface ServerState {
   readonly env: Env;
   readonly log: EventLog;
   readonly reviewing: Map<string, string>;
-  reviewGit: typeof reviewGit;
+  reviewGit: Pick<typeof reviewGit, "readReview" | "performReview" | "createTaskTree">;
   readonly materials: MaterialStore;
   readonly materialJobs: MaterialJobs;
   readonly manager: AgentManager;

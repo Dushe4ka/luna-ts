@@ -185,7 +185,7 @@ test("До подтверждения сервера смена locked и пов
   expect(field.value).toBe("Сохрани текст");
   expect(ui.getByText(/Комментарий не отправлен/)).toBeTruthy();
   fireEvent.click(send);
-  await ui.findByText("Нет незакоммиченных изменений.");
+  await ui.findByText("Нет изменений.");
   expect(sends).toBe(3);
   expect(ui.queryByLabelText("Комментарий")).toBeNull();
 });
@@ -248,4 +248,174 @@ test("До отправки видны репозиторий и базовая 
   expect(alert.textContent).toContain("Ветка уже отправлена");
   expect(alert.textContent).toContain("проверьте PR на GitHub");
   expect(calls).toBe(1);
+});
+
+test("понятные статусы и область изменений без фиктивного счётчика в общей папке", async () => {
+  const files = ["A", "M", "D", "T", "?"].map((status, i) => ({
+    status,
+    path: `src/${i}.ts`,
+    binary: false,
+    diff: "",
+    truncated: false,
+  }));
+  const ui = render(
+    <ReviewPanel
+      {...props({ review: async () => ({ ...review, files, isolated: false, commits: 0 }) })}
+    />,
+  );
+  await ui.findByText("src/0.ts");
+  expect(Array.from(ui.container.querySelectorAll("summary span"), (el) => el.textContent)).toEqual(
+    ["Добавлен", "Изменён", "Удалён", "Изменён тип", "Изменён"],
+  );
+  expect(ui.queryByText(/Коммитов/)).toBeNull();
+  expect(ui.getByText(/Общая рабочая папка/)).toBeTruthy();
+});
+
+const entry = { oid: "a".repeat(40), subject: "Начало", author: "Анна", time: 1700000000 };
+const historyPage = {
+  ...review,
+  history: [entry],
+  historyHead: entry.oid,
+  nextOffset: 30,
+  files: [],
+};
+
+test("Итог общей папки учитывает исходные правки, просмотр не позволяет менять файлы", async () => {
+  const ui = render(
+    <ReviewPanel
+      {...props({
+        review: async (_, q) =>
+          q?.view === "task"
+            ? { ...review, base: "", initialDirty: true, isolated: false }
+            : review,
+      })}
+    />,
+  );
+  await ui.findByText("Создать PR");
+  fireEvent.click(ui.getByText("За всю задачу"));
+  await ui.findByText(/других чатов/);
+  expect(ui.getByText(/уже были/)).toBeTruthy();
+  fireEvent.click(ui.getByText("a b.ts"));
+  await ui.findByText("+new");
+  expect(ui.queryByRole("checkbox")).toBeNull();
+  expect(ui.queryByText("Создать PR")).toBeNull();
+  expect(ui.queryByLabelText(/Комментировать/)).toBeNull();
+});
+
+test("История запрашивает страницы, полный oid и сохраняет список по возврате", async () => {
+  const calls: unknown[] = [];
+  const ui = render(
+    <ReviewPanel
+      {...props({
+        review: async (_, q) => {
+          calls.push(q);
+          if (q?.view === "history")
+            return q.offset
+              ? {
+                  ...historyPage,
+                  nextOffset: undefined,
+                  history: [{ ...entry, subject: "Ранее", oid: "b".repeat(40) }],
+                }
+              : historyPage;
+          return review;
+        },
+      })}
+    />,
+  );
+  fireEvent.click(ui.getByText("История"));
+  fireEvent.click(await ui.findByText("Показать ещё"));
+  fireEvent.click(await ui.findByText("Ранее"));
+  await ui.findByText("logo.png");
+  expect(ui.queryByRole("checkbox")).toBeNull();
+  expect(ui.queryByText("Создать PR")).toBeNull();
+  fireEvent.click(ui.getByText("К истории"));
+  expect(ui.getByText("Начало")).toBeTruthy();
+  expect(ui.getByText("Ранее").closest("button")).toBe(document.activeElement as HTMLButtonElement);
+  expect(calls).toEqual([
+    undefined,
+    { view: "history", offset: 0 },
+    { view: "history", offset: 30 },
+    { view: "commit", oid: "b".repeat(40) },
+  ]);
+});
+
+test("Смена режима сохраняет комментарий, поздний ответ не подменяет новый чат", async () => {
+  let resolve!: (r: Review) => void;
+  const wait = new Promise<Review>((done) => {
+    resolve = done;
+  });
+  const panel = props({ review: async (_, q) => (q ? wait : review) });
+  const ui = render(<ReviewPanel {...panel} />);
+  fireEvent.click(await ui.findByText("a b.ts"));
+  fireEvent.click(ui.getByLabelText("Комментировать a b.ts:10"));
+  fireEvent.input(ui.getByLabelText("Комментарий"), { target: { value: "Не потерять" } });
+  fireEvent.click(ui.getByText("История"));
+  expect(ui.queryByRole("textbox")).toBeNull();
+  fireEvent.click(ui.getByText("Текущие"));
+  expect(ui.getByDisplayValue("Не потерять")).toBeTruthy();
+  fireEvent.click(ui.getByText("За всю задачу"));
+  ui.rerender(<ReviewPanel {...panel} task={{ ...task, id: "other" }} />);
+  await act(async () => resolve({ ...review, branch: "old" }));
+  expect(ui.queryByText("old")).toBeNull();
+  expect(ui.queryByRole("textbox")).toBeNull();
+  expect(ui.getByText("Текущие").getAttribute("aria-pressed")).toBe("true");
+});
+
+test("При смене вершины ветки страницы не смешиваются", async () => {
+  const ui = render(
+    <ReviewPanel
+      {...props({
+        review: async (_, q) =>
+          q?.view === "history" && q.offset
+            ? { ...historyPage, historyHead: "b".repeat(40) }
+            : historyPage,
+      })}
+    />,
+  );
+  fireEvent.click(ui.getByText("История"));
+  fireEvent.click(await ui.findByText("Показать ещё"));
+  expect((await ui.findByRole("alert")).textContent).toContain("История ветки изменилась");
+  expect(ui.queryByText("Начало")).toBeNull();
+});
+
+test("Занятая задача обновляет итог после разблокировки и игнорирует старый ответ", async () => {
+  let resolve!: (r: Review) => void;
+  const wait = new Promise<Review>((done) => {
+    resolve = done;
+  });
+  let reads = 0;
+  const panel = props({
+    review: async (_, q) => {
+      if (!q) return review;
+      if (++reads === 1) return wait;
+      throw { code: "review_diverged" };
+    },
+  });
+  const ui = render(<ReviewPanel {...panel} />);
+  fireEvent.click(ui.getByText("За всю задачу"));
+  ui.rerender(<ReviewPanel {...panel} locked />);
+  expect((ui.getByText("Обновить") as HTMLButtonElement).disabled).toBe(true);
+  ui.rerender(<ReviewPanel {...panel} />);
+  expect((await ui.findByRole("alert")).textContent).toContain("переписали");
+  await act(async () => resolve(review));
+  expect(ui.queryByText("logo.png")).toBeNull();
+  expect(reads).toBe(2);
+});
+
+test("Возврат во время загрузки коммита отменяет показ его результата", async () => {
+  let resolve!: (r: Review) => void;
+  const wait = new Promise<Review>((done) => {
+    resolve = done;
+  });
+  const ui = render(
+    <ReviewPanel
+      {...props({ review: async (_, q) => (q?.view === "commit" ? wait : historyPage) })}
+    />,
+  );
+  fireEvent.click(ui.getByText("История"));
+  fireEvent.click(await ui.findByText("Начало"));
+  fireEvent.click(ui.getByText("К истории"));
+  await act(async () => resolve(review));
+  expect(ui.queryByText("logo.png")).toBeNull();
+  expect(ui.getByText("Показать ещё")).toBeTruthy();
 });

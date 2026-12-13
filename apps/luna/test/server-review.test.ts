@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { toAbsPath } from "@luna/core";
+import { runArgv, toAbsPath } from "@luna/core";
 import { IsolatedSession, userMessage } from "@luna/protocol";
 import { configPath } from "../src/config/config.ts";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
@@ -259,4 +259,72 @@ test("вторая сессия в worktree сохраняет проверку 
   );
   const old = app.state.log.create(toAbsPath(original.workdir));
   expect((await req(`/sessions/${old}/review`, commit)).status).toBe(409);
+});
+
+test("review views are validated and read-only; the stored base survives restart", async () => {
+  const { id } = await create();
+  const path = `/sessions/${id}/review`;
+  const git = app.state.reviewGit;
+  await shutdown(app);
+  app = makeApp(env, { trustCheck: makeTrustCheck(env) });
+  app.state.reviewGit = git;
+  const seen: unknown[] = [];
+  app.state.reviewGit.readReview = async (_path, _env, _tree, query, base) => {
+    seen.push(query);
+    expect(base).toEqual({ head: "abc", branch: "task", initialDirty: false });
+    return review;
+  };
+  for (const params of [
+    "view=unknown",
+    "view=task&view=history",
+    "view=task&offset=1",
+    "view=commit&oid=HEAD",
+    "view=history&offset=-1",
+    "view=history&offset=1.5",
+    "view=history&offset=1000001",
+  ])
+    expect((await req(`${path}?${params}`)).status).toBe(400);
+  expect((await req(`${path}?view=task`, commit)).status).toBe(400);
+  expect((await req(`${path}?view=task`)).status).toBe(200);
+  expect((await req(`${path}?view=history&offset=30`)).status).toBe(200);
+  const oid = "b".repeat(40);
+  expect((await req(`${path}?view=commit&oid=${oid}`)).status).toBe(200);
+  expect(seen).toEqual([
+    { view: "task" },
+    { view: "history", offset: 30 },
+    { view: "commit", oid },
+  ]);
+  await remove();
+  expect((await req(`${path}?view=history`)).status).toBe(403);
+});
+
+test("общая папка сохраняет точку отсчёта задачи после перезапуска", async () => {
+  env.PATH = process.env.PATH;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  async function git(...args: string[]) {
+    const result = await runArgv(
+      ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", ...args],
+      { env, cwd: toAbsPath(root), timeoutMs: 5000 },
+    );
+    if (result.exitCode !== 0) throw new Error(result.output);
+    return result.output.trim();
+  }
+  await git("init", "-b", "main");
+  await git("commit", "--allow-empty", "-m", "start");
+  const base = await git("rev-parse", "HEAD");
+  const { id } = (await (await req("/sessions", { workdir: root })).json()) as { id: string };
+  writeFileSync(join(root, "saved"), "first");
+  await git("add", "saved");
+  await git("commit", "-m", "update");
+  writeFileSync(join(root, "pending"), "second");
+  await shutdown(app);
+  app = makeApp(env, { trustCheck: makeTrustCheck(env) });
+  const path = `/sessions/${id}/review`;
+  expect(await (await req(path)).json()).toMatchObject({ files: [{ path: "pending" }] });
+  expect(await (await req(`${path}?view=task`)).json()).toMatchObject({
+    base,
+    commits: 1,
+    initialDirty: false,
+    files: [{ path: "pending" }, { path: "saved" }],
+  });
 });

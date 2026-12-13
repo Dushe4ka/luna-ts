@@ -355,6 +355,22 @@ An isolated task appears in the desktop task list even before its first message.
 `prTarget`, `baseBranch`, `prUrl`. A file carries path, status, unified diff and
 binary/truncation flags. Comments are ordinary session messages with a path and line.
 
+The same GET endpoint supports three read-only queries.
+
+- `?view=task` compares the working tree with the commit recorded at session creation.
+  `base` is empty for an unborn branch. `initialDirty` warns about pre-existing edits.
+  Shared folders include other writers. A missing baseline returns 409
+  `review_base_missing`. A changed branch or unreachable base returns 409 `review_diverged`.
+- `?view=history&offset=0` lists up to 30 reachable commits in `history` (oid, author,
+  subject and Unix time in seconds), including earlier work. Offset is optional.
+  Use `nextOffset` when present and restart pagination if `historyHead` changes.
+- `?view=commit&oid=...` compares a reachable commit with its first parent or the
+  empty tree for a root commit. Supply a full lowercase SHA-1 or SHA-256 identifier.
+  An invalid or unreachable commit returns 400 `invalid_commit`.
+
+Unknown or repeated parameters and all POST query parameters return 400.
+Use the default GET without a query to obtain a revision for writes.
+
 `POST /sessions/:id/review` accepts the last revision with one explicit action.
 
 - `commit` requires a message and a nonempty list of selected paths in `paths`.

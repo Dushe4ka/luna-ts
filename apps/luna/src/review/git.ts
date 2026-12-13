@@ -24,7 +24,10 @@ import {
   runArgv,
   userStateDir,
 } from "@luna/core";
-import type { Review, ReviewAction, ReviewFile } from "@luna/protocol";
+import type { Review, ReviewAction, ReviewQuery } from "@luna/protocol";
+
+import { type Change, changes, diff, MAX_FILES, previews } from "./diff.ts";
+import { historyReview } from "./history.ts";
 
 type Env = Record<string, string | undefined>;
 export interface TaskTree {
@@ -35,9 +38,35 @@ export interface TaskTree {
   baseBranch: string;
 }
 
-const MAX_FILES = 100;
-const MAX_DIFF = 64000;
-const MAX_TOTAL = 512000;
+// Только для временного индекса ревью. Git сам сохраняет отслеживаемые
+// и подготовленные файлы, а явные правила проекта имеют приоритет.
+const reviewExcludes = [
+  // Finder, AppleDouble, служебные каталоги томов и архивов macOS.
+  ".DS_Store",
+  "._*",
+  "!._*/",
+  ".localized",
+  ".LSOverride",
+  ".apdisk",
+  ".AppleDouble/",
+  "__MACOSX/",
+  ".Spotlight-V100/",
+  ".fseventsd/",
+  ".Trashes/",
+  ".TemporaryItems/",
+  ".DocumentRevisions-V100/",
+  ".VolumeIcon.icns",
+  // Папка может переехать с Windows на чувствительную к регистру ФС.
+  ...["Thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", "desktop.ini", "$RECYCLE.BIN/"].map((name) =>
+    name.replace(/[a-z]/gi, (letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`),
+  ),
+  // KDE, корзины, временные имена открытых файлов FUSE и NFS.
+  ".directory",
+  ".Trash/",
+  ".Trash-[0-9]*/",
+  ...[".fuse_hidden", ".nfs"].map((prefix) => `${prefix + "[0-9a-fA-F]".repeat(16)}*`),
+  "",
+].join("\n");
 
 function runner(cwd: string, env: Env, extra: Env = {}) {
   const opts = {
@@ -88,7 +117,7 @@ function runner(cwd: string, env: Env, extra: Env = {}) {
     });
   return { run, git, gh };
 }
-type Repo = ReturnType<typeof runner>;
+export type Repo = ReturnType<typeof runner>;
 
 // В Windows путь 8.3 и полное имя должны давать один ключ, как в toAbsPath.
 async function realpath(path: string): Promise<string> {
@@ -121,6 +150,56 @@ async function current(repo: Repo) {
     await repo.git(["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "HEAD")
   ).trim();
   return { head: head.exitCode === 0 ? head.output.trim() : "", branch };
+}
+
+export interface ReviewBase {
+  branch: string;
+  head: string;
+  initialDirty: boolean;
+}
+
+const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+
+// Не сохраняем содержимое пользовательских файлов в истории сессии или Git.
+// Сбой диагностики не должен мешать созданию обычного чата.
+export async function captureReviewBase(
+  workdir: string,
+  env: Env,
+): Promise<ReviewBase | undefined> {
+  if (!(await stat(join(workdir, ".git")).catch(() => null))) return undefined;
+  const repo = await repository(workdir, env);
+  const { head, branch } = await current(repo);
+  if (
+    !head &&
+    (branch === "HEAD" ||
+      (await repo.run(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).exitCode !== 1)
+  )
+    return undefined;
+  const dir = await mkdtemp(join(tmpdir(), "luna-base-"));
+  try {
+    const excludes = join(dir, "review-excludes");
+    await writeFile(excludes, reviewExcludes);
+    const status = await repo.run(
+      [
+        "--no-optional-locks",
+        "-c",
+        `core.excludesFile=${excludes}`,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=all",
+        "--untracked-files=normal",
+      ],
+      8192,
+    );
+    return {
+      head,
+      branch,
+      initialDirty: status.exitCode !== 0 || status.truncated || status.output.length > 0,
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 }
 
 export async function createTaskTree(root: string, env: Env): Promise<TaskTree> {
@@ -170,47 +249,6 @@ async function checkIndex(repo: Repo) {
     if (await stat(join(gitDir, marker)).catch(() => null)) throw new Error("git_failed");
   }
   if (await repo.git(["ls-files", "--unmerged", "-z"])) throw new Error("git_failed");
-}
-
-interface Change {
-  oid: string;
-  path: string;
-  status: string;
-  entry: string;
-}
-function changes(raw: string[]) {
-  const result: Change[] = [];
-  for (let i = 0; i + 1 < raw.length; i += 2) {
-    const [, mode, , oid, status] = raw[i]?.split(" ") ?? [];
-    const path = raw[i + 1];
-    if (!mode || !oid || !status || !path || path.includes("\uFFFD")) throw new Error("git_failed");
-    result.push({ oid, path, status, entry: `${mode} ${oid}\t${path}\0` });
-  }
-  return result;
-}
-
-const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--cached"];
-async function previews(repo: Repo, head: string, list: Change[]) {
-  let remaining = MAX_TOTAL;
-  const files: ReviewFile[] = [];
-  for (const { path, status } of list.slice(0, MAX_FILES)) {
-    if (remaining <= 0) break;
-    const r = await repo.run(
-      [...diff, "--patch", ...(head ? [head] : []), "--", path],
-      Math.min(remaining, MAX_DIFF),
-    );
-    if (r.exitCode !== 0) throw new Error("git_failed");
-    const patch = r.output.slice(0, remaining);
-    files.push({
-      path,
-      status,
-      diff: patch,
-      binary: /^Binary files .* differ$/m.test(patch),
-      truncated: r.truncated || patch.length < r.output.length,
-    });
-    remaining -= patch.length;
-  }
-  return { files, truncated: files.length < list.length || files.some((f) => f.truncated) };
 }
 
 async function indexBytes(path: string) {
@@ -332,6 +370,8 @@ async function review(
   env: Env,
   tree?: TaskTree,
   input?: ReviewAction,
+  query?: ReviewQuery,
+  start?: ReviewBase,
 ): Promise<Review> {
   const repo = await repository(workdir, env);
   const { head, branch } = await current(repo);
@@ -343,7 +383,6 @@ async function review(
   const objects = join(dir, "objects");
   const snapshot = runner(repo.cwd, env, { GIT_INDEX_FILE: temp, GIT_OBJECT_DIRECTORY: objects });
   try {
-    await checkIndex(repo);
     const store = (
       await repo.git(["rev-parse", "--path-format=absolute", "--git-path", "objects"])
     ).trimEnd();
@@ -351,6 +390,9 @@ async function review(
     await mkdir(join(objects, "info"), { recursive: true });
     await writeFile(join(objects, "info", "alternates"), `${store}\n`);
 
+    if (query && query.view !== "task")
+      return await historyReview(snapshot, head, branch, Boolean(tree), query);
+    await checkIndex(repo);
     const args = [...diff, "--raw", "--no-abbrev", "-z", ...(head ? [head] : []), "--"];
     const originalIndex = input?.action === "commit" ? fingerprint(await indexBytes(index)) : "";
     const staged = await repo.git(args);
@@ -363,7 +405,44 @@ async function review(
         ["update-index", "-z", "--index-info"],
         indexed.map((c) => c.entry).join(""),
       );
-    await snapshot.git(["add", "-A", "--", "."]);
+    const excludes = join(dir, "review-excludes");
+    await writeFile(excludes, reviewExcludes);
+    await snapshot.git(["-c", `core.excludesFile=${excludes}`, "add", "-A", "--", "."]);
+    if (query?.view === "task") {
+      const base =
+        start ?? (tree ? { head: tree.base, branch: tree.branch, initialDirty: false } : undefined);
+      if (!base || typeof base.head !== "string" || (base.head !== "" && !fullOid.test(base.head)))
+        throw new Error("review_base_missing");
+      if (
+        branch !== base.branch ||
+        (base.head &&
+          (!head ||
+            (await repo.run(["merge-base", "--is-ancestor", base.head, head])).exitCode !== 0)) ||
+        (tree && !(await linkedToProject(repo, tree, env)))
+      )
+        throw new Error("review_diverged");
+      // Для задачи без первого коммита сравниваем с пустым деревом даже после первого коммита.
+      const from =
+        base.head ||
+        (await snapshot.git(["hash-object", "-w", "-t", "tree", "--stdin"], "")).trim();
+      const net = await snapshot.git([...diff, "--raw", "--no-abbrev", "-z", from, "--"]);
+      return {
+        branch,
+        isolated: Boolean(tree),
+        canPr: false,
+        base: base.head,
+        initialDirty: base.initialDirty,
+        commits: head
+          ? Number(
+              await repo.git(["rev-list", "--count", base.head ? `${base.head}..${head}` : head]),
+            )
+          : 0,
+        revision: createHash("sha256")
+          .update(JSON.stringify(["task", branch, from, head, net]))
+          .digest("hex"),
+        ...(await previews(snapshot, from, changes(net.split("\0")))),
+      };
+    }
     const raw = await snapshot.git(args);
     const list = changes(raw.split("\0"));
     // Если рабочая копия совпадает с HEAD, изменение может быть только в индексе.
@@ -494,8 +573,14 @@ async function review(
   }
 }
 
-export function readReview(workdir: string, env: Env, tree?: TaskTree): Promise<Review> {
-  return review(workdir, env, tree);
+export function readReview(
+  workdir: string,
+  env: Env,
+  tree?: TaskTree,
+  query?: ReviewQuery,
+  start?: ReviewBase,
+): Promise<Review> {
+  return review(workdir, env, tree, undefined, query, start);
 }
 export function performReview(
   workdir: string,
