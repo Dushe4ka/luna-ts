@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AbsPath, runArgv, toAbsPath } from "@luna/core";
-import { createTaskTree, performReview, readReview } from "../src/review/git.ts";
+import { captureReviewBase, createTaskTree, performReview, readReview } from "../src/review/git.ts";
 
 let dir: string, root: string, env: Record<string, string>;
 const write = (file: string, value: string) => writeFile(join(root, file), value);
@@ -110,6 +110,11 @@ test("worktree starts at HEAD, rejects subdirectories and unsafe PRs", async () 
     tree,
   );
   expect(next.commits).toBe(1);
+  expect(next.files).toEqual([]);
+  const task = await readReview(root, env, tree, { view: "task" });
+  expect(task.files.map((f) => f.path)).toEqual(["x"]);
+  expect(task.base).toBe(tree.base);
+  expect(task.canPr).toBe(false);
   await git("switch", "-c", "other");
   const changed = await readReview(root, env, tree);
   await expect(
@@ -310,3 +315,162 @@ exec "$REAL_GIT" "$@"
     expect(await Bun.file(join(root, ".git/index.lock")).exists()).toBe(false);
   },
 );
+
+test("system metadata is excluded from review only, before truncation and revision checks", async () => {
+  const initial = await readReview(root, env);
+  await mkdir(join(root, "sub"));
+  for (const path of [
+    "sub/.DS_Store",
+    "._cover.png",
+    ".localized",
+    ".LSOverride",
+    "Thumbs.db",
+    "sub/Desktop.ini",
+    "ehthumbs_vista.db",
+    "ehthumbs.db",
+    ".directory",
+    ".fuse_hidden000000000000abcd",
+    ".nfs0000000000001234",
+  ])
+    await write(path, "metadata");
+  for (const folder of [
+    "__MACOSX",
+    ".AppleDouble",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".Trashes",
+    "$RECYCLE.BIN",
+    ".Trash",
+    ".Trash-1000",
+  ]) {
+    await mkdir(join(root, folder));
+    await write(`${folder}/metadata`, "hidden");
+  }
+  const hidden = await readReview(root, env);
+  expect(hidden.files).toEqual([]);
+  expect(hidden.revision).toBe(initial.revision);
+  expect(await git("status", "--porcelain", "-uall")).toContain("?? sub/.DS_Store");
+  await expect(
+    performReview(root, env, {
+      action: "commit",
+      revision: hidden.revision,
+      paths: ["sub/.DS_Store"],
+      message: "hidden",
+    }),
+  ).rejects.toThrow("no_changes");
+  expect(await readFile(join(root, "sub/.DS_Store"), "utf8")).toBe("metadata");
+  expect(await Bun.file(join(root, ".gitignore")).exists()).toBe(false);
+});
+
+test("tracked and explicitly staged metadata stays visible, including deletions", async () => {
+  await write(".DS_Store", "base");
+  await write("desktop.ini", "base");
+  await git("add", ".DS_Store", "desktop.ini");
+  await git("commit", "-m", "tracked metadata");
+  await write(".DS_Store", "changed");
+  await rm(join(root, "desktop.ini"));
+  await write("Thumbs.db", "staged");
+  await git("add", "Thumbs.db");
+  const r = await readReview(root, env);
+  expect(Object.fromEntries(r.files.map((f) => [f.path, f.status]))).toEqual({
+    ".DS_Store": "M",
+    "desktop.ini": "D",
+    "Thumbs.db": "A",
+  });
+});
+
+test("review follows HEAD after partial, external and full commits and honours project rules", async () => {
+  await write(".gitignore", "ignored.txt\n!explicit/.DS_Store\n");
+  await mkdir(join(root, "explicit"));
+  await write("explicit/.DS_Store", "intentional");
+  await write("ignored.txt", "ignored");
+  await write("a", "first");
+  await write("b", "second");
+  const visible = [
+    ".directory.ts",
+    ".env.example",
+    ".nfs-config",
+    "app.msi",
+    "backup~",
+    "logo.png",
+  ];
+  for (const path of visible) await write(path, "x");
+  const all = await readReview(root, env);
+  expect(all.files.map((f) => f.path).sort()).toEqual(
+    [...visible, "a", "b", ".gitignore", "explicit/.DS_Store"].sort(),
+  );
+  await write(".DS_Store", "new");
+  const next = await performReview(root, env, {
+    action: "commit",
+    paths: ["a"],
+    revision: all.revision,
+    message: "one",
+  });
+  expect(next.files.some((f) => f.path === "a")).toBe(false);
+  expect(next.files.some((f) => f.path === "b")).toBe(true);
+  await git("add", "b");
+  await git("commit", "-m", "agent");
+  const after = await readReview(root, env);
+  expect(after.files.some((f) => f.path === "b")).toBe(false);
+  const clean = await performReview(root, env, {
+    action: "commit",
+    paths: after.files.map((f) => f.path),
+    revision: after.revision,
+    message: "remaining",
+  });
+  expect(clean.files).toEqual([]);
+  expect(await git("ls-files", "--", ".DS_Store")).toBe("");
+  await write("a", "third");
+  expect((await readReview(root, env)).files.map((f) => f.path)).toEqual(["a"]);
+}, 30000);
+
+test("task view combines committed and uncommitted changes, scoped to the saved branch", async () => {
+  await write(".DS_Store", "metadata");
+  const start = await captureReviewBase(root, env);
+  expect(start).toMatchObject({
+    head: await git("rev-parse", "HEAD"),
+    branch: "main",
+    initialDirty: false,
+  });
+  const task = () => readReview(root, env, undefined, { view: "task" }, start);
+  await write("a", "first\n");
+  expect((await captureReviewBase(root, env))?.initialDirty).toBe(true);
+  await git("add", "a");
+  await git("commit", "-m", "first");
+  await write("b", "second\n");
+  const result = await task();
+  expect(result.commits).toBe(1);
+  expect(result.files.map((f) => f.path)).toEqual(["a", "b"]);
+  expect(result.files[0]?.diff).toContain("+first");
+  expect((await readReview(root, env)).files.map((f) => f.path)).toEqual(["b"]);
+  await expect(
+    performReview(root, env, {
+      action: "commit",
+      paths: ["b"],
+      revision: result.revision,
+      message: "no",
+    }),
+  ).rejects.toThrow("review_changed");
+  await write("a", "base\n");
+  expect((await task()).files.map((f) => f.path)).toEqual(["b"]);
+  await git("switch", "-c", "side");
+  await expect(task()).rejects.toThrow("review_diverged");
+  await expect(readReview(root, env, undefined, { view: "task" })).rejects.toThrow(
+    "review_base_missing",
+  );
+}, 30000);
+
+test("new repository keeps the empty baseline after the first commit", async () => {
+  await git("switch", "--orphan", "fresh");
+  const base = await captureReviewBase(root, env);
+  expect(base?.head).toBe("");
+  const task = () => readReview(root, env, undefined, { view: "task" }, base);
+  expect((await task()).files).toEqual([]);
+  await write("first", "first\n");
+  await git("add", "first");
+  await git("commit", "-m", "first");
+  const result = await task();
+  expect(result.commits).toBe(1);
+  expect(result.files[0]?.status).toBe("A");
+  expect(result.files[0]?.diff).toContain("+first");
+}, 30000);

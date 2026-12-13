@@ -30,6 +30,7 @@ import {
   pyTruthy,
   Review,
   ReviewAction,
+  ReviewQuery,
   SessionStatusRow,
   type Settings,
   type SettingsPatch,
@@ -258,10 +259,17 @@ export class LunaClient {
     );
   }
 
-  async review(sessionId: string): Promise<Review> {
+  async review(sessionId: string, query?: ReviewQuery): Promise<Review> {
+    const spec: RequestSpec = {};
+    if (query !== undefined) {
+      const input = validated(ReviewQuery, query, "review query");
+      spec.query = { view: input.view };
+      if (input.view === "history") spec.query.offset = String(input.offset ?? 0);
+      if (input.view === "commit") spec.query.oid = input.oid;
+    }
     return validated(
       Review,
-      await this.json("GET", `/sessions/${seg(sessionId)}/review`, {}, 60_000),
+      await this.json("GET", `/sessions/${seg(sessionId)}/review`, spec, 60_000),
       "review",
     );
   }

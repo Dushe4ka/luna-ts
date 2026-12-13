@@ -557,6 +557,31 @@ test("D4. Изоляция от незакоммиченного файла, к�
   await review.getByLabel("Сообщение коммита").fill("D4 sample");
   await review.getByRole("button", { name: "Подтвердить коммит" }).click();
   await expect(review).toContainText("Коммит создан");
+  const mode = (name: string) => review.getByRole("button", { name, exact: true }).click();
+  const files = review.locator("summary");
+  const shot = async (name: string) => {
+    if (process.env.LUNA_SCREENSHOTS_DIR)
+      await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, `${name}.png`) });
+  };
+  await expect(files).toHaveCount(1);
+  await mode("За всю задачу");
+  await expect(files).toHaveCount(2);
+  await expect(review.getByRole("checkbox")).toHaveCount(0);
+  await files.filter({ hasText: file }).click();
+  await expect(review).toContainText("+changed");
+  await shot("task");
+  await mode("История");
+  await expect(review.getByRole("button", { name: /baseline/ })).toBeVisible();
+  await shot("history");
+  await review.getByRole("button", { name: /D4 sample/ }).click();
+  await expect(files).toHaveCount(1);
+  await files.filter({ hasText: file }).click();
+  await expect(review).toContainText("+changed");
+  await expect(review).not.toContainText("later.txt");
+  await shot("commit");
+  await mode("К истории");
+  await mode("Текущие");
+  await expect(review.getByLabel("Включить в коммит later.txt")).toBeEnabled();
   expect(git(dir, "log", "-1", "--format=%s")).toBe("D4 sample");
   expect(git(dir, "status", "--porcelain")).toBe("?? later.txt");
   expect(git(root, "log", "-1", "--format=%s")).toBe("baseline");
@@ -572,6 +597,11 @@ test("D4. Изоляция от незакоммиченного файла, к�
   await expect(page.locator(".workshop")).toHaveAttribute("data-compact", "true");
   await page.getByRole("button", { name: "О задаче", exact: true }).click();
   await page.getByRole("tab", { name: "Изменения" }).click();
+  await expect(review).toContainText("later.txt");
+  await mode("История");
+  await expect(review.getByRole("button", { name: /baseline/ })).toBeVisible();
+  await shot("history-drawer");
+  await mode("Текущие");
   await expect(review).toContainText("later.txt");
   if (process.env.LUNA_SCREENSHOTS_DIR)
     await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "d4-drawer.png") });

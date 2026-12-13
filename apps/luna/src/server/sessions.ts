@@ -14,7 +14,7 @@ import {
   toAbsPath,
 } from "@luna/core";
 import type { Hono } from "hono";
-import type { TaskTree } from "../review/git.ts";
+import { captureReviewBase, type TaskTree } from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
@@ -262,7 +262,17 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         return gitError(err, "worktree_failed");
       }
     }
-    const id = state.log.create(workdir, tree ? { meta: { taskTree: tree } } : {});
+    const reviewBase =
+      isolated && tree
+        ? { head: tree.base, branch: tree.branch, initialDirty: false }
+        : await captureReviewBase(workdir, state.env).catch(() => undefined);
+    if (!isolated) {
+      const denied = trustError(state.trustCheck, workdir);
+      if (denied) return denied;
+    }
+    const id = state.log.create(workdir, {
+      meta: { ...(tree ? { taskTree: tree } : {}), ...(reviewBase ? { reviewBase } : {}) },
+    });
     state.runtimes.configure(id, workdir, {
       provider,
       model,

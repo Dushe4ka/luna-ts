@@ -85,6 +85,15 @@
   min-height: var(--control-h);
   padding-block: var(--space-2);
 }
+.review-scope {
+  display: block;
+  margin-top: var(--space-1);
+}
+.review summary span {
+  display: inline-block;
+  font-weight: 500;
+  margin-right: var(--space-1);
+}
 .review summary span,
 .review summary:hover,
 .review-url {
@@ -142,4 +151,65 @@
   .review summary {
     margin-left: 44px;
   }
+}
+
+.review-current:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+.review-views {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.review .review-views button[type="button"] {
+  flex: 1 0 auto;
+  max-width: 100%;
+  min-height: 44px;
+  padding-inline: var(--space-1);
+  font-size: var(--fs-12);
+  background: transparent;
+  border-color: transparent;
+}
+.review .review-views button[aria-pressed="true"] {
+  background: var(--bg-2);
+  border-color: var(--border);
+  color: var(--accent);
+  font-weight: 600;
+}
+.review-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+.review-history button[value] {
+  text-align: start;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.review-history button[value]:enabled:hover {
+  background: var(--bg-2);
+}
+.review-meta {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+.review .review-read summary {
+  margin-left: 0;
+}
+.review .review-read .review-number {
+  text-align: end;
+  text-decoration: none;
+  color: var(--text-2);
+  background: transparent;
 }
