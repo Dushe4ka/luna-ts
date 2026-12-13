@@ -338,6 +338,7 @@ export function Workshop({
             onFilter={setFilter}
             selectedTask={projects.selectedTask}
             onOpen={projects.openTask}
+            onChangeTask={client ? projects.changeTask : null}
             onNew={onNew}
             onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
             creating={projects.creating}

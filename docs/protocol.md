@@ -97,6 +97,7 @@ an absolute, trusted project path.
 | GET | `/health` | — | `{"ok": true, "version": str, "protocol": 1}` |
 | GET | `/sessions` | `?workdir=` or `?all=1` | `{"sessions": [{"id", "title", "created", "updated", "group", "relative_time", "running", "background", "status"}]}` |
 | POST | `/sessions` | `{"workdir"}` (see below for options) | `{"id"}` |
+| PATCH | `/sessions/{id}` | `{"title": string}` | `{"ok": true}` |
 | DELETE | `/sessions/{id}` | `?files=keep\|delete` | `{"deleted": bool}` |
 | POST | `/sessions/{id}/seen` | — | `{"ok": true}` |
 | GET | `/stream` | — | SSE of task statuses (desktop) |
@@ -194,6 +195,16 @@ so does a runtime evicted from the server's LRU or dropped (e.g. on
 → POST /sessions {"workdir": "/repo", "provider": "anthropic", "model": "claude-sonnet-5", "yolo": true}
 ← 200 {"id": "s2"}
 ```
+
+### `PATCH /sessions/{id}`
+
+Rename a chat in its trusted folder. The server trims surrounding whitespace
+and accepts 1–120 Unicode code points without control characters or line and
+paragraph separators. Invalid input returns `400 bad_request`, an unknown id
+returns `404 not_found`, an untrusted folder returns `403 workdir_not_trusted`
+and deletion in progress returns `409 session_busy`. The title persists across
+restarts without changing history or the last activity time. A changed visible
+row is published as `session_status` on `/stream`.
 
 ### `DELETE /sessions/{id}`
 
@@ -388,8 +399,27 @@ list. All operations require a scope.
 | action | other fields |
 | --- | --- |
 | `toggle` | `kind`, `name`, `enabled` (boolean) |
-| `connect` | MCP `name`, `mode` (`command`, `fastmcp` or `url`), `value` |
+| `connect` | MCP `name`, `mode` (`command`, `fastmcp` or `url`), `value`, optional `args`, `refs`, `replaceRevision` |
 | `install` | skill source in `value` |
+
+For `command`, omitting `args` keeps legacy shell-style splitting. With an array
+(even `[]`), `value` is one executable and each element is a literal argument
+(no shell splitting). For `fastmcp`, arguments follow `fastmcp run <script>`.
+URL connections reject `args`. Up to 256 arguments of 8192 characters each
+are allowed, without CR, LF or NUL. The whole config must fit in 1 MiB.
+
+`refs` maps up to 64 environment keys (command or FastMCP) or HTTP header
+names (URL) to environment **variable names**. For example,
+`{"X-Token":"SERVICE_TOKEN"}` stores `{"X-Token":"${SERVICE_TOKEN}"}` in
+`headers`. Use identifiers like `SERVICE_TOKEN`, never actual credentials.
+Existing MCP variable expansion applies when loading the saved configuration.
+
+MCP items may include an opaque `revision`, never the configuration.
+Without `replaceRevision`, connect only creates a new entry. To fully replace
+an entry, submit the same scope and name with its latest revision as
+`replaceRevision`. Omitted settings are discarded. A missing entry, stale
+revision or different target returns HTTP 409 `extension_conflict`. Refresh
+and reconfirm before retrying. Revisions expire on server restart.
 
 Changes apply to subsequent turns. Refresh the list after a lost response
 before retrying an installation.

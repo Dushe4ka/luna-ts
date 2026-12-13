@@ -1,0 +1,109 @@
+.ext-group,
+.ext-copy {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.ext-group h3 {
+  font-size: var(--fs-16);
+  margin: 0;
+}
+.ext-copy {
+  gap: var(--space-1);
+  flex: 1;
+}
+.ext-copy strong {
+  font-weight: 600;
+}
+.ext-choices,
+.ext-help {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  overflow: hidden;
+}
+.ext-row,
+.ext-choice,
+.ext-help {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+.ext-row,
+.ext-help {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.ext-row .st-switch {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.ext-choice,
+.ext-help {
+  padding: var(--space-4) var(--space-5);
+}
+.ext-choice {
+  width: 100%;
+  text-align: left;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  outline-offset: -4px;
+}
+.ext-choice:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.ext-choice + .ext-choice {
+  border-top: 1px solid var(--border);
+}
+.ext-choice:hover:enabled {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+}
+.ext-choice > svg {
+  transform: rotate(180deg);
+}
+.ext-symbol,
+.ext-orb {
+  width: 44px;
+  height: 44px;
+  flex: none;
+}
+.ext-symbol {
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius);
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.ext-symbol:is([data-icon="book"], [data-icon="folder"], [data-icon="file"]) {
+  color: var(--ai);
+}
+.ext-help {
+  background: linear-gradient(
+    105deg,
+    color-mix(in srgb, var(--accent) 10%, var(--bg)),
+    color-mix(in srgb, var(--ai) 8%, var(--bg))
+  );
+}
+.ext-orb {
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 32% 28%,
+    var(--orb-core-1) 2%,
+    var(--orb-core-2) 22%,
+    var(--orb-core-3) 51%,
+    var(--orb-core-4) 80%
+  );
+  box-shadow:
+    inset -3px -4px 9px var(--orb-rim),
+    0 4px 15px var(--orb-glow);
+}
+.ext-help .btn {
+  color: var(--ai);
+}
+.ext-help .ext-copy {
+  flex-basis: 220px;
+}

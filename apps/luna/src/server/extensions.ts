@@ -1,5 +1,5 @@
 /** Расширения доверенной сессии. Просмотр не создаёт агента и не запускает MCP. */
-import { realpathLoose } from "@luna/core";
+import { McpRevisionConflict, realpathLoose } from "@luna/core";
 import { ExtensionChange, ExtensionList } from "@luna/protocol";
 import type { Hono } from "hono";
 import { loadConfig } from "../config/config.ts";
@@ -41,7 +41,9 @@ export function extensionRoutes(app: Hono, state: ServerState): void {
           return c.json({ error: "offline_skill" }, 400);
         try {
           await applyExtension(workdir, env, change.data, offline);
-        } catch {
+        } catch (error) {
+          if (error instanceof McpRevisionConflict)
+            return c.json({ error: "extension_conflict" }, 409);
           // Ошибка установки может содержать адрес с токеном или команду целиком.
           return c.json({ error: "extension_change_failed" }, 400);
         }

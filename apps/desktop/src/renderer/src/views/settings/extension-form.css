@@ -1,0 +1,127 @@
+.ex-form {
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.ex-form fieldset,
+.ex-box {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ex-form p {
+  margin: 0;
+}
+.ex-box {
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.ex-bar,
+.ex-steps,
+.ex-row,
+.ex-choice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.ex-bar,
+.ex-steps {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.ex-steps [aria-current] {
+  font-weight: 600;
+  color: var(--accent);
+}
+.ex-form label:not(.ex-choice) {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+}
+.ex-choice {
+  border: 1px solid var(--border);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  min-height: 44px;
+  cursor: pointer;
+}
+.ex-choice:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.ex-choice:has(:disabled) {
+  cursor: default;
+}
+.ex-choice input {
+  flex: none;
+  width: var(--space-4);
+  height: var(--space-4);
+  accent-color: var(--accent);
+}
+.ex-choice small {
+  display: block;
+}
+.ex-pair {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  font-size: var(--fs-13);
+  align-items: end;
+}
+.ex-row .st-input {
+  min-width: 0;
+}
+.ex-row > button {
+  min-width: 44px;
+  font-size: var(--fs-20);
+}
+.ex-form button:not(.btn),
+.ex-form summary {
+  min-height: 44px;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  justify-self: start;
+}
+.ex-form button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ex-form summary {
+  padding-block: var(--space-3);
+}
+.ex-form button:not(.btn):hover:not(:disabled),
+.ex-form summary:hover {
+  text-decoration: underline;
+}
+.ex-form details {
+  border-top: 1px solid var(--border);
+}
+.ex-form details .ex-row {
+  margin-top: var(--space-3);
+  align-items: end;
+}
+.ex-form pre {
+  white-space: pre-wrap;
+  font: var(--fs-13) / 1.6 var(--font-mono);
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.ex-form [role="alert"] {
+  color: var(--danger);
+}
+@container (max-width: 490px) {
+  .ex-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

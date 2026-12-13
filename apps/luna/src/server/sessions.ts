@@ -1,5 +1,5 @@
 /**
- * Маршруты сессий поверх журнала событий ядра: список, создание, удаление (порт
+ * Маршруты сессий поверх журнала событий ядра: список, создание, переименование, удаление (порт
  * `PY/luna/server/sessions.py`).
  */
 import { existsSync, realpathSync, rmSync } from "node:fs";
@@ -133,7 +133,7 @@ function materialsFields(path: string | undefined): {
   return { materials: path ?? null, materials_exists: path !== undefined && existsSync(path) };
 }
 
-/** `GET/POST /sessions`, `DELETE /sessions/{id}`. */
+/** `GET/POST /sessions`, `PATCH/DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
   /**
    * Сессии папки, новые первыми, со статусом задачи. Дочерние запуски субагентов и фоновых
@@ -273,6 +273,23 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       return c.json({ id, workdir, projectRoot: tree.projectRoot });
     }
     return c.json(personal ? { id, workdir } : { id });
+  });
+
+  app.patch("/sessions/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    const title = typeof body?.title === "string" ? body.title.trim() : "";
+    if (!title || [...title].length > 120 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) {
+      return c.json({ error: "bad_request" }, 400);
+    }
+    const info = state.log.info(id);
+    if (!info) return c.json({ error: "not_found" }, 404);
+    const denied = trustError(state.trustCheck, info.workdir);
+    if (denied) return denied;
+    if (state.runtimes.deleting.has(id)) return c.json({ error: "session_busy" }, 409);
+    state.log.setTitle(id, title);
+    state.status.refresh(id);
+    return c.json({ ok: true });
   });
 
   /**

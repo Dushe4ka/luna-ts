@@ -1,188 +1,87 @@
 /** @jsxImportSource react */
 import type { LunaClient } from "@luna/client";
-import type { ExtensionChange, ExtensionItem } from "@luna/protocol";
+import type { ExtensionItem } from "@luna/protocol";
 import { useExtensions } from "@luna/react";
-import { useEffect, useRef, useState } from "react";
-import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
-import { requestExtensionDraft } from "../../state/extension-draft.ts";
+import { type ComponentProps, useRef, useState } from "react";
+import { Icon } from "../../components/Icon.tsx";
 import type { OpenTask } from "../../state/projects.ts";
+import { AskLuna } from "./AskLuna.tsx";
 import { Card, SectionHead, Switch } from "./controls.tsx";
+import { ExtensionForm } from "./ExtensionForm.tsx";
+import "./extensions.css";
 
-const methods = {
-  command: ["Команда с аргументами", "Команда с аргументами"],
-  fastmcp: ["Скрипт FastMCP", "Путь к скрипту"],
-  url: ["URL", "URL сервера"],
-  network: ["Скил из сети", "Источник скила"],
-  install: ["Скил из папки", "Путь к папке"],
-} as const;
-const offlineSkill = "В режиме без интернета установите скил из локальной папки.";
+type Source = ComponentProps<typeof ExtensionForm>["source"];
+type Page = "home" | "skill" | "mcp";
+const symbols = {
+  book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
+  plug: "M8 3v5M16 3v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4",
+  folder: "M2 6h8l2 3h10v11H2z",
+  terminal: "M5 6h14v13H5zM5 10h14M9 14l2 1-2 1M14 16h2",
+  link: "M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2",
+  file: "M6 3h8l5 5v13H6zM14 3v6h5M9 13h7M9 17h5",
+};
 
-// Сервер может принять несуществующий относительный путь за owner/repo.
-function folderSource(path: string) {
-  return /^(?:[.~/]|[a-z]:[\\/]|\\\\)/i.test(path) ? path : `./${path}`;
+function Choice({
+  icon,
+  label,
+  hint,
+  onClick,
+  disabled,
+}: {
+  icon: keyof typeof symbols;
+  label: string;
+  hint: string;
+  onClick: () => void;
+  disabled: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      className="ext-choice"
+      aria-label={label}
+      aria-description={hint}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <span className="ext-symbol" data-icon={icon}>
+        <svg
+          aria-hidden="true"
+          width="24"
+          height="24"
+          viewBox="0 0 24 24"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+        >
+          <path d={symbols[icon]} />
+        </svg>
+      </span>
+      <span className="ext-copy">
+        <strong>{label}</strong>
+        <span className="st-hint">{hint}</span>
+      </span>
+      <Icon name="back" size={16} />
+    </button>
+  );
 }
 
-const scopes = { project: "В этом проекте", user: "Во всех проектах" };
 const statuses = {
   connected: "Подключён",
   error: "Ошибка подключения",
   offline: "Офлайн",
   pending: "Ожидает подключения",
 };
-
-function hint(item: ExtensionItem) {
-  const status = !item.enabled ? "Выключен" : item.status ? statuses[item.status] : "Включён";
+function hint(item: ExtensionItem, project: string) {
   return [
     item.kind === "skill" ? "Скил" : "MCP",
-    scopes[item.scope],
-    status,
+    item.scope === "user" ? "Все проекты на этом компьютере" : `Только «${project}»`,
+    !item.enabled ? "Выключен" : item.status ? statuses[item.status] : "Включён",
     item.shadowed && "Перекрыт одноимённым расширением",
   ]
     .filter(Boolean)
     .join(" · ");
-}
-
-type Addition = Exclude<ExtensionChange, { action: "toggle" }>;
-
-function AdditionForm({
-  offline,
-  busy,
-  save,
-  cancel,
-}: {
-  offline: boolean;
-  busy: boolean;
-  save: (input: Addition) => Promise<void>;
-  cancel: () => void;
-}) {
-  const [mode, setMode] = useState<keyof typeof methods>("command");
-  const [scope, setScope] = useState<ExtensionItem["scope"]>("project");
-  const [name, setName] = useState("");
-  const [value, setValue] = useState("");
-  const [preview, setPreview] = useState<Addition | null>(null);
-  const first = useRef<HTMLSelectElement>(null);
-  useEffect(() => first.current?.focus(), []);
-  const install = mode === "install" || mode === "network";
-  const blocked = offline && mode === "network";
-  const remote = mode === "install" && /^(?:[a-z]+:\/\/|git@|github:)/i.test(value.trim());
-  const action = install ? "Установить" : "Подключить";
-  return (
-    <Card>
-      <form
-        className="st-fields"
-        onSubmit={(event) => {
-          event.preventDefault();
-          const source = mode === "install" ? folderSource(value.trim()) : value.trim();
-          if (!value.trim() || blocked || remote || busy || (!install && !name.trim())) return;
-          setPreview(
-            install
-              ? { action: "install", scope, value: source }
-              : { action: "connect", scope, name: name.trim(), mode, value: source },
-          );
-        }}
-      >
-        <label className="st-field">
-          Способ
-          <select
-            className="st-input"
-            ref={first}
-            disabled={busy}
-            value={mode}
-            onChange={(e) => {
-              setMode(e.currentTarget.value as keyof typeof methods);
-              setValue("");
-            }}
-          >
-            {Object.entries(methods).map(([key, [label]]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="st-field">
-          Где использовать
-          <select
-            className="st-input"
-            disabled={busy}
-            value={scope}
-            onChange={(e) => setScope(e.currentTarget.value as ExtensionItem["scope"])}
-          >
-            <option value="project">{scopes.project}</option>
-            <option value="user">{scopes.user}</option>
-          </select>
-        </label>
-        {!install && (
-          <label className="st-field">
-            Имя сервера
-            <input
-              className="st-input"
-              disabled={busy}
-              maxLength={128}
-              value={name}
-              onChange={(e) => setName(e.currentTarget.value)}
-            />
-          </label>
-        )}
-        <label className="st-field">
-          {methods[mode][1]}
-          <input
-            className="st-input st-input--mono"
-            disabled={busy}
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={8192}
-            value={value}
-            onChange={(e) => setValue(e.currentTarget.value)}
-          />
-        </label>
-        {mode === "network" &&
-          (offline ? (
-            <p role="alert">{offlineSkill}</p>
-          ) : (
-            <p className="st-hint">Имя из каталога, owner/repo или owner/repo/папка</p>
-          ))}
-        {remote && <p role="alert">Укажите путь к локальной папке со скилом.</p>}
-        {offline && mode === "command" && /\b(npx|uvx)\b/i.test(value) && (
-          <p className="st-warn">Если пакет не скачан заранее, для запуска нужен интернет.</p>
-        )}
-        {offline && mode === "url" && (
-          <p className="st-warn">Без интернета доступны только локальные адреса.</p>
-        )}
-        <div className="st-actions">
-          <button
-            className="btn btn--primary"
-            type="submit"
-            disabled={busy || blocked || remote || !value.trim() || (!install && !name.trim())}
-          >
-            Проверить
-          </button>
-          <button className="btn" type="button" disabled={busy} onClick={cancel}>
-            Отмена
-          </button>
-        </div>
-      </form>
-      {preview && (
-        <ConfirmDialog
-          title={preview.action === "install" ? "Установить скил?" : "Подключить MCP?"}
-          confirmLabel={action}
-          message={
-            <div className="extension-preview">
-              <p>{scopes[preview.scope]}</p>
-              {preview.action === "connect" && <p>Имя сервера — {preview.name}</p>}
-              <p>{methods[mode][1]}</p>
-              <code>{preview.value}</code>
-            </div>
-          }
-          onCancel={() => setPreview(null)}
-          onConfirm={() => {
-            setPreview(null);
-            void save(preview);
-          }}
-        />
-      )}
-    </Card>
-  );
 }
 
 export function Extensions({
@@ -195,102 +94,287 @@ export function Extensions({
   onClose: () => void;
 }) {
   const { data, loading, saving, error, refresh, change } = useExtensions(client, task?.id ?? null);
-  const [adding, setAdding] = useState(false);
-  const [draftError, setDraftError] = useState(false);
-  const add = useRef<HTMLButtonElement>(null);
+  const [page, setPage] = useState<Page>("home");
+  const [source, setSource] = useState<Source | null>(null);
+  const [replace, setReplace] = useState<ExtensionItem>();
+  const [asking, setAsking] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const panel = useRef<HTMLElement>(null);
   const busy = loading || saving;
-  function closeForm() {
-    setAdding(false);
-    requestAnimationFrame(() => add.current?.focus());
+  const project = task?.workdir.split(/[\\/]/).filter(Boolean).at(-1) || task?.workdir || "";
+  function navigate(next: Page, input: Source | null = null, item?: ExtensionItem) {
+    setSaved(false);
+    setPage(next);
+    setSource(input);
+    setReplace(item);
+    requestAnimationFrame(() => {
+      const section = panel.current;
+      if (!section) return;
+      section.closest(".settings")?.scrollTo?.(0, 0);
+      section.closest(".settings-layer")?.scrollTo?.(0, 0);
+      if (!section.contains(document.activeElement)) section.focus({ preventScroll: true });
+    });
   }
+  function choice(input: Source, icon: keyof typeof symbols, label: string, description: string) {
+    return (
+      <Choice
+        icon={icon}
+        label={label}
+        hint={description}
+        disabled={busy || !data}
+        onClick={() => navigate(page, input, replace)}
+      />
+    );
+  }
+  const help = (
+    <div className="ext-help">
+      <span className="ext-orb" aria-hidden="true" />
+      <div className="ext-copy">
+        <strong>Не знаете, с чего начать?</strong>
+        <span className="st-hint">
+          Опишите задачу своими словами. Luna поможет выбрать и настроить расширение.
+        </span>
+      </div>
+      <button type="button" className="btn" disabled={saving} onClick={() => setAsking(true)}>
+        Попросить Luna
+      </button>
+    </div>
+  );
+  const home = page === "home";
   return (
-    <section className="st-panel extensions" aria-labelledby="extensions-title">
+    <section
+      ref={panel}
+      tabIndex={-1}
+      className="st-panel extensions"
+      aria-labelledby="extensions-title"
+    >
       <SectionHead
         id="extensions-title"
         title="Скилы и MCP"
         lead={
-          task ? (
-            <>Изменения применятся со следующего хода. Проект — {task.workdir}</>
-          ) : (
+          !task ? (
             "Откройте задачу, чтобы управлять расширениями проекта."
+          ) : !client ? (
+            "Нет связи с Luna."
+          ) : (
+            <>
+              {task.projectRoot ? "Изолированная рабочая папка" : "Открыт проект"} «{project}» ·{" "}
+              {task.workdir}
+            </>
           )
         }
       />
       {task && client && (
         <div className="st-fields">
-          <div className="st-actions">
-            {!adding && (
-              <button
-                ref={add}
-                className="btn btn--primary"
-                type="button"
-                disabled={!data || busy}
-                onClick={() => setAdding(true)}
-              >
-                Подключить
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn"
-              disabled={saving}
-              onClick={() => {
-                if (requestExtensionDraft(task.id)) onClose();
-                else setDraftError(true);
-              }}
-            >
-              Попросить Luna
-            </button>
-            <button type="button" className="btn" disabled={busy} onClick={refresh}>
-              Обновить
-            </button>
-          </div>
-          {draftError && (
-            <p role="alert">Поле сообщения недоступно. Вернитесь в чат и проверьте задачу.</p>
-          )}
           {data?.offline && (
             <p className="st-hint">Офлайн · Скилы можно установить из локальной папки.</p>
           )}
-          {adding && data && (
-            <AdditionForm
-              offline={data.offline}
+          {source && data ? (
+            <ExtensionForm
+              source={source}
+              workdir={task.workdir}
               busy={busy}
-              cancel={closeForm}
-              save={async (input) => {
-                if (await change(input)) closeForm();
+              offline={data.offline}
+              items={data.items}
+              replace={replace}
+              onAsk={() => setAsking(true)}
+              onCancel={() => navigate("home")}
+              onBack={() => navigate(page, null, replace)}
+              onSave={async (input) => {
+                if (await change(input)) {
+                  navigate("home");
+                  setSaved(true);
+                }
               }}
             />
+          ) : home ? (
+            <>
+              <div className="ext-group">
+                <h3>Что вы хотите сделать?</h3>
+                <div className="ext-choices">
+                  <Choice
+                    icon="book"
+                    label="Научить Luna новому"
+                    hint="Скил — готовая инструкция. Например, как оформить отчёт или проверить текст."
+                    disabled={!data || busy}
+                    onClick={() => navigate("skill")}
+                  />
+                  <Choice
+                    icon="plug"
+                    label="Подключить сервис"
+                    hint="MCP даёт Luna инструменты для работы с GitHub, файлами и другими сервисами."
+                    disabled={!data || busy}
+                    onClick={() => navigate("mcp")}
+                  />
+                </div>
+              </div>
+              {help}
+              <div className="ext-group">
+                <div className="ext-row">
+                  <h3>Мои расширения</h3>
+                  <button
+                    className="btn btn--ghost"
+                    type="button"
+                    disabled={busy}
+                    onClick={refresh}
+                  >
+                    Обновить
+                  </button>
+                </div>
+                {saved && (
+                  <p role="status" className="st-hint st-hint--ok">
+                    Сохранено. Изменения применятся со следующего сообщения.
+                  </p>
+                )}
+                {data &&
+                  (data.items.length === 0 ? (
+                    <p className="st-hint">Пока нет скилов и MCP.</p>
+                  ) : (
+                    <>
+                      <Card>
+                        {data.items.map((item) => (
+                          <div
+                            key={JSON.stringify([item.scope, item.kind, item.name])}
+                            className="ext-row"
+                          >
+                            <Switch
+                              label={item.name}
+                              hint={hint(item, project)}
+                              checked={item.enabled}
+                              disabled={busy}
+                              onChange={(enabled) => {
+                                setSaved(false);
+                                void change({
+                                  action: "toggle",
+                                  scope: item.scope,
+                                  kind: item.kind,
+                                  name: item.name,
+                                  enabled,
+                                });
+                              }}
+                            />
+                            {item.kind === "mcp" && item.revision && (
+                              <button
+                                className="btn"
+                                type="button"
+                                disabled={busy}
+                                aria-label={`Настроить ${item.name} · ${item.scope === "project" ? project : "Все проекты"}`}
+                                onClick={() => navigate("mcp", null, item)}
+                              >
+                                Настроить
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </Card>
+                      <p className="st-hint">
+                        Переключатель действует со следующего сообщения. После запуска обновите
+                        список, чтобы увидеть статус MCP.
+                      </p>
+                    </>
+                  ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="ext-row">
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  disabled={busy}
+                  onClick={() => navigate("home")}
+                >
+                  <Icon name="back" size={16} />К расширениям
+                </button>
+                <span className="st-hint">Шаг 1 из 3 · Источник</span>
+              </div>
+              {page === "skill" ? (
+                <div className="ext-group">
+                  <h3>Откуда взять скил?</h3>
+                  <div className="ext-choices">
+                    {choice(
+                      "folder",
+                      "folder",
+                      "С компьютера",
+                      "У меня есть папка с файлом SKILL.md.",
+                    )}
+                    {choice(
+                      "repo",
+                      "link",
+                      "Из интернета",
+                      "У меня есть ссылка на репозиторий или имя скила из каталога.",
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {replace ? (
+                    <div className="ext-group">
+                      <h3>Настроить «{replace.name}»</h3>
+                      <p className="st-hint">
+                        Чтобы не раскрывать секреты, Luna не показывает сохранённые параметры.
+                        Укажите все параметры заново. Они заменят текущую конфигурацию только после
+                        подтверждения.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="ext-group">
+                      <h3>Готовые примеры</h3>
+                      <div className="ext-choices">
+                        {choice(
+                          "github",
+                          "plug",
+                          "GitHub",
+                          "Работать с задачами и запросами на слияние. Понадобится токен GitHub.",
+                        )}
+                        {choice(
+                          "files",
+                          "folder",
+                          "Файлы",
+                          "Дать серверу доступ к выбранной папке на компьютере.",
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div className="ext-group">
+                    <h3>Свой MCP-сервер</h3>
+                    <div className="ext-choices">
+                      {choice(
+                        "url",
+                        "link",
+                        "У меня есть ссылка",
+                        "Адрес сервера начинается с https:// или http://.",
+                      )}
+                      {choice(
+                        "cmd",
+                        "terminal",
+                        "У меня есть команда",
+                        "В инструкции есть npx, uvx, node или другая программа с аргументами.",
+                      )}
+                      {choice(
+                        "py",
+                        "file",
+                        "У меня есть скрипт FastMCP",
+                        "Файл Python с расширением .py на компьютере.",
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+              {help}
+            </>
           )}
           {busy && <p role="status">{saving ? "Сохраняю…" : "Загружаю расширения…"}</p>}
           {error && (
             <p role="alert" className="st-outcome st-outcome--error">
-              {error === offlineSkill || error === "offline_skill"
-                ? offlineSkill
-                : "Не удалось обновить расширения. Проверьте настройки и повторите попытку."}
+              {error.includes("extension_conflict")
+                ? "Запись изменилась. Вернитесь к расширениям и обновите список перед заменой."
+                : error}
             </p>
           )}
-          {data &&
-            (data.items.length === 0 ? (
-              <p className="st-hint">Пока нет скилов и MCP.</p>
-            ) : (
-              <Card>
-                {data.items.map((item) => {
-                  const { scope, kind, name } = item;
-                  return (
-                    <Switch
-                      key={JSON.stringify([scope, kind, name])}
-                      label={name}
-                      hint={hint(item)}
-                      checked={item.enabled}
-                      disabled={busy}
-                      onChange={(enabled) =>
-                        void change({ action: "toggle", scope, kind, name, enabled })
-                      }
-                    />
-                  );
-                })}
-              </Card>
-            ))}
+          {asking && (
+            <AskLuna taskId={task.id} onCancel={() => setAsking(false)} onClose={onClose} />
+          )}
         </div>
       )}
     </section>

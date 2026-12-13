@@ -26,8 +26,6 @@
 /* ---------- Слой и раскладка ---------- */
 
 .settings-layer {
-  --titlebar-h: 0px;
-
   position: fixed;
   inset: 0;
   z-index: 5;
@@ -41,7 +39,11 @@
 }
 
 .settings-layer[data-platform="darwin"] {
-  --titlebar-h: 28px;
+  /* Кнопки окна остаются над прокручиваемой частью даже на длинных страницах. */
+  padding-top: 44px;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  -webkit-app-region: drag;
 }
 
 .settings {
@@ -54,7 +56,14 @@
   --st-thumb-gap: calc((var(--st-track-h) - 2px - var(--st-thumb)) / 2);
 
   min-height: 100%;
-  padding: calc(var(--titlebar-h) + var(--space-4)) var(--space-6) var(--space-8);
+  padding: var(--space-4) var(--space-6) var(--space-8);
+}
+
+.settings-layer[data-platform="darwin"] .settings {
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  -webkit-app-region: no-drag;
 }
 
 .settings__inner {

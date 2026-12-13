@@ -17,6 +17,8 @@ export interface ConfirmDialogProps {
   title: string;
   message?: ReactNode;
   confirmLabel: string;
+  confirmDisabled?: boolean;
+  focusInput?: boolean;
   cancelLabel?: string;
   /** `danger` — опасное действие: кнопка подтверждения залита цветом ошибки. */
   tone?: "default" | "danger";
@@ -30,6 +32,8 @@ export function ConfirmDialog({
   title,
   message,
   confirmLabel,
+  confirmDisabled,
+  focusInput,
   cancelLabel = "Отмена",
   tone = "default",
   onConfirm,
@@ -50,7 +54,11 @@ export function ConfirmDialog({
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const me = Symbol("dialog");
     openDialogs.push(me);
-    safe.current?.focus();
+    if (focusInput) {
+      const field = dialog.current?.querySelector("input");
+      field?.focus();
+      field?.select();
+    } else safe.current?.focus();
     // клавиши слушаем на всём документе: Esc и Tab работают, даже если фокус ушёл из диалога
     const onKeyDown = (event: KeyboardEvent) => {
       const box = dialog.current;
@@ -82,7 +90,7 @@ export function ConfirmDialog({
       openDialogs.splice(openDialogs.indexOf(me), 1);
       before?.focus();
     };
-  }, []);
+  }, [focusInput]);
 
   // Портал в body: предок с backdrop-filter/transform (стеклянная карточка, панель настроек)
   // стал бы рамкой для position: fixed, и вуаль закрыла бы только его, а не всё окно.
@@ -112,6 +120,7 @@ export function ConfirmDialog({
           <button
             type="button"
             className={tone === "danger" ? "btn btn--danger-solid" : "btn btn--primary"}
+            disabled={confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}

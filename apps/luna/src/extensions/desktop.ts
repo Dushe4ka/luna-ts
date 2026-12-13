@@ -2,12 +2,19 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadMcpConfig, type McpServerSpec, shlexSplit, userConfigDir } from "@luna/core";
-import type { ExtensionChange, ExtensionItem } from "@luna/protocol";
+import {
+  addServer,
+  McpRevisionConflict,
+  type McpServerSpec,
+  mcpRevisions,
+  shlexSplit,
+  userConfigDir,
+} from "@luna/core";
+import { ExtensionChange, type ExtensionItem } from "@luna/protocol";
 import { LunaConfigError } from "../config/credentials.ts";
 import { withFileLock } from "../config/files.ts";
 import { isRemoteSource, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
-import { addMcpServer, mcpFiles } from "./mcp.ts";
+import { mcpFiles } from "./mcp.ts";
 import { installSkill, listSkills } from "./skills.ts";
 import { setEnabled, switches } from "./switches.ts";
 
@@ -19,14 +26,16 @@ export function extensionItems(workdir: string, env: Env): ExtensionItem[] {
     const items: ExtensionItem[] = [];
     const add = (kind: ExtensionItem["kind"], scope: ExtensionItem["scope"], name: string) => {
       const active = enabled({ kind, scope, name });
-      items.push({ kind, scope, name, enabled: active, shadowed: false });
+      const item: ExtensionItem = { kind, scope, name, enabled: active, shadowed: false };
+      items.push(item);
+      return item;
     };
     for (const [scope, name] of listSkills(workdir, env))
       add("skill", scope === "project" ? "project" : "user", name);
     const files = mcpFiles(workdir, env);
     for (const scope of ["user", "project"] as const) {
-      for (const name of Object.keys(loadMcpConfig([files[scope === "user" ? 0 : 1]], {})))
-        add("mcp", scope, name);
+      for (const [name, revision] of mcpRevisions(files[scope === "user" ? 0 : 1]))
+        add("mcp", scope, name).revision = revision;
     }
     const project = new Set(
       items.filter((i) => i.scope === "project").map((i) => `${i.kind}/${i.name}`),
@@ -44,13 +53,17 @@ export function extensionItems(workdir: string, env: Env): ExtensionItem[] {
 function serverSpec(
   workdir: string,
   env: Env,
-  { scope, mode, value }: Extract<ExtensionChange, { action: "connect" }>,
+  { scope, mode, value, args: argv, refs }: Extract<ExtensionChange, { action: "connect" }>,
 ): McpServerSpec {
+  const bindings = Object.fromEntries(
+    Object.entries(refs ?? {}).map(([key, name]) => [key, `\${${name}}`]),
+  );
+  const extra = refs ? { [mode === "url" ? "headers" : "env"]: bindings } : {};
   if (mode === "url") {
     const url = new URL(value);
     if (!/^https?:$/.test(url.protocol) || url.username || url.password)
       throw new Error("Invalid MCP URL");
-    return { type: "http", url: value };
+    return { type: "http", url: value, ...extra };
   }
   if (mode === "fastmcp") {
     if (value.startsWith("-")) throw new Error("Invalid FastMCP script");
@@ -61,11 +74,12 @@ function serverSpec(
       : scope === "user"
         ? resolve(workdir, value)
         : value;
-    return { command: "fastmcp", args: ["run", script] };
+    return { command: "fastmcp", args: ["run", script, ...(argv ?? [])], ...extra };
   }
+  if (argv !== undefined) return { command: value, args: argv, ...extra };
   const [command, ...args] = shlexSplit(value);
   if (!command?.trim()) throw new Error("Missing MCP command");
-  return { command, args };
+  return { command, args, ...extra };
 }
 
 export async function applyExtension(
@@ -100,14 +114,24 @@ export async function applyExtension(
       setEnabled(workdir, env, change, change.enabled);
       return;
     }
-    if (!/^[\w.-]+$/.test(change.name)) throw new Error("Invalid MCP name");
-    const spec = serverSpec(workdir, env, change);
+    const parsed = ExtensionChange.parse(change);
+    if (parsed.action !== "connect" || !/^[\w.-]+$/.test(parsed.name))
+      throw new Error("Invalid MCP name");
+    const spec = serverSpec(workdir, env, parsed);
     withFileLock(resolve(userConfigDir(env), "desktop-mcp.lock"), () => {
       const path = mcpFiles(workdir, env)[project ? 1 : 0];
-      if (Object.hasOwn(loadMcpConfig([path], {}), change.name)) throw new Error("Duplicate MCP");
-      addMcpServer(change.name, spec, { project, workdir, env });
+      addServer(path, parsed.name, spec, {
+        ...(project ? { root: resolve(workdir) } : {}),
+        expectedRevision: parsed.replaceRevision ?? null,
+      });
     });
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof McpRevisionConflict &&
+      change.action === "connect" &&
+      change.replaceRevision !== undefined
+    )
+      throw error;
     throw new LunaConfigError("Cannot change extension");
   }
 }

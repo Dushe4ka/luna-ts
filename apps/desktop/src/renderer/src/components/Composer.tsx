@@ -200,8 +200,7 @@ function SessionComposer({
   }, [disabled, draftLocked, working, session.live, sessionId, send]);
   useEffect(() => {
     if (disabled || draftLocked) return;
-    return listenForExtensionDraft(sessionId, () => {
-      const prompt = "Помоги подключить скил или MCP: ";
+    return listenForExtensionDraft(sessionId, (prompt) => {
       const value = text ? `${text}\n\n${prompt}` : prompt;
       setText(value);
       setCaret(value.length);
@@ -316,7 +315,10 @@ function SessionComposer({
       }
       const failed = result.notices.filter((n) => n.level === "error").map((n) => n.text);
       let lines = [...result.notices.map((n) => n.text), result.text].filter((t) => t !== "");
-      if (access !== undefined) {
+      if (access?.level === "full") {
+        // Полный доступ уже виден по бейджу и рамке поля.
+        lines = failed;
+      } else if (access !== undefined) {
         lines =
           failed.length > 0
             ? failed

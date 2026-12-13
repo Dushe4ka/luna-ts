@@ -287,6 +287,11 @@ export class LunaClient {
     return { id, workdir };
   }
 
+  /** Изменить название чата, сохранив историю и время последнего хода. */
+  async renameSession(id: string, title: string): Promise<void> {
+    await this.json("PATCH", `/sessions/${seg(id)}`, { body: { title } });
+  }
+
   /** Удалить сессию; `files: "delete"` убирает и папку материалов личной сессии. */
   async deleteSession(
     sessionId: string,

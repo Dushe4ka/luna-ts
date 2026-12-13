@@ -172,6 +172,54 @@ describe("reference client (PY test_the_reference_client_speaks_to_the_real_serv
   });
 });
 
+describe("renameSession", () => {
+  test("название переживает первый ход и перезапуск, удаление не оставляет чат", async () => {
+    const first = start({ default: [FakeProvider.text("готово")] });
+    const id = await first.client.createSession(project);
+    await first.client.renameSession(id, "  Моя задача 🌙  ");
+    await collect(first.client.send(id, "первое сообщение", { workdir: project }));
+    const before = await first.client.listSessions(project);
+    expect(before[0]?.title).toBe("Моя задача 🌙");
+    const titles: string[] = [];
+    const unsubscribe = first.app.state.status.subscribe((event) => {
+      if (event.event === "session_status" && event.session.id === id) {
+        titles.push(event.session.title);
+      }
+    });
+    await first.client.renameSession(id, "Обновлено");
+    unsubscribe();
+    expect(titles).toContain("Обновлено");
+    await first.close();
+    running = null;
+
+    const { client } = start();
+    expect((await client.listSessions(project))[0]).toMatchObject({
+      id,
+      updated: before[0]?.updated,
+      title: "Обновлено",
+    });
+    expect(await client.deleteSession(id)).toEqual({ deleted: true });
+    expect(await client.listSessions(project)).toEqual([]);
+    expect((await serverError(client.renameSession(id, "Снова"))).status).toBe(404);
+    expect(await client.deleteSession(id)).toEqual({ deleted: false });
+  });
+
+  test("неверное название и отзыв доверия не меняют запись", async () => {
+    let trusted = true;
+    const { client, app } = start({ trustCheck: () => trusted });
+    const id = await client.createSession(project);
+    const title = "🌙".repeat(120);
+    await client.renameSession(id, title);
+    for (const bad of ["   ", "a\nb", "a\0b", `${title}x`]) {
+      expect((await serverError(client.renameSession(id, bad))).status).toBe(400);
+    }
+    trusted = false;
+    expect((await serverError(client.renameSession(id, "Другой"))).status).toBe(403);
+    expect((await serverError(client.deleteSession(id))).status).toBe(403);
+    expect(app.state.log.info(id)?.title).toBe(title);
+  });
+});
+
 describe("1. a whole turn", () => {
   test("events run from turn_started to turn_done, numbered, then history", async () => {
     const { client } = start({ default: [FakeProvider.text("привет")] });

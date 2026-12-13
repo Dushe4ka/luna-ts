@@ -982,3 +982,100 @@ describe("ConfirmDialog", () => {
     expect(result).toBe("no");
   });
 });
+
+describe("Меню задач", () => {
+  async function setupActions() {
+    const result = await mount(
+      [project(SHOP, "shop-api")],
+      [task("a", SHOP, "idle"), task("b", SHOP, "idle")],
+    );
+    const { view, client } = result;
+    const calls: string[] = [];
+    client.renameSession = async (id, title) => {
+      calls.push(`${id} ${title}`);
+    };
+    client.deleteSession = async (id) => {
+      calls.push(id);
+      return { deleted: true };
+    };
+    const open = (id: string) =>
+      fireEvent.click(view.getByRole("button", { name: new RegExp(`Задача ${id}`) }));
+    const menu = (id: string) =>
+      fireEvent.click(
+        view.getByRole("button", { name: "Действия с задачей", description: `Задача ${id}` }),
+      );
+    const click = (name: string) => fireEvent.click(view.getByRole("button", { name }));
+    open("a");
+    await settle();
+    return { ...result, calls, open, menu, click };
+  }
+  test("переименование по Enter сохраняет выбранный чат и принимает последующие события", async () => {
+    const { view, menu, click, calls, stream } = await setupActions();
+    menu("a");
+    click("Переименовать");
+    const input = view.getByRole("textbox");
+    expect(document.activeElement === input).toBe(true);
+    fireEvent.input(input, { target: { value: "   " } });
+    expect(view.getByRole("button", { name: "Сохранить" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.input(input, { target: { value: "  План  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settle();
+    expect(calls).toEqual(["a План"]);
+    expect(view.getByRole("button", { name: /План/ }).getAttribute("aria-current")).toBe("true");
+    stream.push({
+      event: "session_status",
+      session: task("a", SHOP, "idle", { title: "Другое имя" }),
+    });
+    await settle();
+    expect(view.getAllByText("Другое имя")).toHaveLength(2);
+  });
+  test("отмена безопасна, удаление соседнего чата сохраняет выбор, активного — закрывает", async () => {
+    const { view, menu, click, calls, bridgeCalls } = await setupActions();
+    menu("b");
+    click("Удалить чат");
+    expect(document.activeElement?.textContent).toBe("Отмена");
+    click("Отмена");
+    expect(calls).toEqual([]);
+    for (const id of ["b", "a"]) {
+      menu(id);
+      click("Удалить чат");
+      click("Удалить");
+      await settle();
+      expect(view.container.querySelector(`[data-task="${id}"]`)).toBeNull();
+      expect(bridgeCalls.opened.at(-1)).toBe(id === "b" ? "a" : null);
+    }
+    expect(calls).toEqual(["b", "a"]);
+  });
+  test("запоздалый ответ удаления не закрывает другой чат", async () => {
+    const { client, menu, click, open, bridgeCalls } = await setupActions();
+    let finish = () => {};
+    client.deleteSession = () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ deleted: true });
+      });
+    menu("a");
+    click("Удалить чат");
+    click("Удалить");
+    open("b");
+    await settle();
+    finish();
+    await settle();
+    expect(bridgeCalls.opened.at(-1)).toBe("b");
+  });
+  test("ошибка удаления оставляет чат и позволяет отменить", async () => {
+    const { view, menu, click, client } = await setupActions();
+    client.deleteSession = async () => {
+      throw new Error("offline");
+    };
+    menu("a");
+    click("Удалить чат");
+    click("Удалить");
+    await settle();
+    expect(view.getByText(/Не удалось удалить чат/)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    expect(view.container.querySelector('[data-task="a"]')?.getAttribute("aria-current")).toBe(
+      "true",
+    );
+  });
+});
