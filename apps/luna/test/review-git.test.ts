@@ -385,7 +385,8 @@ test("review follows HEAD after partial, external and full commits and honours p
   await write("explicit/.DS_Store", "intentional");
   await write("ignored.txt", "ignored");
   await write("a", "first");
-  await write("b", "second");
+  // На Windows Git может пропустить запись того же размера в пределах одного тика mtime.
+  await write("b", "second change");
   const visible = [
     ".directory.ts",
     ".env.example",
@@ -408,7 +409,10 @@ test("review follows HEAD after partial, external and full commits and honours p
   });
   expect(next.files.some((f) => f.path === "a")).toBe(false);
   expect(next.files.some((f) => f.path === "b")).toBe(true);
+  expect(await git("show", "HEAD:b")).toBe("other");
+  expect(await git("show", ":b")).toBe("other");
   await git("add", "b");
+  expect(await git("show", ":b")).toBe("second change");
   await git("commit", "-m", "agent");
   const after = await readReview(root, env);
   expect(after.files.some((f) => f.path === "b")).toBe(false);
