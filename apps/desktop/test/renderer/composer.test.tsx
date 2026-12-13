@@ -23,6 +23,7 @@ import {
 import { allowedWhileBusy } from "../../src/renderer/src/state/commands.ts";
 import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
+import { AskLuna } from "../../src/renderer/src/views/settings/AskLuna.tsx";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -580,7 +581,7 @@ describe("доработки ревью", () => {
       expect([line, allowedWhileBusy(line, COMMANDS)]).toEqual([line, allowed]);
   });
 
-  test("смена уровня бейджем — русская строка вместо ответа сервера", async () => {
+  test("бейдж локализует ответ, а полный доступ не дублирует под полем", async () => {
     const m = await mount({ commandResult: ENGLISH_ACCESS });
     await m.pick("Правки без спроса");
     expect(m.ui.queryByText("access: edits (this session)")).toBeNull();
@@ -588,7 +589,17 @@ describe("доработки ревью", () => {
     await m.pick("Полный доступ");
     await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
-    expect(m.ui.getByText("Доступ: Полный доступ (всегда)")).toBeTruthy();
+    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Полный доступ");
+    expect(m.ui.queryByRole("button", { name: "Скрыть" })).toBeNull();
+  });
+
+  test("ошибка включения полного доступа остаётся под полем", async () => {
+    const m = await mount({
+      commandResult: result({ notices: [{ level: "error", text: "Ошибка сохранения" }] }),
+    });
+    await m.pick("Полный доступ");
+    await m.click(m.ui.getByRole("button", { name: "Включить" }));
+    expect(m.ui.getByText("Ошибка сохранения")).toBeTruthy();
   });
 });
 
@@ -986,4 +997,59 @@ test("D4: комментарий отдельно от черновика, от�
   expect(calls.send[0]?.[1]?.clientMessageId).toBeTruthy();
   expect(calls.send[0]?.[1]?.clientMessageId).toEqual(calls.send[1]?.[1]?.clientMessageId);
   expect(input().value).toBe("Не отправлять черновик");
+});
+
+function openAsk(taskId: string) {
+  const actions: string[] = [];
+  const ui = render(
+    <AskLuna
+      taskId={taskId}
+      onCancel={() => actions.push("cancel")}
+      onClose={() => actions.push("close")}
+    />,
+  );
+  const button = (name: string) => ui.getByRole("button", { name });
+  const edit = (name: string, value: string) => {
+    const field = ui.getByRole("textbox", { name });
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value } });
+    fireEvent.keyUp(field, { key: "Unidentified" });
+  };
+  return { actions, ui, button, edit };
+}
+
+test("Попросить Luna: редактирование, возврат и перенос без отправки", async () => {
+  const { input, type, calls } = await mount();
+  await type("Первая строка");
+  const { actions, ui, button, edit } = openAsk(SID);
+  expect(button("Подготовить запрос").hasAttribute("disabled")).toBe(true);
+  edit("Что вы хотите делать?", "Читать задачи");
+  fireEvent.click(button("Подготовить запрос"));
+  const preview = () => ui.getByRole("textbox", { name: "Запрос для Luna" }) as HTMLTextAreaElement;
+  expect(preview().value).toContain("Читать задачи");
+  edit("Запрос для Luna", "  ");
+  expect(button("Добавить в чат").hasAttribute("disabled")).toBe(true);
+  edit("Запрос для Luna", "Покажи настройки");
+  fireEvent.click(button("Назад"));
+  fireEvent.click(button("Подготовить запрос"));
+  expect(preview().value).toBe("Покажи настройки");
+  expect(input().value).toBe("Первая строка");
+  fireEvent.click(button("Добавить в чат"));
+  expect(actions).toEqual(["close"]);
+  expect(input().value).toBe("Первая строка\n\nПокажи настройки");
+  expect(calls.send).toHaveLength(0);
+});
+
+test("Попросить Luna: другой чат не принимает текст, можно отменить", async () => {
+  const { input, calls } = await mount();
+  const { actions, ui, button, edit } = openAsk("other");
+  edit("Что вы хотите делать?", "Помоги");
+  fireEvent.click(button("Подготовить запрос"));
+  fireEvent.click(button("Добавить в чат"));
+  expect(ui.getByRole("alert").textContent).toContain("недоступно");
+  expect(actions).toEqual([]);
+  expect(input().value).toBe("");
+  expect(calls.send).toHaveLength(0);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(actions).toEqual(["cancel"]);
 });

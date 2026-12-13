@@ -2,6 +2,7 @@
  * Конфиг MCP-серверов (Claude-совместимый `mcp.json`, Python `luna_core.mcp`): чтение,
  * слияние, подстановка `${VAR}`, правка и определение транспорта.
  */
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { LunaError } from "../errors.ts";
@@ -54,7 +55,9 @@ function setOwn(obj: Record<string, unknown>, key: string, value: unknown): void
 /** Заменить `${VAR}` в строках рекурсивно (ключи не трогаются); неизвестные остаются. */
 export function expandEnv(value: unknown, environ: Environ): unknown {
   if (typeof value === "string") {
-    return value.replace(ENV_REF, (whole, name: string) => environ[name] ?? whole);
+    return value.replace(ENV_REF, (whole, name: string) =>
+      Object.hasOwn(environ, name) ? (environ[name] ?? whole) : whole,
+    );
   }
   if (Array.isArray(value)) return value.map((v) => expandEnv(v, environ));
   if (isObject(value)) {
@@ -148,7 +151,26 @@ export function loadMcpConfig(
   return out;
 }
 
+// Не выдаём клиенту проверяемый офлайн хеш потенциально секретных данных.
+const revisionKey = randomBytes(32);
+function revision(path: string, name: string, spec: unknown): string {
+  return createHmac("sha256", revisionKey)
+    .update(JSON.stringify([resolve(path), name, spec]))
+    .digest("hex");
+}
+
+export function mcpRevisions(path: string): [string, string][] {
+  return Object.entries(readServers(path)).map(([name, spec]) => [
+    name,
+    revision(path, name, spec),
+  ]);
+}
+
+export class McpRevisionConflict extends McpConfigError {}
+
 export interface McpWriteOptions {
+  /** addServer: null — только создание, строка — только замена текущей версии. */
+  expectedRevision?: string | null;
   /**
    * Корень проекта: файл пишется безопасным писателем проекта (каталоги по одному через
    * `Workspace`, ссылки наружу — ошибка, на месте файла ссылка заменяется, а не пишется в её
@@ -206,6 +228,8 @@ function writeProjectConfig(root: string, path: string, text: string): void {
 
 function writeDoc(path: string, doc: unknown, opts: McpWriteOptions): void {
   const text = dumpDoc(doc);
+  if (Buffer.byteLength(text) > MAX_MCP_CONFIG_BYTES)
+    throw new McpConfigError("MCP config too large");
   try {
     if (opts.root === undefined) writeUserFile(path, text);
     else writeProjectConfig(opts.root, path, text);
@@ -226,6 +250,10 @@ export function addServer(
   const servers = doc.mcpServers ?? {};
   if (!isObject(servers))
     throw new McpConfigError(`cannot read ${path}: mcpServers is not an object`);
+  if (opts.expectedRevision !== undefined) {
+    const current = Object.hasOwn(servers, name) ? revision(path, name, servers[name]) : null;
+    if (current !== opts.expectedRevision) throw new McpRevisionConflict("MCP revision conflict");
+  }
   setOwn(servers, name, spec);
   setOwn(doc, "mcpServers", servers);
   writeDoc(path, doc, opts);

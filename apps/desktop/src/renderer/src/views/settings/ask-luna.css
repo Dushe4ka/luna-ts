@@ -1,0 +1,39 @@
+.dialog:has(.ask-luna) {
+  width: min(520px, 100%);
+  grid-template-columns: minmax(0, 1fr);
+}
+.dialog:has(.ask-luna) .btn {
+  min-height: 44px;
+}
+.ask-luna,
+.ask-luna label {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ask-luna label {
+  font-weight: 600;
+}
+.ask-luna textarea {
+  width: 100%;
+  min-height: 6em;
+  max-height: 45vh;
+  resize: vertical;
+  font-weight: 400;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--bg-2);
+  padding: var(--space-3);
+}
+.ask-luna small,
+.ask-luna__tools {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.ask-luna__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}

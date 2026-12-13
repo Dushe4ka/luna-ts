@@ -8,6 +8,7 @@ import { displayTitle, usePendingTitles } from "../state/pending-titles.ts";
 import { formatWhen, STATUS_TEXT, type TaskFilter } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
 import { StatusDot } from "./StatusDot.tsx";
+import { TaskActions } from "./TaskActions.tsx";
 import { plural } from "./ToolSummary.tsx";
 
 import "../styles/isolated-task.css";
@@ -18,6 +19,7 @@ interface TaskListProps {
   filter: TaskFilter;
   onFilter: (filter: TaskFilter) => void;
   selectedTask: string | null;
+  onChangeTask: ((id: string, title: string | null) => Promise<void>) | null;
   onOpen: (id: string) => void;
   onNew: () => void;
   onNewIsolated?: (() => void) | undefined;
@@ -66,6 +68,7 @@ export function TaskList({
   filter,
   onFilter,
   selectedTask,
+  onChangeTask,
   onOpen,
   onNew,
   onNewIsolated,
@@ -153,7 +156,7 @@ export function TaskList({
             const name = displayTitle(task);
             const status = statusText(task);
             return (
-              <li key={task.id}>
+              <li key={task.id} className="task-row">
                 <button
                   type="button"
                   className={`task task--${task.status}`}
@@ -165,7 +168,7 @@ export function TaskList({
                   <StatusDot status={task.status} />
                   <span className="task__body">
                     <span className="task__top">
-                      <span className="task__name" title={name}>
+                      <span id={`task-name-${task.id}`} className="task__name" title={name}>
                         {name}
                       </span>
                       {task.access === "full" && (
@@ -201,6 +204,7 @@ export function TaskList({
                     )}
                   </span>
                 </button>
+                <TaskActions id={task.id} name={name} onChange={onChangeTask} />
               </li>
             );
           })}

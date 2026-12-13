@@ -67,7 +67,7 @@ const rail = () => page.getByRole("navigation", { name: "Проекты" });
 const railItem = (name: string) =>
   rail().getByRole("button", { name: new RegExp(`^${name}(:|$)`) });
 const tasks = () => page.getByRole("list", { name: "Задачи" });
-const taskRow = (n: number) => tasks().getByRole("listitem").nth(n).getByRole("button");
+const taskRow = (n: number) => tasks().getByRole("listitem").nth(n).locator("button[data-task]");
 const composer = () => page.getByRole("combobox", { name: "Сообщение для Luna" });
 const feed = () => page.getByRole("log", { name: "Лента задачи" });
 
@@ -353,15 +353,30 @@ test("D3.1. Установка локального скила после под
   const settings = page.getByRole("region", { name: "Настройки" });
   const open = settings.getByRole("button", { name: "Скилы и MCP" });
   await open.click();
-  await settings.getByRole("button", { name: "Подключить", exact: true }).click();
-  await settings.getByLabel("Способ").selectOption("install");
+  const shot = async (name: string) => {
+    if (process.env.LUNA_SCREENSHOTS_DIR)
+      await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, `${name}.png`) });
+  };
+  await expect(settings.getByRole("button", { name: "Подключить сервис" })).toBeEnabled();
+  await shot("extensions");
+  await settings.getByRole("button", { name: "Подключить сервис" }).click();
+  await settings.getByRole("button", { name: "Файлы", exact: true }).click();
+  await expect(settings.getByLabel("Аргумент 1", { exact: true })).toHaveValue("-y");
+  await shot("extensions-args");
+  await settings.getByRole("radio", { name: /Все проекты/ }).check();
+  await expect(settings.getByText(/При смене проекта пути/)).toBeVisible();
+  await shot("extensions-scope");
+  await settings.getByRole("button", { name: "Проверить настройки" }).click();
+  await expect(settings.locator("pre")).toContainText("server-filesystem");
+  await settings.getByRole("button", { name: "Отмена", exact: true }).click();
+  await settings.getByRole("button", { name: "Научить Luna новому" }).click();
+  await settings.getByRole("button", { name: "С компьютера" }).click();
   await settings.getByLabel("Путь к папке").fill(source);
-  await settings.getByRole("button", { name: "Проверить", exact: true }).click();
-  const dialog = page.getByRole("alertdialog");
-  await expect(dialog).toContainText(source);
+  await settings.getByRole("button", { name: "Проверить настройки" }).click();
+  await expect(settings.locator("pre")).toContainText(source);
   const toggle = settings.getByRole("switch", { name: /demo-skill/ });
   await expect(toggle).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Установить" }).click();
+  await settings.getByRole("button", { name: "Установить скил" }).click();
   await expect(toggle).toBeChecked();
   await settings.getByText("demo-skill", { exact: true }).click();
   await expect(toggle).not.toBeChecked();
@@ -369,6 +384,39 @@ test("D3.1. Установка локального скила после под
   await open.click();
   await expect(toggle).toBeAttached();
   await expect(toggle).not.toBeChecked();
+});
+
+test("MCP · сохранение и замена конфигурации без запуска сервера", async () => {
+  const settings = page.getByRole("region", { name: "Настройки" });
+  const click = async (name: string) => settings.getByRole("button", { name, exact: true }).click();
+  const review = async () => click("Проверить настройки");
+  await click("Подключить сервис");
+  await click("GitHub");
+  await review();
+  await expect(settings.locator("pre")).toContainText("GITHUB_MCP_AUTHORIZATION");
+  await click("Отмена");
+  await click("Подключить сервис");
+  await click("У меня есть команда");
+  await settings.getByLabel("Имя сервера").fill("demo-local");
+  await settings.getByLabel("Программа", { exact: true }).fill("node");
+  await click("Добавить аргумент");
+  await settings.getByLabel("Аргумент 1", { exact: true }).fill("--version");
+  await review();
+  await click("Подключить сервер");
+  const toggle = settings.getByRole("switch", { name: /demo-local/ });
+  await expect(toggle).toBeChecked();
+  await settings.getByText("demo-local", { exact: true }).click();
+  await expect(toggle).not.toBeChecked();
+  await settings.getByRole("button", { name: /Настроить demo-local/ }).click();
+  await click("У меня есть команда");
+  await expect(settings.getByLabel("Программа", { exact: true })).toHaveValue("");
+  await settings.getByLabel("Программа", { exact: true }).fill("node");
+  await click("Добавить аргумент");
+  await settings.getByLabel("Аргумент 1", { exact: true }).fill("-v");
+  await review();
+  await click("Сохранить");
+  await expect(toggle).not.toBeChecked();
+  await expect(settings.getByText(/Сохранено. Изменения/)).toBeVisible();
 });
 
 test("5. «Без интернета» — под полем ввода «Офлайн»", async () => {
@@ -390,6 +438,11 @@ test("D3.1. Просьба к Luna дополняет черновик без о
   const settings = page.getByRole("region", { name: "Настройки" });
   await settings.getByRole("button", { name: "Скилы и MCP" }).click();
   await settings.getByRole("button", { name: "Попросить Luna" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByRole("textbox").fill("Нужен календарь");
+  await dialog.getByRole("button", { name: "Подготовить запрос" }).click();
+  await expect(dialog.getByRole("textbox")).toHaveValue(/Нужен календарь/);
+  await dialog.getByRole("button", { name: "Добавить в чат" }).click();
   await expect(settings).toBeHidden();
   await expect(composer()).toHaveValue(/^Мой текст\s+Помоги подключить/);
   await composer().fill("");
@@ -524,6 +577,30 @@ test("D4. Изоляция от незакоммиченного файла, к�
     await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "d4-drawer.png") });
   await page.keyboard.press("Escape");
   await expect(review).toBeHidden();
+});
+
+test("Меню задачи — новое название и удаление чата с сохранением файлов", async () => {
+  const more = tasks().locator(".task-more").first();
+  const dialog = page.getByRole("alertdialog");
+  await more.click();
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "task-actions.png") });
+  await page.getByRole("button", { name: "Переименовать", exact: true }).click();
+  const input = dialog.getByRole("textbox");
+  await input.fill("Отчёт по проекту");
+  await input.press("Enter");
+  await expect(taskRow(0)).toContainText("Отчёт по проекту");
+  const workdir = await page
+    .locator("[data-workdir]")
+    .filter({ visible: true })
+    .first()
+    .getAttribute("data-workdir");
+  await more.click();
+  await page.getByRole("button", { name: "Удалить чат", exact: true }).click();
+  await expect(dialog).toContainText("Отчёт по проекту");
+  await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
+  await expect(tasks().getByText("Отчёт по проекту")).toHaveCount(0);
+  expect(existsSync(join(workdir ?? "", "sample.txt"))).toBe(true);
 });
 
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {

@@ -1,0 +1,64 @@
+.task-row {
+  position: relative;
+  min-width: 0;
+}
+.task-row .task {
+  padding-right: 44px;
+}
+.task-more,
+.task-options button {
+  min-height: 44px;
+  background: transparent;
+  color: var(--text-2);
+  border: none;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  outline-offset: -2px;
+}
+.task-more {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 44px;
+  font-size: var(--fs-20);
+}
+.task-options {
+  margin: 0;
+  min-width: 0;
+  display: grid;
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.task-options button {
+  text-align: left;
+  padding-inline: var(--space-3);
+}
+.task-more:hover,
+.task-more[aria-expanded="true"],
+.task-options button:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+.task-options button:last-child,
+.task-edit span,
+.task-action-error {
+  color: var(--danger);
+}
+.task-edit {
+  display: grid;
+  gap: var(--space-2);
+}
+.task-edit input {
+  min-width: 0;
+  min-height: 44px;
+  padding-inline: var(--space-3);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
+.task-delete-copy {
+  overflow-wrap: anywhere;
+}

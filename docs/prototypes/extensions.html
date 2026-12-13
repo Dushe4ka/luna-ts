@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'">
+<title>Luna · Скилы и MCP</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#1b1d2a;background:radial-gradient(ellipse at 5% 26%,#e3e6fa,transparent 37%),#f6f3fb;font:15px/1.48 Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;min-height:100vh}
+header,.row,button,.line,.steps,label.radio{display:flex;align-items:center;gap:12px}
+header{padding:20px 28px;gap:21px;flex-wrap:wrap}
+header small{margin-left:auto}
+i{border-radius:50%;width:13px;height:13px;background:#ff605c;box-shadow:21px 0 #ffbd44,42px 0 #00ca4e;margin-right:50px}
+main{display:grid;grid-template-columns:206px minmax(0,1fr);gap:clamp(24px,4vw,58px);max-width:1120px;padding:18px 28px 64px;margin:auto}
+aside{color:#4d5166}
+aside div,aside b{display:flex;align-items:center;gap:11px;padding:12px;margin-bottom:4px;border-radius:12px}
+aside b{background:#d3dcf3;color:#1b1d2a;font-weight:570}
+svg{width:19px;height:19px;stroke:currentColor;stroke-width:1.7;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
+h1,h2,h3,p{margin:0}h1{font-size:20px}h2{font-size:25px;letter-spacing:-.65px}h3{font-size:17px}p,small{color:#555a71}small{font-size:13px;display:block;font-weight:400}p{margin:5px 0 18px}h2:focus{outline:0}
+.row{justify-content:space-between;flex-wrap:wrap}
+button,input,textarea{font:inherit;color:inherit;background:#fff;border:1px solid #4d516635;border-radius:12px;padding:10px 14px;min-height:44px;min-width:0}
+button{cursor:pointer;font-weight:550;justify-content:center;gap:8px}
+button:hover{border-color:#1f5fae;color:#1f5fae}
+:focus-visible{outline:3px solid #1f5fae;outline-offset:2px}
+.primary{background:#1f5fae;color:white;border-color:transparent}
+.primary:hover{background:#184d90;color:white}
+.link{color:#1f5fae;background:transparent;border-color:transparent;padding:6px}
+.box{background:#ffffffc9;border:1px solid #4d516626;border-radius:18px;overflow:hidden;margin:14px 0 26px;box-shadow:0 3px 12px #281e5a05}
+.line,.option{padding:17px 20px;width:100%;text-align:left;background:transparent;border:0;gap:16px;justify-content:flex-start;border-radius:0}
+.box>*+*{border-top:1px solid #4d516621}
+.option:hover{background:#f2f5ff}
+.option:focus-visible{outline-offset:-4px}
+.copy{flex:1;min-width:0;overflow-wrap:anywhere}
+.copy small{font-size:14px;margin-top:3px}
+.mark{background:#ede7fc;color:#6947b7;width:46px;height:46px;border-radius:14px;display:grid;place-items:center;flex:none}
+.mark svg{width:24px;height:24px}
+.blue{color:#1f5fae;background:#e3edff}
+.help{display:flex;align-items:center;gap:18px;background:linear-gradient(105deg,#e2e9fc,#f0eafd);border:1px solid #d8daf2;border-radius:18px;padding:18px 20px;margin:22px 0 28px}
+.orb{flex:none;border-radius:50%;width:46px;height:46px;background:radial-gradient(circle at 32% 28%,white 2%,#c7e1ff 22%,#7783de 51%,#403984 80%);box-shadow:inset -3px -4px 9px #b799f8,0 4px 15px #534cd844}
+.help button{background:#ffffffd6;color:#373889}
+.tag{font-size:12px;color:#1d744d;background:#e4f5eb;border-radius:7px;padding:4px 8px}
+.off{background:#edecf3;color:#555a71}
+.steps{font-size:13px;color:#555a71;margin:8px 0 20px;flex-wrap:wrap}
+.steps b{color:#1f5fae}
+.steps span{width:34px;height:1px;background:#b9bed4}
+.pad{padding:20px;background:#ffffffbd;border:1px solid #4d516626;border-radius:18px;margin:14px 0}
+label{display:block;font-weight:550}
+input,textarea{width:100%;font-weight:400;margin:6px 0}
+label+label,details,.block{margin-top:16px}
+summary{cursor:pointer;color:#1f5fae;padding:10px 0;font-weight:550}
+code,pre{font:13px/1.65 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+pre{background:#f1f2fb;border-radius:12px;padding:14px;margin:8px 0}
+.radio{padding:14px;cursor:pointer;border:1px solid #4d51662e;border-radius:12px;margin:10px 0 0}
+.radio:has(:checked){border-color:#1f5fae;background:#f0f5ff}
+input[type=radio]{width:18px;height:18px;min-height:0;flex:none;accent-color:#1f5fae}
+.pair{display:flex;align-items:center;gap:8px}
+.pair button{padding:8px;min-width:44px}
+.pair input{font:14px ui-monospace,monospace}
+#err{color:#ac241d;margin:10px 0}
+#success{color:#16633f}
+dialog{width:min(510px,94vw);border:none;border-radius:20px;padding:24px;color:inherit;box-shadow:0 18px 70px #211c5438}
+dialog::backdrop{background:#24233858}
+footer{display:flex;justify-content:flex-end;gap:10px;margin-top:16px;flex-wrap:wrap}
+@media(max-width:860px){aside{display:none}main{display:block;padding:10px 22px 40px}}
+@media(max-width:560px){header{padding:14px;gap:6px}header small{margin:0;width:100%}i{display:none}main{padding:10px 14px 44px}.line,.option,.help,.pad{padding:14px;gap:10px}.help,.line,.pair{flex-wrap:wrap}.help button{width:100%}.line .copy{min-width:55%}.line button{margin-left:auto}.pair input{flex:1 0 58%}.pair label{flex-basis:75%!important}.mark,.orb{width:37px;height:37px}.steps{gap:6px}.steps span{width:12px}h2{font-size:22px}}
+</style>
+<header><i></i><h1>Настройки</h1><small>Прототип Luna · Без запуска программ и передачи данных</small></header>
+<main><aside></aside><section id="view"></section></main>
+<dialog aria-labelledby="ask"></dialog>
+<script>
+const $=s=>document.querySelector(s), view=$('#view'), dialog=$('dialog')
+const paths=[
+'M4 5h16v6H4zM4 15h16v5H4zM7 8h1M7 17h1',
+'M3 3l18 18M3 10q2-2 4-2M10 7q6-1 11 3M6 14q3-3 8-2M11 18h2',
+'M12 2l9 4v6q-1 7-9 10-8-3-9-10V6zM8 12l3 3 5-6',
+'M8 3v5M16 3v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4',
+'M2 6h8l2 3h10v11H2z',
+'M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2M12 2v20',
+'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+'M9 5l7 7-7 7',
+'M15 5l-7 7 7 7',
+'M5 6h14v13H5zM5 10h14M9 14l2 1-2 1M14 16h2',
+'M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 10a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2',
+'M6 3h8l5 5v13H6zM14 3v6h5M9 13h7M9 17h5',
+'M12 3v18M3 12h18',
+'M4 17v3h3L20 7l-3-3zM14 7l3 3']
+const icon=i=>`<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[i]}"/></svg>`
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+$('aside').innerHTML=['Модель и сервер','Без интернета','Доступ','Скилы и MCP','Проекты','Внешний вид'].map((x,i)=>{const tag=i===3?'b':'div';return `<${tag}>${icon(i)}${x}</${tag}>`}).join('')
+const mark=i=>`<span class="mark ${[3,9,10].includes(i)?'blue':''}">${icon(i)}</span>`
+const choice=(i,t,h,fn)=>`<button class="option" onclick="${fn}">${mark(i)}<span class="copy">${t}<small>${h}</small></span>${icon(7)}</button>`
+const guide=`<div class="help"><div class="orb"></div><div class="copy"><b>Не знаете, с чего начать?</b><small>Опишите задачу своими словами. Luna поможет выбрать и настроить расширение.</small></div><button onclick="askLuna()">Попросить Luna</button></div>`
+const project='Сайт студии',folder='/Users/demo/Проекты/Сайт студии'
+const area=x=>x.all?'Все проекты на этом компьютере':'Только проект «'+project+'»'
+const types={cmd:'Команда запуска',url:'Адрес сервера',py:'Скрипт FastMCP',folder:'Папка со скилом',repo:'Ссылка на скил'}
+const fresh=(type,name='',value='',args=[],pairs=[])=>({type,name,value,args,pairs,all:false,on:true})
+const items=[{...fresh('repo','Работа с PDF','anthropics/skills'),all:true},fresh('cmd','git','uvx',['mcp-server-git'])]
+let draft,index=-1,question='',kind
+const isSkill=x=>['folder','repo'].includes(x.type)
+function paint(html){
+ view.innerHTML=html
+ const title=$('h2');title.tabIndex=-1;title.focus({preventScroll:true});window.scrollTo(0,0)
+}
+function home(msg=''){
+ index=-1;draft=null;kind=''
+ paint(`<h2>Скилы и MCP</h2><p>Открыт проект «${project}» · ${folder}</p>
+ <h3>Что вы хотите сделать?</h3><div class="box">
+ ${choice(6,'Научить Luna новому','Скил — готовая инструкция. Например, как оформить отчёт или проверить текст.',"pick('skill')")}
+ ${choice(3,'Подключить сервис','MCP даёт Luna инструменты для работы с GitHub, файлами и другими сервисами.',"pick('mcp')")}</div>
+ ${guide}<div class="row"><h3>Мои расширения</h3><small>Включено ${items.filter(x=>x.on).length} из ${items.length}</small></div>
+ <div id="success" role="status">${esc(msg)}</div><div class="box">${items.map((x,i)=>`<div class="line">${mark(isSkill(x)?6:3)}<div class="copy"><b>${esc(x.name)}</b><small>${isSkill(x)?'Скил':'MCP'} · ${area(x)}</small></div><span class="tag ${x.on?'':'off'}">${x.on?'Включён':'Выключен'}</span><button onclick="edit(${i})">Настроить</button></div>`).join('')}</div>`)
+}
+function stepHeader(step,title,back){
+ return `<div class="row"><button class="link" onclick="${back}">${icon(8)} Назад</button><button class="link" onclick="home()">Отмена</button></div><div class="steps">${['Источник','Настройка','Проверка'].map((t,i)=>i===step?`<b aria-current="step">${i+1}. ${t}</b>`:`${i+1}. ${t}`).join('<span></span>')}</div><h2>${title}</h2>`
+}
+function pick(k){
+ kind=k
+ paint(stepHeader(0,k==='skill'?'Откуда взять скил?':'Как подключить сервис?','home()')+(k==='skill'?`<p>Выберите, где хранится инструкция для Luna.</p><div class="box">
+ ${choice(4,'С компьютера','У меня есть папка с файлом SKILL.md.',"start('folder')")}
+ ${choice(10,'Из интернета','У меня есть ссылка на репозиторий со скилом.',"start('repo')")}</div>`:`<p>Выберите готовую настройку или посмотрите, что указано в инструкции сервиса.</p>
+ <h3>Готовые примеры</h3><div class="box">
+ ${choice(3,'GitHub','Работать с задачами и запросами на слияние. Понадобится токен GitHub.',"start('github')")}
+ ${choice(4,'Файлы','Дать серверу доступ к выбранной папке на компьютере.',"start('files')")}</div>
+ <h3>Свой MCP-сервер</h3><div class="box">
+ ${choice(10,'У меня есть ссылка','Адрес начинается с https:// или http://.',"start('url')")}
+ ${choice(9,'У меня есть команда','В инструкции есть npx, uvx, node или другая программа с аргументами.',"start('cmd')")}
+ ${choice(11,'У меня есть скрипт FastMCP','Файл Python с расширением .py на компьютере.',"start('py')")}</div>`)+guide)
+}
+function start(type){
+ index=-1
+ draft=type==='github'?fresh('cmd','github','npx',['-y','@modelcontextprotocol/server-github'],[['GITHUB_TOKEN','GITHUB_TOKEN']]):type==='files'?fresh('cmd','filesystem','npx',['-y','@modelcontextprotocol/server-filesystem',folder]):fresh(type)
+ configure()
+}
+function edit(i){
+ index=i;draft=structuredClone(items[i]);kind=isSkill(draft)?'skill':'mcp';configure()
+}
+function configure(){
+ const x=draft, skill=isSkill(x), web=x.type==='url'
+ const hint={folder:'~/Скилы/review',repo:'https://github.com/author/skill',py:'~/Проекты/server.py',cmd:'npx',url:'https://example.org/mcp'}[x.type]
+ const labels={folder:'Путь к папке с SKILL.md',repo:'Ссылка или имя репозитория',py:'Путь к файлу .py',cmd:'Программа',url:'Адрес MCP-сервера'}
+ paint(stepHeader(1,index<0?(skill?'Добавить скил':'Подключить MCP-сервер'):'Настроить расширение',index<0?'pick(kind)':'home()')+`<p>${types[x.type]} · Демо на примерах. Не вводите пароли и ключи.</p>
+ <div class="pad"><label>${skill?'Название скила':'Имя сервера'}<input id="name" value="${esc(x.name)}" placeholder="${skill?'Проверка текста':'my-server'}" oninput="draft.name=this.value"></label>
+ ${skill?'':'<small>Латинские буквы, цифры, точка, дефис и нижнее подчёркивание.</small>'}
+ <label class="block">${labels[x.type]}<input id="source" value="${esc(x.value)}" placeholder="${hint}" oninput="draft.value=this.value;preview()"></label>
+ ${x.type==='cmd'?`<small>Только название программы или путь к ней. Параметры добавьте ниже.</small>
+ <div class="block"><b>Аргументы запуска</b><small>Одна строка — один аргумент. Порядок важен. Путь с пробелами оставьте в одной строке без кавычек.</small></div>
+ <div id="args"></div><button class="link" onclick="add('args')">${icon(12)} Добавить аргумент</button>`:''}
+ ${skill?'':`<details ${x.pairs.length?'open':''}><summary>${web?'Заголовки HTTP':'Переменные окружения'} ${x.pairs.length?'':'· необязательно'}</summary>
+ <small>${web?'Для заголовка Authorization укажите имя переменной, содержащей значение целиком, включая Bearer, если он нужен.':'Укажите имя, которое ожидает сервер, и переменную на компьютере, откуда Luna возьмёт значение.'} Сам ключ сюда вставлять не нужно.</small>
+ <div id="pairs"></div><button class="link" onclick="add('pairs')">${icon(12)} ${web?'Добавить заголовок':'Добавить переменную'}</button></details>
+ <details><summary>Посмотреть конфигурацию JSON</summary><pre id="preview"></pre></details>`}</div>
+ <div class="pad"><h3>В каких чатах использовать?</h3>
+ ${[false,true].map(all=>`<label class="radio"><input type="radio" name="scope" ${all===x.all?'checked':''} onchange="draft.all=${all}"><span>${area({all})}<small>${all?'Во всех текущих и будущих проектах Luna на этом компьютере.':'Только в чатах папки «'+folder+'». В других проектах расширение не появится.'}</small></span></label>`).join('')}
+ <small class="block">${skill?'Это определяет, где Luna сможет применять инструкцию.':'Этот выбор определяет, где Luna видит сервер. Доступ к файлам и данным задают сам сервер и права вашей учётной записи.'}</small></div>
+ <div id="err" role="alert"></div><div class="row">${index<0?'<button class="link" onclick="askLuna()">Попросить Luna</button>':`<button onclick="toggle()">${x.on?'Выключить':'Включить'}</button>`}<button class="primary" onclick="review()">Проверить настройки ${icon(7)}</button></div>`)
+ rows('args');rows('pairs');preview()
+}
+function rows(key){
+ const box=$('#'+key);if(!box)return
+ const args=key==='args'
+ box.innerHTML=draft[key].map((v,i)=>`<div class="pair">${args?`<small>${i+1}</small><input aria-label="Аргумент ${i+1}" value="${esc(v)}" placeholder="Значение" oninput="draft.args[${i}]=this.value;preview()">`:v.map((s,j)=>`<label style="flex:1;min-width:0"><small>${j?'Переменная на компьютере':draft.type==='url'?'Заголовок':'Имя для сервера'}</small><input aria-label="${j?'Переменная на компьютере':'Имя для сервера'} ${i+1}" value="${esc(s)}" placeholder="${j?'Имя переменной':draft.type==='url'?'Заголовок':'Имя на сервере'}" oninput="draft.pairs[${i}][${j}]=this.value;preview()"></label>`).join('')}
+ <button aria-label="Удалить ${args?'аргумент':'параметр'} ${i+1}" onclick="draft.${key}.splice(${i},1);rows('${key}');preview()">×</button></div>`).join('')
+}
+function add(key){
+ draft[key].push(key==='args'?'':['','']);rows(key);preview()
+ $('#'+key+' .pair:last-child input').focus()
+}
+function spec(){
+ const x=draft
+ if(isSkill(x))return x.value
+ const obj=x.type==='url'?{url:x.value}:x.type==='py'?{command:'fastmcp',args:['run',x.value]}:{command:x.value,args:x.args}
+ if(x.pairs.length)obj[x.type==='url'?'headers':'env']=Object.fromEntries(x.pairs.map(([k,v])=>[k,'$'+'{'+v+'}']))
+ return JSON.stringify(obj,null,2)
+}
+function preview(){if($('#preview'))$('#preview').textContent=spec()}
+function review(){
+ const x=draft, skill=isSkill(x)
+ const fail=(m,s)=>{$('#err').textContent=m;$(s)?.focus()}
+ x.name=x.name.trim();x.value=x.value.trim()
+ if(!x.name||(!skill&&!/^[a-zA-Z0-9_.-]+$/.test(x.name)))return fail('Проверьте название расширения.','#name')
+ if(items.some((y,i)=>i!==index&&x.name===y.name&&skill===isSkill(y)&&x.all===y.all))return fail('Такое имя уже есть в выбранной области. Укажите другое имя.','#name')
+ if(!x.value)return fail('Укажите источник расширения.','#source')
+ if(x.type==='url'){
+ try{const u=new URL(x.value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw Error()}catch{return fail('Нужен адрес http:// или https:// без логина и пароля.','#source')}
+ }
+ if(x.type==='py'&&!x.value.endsWith('.py'))return fail('Укажите путь к файлу .py.','#source')
+ if(x.type==='cmd'&&/^(npx|uvx|node|python3?)\s/.test(x.value))return fail('Оставьте только программу. Перенесите параметры в аргументы запуска.','#source')
+ if(x.args.some(v=>!v.trim()))return fail('Заполните пустой аргумент или удалите строку.','#args')
+ const keys=new Set()
+ for(const [k,v] of x.pairs){
+ const key=x.type==='url'?k.toLowerCase():k
+ if(!(x.type==='url'?/^[a-zA-Z0-9-]+$/:/^[a-zA-Z_][a-zA-Z0-9_]*$/).test(k)||!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(v)||keys.has(key)){
+ $('details').open=true;return fail('Укажите уникальное имя слева и имя переменной справа. Удалите ненужные строки.','#pairs')}
+ keys.add(key)
+ }
+ paint(stepHeader(2,'Проверьте параметры','configure()')+`<p>Проверен только формат полей. Демо не запускает программы и не проверяет ключи.</p><div class="pad"><h3>${esc(x.name)}</h3><p>${types[x.type]} · ${area(x)}</p><pre>${esc(spec())}</pre>
+ ${x.pairs.length?'<p>Для работы понадобятся переменные на компьютере — '+esc(x.pairs.map(a=>a[1]).join(', '))+'.</p>':''}
+ <small>${skill?'Прочитайте инструкцию перед установкой.':x.type==='url'?'При обращении к серверу данные будут отправляться по этому адресу.':'Локальный сервер запускает программу с правами вашей учётной записи. Используйте только знакомый источник.'}</small></div>
+ <footer><button onclick="configure()">Изменить</button><button class="primary" onclick="save()">${index>=0?'Сохранить':skill?'Установить скил':'Подключить сервер'}</button></footer>`)
+}
+function save(){
+ items[index<0?items.length:index]=draft
+ home('Сохранено в демо · '+draft.name+' · '+area(draft))
+}
+function toggle(){
+ items[index].on=!items[index].on;home(items[index].on?'Расширение включено':'Расширение выключено')
+}
+function askLuna(){
+ dialog.innerHTML=`<div class="row"><h2 id="ask">Попросить Luna</h2><button aria-label="Закрыть" onclick="dialog.close()">×</button></div><p>Опишите цель. Команды и названия серверов знать не обязательно.</p>
+ <label>Что вы хотите делать?<textarea rows="4" placeholder="Хочу, чтобы Luna находила задачи в GitHub" oninput="question=this.value">${esc(question)}</textarea></label>
+ <small>Не добавляйте пароли и токены. В демо мы только подготовим текст для чата.</small>
+ <footer><button class="primary" onclick="prepare()">Подготовить запрос</button></footer>`
+ dialog.showModal();$('textarea').focus()
+}
+function prepare(){
+ if(!question.trim()){$('textarea').focus();$('textarea').placeholder='Напишите, с чем нужна помощь';return}
+ dialog.innerHTML=`<h2 id="ask">Черновик для чата</h2><p>Ничего не отправлено. Можно изменить текст или скопировать его.</p><textarea aria-label="Запрос для Luna" rows="7"></textarea><footer><button onclick="dialog.close();askLuna()">Назад</button><button class="primary" onclick="copyText(this)">Скопировать</button><button onclick="dialog.close()">Закрыть</button></footer>`
+ $('textarea').value='Помоги подключить '+(kind==='mcp'?'MCP-сервер':kind==='skill'?'скил':'скил или MCP-сервер')+'. '+question.trim()+'\n'+(draft?area(draft)+'. ':'')+'Объясни, что понадобится и какие права нужны. Перед установкой покажи настройки и спроси подтверждение.'
+}
+async function copyText(btn){
+ try{await navigator.clipboard.writeText($('textarea').value);btn.textContent='Скопировано'}catch{$('textarea').select();btn.textContent='Нажмите ⌘C / Ctrl+C'}
+}
+home()
+</script></html>

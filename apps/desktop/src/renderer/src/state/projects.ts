@@ -65,6 +65,7 @@ export interface ProjectsApi extends ProjectsView {
   /** Папки добавляются (выбор или перетаскивание). */
   adding: boolean;
   select(key: string): void;
+  changeTask(id: string, title: string | null): Promise<void>;
   openTask(id: string): void;
   newTask(): Promise<void>;
   newIsolatedTask(): Promise<void>;
@@ -206,10 +207,47 @@ export function useProjects(
     rail.find((item) => item.kind === "project") ??
     null;
   const selected = selectedItem?.key ?? null;
-  const tasks = useMemo(
-    () => (selectedItem?.workdir ? (view.sessions[selectedItem.workdir] ?? []) : []),
-    [selectedItem?.workdir, view.sessions],
+  // HTTP может ответить раньше потока статусов. Снимаем локальную правку,
+  // когда сервер прислал новое название или убрал строку.
+  const [changes, setChanges] = useState(
+    new Map<string, { before: string; title: string | null }>(),
   );
+  useEffect(() => {
+    if (!changes.size || !view.connected) return;
+    const rows = new Map(
+      Object.values(view.sessions)
+        .flat()
+        .map((row) => [row.id, row.title]),
+    );
+    const next = new Map(changes);
+    for (const [id, change] of changes) {
+      if (!rows.has(id) || (change.title !== null && rows.get(id) !== change.before))
+        next.delete(id);
+    }
+    if (next.size !== changes.size) setChanges(next);
+  }, [changes, view.sessions, view.connected]);
+  const tasks = useMemo(() => {
+    const rows = selectedItem?.workdir ? (view.sessions[selectedItem.workdir] ?? []) : [];
+    return rows.flatMap((row) => {
+      const change = changes.get(row.id);
+      if (!change) return [row];
+      return change.title === null ? [] : [{ ...row, title: change.title }];
+    });
+  }, [selectedItem?.workdir, view.sessions, changes]);
+
+  const changeTask = async (id: string, title: string | null) => {
+    const row = tasks.find((t) => t.id === id);
+    if (!client || !row) throw new Error("unavailable");
+    if (title === null) {
+      await client.deleteSession(id);
+      setOpened((current) => (current?.id === id ? null : current));
+    } else {
+      await client.renameSession(id, title);
+    }
+    setChanges((prev) =>
+      new Map(prev).set(id, { before: prev.get(id)?.before ?? row.title, title }),
+    );
+  };
   const busy = tasks.some((t) => t.projectRoot === undefined && BUSY.has(t.status));
 
   const isReadOnly = useCallback(
@@ -361,6 +399,7 @@ export function useProjects(
     adding,
     select,
     openTask,
+    changeTask,
     newTask,
     newIsolatedTask,
     openPersonal,
