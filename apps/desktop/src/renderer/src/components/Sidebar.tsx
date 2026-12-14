@@ -1,12 +1,18 @@
 /** @jsxImportSource react */
-import { type PointerEvent, type ReactNode, useEffect, useRef } from "react";
+import {
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import type { Side, useSidebars } from "../state/sidebars.ts";
 
 interface Props {
   panel: ReturnType<typeof useSidebars>[Side];
   children: ReactNode;
   preview: boolean;
-  onPreview: (visible: boolean) => void;
+  setPreview: ReturnType<typeof useSidebars>["setPreview"];
   drawer?: boolean;
   disabled?: boolean;
 }
@@ -15,7 +21,7 @@ export function Sidebar({
   panel,
   children,
   preview,
-  onPreview,
+  setPreview,
   drawer = false,
   disabled = false,
 }: Props) {
@@ -24,20 +30,45 @@ export function Sidebar({
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const offset = useRef<number | null>(null);
   const moved = useRef(false);
-  const stop = () => {
+  const root = useRef<HTMLDivElement>(null);
+  const stop = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
-  };
-  useEffect(
-    () => () => {
-      if (timer.current !== null) clearTimeout(timer.current);
-    },
-    [],
-  );
-  const distance = (e: PointerEvent) => (left ? e.clientX : window.innerWidth - e.clientX);
+  }, []);
+  const dismiss = useCallback(() => {
+    if (timer.current !== null) return;
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      if (
+        !root.current?.querySelector(
+          "textarea:focus, input:focus, [aria-expanded=true].task-more",
+        ) &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
+        setPreview((current) => (current === side ? null : current));
+      }
+    }, 260);
+  }, [setPreview, side]);
+  // Пока открывается панель, узел у края исчезает. При быстром движении
+  // мыши браузер может отправить следующее событие сразу над лентой.
+  useLayoutEffect(() => {
+    if (!preview) return stop;
+    const track = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
+      if (event.target instanceof Node && root.current?.contains(event.target)) stop();
+      else dismiss();
+    };
+    document.addEventListener("pointermove", track, true);
+    return () => {
+      document.removeEventListener("pointermove", track, true);
+      stop();
+    };
+  }, [preview, stop, dismiss]);
+  const distance = (e: ReactPointerEvent) => (left ? e.clientX : window.innerWidth - e.clientX);
   const visible = !!width || preview || drawer;
   return (
     <div
+      ref={root}
       className="sidebar"
       data-side={side}
       data-preview={preview}
@@ -46,19 +77,11 @@ export function Sidebar({
       onPointerEnter={(e) => {
         stop();
         if (!visible && !disabled && e.pointerType === "mouse" && !e.buttons)
-          timer.current = setTimeout(() => onPreview(true), 150);
+          timer.current = setTimeout(() => setPreview(side), 150);
       }}
       onPointerLeave={(e) => {
-        stop();
-        if (!preview || e.pointerType !== "mouse") return;
-        const root = e.currentTarget;
-        timer.current = setTimeout(() => {
-          if (
-            !root.querySelector("textarea:focus, input:focus, [aria-expanded=true].task-more") &&
-            !document.querySelector('[aria-modal="true"]')
-          )
-            onPreview(false);
-        }, 260);
+        if (!preview) stop();
+        else if (e.pointerType === "mouse") dismiss();
       }}
     >
       <div className="sidebar-content" hidden={!visible}>

@@ -1138,3 +1138,32 @@ test("при ширине окна 1024 уменьшение списка зад
     window.localStorage.removeItem(key);
   }
 });
+
+test("быстрый уход от края закрывает просмотр даже без pointerleave у заменённого элемента", async () => {
+  const key = "luna.workshop.sidebars.v1";
+  window.localStorage.removeItem(key);
+  try {
+    const { view } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "idle")]);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
+    });
+    await settle();
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Свернуть панель «О задаче»" }));
+    });
+    const edge = view.container.querySelector('.sidebar[data-side="right"] .sidebar-edge');
+    if (!edge) throw new Error("Нет зоны наведения");
+    await act(async () => {
+      fireEvent.pointerOver(edge, { pointerType: "mouse", buttons: 0 });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(view.getByRole("button", { name: "Закрепить панель «О задаче»" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.pointerMove(view.getByRole("main"), { pointerType: "mouse" });
+      await new Promise((resolve) => setTimeout(resolve, 310));
+    });
+    expect(view.queryByRole("complementary", { name: "О задаче" })).toBeNull();
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
