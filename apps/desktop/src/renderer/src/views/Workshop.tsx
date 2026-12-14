@@ -341,9 +341,7 @@ export function Workshop({
           panel={{ ...left, close: hideLeft }}
           preview={previewLeft}
           disabled={dragging || infoOpen || settingsOpen}
-          onPreview={(visible) =>
-            setPreview((prev) => (visible ? "left" : prev === "left" ? null : prev))
-          }
+          setPreview={setPreview}
         >
           <button
             type="button"
@@ -463,9 +461,7 @@ export function Workshop({
           drawer={compact && infoOpen}
           preview={previewRight}
           disabled={!opened || dragging || settingsOpen}
-          onPreview={(visible) =>
-            setPreview((prev) => (visible ? "right" : prev === "right" ? null : prev))
-          }
+          setPreview={setPreview}
         >
           {/* Не теряем набранный комментарий, когда курсор уходит с временной панели. */}
           {(showInfo || (opened && tab === "Изменения")) && (
