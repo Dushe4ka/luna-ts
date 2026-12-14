@@ -77,6 +77,9 @@ export function useSidebars(rightAvailable: boolean, compact: boolean) {
     setDrag(null);
     setLayout((prev) => ({
       ...prev,
+      // При ручном изменении фиксируем фактическую ширину соседней панели.
+      // Иначе она вернётся к сохранённому размеру и отнимет место у чата.
+      ...(side === "left" && rightDocked ? { right: { ...prev.right, width: size.right } } : {}),
       [side]: { hidden: width === 0, width: width || prev[side].width },
     }));
   }

@@ -355,6 +355,7 @@ test("4г. границы скрывают панели, наведение по
   const savedWidths: number[] = [];
   for (const { edge, panel, handle } of sides) {
     const before = await mainWidth();
+    const prior = Number(await handle.getAttribute("aria-valuenow"));
     const grip = await handle.boundingBox();
     if (!grip) throw new Error("Граница не видна");
     const x = grip.x + grip.width / 2;
@@ -363,7 +364,10 @@ test("4г. границы скрывают панели, наведение по
     await page.mouse.move(x + Math.sign(edge - x) * 18, y, { steps: 4 });
     await page.mouse.up();
     await expect.poll(mainWidth).toBeGreaterThan(before);
-    savedWidths.push(Number(await handle.getAttribute("aria-valuenow")));
+    const saved = Number(await handle.getAttribute("aria-valuenow"));
+    expect(saved).toBeLessThan(prior);
+    expect(await mainWidth()).toBeCloseTo(before + prior - saved, 0);
+    savedWidths.push(saved);
     await expect(panel).toBeVisible();
     await handle.hover();
     await page.mouse.down();
@@ -403,10 +407,16 @@ test("4г. границы скрывают панели, наведение по
   await expect(rail()).toBeVisible();
   expect(await mainWidth()).toBeGreaterThan(original);
   for (const { handle, edge } of sides) {
+    const before = await mainWidth();
+    const width = Number(await handle.getAttribute("aria-valuenow"));
+    const limit = Number(await handle.getAttribute("aria-valuemax"));
+    const step = Math.min(16, limit - width);
+    expect(step).toBeGreaterThan(0);
     await handle.focus();
     await page.keyboard.press(edge < box.width / 2 ? "ArrowRight" : "ArrowLeft");
+    await expect(handle).toHaveAttribute("aria-valuenow", String(width + step));
+    await expect.poll(mainWidth).toBeCloseTo(before - step, 0);
   }
-  await expect.poll(mainWidth).toBeCloseTo(original + 4, 0);
 });
 
 test("6. «Проверить подключение» — модель вызывает инструменты", async () => {
