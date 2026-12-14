@@ -10,6 +10,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { InfoPanel, type InfoTab } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
+import { Sidebar } from "../components/Sidebar.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import type { StartTarget } from "../state/firstRun.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
@@ -21,6 +22,7 @@ import {
   type TaskStatus,
   useProjects,
 } from "../state/projects.ts";
+import { useSidebars } from "../state/sidebars.ts";
 
 /** Что получает лента открытой задачи. */
 export interface TaskSlot {
@@ -74,27 +76,60 @@ export function Workshop({
   const [confirming, setConfirming] = useState(false);
   // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
   const [infoOpen, setInfoOpen] = useState(false);
-  const [infoCollapsed, setInfoCollapsed] = useState(false);
+  const { left, right, preview, setPreview, floatingWidth, dragging } = useSidebars(
+    !!opened,
+    compact,
+  );
+  const leftToggle = useRef<HTMLButtonElement>(null);
+  const previewLeft = preview === "left" && !left.width;
+  const previewRight = preview === "right" && !!opened && !right.width && !infoOpen;
+  const infoCollapsed = !right.width;
+  const restoreLeft = useRef(false);
+  useEffect(() => {
+    if (!left.width && restoreLeft.current) {
+      leftToggle.current?.focus();
+      restoreLeft.current = false;
+    }
+  }, [left.width]);
+  const hideLeft = () => {
+    restoreLeft.current = true;
+    left.close();
+  };
+  useEffect(() => {
+    if (!preview) return;
+    const dismissPreview = (event: KeyboardEvent) => {
+      if (
+        event.key === "Escape" &&
+        !event.defaultPrevented &&
+        !document.querySelector('[aria-modal="true"], .settings-layer')
+      )
+        setPreview(null);
+    };
+    document.addEventListener("keydown", dismissPreview);
+    return () => document.removeEventListener("keydown", dismissPreview);
+  }, [preview, setPreview]);
   const [section, setSection] = useState<{ id: string | null; tab: InfoTab } | null>(null);
   const tab = section?.id === openedId ? section.tab : "О задаче";
   const chooseTab = (tab: InfoTab) => setSection({ id: openedId, tab });
   const showTab = (tab: InfoTab) => {
     chooseTab(tab);
+    setPreview(null);
     if (compact) setInfoOpen(true);
-    else setInfoCollapsed(false);
+    else right.open();
   };
   const infoId = useId();
   const infoToggle = useRef<HTMLButtonElement>(null);
   const restoreInfoFocus = useRef(false);
-  const showInfo = opened !== null && (compact ? infoOpen : !infoCollapsed);
+  const showInfo = opened !== null && (previewRight || (compact ? infoOpen : !infoCollapsed));
   useEffect(() => {
     if (!compact) setInfoOpen(false);
   }, [compact]);
-  const closeInfo = useCallback(() => {
+  const closeInfo = () => {
+    setPreview(null);
     restoreInfoFocus.current = true;
     if (compact) setInfoOpen(false);
-    else setInfoCollapsed(true);
-  }, [compact]);
+    else right.close();
+  };
   useEffect(() => {
     if (showInfo || !restoreInfoFocus.current) return;
     infoToggle.current?.focus();
@@ -106,11 +141,12 @@ export function Workshop({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
-      closeInfo();
+      restoreInfoFocus.current = true;
+      setInfoOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [infoOpen, closeInfo]);
+  }, [infoOpen]);
   const { addProject, addProjects, newTask, select, openPersonal } = projects;
   // стартовая цель применяется при появлении: выбор проекта или готовая задача «Личного»
   useEffect(() => {
@@ -287,85 +323,124 @@ export function Workshop({
       <div
         className="workshop"
         data-compact={compact}
+        style={
+          {
+            gridTemplateColumns: `${left.width}px minmax(0,1fr) ${right.width}px`,
+            "--info-w": `${right.width || 324}px`,
+            "--peek-w": `${floatingWidth}px`,
+          } as React.CSSProperties
+        }
+        data-dragging={dragging}
         data-review={showInfo && tab === "Изменения"}
-        data-info={!compact && showInfo ? "open" : "closed"}
+        data-info={right.width ? "open" : "closed"}
         data-platform={bridge.platform}
         inert={settingsOpen}
       >
         <div className="workshop-drag" aria-hidden="true" />
-        <ProjectRail
-          items={projects.rail}
-          selected={projects.selected}
-          onSelect={projects.select}
-          onAdd={() => void pick()}
-          adding={projects.adding}
-          {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
-        />
-        {item === null ? (
-          <aside className="tasks" aria-label="Задачи проекта">
-            <div className="tasks__intro">
-              <p className="tasks__intro-title">Здесь будут задачи проекта</p>
-              <p className="tasks__intro-hint">
-                Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
-              </p>
-            </div>
-            {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
-            <button
-              type="button"
-              className="btn tasks__new"
-              aria-busy={projects.adding || undefined}
-              onClick={() => void pick()}
-            >
-              <Icon name="plus" size={16} />
-              <span>Открыть папку</span>
-            </button>
-            {notice !== null && (
-              <p className="tasks__notice" role="status">
-                {notice}
-              </p>
-            )}
-            {projects.actionError !== null && (
-              <p className="tasks__error" role="alert">
-                {projects.actionError}
-              </p>
-            )}
-          </aside>
-        ) : (
-          <TaskList
-            title={item.name}
-            tasks={projects.tasks}
-            filter={filter}
-            onFilter={setFilter}
-            selectedTask={projects.selectedTask}
-            onOpen={projects.openTask}
-            onChangeTask={client ? projects.changeTask : null}
-            onNew={onNew}
-            onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
-            creating={projects.creating}
-            missing={!item.exists}
-            error={projects.actionError}
-            notice={notice}
+        <Sidebar
+          panel={{ ...left, close: hideLeft }}
+          preview={previewLeft}
+          disabled={dragging || infoOpen || settingsOpen}
+          onPreview={(visible) =>
+            setPreview((prev) => (visible ? "left" : prev === "left" ? null : prev))
+          }
+        >
+          <button
+            type="button"
+            className="info__close tasks-toggle"
+            onClick={previewLeft ? left.open : hideLeft}
+            title={previewLeft ? "Закрепить панель задач" : "Свернуть панель задач"}
+            aria-label={previewLeft ? "Закрепить панель задач" : "Свернуть панель задач"}
+          >
+            <Icon name={previewLeft ? "pin" : "sidebar"} size={16} />
+          </button>
+          <ProjectRail
+            items={projects.rail}
+            selected={projects.selected}
+            onSelect={projects.select}
+            onAdd={() => void pick()}
+            adding={projects.adding}
+            {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
           />
-        )}
+          {item === null ? (
+            <aside className="tasks" aria-label="Задачи проекта">
+              <div className="tasks__intro">
+                <p className="tasks__intro-title">Здесь будут задачи проекта</p>
+                <p className="tasks__intro-hint">
+                  Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
+                </p>
+              </div>
+              {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
+              <button
+                type="button"
+                className="btn tasks__new"
+                aria-busy={projects.adding || undefined}
+                onClick={() => void pick()}
+              >
+                <Icon name="plus" size={16} />
+                <span>Открыть папку</span>
+              </button>
+              {notice !== null && (
+                <p className="tasks__notice" role="status">
+                  {notice}
+                </p>
+              )}
+              {projects.actionError !== null && (
+                <p className="tasks__error" role="alert">
+                  {projects.actionError}
+                </p>
+              )}
+            </aside>
+          ) : (
+            <TaskList
+              title={item.name}
+              tasks={projects.tasks}
+              filter={filter}
+              onFilter={setFilter}
+              selectedTask={projects.selectedTask}
+              onOpen={projects.openTask}
+              onChangeTask={client ? projects.changeTask : null}
+              onNew={onNew}
+              onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
+              creating={projects.creating}
+              missing={!item.exists}
+              error={projects.actionError}
+              notice={notice}
+            />
+          )}
+        </Sidebar>
         <main
+          onPointerDown={() => setPreview(null)}
           className="workshop-main"
           data-session={opened?.id}
           data-workdir={opened?.workdir}
           data-readonly={opened === null ? undefined : readOnly}
         >
-          {opened !== null && (compact || infoCollapsed) && (
+          {!left.width && !left.dragging && (
+            <button
+              ref={leftToggle}
+              type="button"
+              className="info-toggle btn btn--small tasks-open"
+              onClick={left.open}
+              title="Открыть панель задач"
+              aria-label="Открыть панель задач"
+            >
+              <Icon name="sidebar" size={16} />
+            </button>
+          )}
+          {opened !== null && !right.dragging && (compact || infoCollapsed) && (
             <div className="workshop-main__bar">
               <button
                 ref={infoToggle}
                 type="button"
                 className="btn btn--small info-toggle"
-                aria-expanded={compact ? infoOpen : !infoCollapsed}
+                aria-expanded={showInfo}
                 aria-controls={showInfo ? infoId : undefined}
                 onClick={() => {
                   if (compact) {
                     if (infoOpen) closeInfo();
                     else setInfoOpen(true);
-                  } else setInfoCollapsed(false);
+                  } else right.open();
                 }}
               >
                 <Icon name="info" size={16} />О задаче
@@ -383,22 +458,34 @@ export function Workshop({
             onClick={closeInfo}
           />
         )}
-        {showInfo && (
-          <InfoPanel
-            tab={tab}
-            onTab={chooseTab}
-            personal={item?.kind === "personal"}
-            id={infoId}
-            bridge={bridge}
-            client={client}
-            task={opened}
-            status={openedRow?.status ?? null}
-            readOnly={readOnly}
-            drawer={compact}
-            onClose={closeInfo}
-            onReveal={(path) => void bridge.openPath(path)}
-          />
-        )}
+        <Sidebar
+          panel={{ ...right, close: closeInfo }}
+          drawer={compact && infoOpen}
+          preview={previewRight}
+          disabled={!opened || dragging || settingsOpen}
+          onPreview={(visible) =>
+            setPreview((prev) => (visible ? "right" : prev === "right" ? null : prev))
+          }
+        >
+          {/* Не теряем набранный комментарий, когда курсор уходит с временной панели. */}
+          {(showInfo || (opened && tab === "Изменения")) && (
+            <InfoPanel
+              tab={tab}
+              onTab={chooseTab}
+              personal={item?.kind === "personal"}
+              id={infoId}
+              bridge={bridge}
+              client={client}
+              task={opened}
+              status={openedRow?.status ?? null}
+              readOnly={readOnly}
+              drawer={compact && infoOpen}
+              onPin={previewRight && !compact ? right.open : undefined}
+              onClose={closeInfo}
+              onReveal={(path) => void bridge.openPath(path)}
+            />
+          )}
+        </Sidebar>
         {isolationRoot !== null && isolationRoot === item?.key && (
           <ConfirmDialog
             title="Создать изолированную задачу?"

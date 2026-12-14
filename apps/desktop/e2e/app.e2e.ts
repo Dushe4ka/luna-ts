@@ -324,6 +324,91 @@ test("4в. свёрнутая панель «О задаче» не добавл
   await expect(page.getByRole("complementary", { name: "О задаче" })).toBeVisible();
 });
 
+test("4г. границы скрывают панели, наведение показывает их поверх чата, закрепление возвращает в сетку", async () => {
+  const workshop = page.locator(".workshop");
+  const main = workshop.locator(".workshop-main");
+  const box = await workshop.boundingBox();
+  if (!box) throw new Error("Мастерская не видна");
+  const y = box.y + box.height / 2;
+  const leave = () => page.mouse.move(box.x + box.width / 2, y);
+  const mainWidth = async () => {
+    const bounds = await main.boundingBox();
+    if (!bounds) throw new Error("Область чата не видна");
+    return bounds.width;
+  };
+  const sides = [
+    {
+      edge: box.x + 1,
+      panel: workshop.getByRole("complementary", { name: "Задачи проекта" }),
+      handle: workshop.getByRole("separator", { name: "Ширина панели задач" }),
+      pin: workshop.getByRole("button", { name: "Закрепить панель задач" }),
+    },
+    {
+      edge: box.x + box.width - 1,
+      panel: workshop.getByRole("complementary", { name: "О задаче" }),
+      handle: workshop.getByRole("separator", { name: "Ширина панели «О задаче»" }),
+      pin: workshop.getByRole("button", { name: "Закрепить панель «О задаче»" }),
+    },
+  ];
+
+  const original = await mainWidth();
+  const savedWidths: number[] = [];
+  for (const { edge, panel, handle } of sides) {
+    const before = await mainWidth();
+    const grip = await handle.boundingBox();
+    if (!grip) throw new Error("Граница не видна");
+    const x = grip.x + grip.width / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + Math.sign(edge - x) * 18, y, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(mainWidth).toBeGreaterThan(before);
+    savedWidths.push(Number(await handle.getAttribute("aria-valuenow")));
+    await expect(panel).toBeVisible();
+    await handle.hover();
+    await page.mouse.down();
+    try {
+      await page.mouse.move(edge, y, { steps: 12 });
+    } finally {
+      await page.mouse.up();
+    }
+    await leave();
+    await expect(panel).toBeHidden();
+    await expect(handle).toBeHidden();
+  }
+
+  for (const { edge, panel, handle, pin } of sides) {
+    const width = await mainWidth();
+    await page.mouse.move(edge, y);
+    await expect(panel).toBeVisible();
+    await expect(pin).toBeVisible();
+    expect(await mainWidth()).toBe(width);
+    await leave();
+    await expect(panel).toBeHidden();
+    await expect(handle).toBeHidden();
+
+    await page.mouse.move(edge, y);
+    await pin.click();
+    await leave();
+    await expect(pin).toBeHidden();
+    await expect.poll(mainWidth).toBeLessThan(width);
+    await expect(handle).toHaveAttribute("aria-valuenow", String(savedWidths.shift()));
+  }
+
+  // Следующие сценарии продолжают работу в том же окне с обеими панелями.
+  for (const { panel, handle } of sides) {
+    await expect(panel).toBeVisible();
+    await expect(handle).toBeVisible();
+  }
+  await expect(rail()).toBeVisible();
+  expect(await mainWidth()).toBeGreaterThan(original);
+  for (const { handle, edge } of sides) {
+    await handle.focus();
+    await page.keyboard.press(edge < box.width / 2 ? "ArrowRight" : "ArrowLeft");
+  }
+  await expect.poll(mainWidth).toBeCloseTo(original + 4, 0);
+});
+
 test("6. «Проверить подключение» — модель вызывает инструменты", async () => {
   await rail().getByRole("button", { name: "Настройки" }).click();
   const settings = page.getByRole("region", { name: "Настройки" });

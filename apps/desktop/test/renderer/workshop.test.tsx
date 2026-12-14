@@ -1079,3 +1079,36 @@ describe("Меню задач", () => {
     );
   });
 });
+
+test("ширина и сворачивание панели задач сохраняются после повторного открытия", async () => {
+  const key = "luna.workshop.sidebars.v1";
+  window.localStorage.setItem(key, "broken");
+  try {
+    const first = await mount([project(SHOP, "shop-api")], []);
+    const grip = first.view.getByRole("separator", { name: "Ширина панели задач" });
+    const initial = Number(grip.getAttribute("aria-valuenow"));
+    await act(async () => {
+      fireEvent.keyDown(grip, { key: "ArrowLeft" });
+    });
+    expect(grip.getAttribute("aria-valuenow")).toBe(String(initial - 16));
+    await act(async () => {
+      fireEvent.keyDown(grip, { key: "Enter" });
+    });
+    expect(document.activeElement).toBe(
+      first.view.getByRole("button", { name: "Открыть панель задач" }),
+    );
+    first.view.unmount();
+    const second = await mount([project(SHOP, "shop-api")], []);
+    expect(second.view.queryByRole("navigation", { name: "Проекты" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(second.view.getByRole("button", { name: "Открыть панель задач" }));
+    });
+    expect(
+      second.view
+        .getByRole("separator", { name: "Ширина панели задач" })
+        .getAttribute("aria-valuenow"),
+    ).toBe(String(initial - 16));
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
