@@ -96,6 +96,18 @@ export function Feed({
   const runs = activity?.data?.runs;
   const cards = new Map(runs?.map((run) => [run.id, run]));
 
+  // При переносе строк из-за изменения ширины остаёмся у последней реплики,
+  // если пользователь не прокрутил ленту вверх.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   // новый текст, шаг или карточка: держимся низа, только если пользователь там и был
   // biome-ignore lint/correctness/useExhaustiveDependencies: зависимости — триггеры прокрутки
   useLayoutEffect(() => {

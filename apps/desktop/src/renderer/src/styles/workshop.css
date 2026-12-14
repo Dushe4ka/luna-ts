@@ -115,18 +115,14 @@
 
 .workshop {
   --titlebar-h: 0px;
-  --rail-w: 64px;
-  --tasks-w: 264px;
-  --info-w: 272px;
+  --rail-w: 56px;
+  --chat-max: 990px;
+  --bubble-max: min(94%, 840px);
 
   display: grid;
-  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr) var(--info-w);
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
-}
-
-.workshop[data-info="closed"] {
-  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr);
 }
 
 /*
@@ -149,16 +145,6 @@
 /* Вкладки справа занимают ту же высоту, что и область перетаскивания. */
 .workshop[data-info="open"] .workshop-drag {
   right: var(--info-w);
-}
-
-/*
- * Узкое окно: задачи уже, но с названиями; панель «О задаче» убрана из сетки и выезжает
- * поверх ленты по кнопке. При 720 px ничего не обрезается.
- */
-.workshop[data-compact="true"] {
-  --tasks-w: 216px;
-
-  grid-template-columns: var(--rail-w) var(--tasks-w) minmax(0, 1fr);
 }
 
 /* ---------- Полоса проектов ---------- */
@@ -991,9 +977,128 @@
   color: var(--success);
 }
 
-.workshop[data-review="true"] {
-  --info-w: clamp(340px, 36vw, 620px);
-}
 .workshop[data-review="true"][data-compact="true"] .info--drawer {
   width: min(560px, 92vw);
+}
+
+/* Боковые панели занимают по одной колонке. При наведении колонка остаётся нулевой. */
+.sidebar {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.sidebar-content:not([hidden]) {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+}
+.sidebar[data-side="left"] .sidebar-content {
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+}
+.sidebar[data-side="right"] .sidebar-content {
+  container-type: inline-size;
+}
+.sidebar[data-preview="true"] .sidebar-content {
+  z-index: 4;
+  width: var(--peek-w);
+  box-shadow: var(--shadow-2);
+  animation: info-in var(--dur) var(--ease);
+}
+.sidebar[data-side="right"][data-preview="true"] .sidebar-content {
+  left: auto;
+}
+.sidebar[data-side="left"][data-preview="true"] .sidebar-content {
+  right: auto;
+  animation-name: tasks-in;
+}
+@keyframes tasks-in {
+  from {
+    transform: translateX(calc(-1 * var(--space-6)));
+    opacity: 0;
+  }
+}
+.sidebar .tasks-toggle,
+.workshop-main .tasks-open {
+  position: absolute;
+  top: var(--space-1);
+  z-index: 2;
+  -webkit-app-region: no-drag;
+}
+.sidebar .tasks-toggle {
+  right: var(--space-3);
+}
+.workshop-main .tasks-open {
+  left: var(--space-3);
+  top: var(--space-2);
+}
+.workshop[data-platform="darwin"] .tasks-open {
+  left: 92px;
+}
+.workshop:not([data-platform="darwin"]) .tasks {
+  padding-top: 44px;
+}
+.sidebar-grip,
+.sidebar-edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  -webkit-app-region: no-drag;
+}
+.sidebar-grip {
+  border: 0;
+  margin: 0;
+  overflow: visible;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sidebar[data-side="left"] .sidebar-grip {
+  right: -5px;
+}
+.sidebar[data-side="right"] .sidebar-grip {
+  left: -5px;
+}
+.sidebar[data-side="left"] .sidebar-edge {
+  left: 0;
+}
+.sidebar[data-side="right"] .sidebar-edge {
+  right: 0;
+}
+.sidebar-grip::before,
+.sidebar-edge::before {
+  content: "";
+  width: 4px;
+  height: 42px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text-3) 46%, transparent);
+}
+.sidebar .sidebar-grip:is(:hover, :focus-visible),
+.sidebar[data-dragging="true"] .sidebar-grip {
+  background: linear-gradient(to right, transparent 40%, var(--accent) 40% 60%, transparent 60%);
+  outline: none;
+}
+.sidebar-grip:is(:hover, :focus-visible)::before,
+.sidebar-edge:hover::before,
+.sidebar[data-dragging="true"] .sidebar-grip::before {
+  background: var(--accent);
+  width: 6px;
+}
+.workshop[data-dragging="true"] {
+  cursor: col-resize;
+}
+@container (max-width: 310px) {
+  .info {
+    padding-inline: var(--space-2);
+  }
+  .agent-tabs {
+    gap: var(--space-1);
+  }
+  .info__head {
+    gap: var(--space-1);
+  }
 }

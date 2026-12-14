@@ -23,6 +23,7 @@ interface InfoPanelProps {
   id?: string;
   /** Панель выехала поверх ленты в узком окне. */
   drawer?: boolean;
+  onPin?: (() => void) | undefined;
   /** Узкое окно: панель выехала поверх ленты — кнопка «Закрыть». */
   onClose?: () => void;
   /** `null` — связь потеряна: остаются последние сведения. */
@@ -51,6 +52,7 @@ export function InfoPanel({
   onTab,
   personal = false,
   drawer = false,
+  onPin,
   onClose,
   client,
   task,
@@ -141,17 +143,29 @@ export function InfoPanel({
             })}
           </div>
         )}
-        {onClose !== undefined && (
+        {onPin ? (
           <button
-            ref={closeButton}
             type="button"
             className="info__close"
-            aria-label={drawer ? "Закрыть" : "Свернуть панель «О задаче»"}
-            title={drawer ? "Закрыть" : "Свернуть панель"}
-            onClick={onClose}
+            aria-label="Закрепить панель «О задаче»"
+            title="Закрепить панель"
+            onClick={onPin}
           >
-            <Icon name={drawer ? "close" : "sidebar"} size={16} />
+            <Icon name="pin" size={16} />
           </button>
+        ) : (
+          onClose !== undefined && (
+            <button
+              ref={closeButton}
+              type="button"
+              className="info__close"
+              aria-label={drawer ? "Закрыть" : "Свернуть панель «О задаче»"}
+              title={drawer ? "Закрыть" : "Свернуть панель"}
+              onClick={onClose}
+            >
+              <Icon name={drawer ? "close" : "sidebar"} size={16} />
+            </button>
+          )
         )}
       </div>
       <div className="info-content" id={contentId} role="tabpanel" aria-label={active}>

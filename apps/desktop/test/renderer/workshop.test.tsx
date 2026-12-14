@@ -1079,3 +1079,62 @@ describe("Меню задач", () => {
     );
   });
 });
+
+test("ширина и сворачивание панели задач сохраняются после повторного открытия", async () => {
+  const key = "luna.workshop.sidebars.v1";
+  window.localStorage.setItem(key, "broken");
+  try {
+    const first = await mount([project(SHOP, "shop-api")], []);
+    const grip = first.view.getByRole("separator", { name: "Ширина панели задач" });
+    const initial = Number(grip.getAttribute("aria-valuenow"));
+    await act(async () => {
+      fireEvent.keyDown(grip, { key: "ArrowLeft" });
+    });
+    expect(grip.getAttribute("aria-valuenow")).toBe(String(initial - 16));
+    await act(async () => {
+      fireEvent.keyDown(grip, { key: "Enter" });
+    });
+    expect(document.activeElement).toBe(
+      first.view.getByRole("button", { name: "Открыть панель задач" }),
+    );
+    first.view.unmount();
+    const second = await mount([project(SHOP, "shop-api")], []);
+    expect(second.view.queryByRole("navigation", { name: "Проекты" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(second.view.getByRole("button", { name: "Открыть панель задач" }));
+    });
+    expect(
+      second.view
+        .getByRole("separator", { name: "Ширина панели задач" })
+        .getAttribute("aria-valuenow"),
+    ).toBe(String(initial - 16));
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
+
+test("при ширине окна 1024 уменьшение списка задач отдаёт место чату и не двигает правую панель", async () => {
+  const key = "luna.workshop.sidebars.v1";
+  const descriptor = Object.getOwnPropertyDescriptor(window, "innerWidth");
+  window.localStorage.removeItem(key);
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+  try {
+    const { view } = await mount([project(SHOP, "shop-api")], [task("ok", SHOP, "idle")]);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Задача ok/ }));
+    });
+    await settle();
+    const left = view.getByRole("separator", { name: "Ширина панели задач" });
+    const right = view.getByRole("separator", { name: "Ширина панели «О задаче»" });
+    expect(right.getAttribute("aria-valuenow")).toBe("310");
+    await act(async () => {
+      fireEvent.keyDown(left, { key: "ArrowLeft" });
+    });
+    expect(left.getAttribute("aria-valuenow")).toBe("272");
+    expect(right.getAttribute("aria-valuenow")).toBe("310");
+  } finally {
+    if (descriptor) Object.defineProperty(window, "innerWidth", descriptor);
+    else Reflect.deleteProperty(window, "innerWidth");
+    window.localStorage.removeItem(key);
+  }
+});
