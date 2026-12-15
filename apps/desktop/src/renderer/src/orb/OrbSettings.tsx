@@ -10,8 +10,8 @@ import "./orb-settings.css";
 
 const styles = { aurora: "Сияние", pearl: "Жемчуг", eclipse: "Затмение", original: "Оригинал" };
 const states = { idle: "В покое", working: "Работает", waiting: "Ждёт вас", done: "Готово" };
-const question = "Разбери заметки со встречи.\nВыдели решения и составь план следующей недели.";
-const response = `На встрече договорились выпустить обновление в пятницу. В первую версию войдут быстрый ввод и работа с заметками.
+const question = "Разбери заметки со встречи.";
+const response = `На встрече договорились выпустить обновление **в пятницу**. В первую версию войдут быстрый ввод и работа с заметками.
 
 Понедельник
 Собрать замечания к макетам и согласовать текст подсказок.
@@ -28,7 +28,7 @@ const response = `На встрече договорились выпустит�
 Пятница
 Опубликовать обновление и отправить команде короткую инструкцию.`;
 
-type View = "input" | "answer" | "menu" | null;
+export type OrbView = "input" | "answer" | "menu" | "icon";
 
 function Preview({
   prefs,
@@ -38,8 +38,8 @@ function Preview({
 }: {
   prefs: OrbPrefs;
   micAvailable: boolean;
-  view: View;
-  show: (view: View) => void;
+  view: OrbView;
+  show: (view: OrbView) => void;
 }) {
   const [status, setStatus] = useState<OrbStatus>("idle");
   const [light, setLight] = useState(false);
@@ -49,8 +49,33 @@ function Preview({
   const [position, setPosition] = useState({ x: 50, y: 50 });
   const sphere = useRef<HTMLButtonElement>(null);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-  const open = view !== null;
+  const open = view !== "icon";
 
+  const desk = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1);
+  const width = view === "menu" ? 264 : prefs.width;
+  const height =
+    view === "answer"
+      ? prefs.height
+      : view === "menu"
+        ? Math.min(prefs.height, 360)
+        : Math.min(prefs.height, 260);
+  useEffect(() => {
+    const el = desk.current;
+    if (!el || !open || typeof ResizeObserver !== "function") return;
+    const fit = () =>
+      setScale(
+        Math.min(
+          1,
+          (el.clientWidth - 24) / (view === "menu" ? 264 : 620),
+          (el.clientHeight - 24) / height,
+        ),
+      );
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    fit();
+    return () => observer.disconnect();
+  }, [open, view, height]);
   useEffect(() => {
     setNote("");
     if (!open) return;
@@ -58,8 +83,8 @@ function Preview({
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      show(null);
-      sphere.current?.focus({ preventScroll: true });
+      show("icon");
+      requestAnimationFrame(() => sphere.current?.focus({ preventScroll: true }));
     }
     document.addEventListener("keydown", onEscape, true);
     return () => document.removeEventListener("keydown", onEscape, true);
@@ -74,7 +99,7 @@ function Preview({
         show(action);
         break;
       case "close":
-        show(null);
+        show("icon");
         break;
       case "new":
         setText("");
@@ -83,7 +108,7 @@ function Preview({
         show("input");
         break;
       case "send":
-        setStatus("done");
+        setStatus("idle");
         show("answer");
         break;
       case "attach":
@@ -119,17 +144,13 @@ function Preview({
     <div className="orb-demo">
       <div className="orb-line">
         <strong>Предпросмотр</strong>
-        <button
-          type="button"
-          className="btn btn--ghost"
-          aria-pressed={light}
-          onClick={() => setLight(!light)}
-        >
-          Светлый фон
+        {open && <span>{Math.round(scale * 100)}%</span>}
+        <button type="button" className="btn btn--ghost" onClick={() => setLight(!light)}>
+          {light ? "Тёмный фон" : "Светлый фон"}
         </button>
       </div>
-      <div className="orb-desk" data-theme={light ? "light" : "dark"} data-open={open}>
-        <div className="orb-demo-track">
+      <div ref={desk} className="orb-desk" data-theme={light ? "light" : "dark"} data-open={open}>
+        <div className="orb-demo-track" hidden={open}>
           <button
             ref={sphere}
             type="button"
@@ -163,7 +184,7 @@ function Preview({
             }}
             onClick={(e) => {
               if (e.detail && drag.current?.moved) return;
-              show(open ? null : "input");
+              show("input");
             }}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -174,11 +195,11 @@ function Preview({
           </button>
         </div>
         {open && (
-          <div className="orb-example" style={{ width: view === "menu" ? 264 : prefs.width }}>
+          <div className="orb-example" style={{ width, zoom: scale }}>
             <QuickPanel
               preview
               prefs={prefs}
-              status={status}
+              status={view === "answer" ? "done" : status === "paused" ? "paused" : "idle"}
               view={view === "menu" ? "menu" : "input"}
               text={text}
               onText={setText}
@@ -190,34 +211,32 @@ function Preview({
           </div>
         )}
       </div>
-      <div className="orb-options">
-        {Object.entries(states).map(([key, label]) => (
-          <button
-            type="button"
-            key={key}
-            aria-pressed={key === status}
-            onClick={() => setStatus(key as OrbStatus)}
-          >
-            {label}
+      {!open ? (
+        <div className="orb-options">
+          {Object.entries(states).map(([key, label]) => (
+            <button
+              type="button"
+              key={key}
+              aria-pressed={key === status}
+              onClick={() => setStatus(key as OrbStatus)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="orb-options">
+          <button type="button" aria-pressed={view === "input"} onClick={() => show("input")}>
+            Ввод
           </button>
-        ))}
-      </div>
-      <div className="orb-options">
-        <button
-          type="button"
-          aria-pressed={view === "input" || view === "answer"}
-          onClick={() => show(view === "input" || view === "answer" ? null : "input")}
-        >
-          Показать панель
-        </button>
-        <button
-          type="button"
-          aria-pressed={view === "menu"}
-          onClick={() => show(view === "menu" ? null : "menu")}
-        >
-          Показать меню
-        </button>
-      </div>
+          <button type="button" aria-pressed={view === "answer"} onClick={() => show("answer")}>
+            Ответ
+          </button>
+          <button type="button" aria-pressed={view === "menu"} onClick={() => show("menu")}>
+            Меню
+          </button>
+        </div>
+      )}
       {open && note && (
         <p className="st-hint" role="status">
           {note}
@@ -227,12 +246,20 @@ function Preview({
   );
 }
 
-export function OrbSettings({ reduceMotion }: { reduceMotion: boolean }) {
+export function OrbSettings({
+  reduceMotion,
+  view,
+  show,
+}: {
+  reduceMotion: boolean;
+  view: OrbView | "window";
+  show: (view: OrbView) => void;
+}) {
   const [saved, save] = useOrbPrefs();
   const micAvailable = useMicAvailable();
   const reduced = useMediaQuery("(prefers-reduced-motion: reduce)") || reduceMotion;
   const [draft, setDraft] = useState<Partial<Omit<OrbPrefs, "enabled" | "autoCollapse">>>({});
-  const [view, show] = useState<View>(null);
+  if (view === "window") return null;
   const prefs = { ...saved, ...draft };
   const dirty = Object.keys(draft).some(
     (key) => prefs[key as keyof OrbPrefs] !== saved[key as keyof OrbPrefs],
@@ -266,7 +293,7 @@ export function OrbSettings({ reduceMotion }: { reduceMotion: boolean }) {
             const value = e.currentTarget.valueAsNumber;
             setDraft((prev) => ({ ...prev, [key]: value }));
             if (key === "height") show("answer");
-            if (key === "width" || key === "rows") show(view === "answer" ? view : "input");
+            if (key === "rows" || (key === "width" && view === "menu")) show("input");
           }}
         />
       </label>
@@ -274,109 +301,123 @@ export function OrbSettings({ reduceMotion }: { reduceMotion: boolean }) {
   }
 
   return (
-    <section className="orb-settings" aria-label="Плавающая Луна">
-      <h3 className="st-title">Плавающая Луна</h3>
-      <Switch
-        label="Показывать плавающую Луну"
-        checked={saved.enabled}
-        hint="Сверните окно в Луну, чтобы открывать быстрый ввод поверх других приложений."
-        onChange={(enabled) => save({ ...saved, enabled })}
-      />
-      {saved.enabled && (
-        <>
-          <Switch
-            label="Сворачивать в Луну при переходе в другое приложение"
-            checked={saved.autoCollapse}
-            onChange={(autoCollapse) => save({ ...saved, autoCollapse })}
-          />
-          <button
-            type="button"
-            className="btn"
-            onClick={() => window.luna.orbCommand?.({ type: "collapse" })}
-          >
-            Свернуть в Луну
-          </button>
-        </>
-      )}
+    <section aria-label="Плавающая Луна">
       <div className="orb-layout">
+        <div className="orb-controls">
+          {view === "icon" ? (
+            <>
+              <Switch
+                label="Показывать плавающую Луну"
+                checked={saved.enabled}
+                hint="Сверните окно в Луну, чтобы открывать быстрый ввод поверх других приложений."
+                onChange={(enabled) => save({ ...saved, enabled })}
+              />
+              {saved.enabled && (
+                <>
+                  <Switch
+                    label="Сворачивать в Луну при переходе в другое приложение"
+                    checked={saved.autoCollapse}
+                    onChange={(autoCollapse) => save({ ...saved, autoCollapse })}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => window.luna.orbCommand?.({ type: "collapse" })}
+                  >
+                    Свернуть в Луну
+                  </button>
+                </>
+              )}
+
+              <fieldset className="st-group">
+                <legend className="st-label">Оформление</legend>
+                <div className="orb-options">
+                  {Object.entries(styles).map(([style, label]) => (
+                    <button
+                      key={style}
+                      type="button"
+                      aria-pressed={prefs.style === style}
+                      onClick={() => setDraft({ ...draft, style: style as OrbPrefs["style"] })}
+                    >
+                      <Sphere
+                        prefs={{
+                          ...prefs,
+                          size: 30,
+                          style: style as OrbPrefs["style"],
+                          motion: false,
+                        }}
+                        status="idle"
+                      />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+              {range("size", "Размер значка", 44, 112, 4)}
+              {range("glow", "Яркость ореола", 0, 100)}
+              <Switch
+                label="Анимация"
+                disabled={reduced}
+                checked={prefs.motion}
+                onChange={(motion) => setDraft({ ...draft, motion })}
+              />
+              {reduced && <p className="st-hint">Анимация отключена в настройках движения.</p>}
+              {range("intensity", "Интенсивность", 0, 100)}
+            </>
+          ) : (
+            <>
+              <strong>Размер окна</strong>
+              {range("width", "Ширина окна", 340, 620)}
+              {range("height", "Высота окна", 280, 640)}
+              <p className="st-hint">
+                Короткий ответ занимает только нужное место. Длинный можно прокрутить.
+              </p>
+              <strong>Поле ввода</strong>
+              {range("rows", "Высота поля ввода", 1, 5)}
+              <Switch
+                label="Показывать кнопку диктовки"
+                disabled={!micAvailable}
+                checked={prefs.mic}
+                onChange={(mic) => setDraft({ ...draft, mic })}
+              />
+              {!micAvailable && (
+                <p className="st-hint">Микрофон недоступен или нет доступа к диктовке.</p>
+              )}
+            </>
+          )}
+        </div>
         <Preview
           prefs={{ ...prefs, motion: prefs.motion && !reduced }}
           view={view}
           show={show}
           micAvailable={micAvailable}
         />
-        <div className="orb-controls">
-          <fieldset className="st-group">
-            <legend className="st-label">Оформление</legend>
-            <div className="orb-options">
-              {Object.entries(styles).map(([style, label]) => (
-                <button
-                  key={style}
-                  type="button"
-                  aria-pressed={prefs.style === style}
-                  onClick={() => setDraft({ ...draft, style: style as OrbPrefs["style"] })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </fieldset>
-          {range("size", "Размер значка", 44, 112, 4)}
-          {range("glow", "Яркость ореола", 0, 100)}
-          <Switch
-            label="Анимация"
-            checked={prefs.motion}
-            onChange={(motion) => setDraft({ ...draft, motion })}
-          />
-          {reduced && <p className="st-hint">Анимация отключена в настройках движения.</p>}
-          {range("intensity", "Интенсивность", 0, 100)}
-          <strong>Размеры панели</strong>
-          <div className="orb-options">
-            <button type="button" aria-pressed={view === "input"} onClick={() => show("input")}>
-              Ввод
-            </button>
-            <button type="button" aria-pressed={view === "answer"} onClick={() => show("answer")}>
-              Ответ
-            </button>
-          </div>
-          {range("width", "Ширина окна", 340, 620)}
-          {range("height", "Высота окна", 280, 640)}
-          {range("rows", "Высота поля ввода", 1, 5)}
-          <Switch
-            label="Показывать кнопку диктовки"
-            checked={prefs.mic}
-            onChange={(mic) => setDraft({ ...draft, mic })}
-          />
-          {!micAvailable && (
-            <p className="st-hint">Микрофон недоступен или нет доступа к диктовке.</p>
-          )}
-          <div className="st-actions">
-            <button
-              className="btn btn--primary"
-              type="button"
-              disabled={!dirty}
-              onClick={() => {
-                save(prefs);
-                setDraft({});
-              }}
-            >
-              Применить
-            </button>
-            <button className="btn" type="button" disabled={!dirty} onClick={() => setDraft({})}>
-              Отменить
-            </button>
-            <button
-              className="btn btn--ghost"
-              type="button"
-              onClick={() => {
-                const { enabled, autoCollapse, ...look } = DEFAULT_ORB;
-                setDraft(look);
-              }}
-            >
-              Сбросить вид
-            </button>
-          </div>
-        </div>
+      </div>
+      <div className="st-actions orb-actions">
+        <button
+          className="btn btn--primary"
+          type="button"
+          disabled={!dirty}
+          onClick={() => {
+            save(prefs);
+            setDraft({});
+          }}
+        >
+          Применить
+        </button>
+        <button className="btn" type="button" disabled={!dirty} onClick={() => setDraft({})}>
+          Отменить
+        </button>
+        <button
+          className="btn btn--ghost"
+          type="button"
+          onClick={() => {
+            const { enabled, autoCollapse, ...look } = DEFAULT_ORB;
+            setDraft(look);
+          }}
+        >
+          Сбросить вид
+        </button>
       </div>
     </section>
   );

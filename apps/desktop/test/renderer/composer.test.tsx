@@ -252,24 +252,29 @@ describe("поле ввода: отправка", () => {
   });
 });
 
-describe("поле ввода: узкое окно", () => {
-  test("подсказка в пустом поле короче, чем в широком окне", async () => {
-    const wide = await mount();
-    expect(wide.input().getAttribute("placeholder")).toBe(PLACEHOLDER);
-    wide.ui.unmount();
-    const before = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      media: query,
-      matches: query.includes("max-width"),
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    })) as unknown as typeof window.matchMedia;
+describe("поле ввода: ширина чата", () => {
+  test("подсказка меняется при движении боковой панели без изменения окна", async () => {
+    const before = globalThis.ResizeObserver;
+    let resize: (width: number) => void = () => {};
+    globalThis.ResizeObserver = class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (!target.matches(".composer__input")) return;
+        resize = (width) =>
+          this.callback([{ target, contentRect: { width } } as ResizeObserverEntry], this);
+      }
+      unobserve() {}
+      disconnect() {}
+    };
     try {
-      const narrow = await mount();
-      expect(narrow.input().getAttribute("placeholder")).toBe(PLACEHOLDER_SHORT);
-      narrow.ui.unmount();
+      const m = await mount();
+      act(() => resize(245));
+      expect(m.input().getAttribute("placeholder")).toBe(PLACEHOLDER_SHORT);
+      act(() => resize(460));
+      expect(m.input().getAttribute("placeholder")).toBe(PLACEHOLDER);
+      m.ui.unmount();
     } finally {
-      window.matchMedia = before;
+      globalThis.ResizeObserver = before;
     }
   });
 });
@@ -546,6 +551,7 @@ describe("доработки ревью", () => {
   test("хранилище не готово — текст остаётся в поле, подсказка; следующий Enter после готовности отправляет", async () => {
     const m = await mount({ notLive: true });
     await m.type("привет");
+    expect(m.ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", true);
     await m.key("Enter");
     expect(m.calls.send).toEqual([]);
     expect(m.input().value).toBe("привет");

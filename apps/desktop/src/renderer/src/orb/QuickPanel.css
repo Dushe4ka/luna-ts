@@ -13,7 +13,7 @@
   scrollbar-width: thin;
   padding: 8px;
   border: 1.5px solid transparent;
-  border-radius: 33px;
+  border-radius: 25px;
   background:
     linear-gradient(
       112deg,
@@ -30,9 +30,6 @@
   font: 14px / 1.45 var(--font);
   text-align: left;
   -webkit-app-region: no-drag;
-}
-.orb-quick[data-wide="true"] {
-  border-radius: 25px;
 }
 .orb-quick[data-status="waiting"] {
   --signal: var(--warning);
@@ -133,12 +130,51 @@
   overflow: auto;
   scrollbar-width: thin;
   user-select: text;
-  white-space: pre-wrap;
+  overscroll-behavior: contain;
   overflow-wrap: anywhere;
   line-height: 1.55;
 }
-.oq-answer:has(~ .oq-file) {
-  min-height: 2lh;
+.oq-answer .md {
+  white-space: normal;
+}
+.oq-answer .md :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 15px;
+  line-height: 1.35;
+  margin-block: 10px 4px;
+}
+.oq-answer .md > :first-child {
+  margin-top: 0;
+}
+.oq-answer .md > :last-child {
+  margin-bottom: 0;
+}
+.oq-answer .md-code {
+  padding-top: 42px;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.oq-answer .md-code__copy {
+  top: 0;
+  min-height: 40px;
+  background: var(--surface-strong);
+}
+.oq-answer .md pre {
+  padding-right: var(--space-3);
+}
+.oq-link {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  background: var(--surface);
+  border-radius: 12px;
+}
+.oq-link input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  color: var(--ice);
+  background: transparent;
+  padding-inline: 8px;
 }
 .oq-file,
 .oq-row {
@@ -169,17 +205,25 @@
   font-size: 12px;
 }
 .oq-prompt {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-height: 44px;
   gap: 1px;
-  border-radius: 25px;
-}
-:where(.orb-quick[data-wide="true"]) .oq-prompt {
   background: var(--wash);
   border-radius: 18px;
 }
-.oq-prompt:focus-within {
-  box-shadow: 0 0 0 1px var(--orb-glow);
+.oq-file ~ .oq-prompt,
+.oq-row ~ .oq-prompt,
+.oq-wave ~ .oq-prompt {
+  flex-shrink: 1;
+}
+.oq-prompt:has(textarea:focus-visible) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  caret-color: var(--ice);
+}
+@media (forced-colors: active) {
+  .oq-prompt:has(textarea:focus-visible) {
+    outline: 2px solid Highlight;
+  }
 }
 .oq-prompt [aria-expanded] {
   color: var(--ice);
@@ -195,8 +239,12 @@
   font-size: 15px;
   line-height: 23px;
 }
+.oq-prompt textarea:focus {
+  outline: none;
+}
 .oq-prompt textarea:not([rows="1"]) {
   align-self: stretch;
+  padding-block: 10px;
 }
 .oq-prompt textarea::placeholder {
   color: var(--orb-core-2);
@@ -240,8 +288,7 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] {
-    animation: oq-reveal 240ms ease-out;
-    transition: border-radius 240ms;
+    animation: oq-reveal 140ms ease-out;
   }
   :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] [aria-pressed="true"] {
     animation: oq-listening 1s ease-in-out infinite alternate;
@@ -249,7 +296,7 @@
 }
 @keyframes oq-reveal {
   from {
-    opacity: 0;
+    opacity: 0.65;
     translate: 0 4px;
   }
 }

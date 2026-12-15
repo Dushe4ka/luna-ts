@@ -31,7 +31,6 @@ import {
   useTaskState,
 } from "../state/commands.ts";
 import { listenForExtensionDraft } from "../state/extension-draft.ts";
-import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
 import { listenForReviewComment } from "../state/review-comment.ts";
@@ -52,7 +51,7 @@ export const FILES_DEBOUNCE_MS = 150;
 export const RAISE_LATER = "Повысить доступ можно после ответа.";
 export const WAIT_ANSWER = "Дождитесь окончания ответа.";
 export const WINDOW_ONLY = "Эта команда работает только в терминале.";
-/** Подсказка в пустом поле; в узком окне — короче, чтобы не переносилась. */
+/** Подсказка в пустом поле; в узком чате — короче, чтобы не переносилась. */
 export const PLACEHOLDER = "Напишите задачу… / — команды, @ — файл";
 export const PLACEHOLDER_SHORT = "Напишите задачу…";
 
@@ -134,7 +133,7 @@ function SessionComposer({
     `${status}:${view.busy}`,
   );
   const commands = useCommands(client, workdir);
-  const compact = useMediaQuery(NARROW_QUERY);
+  const [compact, setCompact] = useState(true);
 
   const draft = useAttachmentDraft(readOnly ? null : client, sessionId);
   const [text, setText] = useState(() => pendingSubmissions.get(sessionId)?.text ?? "");
@@ -157,6 +156,17 @@ function SessionComposer({
   const [fullAsk, setFullAsk] = useState<FullAsk | null>(null);
   const [confirm, setConfirm] = useState<CommandResultWire["confirm"]>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  // Панели меняют доступную ширину текста даже при неизменном размере окна.
+  useLayoutEffect(() => {
+    const input = field.current;
+    if (!input || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setCompact(entry.contentRect.width < 320);
+    });
+    observer.observe(input);
+    return () => observer.disconnect();
+  }, []);
+
   const modelButton = useRef<HTMLButtonElement>(null);
   const nextCaret = useRef<number | null>(null);
   const listId = useId();
@@ -783,7 +793,7 @@ function SessionComposer({
               disabled ||
               draftLocked ||
               !attachmentsReady ||
-              (draft.loading && !text.trimStart().startsWith("/")) ||
+              ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
               (text.trim() === "" && draft.cards.length === 0)
             }
             onClick={submit}

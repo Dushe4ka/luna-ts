@@ -1108,9 +1108,9 @@ button.badge:active:not(:disabled) {
 .composer__field {
   position: relative;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+  padding: var(--space-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-l);
   background: var(--surface);
@@ -1169,8 +1169,9 @@ button.badge:active:not(:disabled) {
   display: grid;
   flex: none;
   place-items: center;
-  width: var(--control-h);
-  height: var(--control-h);
+  width: max(var(--control-h), 44px);
+  height: max(var(--control-h), 44px);
+  padding: 0;
   border: 1px solid transparent;
   border-radius: 50%;
   cursor: pointer;
@@ -1370,8 +1371,6 @@ button.badge:active:not(:disabled) {
 
 /* Файлы в черновике, сообщении и сведениях о задаче. */
 .composer__btn--attach {
-  width: max(var(--control-h), 44px);
-  height: max(var(--control-h), 44px);
   background: transparent;
   color: var(--text-2);
 }

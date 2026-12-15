@@ -1,26 +1,94 @@
+.settings:has(.orb-actions) {
+  padding-bottom: 0;
+}
 .settings__inner:has(.orb-settings) {
   --st-panel-max: 1060px;
 }
-.st-panel:has(.orb-settings) .st-card {
-  max-width: 640px;
-}
 .orb-settings {
   container-type: inline-size;
-  display: grid;
-  gap: var(--space-4);
   min-width: 0;
-  padding-top: var(--space-5);
-  border-top: 1px solid var(--border);
 }
-.orb-settings > .btn {
-  justify-self: start;
+.appearance-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-5);
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
 }
-.orb-settings :is(.btn, .st-switch) {
+.appearance-tabs button {
+  padding: 0;
+  border: 0;
+  border-bottom: 3px solid transparent;
   min-height: 44px;
+  background: none;
+  font-weight: 550;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.appearance-tabs :where(button:hover) {
+  color: var(--text);
+}
+.appearance-tabs [aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.orb-settings :is(.btn, .st-switch, .st-radio) {
+  min-height: 44px;
+}
+.orb-controls .st-switch {
+  width: 100%;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  padding-block: var(--space-2);
+}
+.orb-controls .st-radios {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  padding: var(--space-1);
+  border-radius: var(--radius);
+  gap: var(--space-1);
+}
+.orb-controls .st-radio {
+  flex: 1;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: none;
+  border: 0;
+  font-size: var(--fs-13);
+  color: var(--text-2);
+}
+.orb-controls .st-radio:has(:checked) {
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  color: var(--accent);
+}
+.orb-controls .st-radio:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+}
+.orb-controls .st-radio input {
+  position: absolute;
+  opacity: 0;
+}
+.orb-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: var(--space-4);
+  padding-block: var(--space-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  flex-direction: row-reverse;
+}
+.orb-actions .btn--ghost {
+  margin-right: auto;
 }
 .orb-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(340px, 36%);
+  grid-template-columns: minmax(304px, 35%) minmax(0, 1fr);
   align-items: start;
   gap: var(--space-6);
 }
@@ -32,8 +100,7 @@
   gap: var(--space-3);
 }
 .orb-controls strong {
-  border-top: 1px solid var(--border);
-  padding-top: var(--space-4);
+  font-size: var(--fs-16);
 }
 .orb-controls input[type="range"] {
   width: 100%;
@@ -76,6 +143,13 @@
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, var(--bg));
 }
+.orb-controls .st-group .orb-options button {
+  display: grid;
+  place-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-1);
+  font-size: var(--fs-12);
+}
 .orb-demo {
   position: sticky;
   top: 0;
@@ -94,7 +168,7 @@
   justify-content: center;
   gap: var(--space-3);
   overflow: hidden;
-  height: clamp(320px, calc(100vh - 250px), 780px);
+  height: clamp(220px, calc(100vh - 460px), 680px);
   padding: var(--space-3);
   color: var(--text);
   border: 1px solid var(--border);
@@ -131,46 +205,53 @@
 .orb-sample > * {
   pointer-events: none;
 }
-.orb-desk[data-open="true"] .orb-demo-track,
-.orb-desk[data-open="true"] .orb-sample {
-  position: static;
-  transform: none;
-  cursor: pointer;
-}
+
 .orb-example {
-  max-height: 100%;
-  max-width: 100%;
-  min-height: 0;
-  display: flex;
-  justify-content: center;
+  flex: none;
 }
-.orb-example > * {
-  max-width: 100%;
+.appearance-chat {
+  background: var(--bg-2);
+  padding: var(--space-5);
 }
-@container (max-width: 779px) {
+.appearance-chat > div {
+  position: relative;
+  align-self: flex-end;
+  max-width: 82%;
+  background: var(--bubble-user);
+  border-radius: var(--radius-l);
+  padding: var(--space-3) var(--space-4);
+  box-shadow: var(--shadow-1);
+}
+.appearance-chat > div:last-child {
+  align-self: flex-start;
+  background: var(--bubble-luna);
+}
+.appearance-chat strong {
+  color: var(--accent);
+}
+@container (max-width: 725px) {
   .orb-layout {
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+  .orb-demo {
+    grid-row: 1;
+    border-radius: 0;
   }
   .orb-desk {
-    height: clamp(320px, 46vh, 560px);
+    height: clamp(156px, 30vh, 350px);
   }
-  .orb-controls {
-    scroll-margin-top: calc(46vh + 190px);
-  }
-  .orb-controls :focus {
-    scroll-margin-top: calc(46vh + 190px);
-  }
-}
-@container (min-width: 520px) and (max-width: 779px) {
-  .orb-desk[data-open="true"] {
-    flex-direction: row;
-  }
-  .orb-example {
-    min-width: 0;
+  .orb-controls :is(input, button, label) {
+    scroll-margin-top: calc(30vh + 130px);
+    scroll-margin-bottom: 80px;
   }
 }
 @media (max-height: 650px) {
   .orb-demo {
-    position: static;
+    padding-block: var(--space-1);
+    gap: var(--space-1);
+  }
+  .orb-actions {
+    padding-block: var(--space-1);
   }
 }
