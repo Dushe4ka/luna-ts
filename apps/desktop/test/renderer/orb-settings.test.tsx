@@ -3,14 +3,18 @@ import { beforeEach, expect, test } from "bun:test";
 import { fireEvent, render } from "@testing-library/react";
 import { OrbSettings } from "../../src/renderer/src/orb/OrbSettings.tsx";
 import { DEFAULT_ORB, type OrbCommand } from "../../src/shared/orb.ts";
-import { withDom } from "./setup.ts";
+import { withDom, withLunaMock } from "./setup.ts";
 
 withDom();
+withLunaMock();
 const commands: OrbCommand[] = [];
 beforeEach(() => {
   commands.length = 0;
   window.localStorage.clear();
-  Object.assign(window, { luna: { orbCommand: (command: OrbCommand) => commands.push(command) } });
+  Object.defineProperty(window, "luna", {
+    configurable: true,
+    value: { orbCommand: (command: OrbCommand) => commands.push(command) },
+  });
 });
 
 function setup(reduceMotion = false) {

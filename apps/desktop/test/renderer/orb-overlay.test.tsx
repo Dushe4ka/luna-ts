@@ -3,9 +3,10 @@ import { expect, test } from "bun:test";
 import { act, fireEvent, render } from "@testing-library/react";
 import { Overlay } from "../../src/renderer/src/orb/Overlay.tsx";
 import { DEFAULT_ORB, type OrbCommand, type OrbEvent, orbPrefs } from "../../src/shared/orb.ts";
-import { withDom } from "./setup.ts";
+import { withDom, withLunaMock } from "./setup.ts";
 
 withDom();
+withLunaMock();
 
 function setup() {
   const commands: OrbCommand[] = [];
