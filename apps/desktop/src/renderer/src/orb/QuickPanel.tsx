@@ -2,6 +2,7 @@
 import { useRef, useState } from "react";
 import type { OrbAction, OrbStatus, QuickProps } from "../../../shared/orb.ts";
 import { Icon } from "../components/Icon.tsx";
+import { Markdown } from "../components/Markdown.tsx";
 import "./QuickPanel.css";
 
 const statuses: Record<OrbStatus, string> = {
@@ -49,6 +50,30 @@ const fileTools = [
   ["Перевести", "Переведи заметки на английский"],
 ] as const;
 
+// Мост открытия внешних ссылок доступен только основному окну.
+// Здесь по клику показываем адрес для ручного копирования.
+function Answer({ text, streaming }: { text: string; streaming: boolean }) {
+  const [url, setUrl] = useState("");
+  return (
+    <div className="oq-answer" aria-live="polite">
+      <Markdown text={text} streaming={streaming} onLink={setUrl} />
+      {url && (
+        <div className="oq-link">
+          <input
+            aria-label="Адрес ссылки"
+            readOnly
+            value={url}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+          <button type="button" aria-label="Скрыть адрес" onClick={() => setUrl("")}>
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function QuickPanel(props: QuickProps) {
   const { prefs, status, view, text, onText, file, answer, micAvailable, preview, onAction } =
     props;
@@ -61,16 +86,6 @@ export function QuickPanel(props: QuickProps) {
   const listening = mic && props.listening;
   const canSend = !busy && !paused && !listening && Boolean(text.trim() || file);
   const shortcuts = !listening && status === "idle" && (tools || !!file);
-  const wide =
-    status !== "idle" ||
-    !!answer ||
-    !!file ||
-    listening ||
-    shortcuts ||
-    prefs.rows > 1 ||
-    text.includes("\n") ||
-    text.length > 38;
-
   function button(action: OrbAction, label: string) {
     return (
       <button type="button" data-action={action} onClick={() => onAction(action)}>
@@ -121,22 +136,42 @@ export function QuickPanel(props: QuickProps) {
   }
 
   return (
-    <section {...shell} aria-label="Быстрая панель" data-view="input" data-wide={!!wide}>
-      {wide && (
-        <div className="oq-head">
-          <strong>Luna</strong>
-          <span aria-live="polite">{listening ? "Слушаю" : statuses[status]}</span>
+    <section {...shell} aria-label="Быстрая панель" data-view="input">
+      <div className="oq-head">
+        <strong>Luna</strong>
+        <span aria-live="polite">{listening ? "Слушаю" : statuses[status]}</span>
+        {answer && !paused && (
           <button
             type="button"
-            aria-label="Меню Луны"
-            title="Меню Луны"
-            onClick={() => onAction("menu")}
+            data-action="copy"
+            aria-label="Копировать"
+            title="Копировать ответ"
+            onClick={() => onAction("copy")}
           >
-            •••
+            <Icon name="copy" />
           </button>
-          {close}
-        </div>
-      )}
+        )}
+        {answer && !paused && !busy && (
+          <button
+            type="button"
+            data-action="new"
+            aria-label="Новый запрос"
+            title="Новый запрос"
+            onClick={() => onAction("new")}
+          >
+            <Icon name="plus" />
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="Меню Луны"
+          title="Меню Луны"
+          onClick={() => onAction("menu")}
+        >
+          •••
+        </button>
+        {close}
+      </div>
       {listening && (
         <div className="oq-wave" aria-hidden="true">
           {[6, 12, 8, 16, 24, 14, 30, 18, 32, 22, 34, 20, 28, 10, 19, 14, 6].map(
@@ -149,17 +184,11 @@ export function QuickPanel(props: QuickProps) {
           )}
         </div>
       )}
-      {answer && (
-        <div className="oq-answer" aria-live="polite">
-          {answer}
-        </div>
-      )}
-      {(answer || status === "waiting" || paused) && (
+      {answer && <Answer text={answer} streaming={status === "working"} />}
+      {(status === "waiting" || paused) && (
         <div className="oq-row">
           {paused && button("pause", "Возобновить быстрые запросы")}
           {status === "waiting" && button("window", "Открыть окно ↗")}
-          {answer && !paused && button("copy", "Копировать")}
-          {answer && !paused && !busy && button("new", "Новый запрос")}
         </div>
       )}
       {file && (

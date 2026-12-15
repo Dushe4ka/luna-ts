@@ -123,7 +123,6 @@ function fixture(initial = prefs, saved?: string) {
         screen,
         BrowserWindow: { getFocusedWindow: () => state.other },
         app: { focus() {} },
-        nativeTheme: { prefersReducedMotion: false },
       },
     );
     cleanup.push(() => ctl.destroy());
@@ -200,21 +199,83 @@ test("отключение в процессе загрузки и запозд�
   expect(main.visible).toBe(true);
 });
 
-test("таймер 300 мс страхует потерянное hide, отмена и отключённая анимация работают сразу", async () => {
+test("прогрев только сферы не меняет режим и фокус, переключения используют одно окно", async () => {
+  const { ctl, main, windows, log } = fixture();
+  await delay(20);
+  const warm = windows.orb;
+  expect(warm).toBeDefined();
+  warm.ready();
+  expect(windows.panel).toBeUndefined();
+  expect(ctl.isOrb()).toBe(false);
+  expect(main.focused).toBe(true);
+  expect(log).toEqual(["+main"]);
+  ctl.collapse();
+  ctl.expand();
+  ctl.collapse();
+  expect(windows.orb).toBe(warm);
+  expect(log).toEqual(["+main", "-main", "+orb", "-orb", "+main", "-main", "+orb"]);
+});
+
+test("прогрев отменяется при отключении и выходе, повторное включение создаёт новую сферу", async () => {
+  const off = { ...prefs, enabled: false };
+  const f = fixture(off);
+  const stopped = fixture();
+  stopped.ctl.destroy();
+  const canceled = fixture();
+  canceled.ctl.configure(off);
+  await delay(20);
+  for (const item of [f, stopped, canceled]) expect(item.windows.orb).toBeUndefined();
+  f.ctl.configure(prefs);
+  await delay(20);
+  const old = f.windows.orb;
+  f.ctl.configure(off);
+  expect(old.dead).toBe(true);
+  f.ctl.configure(prefs);
+  f.ctl.collapse();
+  old.ready();
+  expect(f.main.visible).toBe(true);
+  f.windows.orb.ready();
+  expect(f.windows.orb.visible).toBe(true);
+});
+
+test("сбой скрытого прогрева не забирает фокус и допускает ручной повтор", async () => {
+  const { ctl, main, windows, log } = fixture();
+  main.blur();
+  await delay(20);
+  const old = windows.orb;
+  old.webContents.emit("render-process-gone");
+  expect(main.focused).toBe(false);
+  expect(log).toEqual(["+main"]);
+  ctl.collapse();
+  expect(windows.orb).not.toBe(old);
+  windows.orb.ready();
+  expect(windows.orb.visible).toBe(true);
+});
+
+test("скрытое окно без события hide не задерживает переключение в обе стороны", () => {
   const { ctl, main, windows, collapse } = fixture();
   main.silent = true;
   collapse();
-  expect(windows.orb.visible).toBe(false);
-  await delay(340);
   expect(windows.orb.visible).toBe(true);
+  windows.orb.silent = true;
   ctl.expand();
-  ctl.collapse();
+  expect(main.visible).toBe(true);
+  expect(windows.orb.visible).toBe(false);
+});
+
+test("пока главное окно видно, сфера ждёт, отмена и страховочный таймер возвращают чат", async () => {
+  const { ctl, main, windows, collapse } = fixture();
+  main.hide = () => {};
+  collapse();
+  expect(windows.orb.visible).toBe(false);
   ctl.expand();
   main.emit("hide");
   expect(windows.orb.visible).toBe(false);
-  ctl.configure({ ...prefs, motion: false });
   ctl.collapse();
-  expect(windows.orb.visible).toBe(true);
+  await delay(340);
+  expect(ctl.isOrb()).toBe(false);
+  expect(main.visible).toBe(true);
+  expect(windows.orb.visible).toBe(false);
 });
 
 test("панель закрывается однократно и не появляется после отмены до ready", () => {
@@ -410,4 +471,16 @@ test("ручное сворачивание ждёт выхода из полн�
   main.emit("leave-full-screen");
   expect(main.visible).toBe(false);
   expect(windows.orb.visible).toBe(true);
+});
+
+test("отключение с открытой панелью освобождает сферу и возвращает фокус чату", () => {
+  const { ctl, windows, open, main, state, log } = fixture();
+  open();
+  ctl.configure({ ...prefs, enabled: false });
+  expect(ctl.isOrb()).toBe(false);
+  expect(windows.orb.dead).toBe(true);
+  expect(windows.panel.visible).toBe(false);
+  expect(state.dismissals).toBe(1);
+  expect(main.focused).toBe(true);
+  expect(log.slice(-3)).toEqual(["-panel", "-orb", "+main"]);
 });

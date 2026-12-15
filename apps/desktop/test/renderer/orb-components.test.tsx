@@ -148,3 +148,39 @@ test("меню открывается отдельно, без режима на
   ui.click("Возобновить быстрые запросы");
   expect(ui.actions).toEqual(["history", "input", "settings", "pause", "window", "quit", "pause"]);
 });
+
+test("пустой ввод сохраняет шапку как в превью", () => {
+  const ui = panel();
+  expect(ui.getByText("В покое")).toBeTruthy();
+  ui.click("Меню Луны");
+  ui.click("Свернуть панель");
+  expect(ui.actions).toEqual(["menu", "close"]);
+});
+
+test("поток и длинный ответ показывают безопасный Markdown, действия вне прокрутки", () => {
+  const ui = panel({ status: "working", answer: "Сейчас **−5 °C**" });
+  expect(ui.getByText("−5 °C").tagName).toBe("STRONG");
+  const tail = "слово".repeat(1500);
+  ui.update({
+    status: "done",
+    answer: `- **Ветер**\n- Влажность\n\n![Фото](https://example.org/a.png)\n\n<script>alert(1)</script>\n\n${tail}`,
+  });
+  const answer = ui.container.querySelector(".oq-answer");
+  expect(answer?.querySelectorAll("li").length).toBe(2);
+  expect(answer?.querySelector("img, script")).toBeNull();
+  expect(answer?.textContent).toContain(tail);
+  expect(answer?.contains(ui.getByRole("textbox"))).toBe(false);
+  expect(ui.getByRole("button", { name: "Копировать" }).closest(".oq-head")).toBeTruthy();
+});
+
+test("ссылка показывает адрес без перехода, опасная схема не становится ссылкой", () => {
+  const ui = panel({
+    status: "done",
+    answer: "[Справка](https://example.org/help) и [локальный](file:///private)",
+  });
+  expect(ui.getAllByRole("link")).toHaveLength(1);
+  fireEvent.click(ui.getByRole("link", { name: "Справка" }));
+  expect(ui.getByDisplayValue("https://example.org/help")).toBeTruthy();
+  ui.click("Скрыть адрес");
+  expect(ui.queryByLabelText("Адрес ссылки")).toBeNull();
+});

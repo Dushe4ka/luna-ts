@@ -22,7 +22,6 @@ type Desktop = {
   };
   app: { focus(options: { steal: boolean }): void };
   BrowserWindow: Pick<typeof BrowserWindow, "getFocusedWindow">;
-  nativeTheme: { prefersReducedMotion: boolean };
 };
 
 const changes = ["display-added", "display-removed", "display-metrics-changed"] as const;
@@ -94,6 +93,7 @@ export class OrbWindows {
   private sheet = false;
   private automatic = false;
   private cancelHide: (() => void) | undefined;
+  private warmTimer?: ReturnType<typeof setTimeout>;
   private blurTimer?: ReturnType<typeof setTimeout>;
   private saveTimer?: ReturnType<typeof setTimeout>;
 
@@ -126,7 +126,33 @@ export class OrbWindows {
     main.once("closed", this.destroyOnClose);
     for (const event of changes) this.desktop.screen.on(event, this.reflow);
     if (mode === "orb" && this.prefs.enabled) this.collapse();
-    else this.expand();
+    else {
+      this.expand();
+      this.warmOrb();
+    }
+  }
+
+  // Создаём только скрытую сферу после показа чата. Панель ждёт явного запроса.
+  private warmOrb(): void {
+    if (!this.started || !this.prefs.enabled || this.windows.orb) return;
+    clearTimeout(this.warmTimer);
+    this.warmTimer = setTimeout(() => {
+      if (
+        !this.disposed &&
+        this.prefs.enabled &&
+        !this.floating &&
+        !this.options.main.isDestroyed()
+      )
+        this.ensure("orb");
+    }, 0);
+  }
+
+  private releaseDisabledOrb(): void {
+    const orb = this.windows.orb;
+    if (this.prefs.enabled || !orb || orb.isDestroyed() || orb.isVisible()) return;
+    delete this.windows.orb;
+    this.ready.delete(orb);
+    orb.destroy();
   }
 
   private readonly beginSheet = () => {
@@ -185,8 +211,9 @@ export class OrbWindows {
     clearTimeout(this.blurTimer);
     this.cancelHide?.();
     this.dismiss();
+    clearTimeout(this.warmTimer);
     this.floating = true;
-    this.save();
+    this.scheduleSave();
     this.ensure("orb");
     this.reflow();
   }
@@ -197,12 +224,13 @@ export class OrbWindows {
     this.cancelHide?.();
     this.automatic = false;
     this.floating = false;
-    this.save();
+    this.scheduleSave();
     this.hideBefore(this.windows.panel, () => {
       this.dismiss();
       this.hideBefore(this.windows.orb, () => {
         const { main } = this.options;
         if (main.isDestroyed()) return;
+        this.releaseDisabledOrb();
         if (main.isMinimized()) main.restore();
         main.show();
         if (process.platform === "darwin") this.desktop.app.focus({ steal: true });
@@ -215,9 +243,16 @@ export class OrbWindows {
     if (this.disposed) return;
     if (prefs.width !== this.prefs.width || prefs.height !== this.prefs.height)
       this.desired = { width: prefs.width, height: prefs.height };
+    const wasEnabled = this.prefs.enabled;
     this.prefs = prefs;
-    if (!prefs.enabled && this.floating) this.expand();
-    else this.reflow();
+    if (!prefs.enabled) {
+      clearTimeout(this.warmTimer);
+      if (this.floating) this.expand();
+      else if (!this.cancelHide) this.releaseDisabledOrb();
+      return;
+    }
+    if (!wasEnabled) this.warmOrb();
+    this.reflow();
   }
 
   move(dx: number, dy: number): void {
@@ -227,6 +262,11 @@ export class OrbWindows {
     if (Math.abs(x) >= 1e7 || Math.abs(y) >= 1e7) return;
     this.center = { x, y };
     this.reflow();
+    this.scheduleSave();
+  }
+
+  // Атомарная запись на диск не должна блокировать показ окна. destroy сохраняет сразу.
+  private scheduleSave(): void {
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => this.save(), 150);
   }
@@ -394,7 +434,8 @@ export class OrbWindows {
       clearTimeout(timer);
       timer = setTimeout(fallback, 300);
       win.hide();
-      if (!this.prefs.motion || this.desktop.nativeTheme.prefersReducedMotion) finish();
+      // hide может уже завершиться без события. finish проверяет видимость и отмену.
+      finish();
     };
     this.cancelHide = cancel;
     win.once("hide", finish);
@@ -410,6 +451,8 @@ export class OrbWindows {
   destroy(): void {
     if (this.disposed) return;
     this.disposed = true;
+    clearTimeout(this.saveTimer);
+    clearTimeout(this.warmTimer);
     if (this.started) this.save();
     this.floating = false;
     this.opened = false;
