@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { cleanup, launchApp, makeEnv } from "./fixtures.ts";
 
@@ -82,6 +83,21 @@ test("D5 · из настроек в сферу, черновик, запрос 
     await expect(input).toHaveValue("привет из сферы");
     await panel.locator("[data-action=send]").click();
     await expect(panel.locator(".oq-answer")).toContainText("Ответ Luna");
+    await expect(input).toHaveValue("");
+    for (const [name, tip] of [
+      ["Копировать", "Копировать ответ"],
+      ["Новый запрос", "Новый запрос"],
+      ["Меню Луны", "Меню Луны"],
+    ] as const) {
+      const button = panel.getByRole("button", { name, exact: true });
+      await button.hover();
+      const hint = button.locator(".oq-tip");
+      await expect(hint).toHaveText(tip);
+      await expect(hint).toBeInViewport({ ratio: 1 });
+      if (name === "Новый запрос") await panel.screenshot({ path: info.outputPath("tooltip.png") });
+    }
+    await input.hover();
+    await expect(panel.locator(".oq-tip:visible")).toHaveCount(0);
     await panel.screenshot({ path: info.outputPath("panel.png") });
     await panel.keyboard.press("Escape");
     await expect.poll(visible).toEqual(["orb"]);
@@ -94,6 +110,26 @@ test("D5 · из настроек в сферу, черновик, запрос 
     })()`);
     await expect(panel.locator(".oq-file")).toContainText("Заметки.txt");
     await input.fill("обработай заметки");
+    const png = readFileSync(new URL("../build/icon.png", import.meta.url), "base64");
+    await panel.evaluate(`(()=>{
+      const clipboard=new DataTransfer();
+      const bytes=Uint8Array.from(atob(${JSON.stringify(png)}),c=>c.charCodeAt(0));
+      clipboard.items.add(new File([bytes],"Снимок.png",{type:"image/png"}));
+      clipboard.items.add(new File(["a,b"],"Данные.csv",{type:"text/csv"}));
+      document.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:clipboard}));
+    })()`);
+    await expect(panel.locator(".oq-file")).toHaveCount(3);
+    await expect
+      .poll(() =>
+        panel
+          .locator(".oq-file img")
+          .evaluate((image) => (image as unknown as { naturalWidth: number }).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    await expect(input).toHaveValue("обработай заметки");
+    await panel.getByRole("button", { name: "Убрать файл Данные.csv" }).click();
+    await expect(panel.locator(".oq-file")).toHaveCount(2);
+    await panel.locator(".orb-quick").screenshot({ path: info.outputPath("attachments.png") });
     await panel.locator("[data-action=send]").click();
     await expect(panel.locator(".oq-file")).toHaveCount(0);
     await expect(panel.locator(".oq-answer")).toContainText("обработай заметки");

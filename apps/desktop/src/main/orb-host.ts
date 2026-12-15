@@ -9,6 +9,8 @@ import {
 } from "electron";
 import {
   MAX_ORB_FILE,
+  MAX_ORB_FILES,
+  MAX_ORB_TOTAL,
   ORB_IPC,
   type OrbCommand,
   type OrbEvent,
@@ -30,12 +32,20 @@ function validFile(f: OrbFile) {
     f.bytes.byteLength <= MAX_ORB_FILE
   );
 }
+function validFiles(files: OrbFile[]) {
+  return (
+    Array.isArray(files) &&
+    files.length <= MAX_ORB_FILES &&
+    files.every(validFile) &&
+    files.reduce((total, f) => total + f.bytes.byteLength, 0) <= MAX_ORB_TOTAL
+  );
+}
 export function createOrbHost(main: BrowserWindow, url: string, origin: string, preload: string) {
   const folder = app.getPath("userData");
   const file = join(folder, "orb.json");
   const windows = new Map<"orb" | "panel", BrowserWindow>();
   const shortcuts: string[] = [];
-  let pendingFile: OrbFile | undefined;
+  let pendingFiles: OrbFile[] | undefined;
   let pendingError = "";
   let chatReady = false;
   let panelReady = false;
@@ -111,7 +121,7 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     },
     onDismiss() {
       state.visible = false;
-      pendingFile = undefined;
+      pendingFiles = undefined;
       pendingError = "";
       state.paste = "";
       publish();
@@ -175,7 +185,7 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
           if (!next.enabled) {
             state.visible = false;
             state.paused = false;
-            pendingFile = undefined;
+            pendingFiles = undefined;
           }
           controller.configure(next);
           if (changed) register();
@@ -204,13 +214,13 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
       if (fromPanel) {
         panelReady = true;
         if (pendingError) {
-          send(windows.get("panel"), { type: "problem", message: pendingError });
+          send(windows.get("panel"), { type: "fileError", message: pendingError });
           pendingError = "";
         }
       }
-      if (fromPanel && pendingFile) {
-        send(windows.get("panel"), { type: "drop", attachment: pendingFile });
-        pendingFile = undefined;
+      if (fromPanel && pendingFiles) {
+        send(windows.get("panel"), { type: "drop", attachments: pendingFiles });
+        pendingFiles = undefined;
       }
       return;
     }
@@ -220,23 +230,23 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
       return;
     }
     if (fromOrb && c.type === "fileError" && typeof c.message === "string") {
-      pendingFile = undefined;
+      pendingFiles = undefined;
       pendingError = c.message.slice(0, 256);
       open("input");
       if (panelReady && pendingError) {
-        send(windows.get("panel"), { type: "problem", message: pendingError });
+        send(windows.get("panel"), { type: "fileError", message: pendingError });
         pendingError = "";
       }
       return;
     }
-    if (fromOrb && c.type === "drop" && validFile(c.attachment)) {
+    if (fromOrb && c.type === "drop" && validFiles(c.attachments)) {
       const loaded = windows.get("panel");
       pendingError = "";
-      pendingFile = c.attachment;
+      pendingFiles = c.attachments;
       open("input");
       if (loaded && !loaded.isDestroyed() && panelReady) {
         send(loaded, c);
-        pendingFile = undefined;
+        pendingFiles = undefined;
       }
       return;
     }
@@ -276,6 +286,9 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
       case "stop":
         send(main, c);
         break;
+      case "paste":
+        if (state.view === "input" && e.sender.isFocused()) e.sender.paste();
+        break;
       case "send":
         if (!chatReady || receipt || typeof c.id !== "string" || !c.id) {
           send(windows.get("panel"), {
@@ -288,7 +301,7 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
           state.paused ||
           typeof c.text !== "string" ||
           c.text.length > 100000 ||
-          (c.attachment !== undefined && !validFile(c.attachment))
+          !validFiles(c.attachments)
         ) {
           send(windows.get("panel"), {
             type: "problem",

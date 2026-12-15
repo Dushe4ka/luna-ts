@@ -203,7 +203,7 @@ function Preview({
               view={view === "menu" ? "menu" : "input"}
               text={text}
               onText={setText}
-              file={file}
+              files={file ? [new File(["Встреча в пятницу"], file)] : []}
               answer={view === "answer" ? response : ""}
               micAvailable={micAvailable}
               onAction={simulate}

@@ -10,7 +10,7 @@ import {
   WORKING_STATUSES,
 } from "../state/projects.ts";
 import { type SessionCache, sessionKey } from "../state/session-cache.ts";
-import { invalidFile, prepareMaterial, sameFile } from "./orbMaterial.ts";
+import { deleteDrafts, invalidFile, prepareMaterials, sameFiles } from "./orbMaterial.ts";
 
 interface Options {
   client: LunaClient | null;
@@ -58,8 +58,8 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     id: string;
     key: string;
     text: string;
-    file: File | null;
-    materialId?: string | undefined;
+    files: File[];
+    materialIds: string[];
   } | null>(null);
   const cache = sessions && !sessions.disposed && sessions.client === client ? sessions : null;
   const key = task && sessionKey(task.id, task.workdir);
@@ -122,7 +122,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
   }
 
   async function run(
-    message: { text: string; file: File | null } | null,
+    message: { text: string; files: File[] } | null,
     accepted: () => void,
   ): Promise<boolean> {
     if (operation.current || busy || waiting) return false;
@@ -132,11 +132,13 @@ export function useOrbChat({ client, sessions, projects }: Options) {
       return false;
     }
     if (message) {
-      if (!message.text.trim() && !message.file) return false;
-      const invalid = message.file && invalidFile(message.file);
-      if (invalid) {
-        setError(invalid);
-        return false;
+      if (!message.text.trim() && !message.files.length) return false;
+      for (const file of message.files) {
+        const invalid = invalidFile(file);
+        if (invalid) {
+          setError(invalid);
+          return false;
+        }
       }
     }
     const controller = new AbortController();
@@ -160,7 +162,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
         pending.current = null;
       }
       if (!message || signal.aborted) return false;
-      const { text, file } = message;
+      const { text, files } = message;
       const { id } = target;
       const feed = backgroundStore(cache, target, latestProjects.current);
       if (feed.getSnapshot().busy) return false;
@@ -175,34 +177,37 @@ export function useOrbChat({ client, sessions, projects }: Options) {
           setError(problem);
           return false;
         }
-        pending.current = null;
         if (check?.status === "accepted") {
           await feed.loadHistory();
-          if (previous.text === text && (await sameFile(previous.file, file))) return true;
-        } else if (previous.materialId) {
-          await client.deleteDraftMaterial(id, previous.materialId).catch(() => {});
+          const duplicate = previous.text === text && (await sameFiles(previous.files, files));
+          pending.current = null;
+          if (duplicate) return true;
+        } else {
+          pending.current = null;
+          await deleteDrafts(client, id, previous.materialIds);
         }
       }
       signal.throwIfAborted();
       problem = "Не удалось загрузить или обработать файл.";
-      const material = file ? await prepareMaterial(client, id, file, signal) : null;
+      const materials = await prepareMaterials(client, id, files, signal);
+      const materialIds = materials.map((m) => m.id);
       if (signal.aborted || cache.disposed) {
-        if (material) await client.deleteDraftMaterial(id, material.id).catch(() => {});
+        await deleteDrafts(client, id, materialIds);
         return false;
       }
       problem = "Не удалось подтвердить отправку. Проверьте задачу.";
       const clientMessageId = crypto.randomUUID();
-      pending.current = { id, key: clientMessageId, text, file, materialId: material?.id };
+      pending.current = { id, key: clientMessageId, text, files, materialIds };
       sending.current = feed;
       const confirm = () => {
         pending.current = null;
-        rememberTitle(id, text.trim() || file?.name || "");
+        rememberTitle(id, text.trim() || files[0]?.name || "");
         accepted();
       };
       const result = await feed.send(text, {
         clientMessageId,
         onAccepted: confirm,
-        ...(material ? { materialIds: [material.id], materials: [material] } : {}),
+        ...(materials.length ? { materialIds, materials } : {}),
       });
       if (!pending.current) return true;
       if (result.status === "accepted") {
@@ -211,7 +216,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
       }
       if (result.status === "rejected") {
         pending.current = null;
-        if (material) await client.deleteDraftMaterial(id, material.id).catch(() => {});
+        await deleteDrafts(client, id, materialIds);
         problem =
           result.error?.status === 422
             ? "Эта модель не принимает изображения."
@@ -230,9 +235,11 @@ export function useOrbChat({ client, sessions, projects }: Options) {
   }
 
   // Подтверждение освобождает черновик, пока ответ продолжает поступать в общую ленту.
-  function send(text: string, file: File | null): Promise<boolean> {
+  function send(text: string, files: File[]): Promise<boolean> {
     return new Promise((resolve) => {
-      void run({ text, file }, () => resolve(true)).then(resolve, () => resolve(false));
+      void run({ text, files: [...files] }, () => resolve(true)).then(resolve, () =>
+        resolve(false),
+      );
     });
   }
 

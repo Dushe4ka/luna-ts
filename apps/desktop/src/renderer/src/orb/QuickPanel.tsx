@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { OrbAction, OrbStatus, QuickProps } from "../../../shared/orb.ts";
+import { MaterialDetails } from "../components/AttachmentCards.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
 import "./QuickPanel.css";
@@ -74,8 +75,54 @@ function Answer({ text, streaming }: { text: string; streaming: boolean }) {
   );
 }
 
+// У двух вставленных снимков часто одно и то же имя image.png.
+const fileIds = new WeakMap<File, string>();
+function fileId(file: File) {
+  let id = fileIds.get(file);
+  if (!id) {
+    id = crypto.randomUUID();
+    fileIds.set(file, id);
+  }
+  return id;
+}
+
+function FileCard({ file, remove }: { file: File; remove: () => void }) {
+  const [url, setUrl] = useState("");
+  const image = /\.(png|jpe?g)$/i.test(file.name);
+  useEffect(() => {
+    if (!image) return;
+    const src = URL.createObjectURL(file);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [file, image]);
+  const kind = /\.(xlsx|csv)$/i.test(file.name)
+    ? "sheet"
+    : /\.(pdf|pptx)$/i.test(file.name)
+      ? "print"
+      : "text";
+  return (
+    <li className="oq-file" data-kind={kind}>
+      {image && url ? (
+        <img src={url} alt="" onError={() => setUrl("")} />
+      ) : (
+        <span className="oq-doc">
+          <Icon name="journal" size={21} />
+        </span>
+      )}
+      <MaterialDetails name={file.name} size={file.size} />
+      <button
+        type="button"
+        title={`Убрать ${file.name}`}
+        aria-label={`Убрать файл ${file.name}`}
+        onClick={remove}
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </li>
+  );
+}
 export function QuickPanel(props: QuickProps) {
-  const { prefs, status, view, text, onText, file, answer, micAvailable, preview, onAction } =
+  const { prefs, status, view, text, onText, files, answer, micAvailable, preview, onAction } =
     props;
   const [tools, setTools] = useState(false);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -84,8 +131,9 @@ export function QuickPanel(props: QuickProps) {
   const busy = status === "working" || status === "waiting";
   const mic = prefs.mic && micAvailable;
   const listening = mic && props.listening;
-  const canSend = !busy && !paused && !listening && Boolean(text.trim() || file);
-  const shortcuts = !listening && status === "idle" && (tools || !!file);
+  const hasFiles = files.length > 0;
+  const canSend = !busy && !paused && !listening && Boolean(text.trim() || hasFiles);
+  const shortcuts = !listening && status === "idle" && (tools || hasFiles);
   function button(action: OrbAction, label: string) {
     return (
       <button type="button" data-action={action} onClick={() => onAction(action)}>
@@ -95,13 +143,11 @@ export function QuickPanel(props: QuickProps) {
   }
 
   const close = (
-    <button
-      type="button"
-      aria-label="Свернуть панель"
-      title="Свернуть панель · Esc"
-      onClick={() => onAction("close")}
-    >
+    <button type="button" aria-label="Свернуть панель" onClick={() => onAction("close")}>
       <Icon name="close" />
+      <span aria-hidden="true" className="oq-tip">
+        Свернуть панель · Esc
+      </span>
     </button>
   );
 
@@ -145,10 +191,12 @@ export function QuickPanel(props: QuickProps) {
             type="button"
             data-action="copy"
             aria-label="Копировать"
-            title="Копировать ответ"
             onClick={() => onAction("copy")}
           >
             <Icon name="copy" />
+            <span aria-hidden="true" className="oq-tip">
+              Копировать ответ
+            </span>
           </button>
         )}
         {answer && !paused && !busy && (
@@ -156,19 +204,19 @@ export function QuickPanel(props: QuickProps) {
             type="button"
             data-action="new"
             aria-label="Новый запрос"
-            title="Новый запрос"
             onClick={() => onAction("new")}
           >
             <Icon name="plus" />
+            <span aria-hidden="true" className="oq-tip">
+              Новый запрос
+            </span>
           </button>
         )}
-        <button
-          type="button"
-          aria-label="Меню Луны"
-          title="Меню Луны"
-          onClick={() => onAction("menu")}
-        >
+        <button type="button" aria-label="Меню Луны" onClick={() => onAction("menu")}>
           •••
+          <span aria-hidden="true" className="oq-tip">
+            Меню Луны
+          </span>
         </button>
         {close}
       </div>
@@ -191,18 +239,16 @@ export function QuickPanel(props: QuickProps) {
           {status === "waiting" && button("window", "Открыть окно ↗")}
         </div>
       )}
-      {file && (
-        <div className="oq-file">
-          <Glyph name="attach" />
-          <span title={file}>{file}</span>
-          <button type="button" aria-label="Убрать файл" onClick={() => onAction("remove")}>
-            <Icon name="close" />
-          </button>
-        </div>
+      {hasFiles && (
+        <ul className="oq-files" aria-label={`Вложения (${files.length})`}>
+          {files.map((file, index) => (
+            <FileCard key={fileId(file)} file={file} remove={() => onAction("remove", index)} />
+          ))}
+        </ul>
       )}
       {shortcuts && (
         <div className="oq-row">
-          {(file ? fileTools : textTools).map(([label, prompt]) => (
+          {(hasFiles ? fileTools : textTools).map(([label, prompt]) => (
             <button
               key={label}
               type="button"
@@ -215,7 +261,7 @@ export function QuickPanel(props: QuickProps) {
               {label}
             </button>
           ))}
-          {!file && button("paste", "Из буфера")}
+          {!hasFiles && button("paste", "Из буфера")}
         </div>
       )}
       <div className="oq-prompt">
@@ -227,7 +273,7 @@ export function QuickPanel(props: QuickProps) {
         >
           <Glyph name="attach" />
         </button>
-        {!file && status === "idle" && !listening && (
+        {!hasFiles && status === "idle" && !listening && (
           <button
             type="button"
             aria-expanded={tools}

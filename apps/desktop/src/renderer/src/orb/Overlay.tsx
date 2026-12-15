@@ -2,6 +2,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_ORB,
+  MAX_ORB_FILES,
+  MAX_ORB_TOTAL,
   type OrbAction,
   type OrbCommand,
   type OrbFile,
@@ -17,6 +19,35 @@ import "./overlay.css";
 function command(c: OrbCommand) {
   window.luna.orbCommand?.(c);
 }
+function encodeFiles(files: File[]): Promise<OrbFile[]> {
+  return Promise.all(
+    files.map(async (file) => ({ name: file.name, bytes: await file.arrayBuffer() })),
+  );
+}
+
+function validate(files: File[]) {
+  if (files.length > MAX_ORB_FILES) return "К одному сообщению можно прикрепить до 10 файлов.";
+  if (files.reduce((sum, file) => sum + file.size, 0) > MAX_ORB_TOTAL)
+    return "Общий размер вложений не должен превышать 100 МиБ.";
+  for (const file of files) {
+    const problem = invalidFile(file);
+    if (problem) return `${file.name} — ${problem}`;
+  }
+  return "";
+}
+
+function transferFiles(data: DataTransfer | null) {
+  if (!data) return [];
+  const files = Array.from(data.files ?? []);
+  if (!files.length) {
+    for (const item of data.items ?? []) {
+      const f = item.kind === "file" ? item.getAsFile() : null;
+      if (f) files.push(f);
+    }
+  }
+  return files;
+}
+
 const initial: OrbSnapshot = {
   prefs: DEFAULT_ORB,
   status: "idle",
@@ -31,10 +62,24 @@ const initial: OrbSnapshot = {
 export function Overlay({ surface }: { surface: "orb" | "panel" }) {
   const [data, setData] = useState(initial);
   const [text, setText] = useState("");
-  const [file, setFile] = useState<OrbFile>();
+  const [files, setFiles] = useState<File[]>([]);
+  const draftFiles = useRef<File[]>([]);
+  const replaceFiles = useCallback((next: File[]) => {
+    draftFiles.current = next;
+    setFiles(next);
+  }, []);
+  const appendFiles = useCallback(
+    (incoming: File[]) => {
+      const next = [...draftFiles.current, ...incoming];
+      const problem = validate(next);
+      setError(problem);
+      if (!problem) replaceFiles(next);
+    },
+    [replaceFiles],
+  );
   const [limit, setLimit] = useState({ width: 0, height: 0 });
   const [error, setError] = useState("");
-  const submission = useRef<{ id: string; text: string; file: OrbFile | undefined } | null>(null);
+  const submission = useRef<{ id: string; text: string; files: File[] } | null>(null);
   const [sending, setSending] = useState(false);
   const [listening, listen] = useState(false);
   const mic = useMicAvailable();
@@ -61,7 +106,11 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
             ? prev
             : { width: event.width, height: event.height },
         );
+      } else if (event.type === "fileError") {
+        setError(event.message);
       } else if (event.type === "problem") {
+        const sent = submission.current;
+        if (sent) setText((draft) => draft || sent.text);
         submission.current = null;
         setError(event.message);
         setSending(false);
@@ -71,13 +120,12 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         submission.current = null;
         setSending(false);
         if (event.ok) {
-          setText((current) => (current === sent.text ? "" : current));
-          setFile((current) => (current === sent.file ? undefined : current));
-          setError("");
+          replaceFiles(draftFiles.current.filter((file) => !sent.files.includes(file)));
+        } else {
+          setText((draft) => draft || sent.text);
         }
       } else if (event.type === "drop") {
-        setFile(event.attachment);
-        setError("");
+        appendFiles(event.attachments.map((f) => new File([f.bytes], f.name)));
       }
     });
     command({ type: "ready" });
@@ -90,7 +138,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       window.removeEventListener("keydown", onEscape);
       speech.current?.abort();
     };
-  }, []);
+  }, [appendFiles, replaceFiles]);
   useEffect(() => {
     if (!visible || !mic || view === "menu" || !prefs.mic) speech.current?.abort();
   }, [visible, mic, view, prefs.mic]);
@@ -118,67 +166,80 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       cancelAnimationFrame(focus);
     };
   }, [isPanel, visible, view, data.ticket, prefs.width, prefs.height, limit.height]);
-  const attach = useCallback(
-    async (f: File | undefined) => {
-      if (!f) return;
-      const problem = invalidFile(f);
+  useEffect(() => {
+    const over = (event: DragEvent) => event.preventDefault();
+    const drop = async (event: DragEvent) => {
+      event.preventDefault();
+      const incoming = transferFiles(event.dataTransfer);
+      if (!incoming.length) return;
+      if (isPanel) {
+        appendFiles(incoming);
+        return;
+      }
+      const problem = validate(incoming);
       if (problem) {
-        setError(problem);
-        if (!isPanel) command({ type: "fileError", message: problem });
+        command({ type: "fileError", message: problem });
         return;
       }
       try {
-        const attachment = { name: f.name, bytes: await f.arrayBuffer() };
-        if (isPanel) {
-          setFile(attachment);
-          setError("");
-        } else command({ type: "drop", attachment });
+        command({ type: "drop", attachments: await encodeFiles(incoming) });
       } catch {
-        if (isPanel) setError("Не удалось прочитать файл.");
-        else command({ type: "fileError", message: "Не удалось прочитать файл." });
+        command({ type: "fileError", message: "Не удалось прочитать файл." });
       }
-    },
-    [isPanel],
-  );
-  useEffect(() => {
-    const over = (event: DragEvent) => event.preventDefault();
-    const drop = (event: DragEvent) => {
-      event.preventDefault();
-      void attach(event.dataTransfer?.files[0]);
     };
+    const paste = (event: ClipboardEvent) => {
+      if (!isPanel || view !== "input") return;
+      const incoming = transferFiles(event.clipboardData);
+      if (!incoming.length) return;
+      event.preventDefault();
+      appendFiles(incoming);
+      wrap.current?.querySelector("textarea")?.focus();
+    };
+    window.addEventListener("paste", paste);
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
     return () => {
+      window.removeEventListener("paste", paste);
       window.removeEventListener("dragover", over);
       window.removeEventListener("drop", drop);
     };
-  }, [attach]);
-  async function act(action: OrbAction) {
+  }, [appendFiles, isPanel, view]);
+  async function act(action: OrbAction, index?: number) {
     switch (action) {
       case "attach":
         picker.current?.click();
         return;
       case "remove":
-        setFile(undefined);
+        replaceFiles(files.filter((_, i) => i !== index));
         setError("");
         return;
       case "send": {
-        if (sending || data.paused) return;
+        if (submission.current || data.paused) return;
         setSending(true);
         setError("");
         const id = crypto.randomUUID();
-        submission.current = { id, text, file };
-        command({ type: "send", id, text, ...(file ? { attachment: file } : {}) });
+        submission.current = { id, text, files };
+        // Ответ может прийти уже после начала следующего черновика.
+        setText("");
+        try {
+          const attachments = files.length ? await encodeFiles(files) : [];
+          if (submission.current?.id === id) command({ type: "send", id, text, attachments });
+        } catch {
+          if (submission.current?.id !== id) return;
+          submission.current = null;
+          setSending(false);
+          setText((draft) => draft || text);
+          setError("Не удалось прочитать вложение. Добавьте файл заново.");
+        }
         return;
       }
-      case "copy":
       case "paste":
+        wrap.current?.querySelector("textarea")?.focus();
+        command({ type: "paste" });
+        return;
+      case "copy":
         try {
-          if (action === "copy") await navigator.clipboard.writeText(data.answer);
-          else {
-            const value = await navigator.clipboard.readText();
-            setText((s) => s + value);
-          }
+          await navigator.clipboard.writeText(data.answer);
         } catch {
           setError("Буфер обмена недоступен.");
         }
@@ -213,7 +274,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       }
       case "new":
         setText("");
-        setFile(undefined);
+        replaceFiles([]);
         setError("");
         break;
     }
@@ -269,11 +330,12 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
     >
       <input
         type="file"
+        multiple
         hidden
         ref={picker}
         accept={FILE_ACCEPT}
         onChange={(event) => {
-          void attach(event.target.files?.[0]);
+          if (event.target.files?.length) appendFiles(Array.from(event.target.files));
           event.target.value = "";
         }}
       />
@@ -283,11 +345,11 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         view={view}
         text={text}
         onText={setText}
-        file={file?.name ?? ""}
+        files={files}
         answer={error || data.answer}
         micAvailable={mic}
         listening={listening}
-        onAction={(action) => void act(action)}
+        onAction={(action, index) => void act(action, index)}
       />
     </div>
   );

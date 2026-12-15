@@ -109,12 +109,12 @@
 .oq-head {
   padding-left: 12px;
 }
-.oq-head span {
+.oq-head > span {
   margin: 0 auto 0 10px;
   color: var(--orb-core-2);
   font-size: 12px;
 }
-.oq-head span::before {
+.oq-head > span::before {
   content: "";
   display: inline-block;
   width: 7px;
@@ -122,6 +122,32 @@
   margin-right: 6px;
   background: var(--signal);
   border-radius: 50%;
+}
+.oq-head button {
+  position: relative;
+}
+.oq-tip {
+  display: none;
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  z-index: 2;
+  pointer-events: none;
+  white-space: nowrap;
+  background: var(--text);
+  color: var(--bg);
+  font: 500 12px / 1.4 var(--font);
+  padding: 5px 9px;
+  border-radius: var(--radius-s);
+  box-shadow: var(--shadow-1);
+}
+.oq-head [data-action] .oq-tip {
+  right: 50%;
+  transform: translateX(50%);
+}
+.oq-head button:hover .oq-tip,
+.oq-head:not(:has(button:hover)) button:focus-visible .oq-tip {
+  display: block;
 }
 .oq-answer {
   flex: 0 1 auto;
@@ -176,23 +202,72 @@
   background: transparent;
   padding-inline: 8px;
 }
-.oq-file,
+.oq-files,
 .oq-row {
   margin: 0 4px 6px;
-  gap: 4px;
+  gap: 6px;
+}
+.oq-files {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 204px), 1fr));
+  max-height: 114px;
+  min-height: 54px;
+  flex: 0 1 auto;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 .oq-file {
-  padding-left: 10px;
-  gap: 8px;
+  min-width: 0;
+  height: 54px;
+  padding-left: 7px;
+  gap: 9px;
   background: var(--wash);
-  border-radius: 14px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
 }
-.oq-file span {
+.oq-file img,
+.oq-doc {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  object-fit: cover;
+}
+.oq-doc {
+  display: grid;
+  place-items: center;
+  color: var(--ice);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.oq-file[data-kind="sheet"] .oq-doc {
+  color: var(--success);
+}
+.oq-file[data-kind="print"] .oq-doc {
+  color: var(--danger);
+}
+.oq-file .material__details {
   flex: 1;
   min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.oq-file :is(.material__name, .material__meta) {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 550;
+}
+.oq-file .material__meta {
+  color: var(--orb-core-2);
+  font-size: 12px;
+  font-weight: 400;
+}
+.oq-file button {
+  color: var(--text-2);
 }
 .oq-row {
   flex-wrap: wrap;
@@ -211,7 +286,7 @@
   background: var(--wash);
   border-radius: 18px;
 }
-.oq-file ~ .oq-prompt,
+.oq-files ~ .oq-prompt,
 .oq-row ~ .oq-prompt,
 .oq-wave ~ .oq-prompt {
   flex-shrink: 1;

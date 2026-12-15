@@ -70,9 +70,9 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
         const current = last.current;
         switch (event.type) {
           case "send": {
-            const f = event.attachment;
+            const files = event.attachments.map((f) => new File([f.bytes], f.name));
             void current
-              .send(event.text, f ? new File([f.bytes], f.name) : null)
+              .send(event.text, files)
               .then((ok) => bridge.orbCommand?.({ type: "accepted", id: event.id, ok }));
             break;
           }

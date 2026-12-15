@@ -313,7 +313,7 @@ function App() {
                     if (view === "Ответ") show("Ввод");
                     edit(v);
                   }}
-                  file={file}
+                  files={file ? [new File(["Встреча в пятницу"], file)] : []}
                   answer={view === "Ответ" ? answer : ""}
                   micAvailable={false}
                   onAction={action}
