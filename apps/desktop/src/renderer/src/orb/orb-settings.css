@@ -241,7 +241,7 @@
   .orb-desk {
     height: clamp(156px, 30vh, 350px);
   }
-  .orb-controls :is(input, button) {
+  .orb-controls :is(input, button, label) {
     scroll-margin-top: calc(30vh + 130px);
     scroll-margin-bottom: 80px;
   }

@@ -48,9 +48,15 @@ test("D5 · из настроек в сферу, черновик, запрос 
     await app.evaluate(({ BrowserWindow }, original) => {
       BrowserWindow.getAllWindows()[0]?.setContentSize(original[0] ?? 1100, original[1] ?? 760);
     }, size);
+    await expect
+      .poll(() => page.evaluate<number>("window.innerWidth"))
+      .toBeGreaterThanOrEqual((size[0] ?? 1100) - 2);
     await page.getByRole("button", { name: "Отменить", exact: true }).click();
     await page.getByRole("button", { name: "Значок", exact: true }).click();
     const toggle = page.getByRole("switch", { name: /Показывать плавающую Луну/ });
+    await page.evaluate(
+      'document.querySelector(".orb-controls .st-switch").scrollIntoView({block:"center"})',
+    );
     await toggle.locator("..").click();
     await expect(toggle).toBeChecked();
     await page.evaluate('document.querySelector(".orb-layout").scrollIntoView({block:"start"})');
@@ -114,6 +120,9 @@ test("D5 · из настроек в сферу, черновик, запрос 
     await panel.getByRole("button", { name: "Меню Луны" }).click();
     await panel.locator("[data-action=settings]").click();
     await expect.poll(visible).toEqual(["main"]);
+    await page.evaluate(
+      'document.querySelector(".orb-controls .st-switch").scrollIntoView({block:"center"})',
+    );
     await toggle.locator("..").click();
     await expect(toggle).not.toBeChecked();
     await expect(page.getByRole("button", { name: "Свернуть в Луну" })).toHaveCount(0);

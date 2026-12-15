@@ -551,6 +551,7 @@ describe("доработки ревью", () => {
   test("хранилище не готово — текст остаётся в поле, подсказка; следующий Enter после готовности отправляет", async () => {
     const m = await mount({ notLive: true });
     await m.type("привет");
+    expect(m.ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", true);
     await m.key("Enter");
     expect(m.calls.send).toEqual([]);
     expect(m.input().value).toBe("привет");

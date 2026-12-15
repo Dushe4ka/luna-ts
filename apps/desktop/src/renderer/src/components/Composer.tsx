@@ -793,7 +793,7 @@ function SessionComposer({
               disabled ||
               draftLocked ||
               !attachmentsReady ||
-              (draft.loading && !text.trimStart().startsWith("/")) ||
+              ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
               (text.trim() === "" && draft.cards.length === 0)
             }
             onClick={submit}

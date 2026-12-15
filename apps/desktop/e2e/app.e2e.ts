@@ -75,6 +75,7 @@ async function send(text: string): Promise<void> {
   const box = composer();
   await expect(box).toBeEnabled();
   await box.fill(text);
+  await expect(page.getByRole("button", { name: "Отправить", exact: true })).toBeEnabled();
   await box.press("Enter");
 }
 
