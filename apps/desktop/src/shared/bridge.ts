@@ -27,6 +27,8 @@ export type Platform = "darwin" | "win32" | "linux";
 export type ResultDragHandle = { handle: string; expiresAt: number };
 
 export interface LunaBridge {
+  orbCommand?(command: import("./orb.ts").OrbCommand): void;
+  onOrb?(cb: (event: import("./orb.ts").OrbEvent) => void): () => void;
   /** Адрес и токен сервера; отклоняется, пока сервер не готов. */
   server(): Promise<ServerConnection>;
   /** Подписка на состояние сервера; текущее состояние приходит сразу. Возвращает отписку. */

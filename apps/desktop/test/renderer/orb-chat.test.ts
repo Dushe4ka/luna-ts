@@ -1,0 +1,299 @@
+import { afterEach, expect, test } from "bun:test";
+import type { LunaClient } from "@luna/client";
+import type { TurnEvent } from "@luna/protocol";
+import { act, renderHook } from "@testing-library/react";
+import { useOrbChat } from "../../src/renderer/src/orb/useOrbChat.ts";
+import type { ProjectsApi } from "../../src/renderer/src/state/projects.ts";
+import { SessionCache, sessionKey } from "../../src/renderer/src/state/session-cache.ts";
+import { withDom } from "./setup.ts";
+
+withDom();
+const caches: SessionCache[] = [];
+afterEach(() => {
+  for (const cache of caches.splice(0)) cache.dispose();
+});
+
+function mount(overrides: Record<string, unknown> = {}) {
+  const created: string[] = [];
+  const opened: string[] = [];
+  const sent: { id: string; text: string; options: unknown }[] = [];
+  const cancelled: string[] = [];
+  const removed: string[] = [];
+  const client = {
+    createSession: async (dir: string) => {
+      created.push(dir);
+      return `orb-${created.length}`;
+    },
+    createPersonalSession: async () => ({ id: "mine", workdir: "/personal" }),
+    history: async () => [],
+    async *attach(_id: string, { signal }: { signal: AbortSignal }) {
+      if (!signal.aborted)
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+    },
+    async *send(id: string, text: string, options: unknown) {
+      sent.push({ id, text, options });
+      yield { event: "text_delta", text: "Ответ " };
+      yield { event: "text_delta", text };
+    },
+    getSubmission: async () => ({ status: "accepted" }),
+    cancel: async (id: string) => {
+      cancelled.push(id);
+    },
+    deleteDraftMaterial: async (_id: string, id: string) => {
+      removed.push(id);
+    },
+    ...overrides,
+  } as unknown as LunaClient;
+  const sessions = new SessionCache(client, {
+    scheduler: {
+      schedule(fn) {
+        queueMicrotask(fn);
+        return () => {};
+      },
+    },
+  });
+  caches.push(sessions);
+  const projects = {
+    selected: "/site",
+    selectedItem: { key: "/site", kind: "project", workdir: "/site", exists: true },
+    openedTask: { id: "main", workdir: "/site" },
+    tasks: [],
+    sessions: {},
+    isReadOnly: () => false,
+    openTask: (id: string) => opened.push(id),
+    openPersonal: ({ id }: { id: string }) => opened.push(id),
+    select: (key: string) => opened.push(key),
+  } as unknown as ProjectsApi;
+  const { result, rerender } = renderHook(() =>
+    useOrbChat({ client, sessions, projects: { ...projects } }),
+  );
+  async function send(text: string, file: File | null = null) {
+    let accepted = false;
+    await act(async () => {
+      accepted = await result.current.send(text, file);
+    });
+    return accepted;
+  }
+  return { result, rerender, projects, sessions, created, opened, sent, cancelled, removed, send };
+}
+
+test("своя задача, общий кэш и продолжение диалога без переключения Мастерской", async () => {
+  const h = mount();
+  expect(await h.send("   ")).toBe(false);
+  expect(await h.send("раз")).toBe(true);
+  expect(h.result.current).toMatchObject({ taskId: "orb-1", status: "done", answer: "Ответ раз" });
+  expect(await h.send("два")).toBe(true);
+  expect(h.created).toEqual(["/site"]);
+  expect(h.sent.map((m) => m.id)).toEqual(["orb-1", "orb-1"]);
+  expect(h.result.current.answer).toBe("Ответ два");
+  expect(h.sessions.peek(sessionKey("orb-1", "/site"))?.getSnapshot().items).toHaveLength(4);
+  await act(async () => h.result.current.newTask());
+  expect(h.result.current).toMatchObject({ taskId: "orb-2", status: "idle", answer: "" });
+  expect(h.opened).toEqual([]);
+  act(() => h.result.current.openTask());
+  expect(h.opened).toEqual([]);
+  h.projects.tasks = [{ id: "orb-2", workdir: "/site", title: "", status: "idle", updated: 0 }];
+  h.rerender();
+  expect(h.opened).toEqual(["orb-2"]);
+});
+
+test("отправка одного файла после обработки с идентификатором сообщения", async () => {
+  const file = new File(["abc"], "note.md");
+  const uploads: unknown[] = [];
+  const material = { sessionId: "orb-1", id: "m1", status: "ready" };
+  const h = mount({
+    uploadMaterial: async (id: string, f: File) => {
+      uploads.push([id, f]);
+      return { ...material, status: "processing" };
+    },
+    getMaterial: async () => material,
+  });
+  expect(await h.send("", file)).toBe(true);
+  expect(uploads).toEqual([["orb-1", file]]);
+  expect(h.sent[0]).toMatchObject({
+    id: "orb-1",
+    text: "",
+    options: { materialIds: ["m1"], clientMessageId: expect.any(String) },
+  });
+  expect(h.sessions.peek(sessionKey("orb-1", "/site"))?.getSnapshot().items[0]).toMatchObject({
+    materials: [material],
+  });
+});
+
+test("не отправляет текст без неудачного вложения, очищает черновик на сервере", async () => {
+  const h = mount({ uploadMaterial: async () => ({ id: "broken", status: "failed" }) });
+  expect(await h.send("текст", new File(["a"], "bad.exe"))).toBe(false);
+  expect(h.created).toEqual([]);
+  expect(await h.send("текст", new File(["a"], "bad.pdf"))).toBe(false);
+  expect(h.result.current.status).toBe("error");
+  expect(h.sent).toEqual([]);
+  expect(h.removed).toEqual(["broken"]);
+});
+
+test("показывает поток и ожидание решения, останавливает только ход сферы", async () => {
+  let finish = () => {};
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const h = mount({
+    async *send() {
+      yield { event: "text_delta", text: "Начало" };
+      await gate;
+      yield { event: "cancelled" };
+    },
+  });
+  expect(await h.send("работай")).toBe(true);
+  expect(h.result.current).toMatchObject({ answer: "Начало", status: "working" });
+  expect(await h.send("повтор")).toBe(false);
+  await act(async () => {
+    h.sessions.peek(sessionKey("orb-1", "/site"))?.apply({
+      event: "approval_needed",
+      value: {
+        action_requests: [
+          { call_id: "a", name: "edit_file", args: {}, description: "", suggested_rule: "" },
+        ],
+      },
+    } as TurnEvent);
+  });
+  expect(h.result.current.status).toBe("waiting");
+  await act(async () => {
+    await h.result.current.stop();
+    finish();
+  });
+  expect(h.cancelled).toEqual(["orb-1"]);
+  expect(h.opened).toEqual([]);
+  expect(h.result.current.status).not.toBe("working");
+});
+
+test("не повторяет запрос, если подтверждение пришло после обрыва", async () => {
+  let checked = 0;
+  let sends = 0;
+  const h = mount({
+    uploadMaterial: async () => ({ id: "m1", sessionId: "orb-1", status: "ready" }),
+    async *send() {
+      sends++;
+      yield { event: "turn_started" };
+    },
+    getSubmission: async () => ({ status: ++checked === 1 ? "reserved" : "accepted" }),
+  });
+  expect(await h.send("запрос", new File(["abc"], "info.txt"))).toBe(false);
+  expect(h.result.current.status).toBe("error");
+  expect(await h.send("запрос", new File(["abc"], "info.txt"))).toBe(true);
+  expect(sends).toBe(1);
+});
+
+test("при переходе в Личное следующий запрос создаёт отдельную личную задачу", async () => {
+  const h = mount();
+  await h.send("проект");
+  h.projects.selected = "personal";
+  h.projects.selectedItem = {
+    key: "personal",
+    kind: "personal",
+    workdir: null,
+    exists: true,
+    name: "Личное",
+    waiting: 0,
+    running: false,
+  };
+  h.rerender();
+  expect(await h.send("личное")).toBe(true);
+  expect(h.sent.map((m) => m.id)).toEqual(["orb-1", "mine"]);
+  expect(h.opened).toEqual([]);
+  h.result.current.openTask();
+  expect(h.opened).toEqual(["mine"]);
+});
+
+test("отмена загрузки не запускает ход и не отменяет открытую задачу", async () => {
+  let started = () => {};
+  const uploading = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const aborted: string[] = [];
+  const h = mount({
+    uploadMaterial: (_id: string, _file: File, _request: string, signal: AbortSignal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("abort")), { once: true });
+        started();
+      }),
+    cancelMaterialUpload: async (id: string) => {
+      aborted.push(id);
+    },
+  });
+  await act(async () => {
+    const result = h.result.current.send("текст", new File(["abc"], "a.txt"));
+    await uploading;
+    await h.result.current.stop();
+    expect(await result).toBe(false);
+  });
+  expect(h.sent).toEqual([]);
+  expect(h.cancelled).toEqual([]);
+  expect(aborted).toEqual(["orb-1"]);
+  expect(h.result.current.status).toBe("idle");
+});
+
+test("фоновая отправка сохраняет текущий ход основного чата", async () => {
+  let finish = () => {};
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const h = mount({
+    async *send(id: string) {
+      yield { event: "text_delta", text: id };
+      if (id === "main") await gate;
+    },
+  });
+  const main = h.sessions.open("main", "/site", false);
+  await h.sessions.whenLoaded(main);
+  const running = main.send("длинный запрос");
+  expect(await h.send("быстрый запрос")).toBe(true);
+  expect(h.sessions.peek(sessionKey("main", "/site"))).toBe(main);
+  expect(main.getSnapshot().busy).toBe(true);
+  expect(h.result.current.answer).toBe("orb-1");
+  expect(h.opened).toEqual([]);
+  finish();
+  await running;
+  expect(main.getSnapshot().items.at(-1)).toMatchObject({ kind: "assistant", text: "main" });
+});
+
+test("ошибка после приёма сообщения остаётся видна в панели", async () => {
+  const h = mount({
+    async *send() {
+      yield { event: "text_delta", text: "Начало" };
+      yield { event: "error", message: "Ошибка модели" };
+    },
+  });
+  expect(await h.send("запрос")).toBe(true);
+  expect(h.result.current).toMatchObject({ status: "error", answer: "Ошибка модели" });
+});
+
+test("на новом профиле без выбранного проекта первый запрос попадает в Личное", async () => {
+  const h = mount();
+  h.projects.selected = null;
+  h.projects.selectedItem = null;
+  h.projects.openedTask = null;
+  h.projects.rail = [
+    {
+      key: "personal",
+      kind: "personal",
+      workdir: null,
+      exists: true,
+      name: "Личное",
+      waiting: 0,
+      running: false,
+    },
+  ];
+  h.rerender();
+  expect(await h.send("первый запрос")).toBe(true);
+  expect(h.result.current.taskId).toBe("mine");
+  expect(h.sent[0]).toMatchObject({
+    id: "mine",
+    text: "первый запрос",
+    options: { workdir: "/personal" },
+  });
+  expect(h.created).toEqual([]);
+  expect(h.opened).toEqual([]);
+  h.result.current.openTask();
+  expect(h.opened).toEqual(["mine"]);
+});

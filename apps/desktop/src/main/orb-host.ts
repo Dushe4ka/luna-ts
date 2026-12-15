@@ -1,0 +1,327 @@
+import { join } from "node:path";
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  globalShortcut,
+  type IpcMainEvent,
+  ipcMain,
+} from "electron";
+import {
+  MAX_ORB_FILE,
+  ORB_IPC,
+  type OrbCommand,
+  type OrbEvent,
+  type OrbFile,
+  type OrbSnapshot,
+  orbPrefs,
+} from "../shared/orb.ts";
+import { readJson, writeJson } from "./jsonfile.ts";
+import { OrbWindows } from "./orb-windows.ts";
+import { isTrustedSender, secureWebPreferences } from "./window.ts";
+
+function validFile(f: OrbFile) {
+  return (
+    f &&
+    typeof f.name === "string" &&
+    f.name.length <= 512 &&
+    !/[\\/]/.test(f.name) &&
+    f.bytes instanceof ArrayBuffer &&
+    f.bytes.byteLength <= MAX_ORB_FILE
+  );
+}
+export function createOrbHost(main: BrowserWindow, url: string, origin: string, preload: string) {
+  const folder = app.getPath("userData");
+  const file = join(folder, "orb.json");
+  const windows = new Map<"orb" | "panel", BrowserWindow>();
+  const shortcuts: string[] = [];
+  let pendingFile: OrbFile | undefined;
+  let pendingError = "";
+  let chatReady = false;
+  let panelReady = false;
+  let receipt: string | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  function clearReceipt() {
+    clearTimeout(deadline);
+    receipt = undefined;
+  }
+  function chatGone() {
+    chatReady = false;
+    if (receipt)
+      send(windows.get("panel"), {
+        type: "problem",
+        message: "Связь прервалась. Проверьте задачу перед повторной отправкой.",
+      });
+    clearReceipt();
+  }
+  main.webContents.on("did-start-loading", chatGone);
+  main.webContents.on("render-process-gone", chatGone);
+  let state: OrbSnapshot = {
+    prefs: orbPrefs(readJson(file)),
+    status: "idle",
+    answer: "",
+    view: "input",
+    visible: false,
+    ticket: 0,
+    paste: "",
+    paused: false,
+  };
+  function send(target: BrowserWindow | undefined, event: OrbEvent) {
+    if (target && !target.isDestroyed()) target.webContents.send(ORB_IPC.event, event);
+  }
+  function publish() {
+    send(windows.get("orb"), { type: "snapshot", data: { ...state, paste: "", answer: "" } });
+    send(windows.get("panel"), { type: "snapshot", data: state });
+  }
+  function create(role: "orb" | "panel") {
+    const win = new BrowserWindow({
+      width: role === "panel" ? state.prefs.width : 128,
+      height: role === "panel" ? state.prefs.height : 128,
+      frame: false,
+      transparent: true,
+      show: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      hasShadow: false,
+      resizable: false,
+      fullscreenable: false,
+      acceptFirstMouse: true,
+      webPreferences: secureWebPreferences(preload),
+    });
+    windows.set(role, win);
+    if (role === "panel") panelReady = false;
+    win.setMenu(null);
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-navigate", (event) => event.preventDefault());
+    win.on("closed", () => {
+      if (windows.get(role) === win) windows.delete(role);
+    });
+    void win.loadURL(`${url}#${role}`).catch(() => {
+      if (!win.isDestroyed()) win.destroy();
+    });
+    return win;
+  }
+  const controller = new OrbWindows({
+    main,
+    create,
+    prefs: state.prefs,
+    file: join(folder, "orb-mode.json"),
+    onLimit(width, height) {
+      send(windows.get("panel"), { type: "limit", width, height });
+    },
+    onDismiss() {
+      state.visible = false;
+      pendingFile = undefined;
+      pendingError = "";
+      state.paste = "";
+      publish();
+    },
+  });
+  function open(view: "input" | "menu", paste = "") {
+    if (!state.prefs.enabled || !controller.isOrb()) return;
+    state = { ...state, visible: true, view, ticket: state.ticket + 1, paste };
+    controller.open();
+    publish();
+  }
+  function unregister() {
+    for (const key of shortcuts) globalShortcut.unregister(key);
+    shortcuts.length = 0;
+  }
+  function register() {
+    unregister();
+    if (!state.prefs.enabled) return;
+    for (const paste of [false, true]) {
+      const key = `${(process.platform === "win32" ? "Control+Alt" : "Alt") + (paste ? "+Shift" : "")}+Space`;
+      try {
+        if (
+          globalShortcut.register(key, async () => {
+            const text = paste ? (await clipboard.readText().catch(() => "")).slice(0, 100000) : "";
+            if (controller.isOrb()) open("input", text);
+            else {
+              controller.expand();
+              send(main, { type: "pasteMain", text });
+            }
+          })
+        )
+          shortcuts.push(key);
+      } catch {
+        /* An unavailable accelerator must not prevent using the orb. */
+      }
+    }
+  }
+  function receive(e: IpcMainEvent, c: OrbCommand) {
+    const frame = e.senderFrame;
+    if (
+      !frame ||
+      !isTrustedSender({ url: frame.url, isMainFrame: frame.parent === null }, origin) ||
+      !c ||
+      typeof c !== "object"
+    )
+      return;
+    const owner = e.sender === main.webContents;
+    const fromPanel = e.sender === windows.get("panel")?.webContents;
+    const fromOrb = e.sender === windows.get("orb")?.webContents;
+    if (owner) {
+      switch (c.type) {
+        case "chatReady":
+          if (c.ready) chatReady = true;
+          else chatGone();
+          break;
+        case "configure": {
+          const next = orbPrefs(c.prefs);
+          const changed = next.enabled !== state.prefs.enabled;
+          state.prefs = next;
+          writeJson(file, { ...next });
+          if (!next.enabled) {
+            state.visible = false;
+            state.paused = false;
+            pendingFile = undefined;
+          }
+          controller.configure(next);
+          if (changed) register();
+          publish();
+          break;
+        }
+        case "collapse":
+          if (state.prefs.enabled) controller.collapse();
+          break;
+        case "report":
+          state.status = c.status;
+          state.answer = typeof c.answer === "string" ? c.answer.slice(-32000) : "";
+          publish();
+          break;
+        case "accepted":
+          if (!receipt || receipt !== c.id) return;
+          clearReceipt();
+          send(windows.get("panel"), c);
+          break;
+      }
+      return;
+    }
+    if (!state.prefs.enabled || (!fromOrb && !fromPanel)) return;
+    if (c.type === "ready") {
+      publish();
+      if (fromPanel) {
+        panelReady = true;
+        if (pendingError) {
+          send(windows.get("panel"), { type: "problem", message: pendingError });
+          pendingError = "";
+        }
+      }
+      if (fromPanel && pendingFile) {
+        send(windows.get("panel"), { type: "drop", attachment: pendingFile });
+        pendingFile = undefined;
+      }
+      return;
+    }
+    if (!controller.isOrb()) return;
+    if (fromOrb && c.type === "move" && Number.isFinite(c.dx) && Number.isFinite(c.dy)) {
+      controller.move(c.dx, c.dy);
+      return;
+    }
+    if (fromOrb && c.type === "fileError" && typeof c.message === "string") {
+      pendingFile = undefined;
+      pendingError = c.message.slice(0, 256);
+      open("input");
+      if (panelReady && pendingError) {
+        send(windows.get("panel"), { type: "problem", message: pendingError });
+        pendingError = "";
+      }
+      return;
+    }
+    if (fromOrb && c.type === "drop" && validFile(c.attachment)) {
+      const loaded = windows.get("panel");
+      pendingError = "";
+      pendingFile = c.attachment;
+      open("input");
+      if (loaded && !loaded.isDestroyed() && panelReady) {
+        send(loaded, c);
+        pendingFile = undefined;
+      }
+      return;
+    }
+    if (c.type === "menu" || c.type === "input") {
+      open(c.type);
+      return;
+    }
+    if (!fromPanel) return;
+    if (c.type === "resize") {
+      if (Number.isFinite(c.width) && Number.isFinite(c.height))
+        controller.resize(
+          Math.min(680, Math.max(200, c.width)),
+          Math.min(700, Math.max(44, c.height)),
+        );
+      return;
+    }
+    if (!state.visible) return;
+    switch (c.type) {
+      case "close":
+        controller.dismiss();
+        break;
+      case "settings":
+      case "history":
+      case "window":
+        controller.expand();
+        send(main, c);
+        break;
+      case "quit":
+        app.quit();
+        break;
+      case "pause":
+        state.paused = !state.paused;
+        publish();
+        controller.dismiss();
+        break;
+      case "new":
+      case "stop":
+        send(main, c);
+        break;
+      case "send":
+        if (!chatReady || receipt || typeof c.id !== "string" || !c.id) {
+          send(windows.get("panel"), {
+            type: "problem",
+            message: "Чат пока недоступен. Откройте окно Luna и проверьте подключение.",
+          });
+          return;
+        }
+        if (
+          state.paused ||
+          typeof c.text !== "string" ||
+          c.text.length > 100000 ||
+          (c.attachment !== undefined && !validFile(c.attachment))
+        ) {
+          send(windows.get("panel"), {
+            type: "problem",
+            message: "Проверьте размер текста и вложения или снимите паузу.",
+          });
+          return;
+        }
+        receipt = c.id;
+        deadline = setTimeout(() => {
+          clearReceipt();
+          send(windows.get("panel"), {
+            type: "problem",
+            message: "Нет подтверждения. Проверьте задачу перед повторной отправкой.",
+          });
+        }, 150000);
+        send(main, c);
+        break;
+    }
+  }
+  ipcMain.on(ORB_IPC.command, receive);
+  register();
+  return {
+    start: () => controller.start(),
+    expand: () => controller.expand(),
+    destroy() {
+      unregister();
+      clearReceipt();
+      if (!main.isDestroyed()) {
+        main.webContents.off("did-start-loading", chatGone);
+        main.webContents.off("render-process-gone", chatGone);
+      }
+      ipcMain.removeListener(ORB_IPC.command, receive);
+      controller.destroy();
+    },
+  };
+}

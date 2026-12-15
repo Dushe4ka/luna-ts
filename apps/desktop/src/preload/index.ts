@@ -1,6 +1,7 @@
 // Мост preload: renderer видит только `window.luna`, без Node и без `ipcRenderer` целиком.
 import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
 import { IPC, type LunaBridge, type Platform, type ServerState } from "../shared/bridge.ts";
+import { ORB_IPC, type OrbEvent } from "../shared/orb.ts";
 
 declare const window: {
   addEventListener(
@@ -10,6 +11,14 @@ declare const window: {
 };
 
 const bridge: Required<LunaBridge> = {
+  orbCommand: (command) => ipcRenderer.send(ORB_IPC.command, command),
+  onOrb(cb) {
+    const receive = (_event: IpcRendererEvent, event: OrbEvent) => cb(event);
+    ipcRenderer.on(ORB_IPC.event, receive);
+    return () => {
+      ipcRenderer.removeListener(ORB_IPC.event, receive);
+    };
+  },
   server: () => ipcRenderer.invoke(IPC.server),
   onServerState(cb) {
     // `fresh` — рассылка уже пришла: ответ на запрос текущего состояния устарел

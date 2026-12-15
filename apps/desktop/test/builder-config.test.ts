@@ -28,12 +28,14 @@ describe("electron-builder.yml", () => {
   test("entitlements: ровно нужный набор", () => {
     expect(cfg.mac.entitlements).toBe("build/entitlements.mac.plist");
     expect(cfg.mac.entitlementsInherit).toBe("build/entitlements.mac.plist");
+    expect(cfg.mac.extendInfo.NSMicrophoneUsageDescription).toContain("диктовки");
     const plist = readFileSync(join(root, cfg.mac.entitlements), "utf8");
     const keys = [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]).sort();
     expect(keys).toEqual([
       "com.apple.security.cs.allow-jit",
       "com.apple.security.cs.allow-unsigned-executable-memory",
       "com.apple.security.cs.disable-library-validation",
+      "com.apple.security.device.audio-input",
     ]);
   });
 

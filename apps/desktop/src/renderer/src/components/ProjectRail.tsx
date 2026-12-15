@@ -5,6 +5,7 @@ import { initials, type RailItem } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
 
 interface ProjectRailProps {
+  onCollapse?: () => void;
   items: readonly RailItem[];
   selected: string | null;
   onSelect: (key: string) => void;
@@ -31,6 +32,7 @@ export function ProjectRail({
   onAdd,
   adding = false,
   onSettings,
+  onCollapse,
 }: ProjectRailProps) {
   return (
     <nav className="rail" aria-label="Проекты">
@@ -73,10 +75,32 @@ export function ProjectRail({
       >
         <Icon name="plus" size={18} />
       </button>
+      {onCollapse && (
+        <button
+          className="rail-item rail-item--settings"
+          type="button"
+          title="Свернуть в Луну"
+          aria-label="Свернуть в Луну"
+          onClick={onCollapse}
+        >
+          <svg
+            width="19"
+            height="19"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            aria-hidden="true"
+          >
+            <path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z" />
+          </svg>
+        </button>
+      )}
       {onSettings !== undefined && (
         <button
           type="button"
           className="rail-item rail-item--settings"
+          style={onCollapse ? { marginTop: 0 } : undefined}
           aria-label="Настройки"
           title="Настройки"
           onClick={onSettings}

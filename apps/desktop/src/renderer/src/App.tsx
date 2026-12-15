@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge, ServerState } from "../../shared/bridge.ts";
 import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
+import { useOrbPrefs } from "./orb/preferences.ts";
 import { useAppearance } from "./state/appearance.ts";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
 import { type StartTarget, useFirstRun } from "./state/firstRun.ts";
@@ -76,6 +77,22 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   );
   // открытый раздел настроек; `null` — настройки закрыты
   const [section, setSection] = useState<SettingsSection | null>(null);
+  const [orbPrefs] = useOrbPrefs();
+  useEffect(() => {
+    bridge.orbCommand?.({
+      type: "configure",
+      prefs: { ...orbPrefs, motion: orbPrefs.motion && !appearance.appearance.reduceMotion },
+    });
+  }, [bridge, orbPrefs, appearance.appearance.reduceMotion]);
+  useEffect(
+    () =>
+      bridge.onOrb?.((event) => {
+        if (event.type === "settings") setSection("appearance");
+        if (event.type === "history" || event.type === "pasteMain" || event.type === "window")
+          setSection(null);
+      }),
+    [bridge],
+  );
   const openSettings = useCallback(() => setSection("model"), []);
   const closeSettings = useCallback(() => setSection(null), []);
   // после первого `ready` перезапуск сервера (`lost`, затем `starting` автоперезапуска или
@@ -166,6 +183,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
             <Wizard client={client} bridge={bridge} onDone={finishWizard} />
           ) : (
             <Workshop
+              sessions={sessions}
               client={client}
               bridge={bridge}
               renderTask={renderTask}

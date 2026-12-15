@@ -1,0 +1,4082 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Luna · Плавающая Луна</title>
+  <style>
+    @font-face {
+      font-family: Inter;
+      src: url(../../apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2);
+      font-weight: 100 900;
+    }
+    @font-face {
+      font-family: Inter;
+      src: url(../../apps/desktop/node_modules/@fontsource-variable/inter/files/inter-cyrillic-wght-normal.woff2);
+      font-weight: 100 900;
+      unicode-range: U+0400-045F;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font:
+        14px/1.45 Inter,
+        system-ui,
+        sans-serif;
+      color: #202036;
+      background: #f9f9fd;
+      --line: #e3e3ee;
+      --ink: #27283e;
+      --mute: #63657d;
+      --blue: #5147c7;
+      --active: #eeedff;
+    }
+    button,
+    textarea,
+    input {
+      font: inherit;
+      color: inherit;
+    }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      border: 0;
+      background: none;
+      padding: 0;
+      cursor: pointer;
+      border-radius: 10px;
+      transition:
+        background 0.16s,
+        color 0.16s,
+        box-shadow 0.16s;
+    }
+    button:hover {
+      background: #7576a015;
+    }
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible {
+      outline: 3px solid #968bf4;
+      outline-offset: 2px;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    svg {
+      display: block;
+      flex: none;
+    }
+    .i {
+      width: 18px;
+      height: 18px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .row,
+    header,
+    footer,
+    .tools,
+    .quickhead,
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    header {
+      height: 68px;
+      padding: 0 28px;
+      border-bottom: 1px solid var(--line);
+      background: white;
+      gap: 18px;
+    }
+    .brand {
+      font-size: 22px;
+      font-weight: 720;
+      letter-spacing: -0.8px;
+      gap: 9px;
+    }
+    .brand svg {
+      width: 32px;
+    }
+    header h1 {
+      font-size: 15px;
+      letter-spacing: -0.25px;
+      font-weight: 560;
+      margin: 0;
+      border-left: 1px solid var(--line);
+      padding-left: 18px;
+    }
+    .proto {
+      margin-left: auto;
+      color: var(--mute);
+      font-size: 12px;
+      gap: 6px;
+    }
+    .proto .i {
+      width: 15px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: clamp(290px, 24vw, 354px) minmax(0, 1fr);
+      min-height: 620px;
+      height: calc(100dvh - 68px);
+    }
+    aside {
+      display: flex;
+      flex-direction: column;
+      gap: 25px;
+      overflow: auto;
+      background: white;
+      padding: 26px 22px 20px;
+      border-right: 1px solid var(--line);
+    }
+    h2 {
+      font-size: 14px;
+      letter-spacing: -0.2px;
+      margin: 0 0 12px;
+      font-weight: 650;
+    }
+    .variants {
+      display: grid;
+      gap: 9px;
+    }
+    .variant {
+      width: 100%;
+      justify-content: flex-start;
+      gap: 13px;
+      text-align: left;
+      min-height: 80px;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+    }
+    .variant[aria-pressed="true"],
+    .states button[aria-pressed="true"] {
+      background: #f1f0ff;
+      border-color: #8576eb;
+      box-shadow: 0 0 0 0.5px #8576eb;
+    }
+    .variant b {
+      display: block;
+      font-size: 15px;
+      letter-spacing: -0.35px;
+      font-weight: 630;
+    }
+    .variant small {
+      display: block;
+      color: var(--mute);
+      font-size: 12px;
+      margin-top: 3px;
+      line-height: 1.35;
+    }
+    .variant:after {
+      content: "";
+      display: block;
+      flex: none;
+      border-radius: 50%;
+      width: 14px;
+      height: 14px;
+      border: 1px solid #c9c9d8;
+      margin-left: auto;
+    }
+    .variant[aria-pressed="true"]:after {
+      background: var(--blue);
+      border-color: var(--blue);
+      box-shadow: inset 0 0 0 4px #f1f0ff;
+    }
+    .states {
+      display: grid;
+      gap: 7px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .states button {
+      height: 44px;
+      font-size: 13px;
+      border: 1px solid var(--line);
+      justify-content: start;
+      padding-left: 12px;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .states .i {
+      width: 17px;
+      color: var(--mute);
+    }
+    .states button:nth-child(2) svg {
+      color: #525bd4;
+    }
+    .states button:nth-child(3) svg {
+      color: #ae6000;
+    }
+    .states button:nth-child(4) svg {
+      color: #148264;
+    }
+    .states button[aria-pressed="true"] {
+      color: #4436ad;
+    }
+    #size {
+      width: 100%;
+      accent-color: var(--blue);
+      height: 16px;
+      margin: 0;
+      cursor: ew-resize;
+    }
+    output {
+      margin-left: auto;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      color: var(--mute);
+    }
+    #motion {
+      width: 100%;
+      margin-top: 16px;
+      justify-content: space-between;
+      min-height: 36px;
+      font-size: 13px;
+    }
+    #motion i {
+      width: 34px;
+      height: 20px;
+      border-radius: 14px;
+      background: #aaaabb;
+      padding: 3px;
+    }
+    #motion i:after {
+      content: "";
+      width: 14px;
+      height: 14px;
+      border-radius: 100%;
+      background: white;
+      display: block;
+      transition: transform 0.22s;
+    }
+    #motion[aria-checked="true"] i {
+      background: #6156ce;
+    }
+    #motion[aria-checked="true"] i:after {
+      transform: translateX(14px);
+    }
+    .bottom {
+      margin-top: auto;
+      border-top: 1px solid var(--line);
+      padding-top: 14px;
+    }
+    .bottom button {
+      height: 38px;
+      justify-content: flex-start;
+      color: var(--mute);
+      font-size: 13px;
+      padding-inline: 6px;
+    }
+    article {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 0 24px;
+    }
+    .tools {
+      height: 66px;
+      flex: none;
+      color: var(--mute);
+      font-size: 13px;
+    }
+    .tools b {
+      color: var(--ink);
+      font-weight: 600;
+      margin-right: auto;
+    }
+    .square {
+      width: 36px;
+      height: 36px;
+      flex: none;
+    }
+    .bgselect {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .bgselect button {
+      width: 34px;
+      height: 36px;
+      border-radius: 50%;
+    }
+    .bgselect i {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      display: block;
+      box-shadow: inset 0 0 0 1px #15164014;
+    }
+    .bgselect [aria-pressed="true"] i {
+      outline: 2px solid var(--blue);
+      outline-offset: 2px;
+    }
+    .bgselect button:nth-child(1) i {
+      background: linear-gradient(160deg, #5557b5, #ef94ae 60%, #ffcc95);
+    }
+    .bgselect button:nth-child(2) i {
+      background: linear-gradient(160deg, #66beed, #dcfbff 60%, #88bca9);
+    }
+    .bgselect button:nth-child(3) i {
+      background: linear-gradient(160deg, #090b22, #30428d);
+    }
+    #expand {
+      border: 1px solid #dfdfeb;
+      background: white;
+    }
+    #stage {
+      position: relative;
+      isolation: isolate;
+      flex: 1;
+      min-height: 410px;
+      background: #565ba7;
+      border-radius: 22px;
+      overflow: hidden;
+      box-shadow: 0 3px 7px #1c193314;
+      color: white;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: -1;
+      pointer-events: none;
+    }
+    #file {
+      position: absolute;
+      top: 22px;
+      right: 22px;
+      cursor: grab;
+      flex-direction: column;
+      color: white;
+      font-size: 12px;
+      font-weight: 540;
+      text-shadow: 0 1px 4px #0f0b34b0;
+      padding: 8px;
+      gap: 4px;
+      touch-action: none;
+      user-select: none;
+    }
+    #file svg {
+      width: 45px;
+      filter: drop-shadow(0 3px 5px #10134238);
+    }
+    #file:hover {
+      background: #ffffff1f;
+    }
+    #hint {
+      position: absolute;
+      top: 22px;
+      left: 22px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 12px;
+      font-weight: 480;
+      background: #13133950;
+      backdrop-filter: blur(14px);
+      padding: 10px 14px;
+      border-radius: 22px;
+      max-width: calc(100% - 154px);
+    }
+    #hint .i {
+      width: 16px;
+    }
+    footer {
+      min-height: 62px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--mute);
+      gap: 10px 18px;
+    }
+    footer button {
+      font-size: 12px;
+      min-height: 40px;
+    }
+    kbd {
+      font:
+        500 12px Inter,
+        system-ui;
+      border: 1px solid #dcdce8;
+      border-bottom-width: 2px;
+      border-radius: 6px;
+      padding: 3px 6px;
+      background: white;
+      color: #4a4c65;
+    }
+    #demo {
+      margin-left: auto;
+      color: var(--blue);
+      font-weight: 550;
+    }
+    #demo .i {
+      width: 16px;
+    }
+    body.full article {
+      position: fixed;
+      inset: 0;
+      padding: 0;
+      z-index: 10;
+    }
+    body.full #stage {
+      border-radius: 0;
+    }
+    body.full :is(.tools, footer, header, aside) {
+      display: none;
+    }
+    #exit {
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      background: #2121498a;
+    }
+    #orb {
+      position: absolute;
+      touch-action: none;
+      cursor: grab;
+      user-select: none;
+      border-radius: 50%;
+      z-index: 4;
+      outline-offset: 7px;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #orb:hover {
+      background: none;
+    }
+    #orb:active {
+      cursor: grabbing;
+    }
+    #orb:hover .art {
+      scale: 1.06;
+    }
+    #orb.drop {
+      outline: 2px dashed white;
+      box-shadow: 0 0 38px #fff;
+      scale: 1.08;
+    }
+    .art {
+      display: block;
+      position: relative;
+      width: 52px;
+      height: 52px;
+      flex: none;
+      transition: scale 0.2s;
+      filter: drop-shadow(0 3px 4px #28295b22);
+    }
+    .art > svg {
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+    }
+    #orb .art {
+      width: 100%;
+      height: 100%;
+      filter: drop-shadow(0 9px 12px #12123760) drop-shadow(0 0 10px #bdb3ff66);
+    }
+    @keyframes breathe {
+      50% {
+        transform: translateY(-3px) scale(1.026);
+      }
+    }
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    @keyframes twinkle {
+      0%,
+      100% {
+        opacity: 0.55;
+        transform: scale(0.72);
+      }
+      50% {
+        opacity: 1;
+        transform: scale(1.14);
+      }
+    }
+    @keyframes blink {
+      0%,
+      43%,
+      48%,
+      100% {
+        transform: scaleY(1);
+      }
+      45%,
+      46% {
+        transform: scaleY(0.09);
+      }
+    }
+    @keyframes look {
+      0%,
+      48%,
+      100% {
+        translate: 0;
+      }
+      55%,
+      76% {
+        translate: 5px -2px;
+      }
+    }
+    @keyframes flow {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    @keyframes wave {
+      from {
+        transform: scaleY(0.28);
+      }
+      to {
+        transform: scaleY(1.1);
+      }
+    }
+    @keyframes alert {
+      0%,
+      70%,
+      100% {
+        rotate: 0deg;
+      }
+      78%,
+      91% {
+        rotate: -9deg;
+      }
+      84%,
+      97% {
+        rotate: 9deg;
+      }
+    }
+    @keyframes pop {
+      0% {
+        scale: 0.8;
+      }
+      60% {
+        scale: 1.14;
+      }
+      100% {
+        scale: 1;
+      }
+    }
+    @keyframes ring {
+      from {
+        scale: 0.84;
+        opacity: 0.95;
+      }
+      to {
+        scale: 1.37;
+        opacity: 0;
+      }
+    }
+    #orb .art {
+      animation: breathe 4.5s ease-in-out infinite;
+    }
+    .art :is(.star, .eyes, .ring, .flow, .wave) {
+      transform-box: fill-box;
+      transform-origin: center;
+    }
+    .star {
+      animation: twinkle 3.3s ease-in-out infinite;
+    }
+    .ring {
+      animation: spin 13s linear infinite;
+      transform-box: view-box !important;
+      transform-origin: 50px 50px !important;
+    }
+    .eyes {
+      animation: blink 4.3s infinite;
+    }
+    .face {
+      animation: look 8s ease-in-out infinite;
+    }
+    .flow {
+      animation: flow 14s linear infinite;
+    }
+    .wave {
+      animation: wave 1.1s ease-in-out infinite alternate;
+    }
+    #orb[data-state="1"] :is(.flow, .ring) {
+      animation-duration: 1.65s;
+    }
+    #orb[data-state="1"] .wave {
+      animation-duration: 0.36s;
+    }
+    #orb[data-state="1"] .face {
+      animation-duration: 1.65s;
+    }
+    #orb[data-state="2"] .art {
+      animation: alert 3s ease-in-out infinite;
+    }
+    #orb:is([data-state="1"], [data-state="2"]):before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 2px solid #c2ebff;
+      animation: ring 2.1s ease-out infinite;
+    }
+    #orb[data-state="2"]:before {
+      border-color: #ffcf84;
+    }
+    #orb[data-state="3"] .art {
+      animation: pop 0.55s ease;
+    }
+    .badge {
+      position: absolute;
+      right: -2%;
+      top: -4%;
+      background: #5159ce;
+      color: white;
+      display: grid;
+      place-items: center;
+      width: 34%;
+      aspect-ratio: 1;
+      min-width: 21px;
+      border: 2px solid white;
+      box-shadow: 0 1px 6px #18134055;
+      border-radius: 50%;
+    }
+    .badge svg {
+      width: 76%;
+      height: 76%;
+      stroke-width: 2.7;
+    }
+    [data-state="1"] .badge svg {
+      animation: spin 1.2s linear infinite;
+    }
+    [data-state="2"] .badge {
+      background: #ffc35f;
+      color: #522e07;
+    }
+    [data-state="3"] .badge {
+      background: #159a72;
+    }
+    #quick {
+      position: absolute;
+      z-index: 3;
+      color: var(--ink);
+      width: min(395px, calc(100% - 26px));
+      background: #fafaffed;
+      backdrop-filter: blur(30px) saturate(1.35);
+      border: 1px solid #ffffffd9;
+      border-radius: 23px;
+      padding: 16px;
+      box-shadow:
+        0 20px 55px #12103642,
+        0 3px 8px #13144517;
+      overflow: auto;
+      scrollbar-width: thin;
+      overscroll-behavior: contain;
+    }
+    #quick.open {
+      animation: reveal 0.26s cubic-bezier(0.2, 0.75, 0.25, 1);
+    }
+    @keyframes reveal {
+      from {
+        transform: translateY(12px) scale(0.96);
+        opacity: 0;
+      }
+    }
+    .quickhead {
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .quickhead strong {
+      font-size: 16px;
+      letter-spacing: -0.4px;
+      font-weight: 650;
+    }
+    .quickhead .square {
+      width: 30px;
+      height: 30px;
+      color: var(--mute);
+    }
+    .quickhead .status {
+      color: var(--mute);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-right: auto;
+    }
+    .status:before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #888aa6;
+    }
+    [data-state="1"] .status:before {
+      background: #5550cc;
+    }
+    [data-state="2"] .status:before {
+      background: #df9000;
+    }
+    [data-state="3"] .status:before {
+      background: #1c9878;
+    }
+    #prompt {
+      background: #fff;
+      border: 1px solid #dedef0;
+      border-radius: 15px;
+      padding: 12px 12px 9px;
+      box-shadow: 0 1px 4px #12105406;
+    }
+    #prompt:focus-within {
+      border-color: #8176ea;
+      box-shadow: 0 0 0 3px #7e6cea20;
+    }
+    textarea {
+      display: block;
+      resize: none;
+      width: 100%;
+      min-height: 52px;
+      padding: 1px 2px 6px;
+      font-size: 14px;
+      line-height: 1.5;
+      border: 0;
+      background: none;
+      outline: none !important;
+    }
+    textarea::placeholder {
+      color: #707288;
+    }
+    .actions {
+      gap: 5px;
+    }
+    .actions button {
+      font-size: 12px;
+      color: var(--mute);
+      min-height: 34px;
+      padding: 0 7px;
+    }
+    .actions #send {
+      margin-left: auto;
+      background: var(--blue);
+      color: white;
+      width: 34px;
+      border-radius: 50%;
+    }
+    .actions #send:hover {
+      background: #3e36ad;
+    }
+    #attachment {
+      font-size: 12px;
+      max-width: 100%;
+      margin-bottom: 8px;
+      border-radius: 8px;
+      background: #6864cc14;
+      padding: 4px 8px;
+      overflow-wrap: anywhere;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    #attachment button {
+      margin-left: auto;
+      min-width: 24px;
+      height: 24px;
+    }
+    .shortcuts {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .shortcuts button,
+    .result button {
+      font-size: 12px;
+      font-weight: 520;
+      border: 1px solid #8b87ba45;
+      background: #ffffff6e;
+      padding: 7px 10px;
+    }
+    .shortcuts button:hover,
+    .result button:hover {
+      background: #dfddff;
+    }
+    #quick[data-v="1"] {
+      border-radius: 25px;
+      background: #f6f3ffff;
+      width: min(360px, calc(100% - 26px));
+    }
+    #hello {
+      font-size: 20px;
+      line-height: 1.3;
+      letter-spacing: -0.5px;
+      font-weight: 620;
+      margin: 0 0 12px;
+    }
+    [data-v="1"] .shortcuts {
+      margin-bottom: 13px;
+    }
+    #quick[data-v="2"] {
+      width: min(510px, calc(100% - 26px));
+      color: white;
+      background: #161832ed;
+      --mute: #d2d4ed;
+      border-color: #ffffff33;
+      --blue: #7766ec;
+      box-shadow: 0 20px 70px #10123566;
+      padding: 12px 15px;
+    }
+    [data-v="2"] #prompt {
+      background: transparent;
+      border: none;
+      padding: 0;
+      box-shadow: none;
+    }
+    [data-v="2"] textarea {
+      font-size: 17px;
+      min-height: 34px;
+      color: white;
+    }
+    [data-v="2"] textarea::placeholder {
+      color: #c2c4dc;
+    }
+    [data-v="2"] .quickhead {
+      margin-bottom: 6px;
+    }
+    [data-v="2"] .result button {
+      background: #4e5072;
+    }
+    .result {
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+    .result b {
+      font-size: 15px;
+    }
+    .result p {
+      margin: 5px 0 12px;
+    }
+    .result button.primary {
+      background: var(--blue);
+      color: white;
+      border-color: transparent;
+    }
+    .result .row {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    #notice {
+      position: absolute;
+      bottom: 15px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #181937f0;
+      padding: 9px 16px;
+      max-width: 94%;
+      width: max-content;
+      border-radius: 14px;
+      font-size: 13px;
+      z-index: 6;
+      pointer-events: none;
+    }
+    #ghost {
+      position: fixed;
+      pointer-events: none;
+      z-index: 20;
+      padding: 8px 14px;
+      background: white;
+      border-radius: 12px;
+      box-shadow: 0 5px 24px #23245433;
+    }
+    .paused *,
+    .paused *:before {
+      animation-play-state: paused !important;
+      transition: none !important;
+    }
+    .paused #quick.open {
+      animation: none;
+    }
+    @media (max-height: 780px) and (min-width: 851px) {
+      aside {
+        gap: 16px;
+        padding-block: 17px;
+      }
+      .variant {
+        min-height: 66px;
+        padding: 7px 10px;
+      }
+      .bottom {
+        padding-top: 5px;
+      }
+      #motion {
+        margin-top: 8px;
+      }
+      header {
+        height: 56px;
+      }
+      main {
+        height: calc(100dvh - 56px);
+      }
+      .tools {
+        height: 54px;
+      }
+      footer {
+        min-height: 50px;
+      }
+    }
+    @media (max-width: 1050px) {
+      article {
+        padding: 0 14px;
+      }
+      aside {
+        padding-inline: 16px;
+      }
+      footer {
+        gap: 4px 10px;
+      }
+      footer button {
+        font-size: 11px;
+      }
+    }
+    @media (max-width: 850px) {
+      header {
+        height: 54px;
+        padding: 0 15px;
+        gap: 12px;
+      }
+      header h1 {
+        font-size: 13px;
+        padding-left: 12px;
+      }
+      .brand {
+        font-size: 19px;
+      }
+      .proto {
+        font-size: 0;
+        gap: 0;
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        height: auto;
+      }
+      aside {
+        padding: 12px;
+        gap: 12px;
+        border: none;
+        overflow: visible;
+      }
+      .variants {
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .variant {
+        min-height: 54px;
+        gap: 4px;
+        padding: 6px;
+        justify-content: center;
+      }
+      .variant b {
+        font-size: 12px;
+      }
+      .variant small,
+      .variant:after,
+      aside h2.row,
+      aside h2,
+      .bottom {
+        display: none;
+      }
+      .art {
+        width: 35px;
+        height: 35px;
+      }
+      .states {
+        grid-template-columns: repeat(4, 1fr);
+        gap: 5px;
+      }
+      .states button {
+        font-size: 11px;
+        min-height: 38px;
+        height: auto;
+        gap: 4px;
+        padding: 4px;
+        justify-content: center;
+      }
+      .states .i {
+        width: 14px;
+      }
+      aside section:last-of-type:before {
+        content: attr(data-size);
+        font-size: 12px;
+        color: var(--mute);
+        white-space: nowrap;
+      }
+      aside section:last-of-type {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      #size {
+        width: 36%;
+      }
+      #motion {
+        margin: 0;
+        width: auto;
+        margin-left: auto;
+        gap: 8px;
+        min-height: 26px;
+      }
+      article {
+        height: auto;
+        padding: 0 10px;
+      }
+      .tools {
+        height: 46px;
+      }
+      #stage {
+        flex: none;
+        height: max(460px, 61dvh);
+        border-radius: 16px;
+      }
+      footer {
+        justify-content: center;
+      }
+      #demo {
+        margin-left: 0;
+      }
+      body.full #stage {
+        height: 100dvh;
+        min-height: 0;
+      }
+    }
+    @media (max-width: 480px) {
+      .variant {
+        flex-direction: column;
+      }
+      .states button {
+        flex-direction: column;
+      }
+      .tools b {
+        font-size: 12px;
+      }
+      #hint {
+        font-size: 11px;
+        left: 10px;
+        top: 12px;
+        max-width: calc(100% - 116px);
+        border-radius: 12px;
+        padding: 8px;
+      }
+      #file {
+        right: 7px;
+        top: 6px;
+        font-size: 11px;
+      }
+      .bgselect {
+        gap: 0;
+      }
+      .tools {
+        gap: 6px;
+      }
+      #quick {
+        padding: 12px;
+      }
+      .actions button {
+        padding: 0 5px;
+      }
+      footer {
+        padding: 8px 0;
+      }
+      footer button {
+        min-height: 32px;
+      }
+    }
+    #orb[data-state="2"] .eyes {
+      fill: #ffdc83;
+    }
+    #orb[data-state="3"] .eyes {
+      fill: #9fffe6;
+    }
+    #orb[data-state="3"] .star {
+      fill: #fcefc4;
+      stroke: #8983e1;
+      stroke-width: 1px;
+    }
+    #orb[data-state="2"] .flow {
+      filter: hue-rotate(48deg);
+    }
+    #orb[data-state="3"] .flow {
+      filter: hue-rotate(-60deg);
+    }
+    #orb[data-state="2"] .wave {
+      animation-duration: 1.7s;
+    }
+    #orb[data-state="3"] .wave {
+      animation: none;
+    }
+    #orb[data-state="1"] .eyes {
+      animation-duration: 2s;
+    }
+    @media (max-width: 850px) {
+      aside section:last-of-type {
+        min-height: 32px;
+      }
+      #size {
+        flex: 1;
+      }
+      #hint {
+        pointer-events: none;
+      }
+    }
+    @media (max-width: 480px) {
+      .variant {
+        padding-block: 4px;
+      }
+      .shortcuts button {
+        font-size: 11px;
+        padding: 6px;
+      }
+      .tools .square {
+        width: 38px;
+      }
+      #stage {
+        height: max(440px, calc(100dvh - 345px));
+      }
+    }
+    @media (pointer: coarse) {
+      .quickhead .square,
+      .actions button,
+      .actions #send {
+        width: auto;
+        min-width: 44px;
+        min-height: 44px;
+      }
+      .actions #send {
+        width: 44px;
+      }
+    }
+    /* Luna-desktop 73becea: styles/orb.css и tokens.css. Изолированные имена классов для D5. */
+    .sphere {
+      --bg: #0b0d14;
+      --accent: #8fc8ff;
+      --ai: #c4b0ff;
+      --danger: #ff8b8b;
+      --success: #6fdba8;
+      --warning: #f2c46d;
+      --orb-core-1: #ffffff;
+      --orb-core-2: #cfe9ff;
+      --orb-core-3: #6d7fd6;
+      --orb-core-4: #2a2466;
+      --orb-glow: rgb(143 200 255 / 0.5);
+      --orb-shade: rgb(20 12 60 / 0.55);
+      --orb-rim: rgb(255 255 255 / 0.28);
+      --full-access: #f472b6;
+      --dur: 250ms;
+      --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+      display: block;
+      flex: none;
+    }
+    body[data-bg="1"] .sphere {
+      --bg: #f6f3fb;
+      --accent: #1f5fae;
+      --ai: #6a45c2;
+      --danger: #b3261e;
+      --success: #1d7a4e;
+      --warning: #8a5a00;
+      --orb-core-1: #ffffff;
+      --orb-core-2: #dfe7fb;
+      --orb-core-3: #5a6cd0;
+      --orb-core-4: #2b2a7a;
+      --orb-glow: rgb(31 95 174 / 0.4);
+      --orb-shade: rgb(30 20 90 / 0.45);
+      --orb-rim: rgb(255 255 255 / 0.6);
+      --full-access: #b52a72;
+    }
+    .sphere {
+      position: relative;
+      width: 64px;
+      height: 64px;
+      border-radius: 50%;
+      cursor: pointer;
+    }
+
+    .sphere > span {
+      position: absolute;
+      pointer-events: none;
+    }
+
+    .sphere .core {
+      inset: 0;
+      border-radius: 50%;
+      background: radial-gradient(
+        circle at 34% 30%,
+        var(--orb-core-1) 0%,
+        var(--orb-core-2) 28%,
+        var(--orb-core-3) 62%,
+        var(--orb-core-4) 100%
+      );
+      box-shadow:
+        0 0 0 1px var(--orb-rim),
+        0 0 22px var(--orb-glow),
+        inset -10px -8px 18px var(--orb-shade);
+      transition: box-shadow calc(var(--dur) * 1.6) var(--ease);
+    }
+
+    .sphere .halo {
+      inset: -18px;
+      border-radius: 50%;
+      background: radial-gradient(circle, var(--accent), transparent 70%);
+      opacity: 0.3;
+      filter: blur(8px);
+      animation: orb-breathe 4s ease-in-out infinite;
+    }
+
+    .sphere .track {
+      inset: -10px;
+      border: 1.5px solid var(--accent);
+      border-radius: 50%;
+      opacity: 0;
+    }
+
+    .sphere .track.r2 {
+      inset: -20px;
+    }
+
+    .sphere .dot {
+      top: 50%;
+      left: 50%;
+      width: 6px;
+      height: 6px;
+      margin: -3px;
+      border-radius: 50%;
+      background: var(--ai);
+      box-shadow: 0 0 8px var(--ai);
+      opacity: 0;
+    }
+
+    .sphere .light {
+      right: -2px;
+      bottom: -2px;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--bg);
+      border-radius: 50%;
+      background: var(--success);
+    }
+
+    .sphere[data-state="listening"] .halo {
+      opacity: 0.9;
+      animation: none;
+    }
+
+    .sphere[data-state="listening"] .track {
+      opacity: 1;
+      animation: orb-pulse 1.6s ease-out infinite;
+    }
+
+    .sphere[data-state="listening"] .track.r2 {
+      animation-delay: 0.5s;
+    }
+
+    .sphere[data-state="listening"] .light,
+    .sphere[data-state="acting"] .light {
+      background: var(--accent);
+    }
+
+    .sphere[data-state="thinking"] .track {
+      border-style: dashed;
+      border-color: var(--ai);
+      opacity: 1;
+      animation: orb-spin 1s linear infinite;
+    }
+
+    .sphere[data-state="thinking"] .light {
+      background: var(--ai);
+    }
+
+    .sphere[data-state="acting"] .dot {
+      opacity: 1;
+      animation: orb-spin 1.8s linear infinite;
+    }
+
+    .sphere[data-state="approval"] .track {
+      border-style: dashed;
+      border-color: var(--warning);
+      opacity: 1;
+      animation: orb-spin 3s linear infinite;
+    }
+
+    .sphere[data-state="approval"] .light {
+      background: var(--warning);
+    }
+
+    .sphere[data-state="error"] .halo {
+      background: radial-gradient(circle, var(--danger), transparent 70%);
+      opacity: 0.9;
+      animation: none;
+    }
+
+    .sphere[data-state="error"] .light {
+      background: var(--danger);
+    }
+
+    .sphere[data-state="paused"] {
+      opacity: 0.45;
+    }
+
+    .sphere[data-state="paused"] .halo {
+      opacity: 0.1;
+      animation: none;
+    }
+
+    /* Полный доступ: постоянный пунктирный контур и отдельный цвет точки. */
+    .sphere[data-full="true"] .track.r2 {
+      border-style: dashed;
+      border-color: var(--full-access);
+      opacity: 0.8;
+    }
+
+    .sphere[data-full="true"] .light {
+      background: var(--full-access);
+    }
+
+    @keyframes orb-breathe {
+      0%,
+      100% {
+        transform: scale(0.92);
+        opacity: 0.4;
+      }
+      50% {
+        transform: scale(1.12);
+        opacity: 0.8;
+      }
+    }
+
+    @keyframes orb-pulse {
+      from {
+        transform: scale(0.9);
+        opacity: 0.9;
+      }
+      to {
+        transform: scale(1.5);
+        opacity: 0;
+      }
+    }
+
+    @keyframes orb-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    /* Без движения: состояния видны цветом и контуром, без вращения и пульса. */
+    @media (prefers-reduced-motion: reduce) {
+      .sphere > span {
+        animation: none !important;
+      }
+    }
+
+    #orb:has(.sphere):before {
+      display: none;
+    }
+    #orb .sphere {
+      width: 100%;
+      height: 100%;
+      cursor: inherit;
+    }
+    .sphere .light {
+      width: 22%;
+      height: 22%;
+      right: -3%;
+      bottom: -3%;
+      z-index: 2;
+    }
+    .sphere .halo {
+      inset: -28%;
+    }
+    .sphere .track {
+      inset: -15.625%;
+    }
+    .sphere .track.r2 {
+      inset: -31.25%;
+    }
+    .sphere .core {
+      overflow: hidden;
+    }
+    .sphere[data-state="done"] .light {
+      background: var(--success);
+      width: 30%;
+      height: 30%;
+      display: grid;
+      place-items: center;
+      color: var(--bg);
+    }
+    .light .i {
+      width: 90%;
+      height: 90%;
+      stroke-width: 3;
+    }
+    .sphere:not([data-state="done"]) .light svg {
+      display: none;
+    }
+    .sphere .dot {
+      z-index: 1;
+    }
+    .sphere[data-state="acting"] .dot {
+      translate: 0 -50%;
+      transform-origin: 50% calc(50% + var(--travel, 38px));
+      top: -8%;
+      margin-top: 0;
+    }
+    .sphere[data-state="acting"][data-style="0"] .dot {
+      top: 50%;
+      translate: 0 0;
+      transform-origin: center;
+      margin-top: -3px;
+      z-index: auto;
+    }
+    .sphere[data-style="1"] .core {
+      background:
+        radial-gradient(ellipse 33% 14% at 32% 15%, #fff 0%, #fffc 27%, transparent 68%),
+        radial-gradient(ellipse at 35% 32%, #f8fdff 0%, #b6e8ff 25%, transparent 58%),
+        radial-gradient(ellipse at 60% 77%, #ffcef5 4%, #bdadff 37%, #687ecf 64%, #fff 90%);
+      box-shadow:
+        inset -4px -5px 9px #7e67c080,
+        inset 2px 3px 5px white,
+        0 0 0 1px #ffffffcc,
+        0 6px 18px #35336e52,
+        0 0 20px #caedff7a;
+    }
+    .sphere[data-style="1"] .core:before,
+    .sphere[data-style="1"] .core:after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+    }
+    .sphere[data-style="1"] .core:before {
+      background: conic-gradient(
+        transparent,
+        #86c9ff9e,
+        transparent,
+        #fff4bc9e,
+        transparent,
+        #ffc9ff8e,
+        transparent
+      );
+      mix-blend-mode: screen;
+      animation: orb-spin 9s linear infinite;
+    }
+    .sphere[data-style="1"] .core:after {
+      inset: 6%;
+      box-shadow:
+        inset 1px -2px 3px #fff9,
+        inset -1px -1px 2px #ffeef4;
+      mask: linear-gradient(140deg, white, transparent 44%, #000b 80%);
+    }
+    .sphere[data-style="1"] .track {
+      border-style: solid;
+      mask: conic-gradient(transparent, #000 30%, transparent 40%, #000 80%, transparent);
+      border-width: 2px;
+    }
+    .sphere[data-style="2"] .halo {
+      background: radial-gradient(circle, #8294ff, #7784ff90 49%, transparent 72%);
+    }
+    .sphere[data-style="2"] .core {
+      background: radial-gradient(circle at 65% 68%, #101335 0%, #0c112a 50%, #363464 74%, #8d98ff);
+      box-shadow:
+        0 0 0 1px #d8eaffbb,
+        0 1px 12px #37397588,
+        inset 0 0 12px #1e204b;
+    }
+    .sphere[data-style="2"] .core:after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: conic-gradient(
+        from 50deg,
+        transparent 15%,
+        #b99aff 37%,
+        #eeedff 50%,
+        #fff 57%,
+        #88e6ff 65%,
+        transparent 85%
+      );
+      mask: radial-gradient(circle at 55% 56%, transparent 54%, #0004 57%, #000 65%);
+      animation: eclipse 6s ease-in-out infinite alternate;
+    }
+    @keyframes eclipse {
+      to {
+        rotate: 40deg;
+      }
+    }
+    .sphere[data-style="2"] .track {
+      border-width: 2px;
+      border-style: solid;
+      mask: conic-gradient(#000 16%, transparent 17% 45%, #000 48%, transparent 84%);
+    }
+    .sphere[data-style="2"] .r2 {
+      animation-direction: reverse;
+    }
+    .sphere[data-style="3"] .core {
+      isolation: isolate;
+      clip-path: circle(50%);
+      background: radial-gradient(circle at 36% 27%, #9ae8ff, #485ad7 35%, #28166b 70%, #6886f6);
+      box-shadow:
+        inset 0 1px 3px #d3faff,
+        0 0 0 1px #d0f7ffb3,
+        0 3px 16px #31378888;
+    }
+    .sphere[data-style="3"] .core:before,
+    .sphere[data-style="3"] .core:after {
+      content: "";
+      position: absolute;
+      inset: -30%;
+      border-radius: 45%;
+      background:
+        radial-gradient(
+          ellipse 59% 35% at 48% 30%,
+          transparent 48%,
+          #affffbce 61%,
+          #45deda9c 69%,
+          transparent 88%
+        ),
+        radial-gradient(ellipse 63% 35% at 60% 70%, #b8abff4d 34%, #b188ff 63%, transparent 89%);
+      mix-blend-mode: screen;
+      animation: north 6s ease-in-out infinite alternate;
+    }
+    .sphere[data-style="3"] .core:after {
+      animation-direction: alternate-reverse;
+      animation-duration: 9s;
+      opacity: 0.76;
+      rotate: -39deg;
+      filter: blur(1px);
+    }
+    @keyframes north {
+      from {
+        transform: rotate(-25deg) scale(0.9) translateY(-6%);
+      }
+      to {
+        transform: rotate(62deg) scale(1.18) translateY(6%);
+      }
+    }
+    .sphere[data-style="3"] .track {
+      border-style: solid;
+      inset: -9%;
+      box-shadow: 0 0 8px #8ffcff88;
+      border-width: 1px;
+      mask: conic-gradient(transparent, #000, transparent);
+    }
+    .sphere[data-style="3"] .r2 {
+      inset: -19%;
+      animation-direction: reverse;
+    }
+    .sphere:is([data-state="thinking"], [data-state="acting"]) .core:before,
+    .sphere:is([data-state="thinking"], [data-state="acting"]) .core:after {
+      animation-duration: 1.7s;
+    }
+    .sphere[data-full="true"] .track.r2 {
+      mask: none;
+      border-style: dashed;
+    }
+    .paused *:after,
+    .paused .sphere *:before {
+      animation-play-state: paused !important;
+    }
+    .series {
+      display: flex;
+      gap: 3px;
+      border-radius: 11px;
+      background: #edeef7;
+      padding: 3px;
+      margin: 0 0 14px;
+    }
+    .series button {
+      flex: 1;
+      min-height: 35px;
+      font-size: 12px;
+      font-weight: 540;
+      white-space: nowrap;
+      color: #616079;
+    }
+    .series [aria-pressed="true"] {
+      background: white;
+      color: #4940b7;
+      box-shadow: 0 1px 5px #18124116;
+    }
+    .variants {
+      gap: 7px;
+    }
+    .variant {
+      min-height: 65px;
+      padding: 8px 12px;
+      gap: 14px;
+    }
+    .variant .sphere {
+      width: 40px;
+      height: 40px;
+      --travel: 23px;
+    }
+    .variant .sphere .light {
+      border-width: 1px;
+    }
+    .variant .sphere .halo {
+      opacity: 0.3;
+      animation: none;
+    }
+    .variant .sphere .core {
+      box-shadow:
+        inset -4px -4px 8px #251a5c45,
+        0 0 0 1px #8284cc40,
+        0 3px 9px #34356b27;
+    }
+    aside {
+      gap: 18px;
+      padding-top: 18px;
+    }
+    #motion {
+      margin-top: 8px;
+    }
+    #compare {
+      border: 1px solid #dcdde9;
+      padding: 0 12px;
+      min-height: 36px;
+      background: white;
+      color: var(--ink);
+      font-weight: 520;
+    }
+    #compare[aria-pressed="true"] {
+      background: #eceafe;
+      color: #473aa7;
+      border-color: #c0b9f3;
+    }
+    #gallery {
+      display: grid;
+      position: absolute;
+      inset: 18% 5% 12%;
+      grid-template-columns: repeat(var(--count), minmax(0, 1fr));
+      align-items: center;
+      justify-items: center;
+    }
+    .choice {
+      flex-direction: column;
+      gap: max(34px, calc(var(--diameter) * 0.48));
+      color: white;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .choice:hover {
+      background: none;
+    }
+    .choice .sphere,
+    .choice .art {
+      width: var(--diameter);
+      height: var(--diameter);
+      transition: scale 0.25s;
+      cursor: pointer;
+    }
+    .choice:hover :is(.sphere, .art) {
+      scale: 1.1;
+    }
+    .choice b {
+      font-weight: 530;
+      font-size: 13px;
+      padding: 7px 14px;
+      border-radius: 22px;
+      background: #10112978;
+      backdrop-filter: blur(16px);
+      box-shadow: 0 0 0 1px #ffffff24;
+    }
+    .choice:hover b {
+      background: #23254aaf;
+    }
+    #stage.comparing :is(#file, #orb, #quick) {
+      display: none;
+    }
+    #stage.comparing #hint {
+      max-width: calc(100% - 44px);
+    }
+    #stage.comparing #gallery {
+      display: grid;
+    }
+    #stage:not(.comparing) #gallery {
+      display: none;
+    }
+    #stage {
+      container-type: inline-size;
+    }
+    @container (max-width:720px) {
+      #gallery {
+        grid-template-columns: repeat(2, 1fr);
+        inset: 17% 1% 3%;
+      }
+      .choice {
+        gap: 24px;
+      }
+      .choice b {
+        font-size: 12px;
+      }
+    }
+    #menu {
+      position: absolute;
+      z-index: 5;
+      color: #252641;
+      padding: 8px;
+      border: 1px solid #fffd;
+      background: #f7f7ffed;
+      backdrop-filter: blur(28px);
+      border-radius: 18px;
+      box-shadow: 0 12px 38px #15173d4d;
+      width: 234px;
+    }
+    #menu button {
+      padding: 9px 12px;
+      display: flex;
+      width: 100%;
+      justify-content: flex-start;
+      font-size: 13px;
+    }
+    #menu button:hover {
+      background: #e4e4fa;
+    }
+    #menu button:last-child {
+      color: #5147c7;
+    }
+    #menu b {
+      display: block;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: #595971;
+    }
+    #menu .i {
+      width: 16px;
+    }
+    #menuBtn {
+      margin-left: auto;
+    }
+    #quick[data-v="3"] {
+      --mute: #ced3e3;
+      --blue: #619cff;
+      background: #131723ed;
+      color: #f3f5ff;
+      border-color: #b7d5ff2b;
+      box-shadow: 0 15px 45px #10132f55;
+    }
+    [data-v="3"] #prompt,
+    [data-v="3"] .result button {
+      background: #ffffff12;
+      border-color: #dae5ff30;
+    }
+    [data-v="3"] textarea::placeholder {
+      color: #b1b9cf;
+    }
+    [data-v="3"] .actions #send {
+      background: #95cbff;
+      color: #15192b;
+    }
+    [data-v="3"] .status:before {
+      background: #6fdba8;
+    }
+    #quick[data-v="4"] {
+      background: #fcfbfff2;
+    }
+    #quick[data-v="5"] {
+      background: #10132bef;
+      color: #fff;
+      --mute: #c8caec;
+      --blue: #706ce2;
+      border-color: #dedcff4d;
+    }
+    [data-v="5"] #prompt {
+      background: none;
+      border: 0;
+      padding: 0;
+    }
+    [data-v="5"] textarea::placeholder {
+      color: #bcbdd9;
+    }
+    [data-v="5"] .result button {
+      background: #444974;
+    }
+    #quick[data-v="6"] {
+      background: linear-gradient(130deg, #effffef7, #efedfff5);
+      --blue: #445ac1;
+    }
+    #hint {
+      font-weight: 450;
+      background: #13133970;
+    }
+    @media (min-width: 851px) and (max-height: 810px) {
+      aside {
+        gap: 13px;
+        padding-top: 13px;
+      }
+      .variant {
+        min-height: 56px;
+        padding-block: 5px;
+      }
+      .variant .sphere {
+        width: 36px;
+        height: 36px;
+      }
+      h2 {
+        margin-bottom: 7px;
+      }
+      .series {
+        margin-bottom: 9px;
+      }
+      .bottom {
+        padding: 0;
+      }
+      .states button {
+        height: 39px;
+      }
+    }
+    @media (max-width: 850px) {
+      aside {
+        gap: 9px;
+        padding: 9px 12px;
+      }
+      .variants {
+        grid-template-columns: repeat(var(--count), minmax(0, 1fr));
+      }
+      .variant {
+        gap: 6px;
+        padding: 6px 2px;
+        min-height: 56px;
+        flex-direction: column;
+      }
+      .variant .sphere {
+        width: 30px;
+        height: 30px;
+      }
+      .variant b {
+        font-size: 11px;
+      }
+      .series {
+        margin: 0 0 9px;
+      }
+      .series button {
+        min-height: 28px;
+      }
+      .tools b {
+        display: none;
+      }
+      #compare {
+        margin-right: auto;
+        font-size: 12px;
+      }
+      .tools {
+        gap: 6px;
+      }
+      #motion {
+        margin-top: 0;
+      }
+      .tools > span {
+        display: none;
+      }
+      #stage {
+        height: max(440px, calc(100dvh - 390px));
+      }
+      .choice .sphere {
+        max-width: 104px;
+        max-height: 104px;
+      }
+    }
+
+    #more {
+      background: white;
+      border: 1px solid var(--line);
+      color: var(--mute);
+      font: inherit;
+      font-size: 12px;
+      width: 100%;
+      border-radius: 9px;
+      padding: 7px;
+      margin-top: 7px;
+    }
+    #menu #access[aria-pressed="true"] {
+      color: #b52a72;
+    }
+    #quick .quickhead {
+      gap: 5px;
+    }
+    @media (max-width: 850px) {
+      #more {
+        padding: 4px 8px;
+        height: 29px;
+      }
+      #stage {
+        height: max(440px, calc(100dvh - 430px));
+      }
+    }
+
+    #designs,
+    #talk,
+    #mic,
+    .studio :is(.variants, #compare, #menuCompare) {
+      display: none;
+    }
+    .studio #designs {
+      display: grid;
+      gap: 9px;
+    }
+    .studio #designs button {
+      width: 100%;
+    }
+    .mini {
+      width: 42px;
+      flex: none;
+      fill: #ebeaff;
+      stroke: #afa9e9;
+      stroke-width: 1.4;
+    }
+    .mini path {
+      stroke: #564cc8;
+      stroke-linecap: round;
+      fill: none;
+      stroke-width: 2;
+    }
+    .studio #mic {
+      display: flex;
+      margin-left: auto;
+    }
+    .studio .actions #send {
+      margin-left: 2px;
+    }
+    .studio #quick {
+      display: flex;
+      flex-direction: column;
+      padding: 18px;
+      width: min(420px, 100% - 24px);
+      border-radius: 26px;
+      background: linear-gradient(125deg, #eefefff5, #f6f5ffed 52%, #ede8fff5);
+      border: 1px solid #ffffffca;
+    }
+    .studio #quick .quickhead {
+      margin-bottom: 10px;
+    }
+    .studio #quick .quickhead strong {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .studio .quickhead strong:before {
+      content: "";
+      width: 21px;
+      height: 21px;
+      border-radius: 50%;
+      background: linear-gradient(150deg, #293eaf, #9ffaff 39%, #8f78ef 60%, #ffcfff);
+      box-shadow: inset -3px -2px 6px #38249777;
+    }
+    .studio #quick .shortcuts {
+      margin-top: 12px;
+      order: 5;
+      justify-content: space-between;
+    }
+    .studio #quick .shortcuts button {
+      display: flex;
+      flex: 1;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 4px;
+      min-height: 38px;
+      border-radius: 12px;
+    }
+    .studio #quick .shortcuts svg {
+      width: 16px;
+      color: #5652ba;
+    }
+    .studio #hello {
+      margin: 4px 0 15px;
+      font-size: 23px;
+      letter-spacing: -0.8px;
+    }
+    .studio #quick .actions button {
+      min-height: 38px;
+      min-width: 38px;
+      justify-content: center;
+    }
+    .studio #quick #send {
+      background: #5048c6;
+    }
+    .studio #quick #send:hover {
+      background: #38309c;
+    }
+    .studio #quick .actions #mic {
+      border-radius: 50%;
+      background: #ecebff;
+      color: #493eb1;
+    }
+    .studio #quick:is([data-mode="0"], [data-mode="2"]) {
+      color: #fff;
+      --ink: #fff;
+      --mute: #d8dbef;
+      background: linear-gradient(125deg, #172440f2, #1c1d3bf2 64%, #352954ef);
+      border-color: #d2ceff60;
+    }
+    .studio #quick:not([data-mode="1"]) #hello,
+    .studio #quick:not([data-mode="1"]) #paste,
+    .studio #quick[data-mode="2"] #mic {
+      display: none;
+    }
+    .studio #quick:not([data-mode="1"]) :is(.result button:not(.primary), .shortcuts button, #prompt) {
+      background: #ffffff10;
+      border-color: #ffffff24;
+      color: white;
+    }
+    .studio #quick:not([data-mode="1"]) button:hover {
+      background: #ffffff26;
+    }
+    .studio #quick:not([data-mode="1"]) .shortcuts svg {
+      color: #abaeff;
+    }
+    .studio #quick:not([data-mode="1"]) textarea {
+      min-height: 24px;
+      color: white;
+      padding: 0;
+    }
+    .studio #quick:not([data-mode="1"]) textarea::placeholder {
+      color: #d0d2e4;
+    }
+    .studio #quick[data-mode="0"] {
+      width: min(468px, 100% - 24px);
+      padding: 12px 15px;
+    }
+    .studio #quick[data-mode="0"][data-state="0"]:not(.listening) .quickhead {
+      display: none;
+    }
+    .studio #quick[data-mode="0"] #prompt {
+      display: grid;
+      grid-template-columns: auto 1fr auto auto;
+      align-items: center;
+      gap: 5px;
+      padding: 4px;
+      border-radius: 25px;
+    }
+    [data-mode="0"] #attachment {
+      grid-column: 1/-1;
+      margin: 6px;
+    }
+    [data-mode="0"] .actions {
+      display: contents;
+    }
+    [data-mode="0"] #attach {
+      grid-column: 1;
+      grid-row: 2;
+      font-size: 0;
+      gap: 0;
+    }
+    [data-mode="0"] :is(textarea, #mic, #send) {
+      grid-row: 2;
+    }
+    .studio #quick[data-mode="0"] .shortcuts {
+      margin: 5px 0 0;
+    }
+    .studio #quick[data-mode="0"] .shortcuts button {
+      background: none;
+      border: 0;
+      min-height: 32px;
+    }
+    .studio #quick[data-mode="0"] .shortcuts button:hover {
+      background: #ffffff14;
+    }
+    .studio #quick[data-mode="2"] {
+      width: min(350px, 100% - 24px);
+    }
+    .studio #quick[data-mode="2"] #prompt {
+      padding: 8px 10px;
+    }
+    .studio #quick[data-mode="2"] textarea {
+      margin: 4px 0 7px;
+    }
+    .studio #quick[data-state="0"]:is([data-mode="2"], .listening) #talk {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0 16px;
+      color: inherit;
+    }
+    #bars {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      height: 54px;
+      filter: drop-shadow(0 0 10px #9780ff88);
+    }
+    #bars i {
+      height: var(--h);
+      width: 3px;
+      border-radius: 3px;
+      background: linear-gradient(#62daf9, #9187ff, #efa8ff);
+      animation: vibrate 1.9s ease-in-out infinite alternate;
+      animation-delay: var(--d);
+    }
+    .listening #bars i {
+      animation-duration: 0.32s;
+    }
+    #voiceLabel {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 570;
+    }
+    #talk small {
+      opacity: 0.8;
+    }
+    @keyframes vibrate {
+      from {
+        transform: scaleY(0.38);
+      }
+      to {
+        transform: scaleY(1);
+      }
+    }
+    .studio #quick.open[data-mode="0"] {
+      animation-name: slide;
+    }
+    .studio #quick.open[data-mode="2"] {
+      animation-name: bloom;
+    }
+    @keyframes slide {
+      from {
+        opacity: 0;
+        transform: translateX(18px) scaleX(0.85);
+      }
+    }
+    @keyframes bloom {
+      from {
+        opacity: 0;
+        transform: translateY(22px) scale(0.86);
+      }
+    }
+    @media (max-width: 850px) {
+      .studio #designs {
+        grid-template-columns: repeat(3, 1fr);
+      }
+      .mini {
+        width: 30px;
+      }
+      .studio #quick .shortcuts svg {
+        display: none;
+      }
+      .studio #quick {
+        padding: 12px;
+      }
+      .studio #quick :is(.shortcuts, .actions) button {
+        min-height: 44px;
+      }
+      .studio #quick #send {
+        width: 44px;
+      }
+      .series button {
+        padding-inline: 4px;
+      }
+    }
+    @container (max-width:395px) {
+      .studio #quick #paste {
+        font-size: 0;
+        gap: 0;
+      }
+      .studio #quick .shortcuts svg {
+        display: none;
+      }
+    }
+    .studio #quick[data-mode="2"] #send {
+      margin-left: auto;
+    }
+    .studio #quick .result {
+      flex-shrink: 0;
+    }
+    .studio #quick > * {
+      flex-shrink: 0;
+    }
+    .paused #quick.open {
+      animation: none !important;
+    }
+    body:not(.studio) .shortcuts svg {
+      display: none;
+    }
+    @media (max-width: 850px) {
+      .studio #quick[data-state="0"]:is([data-mode="2"], .listening) #talk {
+        padding: 0 0 8px;
+        gap: 4px;
+      }
+      #bars {
+        height: 36px;
+        transform: scale(0.74);
+      }
+      .studio #quick[data-mode="2"] #prompt {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        align-items: center;
+        padding: 4px;
+      }
+      [data-mode="2"] .actions {
+        display: contents;
+      }
+      [data-mode="2"] #attach {
+        grid-column: 1;
+        grid-row: 2;
+        font-size: 0;
+        gap: 0;
+      }
+      [data-mode="2"] #attachment {
+        grid-column: 1/-1;
+      }
+      [data-mode="2"] :is(textarea, #send) {
+        grid-row: 2;
+      }
+      .studio #quick .shortcuts button {
+        font-size: 11px;
+        padding: 4px;
+      }
+      .studio #quick .actions #attach {
+        font-size: 0;
+        gap: 0;
+      }
+      .studio #quick .actions #mic {
+        width: 44px;
+      }
+      .studio #quick .quickhead {
+        margin-bottom: 5px;
+      }
+      .studio #quick #hello {
+        display: none;
+      }
+    }
+    @media (max-width: 850px) {
+      .studio #stage {
+        min-height: 464px;
+      }
+    }
+    #view {
+      display: flex;
+      gap: 4px;
+      background: #eeeff8;
+      border-radius: 13px;
+      padding: 4px;
+      margin-bottom: 14px;
+    }
+    #view button {
+      flex: 1;
+      min-height: 38px;
+      color: #575b77;
+      font-weight: 550;
+    }
+    #view button[aria-pressed="true"] {
+      background: white;
+      box-shadow: 0 1px 5px #1914451a;
+      color: #4d41bf;
+    }
+    #trials,
+    #spark,
+    .blend .series,
+    .blend.studio #designs,
+    .blend #hello,
+    .blend #paste {
+      display: none;
+    }
+    .blend #trials {
+      display: grid;
+      gap: 6px;
+    }
+    #trials button {
+      display: flex;
+      gap: 12px;
+      text-align: left;
+      padding: 8px 10px;
+      align-items: center;
+      border: 1px solid #e6e5f0;
+      border-radius: 14px;
+      min-height: 61px;
+      font-weight: 560;
+    }
+    #trials button:hover {
+      border-color: #a69dee;
+      background: #f6f5ff;
+    }
+    #trials button > span:first-child {
+      display: grid;
+      place-items: center;
+      background: #eeecff;
+      color: #524ac4;
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+    }
+    #trials small {
+      display: block;
+      margin-top: 3px;
+      font-size: 12px;
+      color: #686a82;
+      font-weight: 440;
+    }
+    #trials h2 {
+      margin-bottom: 2px;
+    }
+    .blend #quick[data-mode="3"] {
+      width: min(496px, 100% - 24px);
+      padding: 8px;
+      gap: 0;
+      border-radius: 33px;
+      background:
+        linear-gradient(112deg, #171e38ed, #201d38f2) padding-box,
+        linear-gradient(125deg, #b1faff, #717cd6 32%, #9584ee 66%, #ffc4ff) border-box;
+      border: 1.5px solid transparent;
+      box-shadow:
+        0 18px 54px #15102955,
+        0 3px 10px #16133430,
+        0 0 22px #99bfff4f;
+      color: #f7f8ff;
+      --ink: #f7f8ff;
+      --mute: #d2d4ef;
+      --blue: #6256d7;
+      transition: border-radius 0.24s;
+    }
+    .blend #quick.wide {
+      border-radius: 25px;
+    }
+    .blend #quick:not(.wide) .quickhead,
+    .blend #quick:not(.toolsOpen) .shortcuts,
+    .blend #quick.listening .shortcuts {
+      display: none;
+    }
+    .blend #quick .quickhead {
+      margin: 5px 6px 7px 12px;
+    }
+    .blend #quick .quickhead strong {
+      font-size: 14px;
+    }
+    .blend #quick .quickhead .status {
+      font-size: 12px;
+    }
+    .blend #quick #prompt {
+      order: 8;
+      display: grid;
+      grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 1px;
+      border: 0;
+      padding: 0;
+      border-radius: 25px;
+      background: none;
+      box-shadow: none;
+    }
+    .blend #quick.wide #prompt {
+      background: #ffffff0e;
+      border-radius: 18px;
+    }
+    .blend #quick:focus-within {
+      box-shadow:
+        0 12px 48px #14123650,
+        0 0 24px #70dfff65;
+    }
+    .blend #quick .actions {
+      display: contents;
+    }
+    .blend #quick #prompt button {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      color: #e8ecff;
+      background: none;
+      margin: 0;
+      gap: 0;
+    }
+    .blend #quick #prompt button:hover,
+    .blend #quick #prompt #spark[aria-expanded="true"] {
+      background: #ffffff1c;
+    }
+    .blend #quick #prompt #send {
+      background: linear-gradient(145deg, #abf3ff, #b5b2ff 65%, #edc3ff);
+      color: #161631;
+    }
+    .blend #quick #prompt #send:hover {
+      filter: brightness(1.12);
+    }
+    .blend #quick #attach {
+      font-size: 0;
+      order: -1;
+    }
+    .blend #quick #prompt #spark {
+      display: flex;
+    }
+    body:not(.blend) #quick #spark {
+      display: none;
+    }
+    .blend #quick #attachment[hidden] {
+      display: none;
+    }
+    .blend #quick #prompt #spark:disabled {
+      display: none;
+    }
+    .blend #quick:has(#spark:disabled) #prompt {
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
+    }
+    .blend #quick #prompt #spark {
+      color: #b5e6ff;
+    }
+    .blend #quick #prompt .i {
+      width: 20px;
+      height: 20px;
+    }
+    .blend #quick textarea {
+      font-size: 15px;
+      min-height: 24px;
+      padding: 0 6px;
+      line-height: 23px;
+      scrollbar-width: thin;
+    }
+    .blend #quick textarea::placeholder {
+      color: #e0dff2;
+    }
+    .blend #quick #attachment {
+      order: 2;
+      background: #ffffff0e;
+      padding: 4px 8px;
+      margin: 0 6px 8px;
+      border-radius: 14px;
+      font-size: 14px;
+    }
+    .blend #quick #attachment button {
+      width: 40px;
+      height: 40px;
+    }
+    .blend #quick .shortcuts {
+      order: 3;
+      gap: 5px;
+      margin: 0 6px 10px;
+    }
+    .blend #quick .shortcuts button {
+      min-height: 40px;
+      font-size: 12px;
+    }
+    .blend #quick .shortcuts button:hover {
+      background: #504c80;
+    }
+    .blend #quick .result {
+      padding: 3px 14px 16px;
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .blend #quick .result button {
+      min-height: 40px;
+      padding-inline: 14px;
+    }
+    .blend #quick.listening #talk {
+      order: 4;
+      display: flex;
+      padding: 0 0 12px;
+      gap: 6px;
+    }
+    .blend #quick #talk small {
+      font-size: 12px;
+    }
+    .blend #quick.listening #prompt #mic {
+      background: #f3c8ef;
+      color: #251a47;
+    }
+    .blend #quick .shortcuts button svg {
+      color: #b4e5ff;
+    }
+    .blend #quick #prompt #mic[aria-pressed="true"] svg {
+      display: none;
+    }
+    .blend #mic[aria-pressed="true"]:after {
+      content: "";
+      width: 12px;
+      height: 12px;
+      background: currentColor;
+      border-radius: 3px;
+    }
+    .blend #quick.open {
+      animation: reveal 0.24s ease-out;
+    }
+    .blend #notice {
+      bottom: auto;
+      top: 12px;
+      pointer-events: none;
+    }
+    @media (max-width: 850px) {
+      .blend #trials {
+        grid-template-columns: repeat(3, 1fr);
+      }
+      #trials h2,
+      #trials small {
+        display: none;
+      }
+      #trials button {
+        font-size: 11px;
+        gap: 3px;
+        flex-direction: column;
+        justify-content: center;
+        padding: 4px;
+        text-align: center;
+      }
+      #trials button > span:first-child {
+        width: 28px;
+        height: 28px;
+      }
+      #view {
+        margin-bottom: 7px;
+      }
+    }
+    @container (max-width:440px) {
+      .blend #quick[data-mode="3"] {
+        padding: 5px;
+      }
+      .blend #quick #prompt {
+        grid-template-columns: auto minmax(0, 1fr) auto auto;
+      }
+      .blend #quick textarea {
+        font-size: 14px;
+        padding: 0 2px;
+      }
+      .blend #quick #prompt #spark {
+        display: none;
+      }
+      .blend #quick .shortcuts button {
+        font-size: 11px;
+        min-height: 44px;
+      }
+    }
+
+    .blend #quick #prompt #mic {
+      background: #ffffff12;
+      color: #daebff;
+      margin-right: 5px;
+    }
+    .blend #quick.listening #prompt #mic {
+      background: #ffccf4;
+      color: #211732;
+    }
+    .blend #quick #prompt #mic:hover {
+      background: #695aa1;
+      color: white;
+    }
+    .blend #quick #attachment span:first-child {
+      color: #9aeaff;
+    }
+    .blend #quick #attachment button {
+      color: #ebeaff;
+    }
+    .blend #quick #attachment button:hover {
+      background: #ffffff18;
+    }
+    .blend #quick #prompt #send {
+      margin-left: 1px;
+    }
+    .blend #quick .quickhead .status:before {
+      background: #69e2bc;
+    }
+    .blend #quick[data-state="2"] .status:before {
+      background: #ffc982;
+    }
+    .blend #quick[data-state="1"] .status:before,
+    .blend #quick.listening .status:before {
+      background: #a9b7ff;
+    }
+    .blend #quick .result p {
+      white-space: pre-line;
+    }
+    .blend #quick .result button:hover {
+      background: #51488a;
+    }
+    .blend #quick #talk {
+      color: white;
+    }
+    .blend #quick #talk:hover {
+      background: none;
+    }
+    .blend #quick #prompt #spark[aria-expanded="true"] {
+      color: #c6fbff;
+    }
+    .blend #quick #prompt button:focus-visible,
+    .blend #quick button:focus-visible {
+      outline: 2px solid #abf9ff;
+    }
+    .blend #quick #prompt:focus-within {
+      box-shadow: 0 0 0 1px #c4bfff63;
+    }
+    @container (max-width:440px) {
+      .blend #quick #prompt #mic {
+        margin-right: 1px;
+      }
+    }
+
+    #menu {
+      width: min(264px, 100% - 20px);
+      background:
+        linear-gradient(125deg, #192039f7, #27213df7) padding-box,
+        linear-gradient(125deg, #aeeaff, #988ce9, #ffcbff) border-box;
+      border: 1px solid transparent;
+      color: white;
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+    #menu b {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: white;
+      font-size: 14px;
+      padding: 7px 12px 10px;
+    }
+    #currentMode {
+      color: #a9e9e1;
+      font-weight: 500;
+      font-size: 12px;
+    }
+    #menu button {
+      color: #f5f5ff;
+      min-height: 40px;
+      padding: 8px 12px;
+      border-radius: 10px;
+    }
+    #menu button:hover,
+    #menu button:focus-visible {
+      background: #ffffff18;
+    }
+    #menu #quit,
+    #menu #access[aria-pressed="true"] {
+      color: #ffb7c6;
+    }
+    #menu hr {
+      border: none;
+      border-top: 1px solid #ffffff22;
+      margin: 4px 10px;
+    }
+    #restore {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      color: white;
+      background: #24213e;
+      padding: 14px 22px;
+    }
+    .blend #quick {
+      scrollbar-width: thin;
+    }
+    .blend #quick .result {
+      min-height: 0;
+      flex-shrink: 1;
+      display: flex;
+      flex-direction: column;
+    }
+    .blend #quick .result p {
+      min-height: 0;
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+    .blend #quick .result .row {
+      flex-shrink: 0;
+    }
+    .blend #quick #attachment span:nth-child(2) {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .blend #stage:has(#quick:not([hidden]), #menu:not([hidden])) #hint {
+      visibility: hidden;
+    }
+    @media (pointer: coarse) {
+      #menu button {
+        min-height: 44px;
+      }
+    }
+  </style>
+  <body>
+    <header>
+      <div class="row brand">
+        <svg viewBox="0 0 36 36">
+          <path fill="#5449c9" d="M20 2A16 16 0 1 0 34 21 13 13 0 0 1 20 2" />
+          <path fill="#9383f5" d="M27 1Q28 10 36 10Q28 11 27 19Q26 11 18 10Q26 9 27 1" /></svg
+        >Luna
+      </div>
+      <h1>Сияние · Быстрая панель</h1>
+      <span class="proto row"><span data-icon="layers"></span>Прототип D5</span>
+    </header>
+    <main>
+      <aside>
+        <section>
+          <div id="view"><button>Сияние</button><button>Эскизы</button></div>
+          <div id="trials">
+            <h2>Попробуйте</h2>
+            <button>
+              <span data-icon="clip"></span><span>Добавить заметки<small>Действия с файлом</small></span>
+            </button>
+            <button>
+              <span data-icon="mic"></span><span>Продиктовать<small>Демо без микрофона</small></span>
+            </button>
+            <button>
+              <span data-icon="play"></span
+              ><span>Показать ответ<small>От вопроса до результата</small></span>
+            </button>
+          </div>
+          <div class="series">
+            <button>Панели</button><button>Сферы</button><button>Первые идеи</button>
+          </div>
+          <div id="designs">
+            <button class="variant">
+              <svg class="mini" viewBox="0 0 48 40">
+                <rect x="2" y="12" width="44" height="16" rx="8" />
+                <path d="M10 20h13M36 17v6m-3-3 3-3 3 3" /></svg
+              ><span><b>Строка</b><small>Вопрос в один клик</small></span>
+            </button>
+            <button class="variant">
+              <svg class="mini" viewBox="0 0 48 40">
+                <rect x="3" y="3" width="42" height="34" rx="7" />
+                <path d="M10 11h12M10 17h24M10 29h4m5 0h4m11 0h4" /></svg
+              ><span><b>Карточка</b><small>Текст, файлы и действия</small></span>
+            </button>
+            <button class="variant">
+              <svg class="mini" viewBox="0 0 48 40">
+                <rect x="6" y="1" width="36" height="38" rx="10" />
+                <path d="M14 19v2m5-6v10m5-15v20m5-17v14m5-9v4" /></svg
+              ><span><b>Голос</b><small>Диктовка на первом плане</small></span>
+            </button>
+          </div>
+          <div class="variants"></div>
+        </section>
+        <section>
+          <h2>Состояние</h2>
+          <div class="states"></div>
+          <select id="more" aria-label="Другие состояния оригинала">
+            <option value="">Другие состояния</option>
+            <option value="listening">Слушаю</option>
+            <option value="acting">Действую</option>
+            <option value="paused">На паузе</option>
+            <option value="error">Нет связи</option>
+          </select>
+        </section>
+        <section>
+          <h2 class="row"><label for="size">Размер значка</label><output for="size"></output></h2>
+          <input
+            aria-label="Размер значка"
+            id="size"
+            type="range"
+            min="44"
+            max="112"
+            value="80"
+            step="4"
+          />
+          <button id="motion" role="switch" aria-checked="true">Анимация<i></i></button>
+        </section>
+        <div class="bottom">
+          <button id="reset"><span data-icon="reset"></span>Сбросить настройки</button>
+        </div>
+      </aside>
+      <article>
+        <div class="tools">
+          <b>Рабочий стол</b><button id="compare">Сравнить рядом</button><span>Фон</span>
+          <div class="bgselect">
+            <button title="Сумерки" aria-label="Сумерки"><i></i></button
+            ><button title="День" aria-label="День"><i></i></button
+            ><button title="Ночь" aria-label="Ночь"><i></i></button>
+          </div>
+          <button
+            id="expand"
+            class="square"
+            data-icon="expand"
+            aria-label="Развернуть рабочий стол"
+            title="Развернуть рабочий стол"
+          ></button>
+        </div>
+        <div id="stage">
+          <canvas aria-hidden="true"></canvas>
+          <div id="hint">
+            <span data-icon="move"></span><span>Перетащите Луну или нажмите на неё</span>
+          </div>
+          <button id="file" title="Перетащите пример файла на Луну или нажмите, чтобы прикрепить">
+            <svg viewBox="0 0 48 56">
+              <path fill="#fefeff" d="M4 5Q4 1 8 1H30L44 15V51Q44 55 40 55H8Q4 55 4 51Z" />
+              <path fill="#ced7ed" d="M30 1V12Q30 15 33 15H44Z" />
+              <path
+                d="M12 20h22M12 26h24M12 32h19M12 38h21M12 44h12"
+                fill="none"
+                stroke-linecap="round"
+                stroke-width="2"
+                stroke="#939fc2"
+              />
+            </svg>
+            Заметки.txt
+          </button>
+          <div id="gallery"></div>
+          <div id="menu" hidden aria-label="Меню Луны">
+            <div id="mainList">
+              <b>Луна <span id="currentMode">Помогать</span></b>
+              <button id="history">Память и задачи</button>
+              <button id="menuInput">Написать текстом</button>
+              <button id="mode">Режим · помогать</button>
+              <button id="prefs">Настройки</button>
+              <hr />
+              <button id="menuPause">Пауза</button>
+              <button id="windowDemo">Открыть окно ↗</button>
+              <button id="quit">Выйти из Луны</button>
+            </div>
+            <div id="subList" hidden>
+              <button id="menuBack">← Назад</button>
+              <div id="historyView" hidden>
+                <b>Память и задачи</b><button id="lastTask">Итоги встречи</button>
+              </div>
+              <div id="prefsView" hidden>
+                <b>Настройки · Демо</b><button id="access">Полный доступ</button
+                ><button id="menuMotion">Анимация</button
+                ><button id="menuCompare">Сравнить значки</button>
+              </div>
+            </div>
+          </div>
+          <button id="restore" hidden>Вернуть Луну</button
+          ><button id="orb" aria-expanded="true" aria-controls="quick"></button>
+          <section id="quick" aria-label="Быстрая панель">
+            <div class="quickhead">
+              <strong>Luna</strong><span class="status" aria-live="polite"></span
+              ><button id="menuBtn" class="square" aria-label="Меню Луны">•••</button>
+              <button
+                id="minimize"
+                class="square"
+                data-icon="close"
+                title="Свернуть панель · Esc"
+                aria-label="Свернуть панель"
+              ></button>
+            </div>
+            <button id="talk">
+              <span id="bars" aria-hidden="true"
+                ><i style="--h: 5px; --d: -0s"></i><i style="--h: 5px; --d: -0.19s"></i
+                ><i style="--h: 6px; --d: -0.38s"></i><i style="--h: 6px; --d: -0.5700000000000001s"></i
+                ><i style="--h: 6px; --d: -0.76s"></i><i style="--h: 7px; --d: -0.95s"></i
+                ><i style="--h: 10px; --d: -1.1400000000000001s"></i
+                ><i style="--h: 15px; --d: -1.33s"></i><i style="--h: 20px; --d: -1.52s"></i
+                ><i style="--h: 22px; --d: -1.71s"></i><i style="--h: 20px; --d: -1.9s"></i
+                ><i style="--h: 15px; --d: -2.09s"></i
+                ><i style="--h: 13px; --d: -2.2800000000000002s"></i
+                ><i style="--h: 15px; --d: -2.47s"></i><i style="--h: 24px; --d: -2.66s"></i
+                ><i style="--h: 36px; --d: -2.85s"></i><i style="--h: 44px; --d: -3.04s"></i
+                ><i style="--h: 45px; --d: -3.23s"></i><i style="--h: 37px; --d: -3.42s"></i
+                ><i style="--h: 25px; --d: -3.61s"></i><i style="--h: 18px; --d: -3.8s"></i
+                ><i style="--h: 19px; --d: -3.99s"></i><i style="--h: 28px; --d: -4.18s"></i
+                ><i style="--h: 40px; --d: -4.37s"></i
+                ><i style="--h: 48px; --d: -4.5600000000000005s"></i
+                ><i style="--h: 46px; --d: -4.75s"></i><i style="--h: 36px; --d: -4.94s"></i
+                ><i style="--h: 24px; --d: -5.13s"></i><i style="--h: 15px; --d: -5.32s"></i
+                ><i style="--h: 14px; --d: -5.51s"></i><i style="--h: 18px; --d: -5.7s"></i
+                ><i style="--h: 23px; --d: -5.89s"></i><i style="--h: 25px; --d: -6.08s"></i
+                ><i style="--h: 23px; --d: -6.2700000000000005s"></i
+                ><i style="--h: 17px; --d: -6.46s"></i><i style="--h: 11px; --d: -6.65s"></i
+                ><i style="--h: 8px; --d: -6.84s"></i><i style="--h: 7px; --d: -7.03s"></i
+                ><i style="--h: 7px; --d: -7.22s"></i><i style="--h: 7px; --d: -7.41s"></i
+                ><i style="--h: 6px; --d: -7.6s"></i><i style="--h: 5px; --d: -7.79s"></i
+                ><i style="--h: 5px; --d: -7.98s"></i></span
+              ><span id="voiceLabel">Начать диктовку</span><small>Демо без микрофона</small>
+            </button>
+            <div id="hello">Чем помочь?</div>
+            <div class="shortcuts">
+              <button>Перевести</button><button>Сократить</button><button>Объяснить</button>
+            </div>
+            <div class="result" aria-live="polite"></div>
+            <div id="prompt">
+              <div id="attachment" hidden>
+                <span data-icon="clip"></span><span></span
+                ><button data-icon="close" aria-label="Убрать файл"></button>
+              </div>
+              <button
+                id="spark"
+                data-icon="spark"
+                title="Быстрые действия"
+                aria-label="Быстрые действия"
+              ></button
+              ><textarea
+                rows="2"
+                placeholder="Спросите Luna или дайте задачу…"
+                aria-label="Сообщение для Luna"
+              ></textarea>
+              <div class="actions">
+                <button id="attach" title="Прикрепить файл" aria-label="Прикрепить файл">
+                  <span data-icon="clip"></span>Файл</button
+                ><input id="picker" type="file" hidden />
+                <button id="paste" aria-label="Из буфера">
+                  <span data-icon="paste"></span>Из буфера
+                </button>
+                <button
+                  id="mic"
+                  data-icon="mic"
+                  aria-label="Диктовка (демо)"
+                  title="Диктовка (демо)"
+                ></button
+                ><button
+                  id="send"
+                  aria-label="Отправить демозапрос"
+                  data-icon="up"
+                  title="Отправить демозапрос · Enter"
+                ></button>
+              </div>
+            </div>
+          </section>
+          <button
+            id="exit"
+            data-icon="shrink"
+            aria-label="Выйти из полноэкранного просмотра"
+            class="square"
+            hidden
+          ></button>
+          <div id="notice" role="status" hidden></div>
+        </div>
+        <footer>
+          <button id="toggle"><kbd>⌥ Space</kbd> Быстрая панель</button
+          ><button id="pasteKey"><kbd>⌥ ⇧ Space</kbd> Из буфера</button
+          ><button id="demo"><span data-icon="play"></span>Показать в работе</button>
+        </footer>
+      </article>
+    </main>
+    <div id="ghost" hidden>Заметки.txt</div>
+    <script>
+      const $ = (s) => document.querySelector(s),
+        all = (s) => Array.from(document.querySelectorAll(s));
+      const stage = $("#stage"),
+        orb = $("#orb"),
+        panel = $("#quick"),
+        input = $("textarea"),
+        size = $("#size"),
+        example = $("#file"),
+        ghost = $("#ghost");
+      const paths = {
+        spark: "M10 3Q10 12 2 13Q10 14 10 22Q11 14 19 13Q11 12 10 3M19 2v6m-3-3h6",
+        layers: "M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+        expand: "M4 9V4h5M15 4h5v5M4 15v5h5M15 20h5v-5",
+        shrink: "M9 4v5H4M20 9h-5V4M9 20v-5H4M15 20v-5h5",
+        move: "M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3",
+        reset: "M3 4v6h6M3 10a9 9 0 1 1 2 9",
+        close: "M6 6l12 12M18 6 6 18",
+        up: "M12 20V4M5 11l7-7 7 7",
+        clip: "M20 11 11 20A6 6 0 0 1 3 12L13 2a4 4 0 0 1 6 6L9 18a2 2 0 0 1-3-3l9-9",
+        paste: "M8 5H5v16h14V5h-3M8 3h8v4H8ZM9 12h6M9 16h4",
+        play: "M6 4v16l13-8Z",
+        quiet: "M20 15a9 9 0 0 1-11-12 9 9 0 1 0 11 12Z",
+        busy: "M20 13a8 8 0 1 1-8-9M16 5l1 1M20 9l.1.1",
+        wait: "M5 17h14l-1.5-4V9a5.5 5.5 0 0 0-11 0v4ZM10 20q2 2 4 0M12 2v1",
+        done: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6",
+        check: "M5 12l5 5L19 7",
+        mic: "M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 10v1a7 7 0 0 0 14 0v-1 M12 18v4m-4 0h8",
+        lang: "M2 5h12M8 2v3m4 0q-1 9-10 13M5 9l6 6m1 6 5-13 5 13m-8-4h6",
+        short: "M3 6h18M3 12h13M3 18h8",
+        ask: "M8 8a4 4 0 1 1 6 3.5q-2 1-2 4M12 20v.2",
+        attention: "M12 5v9M12 18v1",
+      };
+      function icon(name) {
+        return (
+          '<svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[name] + '"/></svg>'
+        );
+      }
+      all("[data-icon]").forEach((e) => (e.innerHTML = icon(e.dataset.icon)));
+      let serial = 0;
+      function art(n) {
+        const id = "s" + ++serial + "_";
+        const designs = [
+          '<defs><radialGradient id="a" cx=".36" cy=".22" r=".8"><stop stop-color="#8f91ff"/><stop offset=".47" stop-color="#5346c5"/><stop offset="1" stop-color="#20154e"/></radialGradient><linearGradient id="b" x2=".6" y2="1"><stop stop-color="white"/><stop offset=".55" stop-color="#f2f5ff"/><stop offset="1" stop-color="#9bafff"/></linearGradient><linearGradient id="c" x2="1" y2="1"><stop stop-color="#f1fcff"/><stop offset=".55" stop-color="#baabff"/><stop offset="1" stop-color="#868bff"/></linearGradient></defs>' +
+            '<circle cx="50" cy="50" r="44" fill="url(#a)" stroke="url(#c)" stroke-width="2"/><circle cx="50" cy="50" r="41" stroke="#cddaff" stroke-opacity=".32" fill="none"/>' +
+            '<path class="crescent" d="M53 21A30 30 0 1 0 80 58 26 26 0 0 1 53 21Z" fill="url(#b)"/><path d="M69 22Q70 34 81 35Q70 36 69 48Q68 36 57 35Q68 34 69 22" fill="#fff" class="star"/><circle cx="54" cy="46" r="1.8" fill="#d7eaff"/><circle cx="34" cy="19" r="1.6" fill="#efdeff"/>' +
+            '<g class="ring"><g transform="rotate(-29 50 50)"><path d="M10 36C-31 59 50 87 98 60Q117 46 90 36" fill="none" stroke="url(#c)" stroke-width="2.3"/><circle cx="24" cy="64" r="4.5" fill="#ffedb6"/><circle cx="24" cy="64" r="8" fill="#ffedb6" opacity=".23"/></g></g>',
+          '<defs><radialGradient id="a" cx=".38" cy=".18" r=".85"><stop stop-color="white"/><stop offset=".5" stop-color="#eeedff"/><stop offset=".82" stop-color="#c9c8fb"/><stop offset="1" stop-color="#8580d9"/></radialGradient><linearGradient id="b" x2=".3" y2="1"><stop stop-color="#505081"/><stop offset=".48" stop-color="#151539"/><stop offset="1" stop-color="#383477"/></linearGradient></defs>' +
+            '<path stroke="#bcb7ff" stroke-width="4" d="M50 25V8"/><circle class="star" cx="50" cy="7" r="6" fill="#ffd480" stroke="#fff9db" stroke-width="2"/><rect x="2" y="40" width="96" height="35" rx="14" fill="#7c68dc" stroke="#cdcaff" stroke-width="3"/><rect x="9" y="16" width="82" height="77" rx="36" fill="url(#a)" stroke="white" stroke-width="1.4"/><rect x="15" y="31" width="70" height="48" rx="23" fill="url(#b)"/><path d="M24 45Q30 34 51 36" stroke="#a7baff" stroke-width="2.2" opacity=".55" stroke-linecap="round" fill="none"/>' +
+            '<g class="face"><g class="eyes" fill="#9cf8ff"><rect x="32" y="45" width="8" height="16" rx="4"/><rect x="60" y="45" width="8" height="16" rx="4"/></g><g fill="#ff97b9"><ellipse cx="27" cy="62" rx="5" ry="2.4"/><ellipse cx="73" cy="62" rx="5" ry="2.4"/></g><path class="mouth" d="M45 62q5 7 10 0" fill="none" stroke="#fff" stroke-linecap="round" stroke-width="2.8"/></g>',
+          '<defs><radialGradient id="a" cx=".38" cy=".27" r=".8"><stop stop-color="#7befff"/><stop offset=".46" stop-color="#5665fb"/><stop offset=".8" stop-color="#8a32d9"/><stop offset="1" stop-color="#ff9ed5"/></radialGradient><linearGradient id="b" x2="1" y2="1"><stop stop-color="#48f6ff"/><stop offset=".5" stop-color="#756aff"/><stop offset="1" stop-color="#ff86dc"/></linearGradient><clipPath id="c"><circle cx="50" cy="50" r="45"/></clipPath></defs>' +
+            '<circle cx="50" cy="50" r="46" fill="url(#a)" stroke="#e8eaff" stroke-width="2"/><g clip-path="url(#c)"><g class="flow"><path d="M-3 65Q14 7 55 38T106 8V102H-3Z" fill="url(#b)"/><path d="M0 46Q35 89 62 44T103 57V100H0Z" fill="#571cc4" opacity=".52"/><path d="M-4 47C43 144 52 17 107 44" fill="none" stroke="#ffbcf3" stroke-width="4" opacity=".62"/><path d="M1 67Q38-5 99 56" stroke="#bbfaff" fill="none" stroke-width="3" opacity=".68"/></g></g>' +
+            [17, 29, 42, 26, 14]
+              .map(
+                (h, i) =>
+                  '<rect class="wave" x="' +
+                  (29 + 9 * i) +
+                  '" y="' +
+                  (50 - h / 2) +
+                  '" width="5.6" height="' +
+                  h +
+                  '" rx="3" fill="white" style="animation-delay:-' +
+                  i * 0.26 +
+                  's"/>',
+              )
+              .join(""),
+        ];
+        return (
+          '<span class="art"><svg aria-hidden="true" viewBox="0 0 100 100">' +
+          designs[n].replaceAll('id="', 'id="' + id).replaceAll("url(#", "url(#" + id) +
+          "</svg></span>"
+        );
+      }
+      const names = ["Орбита", "Спутник", "Пульс", "Оригинал", "Жемчуг", "Затмение", "Сияние"],
+        descs = [
+          "Быстрый запрос",
+          "Помощник с подсказками",
+          "Командная строка",
+          "Из Luna Desktop",
+          "Перламутровое стекло",
+          "Свет по краю",
+          "Северное сияние",
+        ],
+        states = ["В покое", "Работает", "Ждёт вас", "Готово"];
+      let group = 0,
+        compare = false,
+        fullAccess = false,
+        extra = "";
+      const menu = $("#menu");
+      function visual(n) {
+        if (n < 3) return art(n);
+        return (
+          '<span class="sphere" data-style="' +
+          (n - 3) +
+          '" aria-hidden="true"><span class="halo"></span><span class="track r1"></span><span class="track r2"></span><span class="dot"></span><span class="core"></span><span class="light">' +
+          icon("check") +
+          "</span></span>"
+        );
+      }
+      function syncSpheres() {
+        if (pausedDemo && state === 0) extra = "paused";
+        $("#more").value = extra;
+        $("#menuPause").textContent = extra === "paused" ? "Возобновить" : "Пауза";
+        pressed(".states button", extra ? -1 : state);
+        for (const item of all("#orb .sphere,.choice .sphere")) {
+          item.dataset.state = extra || ["idle", "thinking", "approval", "done"][state];
+          item.dataset.full = String(fullAccess);
+        }
+        const caption =
+          { acting: "Действую", listening: "Слушаю", paused: "На паузе", error: "Нет связи" }[extra] ||
+          states[state];
+        $(".status").textContent = caption;
+        orb.setAttribute(
+          "aria-label",
+          names[variant] + " · " + caption + ". Нажмите для ввода, правой кнопкой для меню",
+        );
+        $("#access").setAttribute("aria-pressed", String(fullAccess));
+        $("#access").textContent = fullAccess ? "Полный доступ · вкл." : "Полный доступ · выкл.";
+      }
+      function collection(n) {
+        group = n;
+        const ids = n ? [0, 1, 2] : [3, 4, 5, 6];
+        document.body.style.setProperty("--count", ids.length);
+        pressed(".series button", n + 1);
+        $(".variants").innerHTML = ids
+          .map(
+            (i) =>
+              '<button class="variant" data-index="' +
+              i +
+              '">' +
+              visual(i) +
+              "<span><b>" +
+              names[i] +
+              "</b><small>" +
+              descs[i] +
+              "</small></span></button>",
+          )
+          .join("");
+        $("#gallery").innerHTML = ids
+          .map(
+            (i) =>
+              '<button class="choice" data-index="' +
+              i +
+              '">' +
+              visual(i) +
+              "<b>" +
+              names[i] +
+              "</b></button>",
+          )
+          .join("");
+        all(".variants .variant,.choice").forEach(
+          (b) =>
+            (b.onclick = () => {
+              comparison(false);
+              change(+b.dataset.index);
+            }),
+        );
+        $("#more").hidden = n !== 0;
+        if (n) {
+          extra = "";
+          fullAccess = false;
+        }
+        change(ids[0]);
+      }
+      function comparison(on) {
+        compare = on;
+        stage.classList.toggle("comparing", on);
+        $("#compare").setAttribute("aria-pressed", String(on));
+        $("#compare").textContent = on ? "Один значок" : "Сравнить рядом";
+        $("#hint span:last-child").textContent = on
+          ? "Нажмите на сферу, чтобы открыть быструю панель"
+          : "Клик — ввод · Правый клик — меню";
+        menu.hidden = true;
+        if (on) show(false);
+        else layout();
+      }
+      let observing = false,
+        pausedDemo = false;
+      function syncMenu() {
+        $("#menuPause").textContent = pausedDemo ? "Возобновить" : "Пауза";
+        $("#currentMode").textContent = observing ? "Наблюдать" : "Помогать";
+        $("#mode").textContent = "Режим · " + $("#currentMode").textContent.toLowerCase();
+        $("#menuMotion").textContent =
+          "Анимация · " + (document.body.classList.contains("paused") ? "выкл." : "вкл.");
+      }
+      function menuPage(view) {
+        $("#mainList").hidden = !!view;
+        $("#subList").hidden = !view;
+        $("#historyView").hidden = view !== "history";
+        $("#prefsView").hidden = view !== "prefs";
+        syncMenu();
+        layout();
+      }
+      function openMenu() {
+        show(false);
+        menu.hidden = false;
+        menuPage("");
+        $("#history").focus({ preventScroll: true });
+      }
+      function closeMenu() {
+        menu.hidden = true;
+        layout();
+      }
+      function dismiss() {
+        if (menu.hidden && panel.hidden) return;
+        menu.hidden = true;
+        tray = false;
+        show(false);
+      }
+      function revive() {
+        orb.hidden = false;
+        $("#restore").hidden = true;
+        layout();
+      }
+      function writeText() {
+        revive();
+        if (state === 2 || state === 1) {
+          show(true);
+          return;
+        }
+        if (state === 3) stateTo(0);
+        show(true, true);
+      }
+      $("#history").onclick = () => menuPage("history");
+      $("#prefs").onclick = () => menuPage("prefs");
+      $("#menuBack").onclick = () => menuPage("");
+      $("#mode").onclick = () => {
+        observing = !observing;
+        syncMenu();
+      };
+      $("#menuMotion").onclick = () => {
+        $("#motion").click();
+        syncMenu();
+      };
+      $("#lastTask").onclick = () => {
+        stateTo(3);
+        show(true);
+      };
+      $("#windowDemo").onclick = () => {
+        dismiss();
+        notice("В приложении откроется полное окно Luna");
+      };
+      $("#quit").onclick = () => {
+        dismiss();
+        orb.hidden = true;
+        $("#restore").hidden = false;
+      };
+      $("#restore").onclick = revive;
+      let choosingFile = false,
+        voiceTimer,
+        panelIndex = 1;
+      const studio = () => document.body.classList.contains("studio");
+      function stopVoice() {
+        clearTimeout(voiceTimer);
+        panel.classList.remove("listening");
+        $("#mic").setAttribute("aria-pressed", "false");
+        $("#voiceLabel").textContent = "Начать диктовку";
+      }
+      function dictate() {
+        if (panel.classList.contains("listening")) {
+          stateTo(0);
+          layout();
+          return;
+        }
+        stateTo(0);
+        extra = "listening";
+        syncSpheres();
+        $("#voiceLabel").textContent = "Слушаю…";
+        panel.classList.add("listening");
+        $("#mic").setAttribute("aria-pressed", "true");
+        notice("Пример диктовки · Микрофон выключен");
+        layout();
+        voiceTimer = setTimeout(() => {
+          input.value = (input.value.trim() + " Составь список задач по итогам встречи.").trim();
+          stateTo(0);
+          input.focus({ preventScroll: true });
+          layout();
+        }, 2800);
+      }
+      function pickPanel(i) {
+        if (panel.classList.contains("listening")) stateTo(0);
+        panelIndex = i;
+        panel.dataset.mode = i;
+        pressed("#designs button", i);
+        input.rows = i === 1 ? 2 : 1;
+        input.placeholder = [
+          "Спросите Луну…",
+          "Напишите задачу или добавьте файл…",
+          "Или напишите сообщение…",
+        ][i];
+        $("#hello").textContent = "Чем помочь?";
+        $("#hint span:last-child").textContent = "Нажмите на сферу или перетащите её";
+        show(false);
+        void panel.offsetWidth;
+        show(true);
+      }
+      function chooseSeries(i) {
+        document.body.classList.toggle("studio", i === 0);
+        cancel();
+        state = 0;
+        extra = "";
+        if (i) {
+          delete panel.dataset.mode;
+          collection(i - 1);
+          comparison(true);
+        } else {
+          collection(0);
+          comparison(false);
+          change(6);
+          pressed(".series button", 0);
+          pickPanel(panelIndex);
+        }
+      }
+      $("#mic").onclick = $("#talk").onclick = dictate;
+      all("#designs button").forEach((b, i) => (b.onclick = () => pickPanel(i)));
+      const blend = () => document.body.classList.contains("blend");
+      let query = "",
+        tray = false,
+        previousHeight = 0,
+        morph;
+      const commandSets = [
+        ["Перевести", "Сократить", "Объяснить"],
+        ["Итоги", "Задачи", "Перевести"],
+      ];
+      const draftSets = [
+        ["Переведи на английский", "Сократи до трёх предложений", "Объясни простыми словами"],
+        ["Подведи итоги встречи", "Выдели задачи и сроки", "Переведи заметки на английский"],
+      ];
+      function shape() {
+        if (!blend() || panel.dataset.mode !== "3") return;
+        const open = state === 0 && (tray || !!file || (stage.clientWidth <= 440 && !!input.value));
+        panel.classList.toggle("toolsOpen", open);
+        panel.classList.toggle(
+          "wide",
+          !!state ||
+            open ||
+            panel.classList.contains("listening") ||
+            input.value.includes("\n") ||
+            input.value.length > 38,
+        );
+        $("#spark").setAttribute("aria-expanded", String(open));
+        $("#spark").disabled = !!file || state !== 0;
+        $("#prompt").hidden = state === 1 || state === 2;
+        $("#mic").setAttribute(
+          "aria-label",
+          panel.classList.contains("listening") ? "Остановить диктовку" : "Диктовка (демо)",
+        );
+        $("#attachment").hidden = !file || state !== 0;
+        input.placeholder =
+          state === 3 ? "Уточнить…" : stage.clientWidth < 440 ? "Спросите…" : "Спросите Луну…";
+        input.style.height = "24px";
+        input.style.height = Math.min(input.scrollHeight || 24, 92) + "px";
+        all(".shortcuts button").forEach((b, i) => {
+          const label = commandSets[+!!file][i];
+          if (b.textContent !== label)
+            b.innerHTML =
+              icon((file ? ["short", "check", "lang"] : ["lang", "short", "ask"])[i]) + label;
+        });
+      }
+      function morphPanel() {
+        if (!blend() || panel.hidden) return;
+        const next = panel.offsetHeight;
+        if (previousHeight && next !== previousHeight && !document.body.classList.contains("paused")) {
+          const delta = next - previousHeight;
+          morph?.cancel();
+          morph = panel.animate(
+            [
+              {
+                clipPath: "inset(" + Math.max(0, delta) + "px 0 0 round 27px)",
+                transform: "translateY(" + Math.min(0, delta * 0.12) + "px)",
+              },
+              { clipPath: "inset(0 round 25px)", transform: "none" },
+            ],
+            { duration: 260, easing: "cubic-bezier(.2,.75,.22,1)" },
+          );
+        }
+        previousHeight = next;
+      }
+      function switchView(on) {
+        revive();
+        document.body.classList.toggle("blend", on);
+        pressed("#view button", on ? 0 : 1);
+        if (!on) {
+          $("#prompt").prepend($("#attachment"));
+          $("#attachment").hidden = !file;
+          input.style.height = "";
+          panel.classList.remove("wide", "toolsOpen");
+          all(".shortcuts button").forEach(
+            (b, i) => (b.innerHTML = icon(["lang", "short", "ask"][i]) + commandSets[0][i]),
+          );
+          panelIndex = 1;
+          chooseSeries(0);
+          return;
+        }
+        previousHeight = 0;
+        tray = false;
+        chooseSeries(0);
+        panel.dataset.mode = "3";
+        $("#quick").insertBefore($("#attachment"), $(".shortcuts"));
+        input.rows = 1;
+        $("#hint span:last-child").textContent = "Левый клик — ввод · Правый — меню";
+        show(false);
+      }
+      all("#view button").forEach((b, i) => (b.onclick = () => switchView(i === 0)));
+      $("#spark").onclick = () => {
+        tray = !tray;
+        layout();
+        input.focus({ preventScroll: true });
+      };
+      input.oninput = () => {
+        if (blend()) layout();
+      };
+      const trials = all("#trials button");
+      trials[0].onclick = () => attach("Заметки.txt");
+      trials[1].onclick = () => {
+        show(true);
+        dictate();
+      };
+      trials[2].onclick = () => {
+        show(true);
+        demo(false);
+      };
+
+      function setup() {
+        all(".shortcuts button").forEach((b, i) =>
+          b.insertAdjacentHTML("afterbegin", icon(["lang", "short", "ask"][i])),
+        );
+        all(".series button").forEach((b, i) => (b.onclick = () => chooseSeries(i)));
+        $("#compare").onclick = () => comparison(!compare);
+        $("#menuBtn").onclick = openMenu;
+        orb.oncontextmenu = (e) => {
+          e.preventDefault();
+          drag = null;
+          openMenu();
+        };
+        $("#menuInput").onclick = writeText;
+        $("#menuPause").onclick = () => {
+          pausedDemo = !pausedDemo;
+          stateTo(0);
+          extra = pausedDemo ? "paused" : "";
+          syncSpheres();
+          dismiss();
+        };
+        $("#menuCompare").onclick = () => comparison(true);
+        $("#access").onclick = () => {
+          fullAccess = !fullAccess;
+          syncSpheres();
+          closeMenu();
+          notice("Только демонстрация индикации доступа");
+        };
+        document.addEventListener("pointerdown", (e) => {
+          if (panel.contains(e.target) || menu.contains(e.target) || orb.contains(e.target)) return;
+          if (stage.contains(e.target) || !e.target.closest("aside,.tools,footer")) dismiss();
+          else if (!menu.hidden) closeMenu();
+        });
+        window.addEventListener("blur", () => {
+          if (!choosingFile) dismiss();
+        });
+        $("#more").onchange = (e) => {
+          const next = e.target.value;
+          pausedDemo = next === "paused";
+          stateTo(0);
+          extra = next;
+          syncSpheres();
+          pressed(".states button", next ? -1 : 0);
+          $("#more").value = next;
+          if (next) show(false);
+        };
+      }
+      $(".states").innerHTML = states
+        .map((n, i) => "<button>" + icon(["quiet", "busy", "wait", "done"][i]) + n + "</button>")
+        .join("");
+
+      // Нарисованный рабочий стол. Один статичный кадр на каждый размер окна и фон.
+      function landscape() {
+        const c = $("canvas"),
+          g = c.getContext("2d"),
+          w = stage.clientWidth,
+          h = stage.clientHeight,
+          k = Math.min(2, devicePixelRatio);
+        c.width = w * k;
+        c.height = h * k;
+        g.scale(k, k);
+        let seed = 7301;
+        const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+        function grad(y, end, colors) {
+          const m = g.createLinearGradient(0, y, 0, end);
+          colors.forEach((v, i) => m.addColorStop(i / (colors.length - 1), v));
+          return m;
+        }
+        const [sky, land, water] = [
+          [
+            ["#393b89", "#716ac0", "#bf89c8", "#ffaba7", "#ffda9f"],
+            ["#bb80ae", "#976aa4", "#765a9c", "#514880", "#323466", "#191e49", "#101536"],
+            ["#ffc09d", "#b17fbb", "#5b5096", "#242657"],
+          ],
+          [
+            ["#5694d5", "#87c6ed", "#c8e8ff", "#f8f5df", "#fff1cb"],
+            ["#a9c6d7", "#80aac6", "#6c98b7", "#4f83a3", "#346c8d", "#214b6a", "#14344e"],
+            ["#d5edff", "#92c6df", "#508eb4", "#234b75"],
+          ],
+          [
+            ["#080c28", "#172350", "#294187", "#655ba9", "#cb87b9"],
+            ["#655b9b", "#575395", "#393f81", "#2e306b", "#1b2553", "#111638", "#080d24"],
+            ["#8975c1", "#3a438a", "#1d255b", "#0b1234"],
+          ],
+        ][bg];
+        const horizon = h * 0.62,
+          sx = w * 0.256,
+          sy = h * 0.373,
+          r = Math.min(w, h) * 0.064;
+        g.fillStyle = grad(0, horizon, sky);
+        g.fillRect(0, 0, w, h);
+        function glow(x, y, rgb, radius) {
+          const m = g.createRadialGradient(x, y, 0, x, y, radius);
+          m.addColorStop(0, rgb);
+          m.addColorStop(1, rgb.slice(0, 7) + "00");
+          g.fillStyle = m;
+          g.fillRect(0, 0, w, h);
+        }
+        function dot(x, y, r, col) {
+          g.fillStyle = col;
+          g.beginPath();
+          g.arc(x, y, r, 0, 7);
+          g.fill();
+        }
+        if (bg !== 1) {
+          for (let i = 0; i < (bg === 2 ? 680 : 198); i++) {
+            let x = w * rand(),
+              y = h * 0.44 * rand(),
+              z = rand() ** 4 * 1.5 + 0.2;
+            g.globalAlpha = rand() * (1 - y / (h * 0.5));
+            dot(x, y, z, "white");
+            if (z > 1.5) {
+              g.fillRect(x - 0.4, y - 4, 0.8, 8);
+              g.fillRect(x - 4, y - 0.4, 8, 0.8);
+            }
+          }
+          g.globalAlpha = 1;
+        }
+        glow(sx, sy, bg === 2 ? "#b7cbff66" : "#ffdf9aad", r * 5.4);
+        for (let i = 0; i < 38; i++) {
+          const x = rand() * w,
+            y = (0.2 + rand() * 0.29) * h,
+            l = (0.05 + rand() * 0.36) * w;
+          g.fillStyle = bg === 2 ? "#fdcaff0b" : "#fff4df21";
+          g.beginPath();
+          g.moveTo(x - l, y);
+          g.quadraticCurveTo(x, y - 9 * rand(), x + l * 0.6, y - 6);
+          g.quadraticCurveTo(x, y + 3, x - l, y);
+          g.fill();
+        }
+        glow(sx, sy, "#fffadc80", r * 1.6);
+        dot(sx, sy, r, bg === 2 ? "#edf6ff" : "#fff5d7");
+        function rough(a, b, amp) {
+          const arr = [a];
+          function split(a, b, amp, d) {
+            if (!d) {
+              arr.push(b);
+              return;
+            }
+            const m = (a + b) * 0.5 + (rand() - 0.5) * amp;
+            split(a, m, amp * 0.57, d - 1);
+            split(m, b, amp * 0.57, d - 1);
+          }
+          split(a, b, amp, 6);
+          return arr;
+        }
+        function pine(x, y, size) {
+          g.beginPath();
+          g.moveTo(x, y - size);
+          for (let j = 1; j < 10; j++) {
+            g.lineTo(x - size * (j * 0.015 + 0.04 * rand()), y - size + j * size * 0.1);
+            g.lineTo(x - size * j * 0.006, y - size + (j - 0.6) * size * 0.1);
+          }
+          g.lineTo(x + size * 0.025, y);
+          for (let j = 9; j > 0; j--) {
+            g.lineTo(x + size * (j * 0.014 + 0.03 * rand()), y - size + j * size * 0.1);
+            g.lineTo(x + size * j * 0.006, y - size + (j - 0.6) * size * 0.1);
+          }
+          g.fill();
+        }
+        function ridge(points, color, trees = 0, end = horizon) {
+          const line = [];
+          for (let j = 1; j < points.length; j++) {
+            const a = rough(points[j - 1], points[j], 0.037);
+            a.forEach((v, i) => line.push([((j - 1 + i / 64) * w) / (points.length - 1), v * h]));
+          }
+          g.fillStyle = color;
+          g.beginPath();
+          g.moveTo(0, end);
+          line.forEach((p) => g.lineTo(...p));
+          g.lineTo(w, end);
+          g.fill();
+          if (trees)
+            line.forEach(([x, y]) => {
+              if (y < end && rand() < 0.72) pine(x, y + 2, trees * (0.17 + rand() ** 3));
+            });
+        }
+        ridge([0.34, 0.42, 0.38, 0.45, 0.4, 0.32, 0.43, 0.31, 0.39, 0.35, 0.37], land[0]);
+        ridge([0.38, 0.43, 0.48, 0.46, 0.49, 0.415, 0.375, 0.46, 0.39, 0.34, 0.26], land[1]);
+        ridge([0.4, 0.46, 0.5, 0.54, 0.51, 0.47, 0.46, 0.43, 0.42, 0.36, 0.32], land[2]);
+        ridge([0.45, 0.5, 0.55, 0.58, 0.55, 0.53, 0.48, 0.44, 0.46, 0.42, 0.385], land[3], 6);
+        ridge([0.49, 0.56, 0.59, 0.64, 0.64, 0.57, 0.55, 0.51, 0.47, 0.48, 0.43], land[4], 12);
+        ridge([0.54, 0.59, 0.635, 0.66, 0.655, 0.63, 0.58, 0.56, 0.55, 0.48, 0.47], land[5], 21);
+        g.fillStyle = grad(horizon, h, water);
+        g.fillRect(0, horizon, w, h - horizon);
+        for (let i = 0; i < 1500; i++) {
+          const yy = rand(),
+            x = rand() * w,
+            y = horizon + yy * (h - horizon);
+          g.fillStyle = rand() > 0.52 ? "#f9e0ff30" : "#2a255725";
+          g.fillRect(x, y, rand() * w * (0.04 + 0.07 * yy), rand() * 1.2);
+        }
+        for (let i = 0; i < 350; i++) {
+          let t = rand(),
+            x = sx + (rand() - 0.5) * r * (1 + t) * rand() * 3;
+          g.globalAlpha = (1 - t) * rand();
+          g.fillStyle = bg === 2 ? "#e1ebff" : "#fff1cc";
+          g.fillRect(x, horizon + t * h * 0.37, rand() * 26, 0.4 + rand() * 1.7);
+        }
+        g.globalAlpha = 1;
+        ridge([0.59, 0.67, 0.78, 0.96, 1.12, 1.03, 0.95, 0.85, 0.72, 0.61, 0.54], land[5], 38, h);
+        // Берега оставляют светлую полосу отражения на воде.
+        g.fillStyle = grad(horizon, h, water);
+        ridge([0.7, 0.79, 0.94, 1.08, 1.16, 1.1, 1.08, 0.99, 0.88, 0.8, 0.69], land[6], 74, h);
+        const data = g.getImageData(0, 0, c.width, c.height);
+        for (let i = 0; i < data.data.length; i += 4) {
+          const f = (rand() - 0.5) * 8;
+          data.data[i] += f;
+          data.data[i + 1] += f;
+          data.data[i + 2] += f;
+        }
+        g.putImageData(data, 0, 0);
+      }
+
+      let manualTask = false,
+        variant = 0,
+        state = 0,
+        bg = 0,
+        pos = { x: 0.83, y: 0.78 },
+        file = "",
+        running = false,
+        noticeTimer,
+        steps = [],
+        drag = null;
+      function pressed(selector, n) {
+        all(selector).forEach((item, i) => item.setAttribute("aria-pressed", String(n === i)));
+      }
+      function notice(text) {
+        clearTimeout(noticeTimer);
+        $("#notice").hidden = false;
+        $("#notice").textContent = text;
+        noticeTimer = setTimeout(() => ($("#notice").hidden = true), 3200);
+      }
+      function clamp(x, lo, hi) {
+        return Math.max(lo, Math.min(x, hi));
+      }
+      function placeFlyout(el, x, y, s, w, h) {
+        const edge = 10,
+          gap = 14;
+        const cx = x + s / 2,
+          cy = y + s / 2;
+        el.style.maxHeight = Math.max(0, h - 2 * edge) + "px";
+        el.style.width = "";
+        const space = [h - y - s - gap - edge, y - gap - edge, w - x - s - gap - edge, x - gap - edge];
+        const wide = el.offsetWidth;
+        let height = el.offsetHeight;
+        const below = space[0] >= height,
+          above = space[1] >= height;
+        let left = clamp(cx - wide / 2, edge, w - edge - wide),
+          top;
+        if (below || above) {
+          // Keep a stable anchor through input, attachment and result changes.
+          top = below && (!above || cy <= h / 2) ? y + s + gap : y - gap - height;
+        } else if (Math.max(space[2], space[3]) >= Math.min(330, wide)) {
+          const right = space[2] > space[3];
+          el.style.width = Math.min(wide, Math.floor(Math.max(space[2], space[3]))) + "px";
+          left = right ? x + s + gap : x - gap - el.offsetWidth;
+          height = el.offsetHeight;
+          top = clamp(cy - height / 2, edge, h - edge - height);
+        } else {
+          // In a small viewport keep the full card and give the orb the nearest free spot.
+          const over = space[1] >= space[0];
+          top = over ? edge : h - edge - height;
+          if (height + s + gap + edge * 2 <= h) {
+            orb.style.top = (over ? top + height + gap : top - gap - s) + "px";
+          } else if (w - s - gap - 2 * edge >= Math.min(316, wide)) {
+            el.style.width = Math.min(wide, w - s - gap - 2 * edge) + "px";
+            const onRight = cx >= w / 2;
+            left = onRight ? edge : w - edge - el.offsetWidth;
+            orb.style.left =
+              clamp(
+                onRight ? Math.max(x, left + el.offsetWidth + gap) : Math.min(x, left - gap - s),
+                edge,
+                w - s - edge,
+              ) + "px";
+            top = clamp(cy - el.offsetHeight / 2, edge, h - edge - el.offsetHeight);
+          } else {
+            orb.style.visibility = "hidden";
+          }
+        }
+        el.style.left = Math.round(left) + "px";
+        el.style.top = Math.round(top) + "px";
+      }
+      function layout() {
+        shape();
+        const w = stage.clientWidth,
+          h = stage.clientHeight,
+          s = Number(size.value),
+          gap = group ? 14 : Math.max(18, Math.ceil(s * 0.32));
+        let x = clamp(pos.x * w - s / 2, gap, w - s - gap),
+          y = clamp(pos.y * h - s / 2, gap, h - s - gap);
+        orb.style.cssText = "left:" + x + "px;top:" + y + "px;width:" + s + "px;height:" + s + "px";
+        if (!menu.hidden) placeFlyout(menu, x, y, s, w, h);
+        if (panel.hidden) return;
+        placeFlyout(panel, x, y, s, w, h);
+        morphPanel();
+      }
+      function show(open, focus = false) {
+        if (open) {
+          orb.hidden = false;
+          $("#restore").hidden = true;
+        } else {
+          previousHeight = 0;
+          morph?.cancel();
+        }
+        if (!open && panel.classList.contains("listening")) stateTo(0);
+        if (open) {
+          menu.hidden = true;
+          if (compare) comparison(false);
+        }
+        panel.hidden = !open;
+        orb.setAttribute("aria-expanded", String(open));
+        panel.classList.toggle("open", open);
+        layout();
+        if (open && focus && (!state || state === 3)) input.focus({ preventScroll: true });
+      }
+      function change(n) {
+        variant = n;
+        pressed(".variants .variant", group ? n : n - 3);
+        panel.dataset.v = n;
+        orb.innerHTML = visual(n) + '<span class="badge"></span>';
+        input.rows = [2, 2, 1, 2, 2, 1, 2][n];
+        input.placeholder = [
+          "Спросите Luna или дайте задачу…",
+          "Что нужно сделать?",
+          "Введите запрос…",
+          "Спросите Луну…",
+          "Чем помочь?",
+          "Введите запрос…",
+          "Спросите Luna…",
+        ][n];
+        const selected = extra;
+        renderState(state);
+        if (selected) {
+          extra = selected;
+          syncSpheres();
+        }
+        if (!compare) show(true);
+      }
+      function cancel() {
+        steps.forEach(clearTimeout);
+        steps = [];
+        running = false;
+        $("#demo").innerHTML = icon("play") + "Показать в работе";
+      }
+      function stateTo(n) {
+        manualTask = false;
+        cancel();
+        renderState(n);
+      }
+      function renderState(n) {
+        stopVoice();
+        state = n;
+        extra = "";
+        $("#more").value = "";
+        $("#menuPause").textContent = "Пауза";
+        orb.dataset.state = panel.dataset.state = n;
+        pressed(".states button", n);
+        orb.setAttribute(
+          "aria-label",
+          names[variant] + " · " + states[n] + ". Переключить быструю панель",
+        );
+        const mouth = orb.querySelector(".mouth");
+        if (mouth)
+          mouth.setAttribute(
+            "d",
+            ["M45 62q5 7 10 0", "M47 64h6", "M47 64a3 3 0 1 1 6 0a3 3 0 1 1-6 0", "M42 61q8 12 16 0"][n],
+          );
+        const moon = orb.querySelector(".crescent");
+        if (moon)
+          moon.setAttribute(
+            "d",
+            [
+              "M53 21A30 30 0 1 0 80 58 26 26 0 0 1 53 21Z",
+              "M62 23A30 30 0 1 0 79 58 23 23 0 0 1 62 23Z",
+              "M46 21A30 30 0 1 0 80 54 30 30 0 0 1 46 21Z",
+              "M50 20A30 30 0 1 0 50.1 20Z",
+            ][n],
+          );
+        $(".badge").hidden = n === 0 || variant >= 3;
+        $(".badge").innerHTML = icon(["quiet", "busy", "attention", "check"][n]);
+        syncSpheres();
+        $("#prompt").hidden = n !== 0;
+        $(".shortcuts").hidden = $("#hello").hidden = n !== 0 || (variant !== 1 && variant !== 6);
+        const result = $(".result");
+        result.hidden = n === 0;
+        const task = file || "Заметки.txt";
+        result.innerHTML = [
+          "",
+          '<b>Разбираю заметки…</b><p>Ищу решения и задачи в файле <span></span>.</p><button data-next="0">Остановить</button>',
+          '<b>Сохранить краткий итог?</b><p>В демопримере появится файл «Итоги.md» рядом с заметками.</p><div class="row"><button class="primary" data-next="3">Сохранить</button><button data-next="0">Отмена</button></div>',
+          '<b>Итог готов</b><p>Встреча в пятницу, в 11:00. К четвергу нужно собрать отзывы и подготовить макет.</p><div class="row"><button class="primary" data-next="0">Новая задача</button><button id="copy">Копировать</button></div>',
+        ][n];
+        if (blend() && n === 3) {
+          if (manualTask && query === input.value) input.value = "";
+          result.querySelector("b").textContent = "Итоги встречи";
+          result.querySelector("p").textContent =
+            "К четвергу соберите отзывы и подготовьте макет. Следующая встреча в пятницу в 11:00.";
+          if (manualTask) {
+            const pair = /переведи/i.test(query)
+              ? [
+                  "Перевод",
+                  "Gather feedback and prepare the mockup by Thursday. The next meeting is on Friday at 11 a.m.",
+                ]
+              : /задач|срок/i.test(query)
+                ? [
+                    "Задачи и сроки",
+                    "До четверга\n• Собрать отзывы команды.\n• Подготовить макет.\n\nВ пятницу в 11:00 — встреча по результатам.",
+                  ]
+                : /объясни/i.test(query)
+                  ? [
+                      "Простыми словами",
+                      "В пятницу команда обсудит макет. Чтобы все успели его посмотреть, соберите отзывы за день до встречи.",
+                    ]
+                  : null;
+            if (pair) {
+              result.querySelector("b").textContent = pair[0];
+              result.querySelector("p").textContent = pair[1];
+            }
+          }
+        }
+        if (n === 1) {
+          if (manualTask) result.querySelector("b").textContent = "Демопример · Разбираю заметки…";
+          result.querySelector("span").textContent = task;
+        }
+        result.querySelectorAll("[data-next]").forEach(
+          (b) =>
+            (b.onclick = () => {
+              if (n === 3 || b.dataset.next === "3") {
+                input.value = "";
+                attach("");
+              }
+              stateTo(+b.dataset.next);
+            }),
+        );
+        if (n === 3)
+          $("#copy").onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(result.querySelector("p").textContent);
+              notice("Итог скопирован");
+            } catch {
+              notice("Выделите текст и скопируйте его вручную");
+            }
+          };
+        layout();
+      }
+      function demo(manual) {
+        if (running && !manual) {
+          cancel();
+          renderState(0);
+          return;
+        }
+        cancel();
+        running = true;
+        $("#demo").innerHTML = icon("close") + "Остановить показ";
+        manualTask = manual;
+        if (blend()) show(true);
+        if (manual) notice("Демозадача · Данные остаются в браузере");
+        renderState(1);
+        if (blend() && manual) {
+          steps.push(
+            setTimeout(() => {
+              cancel();
+              renderState(3);
+            }, 2000),
+          );
+          return;
+        }
+        steps.push(setTimeout(() => renderState(2), 2700));
+        if (manual)
+          steps.push(
+            setTimeout(() => {
+              cancel();
+              show(true);
+            }, 2750),
+          );
+        else
+          steps.push(
+            setTimeout(() => {
+              cancel();
+              renderState(3);
+            }, 5900),
+          );
+      }
+      function attach(name) {
+        file = name;
+        $("#attachment").hidden = !name;
+        $("#attachment span:nth-child(2)").textContent = name;
+        if (name) {
+          stateTo(0);
+          show(true, true);
+        }
+        layout();
+      }
+      function theme(n) {
+        bg = n;
+        document.body.dataset.bg = n;
+        pressed(".bgselect button", n);
+        landscape();
+      }
+      function motion(on) {
+        document.body.classList.toggle("paused", !on);
+        $("#motion").setAttribute("aria-checked", String(on));
+      }
+      function resize() {
+        stage.style.setProperty("--diameter", size.value + "px");
+        stage.style.setProperty("--travel", Number(size.value) * 0.58 + "px");
+        $("output").textContent = size.value + " px";
+        $("aside section:last-of-type").dataset.size = size.value + " px";
+        layout();
+      }
+      function reset() {
+        pausedDemo = false;
+        observing = false;
+        cancel();
+        pos = { x: 0.54, y: 0.73 };
+        size.value = 64;
+        fullAccess = false;
+        resize();
+        input.value = "";
+        attach("");
+        state = 0;
+        panelIndex = 1;
+        switchView(true);
+        theme(0);
+        motion(!matchMedia("(prefers-reduced-motion: reduce)").matches);
+      }
+      function fullscreen() {
+        const full = document.body.classList.toggle("full");
+        $("#exit").hidden = !full;
+        layout();
+      }
+      setup();
+      all(".states button").forEach(
+        (b, i) =>
+          (b.onclick = () => {
+            stateTo(i);
+            if (blend()) show(true);
+          }),
+      );
+      all(".bgselect button").forEach((b, i) => (b.onclick = () => theme(i)));
+      $("#motion").onclick = () => motion(document.body.classList.contains("paused"));
+      $("#expand").onclick = $("#exit").onclick = fullscreen;
+      $("#reset").onclick = reset;
+      size.oninput = resize;
+      $("#minimize").onclick = () => {
+        show(false);
+        orb.focus({ preventScroll: true });
+      };
+      $("#toggle").onclick = () => show(panel.hidden, true);
+      $("#demo").onclick = () => demo(false);
+      $("#attachment button").onclick = () => attach("");
+      $("#attach").onclick = () => {
+        choosingFile = true;
+        $("#picker").click();
+      };
+      $("#picker").oncancel = () => {
+        choosingFile = false;
+      };
+      window.addEventListener("focus", () => {
+        choosingFile = false;
+      });
+      $("#picker").onchange = (e) => {
+        choosingFile = false;
+        if (e.target.files.length) attach(e.target.files[0].name);
+        e.target.value = "";
+      };
+      all(".shortcuts button").forEach(
+        (b, i) =>
+          (b.onclick = () => {
+            input.value =
+              draftSets[+(blend() && !!file)][i] +
+              " " +
+              (blend()
+                ? input.value.replace(
+                    /^(Переведи на английский|Сократи до трёх предложений|Объясни простыми словами|Подведи итоги встречи|Выдели задачи и сроки|Переведи заметки на английский) /,
+                    "",
+                  )
+                : input.value);
+            layout();
+            input.focus();
+          }),
+      );
+      async function paste() {
+        stateTo(0);
+        show(true, true);
+        try {
+          const text = await navigator.clipboard.readText();
+          if (!text) {
+            notice("В буфере нет текста");
+            return;
+          }
+          input.setRangeText(text, input.selectionStart, input.selectionEnd, "end");
+          layout();
+        } catch {
+          notice("Вставьте текст вручную с помощью ⌘V или Ctrl+V");
+        }
+      }
+      $("#paste").onclick = $("#pasteKey").onclick = paste;
+      $("#send").onclick = () => {
+        if (pausedDemo) {
+          notice("Снимите паузу через меню Луны");
+          return;
+        }
+        if (blend() && panel.classList.contains("listening")) stateTo(0);
+        if (!file && !input.value.trim()) {
+          input.focus();
+          notice("Напишите запрос или перетащите файл на Луну");
+          return;
+        }
+        if (blend()) {
+          query = input.value;
+          tray = false;
+        }
+        demo(true);
+      };
+      input.onkeydown = (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          $("#send").click();
+        }
+      };
+      document.addEventListener("keydown", (e) => {
+        if (e.altKey && e.code === "Space") {
+          e.preventDefault();
+          if (!e.repeat) e.shiftKey ? paste() : $("#toggle").click();
+        }
+        if (e.key === "Escape") {
+          if (blend() && (!menu.hidden || !panel.hidden)) {
+            dismiss();
+            orb.focus({ preventScroll: true });
+          } else if (!menu.hidden) closeMenu();
+          else if (!panel.hidden) $("#minimize").click();
+          else if (document.body.classList.contains("full")) fullscreen();
+        }
+      });
+      function over(x, y) {
+        const b = orb.getBoundingClientRect();
+        return Math.hypot(x - b.left - b.width / 2, y - b.top - b.height / 2) < b.width / 2 + 16;
+      }
+      for (const node of [example, orb]) {
+        node.ondragstart = (e) => e.preventDefault();
+        node.onpointerdown = (e) => {
+          if (e.button || !e.isPrimary) return;
+          const r = node.getBoundingClientRect();
+          drag = {
+            x: e.clientX,
+            y: e.clientY,
+            dx: r.left + r.width / 2 - e.clientX,
+            dy: r.top + r.height / 2 - e.clientY,
+            moved: false,
+            travel: 0,
+          };
+          node.setPointerCapture(e.pointerId);
+        };
+        node.onpointermove = (e) => {
+          if (!drag || !node.hasPointerCapture(e.pointerId)) return;
+          drag.travel += Math.abs(e.movementX) + Math.abs(e.movementY);
+          if (!drag.moved && drag.travel <= 4 && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) <= 4)
+            return;
+          drag.moved = true;
+          if (node === orb) {
+            const b = stage.getBoundingClientRect();
+            pos = {
+              x: clamp((e.clientX + drag.dx - b.left) / b.width, 0, 1),
+              y: clamp((e.clientY + drag.dy - b.top) / b.height, 0, 1),
+            };
+            layout();
+          } else {
+            ghost.hidden = false;
+            ghost.style.left = e.clientX + 8 + "px";
+            ghost.style.top = e.clientY + 8 + "px";
+            orb.classList.toggle("drop", over(e.clientX, e.clientY));
+          }
+        };
+        node.onpointerup = (e) => {
+          if (!drag) return;
+          if (node === example && drag.moved && over(e.clientX, e.clientY)) attach("Заметки.txt");
+          ghost.hidden = true;
+          orb.classList.remove("drop");
+        };
+        node.onpointercancel = () => {
+          drag = null;
+          ghost.hidden = true;
+          orb.classList.remove("drop");
+        };
+        node.onclick = (e) => {
+          if (!e.detail || !drag?.moved) {
+            if (node === orb) {
+              if (blend()) {
+                if (state === 3) show(true, true);
+                else writeText();
+              } else if (!menu.hidden) closeMenu();
+              else show(panel.hidden, true);
+            } else attach("Заметки.txt");
+          }
+          drag = null;
+        };
+      }
+      document.ondragover = (e) => {
+        e.preventDefault();
+        orb.classList.toggle("drop", over(e.clientX, e.clientY));
+      };
+      document.ondragleave = (e) => {
+        if (!e.relatedTarget) orb.classList.remove("drop");
+      };
+      document.ondrop = (e) => {
+        e.preventDefault();
+        orb.classList.remove("drop");
+        const f = e.dataTransfer.files[0];
+        if (f && (over(e.clientX, e.clientY) || panel.contains(e.target))) attach(f.name);
+        else notice("Перетащите файл прямо на значок Луны");
+      };
+      reset();
+      new ResizeObserver(() => {
+        layout();
+        landscape();
+      }).observe(stage);
+      document.fonts.ready.then(layout);
+    </script>
+  </body>
+</html>

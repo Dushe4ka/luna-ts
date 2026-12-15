@@ -36,7 +36,13 @@ export interface TaskSlot {
   status: TaskStatus | null;
 }
 
+import { useOrbPrefs } from "../orb/preferences.ts";
+import { useOrbBridge } from "../orb/useOrbBridge.ts";
+import type { SessionCache } from "../state/session-cache.ts";
+
 interface WorkshopProps {
+  sessions?: SessionCache | null;
+
   /** `null` — связь потеряна: окно остаётся с последним снимком, действия недоступны. */
   client: LunaClient | null;
   bridge: LunaBridge;
@@ -55,6 +61,7 @@ interface WorkshopProps {
 }
 
 export function Workshop({
+  sessions: cache = null,
   client,
   bridge,
   scheduler,
@@ -64,6 +71,9 @@ export function Workshop({
   start = null,
 }: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
+  const [orbPrefs] = useOrbPrefs();
+  useOrbBridge(bridge, { client, sessions: cache, projects });
+  const collapse = () => bridge.orbCommand?.({ type: "collapse" });
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
@@ -307,6 +317,7 @@ export function Workshop({
       { label: "О задаче", run: () => showTab("О задаче") },
     );
   }
+  if (orbPrefs.enabled) commands.push({ label: "Свернуть в Луну", run: collapse });
   if (onOpenSettings) commands.push({ label: "Настройки", run: onOpenSettings });
   for (const task of projects.tasks)
     commands.push({
@@ -353,6 +364,7 @@ export function Workshop({
             <Icon name={previewLeft ? "pin" : "sidebar"} size={16} />
           </button>
           <ProjectRail
+            {...(orbPrefs.enabled ? { onCollapse: collapse } : {})}
             items={projects.rail}
             selected={projects.selected}
             onSelect={projects.select}

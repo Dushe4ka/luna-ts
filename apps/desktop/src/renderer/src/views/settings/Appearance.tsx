@@ -3,6 +3,7 @@
 // настройки окна (localStorage), не агента.
 import { useId } from "react";
 import type { Density } from "../../lib/constellation.ts";
+import { OrbSettings } from "../../orb/OrbSettings.tsx";
 import type { AppearanceApi } from "../../state/appearance.ts";
 import type { ThemeMode } from "../../state/theme.ts";
 import { Card, SectionHead, Switch } from "./controls.tsx";
@@ -83,6 +84,7 @@ export function Appearance({ theme, appearance, setAppearance }: AppearanceProps
             onChange={(reduceMotion) => setAppearance({ reduceMotion })}
           />
         </Card>
+        <OrbSettings reduceMotion={appearance.reduceMotion} />
       </div>
     </section>
   );
