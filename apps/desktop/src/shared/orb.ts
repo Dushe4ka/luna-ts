@@ -71,12 +71,12 @@ export interface QuickProps {
   view: "input" | "menu";
   text: string;
   onText: (s: string) => void;
-  file: string;
+  files: readonly File[];
   answer: string;
   micAvailable: boolean;
   preview?: boolean;
   listening?: boolean;
-  onAction: (action: OrbAction) => void;
+  onAction: (action: OrbAction, index?: number) => void;
 }
 export type OrbSnapshot = {
   prefs: OrbPrefs;
@@ -103,6 +103,7 @@ export type OrbCommand =
         | "quit"
         | "new"
         | "stop"
+        | "paste"
         | "pause";
     }
   | { type: "resize"; width: number; height: number }
@@ -111,8 +112,8 @@ export type OrbCommand =
   | { type: "fileError"; message: string }
   | { type: "report"; answer: string; status: OrbStatus }
   | { type: "pasteMain"; text: string }
-  | { type: "send"; id: string; text: string; attachment?: OrbFile }
-  | { type: "drop"; attachment: OrbFile }
+  | { type: "send"; id: string; text: string; attachments: OrbFile[] }
+  | { type: "drop"; attachments: OrbFile[] }
   | { type: "accepted"; id: string; ok: boolean };
 export type OrbFile = { name: string; bytes: ArrayBuffer };
 export type OrbEvent =
@@ -122,3 +123,5 @@ export type OrbEvent =
   | { type: "snapshot"; data: OrbSnapshot };
 export const ORB_IPC = { command: "luna:orb:command", event: "luna:orb:event" };
 export const MAX_ORB_FILE = 25 * 1024 * 1024;
+export const MAX_ORB_FILES = 10;
+export const MAX_ORB_TOTAL = 100 * 1024 * 1024;

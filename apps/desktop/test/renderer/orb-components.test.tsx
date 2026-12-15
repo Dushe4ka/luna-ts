@@ -16,7 +16,7 @@ function panel(overrides: Partial<QuickProps> = {}) {
     status: "idle",
     view: "input",
     text: "",
-    file: "",
+    files: [],
     answer: "",
     micAvailable: true,
     onText: (text) => edits.push(text),
@@ -101,15 +101,15 @@ test("отключение микрофона сохраняет поле и ч�
 test("панель растёт независимо от текущего окна и раскрывается с файлом и ответом", () => {
   const ui = panel({
     prefs: { ...DEFAULT_ORB, width: 620, height: 640, rows: 5 },
-    file: "Заметки.md",
+    files: [new File(["demo"], "Заметки.md")],
   });
   const root = ui.getByRole("region");
   expect(root.style.width).toBe("620px");
   expect(root.style.maxHeight).toBe("640px");
   expect(ui.getByRole("textbox").getAttribute("rows")).toBe("5");
   ui.click("Отправить");
-  ui.click("Убрать файл");
-  ui.update({ file: "", answer: "<b>Ответ</b>", status: "done" });
+  ui.click("Убрать файл Заметки.md");
+  ui.update({ files: [], answer: "<b>Ответ</b>", status: "done" });
   expect(ui.getByText("<b>Ответ</b>")).toBeTruthy();
   ui.click("Копировать");
   ui.click("Новый запрос");

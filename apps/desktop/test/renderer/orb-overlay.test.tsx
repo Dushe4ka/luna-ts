@@ -31,31 +31,71 @@ function setup() {
     fireEvent.keyUp(field, { key: "Unidentified" });
   };
   const drop = (name: string) =>
-    receive({ type: "drop", attachment: { name, bytes: new ArrayBuffer(2) } });
+    receive({ type: "drop", attachments: [{ name, bytes: new ArrayBuffer(2) }] });
   const send = () => {
     fireEvent.click(ui.getByRole("button", { name: "Отправить" }));
     const msg = commands.at(-1);
     if (msg?.type !== "send") throw Error("Нет сообщения");
     return msg.id;
   };
-  return { ui, field, receive, change, drop, send };
+  return { ui, field, receive, change, drop, send, commands };
 }
-test("подтверждение освобождает только отправленный черновик", () => {
-  const { ui, change, drop, receive, send, field } = setup();
+test("Enter сразу очищает текст, отказ восстанавливает сообщение", () => {
+  const { field, commands, change, receive } = setup();
+  change("первое");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(field.value).toBe("");
+  const sent = commands.at(-1);
+  if (sent?.type !== "send") throw Error("Нет сообщения");
+  expect(sent.text).toBe("первое");
+  receive({ type: "accepted", id: sent.id, ok: false });
+  expect(field.value).toBe("первое");
+});
+test("поздний отказ не перезаписывает следующий черновик", () => {
+  const { field, change, send, receive } = setup();
+  change("первое");
+  const id = send();
+  expect(field.value).toBe("");
+  change("следующее");
+  receive({ type: "accepted", id, ok: false });
+  expect(field.value).toBe("следующее");
+});
+test("подтверждение освобождает только отправленный черновик", async () => {
+  const { ui, change, drop, receive, commands, field } = setup();
+  async function send() {
+    await act(async () => {
+      fireEvent.click(ui.getByRole("button", { name: "Отправить" }));
+    });
+    const message = commands.at(-1);
+    if (message?.type !== "send") throw Error("Нет отправки");
+    return message.id;
+  }
   change("первое");
   drop("один.txt");
-  const first = send();
+  const first = await send();
+  expect(field.value).toBe("");
   change("второе");
   drop("два.txt");
   receive({ type: "accepted", id: first, ok: true });
   expect(field.value).toBe("второе");
   expect(ui.getByText("два.txt")).toBeDefined();
-  const second = send();
+  const second = await send();
+  expect(field.value).toBe("");
+  change("второе");
   receive({ type: "accepted", id: first, ok: true });
   expect(field.value).toBe("второе");
   receive({ type: "accepted", id: second, ok: true });
-  expect(field.value).toBe("");
+  expect(field.value).toBe("второе");
   expect(ui.queryByText("два.txt")).toBeNull();
+});
+test("ошибка другого файла не возвращает уже отправленный текст", () => {
+  const { field, change, receive, send } = setup();
+  change("запрос");
+  const id = send();
+  receive({ type: "fileError", message: "Ошибка файла" });
+  expect(field.value).toBe("");
+  receive({ type: "accepted", id, ok: true });
+  expect(field.value).toBe("");
 });
 test("перезагрузка мастерской оставляет возможность повторной отправки", () => {
   const { field, ui, change, receive, send } = setup();
@@ -133,4 +173,30 @@ test("гарнитура и запрет микрофона обновляют �
       else Reflect.deleteProperty(navigator, name);
     }
   }
+});
+
+test("вставка из items не меняет подпись, текст остаётся нативным, удаление раздельное", () => {
+  const { field, ui, change } = setup();
+  change("сравни");
+  expect(fireEvent.paste(field, { clipboardData: { files: [], items: [] } })).toBe(true);
+  const files = ["раз.txt", "два.csv"].map((name) => new File(["данные"], name));
+  expect(
+    fireEvent.paste(field, {
+      clipboardData: { files: [], items: files.map((f) => ({ kind: "file", getAsFile: () => f })) },
+    }),
+  ).toBe(false);
+  expect(field.value).toBe("сравни");
+  expect(ui.getAllByRole("listitem")).toHaveLength(2);
+  fireEvent.click(ui.getByRole("button", { name: "Убрать файл раз.txt" }));
+  expect(ui.getByText("два.csv")).toBeTruthy();
+  expect(ui.queryByText("раз.txt")).toBeNull();
+});
+test("слишком много файлов не заменяют уже добавленные", () => {
+  const { field, ui, drop } = setup();
+  drop("первый.txt");
+  fireEvent.paste(field, {
+    clipboardData: { files: Array.from({ length: 10 }, (_, i) => new File(["a"], `${i}.md`)) },
+  });
+  expect(ui.getByText("первый.txt")).toBeTruthy();
+  expect(ui.getByText(/до 10 файлов/)).toBeTruthy();
 });

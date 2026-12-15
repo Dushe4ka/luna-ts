@@ -69,10 +69,10 @@ function mount(overrides: Record<string, unknown> = {}) {
   const { result, rerender } = renderHook(() =>
     useOrbChat({ client, sessions, projects: { ...projects } }),
   );
-  async function send(text: string, file: File | null = null) {
+  async function send(text: string, files: File[] = []) {
     let accepted = false;
     await act(async () => {
-      accepted = await result.current.send(text, file);
+      accepted = await result.current.send(text, files);
     });
     return accepted;
   }
@@ -110,7 +110,7 @@ test("отправка одного файла после обработки с 
     },
     getMaterial: async () => material,
   });
-  expect(await h.send("", file)).toBe(true);
+  expect(await h.send("", [file])).toBe(true);
   expect(uploads).toEqual([["orb-1", file]]);
   expect(h.sent[0]).toMatchObject({
     id: "orb-1",
@@ -123,13 +123,22 @@ test("отправка одного файла после обработки с 
 });
 
 test("не отправляет текст без неудачного вложения, очищает черновик на сервере", async () => {
-  const h = mount({ uploadMaterial: async () => ({ id: "broken", status: "failed" }) });
-  expect(await h.send("текст", new File(["a"], "bad.exe"))).toBe(false);
+  const h = mount({
+    uploadMaterial: async (_id: string, file: File) =>
+      file.name === "ok.txt"
+        ? { id: "first", status: "ready" }
+        : { id: "broken", status: "failed" },
+  });
+  expect(await h.send("текст", [new File(["a"], "ok.txt"), new File(["a"], "bad.exe")])).toBe(
+    false,
+  );
   expect(h.created).toEqual([]);
-  expect(await h.send("текст", new File(["a"], "bad.pdf"))).toBe(false);
+  expect(await h.send("текст", [new File(["a"], "ok.txt"), new File(["a"], "bad.pdf")])).toBe(
+    false,
+  );
   expect(h.result.current.status).toBe("error");
   expect(h.sent).toEqual([]);
-  expect(h.removed).toEqual(["broken"]);
+  expect(h.removed).toEqual(["broken", "first"]);
 });
 
 test("показывает поток и ожидание решения, останавливает только ход сферы", async () => {
@@ -171,17 +180,22 @@ test("не повторяет запрос, если подтверждение 
   let checked = 0;
   let sends = 0;
   const h = mount({
-    uploadMaterial: async () => ({ id: "m1", sessionId: "orb-1", status: "ready" }),
+    uploadMaterial: async (_id: string, file: File) => ({
+      id: file.name,
+      sessionId: "orb-1",
+      status: "ready",
+    }),
     async *send() {
       sends++;
       yield { event: "turn_started" };
     },
     getSubmission: async () => ({ status: ++checked === 1 ? "reserved" : "accepted" }),
   });
-  expect(await h.send("запрос", new File(["abc"], "info.txt"))).toBe(false);
+  expect(await h.send("запрос", files())).toBe(false);
   expect(h.result.current.status).toBe("error");
-  expect(await h.send("запрос", new File(["abc"], "info.txt"))).toBe(true);
+  expect(await h.send("запрос", files())).toBe(true);
   expect(sends).toBe(1);
+  expect(h.removed).toEqual([]);
 });
 
 test("при переходе в Личное следующий запрос создаёт отдельную личную задачу", async () => {
@@ -212,17 +226,19 @@ test("отмена загрузки не запускает ход и не от�
   });
   const aborted: string[] = [];
   const h = mount({
-    uploadMaterial: (_id: string, _file: File, _request: string, signal: AbortSignal) =>
-      new Promise((_resolve, reject) => {
-        signal.addEventListener("abort", () => reject(new Error("abort")), { once: true });
-        started();
-      }),
+    uploadMaterial: async (_id: string, file: File, _request: string, signal: AbortSignal) =>
+      file.name === "photo.png"
+        ? { id: "ready", status: "ready" }
+        : new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("abort")), { once: true });
+            started();
+          }),
     cancelMaterialUpload: async (id: string) => {
       aborted.push(id);
     },
   });
   await act(async () => {
-    const result = h.result.current.send("текст", new File(["abc"], "a.txt"));
+    const result = h.result.current.send("текст", files());
     await uploading;
     await h.result.current.stop();
     expect(await result).toBe(false);
@@ -230,6 +246,7 @@ test("отмена загрузки не запускает ход и не от�
   expect(h.sent).toEqual([]);
   expect(h.cancelled).toEqual([]);
   expect(aborted).toEqual(["orb-1"]);
+  expect(h.removed).toEqual(["ready"]);
   expect(h.result.current.status).toBe("idle");
 });
 
@@ -296,4 +313,79 @@ test("на новом профиле без выбранного проекта 
   expect(h.opened).toEqual([]);
   h.result.current.openTask();
   expect(h.opened).toEqual(["mine"]);
+});
+
+function files() {
+  return [new File(["abc"], "photo.png"), new File(["def"], "note.txt")];
+}
+
+test("все вложения идут одним сообщением в порядке выбора", async () => {
+  const h = mount({
+    uploadMaterial: async (sessionId: string, file: File) => ({
+      sessionId,
+      id: file.name,
+      status: "ready",
+    }),
+  });
+  expect(await h.send("сравни", files())).toBe(true);
+  expect(h.sent).toHaveLength(1);
+  expect(h.sent[0]).toMatchObject({
+    text: "сравни",
+    options: { materialIds: ["photo.png", "note.txt"] },
+  });
+  expect(h.sessions.peek(sessionKey("orb-1", "/site"))?.getSnapshot().items[0]).toMatchObject({
+    materials: [{ id: "photo.png" }, { id: "note.txt" }],
+  });
+});
+
+for (const change of ["порядок", "содержимое", "количество"]) {
+  test(`после подтверждения отправляет новый набор, если изменились ${change}`, async () => {
+    let sends = 0;
+    let checked = 0;
+    const h = mount({
+      uploadMaterial: async (sessionId: string, file: File) => ({
+        sessionId,
+        id: file.name,
+        status: "ready",
+      }),
+      async *send() {
+        sends++;
+        yield { event: "turn_started" };
+      },
+      getSubmission: async () => ({ status: ++checked === 1 ? "reserved" : "accepted" }),
+    });
+    expect(await h.send("", files())).toBe(false);
+    const next = files();
+    if (change === "порядок") next.reverse();
+    if (change === "содержимое") next[1] = new File(["xyz"], "note.txt");
+    if (change === "количество") next.pop();
+    expect(await h.send("", next)).toBe(true);
+    expect(sends).toBe(2);
+    expect(h.removed).toEqual([]);
+  });
+}
+
+test("не удаляет неподтверждённые вложения, после прерывания очищает все и загружает заново", async () => {
+  let count = 0;
+  let checked = 0;
+  const h = mount({
+    uploadMaterial: async (sessionId: string) => ({
+      sessionId,
+      id: String(++count),
+      status: "ready",
+    }),
+    async *send() {
+      yield { event: "turn_started" };
+    },
+    getSubmission: async () => ({
+      status: ["reserved", "reserved", "interrupted", "interrupted"][checked++],
+    }),
+  });
+  expect(await h.send("", files())).toBe(false);
+  expect(await h.send("", files())).toBe(false);
+  expect(h.removed).toEqual([]);
+  expect(count).toBe(2);
+  expect(await h.send("", files())).toBe(false);
+  expect(h.removed).toEqual(["1", "2", "3", "4"]);
+  expect(count).toBe(4);
 });
