@@ -1,0 +1,29 @@
+html[data-overlay],
+html[data-overlay] body,
+html[data-overlay] #root {
+  background: transparent;
+  overflow: hidden;
+  margin: 0;
+}
+html[data-overlay="orb"] #root {
+  height: 100vh;
+  display: grid;
+  place-items: center;
+}
+.orb-trigger {
+  border: 0;
+  background: transparent;
+  display: grid;
+  padding: 0;
+  cursor: grab;
+  border-radius: 50%;
+  touch-action: none;
+}
+.orb-trigger:active {
+  cursor: grabbing;
+}
+.orb-wrap {
+  width: max-content;
+  display: flex;
+  flex-direction: column;
+}

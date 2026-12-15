@@ -36,6 +36,7 @@ import {
 import { readJson, writeJson } from "./jsonfile.ts";
 import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
 import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
+import { createOrbHost } from "./orb-host.ts";
 import { pinPersonalDir } from "./personal.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
@@ -236,6 +237,10 @@ function showWindow(): void {
 function focusWindow(): void {
   const win = mainWindow;
   if (win === null || win.isDestroyed()) return;
+  if (orbHost) {
+    orbHost.expand();
+    return;
+  }
   if (win.isMinimized()) win.restore();
   win.show();
   // macOS: из второго запуска окно иначе не выходит вперёд других приложений
@@ -394,6 +399,7 @@ const originOf = (url: string): string | null => {
 };
 
 /** Создать главное окно; уже есть — ничего (окно одно). */
+let orbHost: ReturnType<typeof createOrbHost> | null = null;
 function createWindow(): void {
   if (hasWindow()) return;
   const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
@@ -412,11 +418,21 @@ function createWindow(): void {
   });
   if (saved.maximized) win.maximize();
   mainWindow = win;
-  win.once("ready-to-show", () => win.show());
+  orbHost = createOrbHost(
+    win,
+    devUrl ?? `${APP_ORIGIN}/index.html`,
+    appOrigin,
+    join(import.meta.dirname, "../preload/index.cjs"),
+  );
+  win.once("ready-to-show", () => orbHost?.start());
   const id = win.webContents.id;
   win.on("closed", () => {
     loadedWith.delete(id);
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      orbHost?.destroy();
+      orbHost = null;
+      mainWindow = null;
+    }
   });
   // размер и положение — и при перемещении (с паузой), не только при закрытии
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -633,6 +649,8 @@ app.on("window-all-closed", () => {
  */
 app.on("before-quit", (event) => {
   quitting = true;
+  orbHost?.destroy();
+  orbHost = null;
   if (quitReady || supervisor === null) {
     supervisor?.stopHealthLoop();
     return;

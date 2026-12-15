@@ -1,0 +1,413 @@
+import { afterEach, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { BrowserWindow, Rectangle } from "electron";
+import { OrbWindows } from "../src/main/orb-windows.ts";
+import { DEFAULT_ORB } from "../src/shared/orb.ts";
+
+class Win extends EventEmitter {
+  webContents = new EventEmitter();
+  bounds = { x: 0, y: 0, width: 0, height: 0 };
+  visible = false;
+  focused = false;
+  minimized = false;
+  fullscreen = false;
+  enabled = true;
+  dead = false;
+  silent = false;
+  constructor(
+    readonly name: string,
+    readonly log: string[],
+  ) {
+    super();
+  }
+  asWindow() {
+    return this as unknown as BrowserWindow;
+  }
+  isVisible() {
+    return this.visible;
+  }
+  isFocused() {
+    return this.focused;
+  }
+  isMinimized() {
+    return this.minimized;
+  }
+  setFullScreen(value: boolean) {
+    this.fullscreen = value;
+  }
+  isFullScreen() {
+    return this.fullscreen;
+  }
+  isDestroyed() {
+    return this.dead;
+  }
+  isEnabled() {
+    return this.enabled;
+  }
+  restore() {
+    this.minimized = false;
+  }
+  focus() {
+    this.focused = true;
+    this.emit("focus");
+  }
+  blur() {
+    this.focused = false;
+    this.emit("blur");
+  }
+  setBounds(bounds: Rectangle) {
+    this.bounds = bounds;
+  }
+  show() {
+    this.visible = true;
+    this.log.push(`+${this.name}`);
+  }
+  showInactive() {
+    this.show();
+  }
+  hide() {
+    this.visible = false;
+    this.focused = false;
+    this.log.push(`-${this.name}`);
+    if (!this.silent) this.emit("hide");
+  }
+  destroy() {
+    this.dead = true;
+    this.visible = false;
+    this.emit("closed");
+  }
+  ready() {
+    this.emit("ready-to-show");
+  }
+}
+
+const prefs = { ...DEFAULT_ORB, enabled: true };
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  for (const fn of cleanup.splice(0).reverse()) fn();
+});
+function fixture(initial = prefs, saved?: string) {
+  const dir = mkdtempSync(join(tmpdir(), "orb-test-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "orb.json");
+  if (saved) writeFileSync(file, saved);
+  const log: string[] = [];
+  const main = new Win("main", log);
+  const display = { workArea: { x: 0, y: 0, width: 1440, height: 900 } };
+  const screen = Object.assign(new EventEmitter(), {
+    getPrimaryDisplay: () => display,
+    getDisplayNearestPoint: (_point: { x: number; y: number }) => display,
+  });
+  const state = { dismissals: 0, other: null as BrowserWindow | null };
+  const windows = {} as Record<"panel" | "orb", Win>;
+  function start(settings = initial) {
+    const ctl = new OrbWindows(
+      {
+        main: main.asWindow(),
+        file,
+        prefs: settings,
+        create(role) {
+          const win = new Win(role, log);
+          windows[role] = win;
+          return win.asWindow();
+        },
+        onDismiss() {
+          state.dismissals++;
+        },
+      },
+      {
+        screen,
+        BrowserWindow: { getFocusedWindow: () => state.other },
+        app: { focus() {} },
+        nativeTheme: { prefersReducedMotion: false },
+      },
+    );
+    cleanup.push(() => ctl.destroy());
+    ctl.start();
+    return ctl;
+  }
+  const ctl = start();
+  function collapse() {
+    ctl.collapse();
+    windows.orb.ready();
+  }
+  function open() {
+    collapse();
+    ctl.open();
+    windows.panel.ready();
+  }
+  return { ctl, main, screen, windows, display, log, state, start, collapse, open };
+}
+
+test("первый запуск, фокус и порядок скрытия при возврате из панели", () => {
+  const { ctl, main, log, windows, state } = fixture(prefs, "{bad");
+  ctl.collapse();
+  expect(log).toEqual(["+main"]);
+  windows.orb.ready();
+  expect(windows.orb.focused).toBe(false);
+  ctl.open();
+  windows.panel.ready();
+  expect(windows.panel.focused).toBe(true);
+  main.minimized = true;
+  ctl.expand();
+  expect(log).toEqual(["+main", "-main", "+orb", "+panel", "-panel", "-orb", "+main"]);
+  expect(state.dismissals).toBe(1);
+  expect(main.minimized).toBe(false);
+  expect(main.focused).toBe(true);
+});
+
+test("перезапуск сохраняет центр и режим, отключение имеет приоритет", () => {
+  const { ctl, windows, start, collapse, main } = fixture();
+  collapse();
+  ctl.move(-200, -120);
+  const saved = windows.orb.bounds;
+  ctl.destroy();
+  const next = start();
+  expect(next.isOrb()).toBe(true);
+  windows.orb.ready();
+  expect(windows.orb.bounds).toEqual(saved);
+  next.destroy();
+  const off = start({ ...prefs, enabled: false });
+  off.collapse();
+  off.open();
+  expect(main.visible).toBe(true);
+  expect(off.isOrb()).toBe(false);
+  off.configure(prefs);
+  expect(off.isOrb()).toBe(false);
+  off.collapse();
+  windows.orb.ready();
+  expect(windows.orb.bounds).toEqual(saved);
+  off.expand();
+  off.destroy();
+  expect(start().isOrb()).toBe(false);
+});
+
+test("отключение в процессе загрузки и запоздалые события не возвращают сферу", () => {
+  const { ctl, windows, main, log, state } = fixture();
+  ctl.collapse();
+  ctl.open();
+  ctl.configure({ ...prefs, enabled: false });
+  windows.orb.ready();
+  windows.panel.ready();
+  main.emit("hide");
+  expect(state.dismissals).toBe(1);
+  expect(log).not.toContain("+orb");
+  expect(log).not.toContain("+panel");
+  expect(main.visible).toBe(true);
+});
+
+test("таймер 300 мс страхует потерянное hide, отмена и отключённая анимация работают сразу", async () => {
+  const { ctl, main, windows, collapse } = fixture();
+  main.silent = true;
+  collapse();
+  expect(windows.orb.visible).toBe(false);
+  await delay(340);
+  expect(windows.orb.visible).toBe(true);
+  ctl.expand();
+  ctl.collapse();
+  ctl.expand();
+  main.emit("hide");
+  expect(windows.orb.visible).toBe(false);
+  ctl.configure({ ...prefs, motion: false });
+  ctl.collapse();
+  expect(windows.orb.visible).toBe(true);
+});
+
+test("панель закрывается однократно и не появляется после отмены до ready", () => {
+  const { ctl, windows, collapse, state } = fixture();
+  collapse();
+  ctl.open();
+  ctl.dismiss();
+  windows.panel.ready();
+  expect(windows.panel.visible).toBe(false);
+  ctl.open();
+  windows.panel.emit("sheet-begin");
+  windows.panel.blur();
+  expect(windows.panel.visible).toBe(true);
+  windows.panel.emit("sheet-end");
+  windows.panel.blur();
+  ctl.dismiss();
+  expect(state.dismissals).toBe(2);
+  expect(windows.panel.visible).toBe(false);
+  expect(windows.orb.visible).toBe(true);
+});
+
+test("автосворачивание только при уходе в другое приложение", async () => {
+  const auto = () => {
+    const f = fixture({ ...prefs, autoCollapse: true });
+    f.main.blur();
+    return f;
+  };
+  const normal = auto();
+  const modal = auto();
+  modal.main.emit("sheet-begin");
+  const full = auto();
+  full.main.fullscreen = true;
+  const min = auto();
+  min.main.minimized = true;
+  const other = auto();
+  other.state.other = other.main.asWindow();
+  const hidden = auto();
+  hidden.main.hide();
+  const focus = auto();
+  focus.main.focus();
+  const disabled = auto();
+  disabled.main.enabled = false;
+  const manual = fixture();
+  manual.main.blur();
+  await delay(165);
+  expect(normal.ctl.isOrb()).toBe(true);
+  normal.main.focus();
+  normal.windows.orb.ready();
+  expect(normal.main.visible).toBe(true);
+  expect(normal.windows.orb.visible).toBe(false);
+  for (const f of [modal, full, min, other, hidden, focus, disabled, manual]) {
+    expect(f.ctl.isOrb()).toBe(false);
+  }
+});
+
+test("сбой панели оставляет сферу, сбой сферы возвращает основное окно", () => {
+  const { ctl, main, windows, open, state } = fixture();
+  open();
+  const old = windows.panel;
+  old.webContents.emit("render-process-gone");
+  expect(state.dismissals).toBe(1);
+  expect(windows.orb.visible).toBe(true);
+  ctl.open();
+  windows.panel.ready();
+  old.emit("closed");
+  expect(windows.panel.visible).toBe(true);
+  windows.orb.webContents.emit("render-process-gone");
+  expect(main.visible).toBe(true);
+  expect(windows.panel.visible).toBe(false);
+  ctl.collapse();
+  windows.orb.webContents.emit("did-fail-load", {}, -2, "", "", true);
+  expect(ctl.isOrb()).toBe(false);
+  expect(main.visible).toBe(true);
+});
+
+function inside(r: Rectangle, area: Rectangle) {
+  expect(r.x).toBeGreaterThanOrEqual(area.x);
+  expect(r.y).toBeGreaterThanOrEqual(area.y);
+  expect(r.x + r.width).toBeLessThanOrEqual(area.x + area.width);
+  expect(r.y + r.height).toBeLessThanOrEqual(area.y + area.height);
+}
+test("края, центр, масштаб, отрицательные координаты и ограничение 590 × 310", () => {
+  const { ctl, windows, display, screen, open } = fixture();
+  open();
+  for (const [size, side] of [
+    [44, 80],
+    [64, 106],
+    [112, 184],
+  ] as const) {
+    ctl.configure({ ...prefs, size });
+    for (const [width, height] of [
+      [590, 310],
+      [1200, 720],
+      [380, 800],
+    ] as const) {
+      const area = { x: -width, y: 30, width, height };
+      display.workArea = area;
+      screen.emit("display-metrics-changed");
+      for (const [dx, dy] of [
+        [-5000, -5000],
+        [5000, 0],
+        [0, 5000],
+        [-5000, 0],
+        [width / 2, -height / 2],
+      ] as const) {
+        ctl.move(dx, dy);
+        for (const [w, h] of [
+          [620, 640],
+          [340, 72],
+          [240, 280],
+        ] as const) {
+          ctl.resize(w, h);
+          const a = windows.orb.bounds,
+            b = windows.panel.bounds;
+          inside(b, area);
+          inside(a, area);
+          expect(windows.orb.visible).toBe(true);
+          expect(a.width).toBe(side);
+          expect(
+            a.x + side <= b.x || b.x + b.width <= a.x || a.y + side <= b.y || b.y + b.height <= a.y,
+          ).toBe(true);
+        }
+      }
+    }
+  }
+});
+
+test("при нехватке места скрывается только сфера, при возврате размеры восстановлены", () => {
+  const { ctl, windows, display, screen, open } = fixture();
+  open();
+  ctl.resize(620, 640);
+  display.workArea = { x: 0, y: 0, width: 340, height: 280 };
+  screen.emit("display-removed");
+  expect(windows.orb.visible).toBe(false);
+  inside(windows.panel.bounds, display.workArea);
+  display.workArea = { x: 0, y: 0, width: 1440, height: 900 };
+  screen.emit("display-added");
+  expect(windows.orb.visible).toBe(true);
+  expect(windows.panel.bounds).toMatchObject({ width: 620, height: 640 });
+  ctl.resize(Number.NaN, 0);
+  expect(windows.panel.bounds.width).toBe(620);
+});
+
+test("выход снимает подписки и не показывает главное окно", () => {
+  const { ctl, windows, main, open, screen } = fixture();
+  open();
+  ctl.destroy();
+  ctl.destroy();
+  expect(windows.orb.dead && windows.panel.dead).toBe(true);
+  expect(main.visible).toBe(false);
+  expect(screen.eventNames()).toEqual([]);
+  expect(main.eventNames()).toEqual([]);
+});
+
+test("малые шаги переносят сферу на соседний монитор, отключение возвращает её на основной", () => {
+  const { ctl, windows, screen, display, collapse } = fixture();
+  const second = { workArea: { x: 1440, y: -300, width: 1280, height: 1280 } };
+  screen.getDisplayNearestPoint = ({ x }) => (x >= 1440 ? second : display);
+  collapse();
+  for (let i = 0; i < 35; i++) ctl.move(3, 0);
+  inside(windows.orb.bounds, second.workArea);
+  screen.getDisplayNearestPoint = () => display;
+  screen.emit("display-removed");
+  inside(windows.orb.bounds, display.workArea);
+});
+
+test("сдвиг ради панели не меняет позицию после закрытия", () => {
+  const { ctl, windows, display, collapse } = fixture({ ...prefs, size: 112 });
+  display.workArea = { x: 0, y: 0, width: 590, height: 310 };
+  collapse();
+  ctl.move(-179, -39);
+  const anchor = windows.orb.bounds;
+  ctl.open();
+  windows.panel.ready();
+  ctl.resize(620, 640);
+  expect(windows.panel.bounds).toMatchObject({ width: 396, height: 290 });
+  expect(windows.orb.bounds).not.toEqual(anchor);
+  ctl.dismiss();
+  expect(windows.orb.bounds).toEqual(anchor);
+});
+
+test("ручное сворачивание ждёт выхода из полного экрана и допускает отмену", () => {
+  const { ctl, main, windows, collapse } = fixture();
+  main.fullscreen = true;
+  collapse();
+  expect(main.visible).toBe(true);
+  expect(windows.orb.visible).toBe(false);
+  ctl.expand();
+  main.emit("leave-full-screen");
+  expect(main.visible).toBe(true);
+  main.fullscreen = true;
+  ctl.collapse();
+  main.emit("leave-full-screen");
+  expect(main.visible).toBe(false);
+  expect(windows.orb.visible).toBe(true);
+});

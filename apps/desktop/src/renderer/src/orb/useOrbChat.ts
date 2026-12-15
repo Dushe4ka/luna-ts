@@ -1,0 +1,264 @@
+import { type LunaClient, ServerError } from "@luna/client";
+import type { SessionStore, SessionView } from "@luna/react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { OrbStatus } from "../../../shared/orb.ts";
+import { rememberTitle } from "../state/pending-titles.ts";
+import {
+  type OpenTask,
+  PERSONAL_KEY,
+  type ProjectsApi,
+  WORKING_STATUSES,
+} from "../state/projects.ts";
+import { type SessionCache, sessionKey } from "../state/session-cache.ts";
+import { invalidFile, prepareMaterial, sameFile } from "./orbMaterial.ts";
+
+interface Options {
+  client: LunaClient | null;
+  sessions: SessionCache | null;
+  projects: ProjectsApi;
+}
+
+interface OrbTask extends OpenTask {
+  project: string;
+}
+
+const empty = () => null;
+const noop = () => () => {};
+
+function lastAnswer(view: SessionView | null): string {
+  const last = view?.items.findLast((item) => item.kind === "assistant" || item.kind === "user");
+  return last?.kind === "assistant" ? last.text : "";
+}
+
+/** Одна лента для сферы и Chat. Не оставляем фоновую задачу текущей в кэше. */
+function backgroundStore(cache: SessionCache, task: OrbTask, projects: ProjectsApi) {
+  const existing = cache.peek(sessionKey(task.id, task.workdir));
+  if (existing) return existing;
+  const store = cache.open(task.id, task.workdir, false);
+  const active = projects.openedTask;
+  if (active?.id !== task.id) {
+    cache.leave(task.id, task.workdir);
+    if (active && cache.has(sessionKey(active.id, active.workdir)))
+      cache.open(active.id, active.workdir, projects.isReadOnly(active.workdir));
+  }
+  return store;
+}
+
+export function useOrbChat({ client, sessions, projects }: Options) {
+  // Пока создаётся сессия, пользователь может открыть другой чат.
+  const latestProjects = useRef(projects);
+  latestProjects.current = projects;
+  const [task, setTask] = useState<OrbTask | null>(null);
+  const [opening, setOpening] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [working, setWorking] = useState(false);
+  const operation = useRef<AbortController | null>(null);
+  const sending = useRef<SessionStore | null>(null);
+  const pending = useRef<{
+    id: string;
+    key: string;
+    text: string;
+    file: File | null;
+    materialId?: string | undefined;
+  } | null>(null);
+  const cache = sessions && !sessions.disposed && sessions.client === client ? sessions : null;
+  const key = task && sessionKey(task.id, task.workdir);
+  const store = key && cache ? cache.peek(key) : null;
+  const shown = store ?? (key ? (sessions?.peek(key) ?? sessions?.fallback(key)) : null);
+  const view = useSyncExternalStore(shown?.subscribe ?? noop, shown?.getSnapshot ?? empty);
+  const row = task && projects.sessions[task.workdir]?.find((item) => item.id === task.id);
+  const active = !!row && WORKING_STATUSES.has(row.status);
+  const answer = lastAnswer(view);
+  const waiting = !!view?.approvals.length || row?.status === "waiting";
+  const busy = working || !!view?.busy || active;
+  const failure =
+    error || view?.error || (row?.status === "error" ? "Задача завершилась с ошибкой." : "");
+  const status: OrbStatus = waiting
+    ? "waiting"
+    : busy
+      ? "working"
+      : failure
+        ? "error"
+        : answer || row?.status === "done"
+          ? "done"
+          : "idle";
+
+  useEffect(() => {
+    if (!cache) return;
+    return () => operation.current?.abort();
+  }, [cache]);
+
+  // После переподключения или вытеснения из кэша перечитываем историю по окончании хода.
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    if (!cache || !task || store || active) return;
+    backgroundStore(cache, task, projects);
+    refresh((n) => n + 1);
+  }, [cache, task, store, active, projects]);
+
+  // POST /sessions может опередить появление строки в /stream.
+  useEffect(() => {
+    if (!task || opening !== task.id) return;
+    if (projects.selected !== task.project) {
+      setOpening(null);
+    } else if (projects.tasks.some((item) => item.id === task.id)) {
+      projects.openTask(task.id);
+      setOpening(null);
+    }
+  }, [opening, projects, task]);
+
+  function openTask() {
+    if (!task) return;
+    if (task.project === PERSONAL_KEY) projects.openPersonal(task);
+    else if (
+      projects.selected === task.project &&
+      projects.tasks.some((item) => item.id === task.id)
+    )
+      projects.openTask(task.id);
+    else {
+      if (projects.selected !== task.project) projects.select(task.project);
+      setOpening(task.id);
+    }
+  }
+
+  async function run(
+    message: { text: string; file: File | null } | null,
+    accepted: () => void,
+  ): Promise<boolean> {
+    if (operation.current || busy || waiting) return false;
+    const project = projects.selectedItem ?? projects.rail.find((item) => item.kind === "personal");
+    if (!client || !cache || !project?.exists || (project.kind === "project" && !project.workdir)) {
+      setError("Для отправки нужен доступный проект и подключение к Luna.");
+      return false;
+    }
+    if (message) {
+      if (!message.text.trim() && !message.file) return false;
+      const invalid = message.file && invalidFile(message.file);
+      if (invalid) {
+        setError(invalid);
+        return false;
+      }
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    operation.current = controller;
+    setWorking(true);
+    setError("");
+    let problem = "Не удалось создать задачу.";
+    try {
+      let target = task;
+      if (!message || !target || target.project !== project.key) {
+        let made: OpenTask;
+        if (project.kind === "personal") made = await client.createPersonalSession();
+        else if (project.workdir)
+          made = { id: await client.createSession(project.workdir), workdir: project.workdir };
+        else return false;
+        if (cache.disposed || signal.aborted) return false;
+        target = { ...made, project: project.key };
+        setTask(target);
+        setOpening(null);
+        pending.current = null;
+      }
+      if (!message || signal.aborted) return false;
+      const { text, file } = message;
+      const { id } = target;
+      const feed = backgroundStore(cache, target, latestProjects.current);
+      if (feed.getSnapshot().busy) return false;
+      problem = "Не удалось подтвердить отправку. Проверьте задачу.";
+      const previous = pending.current;
+      if (previous?.id === id) {
+        const check = await client.getSubmission(id, previous.key).catch((err) => {
+          if (err instanceof ServerError && err.status === 404) return null;
+          throw err;
+        });
+        if (check && check.status !== "accepted" && check.status !== "interrupted") {
+          setError(problem);
+          return false;
+        }
+        pending.current = null;
+        if (check?.status === "accepted") {
+          await feed.loadHistory();
+          if (previous.text === text && (await sameFile(previous.file, file))) return true;
+        } else if (previous.materialId) {
+          await client.deleteDraftMaterial(id, previous.materialId).catch(() => {});
+        }
+      }
+      signal.throwIfAborted();
+      problem = "Не удалось загрузить или обработать файл.";
+      const material = file ? await prepareMaterial(client, id, file, signal) : null;
+      if (signal.aborted || cache.disposed) {
+        if (material) await client.deleteDraftMaterial(id, material.id).catch(() => {});
+        return false;
+      }
+      problem = "Не удалось подтвердить отправку. Проверьте задачу.";
+      const clientMessageId = crypto.randomUUID();
+      pending.current = { id, key: clientMessageId, text, file, materialId: material?.id };
+      sending.current = feed;
+      const confirm = () => {
+        pending.current = null;
+        rememberTitle(id, text.trim() || file?.name || "");
+        accepted();
+      };
+      const result = await feed.send(text, {
+        clientMessageId,
+        onAccepted: confirm,
+        ...(material ? { materialIds: [material.id], materials: [material] } : {}),
+      });
+      if (!pending.current) return true;
+      if (result.status === "accepted") {
+        confirm();
+        return true;
+      }
+      if (result.status === "rejected") {
+        pending.current = null;
+        if (material) await client.deleteDraftMaterial(id, material.id).catch(() => {});
+        problem =
+          result.error?.status === 422
+            ? "Эта модель не принимает изображения."
+            : "Не удалось отправить сообщение.";
+      }
+      setError(problem);
+      return false;
+    } catch {
+      if (!signal.aborted) setError(problem);
+      return false;
+    } finally {
+      sending.current = null;
+      operation.current = null;
+      setWorking(false);
+    }
+  }
+
+  // Подтверждение освобождает черновик, пока ответ продолжает поступать в общую ленту.
+  function send(text: string, file: File | null): Promise<boolean> {
+    return new Promise((resolve) => {
+      void run({ text, file }, () => resolve(true)).then(resolve, () => resolve(false));
+    });
+  }
+
+  async function stop() {
+    if (sending.current) await sending.current.cancel();
+    else if (operation.current) operation.current.abort();
+    else if (task && client && (active || view?.busy)) {
+      try {
+        await client.cancel(task.id);
+      } catch {
+        setError("Не удалось остановить задачу.");
+      }
+    }
+  }
+
+  async function newTask() {
+    await run(null, () => {});
+  }
+
+  return {
+    status,
+    answer: busy || waiting ? answer : failure || answer,
+    taskId: task?.id ?? null,
+    send,
+    stop,
+    openTask,
+    newTask,
+  };
+}

@@ -1,0 +1,176 @@
+.settings__inner:has(.orb-settings) {
+  --st-panel-max: 1060px;
+}
+.st-panel:has(.orb-settings) .st-card {
+  max-width: 640px;
+}
+.orb-settings {
+  container-type: inline-size;
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--border);
+}
+.orb-settings > .btn {
+  justify-self: start;
+}
+.orb-settings :is(.btn, .st-switch) {
+  min-height: 44px;
+}
+.orb-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 36%);
+  align-items: start;
+  gap: var(--space-6);
+}
+.orb-controls,
+.orb-demo {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+.orb-controls strong {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-4);
+}
+.orb-controls input[type="range"] {
+  width: 100%;
+  margin: 0;
+  height: 44px;
+  accent-color: var(--accent);
+}
+.orb-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+.orb-line span {
+  color: var(--text-2);
+}
+.orb-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.orb-options button {
+  flex: 1 0 auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  min-height: 44px;
+  padding-inline: var(--space-2);
+  font-size: var(--fs-13);
+}
+.orb-options button:hover,
+.orb-line .btn[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--surface-strong);
+}
+.orb-options button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg));
+}
+.orb-demo {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  background: var(--bg);
+  border-radius: var(--radius-l);
+}
+.orb-desk {
+  display: flex;
+  position: relative;
+  isolation: isolate;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  overflow: hidden;
+  height: clamp(320px, calc(100vh - 250px), 780px);
+  padding: var(--space-3);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background:
+    radial-gradient(
+      ellipse at 10% 0%,
+      color-mix(in srgb, var(--ai) 23%, transparent),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse at 95% 100%,
+      color-mix(in srgb, var(--accent) 26%, transparent),
+      transparent 70%
+    ),
+    var(--bg-2);
+}
+.orb-demo-track {
+  position: absolute;
+  inset: 68px;
+}
+.orb-sample {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border: 0;
+  background: none;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  cursor: grab;
+  touch-action: none;
+}
+.orb-sample > * {
+  pointer-events: none;
+}
+.orb-desk[data-open="true"] .orb-demo-track,
+.orb-desk[data-open="true"] .orb-sample {
+  position: static;
+  transform: none;
+  cursor: pointer;
+}
+.orb-example {
+  max-height: 100%;
+  max-width: 100%;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+}
+.orb-example > * {
+  max-width: 100%;
+}
+@container (max-width: 779px) {
+  .orb-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .orb-desk {
+    height: clamp(320px, 46vh, 560px);
+  }
+  .orb-controls {
+    scroll-margin-top: calc(46vh + 190px);
+  }
+  .orb-controls :focus {
+    scroll-margin-top: calc(46vh + 190px);
+  }
+}
+@container (min-width: 520px) and (max-width: 779px) {
+  .orb-desk[data-open="true"] {
+    flex-direction: row;
+  }
+  .orb-example {
+    min-width: 0;
+  }
+}
+@media (max-height: 650px) {
+  .orb-demo {
+    position: static;
+  }
+}

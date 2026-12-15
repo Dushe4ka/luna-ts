@@ -1,0 +1,286 @@
+.orb-quick {
+  --ice: color-mix(in srgb, var(--orb-core-2), cyan 25%);
+  --lilac: color-mix(in srgb, var(--ai), var(--full-access) 23%);
+  --wash: color-mix(in srgb, var(--text) 7%, transparent);
+  --signal: var(--success);
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  padding: 8px;
+  border: 1.5px solid transparent;
+  border-radius: 33px;
+  background:
+    linear-gradient(
+      112deg,
+      color-mix(in srgb, var(--bg-2), var(--orb-core-4) 42%),
+      color-mix(in srgb, var(--bg-2), var(--ai) 8%)
+    )
+    padding-box,
+    linear-gradient(125deg, var(--ice), var(--orb-core-3) 32%, var(--ai) 66%, var(--lilac))
+    border-box;
+  box-shadow:
+    var(--shadow-2),
+    0 0 22px var(--orb-glow);
+  color: var(--text);
+  font: 14px / 1.45 var(--font);
+  text-align: left;
+  -webkit-app-region: no-drag;
+}
+.orb-quick[data-wide="true"] {
+  border-radius: 25px;
+}
+.orb-quick[data-status="waiting"] {
+  --signal: var(--warning);
+}
+.orb-quick[data-status="error"] {
+  --signal: var(--danger);
+}
+.orb-quick[data-status="paused"] {
+  --signal: var(--text-2);
+}
+.orb-quick[data-status="working"],
+.orb-quick:has([aria-pressed="true"]) {
+  --signal: var(--ai);
+}
+.orb-quick > :where(*) {
+  flex: none;
+}
+.orb-quick button,
+.orb-quick textarea {
+  border: none;
+  margin: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+}
+.orb-quick button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.orb-quick button:where(:disabled) {
+  opacity: 0.62;
+  cursor: default;
+}
+.orb-quick button:where(:enabled:hover),
+.orb-quick button:where([aria-expanded="true"]) {
+  box-shadow: inset 0 0 0 100px var(--border);
+}
+.orb-quick button:where(:enabled:active) {
+  filter: brightness(0.85);
+}
+.orb-quick :focus-visible {
+  outline: 2px solid var(--ice);
+  outline-offset: -2px;
+}
+
+.orb-quick[data-view="menu"] {
+  border-radius: 18px;
+}
+.orb-quick:where([data-view="menu"]) > button {
+  place-items: center start;
+  padding: 4px 10px;
+  text-align: left;
+  border-radius: 10px;
+  font-size: 13px;
+}
+.orb-quick hr {
+  margin: 4px 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+}
+.orb-quick [data-action="quit"] {
+  color: var(--danger);
+}
+
+.oq-head,
+.oq-file,
+.oq-prompt,
+.oq-row {
+  display: flex;
+  align-items: center;
+}
+.oq-head {
+  padding-left: 12px;
+}
+.oq-head span {
+  margin: 0 auto 0 10px;
+  color: var(--orb-core-2);
+  font-size: 12px;
+}
+.oq-head span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  background: var(--signal);
+  border-radius: 50%;
+}
+.oq-answer {
+  flex: 0 1 auto;
+  min-height: 1lh;
+  margin: 4px 12px 8px;
+  overflow: auto;
+  scrollbar-width: thin;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.oq-answer:has(~ .oq-file) {
+  min-height: 2lh;
+}
+.oq-file,
+.oq-row {
+  margin: 0 4px 6px;
+  gap: 4px;
+}
+.oq-file {
+  padding-left: 10px;
+  gap: 8px;
+  background: var(--wash);
+  border-radius: 14px;
+}
+.oq-file span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.oq-row {
+  flex-wrap: wrap;
+}
+.oq-row button {
+  flex: 1 0 auto;
+  padding-inline: 6px;
+  background: var(--wash);
+  border-radius: 14px;
+  font-size: 12px;
+}
+.oq-prompt {
+  flex: 0 1 auto;
+  min-height: 44px;
+  gap: 1px;
+  border-radius: 25px;
+}
+:where(.orb-quick[data-wide="true"]) .oq-prompt {
+  background: var(--wash);
+  border-radius: 18px;
+}
+.oq-prompt:focus-within {
+  box-shadow: 0 0 0 1px var(--orb-glow);
+}
+.oq-prompt [aria-expanded] {
+  color: var(--ice);
+}
+.oq-prompt textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  resize: none;
+  scrollbar-width: thin;
+  font-size: 15px;
+  line-height: 23px;
+}
+.oq-prompt textarea:not([rows="1"]) {
+  align-self: stretch;
+}
+.oq-prompt textarea::placeholder {
+  color: var(--orb-core-2);
+}
+.oq-prompt [data-action="mic"] {
+  background: var(--wash);
+  margin-right: 5px;
+}
+.oq-prompt button[aria-pressed="true"] {
+  background: var(--lilac);
+  color: var(--bg);
+}
+.oq-prompt button:is([data-action="send"], [data-action="stop"]) {
+  background: linear-gradient(145deg, var(--ice), var(--ai) 65%, var(--lilac));
+  color: var(--bg);
+}
+.oq-prompt button:is([data-action="send"], [data-action="stop"]):enabled:hover {
+  filter: brightness(1.12);
+}
+
+@container (max-width: 360px) {
+  .oq-prompt [data-action="mic"] {
+    margin-right: 0;
+  }
+  .oq-row button {
+    padding-inline: 3px;
+  }
+}
+@container (max-width: 260px) {
+  .oq-prompt {
+    min-height: 90px;
+    flex-wrap: wrap;
+  }
+  .oq-prompt textarea {
+    order: -1;
+    flex-basis: 100%;
+  }
+  .oq-prompt button:last-child {
+    margin-left: auto;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] {
+    animation: oq-reveal 240ms ease-out;
+    transition: border-radius 240ms;
+  }
+  :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] [aria-pressed="true"] {
+    animation: oq-listening 1s ease-in-out infinite alternate;
+  }
+}
+@keyframes oq-reveal {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+@keyframes oq-listening {
+  to {
+    box-shadow: 0 0 12px var(--lilac);
+  }
+}
+
+.oq-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 38px;
+}
+.oq-wave span {
+  width: 3px;
+  border-radius: 4px;
+  background: linear-gradient(var(--ice), var(--lilac));
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] .oq-wave span {
+    animation: oq-wave 0.48s ease-in-out infinite alternate;
+  }
+}
+@keyframes oq-wave {
+  from {
+    transform: scaleY(0.33);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
