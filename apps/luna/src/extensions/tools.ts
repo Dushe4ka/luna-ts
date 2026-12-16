@@ -8,6 +8,7 @@
 import {
   fail,
   jsonTool,
+  loadMcpConfig,
   type McpServerSpec,
   ok,
   optStr,
@@ -19,7 +20,7 @@ import type { LiveExtensions } from "../agent.ts";
 import { userOffline } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { isRemoteSource, mcpOfflineWarning, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
-import { addMcpServer, loadMcp, removeMcpServer } from "./mcp.ts";
+import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "./mcp.ts";
 import { knownMcp, knownSkills, resolveMcp } from "./registry.ts";
 import { installSkill, listSkills, removeSkill } from "./skills.ts";
 import { makeWebSearch } from "./websearch.ts";
@@ -139,6 +140,12 @@ function manageMcp(live: LiveExtensions, env: Env, offline: boolean): Tool {
       }
       // пользовательский mcp.json (Python `project=False`); `${VAR}` пишется и подключается
       // как есть — mcpAdded разворачивает и редактирует сам
+      // Не стирать ручные переменные и не переносить их в другую команду.
+      const existing = loadMcpConfig([mcpFiles(root, env)[0]], {})[name];
+      if (existing?.env !== undefined || existing?.headers !== undefined)
+        return fail(
+          "This MCP server has env or headers. Edit its existing mcp.json entry instead of replacing it.",
+        );
       addMcpServer(name, spec, { workdir: root, env });
       // офлайн: сервер добавляется, но предупреждение о npx/uvx идёт в ответе
       const warning = offline ? mcpOfflineWarning(commandLine(spec)) : null;

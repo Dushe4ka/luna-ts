@@ -693,3 +693,64 @@ describe("McpManager.connect / disconnect", () => {
     expect(m.tools).toEqual([]);
   });
 });
+
+test("mcp.json с BOM → stdio в другом cwd: явные переменные, ссылка на ключ и изоляция", async () => {
+  const config = join(cwd, "windows-env.json");
+  const secret = "fixture-only";
+  const parent = { ...process.env, TEST_DEMO_KEY: secret, OTHER_TEST_KEY: "hidden" };
+  writeFileSync(
+    config,
+    `\uFEFF${JSON.stringify({
+      mcpServers: {
+        demo: {
+          command: BUN,
+          args: [SERVER],
+          cwd: cwd,
+          env: {
+            DEMO_VERIFY_SSL: false,
+            DEMO_TOKEN: `\${TEST_DEMO_KEY}`,
+            API_KEY: "literal-fixture",
+            DEMO_BASE_URL: "https://example.invalid",
+          },
+        },
+      },
+    })}`,
+  );
+  const m = manager(loadMcpConfig([config], parent), { env: parent });
+  try {
+    const echo = byName(await m.start()).get("demo_env_var") as Tool;
+    for (const [name, expected] of Object.entries({
+      DEMO_VERIFY_SSL: "false",
+      DEMO_TOKEN: secret,
+      API_KEY: "literal-fixture",
+      DEMO_BASE_URL: "https://example.invalid",
+      OTHER_TEST_KEY: "",
+      TEST_DEMO_KEY: "",
+    }))
+      expect(textOf(await echo.invoke(ctx(), { name }))).toBe(expected);
+  } finally {
+    await m.close();
+  }
+});
+
+test("секреты из буквального env скрыты при ошибке запуска", async () => {
+  const value = "secret-fake-literal-123";
+  const warnings: string[] = [];
+  const m = manager(
+    {
+      bad: {
+        command: BUN,
+        args: ["-e", "console.error(process.env.DEMO_PASSWORD);process.exit(1)"],
+        env: { DEMO_PASSWORD: value },
+      },
+    },
+    { onWarn: (s) => warnings.push(s) },
+  );
+  try {
+    expect(await m.start()).toEqual([]);
+    expect(warnings.length).toBe(1);
+    expect(JSON.stringify([warnings, m.status()])).not.toContain(value);
+  } finally {
+    await m.close();
+  }
+});

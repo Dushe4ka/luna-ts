@@ -8,6 +8,7 @@ import type { OpenTask } from "../../state/projects.ts";
 import { AskLuna } from "./AskLuna.tsx";
 import { Card, SectionHead, Switch } from "./controls.tsx";
 import { ExtensionForm } from "./ExtensionForm.tsx";
+import { ServiceEditor } from "./ServiceEditor.tsx";
 import { type SelectedSkill, SkillEditor } from "./SkillEditor.tsx";
 import "./extensions.css";
 
@@ -113,6 +114,7 @@ export function Extensions({
       </button>
     );
   }
+  const [service, setService] = useState<{ session: string; title: string; shadowed: boolean }>();
   const [asking, setAsking] = useState(false);
   const [saved, setSaved] = useState(false);
   const panel = useRef<HTMLElement>(null);
@@ -300,10 +302,10 @@ export function Extensions({
                 <div className="ext-group">
                   <h3>Встроенные</h3>
                   <p className="st-hint">
-                    Работают без интернета. Настройки действуют для всех проектов на этом
+                    Установлены вместе с Luna. Настройки действуют для всех проектов на этом
                     компьютере.
                   </p>
-                  {(["skill", "mcp"] as const).map((kind) => {
+                  {(["mcp", "skill"] as const).map((kind) => {
                     const items = builtins.filter((item) => item.kind === kind);
                     if (!items.length) return null;
                     return (
@@ -326,6 +328,14 @@ export function Extensions({
                                 disabled={busy}
                                 onChange={(enabled) => {
                                   setSaved(false);
+                                  if (enabled && item.configurable && !item.configured) {
+                                    setService({
+                                      session: task.id,
+                                      title: item.title,
+                                      shadowed: item.shadowed,
+                                    });
+                                    return;
+                                  }
                                   void change({
                                     action: "builtin",
                                     kind: item.kind,
@@ -334,6 +344,23 @@ export function Extensions({
                                   });
                                 }}
                               />
+                              {item.configurable && (
+                                <button
+                                  type="button"
+                                  className="btn ext-open"
+                                  disabled={busy}
+                                  aria-label={`Настроить ${item.title}`}
+                                  onClick={() =>
+                                    setService({
+                                      session: task.id,
+                                      title: item.title,
+                                      shadowed: item.shadowed,
+                                    })
+                                  }
+                                >
+                                  Настроить
+                                </button>
+                              )}
                               {kind === "skill" && edit(item.name, item.title, "builtin")}
                             </div>
                           ))}
@@ -440,6 +467,20 @@ export function Extensions({
                 ? "Запись изменилась. Вернитесь к расширениям и обновите список перед заменой."
                 : error}
             </p>
+          )}
+          {service && service.session === task.id && (
+            <ServiceEditor
+              key={task.id}
+              client={client}
+              {...service}
+              close={(changed) => {
+                setService(undefined);
+                if (changed) {
+                  setSaved(true);
+                  refresh();
+                }
+              }}
+            />
           )}
           {selected && selected.session === task.id && (
             <SkillEditor skill={selected} client={client} close={() => select(undefined)} />

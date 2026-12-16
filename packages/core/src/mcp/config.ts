@@ -122,10 +122,26 @@ function readDoc(path: string): unknown {
     throw new McpConfigError(`cannot read ${path}: ${errorText(err)}`);
   }
   try {
-    return JSON.parse(text);
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch (err) {
     throw new McpJsonError(path, errorText(err));
   }
+}
+
+/** Только пользовательский конфиг. Переменные встроенного сервера не наследует проектный. */
+export function builtinEnv(path: string, name: string, environ: Environ): Record<string, string> {
+  const doc = readDoc(path);
+  if (!isObject(doc) || !isObject(doc.builtinEnv) || !Object.hasOwn(doc.builtinEnv, name))
+    return {};
+  const values = expandEnv(doc.builtinEnv[name], environ);
+  if (!isObject(values)) throw new McpConfigError("Invalid builtinEnv");
+  return Object.fromEntries(
+    Object.entries(values).map(([key, value]) => {
+      if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
+        throw new McpConfigError("Invalid builtinEnv value");
+      return [key, String(value)];
+    }),
+  );
 }
 
 /** `mcpServers` файла: нет файла или не объект — `{}` (Python `_read`). */

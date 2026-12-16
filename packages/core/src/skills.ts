@@ -75,7 +75,7 @@ export interface SkillDest {
 /** Каталог скилов с областью; более поздний в списке перекрывает имя из раннего. */
 export interface SkillDir extends SkillDest {
   readonly scope: SkillScope;
-  readonly embedded?: readonly { name: string; description: string; body: string }[];
+  readonly embedded?: readonly { name: string; description: string; body: string; path?: string }[];
   readonly included?: ReadonlySet<string>;
   readonly enabled?: (name: string) => boolean;
 }
@@ -203,9 +203,9 @@ function skillFile(skill: string, realRoot: string | null): string | null {
 function scan(dirs: readonly SkillDir[]): Found[] {
   const found = new Map<string, Found>();
   for (const dir of dirs) {
-    for (const { name, description, body } of dir.embedded ?? []) {
+    for (const { name, description, body, path } of dir.embedded ?? []) {
       found.set(name, {
-        info: { name, description, path: `builtin:${name}`, scope: "builtin" },
+        info: { name, description, path: path ?? `builtin:${name}`, scope: "builtin" },
         realRoot: null,
         embeddedBody: body,
       });

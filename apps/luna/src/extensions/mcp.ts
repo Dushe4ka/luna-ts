@@ -5,6 +5,7 @@
 import { join, resolve } from "node:path";
 import {
   addServer,
+  builtinEnv,
   envRedactions,
   loadMcpConfig,
   McpConfigError,
@@ -14,8 +15,9 @@ import {
   userConfigDir,
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
-import { lunaCommand } from "../server/executable.ts";
 import { builtinMcp } from "./builtins.ts";
+import { piPack, piSpec } from "./pi-pack.ts";
+import { hasProfile, serviceProfile } from "./service.ts";
 import { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
@@ -41,6 +43,11 @@ export function mcpSnapshot(
     const [user, project] = mcpFiles(workdir, env);
     const local = trusted ? loadMcpConfig([project], env) : {};
     const merged = { ...loadMcpConfig([user], env), ...local };
+    const saved = piPack?.service && hasProfile(env, piPack.service) ? piPack.service : null;
+    if (saved) {
+      delete merged[saved.name];
+      delete local[saved.name];
+    }
     const configured = new Set(Object.keys(merged));
     for (const name of configured) {
       const scope = Object.hasOwn(local, name) ? "project" : "user";
@@ -48,9 +55,16 @@ export function mcpSnapshot(
     }
     for (const { name } of builtinMcp) {
       if (configured.has(name) || !enabled({ scope: "builtin", kind: "mcp", name })) continue;
-      const [command, ...args] = lunaCommand("__offline-mcp", name);
-      if (!command) throw new LunaConfigError("Missing Luna executable");
-      merged[name] = { command, args };
+      if (!piPack) continue;
+      if (saved && name === saved.name) {
+        try {
+          merged[name] = serviceProfile({ root: piPack.root, service: saved }, env).spec();
+        } catch {
+          /* Нельзя прочитать профиль — не запускать и не подменять одноимённым сервером. */ continue;
+        }
+      } else {
+        merged[name] = piSpec(piPack.root, name, env, builtinEnv(user, name, env));
+      }
       configured.add(name);
     }
     return { servers: merged, configured, projectNames: new Set(Object.keys(local)) };

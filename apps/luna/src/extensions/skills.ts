@@ -17,6 +17,7 @@ import {
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
 import { builtinSkills } from "./builtin-skills.ts";
+import { piPack, piSkillContext } from "./pi-pack.ts";
 import { resolveSkill } from "./registry.ts";
 import { effectiveBuiltin } from "./skill-editor.ts";
 import type { switches } from "./switches.ts";
@@ -129,7 +130,14 @@ export function skillSnapshot(workdir: string, env: Env, enabled: ReturnType<typ
   refresh();
   const embedded = builtinSkills
     .filter(({ name }) => enabled({ kind: "skill", scope: "builtin", name }))
-    .map((skill) => effectiveBuiltin(skill, env));
+    .map((skill) => {
+      const effective = effectiveBuiltin(skill, env);
+      if (!piPack || !skill.path) return effective;
+      return {
+        ...effective,
+        description: `${skill.description} ${piSkillContext(piPack.root, skill.path)}`,
+      };
+    });
   const dirs = () =>
     sources.map((dir) => ({
       ...dir,

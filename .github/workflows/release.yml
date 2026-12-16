@@ -27,6 +27,14 @@ jobs:
       # версия приложения берётся из тега desktop-vX.Y.Z
       - run: bun run desktop:dist -- --publish never -c.extraMetadata.version=${GITHUB_REF_NAME#desktop-v}
         shell: bash
+      - name: Verify public Windows extensions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pi = "apps/desktop/dist/win-unpacked/resources/luna/pi"
+          if ((Get-Content "$pi/edition.txt" -Raw).Trim() -ne "public") { throw "Unexpected edition" }
+          if (Test-Path "$pi/service.json") { throw "Unexpected service profile" }
+          if (@(Get-ChildItem "$pi/skills/*/*/SKILL.md").Count -ne 12) { throw "Missing skills" }
       # битый образ не должен попасть в релиз; на раннере должен быть ровно один dmg
       - if: runner.os == 'macOS'
         run: |

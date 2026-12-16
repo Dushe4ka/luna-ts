@@ -70,7 +70,13 @@ export function stdioEnv(
     if (value === undefined || value.startsWith("()")) continue;
     env[name] = value;
   }
-  return { ...env, ...(specEnv ?? {}) };
+  // На Windows Path и PATH — одно имя. Иначе при запуске могла победить копия родителя.
+  const explicit = Object.entries(specEnv ?? {}).map(([name, value]) => {
+    if (!name || /[=\0]/.test(name) || value.includes("\0"))
+      throw new Error("Invalid MCP environment entry");
+    return [IS_WIN ? name.toUpperCase() : name, value];
+  });
+  return { ...env, ...Object.fromEntries(explicit) };
 }
 
 export interface StdioServerSpec {

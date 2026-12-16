@@ -33,6 +33,8 @@ import {
   Review,
   ReviewAction,
   ReviewQuery,
+  ServiceRequest,
+  ServiceState,
   SessionStatusRow,
   type Settings,
   type SettingsPatch,
@@ -427,6 +429,20 @@ export class LunaClient {
   async extensions(sessionId: string): Promise<ExtensionList> {
     const path = `/sessions/${seg(sessionId)}/extensions`;
     return validated(ExtensionList, await this.json("GET", path), "extensions");
+  }
+
+  async serviceSettings(
+    sessionId: string,
+    operation: ServiceRequest,
+    signal?: AbortSignal,
+  ): Promise<ServiceState> {
+    const path = `/sessions/${seg(sessionId)}/extensions/service`;
+    const body = validated(ServiceRequest, operation, "service request");
+    return validated(
+      ServiceState,
+      await this.json("POST", path, { body }, 60000, signal),
+      "service settings",
+    );
   }
 
   async skillDocument(sessionId: string, operation: SkillOperation): Promise<SkillDocument> {

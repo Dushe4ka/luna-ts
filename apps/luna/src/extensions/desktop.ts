@@ -16,6 +16,8 @@ import { withFileLock } from "../config/files.ts";
 import { isRemoteSource, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
 import { builtinItems } from "./builtins.ts";
 import { mcpFiles } from "./mcp.ts";
+import { piPack } from "./pi-pack.ts";
+import { hasProfile } from "./service.ts";
 import { installSkill, listSkills } from "./skills.ts";
 import { setEnabled, switches } from "./switches.ts";
 
@@ -41,8 +43,12 @@ export function extensionItems(workdir: string, env: Env): ExtensionItem[] {
     const project = new Set(
       items.filter((i) => i.scope === "project").map((i) => `${i.kind}/${i.name}`),
     );
+    const preferred =
+      piPack?.service && hasProfile(env, piPack.service) ? piPack.service.name : null;
     for (const item of items) {
-      item.shadowed = item.scope === "user" && project.has(`${item.kind}/${item.name}`);
+      item.shadowed =
+        (item.kind === "mcp" && item.name === preferred) ||
+        (item.scope === "user" && project.has(`${item.kind}/${item.name}`));
       if (item.kind === "mcp") item.status = item.enabled && !item.shadowed ? "pending" : "offline";
     }
     return items;
