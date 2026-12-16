@@ -256,10 +256,6 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
       return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });
     },
     // скрытая (нет в USAGE): смоук собранного бинарника проверяет, что OpenTUI встроен
-    "__offline-mcp":
-      async () =>
-      async ([id]: string[]) =>
-        (await import("./extensions/offline-mcp.ts")).runOfflineMcp(id ?? ""),
     "__tui-selfcheck": async () => (await import("./tui/selfcheck.tsx")).runTuiSelfcheck,
   },
 );

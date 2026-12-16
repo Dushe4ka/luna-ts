@@ -23,6 +23,7 @@ import {
 } from "@luna/core";
 import { defaultConcurrency, loadConfig } from "../config/config.ts";
 import { weeklyDistill } from "../extensions/autoprofiles.ts";
+import { piPack } from "../extensions/pi-pack.ts";
 import { CANCEL_SIGNALS } from "../signals.ts";
 import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
@@ -111,7 +112,14 @@ const REPO_ROOT = join(import.meta.dir, "..", "..", "..", "..");
 export function codeFingerprint(): number {
   if (isCompiled()) {
     const st = statSync(process.execPath);
-    return Math.max(st.mtimeMs, st.ctimeMs);
+    const stamp = Math.max(st.mtimeMs, st.ctimeMs);
+    // Один бинарник поставляется с разными наборами ресурсов. Не переиспользуем сервер другой редакции.
+    return piPack
+      ? createHash("sha256")
+          .update(`${stamp}:${piPack.service?.name ?? "public"}:${piPack.root}`)
+          .digest()
+          .readUIntBE(0, 6)
+      : stamp;
   }
   let latest = 0;
   let count = 0;

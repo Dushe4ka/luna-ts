@@ -54,6 +54,8 @@ export const ExtensionList = z.object({
     .array(
       ExtensionItem.omit({ scope: true, revision: true }).extend({
         title: z.string(),
+        configurable: z.boolean().optional(),
+        configured: z.boolean().optional(),
         description: z.string(),
       }),
     )
@@ -125,3 +127,72 @@ export const SkillOperation = z.discriminatedUnion("action", [
 export type SkillOperation = z.output<typeof SkillOperation>;
 export const SkillDocument = z.object({ body: z.string(), revision, customized: z.boolean() });
 export type SkillDocument = z.output<typeof SkillDocument>;
+
+// Профиль подключения существует только в сборке с дополнительным сервером.
+// Значение секрета разрешено только во входящем запросе.
+const serviceFields = {
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2048)
+    .refine((text) => {
+      try {
+        const url = new URL(text);
+        return (
+          url.protocol === "https:" &&
+          !url.username &&
+          !url.password &&
+          !url.search &&
+          !url.hash &&
+          !/[\s\\\0]/.test(text)
+        );
+      } catch {
+        return false;
+      }
+    }),
+  auth: z.enum(["password", "token", "cookie", "none"]),
+  user: z
+    .string()
+    .trim()
+    .max(256)
+    .regex(/^[^\r\n\0]*$/),
+  verify: z.boolean(),
+  ca: z
+    .string()
+    .trim()
+    .max(4096)
+    .regex(/^[^\r\n\0]*$/),
+  timeout: z.number().int().min(1).max(600),
+};
+export const ServiceFields = z.strictObject(serviceFields);
+export type ServiceFields = z.output<typeof ServiceFields>;
+export const ServiceState = ServiceFields.extend({
+  unreadable: z.boolean().optional(),
+  saved: z.boolean(),
+  revision: z.string(),
+  hasSecret: z.boolean(),
+});
+export type ServiceState = z.output<typeof ServiceState>;
+export const ServiceProfile = ServiceFields.extend({
+  secret: z
+    .string()
+    .max(16384)
+    .regex(/^[^\r\n\0]*$/),
+});
+export type ServiceProfile = z.output<typeof ServiceProfile>;
+export const ServiceRequest = z.union([
+  z.strictObject({ action: z.literal("read") }),
+  z.strictObject({ action: z.literal("clear"), revision: z.string() }),
+  ServiceProfile.extend({ action: z.enum(["save", "test"]), revision: z.string() }),
+]);
+export type ServiceRequest = z.output<typeof ServiceRequest>;
+export function sameService(a: ServiceFields, b: ServiceFields) {
+  return (
+    a.url === b.url &&
+    a.auth === b.auth &&
+    a.user === b.user &&
+    a.verify === b.verify &&
+    a.ca === b.ca
+  );
+}

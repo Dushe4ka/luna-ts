@@ -69,6 +69,7 @@ describe("stdioEnv", () => {
   });
 
   test.skipIf(!IS_WIN)("Windows: parent names match case-insensitively", () => {
+    expect(stdioEnv({ Path: "explicit" }, { PATH: "inherited" })).toEqual({ PATH: "explicit" });
     expect(stdioEnv(undefined, { Path: "C:\\bin", SystemRoot: "C:\\Windows" })).toEqual({
       PATH: "C:\\bin",
       SYSTEMROOT: "C:\\Windows",

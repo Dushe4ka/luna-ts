@@ -187,3 +187,76 @@
 .ext-open {
   color: var(--accent);
 }
+
+.service-editor {
+  width: min(520px, 94vw);
+}
+.service-scroll {
+  overflow: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+.service-editor header,
+.service-editor footer {
+  flex-shrink: 0;
+}
+.service-fields {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border: 0;
+  min-height: 0;
+  min-width: 0;
+  gap: var(--space-4);
+  padding: 5px;
+}
+.service-editor footer {
+  justify-content: space-between;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.service-editor button,
+.service-editor .st-input {
+  min-width: 44px;
+  min-height: 44px;
+}
+.service-secret {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.service-secret input {
+  flex: 1;
+  min-width: 0;
+}
+.service-fields details {
+  border-top: 1px solid var(--border);
+}
+.service-fields summary {
+  cursor: pointer;
+  padding-block: 12px;
+  min-height: 44px;
+  font-weight: 600;
+}
+.service-fields details .st-field {
+  margin-top: var(--space-3);
+}
+.service-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+}
+.service-check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.service-clear {
+  align-self: flex-start;
+}
+@media (max-width: 440px) {
+  .service-editor footer button {
+    flex: 1 1 100%;
+  }
+}

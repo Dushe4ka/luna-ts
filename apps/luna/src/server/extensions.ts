@@ -1,10 +1,12 @@
 /** Расширения доверенной сессии. Просмотр не создаёт агента и не запускает MCP. */
 import { McpRevisionConflict, realpathLoose } from "@luna/core";
-import { ExtensionChange, ExtensionList, SkillOperation } from "@luna/protocol";
+import { ExtensionChange, ExtensionList, ServiceRequest, SkillOperation } from "@luna/protocol";
 import type { Hono } from "hono";
 import { loadConfig } from "../config/config.ts";
 import { builtinItems } from "../extensions/builtins.ts";
 import { applyExtension, extensionItems } from "../extensions/desktop.ts";
+import { piPack } from "../extensions/pi-pack.ts";
+import { ServiceError, serviceProfile } from "../extensions/service.ts";
 import { editSkill, SkillConflict } from "../extensions/skill-editor.ts";
 import { isRemoteSource } from "../offline.ts";
 import type { ServerState } from "./app.ts";
@@ -21,6 +23,32 @@ function sameProject(a: string, b: string): boolean {
 
 export function extensionRoutes(app: Hono, state: ServerState): void {
   const { env, runtimes } = state;
+  app.post("/sessions/:id/extensions/service", async (c) => {
+    const id = c.req.param("id");
+    const session = state.log.info(id);
+    if (!piPack?.service || !session || runtimes.deleting.has(id))
+      return c.json({ error: "not_found" }, 404);
+    const denied = trustError(state.trustCheck, session.workdir);
+    if (denied) return denied;
+    const op = ServiceRequest.safeParse(await c.req.json().catch(() => null));
+    if (!op.success) return c.json({ error: "invalid_service" }, 400);
+    c.header("Cache-Control", "no-store");
+    try {
+      const result = await serviceProfile({ root: piPack.root, service: piPack.service }, env).run(
+        op.data,
+        session.workdir,
+        c.req.raw.signal,
+      );
+      if (op.data.action === "save" || op.data.action === "clear")
+        for (const runtime of runtimes.all()) runtime.invalidateExtensions();
+      return c.json(result);
+    } catch (error) {
+      return c.json(
+        { error: error instanceof ServiceError ? error.message : "service_unavailable" },
+        400,
+      );
+    }
+  });
   app.post("/sessions/:id/extensions/skill", async (c) => {
     const id = c.req.param("id");
     const parsed = SkillOperation.safeParse(await c.req.json().catch(() => null));

@@ -1,26 +1,10 @@
 import type { ExtensionItem } from "@luna/protocol";
 import { builtinSkills } from "./builtin-skills.ts";
+import { piPack } from "./pi-pack.ts";
+import { hasProfile } from "./service.ts";
 import { switches } from "./switches.ts";
 
-export const builtinMcp = [
-  {
-    name: "luna-wireshark",
-    title: "Wireshark · сводка CSV",
-    description:
-      "Статистика протоколов, размеров и времени по тексту таблицы, экспортированной из Wireshark. Без захвата трафика.",
-  },
-  {
-    name: "luna-ida",
-    title: "IDA Pro · инвентаризация",
-    description:
-      "Сводка по выгруженному списку функций с именами и размерами. Без подключения к открытой базе IDA.",
-  },
-  {
-    name: "luna-stats",
-    title: "Описательная статистика",
-    description: "Рассчитывает показатели по переданному ряду чисел локально.",
-  },
-];
+export const builtinMcp = piPack?.servers ?? [];
 
 export function builtinItems(
   workdir: string,
@@ -35,11 +19,17 @@ export function builtinItems(
       description,
       kind: "skill" as const,
     })),
-    ...builtinMcp.map((m) => ({ ...m, kind: "mcp" as const })),
+    ...builtinMcp.map((m) => ({
+      ...m,
+      kind: "mcp" as const,
+      ...(m.name === piPack?.service?.name
+        ? { configurable: true, configured: hasProfile(env, piPack.service) }
+        : {}),
+    })),
   ].map((entry) => ({
     ...entry,
     enabled: enabled({ ...entry, scope: "builtin" }),
-    shadowed: items.some((i) => i.kind === entry.kind && i.name === entry.name),
+    shadowed: items.some((i) => !i.shadowed && i.kind === entry.kind && i.name === entry.name),
     status: undefined as ExtensionItem["status"],
   }));
 }

@@ -8,7 +8,13 @@ import { withDom } from "./setup.ts";
 
 withDom();
 
-async function mount(offline = false, fail = false, overrides: Partial<ExtensionList> = {}) {
+async function mount(
+  offline = false,
+  fail = false,
+  overrides: Partial<ExtensionList> = {},
+  skillDocument?: LunaClient["skillDocument"],
+  serviceSettings?: LunaClient["serviceSettings"],
+) {
   const calls: ExtensionChange[] = [];
   const list: ExtensionList = {
     offline,
@@ -28,6 +34,8 @@ async function mount(offline = false, fail = false, overrides: Partial<Extension
   };
   const client = {
     extensions: async () => list,
+    skillDocument,
+    serviceSettings,
     changeExtension: async (id: string, input: ExtensionChange) => {
       expect(id).toBe("s");
       calls.push(input);
@@ -199,7 +207,7 @@ test("встроенные работают офлайн, установленн
       },
     ],
   });
-  expect(ui.getByText(/работают без интернета.*всех проектов/i)).toBeTruthy();
+  expect(ui.getByText(/установлены вместе с Luna.*всех проектов/i)).toBeTruthy();
   expect(ui.getAllByRole("switch")).toHaveLength(4);
   expect(ui.getAllByRole("switch")[0]?.closest("label")?.textContent).toContain("docs");
   const skill = ui.getByRole("switch", { name: /Отчёт.*Составляет/ });
@@ -222,6 +230,40 @@ test("встроенные работают офлайн, установленн
   ]);
 });
 
+test("редактор встроенного скила восстанавливает оригинал после подтверждения", async () => {
+  const skill = {
+    kind: "skill" as const,
+    name: "sample",
+    title: "Пример",
+    description: "Тестовый скил",
+    enabled: false,
+    shadowed: false,
+  };
+  const revision = "a".repeat(64);
+  const { ui, click } = await mount(
+    true,
+    false,
+    { items: [], builtins: [skill] },
+    async (id, op) => {
+      expect(id).toBe("s");
+      const ref = { scope: "builtin", name: skill.name } as const;
+      if (op.action === "read") {
+        expect(op).toEqual({ ...ref, action: "read" });
+        return { body: "Моя версия", revision, customized: true };
+      }
+      expect(op).toEqual({ ...ref, action: "reset", revision });
+      return { body: "Оригинал", revision: "b".repeat(64), customized: false };
+    },
+  );
+  await act(async () => click("Открыть скил «Пример» · Встроенный"));
+  const instructions = ui.getByLabelText("Инструкции для Luna");
+  expect(instructions).toHaveProperty("value", "Моя версия");
+  click("Вернуть оригинал");
+  await act(async () => click("Восстановить"));
+  expect(instructions).toHaveProperty("value", "Оригинал");
+  expect(ui.queryByText("Вернуть оригинал")).toBeNull();
+});
+
 test("только встроенный MCP: виден статус, нет пустой группы скилов", async () => {
   const { ui } = await mount(false, false, {
     items: [],
@@ -240,4 +282,63 @@ test("только встроенный MCP: виден статус, нет п�
   expect(ui.getByRole("switch", { name: /Файлы.*Подключён/ })).toBeTruthy();
   expect(ui.queryByText("Скилы")).toBeNull();
   expect(ui.queryByText("Пока нет скилов и MCP.")).toBeNull();
+});
+
+test("настройки встроенного MCP: включение открывает форму, проверка отделена от записи", async () => {
+  const operations: unknown[] = [];
+  const fields = {
+    url: "https://test.invalid",
+    auth: "password" as const,
+    user: "",
+    verify: true,
+    ca: "",
+    timeout: 120,
+  };
+  const { ui, click, calls, enter } = await mount(
+    true,
+    false,
+    {
+      items: [],
+      builtins: [
+        {
+          name: "sample",
+          title: "Сервис",
+          kind: "mcp",
+          enabled: false,
+          shadowed: false,
+          configurable: true,
+          description: "Пример",
+        },
+      ],
+    },
+    undefined,
+    async (_, op) => {
+      operations.push(op);
+      return { ...fields, revision: "test", saved: false, hasSecret: false };
+    },
+  );
+  await act(async () => fireEvent.click(ui.getByRole("switch", { name: /Сервис/ })));
+  expect(calls).toEqual([]);
+  expect(ui.getByLabelText("Адрес сервера")).toHaveProperty("value", fields.url);
+  click("Проверить");
+  expect(ui.getByRole("alert").textContent).toContain("логин");
+  enter("Логин", "test");
+  enter("Пароль", "old");
+  enter("Адрес сервера", "https://other.invalid");
+  expect(ui.getByLabelText("Пароль")).toHaveProperty("value", "");
+  fireEvent.change(ui.getByLabelText("Способ входа"), { target: { value: "token" } });
+  enter("Токен", "sample");
+  const data = {
+    ...fields,
+    auth: "token",
+    secret: "sample",
+    revision: "test",
+    url: "https://other.invalid",
+  };
+  await act(async () => click("Проверить"));
+  expect(operations).toEqual([{ action: "read" }, { action: "test", ...data }]);
+  expect(ui.getByText(/Сервис ответил/)).toBeTruthy();
+  await act(async () => click("Сохранить и включить"));
+  expect(operations.at(-1)).toEqual({ action: "save", ...data });
+  expect(ui.queryByRole("dialog")).toBeNull();
 });

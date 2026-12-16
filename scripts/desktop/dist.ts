@@ -17,6 +17,13 @@ if (!existsSync(luna)) {
   console.error(`desktop:dist: нет ${luna}; prepare-luna не создал бинарник luna`);
   process.exit(1);
 }
+// Общий комплект собирается только из проверенных публичных ресурсов.
+if (process.platform === "win32" && process.arch === "x64") {
+  run(
+    ["python", join(root, "scripts/desktop/prepare_pi.py"), join(desktop, "resources/luna/pi")],
+    root,
+  );
+}
 run([process.execPath, "run", "build"], desktop);
 
 const archFlag =

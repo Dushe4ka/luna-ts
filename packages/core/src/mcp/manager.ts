@@ -92,9 +92,7 @@ async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
 
 function stringRecord(value: unknown): Record<string, string> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(value)) out[k] = String(v);
-  return out;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, String(v)]));
 }
 
 export class McpManager {
@@ -359,6 +357,16 @@ export class McpManager {
     const kind = transportOf(name, spec);
     if (kind === "stdio") {
       const env = stringRecord(spec.env);
+      if (spec.env != null && !env) throw new Error("MCP env must be an object");
+      const hidden = new Map<string, string>();
+      for (const [key, value] of Object.entries(env ?? {})) {
+        if (
+          /token|pass(?:word)?|secret|api[_-]?key|cookie|authorization/i.test(key) &&
+          value.length
+        )
+          hidden.set(value, "[скрыто]");
+      }
+      this.addRedactions(hidden);
       const args = Array.isArray(spec.args) ? spec.args.map(String) : [];
       return new ProcessStdioTransport(
         {
@@ -391,7 +399,12 @@ export class McpManager {
     const parameters = pyTruthy(tool.inputSchema)
       ? (tool.inputSchema as Record<string, unknown>)
       : { type: "object", properties: {} };
-    const callTimeoutMs = this.callTimeoutMs;
+    const seconds = this.servers[server]?.timeout;
+    const callTimeoutMs =
+      this.opts.callTimeoutMs ??
+      (typeof seconds === "number" && Number.isInteger(seconds) && seconds > 0 && seconds <= 900
+        ? seconds * 1000
+        : this.callTimeoutMs);
     const redact = (text: string) => this.redact(text);
     const invoke = async (
       signal: AbortSignal,

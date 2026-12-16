@@ -170,10 +170,10 @@ describe("reading mcp.json", () => {
     expect(() => loadMcpConfig([f], {})).toThrow(McpConfigError);
   });
 
-  test("a UTF-8 BOM is a JSON error, as in Python", () => {
+  test("Windows UTF-8 BOM is accepted", () => {
     const f = join(dir, "mcp.json");
-    writeFileSync(f, `﻿{"mcpServers": {}}`);
-    expect(() => loadMcpConfig([f], {})).toThrow(McpConfigError);
+    writeFileSync(f, `\uFEFF{"mcpServers": {}}`);
+    expect(loadMcpConfig([f], {})).toEqual({});
   });
 
   test("McpConfigError is a LunaError", () => {

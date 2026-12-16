@@ -7,6 +7,7 @@ import { type CommandEnv, dispatch, listCommands, needsAgent } from "../src/comm
 import { setEnabled } from "../src/extensions/switches.ts";
 import { shutdown } from "../src/server/app.ts";
 import { helpMarkdown } from "../src/tui/command-effects.ts";
+import { withBuiltins } from "./support/builtins.ts";
 import { cleanup, type Env, makeApp, makeEnv } from "./support/server.ts";
 
 let workdir: string;
@@ -37,17 +38,19 @@ test("справка и автодополнение совпадают без �
 });
 
 test("оба имени показывают только включённый встроенный скил, без отправки модели", async () => {
-  const key = { kind: "skill", scope: "builtin", name: "luna-csv" } as const;
-  expect((await run("/skills")).text).not.toContain(key.name);
-  setEnabled(workdir, env, key, true);
-  for (const cmd of ["/skill", "/skills"]) {
-    expect((await run(cmd)).text).toContain(key.name);
-    const res = await run(`${cmd} ${key.name}`);
-    expect(res.text).toContain("переносы внутри поля");
-    expect(res.prompt).toBeNull();
-  }
-  setEnabled(workdir, env, key, false);
-  expect((await run("/skill luna-csv")).text).toBe("");
+  await withBuiltins(async (skill) => {
+    const key = { kind: "skill", scope: "builtin", name: skill.name } as const;
+    expect((await run("/skills")).text).not.toContain(key.name);
+    setEnabled(workdir, env, key, true);
+    for (const cmd of ["/skill", "/skills"]) {
+      expect((await run(cmd)).text).toContain(key.name);
+      const res = await run(`${cmd} ${key.name}`);
+      expect(res.text).toContain(skill.body);
+      expect(res.prompt).toBeNull();
+    }
+    setEnabled(workdir, env, key, false);
+    expect((await run(`/skill ${key.name}`)).text).toBe("");
+  });
 });
 
 test("отключённый проектный скил скрывает пользовательский, правила запрещают просмотр", async () => {
@@ -103,7 +106,7 @@ test("сервер сверяет доверие для каждого прос�
       });
     expect((await request("/skills")).status).toBe(200);
     trusted = false;
-    for (const line of ["/mcp", "/skills", "/skill luna-csv"]) {
+    for (const line of ["/mcp", "/skills", "/skill demo"]) {
       expect((await request(line)).status).toBe(403);
     }
   } finally {

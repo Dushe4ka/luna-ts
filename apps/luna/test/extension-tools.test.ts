@@ -153,6 +153,19 @@ describe("manage_mcp (PY test_extension_tools)", () => {
     expect(existsSync(join(work, ".luna", "mcp.json"))).toBe(false);
   });
 
+  test("повторный add не стирает env и не передаёт его новой команде", async () => {
+    const spec = {
+      command: "existing",
+      env: { DEMO_VERIFY_SSL: "true", DEMO_TOKEN: "test-only" },
+    };
+    mkdirSync(join(userMcp(), ".."), { recursive: true });
+    writeFileSync(userMcp(), JSON.stringify({ mcpServers: { demo: spec } }));
+    const out = await call("manage_mcp", { action: "add", name: "demo", command: "another" });
+    expect(out.isError).toBe(true);
+    expect(out.text).not.toContain("test-only");
+    expect(servers().demo).toEqual(spec);
+    expect(live.added).toEqual([]);
+  });
   test("add an explicit command", async () => {
     await call("manage_mcp", {
       action: "add",

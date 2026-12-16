@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { discover, loadBody, McpManager, toAbsPath, userConfigDir } from "@luna/core";
+import { discover, loadBody, toAbsPath, userConfigDir } from "@luna/core";
 import { ExtensionList, SkillDocument } from "@luna/protocol";
 import { loadMcp } from "../src/extensions/mcp.ts";
 import { skillSnapshot } from "../src/extensions/skills.ts";
 import { switches } from "../src/extensions/switches.ts";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { withBuiltins } from "./support/builtins.ts";
 import { makeApp, makeEnv } from "./support/server.ts";
 
 const headers = { authorization: "Bearer t", "content-type": "application/json" };
@@ -267,46 +268,50 @@ test("встроенные расширения требуют включени�
   const config = userConfigDir(env);
   mkdirSync(config, { recursive: true });
   writeFileSync(join(config, "config.toml"), "[network]\noffline = true\n");
-  const catalog = await list();
-  expect(catalog.offline).toBe(true);
-  expect(catalog.builtins?.length).toBeGreaterThanOrEqual(14);
-  expect(catalog.builtins?.every((i) => !i.enabled)).toBe(true);
-  expect(catalog.builtins?.every((item) => !("body" in item))).toBe(true);
-  const toggle = { action: "builtin", kind: "skill", name: "luna-pdf", enabled: true };
-  expect((await request({ ...toggle, name: "unregistered" })).status).toBe(400);
-  expect((await request({ ...toggle, scope: "project" })).status).toBe(400);
-  const other = join(tmp, "other");
-  mkdirSync(other);
-  const snapshot = () => skillSnapshot(other, env, switches(other, env)).dirs();
-  expect(discover(snapshot())).toHaveLength(0);
-  await list(toggle);
-  expect(loadBody("luna-pdf", snapshot())).toContain("страница и раздел");
-  await list({ ...toggle, enabled: false });
-  expect(discover(snapshot())).toHaveLength(0);
-  const mcp = catalog.builtins?.filter((i) => i.kind === "mcp") ?? [];
-  expect(mcp).toHaveLength(3);
-  for (const { kind, name } of mcp) await list({ ...toggle, kind, name });
-  const specs = loadMcp(other, env);
-  expect(Object.keys(specs).sort()).toEqual(mcp.map((i) => i.name).sort());
-  const manager = new McpManager(specs, { cwd: toAbsPath(other), env });
-  try {
-    const tools = await manager.start();
-    expect(Object.values(manager.status())).toEqual(["connected", "connected", "connected"]);
-    expect(tools).toHaveLength(3);
-  } finally {
-    await manager.close();
-  }
-  for (const { kind, name } of mcp) await list({ ...toggle, kind, name, enabled: false });
-  expect(loadMcp(other, env)).toEqual({});
-}, 20000);
+  await withBuiltins(async (skill, server) => {
+    const catalog = await list();
+    expect(catalog.offline).toBe(true);
+    expect(catalog.builtins).toHaveLength(2);
+    expect(catalog.builtins?.every((i) => !i.enabled)).toBe(true);
+    expect(catalog.builtins?.every((item) => !("body" in item) && !("path" in item))).toBe(true);
+    const toggle = { action: "builtin", kind: "skill", name: skill.name, enabled: true };
+    expect((await request({ ...toggle, name: "unregistered" })).status).toBe(400);
+    expect((await request({ ...toggle, scope: "project" })).status).toBe(400);
+    const other = join(tmp, "other");
+    mkdirSync(other);
+    const snapshot = () => skillSnapshot(other, env, switches(other, env)).dirs();
+    expect(discover(snapshot())).toHaveLength(0);
+    await list(toggle);
+    expect(loadBody(skill.name, snapshot())).toBe(skill.body);
+    expect(discover(snapshot())[0]?.path).toBe(skill.path);
+    await list({ ...toggle, enabled: false });
+    expect(discover(snapshot())).toHaveLength(0);
+
+    const mcp = { action: "builtin", kind: "mcp", name: server.name, enabled: true } as const;
+    const active = () => switches(other, env)({ kind: mcp.kind, name: mcp.name, scope: "builtin" });
+    expect(active()).toBe(false);
+    const on = await list(mcp);
+    expect(on.builtins?.find((item) => item.name === server.name)).toMatchObject({
+      enabled: true,
+      status: "pending",
+    });
+    expect(active()).toBe(true);
+    await list({ ...mcp, enabled: false });
+    expect(active()).toBe(false);
+    expect(loadMcp(other, env)).toEqual({});
+  });
+});
 
 test("встроенный MCP не заменяет одноимённую команду из проекта", async () => {
-  await list({ ...connect, name: "luna-ida" });
-  const item = (await list()).builtins?.find((i) => i.name === "luna-ida");
-  expect(item?.shadowed).toBe(true);
-  expect(
-    (await request({ action: "builtin", kind: "mcp", name: "luna-ida", enabled: true })).status,
-  ).toBe(400);
+  await withBuiltins(async (_, { name }) => {
+    await list({ ...connect, name });
+    const item = (await list()).builtins?.find((i) => i.name === name);
+    expect(item?.shadowed).toBe(true);
+    expect((await request({ action: "builtin", kind: "mcp", name, enabled: true })).status).toBe(
+      400,
+    );
+    expect(loadMcp(project, app.state.env)[name]?.command).toBe("luna-nonexistent-test-command");
+  });
 });
 
 function skillRequest(input: unknown) {
@@ -338,23 +343,26 @@ test("редактор сохраняет метаданные, CRLF и отве
   }
 });
 test("встроенный скил можно изменить без включения, затем восстановить", async () => {
-  const ref = { scope: "builtin", name: "luna-excel" };
-  const doc = SkillDocument.parse(await (await skillRequest({ ...ref, action: "read" })).json());
-  const custom = SkillDocument.parse(
-    await (
-      await skillRequest({ ...ref, action: "save", body: "Проверь B2", revision: doc.revision })
-    ).json(),
-  );
-  expect(custom.customized).toBe(true);
-  const { env } = app.state;
-  const snapshot = () => skillSnapshot(project, env, switches(project, env)).dirs();
-  expect(discover(snapshot())).toHaveLength(0);
-  await list({ action: "builtin", kind: "skill", name: ref.name, enabled: true });
-  expect(loadBody(ref.name, snapshot())).toBe("Проверь B2");
-  expect((await skillRequest({ ...ref, action: "reset", revision: custom.revision })).status).toBe(
-    200,
-  );
-  expect(loadBody(ref.name, snapshot())).toBe(doc.body);
+  await withBuiltins(async (skill) => {
+    const ref = { scope: "builtin", name: skill.name };
+    const doc = SkillDocument.parse(await (await skillRequest({ ...ref, action: "read" })).json());
+    expect(doc.body).toBe(skill.body);
+    const custom = SkillDocument.parse(
+      await (
+        await skillRequest({ ...ref, action: "save", body: "Проверь B2", revision: doc.revision })
+      ).json(),
+    );
+    expect(custom.customized).toBe(true);
+    const { env } = app.state;
+    const snapshot = () => skillSnapshot(project, env, switches(project, env)).dirs();
+    expect(discover(snapshot())).toHaveLength(0);
+    await list({ action: "builtin", kind: "skill", name: ref.name, enabled: true });
+    expect(loadBody(ref.name, snapshot())).toBe("Проверь B2");
+    expect(
+      (await skillRequest({ ...ref, action: "reset", revision: custom.revision })).status,
+    ).toBe(200);
+    expect(loadBody(ref.name, snapshot())).toBe(doc.body);
+  });
 });
 test("редактор требует доверия и блокирует пути и ссылки за пределы папки", async () => {
   const query = { scope: "project", name: "audit", action: "read" };
