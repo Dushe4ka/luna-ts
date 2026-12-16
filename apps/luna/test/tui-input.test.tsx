@@ -168,6 +168,21 @@ describe("автодополнение slash-команд", () => {
     });
   });
 
+  test("узкий терминал: /skill выполняется, даже когда рядом есть /skills", async () => {
+    await withInput(
+      {},
+      async (setup, calls) => {
+        await type(setup, "/sk");
+        expect(setup.captureCharFrame()).toContain("/skill ");
+        expect(setup.captureCharFrame()).toContain("/skills ");
+        await type(setup, "ill");
+        await press(setup, () => setup.mockInput.pressEnter());
+        expect(calls.submitted).toEqual(["/skill"]);
+      },
+      { width: 42, height: 8 },
+    );
+  });
+
   test("снапшот кадра: поле со списком", async () => {
     await withInput(
       { commands: CMDS },

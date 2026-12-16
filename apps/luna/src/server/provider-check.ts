@@ -1,4 +1,5 @@
 /**
+ * `POST /providers/models`: только чтение списка через listModels.
  * `POST /providers/check`: проверка своего сервера модели — по кнопке, не в фоне.
  *
  * Не больше двух запросов: `GET {base}/models` и (если модель известна) один
@@ -10,10 +11,15 @@
 
 import type { FetchLike } from "@luna/core";
 import { userConfigDir } from "@luna/core";
-import { ProtocolError, type ProviderCheck, parseProviderCheckRequest } from "@luna/protocol";
+import {
+  ProtocolError,
+  type ProviderCheck,
+  ProviderModelsRequest,
+  parseProviderCheckRequest,
+} from "@luna/protocol";
 import type { Hono } from "hono";
 import { loadConfig } from "../config/config.ts";
-import { OPENAI_COMPATIBLE_BASE_URLS, readBounded } from "../config/model-discovery.ts";
+import { listModels, OPENAI_COMPATIBLE_BASE_URLS, readBounded } from "../config/model-discovery.ts";
 import { mergeProviders, resolveApiKey } from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
 import { bypassProxyFor } from "../noproxy.ts";
@@ -153,7 +159,10 @@ export async function checkServer(
   }
   const latency = Math.round(performance.now() - started);
   const records = entries.filter(isObject);
-  const models = records.flatMap((r) => (typeof r.id === "string" ? [r.id] : []));
+  const models = cleanModels(
+    records.flatMap((r) => (typeof r.id === "string" ? [r.id] : [])),
+    key,
+  );
   const model = target.model ?? models[0] ?? null;
   const result: ProviderCheck = {
     ok: true,
@@ -212,23 +221,68 @@ function resolveTarget(
   const registry = mergeProviders(cfg.customProviders);
   const spec = Object.hasOwn(registry, req.provider) ? registry[req.provider] : undefined;
   if (!spec) return { error: `unknown provider: ${req.provider}` };
+  const provider = req.provider === "openai_chat" ? "openai" : req.provider;
   const base =
     spec.baseUrl ||
-    (Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, req.provider)
-      ? OPENAI_COMPATIBLE_BASE_URLS[req.provider]
+    (Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, provider)
+      ? OPENAI_COMPATIBLE_BASE_URLS[provider]
       : undefined);
   if (!base) return { error: `${req.provider} has no OpenAI-compatible address to check` };
   const target = {
     base,
-    key: resolveApiKey(req.provider, spec, env),
+    key: req.key?.trim() || resolveApiKey(req.provider, spec, env),
     model: req.model ?? spec.defaultModel ?? null,
     label: req.provider,
   };
   return { target, offline: cfg.offline };
 }
 
-/** `POST /providers/check`. */
+/** Не возвращать в окно ключ, даже если сервер отразил его в id модели. */
+function cleanModels(ids: string[], key: string | null): string[] {
+  const secrets = key ? [key, encodeURIComponent(key)] : [];
+  const unique = new Set<string>();
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (id && !secrets.some((secret) => id.includes(secret))) unique.add(id);
+  }
+  return [...unique];
+}
+
+async function discoverModels(
+  req: ProviderModelsRequest,
+  state: ServerState,
+): Promise<string[] | null> {
+  const { env } = state;
+  const cfg = loadConfig({ env, cwd: userConfigDir(env) });
+  const registry = mergeProviders(cfg.customProviders);
+  const name = "provider" in req ? req.provider : "openai_chat";
+  const preset = Object.hasOwn(registry, name) ? registry[name] : undefined;
+  if (!preset) return null;
+  // У произвольного адреса нет доступа к ключам пресетов или сохранённых серверов.
+  if ("base_url" in req && !validUrl(req.base_url.trim())) return null;
+  const spec = "base_url" in req ? { ...preset, baseUrl: req.base_url.trim() } : preset;
+  const key = req.key?.trim() || ("provider" in req ? resolveApiKey(name, spec, env) : null);
+  const ids = await listModels(name === "openai_chat" && !spec.baseUrl ? "openai" : name, spec, {
+    apiKey: key,
+    env,
+    fetch: async (url, init) => {
+      // Проверяем конечный URL, включая OLLAMA_HOST и адреса нативных API.
+      if (!validUrl(url) || (cfg.offline && !isLocalUrl(url))) throw new Error("unavailable");
+      bypassProxyFor(url, env);
+      return (state.providerFetch ?? fetch)(withoutUserinfo(url), init);
+    },
+  });
+  return ids === null ? null : cleanModels(ids, key);
+}
+
 export function providerCheckRoutes(app: Hono, state: ServerState): void {
+  app.post("/providers/models", async (c) => {
+    const parsed = ProviderModelsRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return bad("invalid provider models request");
+    const models = await discoverModels(parsed.data, state).catch(() => null);
+    return c.json({ models });
+  });
+
   app.post("/providers/check", async (c) => {
     let raw: unknown;
     try {

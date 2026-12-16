@@ -151,12 +151,26 @@ export function parseSettingsPatch(raw: unknown): SettingsPatch {
   return parsed.data;
 }
 
+/** Только список моделей, без пробного сообщения. Адрес и имя взаимоисключающие. */
+export const ProviderModelsRequest = z.union([
+  z.strictObject({ provider: z.string().min(1), key: z.string().optional() }),
+  z.strictObject({ base_url: z.string().min(1), key: z.string().optional() }),
+]);
+export type ProviderModelsRequest = z.output<typeof ProviderModelsRequest>;
+
+/** null — список недоступен, [] — сервер вернул пустой список. */
+export const ProviderModels = z.object({ models: z.array(z.string()).nullable() });
+
 /**
  * Тело `POST /providers/check`: уже сохранённый провайдер по имени либо ещё не сохранённый
  * адрес (`base_url`, необязательные `key` и `model`). Строгая схема: опечатка не пропадёт.
  */
 export const ProviderCheckRequest = z.union([
-  z.strictObject({ provider: z.string(), model: z.string().optional() }),
+  z.strictObject({
+    provider: z.string(),
+    key: z.string().optional(),
+    model: z.string().optional(),
+  }),
   z.strictObject({
     base_url: z.string(),
     key: z.string().optional(),

@@ -533,6 +533,18 @@ async function onReady(): Promise<void> {
   supervisor = makeSupervisor();
   setAppMenu();
   const sup = supervisor;
+  // Независимо от мастера и доступности сервера, без задержки показа окна.
+  if (process.platform === "win32" && app.isPackaged && devUrl === undefined) {
+    void sup.addLunaToPath(process.resourcesPath).catch(() => {
+      logMain("Не удалось подключить команду luna к пользовательскому PATH.");
+      if (Notification.isSupported()) {
+        new Notification({
+          title: "Команда luna недоступна в терминале",
+          body: "Windows не разрешила обновить PATH. Приложение продолжит работу. Для запуска TUI откройте resources\\luna\\luna.exe из папки Luna.",
+        }).show();
+      }
+    });
+  }
   const resultExports = new ResultExports({
     connection: () => sup.current(),
     cacheRoot: join(app.getPath("userData"), "result-exports"),

@@ -1120,7 +1120,7 @@ button.badge:active:not(:disabled) {
   transition: border-color var(--dur) var(--ease);
 }
 
-.composer__field:has(.composer__input:focus-visible) {
+.composer__field:has(.composer__input:focus-visible:where(:not([data-pointer-focus]))) {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }

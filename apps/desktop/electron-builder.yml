@@ -37,6 +37,7 @@ win:
     - zip
   executableName: Luna
 nsis:
+  include: build/path.nsh
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true

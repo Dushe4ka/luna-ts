@@ -1,0 +1,49 @@
+/* Длинный идентификатор не расширяет сетку мастера и настроек. */
+.st-field.provider-model-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.provider-model-input {
+  position: relative;
+}
+.provider-model-input:has(select) input {
+  padding-right: 8em;
+}
+.provider-dropdown {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  align-items: center;
+  padding-inline: var(--space-3);
+  font-weight: 500;
+  color: var(--accent);
+  border-radius: var(--radius);
+}
+.provider-dropdown:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.provider-dropdown:focus-within {
+  outline: 2px solid var(--focus);
+}
+.provider-arrow {
+  display: inline-block;
+  margin: 0 0.25em 0.2em;
+  width: 0.5em;
+  height: 0.5em;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.provider-models {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font: inherit;
+}
+
+.provider-models-status:empty {
+  display: none;
+}

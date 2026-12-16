@@ -4,6 +4,9 @@
  */
 import { registerUi } from "./registry.ts";
 import "./session.ts";
+import "./extensions.ts";
+import "./review.ts";
+import "./doctor.ts";
 import "./model.ts";
 import "./agents.ts";
 import "./theme.ts";

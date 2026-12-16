@@ -170,7 +170,10 @@ export async function envFor(
   signal?: AbortSignal,
 ): Promise<ServerEnv> {
   let bundle: AgentBundle | null = null;
-  if (needsAgent(name)) {
+  // Просмотр расширений не должен запускать MCP и требовать ключ модели.
+  if (name === "/mcp" || name === "/skill" || name === "/skills") {
+    bundle = runtime.currentBundle;
+  } else if (needsAgent(name)) {
     try {
       bundle = await runtime.bundle();
     } catch {

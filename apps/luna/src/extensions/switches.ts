@@ -6,7 +6,7 @@ import { LunaConfigError } from "../config/credentials.ts";
 import { withFileLock, writePrivate } from "../config/files.ts";
 
 type Env = Record<string, string | undefined>;
-type Key = Pick<ExtensionItem, "scope" | "kind" | "name">;
+type Key = Pick<ExtensionItem, "kind" | "name"> & { scope: ExtensionItem["scope"] | "builtin" };
 
 function file(env: Env): string {
   return join(userConfigDir(env), "disabled-extensions.json");
@@ -23,14 +23,20 @@ function read(env: Env): Set<string> {
 }
 
 function key(root: string, { scope, kind, name }: Key): string {
-  return JSON.stringify([scope === "project" ? root : null, kind, name]);
+  return JSON.stringify([
+    scope === "project" ? root : scope === "builtin" ? "builtin" : null,
+    kind,
+    name,
+  ]);
 }
 
 /** Снимок на время жизни агента. Проект не может изменить глобальный переключатель файлом в репозитории. */
 export function switches(workdir: string, env: Env) {
   const disabled = read(env);
   const root = realpathLoose(workdir);
-  return (item: Key) => !disabled.has(key(root, item));
+  // Встроенные расширения требуют явного включения. Старые ключи содержат
+  // только абсолютный путь либо null в первой позиции.
+  return (item: Key) => disabled.has(key(root, item)) === (item.scope === "builtin");
 }
 
 export function setEnabled(workdir: string, env: Env, item: Key, enabled: boolean): void {
@@ -38,7 +44,7 @@ export function setEnabled(workdir: string, env: Env, item: Key, enabled: boolea
   withFileLock(`${path}.lock`, () => {
     const disabled = read(env);
     const id = key(realpathLoose(workdir), item);
-    if (enabled) disabled.delete(id);
+    if (enabled !== (item.scope === "builtin")) disabled.delete(id);
     else disabled.add(id);
     writePrivate(path, `${JSON.stringify([...disabled])}\n`);
   });

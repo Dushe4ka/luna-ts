@@ -41,6 +41,10 @@ describe("electron-builder.yml", () => {
 
   test("Windows: nsis без админа с выбором папки и portable zip", () => {
     expect(cfg.win.target).toEqual(["nsis", "zip"]);
+    expect(cfg.win.extraFiles).toBeUndefined();
+    const uninstall = readFileSync(join(root, cfg.nsis.include), "utf8");
+    expect(uninstall).toMatch(/IfNot.*isUpdated/);
+    expect(uninstall).toContain('"$INSTDIR\\resources\\luna\\luna.exe" path remove');
     expect(cfg.nsis.perMachine).toBe(false);
     expect(cfg.nsis.oneClick).toBe(false);
     expect(cfg.nsis.allowToChangeInstallationDirectory).toBe(true);

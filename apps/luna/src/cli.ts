@@ -143,6 +143,7 @@ const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model
        luna agents [list]
        luna subagents [{distill,history,undo,disable,enable}] [name]
        luna models update
+       luna path {add,remove,status} (Windows)
        luna doctor
        luna serve [--port PORT] [--token TOKEN]
        luna server {ensure [--json],stop}
@@ -244,6 +245,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     mcp: async () => (await import("./cli/mcp.ts")).runMcp,
     agents: async () => (await import("./cli/subagents.ts")).runAgents,
     subagents: async () => (await import("./cli/subagents.ts")).runSubagents,
+    path: async () => (await import("./cli/path.ts")).runPath,
     models: async () => (await import("./cli/models.ts")).runModels,
     server: async () => async (argv: string[], deps: CliDeps) =>
       (await import("./cli/server.ts")).runServerCommand(argv, deps),
@@ -254,6 +256,10 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
       return runDoctor(argv, { env: deps.env, out: deps.out, cwd: deps.cwd });
     },
     // скрытая (нет в USAGE): смоук собранного бинарника проверяет, что OpenTUI встроен
+    "__offline-mcp":
+      async () =>
+      async ([id]: string[]) =>
+        (await import("./extensions/offline-mcp.ts")).runOfflineMcp(id ?? ""),
     "__tui-selfcheck": async () => (await import("./tui/selfcheck.tsx")).runTuiSelfcheck,
   },
 );

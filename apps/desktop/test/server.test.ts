@@ -78,6 +78,29 @@ function make(
 }
 
 describe("ServerSupervisor", () => {
+  test("PATH запускает только встроенный Windows CLI и проверяет код выхода", async () => {
+    const { spawn, calls } = scripted(READY, "ошибка");
+    const resources = join(tmp, "Моя Luna", "resources");
+    const create = (binary: string[]) =>
+      new ServerSupervisor({
+        binary,
+        env: {},
+        logPath,
+        spawn,
+        timers: noTimers,
+        onState: () => {},
+      });
+    const sup = create(binaryFor(true, resources, "", "win32"));
+    await expect(sup.addLunaToPath(null, "win32")).rejects.toThrow();
+    await expect(sup.addLunaToPath(resources, "linux")).rejects.toThrow();
+    await expect(create(["luna.exe"]).addLunaToPath(resources, "win32")).rejects.toThrow();
+    await expect(create(["bun", "cli.ts"]).addLunaToPath(resources, "win32")).rejects.toThrow();
+    expect(calls).toEqual([]);
+    await sup.addLunaToPath(resources, "win32");
+    expect(calls).toEqual([[join(resources, "luna", "luna.exe"), "path", "add"]]);
+    await expect(sup.addLunaToPath(resources, "win32")).rejects.toThrow("PATH");
+  });
+
   test("ready: состояние и соединение из JSON", async () => {
     const states: ServerState[] = [];
     const { spawn, calls } = scripted(READY);

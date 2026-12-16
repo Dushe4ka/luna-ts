@@ -75,6 +75,7 @@ export interface SkillDest {
 /** Каталог скилов с областью; более поздний в списке перекрывает имя из раннего. */
 export interface SkillDir extends SkillDest {
   readonly scope: SkillScope;
+  readonly embedded?: readonly { name: string; description: string; body: string }[];
   readonly included?: ReadonlySet<string>;
   readonly enabled?: (name: string) => boolean;
 }
@@ -181,6 +182,7 @@ function containedSkill(skill: string, realRoot: string): string | null {
 }
 
 interface Found {
+  embeddedBody?: string;
   info: SkillInfo;
   /** Проектная область: разрешённый корень, за который чтение не выходит; иначе `null`. */
   realRoot: string | null;
@@ -201,6 +203,13 @@ function skillFile(skill: string, realRoot: string | null): string | null {
 function scan(dirs: readonly SkillDir[]): Found[] {
   const found = new Map<string, Found>();
   for (const dir of dirs) {
+    for (const { name, description, body } of dir.embedded ?? []) {
+      found.set(name, {
+        info: { name, description, path: `builtin:${name}`, scope: "builtin" },
+        realRoot: null,
+        embeddedBody: body,
+      });
+    }
     const project = dir.scope === "project";
     const base = project ? skillsDir(dir, false) : dir.dir;
     if (base === null || !isDir(base)) continue;
@@ -240,8 +249,9 @@ export function discover(dirs: readonly SkillDir[]): SkillInfo[] {
  * исключение, как у Python `read_text`, а не пустые инструкции.
  */
 export function loadBody(name: string, dirs: readonly SkillDir[]): string {
-  for (const { info, realRoot } of scan(dirs)) {
+  for (const { info, realRoot, embeddedBody } of scan(dirs)) {
     if (info.name !== name) continue;
+    if (embeddedBody !== undefined) return embeddedBody;
     // ссылку могли подменить после обхода каталога: проверка — прямо перед чтением
     const md = skillFile(info.path, realRoot);
     if (md === null) break;

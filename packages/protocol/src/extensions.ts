@@ -50,11 +50,20 @@ export type ExtensionItem = z.output<typeof ExtensionItem>;
 
 export const ExtensionList = z.object({
   items: z.array(ExtensionItem),
+  builtins: z
+    .array(
+      ExtensionItem.omit({ scope: true, revision: true }).extend({
+        title: z.string(),
+        description: z.string(),
+      }),
+    )
+    .optional(),
   offline: z.boolean(),
 });
 export type ExtensionList = z.output<typeof ExtensionList>;
 
 export const ExtensionChange = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("builtin"), kind, name, enabled: z.boolean() }),
   z.strictObject({ action: z.literal("toggle"), scope, kind, name, enabled: z.boolean() }),
   z
     .strictObject({
@@ -86,3 +95,33 @@ export const ExtensionChange = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("install"), scope, value }),
 ]);
 export type ExtensionChange = z.output<typeof ExtensionChange>;
+
+const skillRef = {
+  scope: z.enum(["builtin", "user", "project"]),
+  name: z
+    .string()
+    .min(1)
+    .max(255)
+    .refine((n) => !/[\\/:\0]/.test(n) && n !== "." && n !== ".."),
+};
+export const SkillOperation = z.discriminatedUnion("action", [
+  z.strictObject({ ...skillRef, action: z.literal("read") }),
+  z.strictObject({
+    ...skillRef,
+    action: z.literal("save"),
+    revision,
+    body: z
+      .string()
+      .max(100000)
+      .refine((s) => !!s.trim() && !s.includes("\0")),
+  }),
+  z.strictObject({
+    ...skillRef,
+    action: z.literal("reset"),
+    scope: z.literal("builtin"),
+    revision,
+  }),
+]);
+export type SkillOperation = z.output<typeof SkillOperation>;
+export const SkillDocument = z.object({ body: z.string(), revision, customized: z.boolean() });
+export type SkillDocument = z.output<typeof SkillDocument>;

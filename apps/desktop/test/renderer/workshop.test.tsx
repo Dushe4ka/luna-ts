@@ -356,7 +356,7 @@ describe("список задач", () => {
     expect(items).toHaveLength(6);
     const text = (id: string) =>
       (list.querySelector(`[data-task="${id}"]`) as HTMLElement).textContent ?? "";
-    expect(text("run")).toContain("идёт");
+    expect(text("run")).toContain("в работе");
     expect(text("q")).toContain("в очереди к модели");
     expect(text("w")).toContain("нужно решение");
     expect(text("ok")).toContain("готово");

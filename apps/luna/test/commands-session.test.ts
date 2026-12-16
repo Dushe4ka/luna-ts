@@ -24,11 +24,13 @@ import {
   type PinnedFiles,
   ProviderError,
   RateGate,
+  runArgv,
   type ScriptItem,
   Session,
   toAbsPath,
 } from "@luna/core";
 import { assistantMessage, messageText, type Usage, userMessage } from "@luna/protocol";
+import { FALLBACK_COMMANDS } from "@luna/react";
 import { type AgentBundle, buildAgent } from "../src/agent.ts";
 import {
   type AccessScope,
@@ -43,7 +45,9 @@ import {
 } from "../src/commands/index.ts";
 import { defaultConfig, type LunaConfig } from "../src/config/config.ts";
 import { initPrompt } from "../src/extensions/initgen.ts";
+import { shutdown } from "../src/server/app.ts";
 import { newSessionState, type SessionState } from "../src/session-state.ts";
+import { makeApp } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
 const POSIX = process.platform !== "win32";
@@ -846,5 +850,86 @@ describe("/theme (PY builtin.py `_theme`, R7)", () => {
     expect(result.notices[0]?.level).toBe("error");
     expect(result.notices[0]?.text).toStartWith("нет темы 'nope'; есть: auto, moonlight, daymoon");
     expect(existsSync(join(env.env.XDG_CONFIG_HOME ?? "", "luna", "config.toml"))).toBe(false);
+  });
+});
+
+describe("/review", () => {
+  async function git(...args: string[]) {
+    const result = await runArgv(["git", ...args], {
+      cwd: toAbsPath(project),
+      env: { ...env, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1" },
+      timeoutMs: 5000,
+    });
+    expect(result.exitCode).toBe(0);
+  }
+
+  test("both clients receive a read-only command and a direct answer", async () => {
+    await git("init");
+    writeFileSync(join(project, "new.ts"), "const x = 42;");
+    const app = makeApp(env, { default: [FakeProvider.text("Результат ревью")] });
+    try {
+      const headers = { authorization: "Bearer t", "content-type": "application/json" };
+      const commands = listCommands(new Map());
+      for (const name of ["/review", "/doctor"]) {
+        const command = commands.find((entry) => entry.name === name);
+        if (!command) throw new Error(name);
+        expect(command.kind).toBe("read");
+        expect(FALLBACK_COMMANDS).toContainEqual(command);
+      }
+      const response = await app.request("/sessions/t1/command", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ workdir: project, line: "/review" }),
+      });
+      expect(await response.json()).toEqual(commandResult({ text: "Результат ревью" }));
+    } finally {
+      await shutdown(app);
+    }
+  });
+
+  test("D4 supplies staged and new files without tools, history or edits", async () => {
+    const ctx = await makeEnv([FakeProvider.text("Есть регрессия")]);
+    await git("init");
+    writeFileSync(join(project, "a.ts"), "staged\n");
+    await git("add", "a.ts");
+    const index = readFileSync(join(project, ".git/index"));
+    writeFileSync(join(project, "b.ts"), "new file content\n");
+    const result = await run(ctx, "/review обработка ошибок");
+    expect(result).toEqual(commandResult({ text: "Есть регрессия" }));
+    const provider = ctx.agent().provider as FakeProvider;
+    expect(provider.requests).toHaveLength(1);
+    const request = provider.requests[0];
+    expect(request?.tools).toEqual([]);
+    const prompt = messageText(request?.messages.at(-1) ?? userMessage(""));
+    expect(prompt).toContain("обработка ошибок");
+    expect(prompt).toContain("+staged");
+    expect(prompt).toContain("+new file content");
+    expect(ctx.session.messages()).toEqual([]);
+    expect(readFileSync(join(project, ".git/index"))).toEqual(index);
+    expect(readFileSync(join(project, "b.ts"), "utf8")).toBe("new file content\n");
+  });
+
+  test("skips model outside Git, on a clean tree and without reviewable text", async () => {
+    const ctx = await makeEnv([]);
+    expect(first(await run(ctx, "/review")).level).toBe("error");
+    await git("init");
+    expect(first(await run(ctx, "/review")).level).toBe("dim");
+    writeFileSync(join(project, ".env.local"), "private");
+    writeFileSync(join(project, "image.bin"), new Uint8Array([0, 1]));
+    expect(first(await run(ctx, "/review")).level).toBe("warn");
+    expect((ctx.agent().provider as FakeProvider).requests).toHaveLength(0);
+  });
+
+  test("warns about partial coverage and bounds the diff", async () => {
+    const ctx = await makeEnv([FakeProvider.text("OK")]);
+    await git("init");
+    writeFileSync(join(project, ".env"), "private");
+    writeFileSync(join(project, "big.txt"), "abc".repeat(20000));
+    expect(first(await run(ctx, "/review")).level).toBe("warn");
+    const request = (ctx.agent().provider as FakeProvider).requests[0];
+    const prompt = messageText(request?.messages.at(-1) ?? userMessage(""));
+    expect(prompt).toContain("+abc");
+    expect(prompt).not.toContain("private");
+    expect(prompt.length).toBeLessThan(50000);
   });
 });

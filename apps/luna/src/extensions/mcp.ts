@@ -14,6 +14,8 @@ import {
   userConfigDir,
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
+import { lunaCommand } from "../server/executable.ts";
+import { builtinMcp } from "./builtins.ts";
 import { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
@@ -43,6 +45,13 @@ export function mcpSnapshot(
     for (const name of configured) {
       const scope = Object.hasOwn(local, name) ? "project" : "user";
       if (!enabled({ kind: "mcp", scope, name })) delete merged[name];
+    }
+    for (const { name } of builtinMcp) {
+      if (configured.has(name) || !enabled({ scope: "builtin", kind: "mcp", name })) continue;
+      const [command, ...args] = lunaCommand("__offline-mcp", name);
+      if (!command) throw new LunaConfigError("Missing Luna executable");
+      merged[name] = { command, args };
+      configured.add(name);
     }
     return { servers: merged, configured, projectNames: new Set(Object.keys(local)) };
   } catch (err) {
