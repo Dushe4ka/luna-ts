@@ -3,7 +3,7 @@
 // → «Открыть папку» или «Начать в Личном». Показывается вместо «Мастерской», пока модель не
 // настроена; сам Esc его не закрывает.
 import type { LunaClient } from "@luna/client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { needsWizard, type StartTarget } from "../state/firstRun.ts";
 import { errorText, useSettings } from "../state/settings.ts";
@@ -11,7 +11,23 @@ import { type Outcome, OutcomeLine } from "./settings/controls.tsx";
 import { OFFLINE_EFFECTS } from "./settings/Offline.tsx";
 import { ProviderForm } from "./settings/ProviderForm.tsx";
 
-const STEPS = 3;
+const STEPS = [
+  {
+    name: "Модель",
+    title: "Модель",
+    lead: "Выберите облачного провайдера или подключите свой сервер с API, совместимым с OpenAI.",
+  },
+  {
+    name: "Сеть",
+    title: "Работать без интернета?",
+    lead: "Можно использовать модель на этом компьютере или сервер в локальной сети. Режим можно изменить в настройках.",
+  },
+  {
+    name: "Старт",
+    title: "С чего начнём?",
+    lead: "Выберите, где Luna будет работать с файлами.",
+  },
+] as const;
 
 interface WizardProps {
   /** `null` — связь потеряна: действия недоступны. */
@@ -23,21 +39,24 @@ interface WizardProps {
 
 export function Wizard({ client, bridge, onDone }: WizardProps) {
   const { settings, error, patch } = useSettings(client);
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState<0 | 1 | 2>(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
+
   const [busy, setBusy] = useState(false);
   // «Сохранить и продолжить» нажато: шаг сменится, как только модель окажется настроенной
   // (ключ сохраняется отдельно, и настройки перечитываются уже после ответа на сохранение)
   const [advance, setAdvance] = useState(false);
+  const viewport = useRef<HTMLElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
 
   // смена шага уводит фокус на заголовок: читалка экрана называет новый шаг
   // biome-ignore lint/correctness/useExhaustiveDependencies: `step` — повод перенести фокус
-  useEffect(() => {
-    title.current?.focus();
+  useLayoutEffect(() => {
+    if (viewport.current) viewport.current.scrollTop = 0;
+    title.current?.focus({ preventScroll: true });
   }, [step]);
 
-  const go = (next: number) => {
+  const go = (next: typeof step) => {
     setOutcome(null);
     setStep(next);
   };
@@ -86,7 +105,6 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
     });
 
   const configured = settings !== null && !needsWizard(settings);
-  const offlineNow = settings?.offline === true;
 
   useEffect(() => {
     if (!advance || !configured || step !== 0) return;
@@ -96,60 +114,70 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   }, [advance, configured, step]);
 
   return (
-    <main className="wizard" data-platform={bridge.platform} aria-busy={busy}>
+    <div className="wizard" data-platform={bridge.platform}>
       <div className="wizard-drag" aria-hidden="true" />
-      <section className="wizard__card st-panel">
-        <p className="wizard__step">
-          Шаг {step + 1} из {STEPS}
-        </p>
-
-        {step === 0 && (
-          <>
-            <header className="st-head">
-              <h1 ref={title} tabIndex={-1} className="st-title">
-                Модель
+      <main
+        ref={viewport}
+        className="wizard__viewport"
+        aria-label="Настройка Luna"
+        aria-busy={busy}
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: область прокрутки доступна по Shift+Tab для PageUp, PageDown, Home и End.
+        tabIndex={0}
+      >
+        <section className="wizard__card st-panel">
+          <ol className="wizard__steps" aria-label="Этапы настройки">
+            {STEPS.map(({ name }, index) => (
+              <li key={name} aria-current={index === step ? "step" : undefined}>
+                <span aria-hidden="true">{index < step ? "✓" : index + 1}</span>
+                {name}
+              </li>
+            ))}
+          </ol>
+          <header className="st-head">
+            <div className="wizard__heading">
+              <h1
+                key={step}
+                ref={title}
+                tabIndex={-1}
+                className="st-title"
+                aria-describedby="wizard-progress"
+              >
+                {STEPS[step].title}
               </h1>
-              <p className="st-lead">
-                Облачный провайдер с ключом или свой сервер, совместимый с OpenAI. Luna работает с
-                тем, что вы подключите.
-              </p>
-            </header>
-            <div className="st-fields">
-              <ProviderForm
-                client={client}
-                settings={settings}
-                patch={patch}
-                saveLabel="Сохранить и продолжить"
-                onSaved={() => setAdvance(true)}
-              />
-              {advance && !configured && (
-                <p className="st-hint" role="status">
-                  Чтобы продолжить, сохраните ключ API — без него облачная модель не ответит.
+              <span id="wizard-progress">
+                Шаг {step + 1} из {STEPS.length}
+              </span>
+            </div>
+            <p className="st-lead">{STEPS[step].lead}</p>
+          </header>
+          {step === 0 && (
+            <>
+              <div className="st-fields">
+                <ProviderForm
+                  client={client}
+                  settings={settings}
+                  patch={patch}
+                  saveLabel="Сохранить и продолжить"
+                  onSaved={() => setAdvance(true)}
+                />
+                {advance && !configured && (
+                  <p className="st-hint" role="status">
+                    Чтобы продолжить, сохраните ключ API — без него облачная модель не ответит.
+                  </p>
+                )}
+              </div>
+              {error !== null && (
+                <p className="st-outcome st-outcome--error" role="alert">
+                  {error}
                 </p>
               )}
-            </div>
-            {error !== null && (
-              <p className="st-outcome st-outcome--error" role="alert">
-                {error}
-              </p>
-            )}
-          </>
-        )}
+            </>
+          )}
 
-        {step === 1 && (
-          <>
-            <header className="st-head">
-              <h1 ref={title} tabIndex={-1} className="st-title">
-                Работать без интернета?
-              </h1>
-              <p className="st-lead">
-                Для закрытого контура: Luna не ходит в интернет сама. Выбор можно поменять в
-                настройках.
-              </p>
-            </header>
+          {step === 1 && (
             <div className="st-fields">
-              <div className="st-field">
-                <p className="st-label">Что выключит режим</p>
+              <div className="st-field wizard__effects">
+                <p className="st-label">Без интернета недоступны</p>
                 <ul className="st-bullets">
                   {OFFLINE_EFFECTS.map((item) => (
                     <li key={item}>{item}</li>
@@ -159,16 +187,15 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
               <div className="st-actions">
                 <button
                   type="button"
-                  className="btn btn--primary"
+                  className={settings?.offline ? "btn btn--primary" : "btn"}
                   disabled={busy || client === null}
-                  aria-pressed={offlineNow}
                   onClick={() => void chooseOffline(true)}
                 >
                   Да, без интернета
                 </button>
                 <button
                   type="button"
-                  className="btn"
+                  className={settings?.offline ? "btn" : "btn btn--primary"}
                   disabled={busy || client === null}
                   onClick={() => void chooseOffline(false)}
                 >
@@ -177,54 +204,51 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
               </div>
               <OutcomeLine outcome={outcome} />
             </div>
-            <div className="wizard__nav">
-              <button type="button" className="btn btn--ghost" onClick={() => go(0)}>
-                Назад
-              </button>
-            </div>
-          </>
-        )}
+          )}
 
-        {step === 2 && (
-          <>
-            <header className="st-head">
-              <h1 ref={title} tabIndex={-1} className="st-title">
-                С чего начнём?
-              </h1>
-              <p className="st-lead">
-                Откройте папку проекта — или поговорите с Luna в «Личном»: материалы лягут в
-                отдельную папку.
-              </p>
-            </header>
+          {step === 2 && (
             <div className="st-fields">
-              <div className="st-actions">
+              <div className="wizard__choices">
                 <button
                   type="button"
-                  className="btn btn--primary"
+                  className="btn wizard__choice"
                   disabled={busy || client === null}
+                  aria-labelledby="wizard-project"
+                  aria-describedby="wizard-project-hint"
                   onClick={() => void openFolder()}
                 >
-                  Открыть папку
+                  <strong id="wizard-project">Открыть папку</strong>
+                  <span id="wizard-project-hint">Продолжить работу с файлами проекта</span>
                 </button>
                 <button
                   type="button"
-                  className="btn"
+                  className="btn wizard__choice"
                   disabled={busy || client === null}
+                  aria-labelledby="wizard-personal"
+                  aria-describedby="wizard-personal-hint"
                   onClick={() => void startPersonal()}
                 >
-                  Начать в Личном
+                  <strong id="wizard-personal">Начать в Личном</strong>
+                  <span id="wizard-personal-hint">Создать задачу в отдельной папке Luna</span>
                 </button>
               </div>
               <OutcomeLine outcome={outcome} />
             </div>
+          )}
+          {step > 0 && (
             <div className="wizard__nav">
-              <button type="button" className="btn btn--ghost" onClick={() => go(1)}>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                disabled={busy}
+                onClick={() => go(step === 2 ? 1 : 0)}
+              >
                 Назад
               </button>
             </div>
-          </>
-        )}
-      </section>
-    </main>
+          )}
+        </section>
+      </main>
+    </div>
   );
 }

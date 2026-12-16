@@ -107,6 +107,8 @@ test("1. запуск без мастера, «+» добавляет папку
 test("2. задача пишет файл после «Разрешить»; done → открыть → idle", async () => {
   const gate = e2e.fake.holdAfterTool();
   await page.getByRole("button", { name: "Новая задача" }).click();
+  await composer().click();
+  await expect(page.locator(".composer__field")).toHaveCSS("outline-style", "none");
   await send("напиши файл hello.txt");
   const card = page.locator("fieldset.approval");
   await expect(card).toBeVisible();
@@ -455,6 +457,32 @@ test("D3.1. Установка локального скила после под
   };
   await expect(settings.getByRole("button", { name: "Подключить сервис" })).toBeEnabled();
   await shot("extensions");
+  const bundled = settings.getByRole("switch", { name: /Проверка книги Excel/ });
+  await expect(bundled).not.toBeChecked();
+  await settings.getByText("Проверка книги Excel", { exact: true }).click();
+  await expect(bundled).toBeChecked();
+  const edit = settings.getByRole("button", { name: /Открыть скил «Проверка книги Excel»/ });
+  await edit.click();
+  const dialog = page.getByRole("dialog", { name: "Проверка книги Excel" });
+  const instructions = dialog.getByLabel("Инструкции для Luna");
+  await expect(instructions).toHaveValue(/лист/);
+  await shot("skill-reader");
+  const before = await instructions.inputValue();
+  await instructions.fill("Сверяй итоги по кварталам.");
+  await dialog.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(dialog.getByText("Сохранено")).toBeVisible();
+  await dialog.getByRole("button", { name: "Закрыть редактор" }).click();
+  await edit.click();
+  await expect(instructions).toHaveValue("Сверяй итоги по кварталам.");
+  await dialog.getByText("Вернуть оригинал").click();
+  await dialog.getByText("Восстановить", { exact: true }).click();
+  await expect(instructions).toHaveValue(before);
+  await instructions.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await settings.getByText("Wireshark · сводка CSV", { exact: true }).scrollIntoViewIfNeeded();
+  await shot("extensions-builtins");
+  await settings.getByText("Проверка книги Excel", { exact: true }).click();
+  await expect(bundled).not.toBeChecked();
   await settings.getByRole("button", { name: "Подключить сервис" }).click();
   await settings.getByRole("button", { name: "Файлы", exact: true }).click();
   await expect(settings.getByLabel("Аргумент 1", { exact: true })).toHaveValue("-y");
@@ -748,4 +776,54 @@ test("7. выход — процессов luna от этого запуска �
   // сервер убрал за собой server.json
   expect(serverPid(e2e)).toBeNull();
   if (!failed) rmSync(trace, { force: true });
+});
+
+test("Чистый профиль: колесо, каталог моделей и все три шага", async () => {
+  const env = await makeEnv({ configured: false });
+  const { app: fresh, page: win } = await launchApp(env);
+  try {
+    const saveShot = async (name: string) => {
+      if (process.env.LUNA_SCREENSHOTS_DIR)
+        await win.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, `${name}.png`) });
+    };
+    await win.getByLabel("Провайдер").selectOption({ label: "+ Свой сервер…" });
+    await fresh.evaluate(({ BrowserWindow }) =>
+      BrowserWindow.getAllWindows()
+        .find((w) => w.isVisible())
+        ?.setContentSize(760, 540),
+    );
+    const viewport = win.locator(".wizard__viewport");
+    await viewport.evaluate((el) => {
+      (el as unknown as { scrollTop: number }).scrollTop = 0;
+    });
+    await saveShot("first-start");
+    await win.mouse.move(75, 280);
+    await win.mouse.wheel(0, 600);
+    await expect
+      .poll(() => viewport.evaluate((el) => (el as unknown as { scrollTop: number }).scrollTop))
+      .toBeGreaterThan(0);
+    await win.mouse.wheel(0, -950);
+    await expect
+      .poll(() => viewport.evaluate((el) => (el as unknown as { scrollTop: number }).scrollTop))
+      .toBe(0);
+    await win.getByLabel("Название", { exact: true }).fill("office");
+    await win.getByLabel("Адрес", { exact: true }).fill(env.fake.baseUrl);
+    await win.getByLabel("Ключ API").fill("test-only");
+    await win.getByLabel("Доступные модели").selectOption("fake-model");
+    await expect(win.getByLabel("Модель", { exact: true })).toHaveValue("fake-model");
+    await win.getByLabel("Модель", { exact: true }).scrollIntoViewIfNeeded();
+    await saveShot("first-model");
+    await win.getByRole("button", { name: "Сохранить и продолжить" }).click();
+    await expect(win.getByText("Шаг 2 из 3")).toBeVisible();
+    await saveShot("first-network");
+    await win.getByRole("button", { name: "Да, без интернета" }).click();
+    await expect(win.getByText("Шаг 3 из 3")).toBeVisible();
+    await saveShot("first-folder");
+    await win.getByText("Начать в Личном").click();
+    await expect(viewport).toHaveCount(0);
+  } finally {
+    await fresh.close().catch(() => {});
+    await env.fake.close();
+    cleanup(env);
+  }
 });

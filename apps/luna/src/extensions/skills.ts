@@ -16,7 +16,9 @@ import {
   userConfigDir,
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
+import { builtinSkills } from "./builtin-skills.ts";
 import { resolveSkill } from "./registry.ts";
+import { effectiveBuiltin } from "./skill-editor.ts";
 import type { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
@@ -125,9 +127,13 @@ export function skillSnapshot(workdir: string, env: Env, enabled: ReturnType<typ
       names[dir.scope] = new Set(discover([dir]).map((skill) => skill.name));
   };
   refresh();
+  const embedded = builtinSkills
+    .filter(({ name }) => enabled({ kind: "skill", scope: "builtin", name }))
+    .map((skill) => effectiveBuiltin(skill, env));
   const dirs = () =>
     sources.map((dir) => ({
       ...dir,
+      embedded: dir.scope === "user" ? embedded : [],
       included: names[dir.scope],
       enabled: (name: string) => enabled({ kind: "skill", scope: dir.scope, name }),
     }));

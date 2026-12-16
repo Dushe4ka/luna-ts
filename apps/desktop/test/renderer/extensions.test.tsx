@@ -8,7 +8,7 @@ import { withDom } from "./setup.ts";
 
 withDom();
 
-async function mount(offline = false, fail = false) {
+async function mount(offline = false, fail = false, overrides: Partial<ExtensionList> = {}) {
   const calls: ExtensionChange[] = [];
   const list: ExtensionList = {
     offline,
@@ -24,6 +24,7 @@ async function mount(offline = false, fail = false) {
       },
       { name: "docs", scope: "user", enabled: false, kind: "mcp", shadowed: true },
     ],
+    ...overrides,
   };
   const client = {
     extensions: async () => list,
@@ -31,7 +32,14 @@ async function mount(offline = false, fail = false) {
       expect(id).toBe("s");
       calls.push(input);
       if (fail) throw new Error("HTTP 400: offline_skill");
-      return list;
+      if (input.action === "builtin") {
+        list.builtins = list.builtins?.map((item) =>
+          item.kind === input.kind && item.name === input.name
+            ? { ...item, enabled: input.enabled }
+            : item,
+        );
+      }
+      return { ...list };
     },
   } as unknown as LunaClient;
   const ui = render(
@@ -57,6 +65,7 @@ async function mount(offline = false, fail = false) {
 test("ошибка запуска, совпадение имён и переключение по источнику", async () => {
   const { ui, calls } = await mount();
   expect(ui.getByText(/Ошибка подключения/)).toBeTruthy();
+  expect(ui.queryByText("Встроенные")).toBeNull();
   const user = ui.getByRole("switch", { name: /docs.*Перекрыт/ });
   await act(async () => {
     fireEvent.click(user);
@@ -167,4 +176,68 @@ test("смена задачи убирает старый список и фор
   expect(ui.queryAllByRole("switch")).toHaveLength(0);
   await act(async () => {});
   expect(ui.getByText("Пока нет скилов и MCP.")).toBeTruthy();
+});
+
+test("встроенные работают офлайн, установленные остаются выше, тумблеры различают тип", async () => {
+  const { ui, calls } = await mount(true, false, {
+    builtins: [
+      {
+        kind: "mcp",
+        name: "docs",
+        title: "Поиск",
+        description: "Ищет файлы",
+        enabled: false,
+        shadowed: true,
+      },
+      {
+        kind: "skill",
+        name: "docs",
+        title: "Отчёт",
+        description: "Составляет отчёт",
+        enabled: true,
+        shadowed: false,
+      },
+    ],
+  });
+  expect(ui.getByText(/работают без интернета.*всех проектов/i)).toBeTruthy();
+  expect(ui.getAllByRole("switch")).toHaveLength(4);
+  expect(ui.getAllByRole("switch")[0]?.closest("label")?.textContent).toContain("docs");
+  const skill = ui.getByRole("switch", { name: /Отчёт.*Составляет/ });
+  const mcp = ui.getByRole("switch", { name: /Поиск.*Ищет.*«docs»/ });
+  expect(skill.closest("fieldset")?.querySelector("legend")?.textContent).toBe("Скилы");
+  expect(mcp.closest("fieldset")?.querySelector("legend")?.textContent).toBe("MCP");
+  expect(skill.getAttribute("aria-checked")).toBe("true");
+  expect(mcp.getAttribute("aria-checked")).toBe("false");
+  await act(async () => {
+    fireEvent.click(skill);
+  });
+  await act(async () => {
+    fireEvent.click(mcp);
+  });
+  expect(skill.getAttribute("aria-checked")).toBe("false");
+  expect(mcp.getAttribute("aria-checked")).toBe("true");
+  expect(calls).toEqual([
+    { action: "builtin", kind: "skill", name: "docs", enabled: false },
+    { action: "builtin", kind: "mcp", name: "docs", enabled: true },
+  ]);
+});
+
+test("только встроенный MCP: виден статус, нет пустой группы скилов", async () => {
+  const { ui } = await mount(false, false, {
+    items: [],
+    builtins: [
+      {
+        kind: "mcp",
+        name: "files",
+        title: "Файлы",
+        description: "Читает файлы",
+        enabled: true,
+        shadowed: false,
+        status: "connected",
+      },
+    ],
+  });
+  expect(ui.getByRole("switch", { name: /Файлы.*Подключён/ })).toBeTruthy();
+  expect(ui.queryByText("Скилы")).toBeNull();
+  expect(ui.queryByText("Пока нет скилов и MCP.")).toBeNull();
 });

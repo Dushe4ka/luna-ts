@@ -94,16 +94,12 @@ export function freePort(): number {
   }
 }
 
-/** Путь модуля внутри бинарника `bun build --compile`: `/$bunfs/…` или `B:\~BUN\…`. */
-export function isCompiled(path: string = import.meta.path): boolean {
-  return /^(?:\/\$bunfs\/|[A-Za-z]:[\\/]~BUN[\\/])/.test(path);
-}
+import { isCompiled, lunaCommand } from "./executable.ts";
+
+export { DEV_BUNFIG, isCompiled } from "./executable.ts";
 
 /** Корень репозитория в dev-режиме: `apps/luna/src/server` → четыре уровня вверх. */
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..", "..");
-/** Пустой `bunfig.toml` для dev-запуска сервера: `bunfig.toml` из cwd не читается. */
-export const DEV_BUNFIG = join(import.meta.dir, "..", "..", "serve.bunfig.toml");
-
 /**
  * Отпечаток кода сервера (Python `_code_fingerprint`). Не номер версии: он не меняется при
  * каждой локальной правке, и фоновый сервер, запущенный дни назад, молча переиспользовался бы
@@ -134,22 +130,8 @@ export function codeFingerprint(): number {
   return digest.readUIntBE(0, 6);
 }
 
-/**
- * Команда фонового сервера; порт он выбирает сам (порт 0) и пишет в `server.json`. Бинарник —
- * он сам с `serve` (собран без автозагрузки `.env`/`bunfig.toml`); dev-режим — тот же bun со
- * скриптом `cli.ts`, `--no-env-file` (`.env` из cwd не читается) и `--config=<пустой файл>`
- * (`bunfig.toml` из cwd с его `preload` — тоже). Форма `--config=…` обязательна: `-c путь`
- * съел бы путь скрипта.
- */
 export function serverCommand(): string[] {
-  if (isCompiled()) return [process.execPath, "serve"];
-  return [
-    process.execPath,
-    "--no-env-file",
-    `--config=${DEV_BUNFIG}`,
-    join(import.meta.dir, "..", "cli.ts"),
-    "serve",
-  ];
+  return lunaCommand("serve");
 }
 
 /** Поля `server.json`, по которым узнаётся наш сервер (файл мог испортиться). */

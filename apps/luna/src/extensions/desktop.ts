@@ -14,6 +14,7 @@ import { ExtensionChange, type ExtensionItem } from "@luna/protocol";
 import { LunaConfigError } from "../config/credentials.ts";
 import { withFileLock } from "../config/files.ts";
 import { isRemoteSource, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
+import { builtinItems } from "./builtins.ts";
 import { mcpFiles } from "./mcp.ts";
 import { installSkill, listSkills } from "./skills.ts";
 import { setEnabled, switches } from "./switches.ts";
@@ -88,6 +89,15 @@ export async function applyExtension(
   change: ExtensionChange,
   offline: boolean,
 ): Promise<void> {
+  if (change.action === "builtin") {
+    const item = builtinItems(workdir, env, extensionItems(workdir, env)).find(
+      (i) => i.kind === change.kind && i.name === change.name,
+    );
+    if (!item || (change.enabled && item.shadowed))
+      throw new LunaConfigError("Unknown or shadowed built-in extension");
+    setEnabled(workdir, env, { ...change, scope: "builtin" }, change.enabled);
+    return;
+  }
   const project = change.scope === "project";
   const local = change.action === "install" && !isRemoteSource(change.value, workdir);
   if (change.action === "install" && offline && !local)

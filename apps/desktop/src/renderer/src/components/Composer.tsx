@@ -743,6 +743,12 @@ function SessionComposer({
         <textarea
           ref={field}
           className="composer__input"
+          onPointerDown={(event) => {
+            event.currentTarget.dataset.pointerFocus = "";
+          }}
+          onBlur={(event) => {
+            delete event.currentTarget.dataset.pointerFocus;
+          }}
           rows={1}
           value={sendingFiles ? "" : text}
           placeholder={compact ? PLACEHOLDER_SHORT : PLACEHOLDER}

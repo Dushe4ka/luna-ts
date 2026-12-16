@@ -8,6 +8,7 @@ import type { OpenTask } from "../../state/projects.ts";
 import { AskLuna } from "./AskLuna.tsx";
 import { Card, SectionHead, Switch } from "./controls.tsx";
 import { ExtensionForm } from "./ExtensionForm.tsx";
+import { type SelectedSkill, SkillEditor } from "./SkillEditor.tsx";
 import "./extensions.css";
 
 type Source = ComponentProps<typeof ExtensionForm>["source"];
@@ -97,6 +98,21 @@ export function Extensions({
   const [page, setPage] = useState<Page>("home");
   const [source, setSource] = useState<Source | null>(null);
   const [replace, setReplace] = useState<ExtensionItem>();
+  const [selected, select] = useState<SelectedSkill>();
+  function edit(name: string, title: string, scope: SelectedSkill["scope"]) {
+    if (!task) return null;
+    return (
+      <button
+        type="button"
+        className="btn btn--ghost ext-open"
+        disabled={busy}
+        aria-label={`Открыть скил «${title}» · ${scope === "project" ? project : scope === "builtin" ? "Встроенный" : "Все проекты"}`}
+        onClick={() => select({ scope, name, title, session: task.id })}
+      >
+        Открыть
+      </button>
+    );
+  }
   const [asking, setAsking] = useState(false);
   const [saved, setSaved] = useState(false);
   const panel = useRef<HTMLElement>(null);
@@ -140,6 +156,7 @@ export function Extensions({
       </button>
     </div>
   );
+  const builtins = data?.builtins ?? [];
   const home = page === "home";
   return (
     <section
@@ -228,7 +245,11 @@ export function Extensions({
                 )}
                 {data &&
                   (data.items.length === 0 ? (
-                    <p className="st-hint">Пока нет скилов и MCP.</p>
+                    <p className="st-hint">
+                      {builtins.length
+                        ? "Вы пока не добавили расширений."
+                        : "Пока нет скилов и MCP."}
+                    </p>
                   ) : (
                     <>
                       <Card>
@@ -253,6 +274,7 @@ export function Extensions({
                                 });
                               }}
                             />
+                            {item.kind === "skill" && edit(item.name, item.name, item.scope)}
                             {item.kind === "mcp" && item.revision && (
                               <button
                                 className="btn"
@@ -274,6 +296,53 @@ export function Extensions({
                     </>
                   ))}
               </div>
+              {builtins.length > 0 && (
+                <div className="ext-group">
+                  <h3>Встроенные</h3>
+                  <p className="st-hint">
+                    Работают без интернета. Настройки действуют для всех проектов на этом
+                    компьютере.
+                  </p>
+                  {(["skill", "mcp"] as const).map((kind) => {
+                    const items = builtins.filter((item) => item.kind === kind);
+                    if (!items.length) return null;
+                    return (
+                      <fieldset className="st-group ext-builtins" key={kind}>
+                        <legend>{kind === "skill" ? "Скилы" : "MCP"}</legend>
+                        <Card>
+                          {items.map((item) => (
+                            <div key={item.name} className="ext-row">
+                              <Switch
+                                label={item.title}
+                                hint={[
+                                  item.description,
+                                  item.shadowed
+                                    ? `В этом проекте приоритет у расширения с тем же именем «${item.name}».`
+                                    : item.enabled && item.status && statuses[item.status],
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                                checked={item.enabled}
+                                disabled={busy}
+                                onChange={(enabled) => {
+                                  setSaved(false);
+                                  void change({
+                                    action: "builtin",
+                                    kind: item.kind,
+                                    name: item.name,
+                                    enabled,
+                                  });
+                                }}
+                              />
+                              {kind === "skill" && edit(item.name, item.title, "builtin")}
+                            </div>
+                          ))}
+                        </Card>
+                      </fieldset>
+                    );
+                  })}
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -371,6 +440,9 @@ export function Extensions({
                 ? "Запись изменилась. Вернитесь к расширениям и обновите список перед заменой."
                 : error}
             </p>
+          )}
+          {selected && selected.session === task.id && (
+            <SkillEditor skill={selected} client={client} close={() => select(undefined)} />
           )}
           {asking && (
             <AskLuna taskId={task.id} onCancel={() => setAsking(false)} onClose={onClose} />

@@ -7,13 +7,16 @@ import type {
   ProviderCheck,
   ProviderCheckRequest,
   ProviderEntry,
+  ProviderModelsRequest,
   Settings,
   SettingsPatch,
 } from "@luna/client";
-import { useId, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { errorText, settingsChanged } from "../../state/settings.ts";
 import { type Outcome, OutcomeLine } from "./controls.tsx";
+
+import "./provider-form.css";
 
 /** Пункт «новый свой сервер» в списке провайдеров. */
 const NEW = "\u0000new";
@@ -69,6 +72,30 @@ export function keyPlaceholder(hasKey: boolean, optional: boolean): string {
   return optional ? "Ключ, если сервер его требует" : "API-ключ";
 }
 
+/** Не подставляем первую модель автоматически: пользователь мог уже ввести свою. */
+function useProviderModels(client: LunaClient | null, target: ProviderModelsRequest | null) {
+  const [models, setModels] = useState<string[] | null | "loading" | undefined>(undefined);
+  useEffect(() => {
+    setModels(undefined);
+    if (!client || !target) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setModels("loading");
+      try {
+        const ids = await client.providerModels(target, controller.signal);
+        if (!controller.signal.aborted) setModels(ids);
+      } catch {
+        if (!controller.signal.aborted) setModels(null);
+      }
+    }, 500);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [client, target]);
+  return models;
+}
+
 export function ProviderForm({
   client,
   settings,
@@ -86,32 +113,61 @@ export function ProviderForm({
 
   const [form, setForm] = useState<Form>(() => formOf(entry, settings));
   // выбор провайдера (или первые пришедшие настройки) заново заполняет форму
-  const formKey = `${choice ?? ""}\n${settings === null ? "" : "loaded"}`;
+  const formKey = `${choice ?? ""}\n${settings === null ? "" : "loaded"}\n${entry?.base_url ?? ""}`;
   const [shownKey, setShownKey] = useState(formKey);
-  if (shownKey !== formKey) {
-    setShownKey(formKey);
-    setForm(formOf(isNew ? undefined : entry, settings));
-  }
-
   const [outcome, setOutcome] = useState<Outcome>(null);
   const [checking, setChecking] = useState(false);
   const [check, setCheck] = useState<ProviderCheck | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  const set = (patchForm: Partial<Form>) => setForm((prev) => ({ ...prev, ...patchForm }));
-  const busy = outcome?.kind === "busy";
-  const offline = client === null || settings === null;
-
-  const choose = (value: string) => {
-    setSelected(value);
-    setOutcome(null);
+  const checkVersion = useRef(0);
+  const invalidateCheck = () => {
+    checkVersion.current++;
+    setChecking(false);
     setCheck(null);
     setCheckError(null);
   };
+  if (shownKey !== formKey) {
+    invalidateCheck();
+    setShownKey(formKey);
+    setForm(formOf(isNew ? undefined : entry, settings));
+  }
+
+  const set = (patchForm: Partial<Form>) => {
+    if ("baseUrl" in patchForm || "key" in patchForm || "model" in patchForm) invalidateCheck();
+    setForm((prev) => ({ ...prev, ...patchForm }));
+  };
+  const busy = outcome?.kind === "busy";
+  const offline = client === null || settings === null;
+
+  const base = form.baseUrl.trim();
+  const apiKey = form.key.trim();
+  const name = entry?.name;
+  const changedUrl = isCustom && base !== (entry?.base_url ?? "");
+  const savedKeyAtOtherUrl = changedUrl && entry?.has_key === true;
+  const target = useMemo<ProviderModelsRequest | null>(() => {
+    if (offline || busy) return null;
+    if (isCustom) {
+      if (!/^https?:\/\/[^/\s]+/i.test(base)) return null;
+      if (apiKey || changedUrl || isNew) {
+        return { base_url: base, ...(apiKey ? { key: apiKey } : {}) };
+      }
+    }
+    if (!name) return null;
+    if (!isCustom && name !== "ollama" && (settings?.offline || !apiKey)) return null;
+    return { provider: name, ...(apiKey ? { key: apiKey } : {}) };
+  }, [offline, busy, isCustom, base, changedUrl, apiKey, isNew, name, settings?.offline]);
+  const discovered = useProviderModels(client, target);
+  const models =
+    (Array.isArray(discovered) && discovered.length ? discovered : check?.models) ?? [];
+  const choose = (value: string) => {
+    setSelected(value);
+    setOutcome(null);
+  };
 
   const save = async () => {
-    if (client === null || settings === null) return;
+    if (client === null || settings === null || savedKeyAtOtherUrl) return;
     const name = isNew ? form.name.trim() : (entry?.name ?? "");
     const model = form.model.trim();
     const key = form.key.trim();
@@ -191,19 +247,26 @@ export function ProviderForm({
       };
     } else {
       if (entry === undefined) return;
-      request = { provider: entry.name, ...(model !== "" ? { model } : {}) };
+      request = {
+        provider: entry.name,
+        ...(key ? { key } : {}),
+        ...(model !== "" ? { model } : {}),
+      };
     }
+    const version = ++checkVersion.current;
     setChecking(true);
     setCheck(null);
     setCheckError(null);
     try {
       const result = await client.checkProvider(request);
+      if (version !== checkVersion.current) return;
       setCheck(result);
-      if (model === "" && result.models[0] !== undefined) set({ model: result.models[0] });
+      const first = result.models[0];
+      if (model === "" && first !== undefined) setForm((prev) => ({ ...prev, model: first }));
     } catch (err) {
-      setCheckError(errorText(err));
+      if (version === checkVersion.current) setCheckError(errorText(err));
     } finally {
-      setChecking(false);
+      if (version === checkVersion.current) setChecking(false);
     }
   };
 
@@ -220,8 +283,7 @@ export function ProviderForm({
     }
   };
 
-  const hasKey = !isNew && entry?.has_key === true;
-  const modelsId = `${ids}-models`;
+  const hasKey = !isNew && !changedUrl && entry?.has_key === true;
   const isCurrent = entry !== undefined && settings?.provider === entry.name;
 
   return (
@@ -232,7 +294,7 @@ export function ProviderForm({
           id={`${ids}-provider`}
           className="st-input"
           value={choice ?? ""}
-          disabled={offline}
+          disabled={offline || busy}
           onChange={(event) => choose(event.currentTarget.value)}
         >
           {choice === null && <option value="">—</option>}
@@ -288,8 +350,14 @@ export function ProviderForm({
               placeholder="http://192.168.1.20:8000/v1"
               autoComplete="off"
               spellCheck={false}
-              onChange={(event) => set({ baseUrl: event.currentTarget.value })}
+              disabled={busy}
+              onChange={(event) => set({ baseUrl: event.currentTarget.value, key: "" })}
             />
+            {savedKeyAtOtherUrl && (
+              <p className="st-hint" role="status">
+                Ключ сохранён для прежнего адреса. Добавьте новый адрес как отдельный сервер.
+              </p>
+            )}
           </div>
         </>
       )}
@@ -304,29 +372,58 @@ export function ProviderForm({
           placeholder={keyPlaceholder(hasKey, isCustom || entry?.name === "ollama")}
           autoComplete="off"
           spellCheck={false}
-          disabled={offline}
+          disabled={offline || busy}
           onChange={(event) => set({ key: event.currentTarget.value })}
         />
         {hasKey && <p className="st-hint st-hint--ok">{KEY_SAVED}</p>}
       </div>
 
-      <div className="st-field">
+      <div className="st-field provider-model-field">
         <label htmlFor={`${ids}-model`}>Модель</label>
-        <input
-          id={`${ids}-model`}
-          className="st-input st-input--mono"
-          value={form.model}
-          list={modelsId}
-          placeholder={entry?.default_model ?? "имя модели"}
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => set({ model: event.currentTarget.value })}
-        />
-        <datalist id={modelsId}>
-          {(check?.models ?? []).map((m) => (
-            <option key={m} value={m} />
-          ))}
-        </datalist>
+        <div className="provider-model-input">
+          <input
+            id={`${ids}-model`}
+            className="st-input st-input--mono"
+            value={form.model}
+            placeholder={entry?.default_model ?? "имя модели"}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => set({ model: event.currentTarget.value })}
+          />
+          {models.length > 0 && (
+            <span className="provider-dropdown">
+              <span aria-hidden="true">
+                Выбрать <span className="provider-arrow" />
+              </span>
+              <select
+                className="provider-models"
+                aria-label="Доступные модели"
+                value={models.includes(form.model) ? form.model : ""}
+                onChange={(event) => set({ model: event.currentTarget.value })}
+              >
+                <option value="" disabled>
+                  Выбрать из списка ({models.length})
+                </option>
+                {models.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </span>
+          )}
+        </div>
+        <div role="status" className="st-hint provider-models-status">
+          {discovered === "loading"
+            ? "Получаю список моделей…"
+            : models.length
+              ? `Доступно моделей: ${models.length}. Можно ввести имя вручную.`
+              : discovered === null
+                ? "Не удалось получить список. Введите имя модели вручную."
+                : discovered?.length === 0
+                  ? "Список пуст. Введите имя модели вручную."
+                  : null}
+        </div>
       </div>
 
       {isCustom && (
@@ -344,7 +441,7 @@ export function ProviderForm({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={offline || busy || choice === null}
+          disabled={offline || busy || savedKeyAtOtherUrl || choice === null}
           onClick={() => void save()}
         >
           {saveLabel}
@@ -352,7 +449,7 @@ export function ProviderForm({
         <button
           type="button"
           className="btn"
-          disabled={offline || checking || choice === null}
+          disabled={offline || busy || checking || choice === null}
           aria-busy={checking}
           onClick={() => void runCheck()}
         >

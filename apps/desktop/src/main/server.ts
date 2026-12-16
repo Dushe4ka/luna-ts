@@ -95,6 +95,20 @@ export class ServerSupervisor {
     };
   }
 
+  /** Только встроенный CLI локальной сборки. Не используем сервер или поиск по PATH. */
+  async addLunaToPath(resources: string | null, platform = process.platform): Promise<void> {
+    if (
+      platform !== "win32" ||
+      !resources ||
+      this.opts.binary.length !== 1 ||
+      this.opts.binary[0] !== join(resources, "luna", "luna.exe")
+    ) {
+      throw new Error("Нужна сборка Luna для Windows");
+    }
+    const result = await this.run(["path", "add"]);
+    if (result.code !== 0) throw new Error("Не удалось добавить luna в PATH");
+  }
+
   /** Текущее подключение (уже выставлено к моменту `onState(ready)`); `null` — сервера нет. */
   current(): ServerConnection | null {
     return this.connection;

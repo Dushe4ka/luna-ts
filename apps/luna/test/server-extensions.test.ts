@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { toAbsPath, userConfigDir } from "@luna/core";
-import { ExtensionList } from "@luna/protocol";
+import { discover, loadBody, McpManager, toAbsPath, userConfigDir } from "@luna/core";
+import { ExtensionList, SkillDocument } from "@luna/protocol";
+import { loadMcp } from "../src/extensions/mcp.ts";
+import { skillSnapshot } from "../src/extensions/skills.ts";
+import { switches } from "../src/extensions/switches.ts";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
 import { makeApp, makeEnv } from "./support/server.ts";
 
@@ -257,4 +260,115 @@ test("oversized replacement never makes the existing MCP config unreadable", asy
   });
   expect(response.status).toBe(400);
   expect(await list()).toEqual(original);
+});
+
+test("встроенные расширения требуют включения и доступны офлайн во всех проектах", async () => {
+  const { env } = app.state;
+  const config = userConfigDir(env);
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "config.toml"), "[network]\noffline = true\n");
+  const catalog = await list();
+  expect(catalog.offline).toBe(true);
+  expect(catalog.builtins?.length).toBeGreaterThanOrEqual(14);
+  expect(catalog.builtins?.every((i) => !i.enabled)).toBe(true);
+  expect(catalog.builtins?.every((item) => !("body" in item))).toBe(true);
+  const toggle = { action: "builtin", kind: "skill", name: "luna-pdf", enabled: true };
+  expect((await request({ ...toggle, name: "unregistered" })).status).toBe(400);
+  expect((await request({ ...toggle, scope: "project" })).status).toBe(400);
+  const other = join(tmp, "other");
+  mkdirSync(other);
+  const snapshot = () => skillSnapshot(other, env, switches(other, env)).dirs();
+  expect(discover(snapshot())).toHaveLength(0);
+  await list(toggle);
+  expect(loadBody("luna-pdf", snapshot())).toContain("страница и раздел");
+  await list({ ...toggle, enabled: false });
+  expect(discover(snapshot())).toHaveLength(0);
+  const mcp = catalog.builtins?.filter((i) => i.kind === "mcp") ?? [];
+  expect(mcp).toHaveLength(3);
+  for (const { kind, name } of mcp) await list({ ...toggle, kind, name });
+  const specs = loadMcp(other, env);
+  expect(Object.keys(specs).sort()).toEqual(mcp.map((i) => i.name).sort());
+  const manager = new McpManager(specs, { cwd: toAbsPath(other), env });
+  try {
+    const tools = await manager.start();
+    expect(Object.values(manager.status())).toEqual(["connected", "connected", "connected"]);
+    expect(tools).toHaveLength(3);
+  } finally {
+    await manager.close();
+  }
+  for (const { kind, name } of mcp) await list({ ...toggle, kind, name, enabled: false });
+  expect(loadMcp(other, env)).toEqual({});
+}, 20000);
+
+test("встроенный MCP не заменяет одноимённую команду из проекта", async () => {
+  await list({ ...connect, name: "luna-ida" });
+  const item = (await list()).builtins?.find((i) => i.name === "luna-ida");
+  expect(item?.shadowed).toBe(true);
+  expect(
+    (await request({ action: "builtin", kind: "mcp", name: "luna-ida", enabled: true })).status,
+  ).toBe(400);
+});
+
+function skillRequest(input: unknown) {
+  return app.request("/sessions/a/extensions/skill", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(input),
+  });
+}
+test("редактор сохраняет метаданные, CRLF и отвергает устаревшие правки", async () => {
+  for (const scope of ["project", "user"]) {
+    const dir = join(
+      scope === "project" ? join(project, ".luna") : userConfigDir(app.state.env),
+      "skills",
+      "audit",
+    );
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "SKILL.md");
+    const header = "---\r\nname: audit\r\ndescription: Test\r\ncustom: true\r\n---\r\n";
+    writeFileSync(file, `${header}body`);
+    const ref = { scope, name: "audit" };
+    const doc = SkillDocument.parse(await (await skillRequest({ ...ref, action: "read" })).json());
+    expect(doc.body).toBe("body");
+    const save = { ...ref, action: "save", body: "one\ntwo", revision: doc.revision };
+    expect((await skillRequest(save)).status).toBe(200);
+    expect(readFileSync(file, "utf8")).toBe(`${header}one\r\ntwo`);
+    expect((await skillRequest(save)).status).toBe(409);
+    expect((await skillRequest({ ...save, action: "reset" })).status).toBe(400);
+  }
+});
+test("встроенный скил можно изменить без включения, затем восстановить", async () => {
+  const ref = { scope: "builtin", name: "luna-excel" };
+  const doc = SkillDocument.parse(await (await skillRequest({ ...ref, action: "read" })).json());
+  const custom = SkillDocument.parse(
+    await (
+      await skillRequest({ ...ref, action: "save", body: "Проверь B2", revision: doc.revision })
+    ).json(),
+  );
+  expect(custom.customized).toBe(true);
+  const { env } = app.state;
+  const snapshot = () => skillSnapshot(project, env, switches(project, env)).dirs();
+  expect(discover(snapshot())).toHaveLength(0);
+  await list({ action: "builtin", kind: "skill", name: ref.name, enabled: true });
+  expect(loadBody(ref.name, snapshot())).toBe("Проверь B2");
+  expect((await skillRequest({ ...ref, action: "reset", revision: custom.revision })).status).toBe(
+    200,
+  );
+  expect(loadBody(ref.name, snapshot())).toBe(doc.body);
+});
+test("редактор требует доверия и блокирует пути и ссылки за пределы папки", async () => {
+  const query = { scope: "project", name: "audit", action: "read" };
+  trusted = false;
+  expect((await skillRequest(query)).status).toBe(403);
+  trusted = true;
+  for (const name of ["..", "../bad", "a\\b", "X:evil"])
+    expect((await skillRequest({ ...query, name })).status).toBe(400);
+  if (process.platform === "win32") return;
+  const folder = join(project, ".luna", "skills");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(tmp, "SKILL.md"), "---\nname: audit\ndescription: Test\n---\nprivate");
+  symlinkSync(tmp, join(folder, "audit"));
+  const response = await skillRequest(query);
+  expect(response.status).toBe(400);
+  expect(await response.text()).not.toContain("private");
 });

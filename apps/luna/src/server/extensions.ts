@@ -1,9 +1,11 @@
 /** Расширения доверенной сессии. Просмотр не создаёт агента и не запускает MCP. */
 import { McpRevisionConflict, realpathLoose } from "@luna/core";
-import { ExtensionChange, ExtensionList } from "@luna/protocol";
+import { ExtensionChange, ExtensionList, SkillOperation } from "@luna/protocol";
 import type { Hono } from "hono";
 import { loadConfig } from "../config/config.ts";
+import { builtinItems } from "../extensions/builtins.ts";
 import { applyExtension, extensionItems } from "../extensions/desktop.ts";
+import { editSkill, SkillConflict } from "../extensions/skill-editor.ts";
 import { isRemoteSource } from "../offline.ts";
 import type { ServerState } from "./app.ts";
 import { trustError } from "./trust.ts";
@@ -19,6 +21,30 @@ function sameProject(a: string, b: string): boolean {
 
 export function extensionRoutes(app: Hono, state: ServerState): void {
   const { env, runtimes } = state;
+  app.post("/sessions/:id/extensions/skill", async (c) => {
+    const id = c.req.param("id");
+    const parsed = SkillOperation.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "invalid_skill" }, 400);
+    const session = state.log.info(id);
+    if (!session || runtimes.deleting.has(id)) return c.json({ error: "not_found" }, 404);
+    const { workdir } = session;
+    const denied = trustError(state.trustCheck, workdir);
+    if (denied) return denied;
+    const op = parsed.data;
+    try {
+      const result = editSkill(workdir, env, op);
+      if (op.action !== "read") {
+        for (const runtime of runtimes.all()) {
+          if (op.scope !== "project" || sameProject(runtime.workdir, workdir))
+            runtime.invalidateExtensions();
+        }
+      }
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof SkillConflict) return c.json({ error: "skill_conflict" }, 409);
+      return c.json({ error: "skill_unavailable" }, 400);
+    }
+  });
   app.on(["GET", "POST"], "/sessions/:id/extensions", async (c) => {
     const id = c.req.param("id");
     const post = c.req.method === "POST";
@@ -48,7 +74,11 @@ export function extensionRoutes(app: Hono, state: ServerState): void {
           return c.json({ error: "extension_change_failed" }, 400);
         }
         for (const runtime of runtimes.all()) {
-          if (change.data.scope === "user" || sameProject(runtime.workdir, workdir))
+          if (
+            change.data.action === "builtin" ||
+            change.data.scope === "user" ||
+            sameProject(runtime.workdir, workdir)
+          )
             runtime.invalidateExtensions();
         }
         const revoked = trustError(state.trustCheck, workdir);
@@ -59,13 +89,14 @@ export function extensionRoutes(app: Hono, state: ServerState): void {
         ? undefined
         : runtime?.currentBundle?.mcp?.status();
       const items = extensionItems(workdir, env);
-      for (const item of items) {
+      const builtins = builtinItems(workdir, env, items);
+      for (const item of [...items, ...builtins]) {
         if (item.kind !== "mcp" || item.shadowed || !item.enabled) continue;
         const live =
           statuses && Object.hasOwn(statuses, item.name) ? statuses[item.name] : undefined;
         item.status = live === "connected" ? "connected" : live ? "error" : "pending";
       }
-      return c.json(ExtensionList.parse({ items, offline }));
+      return c.json(ExtensionList.parse({ items, builtins, offline }));
     } catch {
       return c.json({ error: "extensions_unavailable" }, 500);
     }

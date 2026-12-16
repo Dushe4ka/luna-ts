@@ -292,6 +292,21 @@ describe("мастер первого запуска", () => {
     expect(view2.getByRole("alert").textContent).not.toBe("");
   });
 
+  test("мастер не требует ручного подключения PATH", async () => {
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      const { client } = fakeClient({ settings: settingsOf({ provider: "ollama" }) });
+      const { bridge } = fakeBridge();
+      bridge.platform = platform;
+
+      const view = await mount(<Wizard client={client} bridge={bridge} onDone={() => {}} />);
+      await click(view.getByRole("button", { name: SAVE }));
+      await click(view.getByRole("button", { name: /^Нет/ }));
+      expect(view.getByRole("button", { name: "Открыть папку" })).toBeTruthy();
+      expect(view.queryByRole("button", { name: /PATH/ })).toBeNull();
+      view.unmount();
+    }
+  });
+
   test("«Назад» есть на всех шагах, кроме первого; фокус — на заголовке шага", async () => {
     const { client } = fakeClient({ settings: settingsOf({ provider: "ollama" }) });
     const view = await mount(
@@ -310,6 +325,73 @@ describe("мастер первого запуска", () => {
     await click(view.getByRole("button", { name: "Назад" }));
     expect(heading(view).textContent).toBe("Модель");
     expect(document.activeElement).toBe(heading(view));
+  });
+
+  test("при переходе в обе стороны прокрутка сбрасывается и объявляется номер шага", async () => {
+    const { client } = fakeClient({ settings: settingsOf({ provider: "ollama" }) });
+    const view = await mount(
+      <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
+    );
+    const viewport = view.getByRole("main", { name: "Настройка Luna" });
+    expect(viewport.tabIndex).toBe(0);
+    const steps = view.getByRole("list", { name: "Этапы настройки" });
+    const checkStep = (index: number) => {
+      expect(viewport.scrollTop).toBe(0);
+      expect(view.getByText(`Шаг ${index + 1} из 3`).hidden).toBe(false);
+      expect(steps.querySelector('[aria-current="step"]')).toBe(steps.children.item(index));
+      expect(document.activeElement).toBe(
+        view.getByRole("heading", { description: `Шаг ${index + 1} из 3` }),
+      );
+    };
+    checkStep(0);
+    for (const [name, index] of [
+      [SAVE, 1],
+      [/^Нет/, 2],
+      ["Назад", 1],
+      ["Назад", 0],
+    ] as const) {
+      viewport.scrollTop = 140;
+      await click(view.getByRole("button", { name }));
+      checkStep(index);
+    }
+  });
+
+  test("мастер оставляет клавиши и колесо полю провайдера", async () => {
+    const { client, calls } = fakeClient();
+    const view = await mount(
+      <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
+    );
+    const field = view.getByLabelText("Ключ API");
+    field.focus();
+    for (const key of ["ArrowDown", "Enter", "Escape", "Tab"]) {
+      expect(fireEvent.keyDown(field, { key, cancelable: true })).toBe(true);
+    }
+    expect(fireEvent.wheel(field, { deltaY: 100, cancelable: true })).toBe(true);
+    expect(calls.patch).toHaveLength(0);
+  });
+
+  test("пока режим сохраняется, вернуться назад нельзя, после ошибки можно", async () => {
+    const { client } = fakeClient({ settings: settingsOf({ provider: "ollama" }) });
+    let rejectSave: (error: Error) => void = () => {};
+    const patch = client.patchSettings.bind(client);
+    client.patchSettings = (body) =>
+      body.offline === undefined
+        ? patch(body)
+        : new Promise<Settings>((_, reject) => {
+            rejectSave = reject;
+          });
+    const view = await mount(
+      <Wizard client={client} bridge={fakeBridge().bridge} onDone={() => {}} />,
+    );
+    await click(view.getByRole("button", { name: SAVE }));
+    await click(view.getByRole("button", { name: /^Да/ }));
+    const back = view.getByRole("button", { name: "Назад" });
+    expect(back.hasAttribute("disabled")).toBe(true);
+    await act(async () => rejectSave(new Error("Нет связи")));
+    expect(view.getByRole("alert")).toBeTruthy();
+    expect(back.hasAttribute("disabled")).toBe(false);
+    await click(back);
+    expect(heading(view).textContent).toBe("Модель");
   });
 
   test("Esc не закрывает мастер", async () => {

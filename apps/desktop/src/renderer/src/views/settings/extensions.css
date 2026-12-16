@@ -107,3 +107,83 @@
 .ext-help .ext-copy {
   flex-basis: 220px;
 }
+
+.ext-builtins legend {
+  font-weight: 600;
+}
+.ext-builtins .st-card__row {
+  padding-block: var(--space-2);
+}
+.ext-builtins .st-switch {
+  width: 100%;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
+
+.skill-editor {
+  width: min(760px, 94vw);
+  max-width: 94vw;
+  max-height: 92dvh;
+  padding: clamp(16px, 3vw, 28px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: linear-gradient(var(--surface-strong), var(--surface-strong)), var(--bg);
+  color: var(--text);
+  font: inherit;
+  -webkit-app-region: no-drag;
+}
+.skill-editor[open] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.skill-editor::backdrop {
+  background: color-mix(in srgb, var(--text) 28%, transparent);
+}
+.skill-editor header,
+.skill-editor footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.skill-editor header {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.skill-editor h2 {
+  margin: 0 0 var(--space-1);
+  font-size: 1.2rem;
+}
+.skill-editor label {
+  font-weight: 600;
+}
+.skill-editor textarea {
+  width: 100%;
+  height: min(52dvh, 520px);
+  min-height: 108px;
+  resize: none;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font: inherit;
+  line-height: 1.65;
+  color: inherit;
+  background: var(--bg);
+  user-select: text;
+}
+.skill-editor footer {
+  flex-wrap: wrap;
+}
+.skill-editor footer span {
+  flex: 1 1 175px;
+}
+.skill-editor button,
+.ext-open {
+  min-height: 44px;
+}
+.ext-open {
+  color: var(--accent);
+}

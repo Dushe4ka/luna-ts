@@ -21,6 +21,8 @@ import {
   ProtocolError,
   ProviderCheck,
   type ProviderCheckRequest,
+  ProviderModels,
+  ProviderModelsRequest,
   parseCommandList,
   parseCommandResult,
   parsePermissions,
@@ -34,6 +36,8 @@ import {
   SessionStatusRow,
   type Settings,
   type SettingsPatch,
+  SkillDocument,
+  SkillOperation,
   type StreamEvent,
   Submission,
   type TurnEvent,
@@ -63,6 +67,7 @@ export type {
   ProviderCheck,
   ProviderCheckRequest,
   ProviderEntry,
+  ProviderModelsRequest,
   SessionStatusRow,
   Settings,
   SettingsPatch,
@@ -381,6 +386,18 @@ export class LunaClient {
     return checked(() => parsePermissions(data), "permissions");
   }
 
+  /** Получить модели без генерации и сохранения ключа. */
+  async providerModels(
+    request: ProviderModelsRequest,
+    signal?: AbortSignal,
+  ): Promise<string[] | null> {
+    const parsed = ProviderModelsRequest.safeParse(request);
+    if (!parsed.success) throw new ProtocolError("invalid provider models request");
+    const body = parsed.data as JsonObject;
+    const data = await this.json("POST", "/providers/models", { body }, CHECK_TIMEOUT_MS, signal);
+    return validated(ProviderModels, data, "provider models").models;
+  }
+
   /**
    * Проверить свой сервер модели (`POST /providers/check`). Ключ идёт только в теле запроса,
    * не в адресе.
@@ -410,6 +427,12 @@ export class LunaClient {
   async extensions(sessionId: string): Promise<ExtensionList> {
     const path = `/sessions/${seg(sessionId)}/extensions`;
     return validated(ExtensionList, await this.json("GET", path), "extensions");
+  }
+
+  async skillDocument(sessionId: string, operation: SkillOperation): Promise<SkillDocument> {
+    const path = `/sessions/${seg(sessionId)}/extensions/skill`;
+    const body = validated(SkillOperation, operation, "skill request");
+    return validated(SkillDocument, await this.json("POST", path, { body }), "skill document");
   }
 
   async changeExtension(sessionId: string, change: ExtensionChange): Promise<ExtensionList> {

@@ -2,19 +2,16 @@
 
 .wizard {
   --titlebar-h: 0px;
-  --st-panel-max: 560px;
+  --st-panel-max: 600px;
   --st-check: 16px;
   --st-track-w: var(--control-h);
   --st-track-h: var(--space-6);
   --st-thumb: var(--space-4);
   --st-thumb-gap: calc((var(--st-track-h) - 2px - var(--st-thumb)) / 2);
 
-  position: relative;
   display: grid;
-  /* карточка прижата к верху: на шагах разной высоты «Назад» и заголовок не прыгают */
-  place-items: start center;
-  min-height: 100vh;
-  padding: calc(var(--titlebar-h) + max(var(--space-6), 10vh)) var(--space-6) var(--space-6);
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr);
+  height: 100vh;
   user-select: text;
 }
 
@@ -23,35 +20,203 @@
 }
 
 .wizard-drag {
-  position: fixed;
-  inset: 0 0 auto;
-  z-index: 1;
-  height: var(--titlebar-h);
   -webkit-app-region: drag;
 }
 
-.wizard__card {
-  width: min(100%, var(--st-panel-max));
-  padding: var(--space-6);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-l);
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+/* Единственная область прокрутки. Карточка не обрезает меню полей. */
+.wizard__viewport {
+  min-width: 0;
+  overflow-y: auto;
+  scroll-padding-block: var(--space-4);
+  padding: clamp(var(--space-3), 6vh, 64px) clamp(var(--space-2), 3vw, var(--space-6))
+    var(--space-6);
 }
 
-.wizard__step {
-  margin: 0 0 var(--space-2);
+.wizard__viewport:focus-visible {
+  outline-offset: -2px;
+}
+
+.wizard__card {
+  margin-inline: auto;
+  padding: clamp(var(--space-4), 4vw, var(--space-8));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  overflow-wrap: anywhere;
+}
+
+.wizard__steps {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-6);
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-13);
   color: var(--text-2);
-  font-size: var(--fs-12);
+}
+
+.wizard__steps li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.wizard__steps li + li {
+  flex: 1;
+}
+
+.wizard__steps li + li::before {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.wizard__steps span {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--space-6);
+  height: var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+}
+
+.wizard__steps [aria-current] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.wizard__steps [aria-current] span {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.wizard__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.wizard .st-title {
+  color: var(--text);
+  font-size: var(--fs-28);
+  text-wrap: balance;
+}
+
+.wizard .st-fields,
+.wizard .st-field,
+.wizard__choices {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wizard .st-check,
+.wizard .st-input,
+.wizard__nav > .btn,
+.wizard .st-actions > .btn {
+  min-width: 0;
+  min-height: 44px;
+  max-width: 100%;
+}
+
+.wizard .st-actions > .btn {
+  flex: 1 1 210px;
+  white-space: normal;
+}
+
+.wizard__effects {
+  padding-block: var(--space-4);
+  border-block: 1px solid var(--border);
+}
+
+.wizard__effects .st-bullets {
+  gap: var(--space-2);
+}
+
+.wizard__effects li::marker {
+  color: var(--accent);
+}
+
+.wizard__choices {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.btn.wizard__choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-4);
+  text-align: left;
+}
+
+.wizard__choice strong {
+  font-size: var(--fs-16);
+  font-weight: 600;
+}
+
+.wizard__choices .wizard__choice span {
+  color: var(--text-2);
+  font-weight: 400;
+}
+
+.wizard__choice::before {
+  content: "";
+  grid-area: 1 / 2 / 3 / 3;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-top: 2px solid var(--accent);
+  border-right: 2px solid var(--accent);
+  transform: rotate(45deg);
 }
 
 .wizard__nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: var(--space-6);
+  margin-top: var(--space-4);
+}
+
+@media (max-width: 420px), (max-height: 660px) {
+  .wizard__viewport {
+    padding-block: var(--space-3);
+  }
+
+  .wizard__card {
+    padding: var(--space-4);
+  }
+
+  .wizard .st-title {
+    font-size: var(--fs-20);
+  }
+
+  .wizard .st-head,
+  .wizard__steps {
+    margin-bottom: var(--space-4);
+  }
+
+  .wizard .st-fields {
+    gap: var(--space-4);
+  }
+}
+
+@media (max-width: 360px) {
+  .wizard__steps,
+  .wizard__steps li {
+    gap: var(--space-1);
+  }
+
+  .wizard__steps li {
+    flex-direction: column;
+    flex: 1;
+  }
+
+  .wizard__steps li + li::before {
+    display: none;
+  }
 }
 
 /* ---------- Экраны подключения: запуск, ошибка, другая версия ---------- */

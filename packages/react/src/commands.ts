@@ -12,6 +12,9 @@ import type { CommandInfo } from "@luna/protocol";
 const HELP: readonly (readonly [string, string])[] = [
   ["/help", "show this help"],
   ["/tools", "list the agent's tools"],
+  ["/mcp", "серверы MCP, состояние и инструменты (/mcp [сервер])"],
+  ["/skill", "открыть скил или показать список (/skill [имя])"],
+  ["/skills", "список скилов или просмотр по имени (/skills [имя])"],
   ["/agents", "subagents and background work"],
   ["/subagents", "auto-profiles: distill | history | undo|disable|enable <name>"],
   ["/sessions", "list past sessions for this directory"],
@@ -19,6 +22,7 @@ const HELP: readonly (readonly [string, string])[] = [
   ["/usage", "show token usage and cost this session"],
   ["/compact", "summarise old history to free context (/compact [focus])"],
   ["/diff", "show file changes made this session"],
+  ["/review", "ревью текущих изменений Git без правок (/review [фокус])"],
   ["/undo", "revert the last turn (files + conversation)"],
   ["/redo", "re-apply the last undone turn"],
   ["/rewind", "undo the last N turns (/rewind 3)"],
@@ -32,6 +36,7 @@ const HELP: readonly (readonly [string, string])[] = [
   ["/context", "list pinned files"],
   ["/verify", "run the project's verify command now"],
   ["/diagnose", "run the project's diagnostics command now"],
+  ["/doctor", "диагностика установки Luna"],
   ["/init", "generate or update AGENTS.md"],
   ["/model", "pick a model of any connected provider, or /model [provider] <name>"],
   ["/provider", "show or switch the provider (/provider <key>)"],
@@ -56,8 +61,11 @@ const EXTRA: readonly (readonly [string, string, string])[] = [
 ];
 
 function fallback(): readonly CommandInfo[] {
-  // как в Python: у всех команд `HELP` вид `mutate`, `_EXTRA` добавляет только недостающие
-  const out: CommandInfo[] = HELP.map(([name, help]) => ({ name, help, kind: "mutate" }));
+  const out: CommandInfo[] = HELP.map(([name, help]) => ({
+    name,
+    help,
+    kind: ["/mcp", "/skill", "/skills", "/review", "/doctor"].includes(name) ? "read" : "mutate",
+  }));
   for (const [name, help, kind] of EXTRA) {
     if (out.every((c) => c.name !== name)) out.push({ name, help, kind });
   }

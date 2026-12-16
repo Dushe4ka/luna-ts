@@ -18,7 +18,7 @@ export type TaskStatus = SessionStatusRow["status"];
 
 /** Метка статуса для строки задачи; у `idle` её нет. */
 export const STATUS_TEXT: Readonly<Record<TaskStatus, string>> = Object.freeze({
-  running: "идёт",
+  running: "в работе",
   queued: "в очереди к модели",
   waiting: "нужно решение",
   done: "готово",
