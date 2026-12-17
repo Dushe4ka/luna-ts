@@ -364,6 +364,22 @@ export function userOffline(env: Env): boolean {
 const listOfNames = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
+function configLayers(env: Env, cwd: string, includeProject: boolean): Table {
+  const merged: Table = {};
+  applyToml(loadToml(configPath(env)), merged);
+  if (includeProject) applyToml(loadToml(join(cwd, ".luna.toml")), merged, true);
+  // уровень для этой папки из `[access.projects]` пользователя главнее проектного файла
+  const forFolder = asTable(merged.project_access)[toAbsPath(resolve(cwd))];
+  if (parseAccess(forFolder) !== null) merged.access = forFolder;
+  applyEnv(env, merged);
+  return merged;
+}
+
+/** Только для списка задач. Чтение старых проектов может ждать разрешения macOS. */
+export function overviewAccess(workdir: string, env: Env): AccessLevel {
+  return resolveMerged(configLayers(env, workdir, false)).access;
+}
+
 /**
  * Сводит все слои в LunaConfig. Ключи `cli` — имена Python-полей в snake_case
  * (`provider`, `model`, `workdir`, `yolo`, `temperature`, `max_tokens`, …).
@@ -373,14 +389,7 @@ export function loadConfig(opts: {
   env: Env;
   cwd: string;
 }): LunaConfig {
-  const { env, cwd } = opts;
-  const merged: Table = {};
-  applyToml(loadToml(configPath(env)), merged);
-  applyToml(loadToml(join(cwd, ".luna.toml")), merged, true);
-  // уровень для этой папки из `[access.projects]` пользователя главнее проектного файла
-  const forFolder = asTable(merged.project_access)[toAbsPath(resolve(cwd))];
-  if (parseAccess(forFolder) !== null) merged.access = forFolder;
-  applyEnv(env, merged);
+  const merged = configLayers(opts.env, opts.cwd, true);
   const cli = opts.cli ?? {};
   // CLI: `access` главнее `yolo`
   if (cli.yolo !== undefined && cli.yolo !== null) merged.access = cli.yolo ? "auto" : "ask";

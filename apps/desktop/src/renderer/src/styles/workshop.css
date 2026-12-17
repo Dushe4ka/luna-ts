@@ -573,25 +573,69 @@
   padding-top: var(--titlebar-h);
 }
 
-/* После сворачивания панели кнопка лежит поверх ленты и не создаёт верхнюю строку. */
-.workshop-main__bar {
-  position: absolute;
-  top: var(--space-2);
-  right: var(--space-3);
-  z-index: 2;
+/* Оба переключателя остаются вне области прокрутки и не закрывают текст. */
+.workshop-main:has(> .workshop-main__bar) {
+  grid-template-rows: 44px minmax(0, 1fr);
+  padding-top: 0;
 }
-
-/* Плашка на стекле, как бейджи над полем: звёзды фона не проходят между значком и словом. */
-.info-toggle {
+.workshop-main__bar {
+  position: relative;
+  z-index: 2;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  container-type: inline-size;
+  pointer-events: none;
+}
+.workshop[data-platform="darwin"] .workshop-main__bar:has(.tasks-open) {
+  padding-left: 92px;
+}
+.workshop-main__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-13);
   color: var(--text-2);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+  font-weight: 550;
+}
+.info-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 44px;
+  gap: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  padding-inline: var(--space-2);
+  font-size: var(--fs-13);
+  color: var(--text-2);
+  cursor: pointer;
+  pointer-events: auto;
   -webkit-app-region: no-drag;
 }
-
+.info-open {
+  margin-left: auto;
+  flex-direction: row-reverse;
+}
+.info-open svg {
+  transform: scaleX(-1);
+}
 .info-toggle:hover,
 .info-toggle[aria-expanded="true"] {
-  color: var(--text);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+@container (max-width: 365px) {
+  .info-open span {
+    display: none;
+  }
 }
 
 .empty {
@@ -1019,22 +1063,12 @@
     opacity: 0;
   }
 }
-.sidebar .tasks-toggle,
-.workshop-main .tasks-open {
+.sidebar .tasks-toggle {
   position: absolute;
   top: var(--space-1);
   z-index: 2;
   -webkit-app-region: no-drag;
-}
-.sidebar .tasks-toggle {
   right: var(--space-3);
-}
-.workshop-main .tasks-open {
-  left: var(--space-3);
-  top: var(--space-2);
-}
-.workshop[data-platform="darwin"] .tasks-open {
-  left: 92px;
 }
 .workshop:not([data-platform="darwin"]) .tasks {
   padding-top: 44px;

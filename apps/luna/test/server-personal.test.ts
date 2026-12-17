@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FakeProvider, toAbsPath } from "@luna/core";
+import { FakeProvider, toAbsPath, userStateDir } from "@luna/core";
 import { materialsName, personalDir, safeSegment } from "../src/server/personal.ts";
 import { absolute, makeTrustCheck } from "../src/server/trust.ts";
 import {
@@ -110,11 +110,144 @@ describe("personalDir", () => {
     expect(personalDir(e)).toBe(join(tmp, "из-конфига"));
     const none: Env = { ...env, LUNA_PERSONAL_DIR: undefined };
     rmSync(join(env.XDG_CONFIG_HOME as string, "luna", "config.toml"));
-    expect(personalDir(none)).toBe(join(env.HOME as string, "Documents", "Luna"));
+    expect(personalDir(none)).toBe(join(userStateDir(env), "personal"));
   });
 });
 
 describe("«Личное»", () => {
+  test("на новом профиле все чаты в одной служебной папке без Documents/Luna", async () => {
+    delete env.LUNA_PERSONAL_DIR;
+    const { app, s } = start();
+    const root = join(userStateDir(env), "personal");
+    expect(await projects(s)).toEqual([]);
+    expect(existsSync(root)).toBe(false);
+    for (const question of ["Привет", "Как дела?"]) {
+      const made = await create(s);
+      expect(made.workdir).toBe(toAbsPath(root));
+      await say(app, s, made.id, question);
+    }
+    expect((await projects(s)).map((p) => p.kind)).toEqual(["personal"]);
+    expect(readdirSync(root)).toEqual([]);
+    expect(existsSync(join(env.HOME as string, "Documents", "Luna"))).toBe(false);
+  });
+
+  test("старый чат после перезапуска: /projects восстанавливает закреплённый корень и сохраняет историю", async () => {
+    docs = join(env.HOME as string, "Documents", "Luna");
+    delete env.LUNA_PERSONAL_DIR;
+    const first = start();
+    expect(
+      (
+        await first.s.fetch("/settings", {
+          method: "PATCH",
+          json: { personal_dir: docs },
+        })
+      ).status,
+    ).toBe(200);
+    const { id, workdir } = await create(first.s);
+    await say(first.app, first.s, id, "до удаления");
+    const before = await listed(first.s, id);
+    expect(before?.materials).toBeTruthy();
+    await first.s.close();
+    rmSync(docs, { recursive: true });
+
+    const { app, s } = start();
+    expect(await projects(s)).toMatchObject([{ kind: "personal", workdir, exists: true }]);
+    expect(readdirSync(docs)).toEqual([]);
+    expect(await listed(s, id)).toEqual(before);
+    await say(app, s, id, "после удаления");
+    expect(app.state.log.records(id).filter((r) => r.type === "user")).toHaveLength(2);
+    expect((await create(s)).workdir).toBe(workdir);
+    expect(await projects(s)).toHaveLength(1);
+  });
+
+  test("старый путь без закрепления сохраняется и при продолжении напрямую без /projects", async () => {
+    docs = join(env.HOME as string, "Documents", "Luna");
+    env.LUNA_PERSONAL_DIR = docs;
+    const { app, s } = start();
+    const { id, workdir } = await create(s);
+    await say(app, s, id, "до");
+    delete env.LUNA_PERSONAL_DIR;
+    rmSync(docs, { recursive: true });
+    await say(app, s, id, "после");
+    expect(existsSync(docs)).toBe(true);
+    expect((await create(s)).workdir).toBe(workdir);
+    expect((await projects(s)).map((p) => p.kind)).toEqual(["personal"]);
+  });
+
+  test("не восстанавливает снятое доверие, чужой проект или ещё не использованную папку", async () => {
+    const { s } = start();
+    const other = join(tmp, "чужой");
+    mkdirSync(other);
+    await s.fetch("/projects", { method: "POST", json: { workdir: other, trust: true } });
+    rmSync(other, { recursive: true });
+    expect(await projects(s)).toMatchObject([{ kind: "project", exists: false }]);
+    expect(existsSync(docs)).toBe(false);
+    const { workdir } = await create(s);
+    await s.fetch(`/projects?workdir=${encodeURIComponent(workdir)}`, { method: "DELETE" });
+    rmSync(docs, { recursive: true });
+    expect(await projects(s)).toMatchObject([{ kind: "project", exists: false }]);
+    expect(existsSync(docs)).toBe(false);
+    expect(existsSync(other)).toBe(false);
+  });
+
+  test("путь Документов ОС используется только при наличии прежнего доверия", async () => {
+    env.LUNA_LEGACY_PERSONAL_DIR = docs;
+    delete env.LUNA_PERSONAL_DIR;
+    mkdirSync(docs, { recursive: true });
+    const { s } = start();
+    expect(personalDir(env)).toBe(join(userStateDir(env), "personal"));
+    env.LUNA_PERSONAL_DIR = docs;
+    const { workdir } = await create(s);
+    delete env.LUNA_PERSONAL_DIR;
+    rmSync(docs, { recursive: true });
+    expect(await projects(s)).toMatchObject([{ kind: "personal", workdir, exists: true }]);
+    expect((await create(s)).workdir).toBe(workdir);
+  });
+
+  test("произвольный путь из конфига не восстанавливается при чтении проектов", async () => {
+    const { s } = start();
+    const other = join(tmp, "внешняя папка");
+    expect(
+      (
+        await s.fetch("/settings", {
+          method: "PATCH",
+          json: { personal_dir: other },
+        })
+      ).status,
+    ).toBe(200);
+    const { workdir } = await create(s);
+    rmSync(other, { recursive: true });
+    expect(await projects(s)).toMatchObject([{ kind: "personal", workdir, exists: false }]);
+    expect(existsSync(other)).toBe(false);
+  });
+
+  test("обновление списка только при создании или восстановлении корня", async () => {
+    const { app, s } = start();
+    const events: string[] = [];
+    app.state.status.subscribe((e) => events.push(e.event));
+    const { workdir } = await create(s);
+    await create(s);
+    expect(events).toEqual(["projects_changed"]);
+    rmSync(docs, { recursive: true });
+    expect((await create(s)).workdir).toBe(workdir);
+    expect(events).toEqual(["projects_changed", "projects_changed"]);
+    expect(readdirSync(docs)).toEqual([]);
+  });
+
+  test("подмена корня симлинком не выдаёт доверие чужой папке", async () => {
+    const { s } = start();
+    const { workdir } = await create(s);
+    rmSync(docs, { recursive: true });
+    const other = join(tmp, "чужой");
+    mkdirSync(other);
+    symlinkSync(other, docs, "junction");
+    expect(await projects(s)).toMatchObject([{ kind: "personal", workdir, exists: false }]);
+    expect((await s.fetch("/sessions", { method: "POST", json: { personal: true } })).status).toBe(
+      500,
+    );
+    expect((await s.fetch(`/sessions?workdir=${encodeURIComponent(other)}`)).status).toBe(403);
+  });
+
   test("сессия создаётся в каталоге «Личного», он доверен и есть в /projects первым", async () => {
     const { s } = start();
     const other = join(tmp, "проект");

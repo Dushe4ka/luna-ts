@@ -1,5 +1,8 @@
+import { join } from "node:path";
+import { builtinEnv, userConfigDir } from "@luna/core";
 import type { ExtensionItem } from "@luna/protocol";
 import { builtinSkills } from "./builtin-skills.ts";
+import { discoverPiEnv, piProgramStatus } from "./pi-discovery.ts";
 import { piPack } from "./pi-pack.ts";
 import { hasProfile } from "./service.ts";
 import { switches } from "./switches.ts";
@@ -26,10 +29,24 @@ export function builtinItems(
         ? { configurable: true, configured: hasProfile(env, piPack.service) }
         : {}),
     })),
-  ].map((entry) => ({
-    ...entry,
-    enabled: enabled({ ...entry, scope: "builtin" }),
-    shadowed: items.some((i) => !i.shadowed && i.kind === entry.kind && i.name === entry.name),
-    status: undefined as ExtensionItem["status"],
-  }));
+  ].map((entry) => {
+    const shadowed = items.some(
+      (i) => !i.shadowed && i.kind === entry.kind && i.name === entry.name,
+    );
+    const { name } = entry;
+    const programStatus =
+      !shadowed && entry.kind === "mcp" && (name === "wireshark" || name === "ida")
+        ? piProgramStatus(
+            name,
+            discoverPiEnv(name, env, builtinEnv(join(userConfigDir(env), "mcp.json"), name, env)),
+          )
+        : undefined;
+    return {
+      ...entry,
+      enabled: enabled({ ...entry, scope: "builtin" }),
+      shadowed,
+      programStatus,
+      status: undefined as ExtensionItem["status"],
+    };
+  });
 }

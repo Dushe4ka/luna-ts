@@ -1,6 +1,6 @@
 // Первый запуск: нужен ли мастер и с чего «Мастерская» начинает после него.
 import type { Settings } from "@luna/client";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 /** С чего «Мастерская» начинает после мастера: папка-проект или только что созданная задача. */
 export type StartTarget =
@@ -26,17 +26,33 @@ export interface FirstRun {
   finish(): void;
 }
 
-/**
- * Решение «показывать мастер» принимается один раз по первым пришедшим настройкам и держится:
- * сохранив ключ на первом шаге, человек не должен потерять мастер посреди пути. «Готово»
- * ставит только {@link FirstRun.finish}; ошибка первого чтения — «мастера нет» насовсем; закрыли окно раньше — на следующем запуске модель
- * всё ещё не настроена, и мастер откроется снова.
- */
+// Сохранённая на первом шаге модель ещё не означает завершение мастера.
+const PENDING = "luna.wizard.pending";
+
+function pendingWizard(): true | null {
+  try {
+    return window.localStorage.getItem(PENDING) === "1" ? true : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Решение по первым настройкам держится до успешного выбора папки или задачи. */
 export function useFirstRun(settings: Settings | null, error: string | null = null): FirstRun {
-  const [wizard, setWizard] = useState<boolean | null>(null);
+  const [wizard, setWizard] = useState<boolean | null>(pendingWizard);
   if (wizard === null && settings !== null) setWizard(needsWizard(settings));
   // первое чтение настроек упало: «Мастерская» уже открыта, и поздний успех её не заменит
   else if (wizard === null && error !== null) setWizard(false);
+  useEffect(() => {
+    if (wizard === null) return;
+    try {
+      if (wizard) window.localStorage.setItem(PENDING, "1");
+      else window.localStorage.removeItem(PENDING);
+    } catch {
+      // Без хранилища решение действует до перезагрузки окна.
+    }
+    window.luna?.orbCommand?.({ type: "firstRun", wizard });
+  }, [wizard]);
   const finish = useCallback(() => setWizard(false), []);
   return { wizard, finish };
 }

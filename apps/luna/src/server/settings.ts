@@ -70,7 +70,7 @@ function view(cfg: LunaConfig, env: Env): Settings {
     max_concurrent: cfg.maxConcurrent,
     max_concurrent_effective: defaultConcurrency(cfg),
     max_cost: cfg.maxCost,
-    // действующая папка «Личного» (конфиг → `LUNA_PERSONAL_DIR` → `<домашняя>/Documents/Luna`)
+    // действующая папка «Личного» (конфиг → `LUNA_PERSONAL_DIR` → `личное хранилище Luna`)
     personal_dir: personal.dir,
     // откуда она: только `config` одинакова для любого сервера (TUI, CLI, десктоп)
     personal_dir_source: personal.source,

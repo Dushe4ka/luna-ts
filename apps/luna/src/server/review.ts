@@ -1,6 +1,5 @@
-import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import type { AbsPath, EventLog, SessionInfo } from "@luna/core";
+import { type AbsPath, canonicalPath, type EventLog, type SessionInfo } from "@luna/core";
 import { ReviewAction, ReviewQuery } from "@luna/protocol";
 import type { Hono } from "hono";
 import { userOffline } from "../config/config.ts";
@@ -31,7 +30,7 @@ export function withTaskTrust(check: TrustCheck | null, log: EventLog): TrustChe
         const key = resolve(path) as AbsPath;
         const tree = treeForPath(log, key);
         if (!tree) return check(path);
-        return realpathSync.native(key) === key && check(tree.projectRoot);
+        return canonicalPath(key) === key && check(tree.projectRoot);
       } catch {
         return false;
       }

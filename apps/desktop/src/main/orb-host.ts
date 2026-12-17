@@ -1,12 +1,6 @@
+import { createRequire } from "node:module";
 import { join } from "node:path";
-import {
-  app,
-  BrowserWindow,
-  clipboard,
-  globalShortcut,
-  type IpcMainEvent,
-  ipcMain,
-} from "electron";
+import type { BrowserWindow, IpcMainEvent } from "electron";
 import {
   MAX_ORB_FILE,
   MAX_ORB_FILES,
@@ -19,7 +13,7 @@ import {
   orbPrefs,
 } from "../shared/orb.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
-import { OrbWindows } from "./orb-windows.ts";
+import { type OrbDesktop, OrbWindows } from "./orb-windows.ts";
 import { isTrustedSender, secureWebPreferences } from "./window.ts";
 
 function validFile(f: OrbFile) {
@@ -40,11 +34,25 @@ function validFiles(files: OrbFile[]) {
     files.reduce((total, f) => total + f.bytes.byteLength, 0) <= MAX_ORB_TOTAL
   );
 }
-export function createOrbHost(main: BrowserWindow, url: string, origin: string, preload: string) {
+type HostDesktop = OrbDesktop &
+  Pick<
+    typeof import("electron"),
+    "app" | "BrowserWindow" | "clipboard" | "globalShortcut" | "ipcMain"
+  >;
+
+export function createOrbHost(
+  main: BrowserWindow,
+  url: string,
+  origin: string,
+  preload: string,
+  desktop: HostDesktop = createRequire(import.meta.url)("electron"),
+) {
+  const { app, BrowserWindow: WindowClass, clipboard, globalShortcut, ipcMain } = desktop;
   const folder = app.getPath("userData");
   const file = join(folder, "orb.json");
   const windows = new Map<"orb" | "panel", BrowserWindow>();
   const shortcuts: string[] = [];
+  let shortcutGeneration = 0;
   let pendingFiles: OrbFile[] | undefined;
   let pendingError = "";
   let chatReady = false;
@@ -64,8 +72,13 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
       });
     clearReceipt();
   }
-  main.webContents.on("did-start-loading", chatGone);
-  main.webContents.on("render-process-gone", chatGone);
+  function resetRenderer() {
+    chatGone();
+    controller.setFirstRun(null);
+    unregister();
+  }
+  main.webContents.on("did-start-loading", resetRenderer);
+  main.webContents.on("render-process-gone", resetRenderer);
   let state: OrbSnapshot = {
     prefs: orbPrefs(readJson(file)),
     status: "idle",
@@ -84,7 +97,7 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     send(windows.get("panel"), { type: "snapshot", data: state });
   }
   function create(role: "orb" | "panel") {
-    const win = new BrowserWindow({
+    const win = new WindowClass({
       width: role === "panel" ? state.prefs.width : 128,
       height: role === "panel" ? state.prefs.height : 128,
       frame: false,
@@ -111,22 +124,25 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     });
     return win;
   }
-  const controller = new OrbWindows({
-    main,
-    create,
-    prefs: state.prefs,
-    file: join(folder, "orb-mode.json"),
-    onLimit(width, height) {
-      send(windows.get("panel"), { type: "limit", width, height });
+  const controller = new OrbWindows(
+    {
+      main,
+      create,
+      prefs: state.prefs,
+      file: join(folder, "orb-mode.json"),
+      onLimit(width, height) {
+        send(windows.get("panel"), { type: "limit", width, height });
+      },
+      onDismiss() {
+        state.visible = false;
+        pendingFiles = undefined;
+        pendingError = "";
+        state.paste = "";
+        publish();
+      },
     },
-    onDismiss() {
-      state.visible = false;
-      pendingFiles = undefined;
-      pendingError = "";
-      state.paste = "";
-      publish();
-    },
-  });
+    desktop,
+  );
   function open(view: "input" | "menu", paste = "") {
     if (!state.prefs.enabled || !controller.isOrb()) return;
     state = { ...state, visible: true, view, ticket: state.ticket + 1, paste };
@@ -134,18 +150,22 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     publish();
   }
   function unregister() {
+    shortcutGeneration++;
     for (const key of shortcuts) globalShortcut.unregister(key);
     shortcuts.length = 0;
   }
   function register() {
     unregister();
-    if (!state.prefs.enabled) return;
+    if (controller.blocked || !state.prefs.enabled) return;
+    const generation = shortcutGeneration;
     for (const paste of [false, true]) {
       const key = `${(process.platform === "win32" ? "Control+Alt" : "Alt") + (paste ? "+Shift" : "")}+Space`;
       try {
         if (
           globalShortcut.register(key, async () => {
+            if (generation !== shortcutGeneration) return;
             const text = paste ? (await clipboard.readText().catch(() => "")).slice(0, 100000) : "";
+            if (generation !== shortcutGeneration) return;
             if (controller.isOrb()) open("input", text);
             else {
               controller.expand();
@@ -173,6 +193,11 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     const fromOrb = e.sender === windows.get("orb")?.webContents;
     if (owner) {
       switch (c.type) {
+        case "firstRun":
+          if (typeof c.wizard !== "boolean") return;
+          controller.setFirstRun(c.wizard);
+          register();
+          break;
         case "chatReady":
           if (c.ready) chatReady = true;
           else chatGone();
@@ -208,7 +233,7 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
       }
       return;
     }
-    if (!state.prefs.enabled || (!fromOrb && !fromPanel)) return;
+    if (controller.blocked || !state.prefs.enabled || (!fromOrb && !fromPanel)) return;
     if (c.type === "ready") {
       publish();
       if (fromPanel) {
@@ -322,16 +347,16 @@ export function createOrbHost(main: BrowserWindow, url: string, origin: string, 
     }
   }
   ipcMain.on(ORB_IPC.command, receive);
-  register();
   return {
-    start: () => controller.start(),
+    blocked: () => controller.blocked,
+    start: (showMain = false) => controller.start(showMain),
     expand: () => controller.expand(),
     destroy() {
       unregister();
       clearReceipt();
       if (!main.isDestroyed()) {
-        main.webContents.off("did-start-loading", chatGone);
-        main.webContents.off("render-process-gone", chatGone);
+        main.webContents.off("did-start-loading", resetRenderer);
+        main.webContents.off("render-process-gone", resetRenderer);
       }
       ipcMain.removeListener(ORB_IPC.command, receive);
       controller.destroy();

@@ -1,7 +1,8 @@
 /** @jsxImportSource react */
 import { ServerError } from "@luna/client";
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { Icon } from "./Icon.tsx";
 import "../styles/task-actions.css";
 
 interface Props {
@@ -11,33 +12,14 @@ interface Props {
 }
 
 export function TaskActions({ id, name, onChange }: Props) {
-  const [mode, setMode] = useState<"menu" | "rename" | "delete" | null>(null);
+  const [mode, setMode] = useState<"rename" | "delete" | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const root = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
   const rename = mode === "rename";
   const title = draft.trim();
   const invalid = rename && (!title || Array.from(title).length > 120);
-  useEffect(() => {
-    if (mode !== "menu") return;
-    const outside = (event: Event) => {
-      if (event.target instanceof Node && !root.current?.contains(event.target)) setMode(null);
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
-    root.current?.querySelector<HTMLElement>(".task-options button")?.focus();
-    root.current
-      ?.querySelector<HTMLElement>(".task-options")
-      ?.scrollIntoView?.({ block: "nearest" });
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("focusin", outside);
-    };
-  }, [mode]);
   function choose(action: "rename" | "delete") {
-    trigger.current?.focus();
     setDraft(name);
     setError("");
     setMode(action);
@@ -61,46 +43,32 @@ export function TaskActions({ id, name, onChange }: Props) {
     }
   }
   return (
-    <div className="task-actions" ref={root}>
-      <button
-        type="button"
-        className="task-more"
-        ref={trigger}
-        disabled={!onChange}
-        aria-label="Действия с задачей"
-        aria-describedby={`task-name-${id}`}
-        aria-expanded={mode === "menu"}
-        onClick={() => setMode(mode === "menu" ? null : "menu")}
-        onKeyDown={(e) => {
-          if (mode === "menu" && e.key === "Escape") {
-            e.stopPropagation();
-            setMode(null);
-          }
-        }}
-      >
-        ⋯
-      </button>
-      {mode === "menu" && (
-        <fieldset
-          className="task-options"
-          aria-label="Действия с задачей"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              setMode(null);
-              trigger.current?.focus();
-            }
-          }}
+    <>
+      <div className="task-actions">
+        <button
+          type="button"
+          disabled={!onChange}
+          aria-label="Переименовать"
+          title="Переименовать"
+          aria-describedby={`task-name-${id}`}
+          aria-haspopup="dialog"
+          onClick={() => choose("rename")}
         >
-          <button type="button" onClick={() => choose("rename")}>
-            Переименовать
-          </button>
-          <button type="button" onClick={() => choose("delete")}>
-            Удалить чат
-          </button>
-        </fieldset>
-      )}
-      {(rename || mode === "delete") && (
+          <Icon name="edit" size={17} />
+        </button>
+        <button
+          type="button"
+          disabled={!onChange}
+          aria-label="Удалить чат"
+          title="Удалить чат"
+          aria-describedby={`task-name-${id}`}
+          aria-haspopup="dialog"
+          onClick={() => choose("delete")}
+        >
+          <Icon name="trash" size={17} />
+        </button>
+      </div>
+      {mode && (
         <ConfirmDialog
           title={rename ? "Переименовать задачу" : "Удалить чат?"}
           tone={rename ? "default" : "danger"}
@@ -149,6 +117,6 @@ export function TaskActions({ id, name, onChange }: Props) {
           )}
         </ConfirmDialog>
       )}
-    </div>
+    </>
   );
 }

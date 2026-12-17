@@ -220,10 +220,25 @@
   min-width: 44px;
   min-height: 44px;
 }
+.service-secret-heading,
 .service-secret {
   display: flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: var(--space-2);
+}
+.service-secret-heading {
+  justify-content: space-between;
+}
+.service-eye-hint {
+  visibility: hidden;
+  text-align: end;
+}
+.service-credential:has(.service-eye:enabled:is(:hover, :focus-visible)) .service-eye-hint {
+  visibility: visible;
+}
+.service-secret .service-eye {
+  flex: 0 0 44px;
+  padding: 0;
 }
 .service-secret input {
   flex: 1;

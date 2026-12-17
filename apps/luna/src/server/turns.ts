@@ -9,6 +9,7 @@
  * JSON-вызов (`POST /approve`); открытый поток продолжается.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   type AgentManager,
   argsPreview,
@@ -44,6 +45,7 @@ import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
+import { restorePersonal } from "./personal.ts";
 import { attachmentContext, LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
 import { trustError } from "./trust.ts";
@@ -194,6 +196,13 @@ async function start(
     return Response.json({ error: "not_found" }, { status: 404 });
   }
   const workdir = typeof body.workdir === "string" ? body.workdir : ".";
+  // Продолжение из уже открытого окна может прийти без нового GET /projects.
+  if (!existsSync(workdir)) {
+    const saved = state.log.info(sessionId);
+    if (saved?.workdir === workdir && restorePersonal(state.env, saved.workdir)) {
+      state.status.publish({ event: "projects_changed" });
+    }
+  }
   const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
   if (runtime instanceof Response) return runtime;
   follower?.attach(runtime);

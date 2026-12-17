@@ -72,11 +72,12 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
     (target: StartTarget) => {
       setStart(target);
       firstRun.finish();
+      setSection("welcome");
     },
     [firstRun.finish],
   );
   // открытый раздел настроек; `null` — настройки закрыты
-  const [section, setSection] = useState<SettingsSection | null>(null);
+  const [section, setSection] = useState<SettingsSection | "welcome" | null>(null);
   const [orbPrefs] = useOrbPrefs();
   useEffect(() => {
     bridge.orbCommand?.({

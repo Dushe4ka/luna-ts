@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
 import "./QuickPanel.css";
 
-const statuses: Record<OrbStatus, string> = {
+export const orbStatusLabel: Record<OrbStatus, string> = {
   idle: "В покое",
   working: "Работает",
   waiting: "Ждёт вас",
@@ -66,7 +66,12 @@ function Answer({ text, streaming }: { text: string; streaming: boolean }) {
             value={url}
             onFocus={(e) => e.currentTarget.select()}
           />
-          <button type="button" aria-label="Скрыть адрес" onClick={() => setUrl("")}>
+          <button
+            type="button"
+            aria-label="Скрыть адрес"
+            title="Скрыть адрес"
+            onClick={() => setUrl("")}
+          >
             <Icon name="close" />
           </button>
         </div>
@@ -167,7 +172,7 @@ export function QuickPanel(props: QuickProps) {
       <section {...shell} aria-label="Меню Луны" data-view="menu">
         <div className="oq-head">
           <strong>Луна</strong>
-          <span>{statuses[status]}</span>
+          <span>{orbStatusLabel[status]}</span>
           {close}
         </div>
         {button("history", "Память и задачи")}
@@ -185,7 +190,7 @@ export function QuickPanel(props: QuickProps) {
     <section {...shell} aria-label="Быстрая панель" data-view="input">
       <div className="oq-head">
         <strong>Luna</strong>
-        <span aria-live="polite">{listening ? "Слушаю" : statuses[status]}</span>
+        <span aria-live="polite">{listening ? "Слушаю" : orbStatusLabel[status]}</span>
         {answer && !paused && (
           <button
             type="button"

@@ -233,9 +233,9 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       try {
         const index = new ProjectIndex(dbPath(state.env));
         try {
-          const known = index.isTrusted(toAbsPath(personalDir(state.env)));
-          workdir = ensurePersonal(state.env, index);
-          if (!known) state.status.publish({ event: "projects_changed" });
+          const root = ensurePersonal(state.env, index);
+          workdir = root.workdir;
+          if (root.changed) state.status.publish({ event: "projects_changed" });
         } finally {
           index.close();
         }

@@ -121,6 +121,7 @@ export function SkillEditor({
           className="btn btn--ghost"
           type="button"
           aria-label="Закрыть редактор"
+          title="Закрыть редактор"
           disabled={busy}
           onClick={dismiss}
         >

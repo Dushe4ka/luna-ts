@@ -24,8 +24,8 @@
     linear-gradient(125deg, var(--ice), var(--orb-core-3) 32%, var(--ai) 66%, var(--lilac))
     border-box;
   box-shadow:
-    var(--shadow-2),
-    0 0 22px var(--orb-glow);
+    var(--shadow-1),
+    0 0 12px color-mix(in srgb, var(--orb-glow) 64%, transparent);
   color: var(--text);
   font: 14px / 1.45 var(--font);
   text-align: left;

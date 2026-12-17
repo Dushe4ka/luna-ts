@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MAX_SKILL, type McpServerSpec, parseFrontmatter, readTextBounded } from "@luna/core";
 import { isCompiled } from "../server/executable.ts";
+import { discoverPiEnv } from "./pi-discovery.ts";
 
 type Env = Record<string, string | undefined>;
 export interface Service {
@@ -133,40 +134,22 @@ export function piSpec(
       timeout: 600,
     };
   }
-  const programFiles = parent.ProgramFiles || parent.PROGRAMFILES || "C:\\Program Files";
+  if (name !== "wireshark" && name !== "ida") throw Error("Unknown PI server");
+  const paths = discoverPiEnv(name, parent, settings);
   if (name === "wireshark") {
-    for (const tool of ["tshark", "capinfos", "mergecap", "editcap"]) {
-      const key = `WIRESHARK_MCP_${tool.toUpperCase()}_PATH`;
-      const path = join(programFiles, "Wireshark", `${tool}.exe`);
-      if (existsSync(path)) env[key] = path;
-      copy([key]);
-    }
     return {
       command,
       cwd: root,
       args: [...args, "-m", "wireshark_mcp", "serve", "--profile", "analysis"],
-      env: { ...clean, WIRESHARK_MCP_MAX_RESULT_CHARS: "16000", ...env },
+      env: { ...clean, WIRESHARK_MCP_MAX_RESULT_CHARS: "16000", ...paths },
       timeout: 600,
     };
-  }
-  if (name !== "ida") throw Error("Unknown PI server");
-  copy(["IDADIR"]);
-  if (!env.IDADIR) {
-    try {
-      const dir = readdirSync(programFiles)
-        .filter((n) => /^IDA (?:Pro )?9(?:\.\d+)*$/i.test(n))
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-        .find((n) => existsSync(join(programFiles, n, "idalib.dll")));
-      if (dir) env.IDADIR = join(programFiles, dir);
-    } catch {
-      /* Нестандартную установку указывают через IDADIR. */
-    }
   }
   return {
     command,
     cwd: root,
     args: [...args, "-m", "ida_pro_mcp.idalib_supervisor", "--stdio"],
-    env: { ...clean, ...env },
+    env: { ...clean, ...paths },
     timeout: 900,
   };
 }

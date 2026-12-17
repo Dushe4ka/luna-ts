@@ -681,3 +681,77 @@
   white-space: pre-wrap;
   user-select: text;
 }
+
+.quick-guide header,
+.quick-guide footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+}
+.quick-guide footer {
+  flex-wrap: wrap;
+  margin-block: var(--space-6);
+}
+.quick-guide blockquote {
+  margin: var(--space-6) 0;
+  border-inline-start: 3px solid var(--accent);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  font-size: var(--fs-16);
+}
+.quick-guide dl > div {
+  display: grid;
+  grid-template-columns: minmax(110px, 25%) 1fr;
+  gap: var(--space-4);
+  padding-block: var(--space-4);
+  border-block-start: 1px solid var(--border);
+}
+.quick-guide dt {
+  font-weight: 600;
+}
+.quick-guide dd,
+.quick-guide details p {
+  color: var(--text-2);
+  margin: 0;
+  line-height: 1.55;
+}
+.quick-guide kbd {
+  color: var(--text);
+  background: var(--surface-strong);
+  padding-inline: var(--space-1);
+}
+.quick-guide summary {
+  cursor: pointer;
+  color: var(--accent);
+  padding-block: var(--space-3);
+}
+.quick-guide details p + p {
+  margin-top: var(--space-3);
+}
+.quick-guide button,
+.quick-guide summary {
+  min-height: 44px;
+}
+@media (max-width: 550px) {
+  .quick-guide dl > div {
+    grid-template-columns: 1fr;
+    gap: var(--space-1);
+  }
+}
+
+.guide-welcome {
+  display: grid;
+  justify-items: center;
+  align-items: safe center;
+  padding-block: var(--space-6);
+}
+.guide-welcome .quick-guide {
+  width: 100%;
+}
+
+.quick-guide header .btn {
+  margin-inline-start: auto;
+  width: 44px;
+  flex: none;
+  padding: 0;
+}

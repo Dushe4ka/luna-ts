@@ -17,7 +17,7 @@ export function Projects({ client }: { client: LunaClient | null }) {
   const load = useCallback(async () => {
     if (client === null) return;
     try {
-      setRows(await client.listProjects());
+      setRows((await client.listProjects()).filter((row) => row.kind === "project"));
     } catch (err) {
       setOutcome({ kind: "error", text: errorText(err) });
     }
@@ -61,10 +61,7 @@ export function Projects({ client }: { client: LunaClient | null }) {
                     <span className="st-list__text st-project__path" title={row.workdir}>
                       {shortPath(row.workdir, 3)}
                     </span>
-                    <span className="st-hint">
-                      {row.exists ? "доверена" : "папка не найдена"}
-                      {row.kind === "personal" ? " · беседы «Личного»" : ""}
-                    </span>
+                    <span className="st-hint">{row.exists ? "доверена" : "папка не найдена"}</span>
                   </span>
                   {row.kind === "project" && (
                     <button

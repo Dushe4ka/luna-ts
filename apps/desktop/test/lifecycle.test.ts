@@ -41,6 +41,8 @@ function closeDeps(over: Partial<CloseDeps> = {}): { deps: CloseDeps; log: strin
     platform: "win32",
     running: () => 1,
     quitting: () => false,
+    firstRun: false,
+    minimize: () => log.push("minimize"),
     preventDefault: () => log.push("prevent"),
     hide: () => log.push("hide"),
     toTray: () => log.push("tray"),
@@ -56,6 +58,18 @@ function closeDeps(over: Partial<CloseDeps> = {}): { deps: CloseDeps; log: strin
 }
 
 describe("handleClose", () => {
+  test.each(["darwin", "win32", "linux"] as const)(
+    "%s: закрытие мастера сворачивает окно ОС, явный выход остаётся доступен",
+    (platform) => {
+      const { deps, log } = closeDeps({ platform, firstRun: true });
+      expect(handleClose(deps)).toBe("minimize");
+      expect(log).toEqual(["prevent", "minimize"]);
+      deps.quitting = () => true;
+      expect(handleClose(deps)).toBe("quit");
+      expect(log).toHaveLength(2);
+    },
+  );
+
   test("Windows с задачами: в трей, подсказка только один раз", () => {
     const { deps, log } = closeDeps();
     expect(handleClose(deps)).toBe("hide-to-tray");

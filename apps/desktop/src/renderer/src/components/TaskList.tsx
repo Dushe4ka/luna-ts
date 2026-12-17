@@ -2,6 +2,7 @@
 // Задачи выбранного проекта: «Новая задача», фильтр, строки со статусом и временем.
 // В узком окне колонка уже, но названия задач остаются.
 import type { SessionStatusRow } from "@luna/client";
+import { useLayoutEffect, useRef } from "react";
 import { SERVER_INTERRUPTED, taskErrorText } from "../../../shared/server-errors.ts";
 import { modelErrorText } from "../lib/model-error.ts";
 import { displayTitle, usePendingTitles } from "../state/pending-titles.ts";
@@ -60,6 +61,33 @@ function statusText(task: SessionStatusRow): string {
 export function interruptedText(count: number): string {
   const verb = plural(count, ["прервана", "прерваны", "прервано"]);
   return `${count} ${plural(count, ["задача", "задачи", "задач"])} ${verb} перезапуском Luna`;
+}
+
+/** Измеряем обе ширины при смене названия, шрифта и размера панели. */
+function TaskName({ id, name }: { id: string; name: string }) {
+  const viewport = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const box = viewport.current;
+    const label = box?.firstElementChild;
+    if (!box || !label || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(() => {
+      const distance = label.clientWidth - box.clientWidth;
+      if (distance > 0) {
+        box.style.setProperty("--travel", `${distance}px`);
+        box.style.setProperty("--pan-time", `${Math.max(0.6, distance / 48)}s`);
+      }
+      box.toggleAttribute("data-overflow", distance > 0);
+    });
+    observer.observe(box);
+    observer.observe(label);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <span id={`task-name-${id}`} className="task__name" title={name} ref={viewport}>
+      <span className="task__label">{name}</span>
+    </span>
+  );
 }
 
 export function TaskList({
@@ -168,9 +196,7 @@ export function TaskList({
                   <StatusDot status={task.status} />
                   <span className="task__body">
                     <span className="task__top">
-                      <span id={`task-name-${task.id}`} className="task__name" title={name}>
-                        {name}
-                      </span>
+                      <TaskName id={task.id} name={name} />
                       {task.access === "full" && (
                         <span
                           className="full-dot"

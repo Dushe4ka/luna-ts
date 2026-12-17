@@ -15,7 +15,7 @@ import {
 import type { SessionStatusRow, StreamEvent, TaskStatus } from "@luna/protocol";
 import type { Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
-import { loadConfig } from "../config/config.ts";
+import { overviewAccess } from "../config/config.ts";
 import type { StatusFields } from "../session-state.ts";
 import type { ServerState } from "./app.ts";
 import { taskTree } from "./review.ts";
@@ -138,12 +138,17 @@ export class StatusHub {
     if (known !== undefined) return known;
     let level: AccessLevel = "ask";
     try {
-      level = loadConfig({ env: this.deps.env ?? process.env, cwd: workdir }).access;
+      level = overviewAccess(workdir, this.deps.env ?? process.env);
     } catch {
       level = "ask";
     }
     this.folderAccess.set(workdir, level);
     return level;
+  }
+
+  /** Открытый проект уточняет значок в списке. Настройки отдельной сессии сюда не попадают. */
+  rememberFolderAccess(workdir: string, level: AccessLevel): void {
+    this.folderAccess.set(workdir, level);
   }
 
   /** Забыть уровни папок: конфиг доступа изменился. */

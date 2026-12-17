@@ -2,7 +2,7 @@
  * Проекты десктоп-клиента: список доверенных папок со счётчиками задач, добавление (с
  * доверием, о котором клиент уже спросил пользователя) и удаление из списка.
  */
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { type AbsPath, ProjectIndex, realpathLoose, toAbsPath } from "@luna/core";
 import type { ProjectRow } from "@luna/protocol";
@@ -10,7 +10,7 @@ import type { Hono } from "hono";
 import { setProjectAccess } from "../config/config.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
-import { personalKey } from "./personal.ts";
+import { personalKey, restorePersonal } from "./personal.ts";
 import { taskTree } from "./review.ts";
 import { absolute } from "./trust.ts";
 
@@ -20,9 +20,9 @@ const BUSY = new Set(["running", "queued", "waiting"]);
 const norm = (path: string): string => toAbsPath(resolve(path));
 
 /** Это существующая папка. */
-function isDirectory(path: string): boolean {
+function isDirectory(path: string, followLinks = true): boolean {
   try {
-    return existsSync(path) && statSync(path).isDirectory();
+    return existsSync(path) && (followLinks ? statSync(path) : lstatSync(path)).isDirectory();
   } catch {
     return false;
   }
@@ -39,19 +39,24 @@ function withIndex<T>(state: ServerState, fn: (index: ProjectIndex) => T): T {
 }
 
 /** Строка проекта `path` со счётчиками из снимка статусов. */
-function rowOf(state: ServerState, path: string, snapshot = state.status.snapshot()): ProjectRow {
+function rowOf(
+  state: ServerState,
+  path: string,
+  snapshot = state.status.snapshot(),
+  personalPath = personalKey(state.env),
+): ProjectRow {
   const counts = { running: 0, queued: 0, waiting: 0, done: 0, error: 0 };
   for (const session of snapshot) {
     if (norm(session.projectRoot ?? session.workdir) !== path) continue;
     if (session.status !== "idle") counts[session.status] += 1;
   }
-  const personal = path === personalKey(state.env);
+  const personal = path === personalPath;
   return {
     workdir: path,
     // `basename` понимает и `\`, и `/` (Windows), кириллица остаётся как есть
     name: personal ? "Личное" : basename(path) || path,
     kind: personal ? "personal" : "project",
-    exists: isDirectory(path),
+    exists: isDirectory(path, !personal),
     counts,
   };
 }
@@ -89,7 +94,12 @@ export function projectRoutes(app: Hono, state: ServerState): void {
   app.get("/projects", (c) => {
     const snapshot = state.status.snapshot();
     const trusted = withIndex(state, (index) => index.list()).filter((p) => p.trusted);
-    const rows = trusted.map((p) => rowOf(state, safeReal(p.path), snapshot));
+    const personal = personalKey(state.env);
+    const known = trusted.find((p) => p.path === personal);
+    if (known && state.trustCheck?.(known.path) !== false) restorePersonal(state.env, known.path);
+    const rows = trusted.map((p) =>
+      rowOf(state, p.path === personal ? p.path : safeReal(p.path), snapshot, personal),
+    );
     // «Личное» — первым и только когда его папка уже доверена (с первой личной беседы)
     rows.sort((a, b) => Number(b.kind === "personal") - Number(a.kind === "personal"));
     return c.json({ projects: rows });

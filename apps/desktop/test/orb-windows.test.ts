@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserWindow, Rectangle } from "electron";
+import { createOrbHost } from "../src/main/orb-host.ts";
 import { OrbWindows } from "../src/main/orb-windows.ts";
-import { DEFAULT_ORB } from "../src/shared/orb.ts";
+import { DEFAULT_ORB, ORB_IPC } from "../src/shared/orb.ts";
 
 class Win extends EventEmitter {
   webContents = new EventEmitter();
@@ -90,7 +91,7 @@ const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const fn of cleanup.splice(0).reverse()) fn();
 });
-function fixture(initial = prefs, saved?: string) {
+function fixture(initial = prefs, saved?: string, wizard: boolean | null = false) {
   const dir = mkdtempSync(join(tmpdir(), "orb-test-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, "orb.json");
@@ -104,7 +105,7 @@ function fixture(initial = prefs, saved?: string) {
   });
   const state = { dismissals: 0, other: null as BrowserWindow | null };
   const windows = {} as Record<"panel" | "orb", Win>;
-  function start(settings = initial) {
+  function start(settings = initial, showMain = false) {
     const ctl = new OrbWindows(
       {
         main: main.asWindow(),
@@ -126,7 +127,8 @@ function fixture(initial = prefs, saved?: string) {
       },
     );
     cleanup.push(() => ctl.destroy());
-    ctl.start();
+    ctl.setFirstRun(wizard);
+    ctl.start(showMain);
     return ctl;
   }
   const ctl = start();
@@ -141,6 +143,128 @@ function fixture(initial = prefs, saved?: string) {
   }
   return { ctl, main, screen, windows, display, log, state, start, collapse, open };
 }
+
+test("только главное окно снимает блокировку сочетаний, перезагрузка отменяет даже начатую вставку", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "orb-host-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "orb.json"), JSON.stringify(prefs));
+  const main = new Win("main", []);
+  const messages: unknown[] = [];
+  Object.assign(main.webContents, {
+    send: (_: string, message: unknown) => messages.push(message),
+  });
+  const ipcMain = new EventEmitter();
+  const keys = new Map<string, () => Promise<void>>();
+  const desktop = {
+    app: { getPath: () => dir, focus() {} },
+    screen: new EventEmitter(),
+    ipcMain,
+    clipboard: { readText: async () => "текст" },
+    globalShortcut: {
+      register(key: string, callback: () => Promise<void>) {
+        keys.set(key, callback);
+        return true;
+      },
+      unregister: (key: string) => keys.delete(key),
+    },
+  } as unknown as Parameters<typeof createOrbHost>[4];
+  const url = "app://bundle/index.html";
+  const host = createOrbHost(main.asWindow(), url, "app://bundle", "", desktop);
+  cleanup.push(() => host.destroy());
+  const send = (command: unknown, sender = main.webContents) =>
+    ipcMain.emit(ORB_IPC.command, { sender, senderFrame: { url, parent: null } }, command);
+  host.start();
+  send({ type: "configure", prefs });
+  send({ type: "chatReady", ready: true });
+  send({ type: "firstRun", wizard: false }, new EventEmitter());
+  send({ type: "firstRun", wizard: 0 });
+  expect(host.blocked()).toBe(true);
+  send({ type: "firstRun", wizard: true });
+  expect(keys.size).toBe(0);
+  send({ type: "firstRun", wizard: false });
+  expect(keys.size).toBe(2);
+  const paste = [...keys].find(([key]) => key.includes("Shift"))?.[1];
+  if (!paste) throw new Error("Нет сочетания вставки");
+  await paste();
+  expect(messages).toEqual([{ type: "pasteMain", text: "текст" }]);
+  const pending = paste();
+  main.webContents.emit("did-start-loading");
+  expect(keys.size).toBe(0);
+  send({ type: "firstRun", wizard: true });
+  expect(keys.size).toBe(0);
+  send({ type: "firstRun", wizard: false });
+  await pending;
+  expect(messages).toHaveLength(1);
+  expect(keys.size).toBe(2);
+  main.webContents.emit("render-process-gone");
+  expect(keys.size).toBe(0);
+});
+
+test("ожидание и мастер блокируют восстановление, прогрев, blur и ручное сворачивание", async () => {
+  const auto = { ...prefs, autoCollapse: true };
+  const { ctl, main, windows } = fixture(auto, '{"mode":"orb"}', null);
+  expect(main.visible).toBe(true);
+  expect(ctl.blocked).toBe(true);
+  ctl.collapse();
+  ctl.open();
+  expect(ctl.isOrb()).toBe(false);
+  ctl.setFirstRun(true);
+  ctl.configure(DEFAULT_ORB);
+  ctl.configure(auto);
+  ctl.collapse();
+  main.blur();
+  await delay(160);
+  expect(Object.keys(windows)).toHaveLength(0);
+  main.minimized = true;
+  ctl.expand();
+  expect(main.minimized).toBe(false);
+  expect(main.focused).toBe(true);
+  expect(ctl.blocked).toBe(true);
+  ctl.setFirstRun(false);
+  expect(ctl.isOrb()).toBe(false);
+  main.blur();
+  await delay(160);
+  windows.orb.ready();
+  expect(windows.orb.visible).toBe(true);
+});
+
+test("без мастера восстановление ждёт решения, повторное открытие и сворачивание ОС важнее", () => {
+  const saved = '{"mode":"orb"}';
+  const normal = fixture(prefs, saved, null);
+  normal.ctl.setFirstRun(false);
+  normal.windows.orb.ready();
+  expect(normal.ctl.isOrb()).toBe(true);
+  normal.ctl.destroy();
+  const earlyRequest = normal.start(prefs, true);
+  earlyRequest.setFirstRun(false);
+  expect(earlyRequest.isOrb()).toBe(false);
+  expect(normal.main.visible).toBe(true);
+  const requested = fixture(prefs, saved, null);
+  requested.ctl.expand();
+  requested.ctl.setFirstRun(false);
+  expect(requested.ctl.isOrb()).toBe(false);
+  const minimized = fixture(prefs, saved, null);
+  minimized.main.minimized = true;
+  minimized.ctl.setFirstRun(false);
+  expect(minimized.main.minimized).toBe(true);
+  expect(minimized.ctl.isOrb()).toBe(false);
+});
+
+test("перезагрузка главного окна отменяет незавершённый переход и закрывает панель", () => {
+  const { ctl, main, windows, open } = fixture();
+  ctl.collapse();
+  ctl.setFirstRun(null);
+  windows.orb.ready();
+  expect(main.visible).toBe(true);
+  expect(windows.orb.visible).toBe(false);
+  ctl.setFirstRun(false);
+  open();
+  ctl.setFirstRun(null);
+  ctl.setFirstRun(true);
+  ctl.collapse();
+  expect(main.visible).toBe(true);
+  expect(windows.orb.visible || windows.panel.visible).toBe(false);
+});
 
 test("первый запуск, фокус и порядок скрытия при возврате из панели", () => {
   const { ctl, main, log, windows, state } = fixture(prefs, "{bad");
