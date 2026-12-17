@@ -13,6 +13,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { IGNORED_DIRS as CORE_IGNORED_DIRS, isWithin as coreIsWithin } from "@luna/core";
@@ -560,7 +561,9 @@ describe("Документы чата", () => {
     expect(await openDocument("task", name, "open")).toBe(true);
     expect(await openDocument("task", name, "reveal")).toBe(true);
     expect(await openDocument("other", name, "open")).toBe(false);
-    expect(opened).toEqual([file, file]);
+    // На Windows временная папка может использовать короткое имя 8.3.
+    const canonical = await realpath(file);
+    expect(opened).toEqual([canonical, canonical]);
   });
 
   test("полный путь через имя папки, с которым сервер открыл проект", async () => {
@@ -576,7 +579,7 @@ describe("Документы чата", () => {
     expect(
       await describeDocuments("task", [
         join(alias, doc.path),
-        join(root, doc.path),
+        await realpath(join(root, doc.path)),
         join(outside, "secret.txt"),
       ]),
     ).toEqual([doc, doc, null]);
