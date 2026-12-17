@@ -740,6 +740,10 @@ describe("вложения в поле ввода", () => {
       "Снимок.png",
       "Заметки.md",
     ]);
+    const summary = view.getByRole("button", { name: /^Вложения черновика, 5 файлов/ });
+    expect(summary.getAttribute("aria-expanded")).toBe("false");
+    expect(view.queryByRole("list", { name: "Вложения черновика" })).toBeNull();
+    fireEvent.click(summary);
     const preview = view.container.querySelector(
       '.material-row--draft img[alt="Предпросмотр Снимок.png"]',
     );
@@ -755,6 +759,7 @@ describe("вложения в поле ввода", () => {
     fireEvent.click(remove, { detail: 0 });
     await settle();
     expect(view.queryByText("Таблица.csv")).toBeNull();
+    expect(summary.textContent).toContain("4 файла");
     expect((view.getByRole("button", { name: "Отправить" }) as HTMLButtonElement).disabled).toBe(
       false,
     );
@@ -790,6 +795,37 @@ function selectFiles(view: ReturnType<typeof render>, ...files: File[]) {
   fireEvent.change(picker, { target: { files } });
 }
 
+test("D2: большая группа видна одной строкой, лимит проверяется до отправки", async () => {
+  const f = fake();
+  const files = Array.from({ length: 11 }, (_, i) => new File(["x"], `лист-${i}.txt`));
+  const loading = Promise.withResolvers<void>();
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async (id: string, file: File) => {
+      await loading.promise;
+      return readyFile(id, file);
+    },
+    cancelMaterialUpload: async () => {},
+    deleteDraftMaterial: async () => {},
+  });
+  const form = await mount({ reuse: f });
+  selectFiles(form.ui, ...files);
+  await settle();
+  const toggle = form.ui.getByRole("button", { name: "Вложения черновика, 11 файлов, 11 Б" });
+  expect(form.ui.getByText(/Загрузка · готово 0 из 11/)).toBeTruthy();
+  loading.resolve();
+  await settle();
+  expect(form.ui.getByRole("alert").textContent).toContain("до 10 файлов");
+  expect(form.ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", true);
+  await form.key("Enter");
+  expect(f.calls.send).toHaveLength(0);
+  await form.click(toggle);
+  await form.click(form.ui.getByRole("button", { name: "Удалить лист-0.txt" }));
+  await settle();
+  expect(toggle.textContent).toContain("10 файлов");
+  expect(form.ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", false);
+});
+
 test("D2: текст и вложения скрываются сразу при отправке, не дожидаясь ответа", async () => {
   const f = fake();
   const file = new File(["изображение"], "Снимок.png", { type: "image/png" });
@@ -802,12 +838,13 @@ test("D2: текст и вложения скрываются сразу при 
   const form = await mount({ reuse: f, onSend: () => pending.promise });
   selectFiles(form.ui, file);
   await settle();
+  expect(form.ui.getByRole("button", { name: /^Вложения черновика, Снимок.png/ })).toBeTruthy();
   await form.type("Что на снимке?");
   await form.key("Enter");
 
   expect(f.calls.send).toHaveLength(1);
   expect(form.input().value).toBe("");
-  expect(form.ui.queryByRole("list", { name: "Вложения черновика" })).toBeNull();
+  expect(form.ui.queryByRole("button", { name: /^Вложения черновика/ })).toBeNull();
 
   pending.resolve({ status: "accepted", materialIds: [material.id] });
   await settle();
@@ -839,6 +876,7 @@ test("D2: отмена отдельной загрузки и повтор с т
   const { ui } = await mount({ reuse: f });
   selectFiles(ui, new File(["a"], removed.displayName), new File(["b"], "Повтор.txt"));
   await settle();
+  fireEvent.click(ui.getByRole("button", { name: /^Вложения черновика/ }));
   await act(async () => {
     fireEvent.click(ui.getByRole("button", { name: "Удалить Отмена.txt" }));
   });
@@ -875,6 +913,7 @@ test("D2: удаление после потери ответа отменяет
   selectFiles(form.ui, file);
   await settle();
   expect(form.ui.getByRole("alert").textContent).toContain("Не удалось загрузить файл");
+  await form.click(form.ui.getByRole("button", { name: /^Вложения черновика/ }));
   const [requestId] = records.keys();
   expect(requestId).toBeDefined();
   await form.click(form.ui.getByRole("button", { name: `Удалить ${file.name}` }));

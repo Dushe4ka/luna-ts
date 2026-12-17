@@ -47,7 +47,7 @@
 .orb-quick > :where(*) {
   flex: none;
 }
-.orb-quick button,
+.orb-quick button:where(:not(.attachment-group *, .file-viewer *)),
 .orb-quick textarea {
   border: none;
   margin: 0;
@@ -56,24 +56,23 @@
   background: transparent;
   font: inherit;
 }
-.orb-quick button {
+.orb-quick button:where(:not(.attachment-group *, .file-viewer *)) {
   display: grid;
   place-items: center;
   min-height: 44px;
   min-width: 44px;
   border-radius: 50%;
   cursor: pointer;
-}
-.orb-quick button:where(:disabled) {
-  opacity: 0.62;
-  cursor: default;
-}
-.orb-quick button:where(:enabled:hover),
-.orb-quick button:where([aria-expanded="true"]) {
-  box-shadow: inset 0 0 0 100px var(--border);
-}
-.orb-quick button:where(:enabled:active) {
-  filter: brightness(0.85);
+  &:where(:disabled) {
+    opacity: 0.62;
+    cursor: default;
+  }
+  &:where(:enabled:hover, [aria-expanded="true"]) {
+    box-shadow: inset 0 0 0 100px var(--border);
+  }
+  &:where(:enabled:active) {
+    filter: brightness(0.85);
+  }
 }
 .orb-quick :focus-visible {
   outline: 2px solid var(--ice);
@@ -202,74 +201,47 @@
   background: transparent;
   padding-inline: 8px;
 }
-.oq-files,
-.oq-row {
-  margin: 0 4px 6px;
-  gap: 6px;
-}
-.oq-files {
-  list-style: none;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 204px), 1fr));
-  max-height: 114px;
-  min-height: 54px;
+/* Окно подстраивается под содержимое. Список делит место с ответом и полем ввода. */
+.orb-quick > .attachment-group {
+  --summary-height: 48px;
+  --file-height: 45px;
+  display: flex;
+  flex-direction: column;
   flex: 0 1 auto;
-  overflow: auto;
+  min-height: var(--summary-height);
+  margin-bottom: 7px;
+  background: var(--wash);
+}
+.orb-quick > .attachment-group:has(.material-list) {
+  min-height: calc(var(--summary-height) + var(--file-height) + 1px);
+}
+.orb-quick .attachment-group__toggle {
+  flex: none;
+  height: var(--summary-height);
+}
+.orb-quick .attachment-group .material-list {
+  min-height: 0;
+  max-height: calc(4 * var(--file-height) + 1px);
   scrollbar-width: thin;
-  overscroll-behavior: contain;
 }
 .oq-file {
   min-width: 0;
-  height: 54px;
-  padding-left: 7px;
-  gap: 9px;
-  background: var(--wash);
-  border: 1px solid var(--border);
-  border-radius: 15px;
-}
-.oq-file img,
-.oq-doc {
-  flex: none;
-  width: 38px;
-  height: 38px;
-  border-radius: 9px;
-  object-fit: cover;
-}
-.oq-doc {
-  display: grid;
-  place-items: center;
-  color: var(--ice);
-  background: color-mix(in srgb, currentColor 12%, transparent);
-}
-.oq-file[data-kind="sheet"] .oq-doc {
-  color: var(--success);
-}
-.oq-file[data-kind="print"] .oq-doc {
-  color: var(--danger);
-}
-.oq-file .material__details {
-  flex: 1;
-  min-width: 0;
-  display: grid;
   gap: 2px;
+  padding-inline: 6px;
 }
-.oq-file :is(.material__name, .material__meta) {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 13px;
-  font-weight: 550;
+.oq-file .file-preview-button {
+  min-height: var(--file-height);
+  padding-inline: 7px;
+  border-radius: 10px;
 }
-.oq-file .material__meta {
-  color: var(--orb-core-2);
-  font-size: 12px;
-  font-weight: 400;
-}
-.oq-file button {
-  color: var(--text-2);
+.oq-file .material__remove {
+  flex: none;
+  width: 44px;
+  min-height: 44px;
 }
 .oq-row {
+  margin: 0 4px 6px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 .oq-row button {
@@ -286,7 +258,23 @@
   background: var(--wash);
   border-radius: 18px;
 }
-.oq-files ~ .oq-prompt,
+.attachment-group + .oq-row {
+  margin: 0 0 7px;
+}
+.attachment-group + .oq-row button {
+  flex: 1;
+  font-size: 13px;
+  border-radius: 12px;
+}
+@media (pointer: fine) {
+  .attachment-group + .oq-row button {
+    min-height: 36px;
+  }
+}
+.orb-quick:has(.material-list):has(.oq-answer) > :is(.oq-answer, .oq-row, .attachment-group) {
+  margin-block: 0 var(--space-1);
+}
+.attachment-group ~ .oq-prompt,
 .oq-row ~ .oq-prompt,
 .oq-wave ~ .oq-prompt {
   flex-shrink: 1;

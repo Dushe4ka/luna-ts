@@ -53,6 +53,11 @@ test("D5 · из настроек в сферу, черновик, запрос 
       .poll(() => page.evaluate<number>("window.innerWidth"))
       .toBeGreaterThanOrEqual((size[0] ?? 1100) - 2);
     await page.getByRole("button", { name: "Отменить", exact: true }).click();
+    // Проверяем реальную панель с минимальным окном и максимальным числом строк.
+    await page.getByRole("slider", { name: "Ширина окна" }).press("Home");
+    await page.getByRole("slider", { name: "Высота окна" }).press("Home");
+    await rows.press("End");
+    await page.getByRole("button", { name: "Применить", exact: true }).click();
     await page.getByRole("button", { name: "Значок", exact: true }).click();
     const toggle = page.getByRole("switch", { name: /Показывать плавающую Луну/ });
     await page.evaluate(
@@ -108,7 +113,10 @@ test("D5 · из настроек в сферу, черновик, запрос 
         new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
       );
     })()`);
-    await expect(panel.locator(".oq-file")).toContainText("Заметки.txt");
+    const attachments = panel.getByRole("button", { name: /^Вложения/ });
+    const list = panel.getByRole("list", { name: "Вложения" });
+    await expect(attachments).toContainText("Заметки.txt");
+    await expect(list).toHaveCount(0);
     await input.fill("обработай заметки");
     const png = readFileSync(new URL("../build/icon.png", import.meta.url), "base64");
     await panel.evaluate(`(()=>{
@@ -118,7 +126,25 @@ test("D5 · из настроек в сферу, черновик, запрос 
       clipboard.items.add(new File(["a,b"],"Данные.csv",{type:"text/csv"}));
       document.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:clipboard}));
     })()`);
-    await expect(panel.locator(".oq-file")).toHaveCount(3);
+    await expect(attachments).toContainText("3 файла");
+    await expect(attachments).toHaveAttribute("aria-expanded", "false");
+    await expect(attachments.locator("img")).toHaveCount(1);
+    await attachments.click();
+    await expect(list.getByRole("listitem")).toHaveCount(3);
+    await expect(input).toHaveAttribute("rows", "5");
+    await expect(panel.locator(".orb-quick")).toHaveCSS("max-height", "280px");
+    await expect
+      .poll(() =>
+        panel.evaluate<boolean>(`(() => {
+          const panel = document.querySelector(".orb-quick");
+          const list = panel.querySelector(".material-list");
+          return panel.scrollHeight <= panel.clientHeight && panel.scrollWidth <= panel.clientWidth
+            && list.clientHeight >= 44 && list.scrollHeight > list.clientHeight;
+        })()`),
+      )
+      .toBe(true);
+    await expect(input).toBeInViewport({ ratio: 1 });
+    await expect(panel.locator("[data-action=send]")).toBeInViewport({ ratio: 1 });
     await expect
       .poll(() =>
         panel
@@ -126,12 +152,18 @@ test("D5 · из настроек в сферу, черновик, запрос 
           .evaluate((image) => (image as unknown as { naturalWidth: number }).naturalWidth),
       )
       .toBeGreaterThan(0);
+    await list.getByRole("button", { name: "Посмотреть Снимок.png" }).click();
+    const viewer = panel.getByRole("dialog", { name: "Снимок.png" });
+    await expect(viewer).toBeVisible();
+    await panel.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+    await expect.poll(visible).toEqual(["orb", "panel"]);
     await expect(input).toHaveValue("обработай заметки");
     await panel.getByRole("button", { name: "Убрать файл Данные.csv" }).click();
     await expect(panel.locator(".oq-file")).toHaveCount(2);
     await panel.locator(".orb-quick").screenshot({ path: info.outputPath("attachments.png") });
     await panel.locator("[data-action=send]").click();
-    await expect(panel.locator(".oq-file")).toHaveCount(0);
+    await expect(attachments).toHaveCount(0);
     await expect(panel.locator(".oq-answer")).toContainText("обработай заметки");
     await input.fill("расскажи");
     await panel.locator("[data-action=send]").click();

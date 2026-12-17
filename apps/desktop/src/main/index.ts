@@ -23,6 +23,7 @@ import {
   Tray,
 } from "electron";
 import { IPC, type ServerState } from "../shared/bridge.ts";
+import { projectDocuments } from "./documents.ts";
 import {
   type ExternalDeps,
   fileExists,
@@ -34,7 +35,7 @@ import {
   serverOffline,
 } from "./ipc.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
-import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
+import { handleClose, quitServer, WindowGate } from "./lifecycle.ts";
 import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { createOrbHost } from "./orb-host.ts";
 import { personalEnv, pinPersonalDir } from "./personal.ts";
@@ -251,11 +252,7 @@ function focusWindow(): void {
 /** Значок в трее (Windows/Linux): «Открыть Luna», «Выйти»; щелчок — окно. */
 function ensureTray(): void {
   if (tray !== null || !orbHost || orbHost.blocked()) return;
-  const icon = nativeImage.createFromBitmap(trayBitmap(32), {
-    width: 32,
-    height: 32,
-    scaleFactor: 2,
-  });
+  const icon = appIcon().resize({ width: 32, height: 32 });
   tray = new Tray(icon);
   tray.setToolTip("Luna");
   tray.setContextMenu(
@@ -398,6 +395,7 @@ function createWindow(showMain: boolean): void {
   if (hasWindow()) return;
   const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
   const win = new BrowserWindow({
+    icon: appIcon(),
     ...(saved.x !== undefined && saved.y !== undefined ? { x: saved.x, y: saved.y } : {}),
     width: saved.width,
     height: saved.height,
@@ -523,7 +521,15 @@ if (primary) {
   void app.whenReady().then(onReady);
 }
 
+function appIcon() {
+  const location = app.isPackaged
+    ? join(process.resourcesPath, "icon.png")
+    : join(import.meta.dirname, "../../build/icon.png");
+  return nativeImage.createFromPath(location);
+}
+
 async function onReady(): Promise<void> {
+  if (process.platform === "darwin" && !app.isPackaged) app.dock?.setIcon(appIcon());
   // Windows: без AppUserModelID уведомления не показываются (и в dev, где его не задаёт установщик).
   if (process.platform === "win32") app.setAppUserModelId("dev.luna.desktop");
   supervisor = makeSupervisor();
@@ -546,7 +552,7 @@ async function onReady(): Promise<void> {
     cacheRoot: join(app.getPath("userData"), "result-exports"),
   });
   void resultExports.cleanOld().catch(() => logMain("Не удалось очистить кэш результатов"));
-  const dragIcon = nativeImage.createFromBitmap(trayBitmap(32), { width: 32, height: 32 });
+  const dragIcon = appIcon().resize({ width: 32, height: 32 });
   serveRenderer();
   // Один обработчик заголовков на сессию: dev-страница — CSP из cspFor (прежний, в любом
   // регистре, убирается); ответы своего сервера окну — CORS. Остальное не трогаем.
@@ -620,6 +626,17 @@ async function onReady(): Promise<void> {
           return false;
         }
       },
+      ...projectDocuments({
+        async session(id) {
+          // Только метаданные доверенных задач. Содержимое файлов остаётся на диске.
+          const client = streamClient;
+          if (!client) return;
+          const sessions = await client.listAllSessions();
+          if (client === streamClient) return sessions.find((row) => row.id === id);
+        },
+        openPath: (path) => shell.openPath(path),
+        showItemInFolder: (path) => shell.showItemInFolder(path),
+      }),
       openPath: async (path) => {
         shell.showItemInFolder(path);
       },

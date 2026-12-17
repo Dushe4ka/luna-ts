@@ -364,6 +364,8 @@ describe("SubagentRepo", () => {
       const repo = await SubagentRepo.open(root, { stateDir });
       await repo.prune(); // репозиторий Luna создан
       const marker = join(base, "done");
+      const sentinel = join(repo.gitDir, "hooks", "lock-owner");
+      writeFileSync(sentinel, "held");
       const release = tryFileLock(join(repo.gitDir, "luna-worktrees.lock"), { staleMs: 600_000 });
       expect(release).not.toBeNull();
       const worker = join(import.meta.dir, "fixtures", "worktree-locker.ts");
@@ -374,9 +376,12 @@ describe("SubagentRepo", () => {
       });
       await Bun.sleep(1500);
       const waited = !existsSync(marker);
+      const intact = existsSync(sentinel);
       release?.();
       const r = await proc;
       expect(waited).toBe(true);
+      expect(intact).toBe(true);
+      expect(existsSync(sentinel)).toBe(false);
       expect([r.exitCode, r.output.trim()]).toEqual([0, "ok"]);
       expect(existsSync(marker)).toBe(true);
     },

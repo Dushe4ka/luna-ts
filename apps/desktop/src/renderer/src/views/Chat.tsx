@@ -1,6 +1,8 @@
 /** @jsxImportSource react */
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { LunaBridge } from "../../../shared/bridge.ts";
+import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
 import { isCustomServerDown } from "../lib/model-error.ts";
 import { WORKING_STATUSES } from "../state/projects.ts";
@@ -12,6 +14,7 @@ import type { TaskSlot } from "./Workshop.tsx";
 const STATUS_MS = 4_000;
 
 export interface ChatProps extends TaskSlot {
+  documents?: Pick<LunaBridge, "describeDocuments" | "openDocument">;
   /** Открыть ссылку системным браузером (в офлайне — копируется). */
   openExternal: (url: string) => Promise<"opened" | "copied">;
   /** Хранилища лент на время жизни клиента (`useSessionCache`). */
@@ -37,6 +40,7 @@ export function Chat({
   readOnly,
   status,
   openExternal,
+  documents,
   cache,
   composer,
   customProviders,
@@ -93,6 +97,25 @@ export function Chat({
     [openExternal],
   );
 
+  const documentActions = useMemo<DocumentActions | undefined>(() => {
+    const { describeDocuments, openDocument } = documents ?? {};
+    if (!describeDocuments || !openDocument || readOnly || !client) return;
+    return {
+      describe: (paths) => describeDocuments(sessionId, paths),
+      open(path, action) {
+        void openDocument(sessionId, path, action)
+          .catch(() => false)
+          .then((ok) => {
+            setNote(
+              ok
+                ? null
+                : "Не удалось открыть документ. Проверьте, что файл остался в папке задачи.",
+            );
+          });
+      },
+    };
+  }, [documents, sessionId, readOnly, client]);
+
   const last = view.items.at(-1);
   const writing =
     (last?.kind === "assistant" && !last.done && last.text.trim() !== "") ||
@@ -148,6 +171,7 @@ export function Chat({
   return (
     <section className="chat" aria-label="Задача">
       <Feed
+        documents={documentActions}
         items={view.items}
         approvals={view.approvals}
         thinking={thinking}

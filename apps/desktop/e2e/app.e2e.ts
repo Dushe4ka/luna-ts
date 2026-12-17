@@ -202,6 +202,10 @@ test("D2. Таблица и вставленный снимок в контек�
       new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }),
     );
   })()`);
+  const toggle = page.getByRole("button", { name: /^Вложения черновика, 2 файла/ });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await toggle.click();
   const draft = page.getByRole("list", { name: "Вложения черновика" });
   await expect(draft).toContainText("Данные.csv");
   await expect(draft).toContainText("Снимок.png");
@@ -211,7 +215,7 @@ test("D2. Таблица и вставленный снимок в контек�
   const cards = draft.locator(".material-row--draft");
   await expect(cards).toHaveCount(2);
   for (const card of await cards.all()) {
-    expect((await card.boundingBox())?.width).toBeLessThanOrEqual(220);
+    expect((await card.boundingBox())?.height).toBeLessThanOrEqual(64);
   }
   const submit = page.getByRole("button", { name: "Отправить", exact: true });
   await expect(submit).toBeEnabled();
@@ -221,9 +225,15 @@ test("D2. Таблица и вставленный снимок в контек�
   const approval = page.locator("fieldset.approval");
   await approval.getByRole("button", { name: "Разрешить" }).click();
   await expect(feed()).toContainText("Готово: файл записан.");
+  const files = feed().getByRole("button", { name: /^Вложения сообщения, 2 файла/ });
+  await expect(files).toHaveAttribute("aria-expanded", "false");
+  await files.scrollIntoViewIfNeeded();
+  await expect(files.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await files.click();
   await expect(feed()).toContainText("Данные.csv");
   await expect(feed()).toContainText("Снимок.png");
 
+  await expect(feed().getByRole("button", { name: "Открыть report.txt" })).toBeVisible();
   writeFileSync(report, "Следующая версия");
   await app.evaluate(({ dialog }, filePath) => {
     dialog.showSaveDialog = (async () => ({
@@ -232,6 +242,15 @@ test("D2. Таблица и вставленный снимок в контек�
     })) as typeof dialog.showSaveDialog;
   }, exported);
   await page.getByText("Материалы", { exact: true }).click();
+  const photo = page.locator(".materials").getByRole("button", { name: /Посмотреть Снимок.png/ });
+  await expect(photo.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "stack-history.png") });
+  await photo.click();
+  const viewer = page.getByRole("dialog", { name: "Снимок.png" });
+  await expect(viewer.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await page.keyboard.press("Escape");
+  await expect(viewer).toHaveCount(0);
   const save = page.getByRole("button", { name: /Сохранить как/ });
   await save.click();
   await expect.poll(() => existsSync(exported)).toBe(true);
@@ -258,6 +277,91 @@ test("D2. Таблица и вставленный снимок в контек�
   expect(readFileSync(join(e2e.appData, "logs", "main.log"), "utf8")).toContain(
     "Не удалось начать системное перетаскивание результата",
   );
+});
+
+test("Документы в ответе — ссылка на прежний файл и группа новых", async () => {
+  for (const name of ["Смета ремонта.xlsx", "Осмотр.docx", "Тарифы.pdf", "Данные.csv"]) {
+    writeFileSync(join(e2e.site, name), "тест");
+  }
+  await send("Собери документы по квартирам");
+  const group = feed().locator(".doc-list").last();
+  await expect(feed().getByRole("button", { name: "отчёт", exact: true })).toBeVisible();
+  await expect(group.locator(".doc-open")).toHaveCount(3);
+  const expand = group.getByRole("button", { name: /Показать ещё/ });
+  await expect(expand).toBeVisible();
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "agent-documents.png") });
+  await expand.click();
+  await expect(group.locator(".doc-open")).toHaveCount(4);
+  await group.getByRole("button", { name: "Свернуть" }).click();
+  await expect(group.locator(".doc-open")).toHaveCount(3);
+});
+
+test("D2. Десять вложений занимают одну строку и раскрываются с клавиатуры", async () => {
+  await page.getByText("Материалы", { exact: true }).click();
+  const names = [
+    "Расходы.csv",
+    "План ремонта.md",
+    "Кухня.txt",
+    "Смета подрядчика.csv",
+    "Обмеры.txt",
+    "Доставка.csv",
+    "Материалы.txt",
+    "Сроки.md",
+    "Предложение по работам с длинным названием от подрядчика.csv",
+    "Черновик.txt",
+  ];
+  await page.locator('input[type="file"]').setInputFiles(
+    names.map((name) => ({
+      name,
+      mimeType: name.endsWith(".csv")
+        ? "text/csv"
+        : name.endsWith(".md")
+          ? "text/markdown"
+          : "text/plain",
+      buffer: Buffer.from("материалы,сумма\nплитка,4000"),
+    })),
+  );
+  await composer().fill("Сравни предложения по ремонту квартиры.");
+  const draft = page.getByRole("button", { name: /^Вложения черновика/ });
+  await expect(draft).toContainText("10 файлов");
+  const submit = page.getByRole("button", { name: "Отправить", exact: true });
+  await expect(submit).toBeEnabled();
+  expect((await draft.boundingBox())?.height).toBeLessThanOrEqual(52);
+  await draft.press("Space");
+  const list = page.getByRole("list", { name: "Вложения черновика" });
+  await expect(list.getByRole("listitem")).toHaveCount(10);
+  expect(
+    await list.evaluate((element) => {
+      const el = element as unknown as {
+        scrollHeight: number;
+        clientHeight: number;
+        scrollWidth: number;
+        clientWidth: number;
+      };
+      return el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth;
+    }),
+  ).toBe(true);
+  await composer().click();
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({
+      path: join(process.env.LUNA_SCREENSHOTS_DIR, "attachments-draft.png"),
+    });
+  await list.getByRole("button", { name: "Удалить Черновик.txt" }).click();
+  await expect(draft).toContainText("9 файлов");
+  await draft.press("Enter");
+  await expect(list).toHaveCount(0);
+  await submit.click();
+  const received = feed().getByRole("button", { name: /^Вложения сообщения, 9 файлов/ });
+  await expect(received).toHaveAttribute("aria-expanded", "false");
+  await expect(draft).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Отправить", exact: true })).toBeVisible();
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "attachments-sent.png") });
+  await received.click();
+  const sent = feed().getByRole("list", { name: "Вложения сообщения" }).last();
+  await expect(sent.getByRole("listitem")).toHaveCount(9);
+  await expect(sent).not.toContainText("Черновик.txt");
 });
 
 test("4б. кнопка копирует блок кода в системный буфер", async () => {
@@ -585,6 +689,11 @@ test("8. сервер упал — баннер поверх «Мастерск�
   await railItem("сайт").click();
   const d2 = tasks().getByRole("button", { name: /Опубликуй контрольный отчёт/ });
   await d2.click();
+  const files = feed().getByRole("button", { name: /^Вложения сообщения, 2 файла/ });
+  await expect(files).toHaveAttribute("aria-expanded", "false");
+  await files.scrollIntoViewIfNeeded();
+  await expect(files.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  await files.click();
   await expect(feed()).toContainText("Данные.csv");
   await expect(feed()).toContainText("Снимок.png");
   await page.getByText("Материалы", { exact: true }).click();
@@ -597,6 +706,21 @@ test("D3.2. Карточка, остановка исследователя и �
     await page.getByRole("button", { name: "Новая задача" }).click();
     await send("D32-start");
     await expect(feed().locator(".agent")).toContainText("researcher");
+    const openAgent = feed().getByRole("button", { name: "Открыть чат агента researcher" });
+    await openAgent.click();
+    const chat = page.getByRole("complementary", { name: "Чат агента researcher" });
+    await expect(chat).toContainText("D32-child");
+    const note = chat.getByRole("textbox");
+    await note.fill("Проверь также документацию");
+    await note.press("Enter");
+    await expect(chat.getByRole("log")).toContainText("Проверь также документацию");
+    if (process.env.LUNA_SCREENSHOTS_DIR)
+      await page.screenshot({
+        path: join(process.env.LUNA_SCREENSHOTS_DIR, "agent-conversation.png"),
+      });
+    await expect(note).toHaveValue("");
+    await chat.getByRole("button", { name: "Закрыть чат агента" }).click();
+    await expect(openAgent).toBeFocused();
     await page.getByRole("tab", { name: "Агенты" }).click();
     const panel = page.getByRole("region", { name: "Активность агентов" });
     await panel.getByRole("button", { name: /Остановить агента researcher/ }).click();
@@ -607,6 +731,10 @@ test("D3.2. Карточка, остановка исследователя и �
       .getByRole("button", { name: /D32-start/ })
       .click();
     await expect(feed().locator(".agent")).toHaveAttribute("data-status", "cancelled");
+    await openAgent.click();
+    await expect(chat).toContainText("Проверь также документацию");
+    await expect(chat.getByRole("textbox")).toHaveCount(0);
+    await chat.getByRole("button", { name: "Закрыть чат агента" }).click();
   } finally {
     gate.open();
   }
@@ -734,13 +862,55 @@ test("Строка чата — наведение, клавиатура, пер
       });
   };
   const create = page.getByRole("button", { name: "Новая задача" });
-  for (const title of ["План на неделю", "Отчёт"]) {
-    await create.click();
-    await send(title);
+  const expectReply = async (title: string) => {
     await expect(feed()).toContainText(`Ответ Luna: ${title}`);
     await expect(taskRow(0)).toHaveClass(/task--idle/);
     await expect(taskRow(0)).toContainText(title);
+  };
+  await create.click();
+  await send("План на неделю");
+  await expectReply("План на неделю");
+
+  // В Windows ввод успевал целиком пройти до ответа POST /sessions.
+  // Удерживаем именно этот запрос, независимо от скорости машины.
+  const previous = await taskRow(0).getAttribute("data-task");
+  const release = Promise.withResolvers<void>();
+  const sessions = "**/sessions";
+  let held = false;
+  await page.route(sessions, async (route) => {
+    if (route.request().method() === "POST") {
+      held = true;
+      await release.promise;
+    }
+    await route.continue();
+  });
+  const submit = page.getByRole("button", { name: "Отправить", exact: true });
+  try {
+    await composer().fill("Черновик плана");
+    await create.click();
+    await expect.poll(() => held).toBe(true);
+    await expect(composer()).toBeFocused();
+    await expect(composer()).toHaveValue("");
+    await composer().fill("Отчёт");
+    await expect(submit).toBeDisabled();
+    await composer().press("Enter");
+    await expect(composer()).toHaveValue("Отчёт");
+  } finally {
+    release.resolve();
   }
+  await expect(submit).toBeEnabled();
+  await page.unroute(sessions);
+  await expect(composer()).toBeFocused();
+  await expect(composer()).toHaveValue("Отчёт");
+  await page.keyboard.press("Enter");
+  await expectReply("Отчёт");
+  expect(await taskRow(0).getAttribute("data-task")).not.toBe(previous);
+  await taskRow(1).click();
+  await expect(composer()).toHaveValue("Черновик плана");
+  await expect(feed()).toContainText("Ответ Luna: План на неделю");
+  await expect(feed()).not.toContainText("Отчёт");
+  await taskRow(0).click();
+  await expect(composer()).toHaveValue("");
   await expect(rows).toHaveCount(2);
   await create.hover();
   await create.focus();

@@ -228,7 +228,9 @@ export class SessionRuntime {
   personalNote(): string | null {
     const path = this.materialRoot();
     const publish = this.materialStore
-      ? "Use publish_file with the path of a completed file to make it available for download."
+      ? "Use publish_file with the path of a completed file to make it available for download. " +
+        "When referring to a document you created, use a descriptive Markdown link to its actual " +
+        "workspace-relative path, encoding spaces as %20. Only link documents that exist."
       : "";
     if (path === null) return publish || null;
     return [
@@ -874,7 +876,7 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(opts.slots ? { slots: { gate: opts.slots, onWait: runtime.noteModelWait } } : {}),
       // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
       background: runtime.background,
-      onActivity: (run, stop) => runtime.activity.observe(run, stop),
+      onActivity: runtime.activity.observe,
       // пересборка: работающие MCP-серверы переходят новому бандлу, если mcp.json не менялся
       previous: runtime.currentBundle,
       onWarn: (text) => {

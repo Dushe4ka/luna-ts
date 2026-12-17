@@ -690,3 +690,20 @@ test("review сохраняет коды ошибок просмотра", async
     expect((await caught(api.review("s", { view: "task" }))).code).toBe(error);
   }
 });
+
+test("agentChat и sendAgentMessage адресуют запуск и проверяют публичные роли", async () => {
+  const calls: Call[] = [];
+  const data = { messages: [{ role: "task" as const, text: "проверка" }], canSend: true };
+  const api = client(serve(() => Response.json(data), calls));
+  expect(await api.agentChat("a/b", "x/y")).toEqual(data);
+  expect(await api.sendAgentMessage("a/b", "x/y", "ещё")).toEqual(data);
+  expect(calls.map(({ method, path, body }) => [method, path, body])).toEqual([
+    ["GET", "/sessions/a%2Fb/agents/x%2Fy/chat", null],
+    ["POST", "/sessions/a%2Fb/agents/x%2Fy/chat", { text: "ещё" }],
+  ]);
+  const invalid = client(
+    serve(() => Response.json({ messages: [{ role: "thinking", text: "..." }], canSend: true })),
+  );
+  await expect(invalid.agentChat("a", "x")).rejects.toThrow();
+  await expect(invalid.sendAgentMessage("a", "x", "text")).rejects.toThrow();
+});

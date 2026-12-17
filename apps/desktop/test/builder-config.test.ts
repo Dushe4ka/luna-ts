@@ -13,7 +13,22 @@ describe("electron-builder.yml", () => {
   });
 
   test("бинарник luna едет в ресурсы", () => {
-    expect(cfg.extraResources).toEqual([{ from: "resources/luna", to: "luna" }]);
+    expect(cfg.extraResources).toEqual([
+      { from: "build/icon.png", to: "icon.png" },
+      { from: "resources/luna", to: "luna" },
+    ]);
+  });
+
+  test("значок окна, Dock и трея содержит версии для маленьких и больших экранов", () => {
+    const ico = readFileSync(join(root, cfg.win.icon));
+    const sizes = Array.from({ length: ico.readUInt16LE(4) }, (_, i) => ico[6 + i * 16] || 256);
+    expect(sizes).toEqual([16, 24, 32, 48, 64, 128, 256]);
+    const mac = readFileSync(join(root, cfg.mac.icon));
+    expect(mac.subarray(0, 4).toString()).toBe("icns");
+    expect(mac.readUInt32BE(4)).toBe(mac.length);
+    expect(mac.includes("ic10")).toBe(true);
+    const png = readFileSync(join(root, "build/icon.png"));
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([512, 512]);
   });
 
   test("macOS: ad-hoc подпись, hardened runtime, dmg без явной архитектуры, без нотаризации", () => {

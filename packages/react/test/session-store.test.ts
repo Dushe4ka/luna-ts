@@ -130,6 +130,19 @@ function toolOf(items: readonly Item[], callId: string) {
   return item;
 }
 
+test("точный путь документа доступен в ленте и после чтения истории", async () => {
+  const path = "Готовые отчёты/План  ремонта с уточнениями заказчика.xlsx";
+  const item = { name: "write_file", args_preview: "обрезано…", call_id: "doc" };
+  const { store } = timedStore({
+    history: [{ role: "tool", ...item, ok: true, document_path: path }],
+  });
+  store.apply({ event: "tool_started", ...item, args: { content: "текст", file_path: path } });
+  expect(toolOf(store.getSnapshot().items, "doc").documentPath).toBe(path);
+  await store.loadHistory();
+  expect(store.getSnapshot().items[0]).toMatchObject({ documentPath: path, status: "ok" });
+  store.dispose();
+});
+
 describe("SessionStore: время инструментов", () => {
   test("tool_started и tool_finished ставят startedAt/finishedAt по часам хранилища", () => {
     const { store, clock } = timedStore();

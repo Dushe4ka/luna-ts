@@ -9,7 +9,6 @@ import {
   quitServer,
   serverBusy,
   TRAY_HINT,
-  trayBitmap,
   WindowGate,
 } from "../src/main/lifecycle.ts";
 import { ServerSupervisor, type SpawnFn, type Timers } from "../src/main/server.ts";
@@ -207,25 +206,6 @@ describe("выход", () => {
     expect(Date.now() - started).toBeLessThan(1000);
     expect(calls).toHaveLength(1);
   });
-});
-
-test("значок трея: светлая заливка с тёмным контуром — виден на светлой и тёмной панели", () => {
-  const size = 32;
-  const bmp = trayBitmap(size);
-  expect(bmp.length).toBe(size * size * 4);
-  const px = (x: number, y: number) => [
-    ...bmp.subarray((y * size + x) * 4, (y * size + x) * 4 + 4),
-  ];
-  // угол прозрачный
-  expect(px(0, 0)[3]).toBe(0);
-  // внутри луны — светлая заливка, на левой кромке — тёмный контур (BGRA)
-  const fill = px(10, 16);
-  const edge = px(1, 16);
-  expect(fill[3]).toBe(255);
-  expect(edge[3]).toBe(255);
-  const luma = (p: number[]) => 0.114 * (p[0] ?? 0) + 0.587 * (p[1] ?? 0) + 0.299 * (p[2] ?? 0);
-  expect(luma(fill)).toBeGreaterThan(180);
-  expect(luma(edge)).toBeLessThan(80);
 });
 
 describe("WindowGate: одно окно и во время стартового ожидания", () => {

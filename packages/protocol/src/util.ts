@@ -20,3 +20,12 @@ export function pyTruthy(value: unknown): boolean {
 export function assertNever(value: never, what = "value"): never {
   throw new Error(`unhandled ${what}: ${JSON.stringify(value)}`);
 }
+
+/** Из фактических аргументов инструмента. Превью обрезает строку и сворачивает пробелы. */
+export function outputDocumentPath(
+  name: string,
+  args: Record<string, unknown>,
+): string | undefined {
+  const value = name === "publish_file" ? args.path : name === "write_file" ? args.file_path : null;
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 ? value : undefined;
+}

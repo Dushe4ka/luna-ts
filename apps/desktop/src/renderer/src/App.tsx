@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge, ServerState } from "../../shared/bridge.ts";
 import { Composer } from "./components/Composer.tsx";
 import { ConstellationBackground } from "./components/ConstellationBackground.tsx";
+import { MaterialImageClient } from "./components/FilePreview.tsx";
 import { useOrbPrefs } from "./orb/preferences.ts";
 import { useAppearance } from "./state/appearance.ts";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
@@ -144,10 +145,11 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
         composer={(session) => <Composer {...slot} session={session} listFiles={listFiles} />}
         customProviders={customProviders}
         onCheckConnection={openSettings}
+        documents={bridge}
         fileExists={fileExists}
       />
     ),
-    [sessions, openExternal, listFiles, fileExists, customProviders, openSettings],
+    [sessions, bridge, openExternal, listFiles, fileExists, customProviders, openSettings],
   );
   const { mode, setMode } = theme;
   const renderSettings = useCallback(
@@ -183,15 +185,17 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
           ) : firstRun.wizard === true ? (
             <Wizard client={client} bridge={bridge} onDone={finishWizard} />
           ) : (
-            <Workshop
-              sessions={sessions}
-              client={client}
-              bridge={bridge}
-              renderTask={renderTask}
-              onOpenSettings={openSettings}
-              renderSettings={section === null ? null : renderSettings}
-              start={start}
-            />
+            <MaterialImageClient.Provider value={client}>
+              <Workshop
+                sessions={sessions}
+                client={client}
+                bridge={bridge}
+                renderTask={renderTask}
+                onOpenSettings={openSettings}
+                renderSettings={section === null ? null : renderSettings}
+                start={start}
+              />
+            </MaterialImageClient.Provider>
           )}
         </>
       ) : (

@@ -22,6 +22,8 @@ import {
   type ServerConnection,
   type ServerState,
 } from "../shared/bridge.ts";
+import { DOCUMENT_BATCH } from "../shared/documents.ts";
+import type { projectDocuments } from "./documents.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
 
@@ -190,7 +192,7 @@ export interface IpcMainLike<E = unknown> {
 }
 
 /** Реализация моста в главном процессе (собирает index.ts). */
-export interface MainBridge<E = unknown> {
+export interface MainBridge<E = unknown> extends ReturnType<typeof projectDocuments> {
   /** Текущее подключение; `null` — сервер не готов. */
   server(): ServerConnection | null;
   serverState(): ServerState;
@@ -248,6 +250,20 @@ export function registerIpc<E>(
   handleEvent(IPC.startResultDrag, (event, handle) =>
     bridge.startResultDrag(event, resultId(handle)),
   );
+  handle(IPC.describeDocuments, (id, paths) => {
+    if (
+      !Array.isArray(paths) ||
+      paths.length > DOCUMENT_BATCH ||
+      !paths.every((p) => typeof p === "string")
+    ) {
+      throw new TypeError("Некорректный список документов");
+    }
+    return bridge.describeDocuments(resultId(id), paths);
+  });
+  handle(IPC.openDocument, (id, path, action) => {
+    if (action !== "open" && action !== "reveal") throw new TypeError("Недопустимое действие");
+    return bridge.openDocument(resultId(id), str(path, "path"), action);
+  });
   handle(IPC.openPath, (path) => bridge.openPath(str(path, "path")));
   handle(IPC.openExternal, (url) => bridge.openExternal(str(url, "url")));
   handle(IPC.listFiles, (workdir, prefix) =>

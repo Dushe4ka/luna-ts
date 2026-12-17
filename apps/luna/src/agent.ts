@@ -53,6 +53,7 @@ import {
   type SkillDir,
   type SlotGate,
   SubagentRunner,
+  type SubagentRunnerOptions,
   saveSkillTool,
   skillTool,
   specRedactions,
@@ -65,7 +66,6 @@ import {
   userStateDir,
   Workspace,
 } from "@luna/core";
-import type { AgentRun } from "@luna/protocol";
 import { configAccess, type LunaConfig, loadConfig } from "./config/config.ts";
 import { LunaConfigError } from "./config/credentials.ts";
 import { buildProvider, mergeProviders } from "./config/providers.ts";
@@ -148,7 +148,7 @@ interface McpSlot {
 const MCP_SLOTS = new WeakMap<AgentBundle, McpSlot>();
 
 export interface BuildAgentOptions {
-  onActivity?: (run: AgentRun, stop: () => void) => void;
+  onActivity?: SubagentRunnerOptions["onActivity"];
   /**
    * Подменённый адаптер (тесты — `FakeProvider`); модель тогда — `config.model` или
    * `"fake-model"`. Функция вызывается только после проверки правил и ролей.

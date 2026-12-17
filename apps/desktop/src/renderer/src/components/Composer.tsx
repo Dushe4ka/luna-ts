@@ -3,7 +3,7 @@
 // над полем — бейджи доступа и модели, под ним — «Офлайн», если он включён. Во время хода —
 // «Стоп».
 import { type CommandResultWire, type LunaClient, ServerError } from "@luna/client";
-import type { Material } from "@luna/protocol";
+import { MAX_MESSAGE_FILES, type Material } from "@luna/protocol";
 import { readable } from "@luna/react";
 import {
   type ChangeEvent,
@@ -32,7 +32,7 @@ import {
 } from "../state/commands.ts";
 import { listenForExtensionDraft } from "../state/extension-draft.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
-import { type TaskStatus, WORKING_STATUSES } from "../state/projects.ts";
+import { type TaskStatus, type TextDraft, WORKING_STATUSES } from "../state/projects.ts";
 import { listenForReviewComment } from "../state/review-comment.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
@@ -69,6 +69,8 @@ export interface ComposerProps {
   client: LunaClient | null;
   session: SessionApi;
   sessionId: string;
+  creating?: boolean;
+  textDraft?: TextDraft | undefined;
   workdir: string;
   /** Папка пропала: только история. */
   readOnly: boolean;
@@ -101,7 +103,74 @@ interface Note {
 }
 
 export function Composer(props: ComposerProps) {
+  if (props.creating && props.textDraft) return <CreatingComposer draft={props.textDraft} />;
   return <SessionComposer key={props.sessionId} {...props} />;
+}
+
+function useDraftFocus(textDraft: TextDraft | undefined, creating: boolean) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const input = field.current;
+    if (!input || !textDraft) return;
+    if (textDraft.focus) {
+      textDraft.focus = false;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(...(textDraft.selection ?? [end, end]));
+      delete textDraft.selection;
+    }
+    return () => {
+      if (creating && document.activeElement === input) {
+        textDraft.focus = true;
+        textDraft.selection = [input.selectionStart, input.selectionEnd];
+      }
+    };
+  }, [creating, textDraft]);
+  return field;
+}
+
+/** Пока у задачи нет id, можно только печатать. Не подключаем команды и файлы другой сессии. */
+export function CreatingComposer({ draft }: { draft: TextDraft }) {
+  const field = useDraftFocus(draft, true);
+  return (
+    <div className="composer">
+      <div className="composer__field">
+        <button
+          type="button"
+          className="composer__btn composer__btn--attach"
+          aria-label="Добавить файлы"
+          disabled
+        >
+          <Icon name="plus" size={18} />
+        </button>
+        <textarea
+          ref={field}
+          className="composer__input"
+          rows={1}
+          defaultValue={draft.text}
+          placeholder={PLACEHOLDER_SHORT}
+          aria-label="Сообщение для Luna"
+          role="combobox"
+          aria-expanded={false}
+          onChange={(event) => {
+            draft.text = event.currentTarget.value;
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing)
+              event.preventDefault();
+          }}
+        />
+        <button
+          type="button"
+          className="composer__btn composer__btn--send"
+          aria-label="Отправить"
+          disabled
+        >
+          <Icon name="send" />
+        </button>
+      </div>
+    </div>
+  );
 }
 
 interface SubmissionDraft {
@@ -114,6 +183,7 @@ const pendingSubmissions = new Map<string, SubmissionDraft>();
 
 function SessionComposer({
   client,
+  textDraft,
   session,
   sessionId,
   workdir,
@@ -136,16 +206,17 @@ function SessionComposer({
   const [compact, setCompact] = useState(true);
 
   const draft = useAttachmentDraft(readOnly ? null : client, sessionId);
-  const [text, setText] = useState(() => pendingSubmissions.get(sessionId)?.text ?? "");
+  const pending = pendingSubmissions.get(sessionId);
+  const [text, setText] = useState(() => pending?.text ?? textDraft?.text ?? "");
   const [sendingFiles, setSendingFiles] = useState(false);
-  const [unknown, setUnknown] = useState(() => pendingSubmissions.get(sessionId) ?? null);
+  const [unknown, setUnknown] = useState(() => pending ?? null);
   const [retryKey, setRetryKey] = useState<SubmissionDraft | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const filePicker = useRef<HTMLInputElement>(null);
   const replacement = useRef<DraftCard | null>(null);
   const submissionBusy = useRef(false);
   const attachButton = useRef<HTMLButtonElement>(null);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaret] = useState(() => textDraft?.selection?.[0] ?? text.length);
   const [active, setActive] = useState(0);
   /** Текст, для которого список закрыли Esc: до следующей правки не открывается. */
   const [dismissed, setDismissed] = useState<string | null>(null);
@@ -155,7 +226,8 @@ function SessionComposer({
   const [modelChoice, setModelChoice] = useState<CommandResultWire["choice"]>(null);
   const [fullAsk, setFullAsk] = useState<FullAsk | null>(null);
   const [confirm, setConfirm] = useState<CommandResultWire["confirm"]>(null);
-  const field = useRef<HTMLTextAreaElement>(null);
+  const field = useDraftFocus(textDraft, false);
+
   // Панели меняют доступную ширину текста даже при неизменном размере окна.
   useLayoutEffect(() => {
     const input = field.current;
@@ -165,7 +237,7 @@ function SessionComposer({
     });
     observer.observe(input);
     return () => observer.disconnect();
-  }, []);
+  }, [field]);
 
   const modelButton = useRef<HTMLButtonElement>(null);
   const nextCaret = useRef<number | null>(null);
@@ -179,8 +251,17 @@ function SessionComposer({
         ? "Папка проекта не найдена — задача открыта только для чтения."
         : null;
   const disabled = reason !== null;
-  const attachmentsReady = draft.cards.every((card) => card.phase === "ready");
+  const overLimit = draft.cards.length > MAX_MESSAGE_FILES;
+  const attachmentsReady = !overLimit && draft.cards.every((card) => card.phase === "ready");
   const draftLocked = sendingFiles || unknown !== null;
+  const edit = useCallback(
+    (value: string, at: number) => {
+      if (textDraft) textDraft.text = value;
+      setText(value);
+      setCaret(at);
+    },
+    [textDraft],
+  );
   const pendingComment = useRef<{ text: string; key: string; id: string } | null>(null);
   useEffect(() => {
     if (disabled || draftLocked || working || !session.live) return;
@@ -212,12 +293,11 @@ function SessionComposer({
     if (disabled || draftLocked) return;
     return listenForExtensionDraft(sessionId, (prompt) => {
       const value = text ? `${text}\n\n${prompt}` : prompt;
-      setText(value);
-      setCaret(value.length);
+      edit(value, value.length);
       nextCaret.current = value.length;
       requestAnimationFrame(() => field.current?.focus());
     });
-  }, [disabled, draftLocked, sessionId, text]);
+  }, [disabled, draftLocked, sessionId, text, edit, field]);
 
   // ---------- подсказки ----------
 
@@ -281,11 +361,6 @@ function SessionComposer({
     nextCaret.current = null;
     field.current.setSelectionRange(at, at);
   });
-
-  const edit = (value: string, at: number) => {
-    setText(value);
-    setCaret(at);
-  };
 
   const accept = (current: Popup, index: number) => {
     const option = current.options[index];
@@ -520,6 +595,7 @@ function SessionComposer({
       return;
     }
     if (draft.cards.length > 0) {
+      if (overLimit) return;
       if (!attachmentsReady) {
         setHint("Дождитесь обработки файлов или удалите вложения с ошибками.");
         return;
@@ -639,21 +715,11 @@ function SessionComposer({
           </span>
         )}
       </div>
-      <AttachmentCards
-        cards={sendingFiles ? [] : draft.cards}
-        disabled={disabled || draftLocked}
-        onRemove={(card) => {
-          attachButton.current?.focus();
-          draft.remove(card);
-        }}
-        onRetry={(card) => {
-          if (card.file) draft.retry(card);
-          else {
-            replacement.current = card;
-            filePicker.current?.click();
-          }
-        }}
-      />
+      {overLimit && (
+        <p className="material__error" role="alert">
+          В одном сообщении можно отправить до {MAX_MESSAGE_FILES} файлов. Уберите лишние вложения.
+        </p>
+      )}
       {draft.notice && (
         <p className="material__error" role="alert">
           {draft.notice}
@@ -680,6 +746,21 @@ function SessionComposer({
         </button>
       )}
       <div className={full ? "composer__field composer__field--full" : "composer__field"}>
+        <AttachmentCards
+          cards={sendingFiles ? [] : draft.cards}
+          disabled={disabled || draftLocked}
+          onRemove={(card) => {
+            attachButton.current?.focus();
+            draft.remove(card);
+          }}
+          onRetry={(card) => {
+            if (card.file) draft.retry(card);
+            else {
+              replacement.current = card;
+              filePicker.current?.click();
+            }
+          }}
+        />
         {popup !== null && (
           <div
             id={listId}
@@ -759,7 +840,7 @@ function SessionComposer({
           aria-controls={popup === null ? undefined : listId}
           aria-activedescendant={popup === null ? undefined : optionId(shownActive)}
           aria-describedby={reason === null ? undefined : reasonId}
-          disabled={disabled}
+          disabled={reason !== null}
           onChange={onChange}
           onSelect={onSelect}
           readOnly={draftLocked}

@@ -108,6 +108,32 @@ describe("turns (PY tests/test_server_turns.py)", () => {
     ]);
   });
 
+  test("история сохраняет путь публикации целиком отдельно от краткой подписи", () => {
+    const s = session();
+    const path = "Готовые отчёты/План  ремонта с уточнениями заказчика.xlsx";
+    add(
+      s,
+      assistantMessage([
+        { type: "tool_call", id: "doc", name: "publish_file", args: { path }, extra: {} },
+      ]),
+    );
+    add(
+      s,
+      toolResultsMessage([
+        {
+          type: "tool_result",
+          call_id: "doc",
+          name: "publish_file",
+          is_error: false,
+          content: [{ type: "text", text: "ok" }],
+        },
+      ]),
+    );
+    expect(historyEntries(s.records())).toMatchObject([
+      { document_path: path, args_preview: expect.stringContaining("…") },
+    ]);
+  });
+
   test("history marks errored tool calls", () => {
     const s = session();
     add(

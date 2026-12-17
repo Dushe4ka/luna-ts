@@ -20,3 +20,15 @@ export const AgentRun = z.object({
 export type AgentRun = z.output<typeof AgentRun>;
 export const AgentActivity = z.object({ runs: z.array(AgentRun), maxParallel: z.number() });
 export type AgentActivity = z.output<typeof AgentActivity>;
+
+/** Только публичная переписка одного запуска, без внутреннего контекста модели. */
+export const AgentChat = z.object({
+  messages: z.array(
+    z.object({
+      role: z.enum(["user", "assistant", "activity", "task"]),
+      text: z.string(),
+    }),
+  ),
+  canSend: z.boolean(),
+});
+export type AgentChat = z.output<typeof AgentChat>;

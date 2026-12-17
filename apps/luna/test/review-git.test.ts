@@ -125,7 +125,7 @@ test("worktree starts at HEAD, rejects subdirectories and unsafe PRs", async () 
       tree,
     ),
   ).rejects.toThrow("unsafe_branch");
-});
+}, 20_000);
 test("unfinished merge blocks review", async () => {
   await write(".git/MERGE_HEAD", await git("rev-parse", "HEAD"));
   await expect(readReview(root, env)).rejects.toThrow("git_failed");

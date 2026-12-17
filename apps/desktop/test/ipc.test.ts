@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -7,12 +9,15 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { IGNORED_DIRS as CORE_IGNORED_DIRS, isWithin as coreIsWithin } from "@luna/core";
+import { projectDocuments } from "../src/main/documents.ts";
 import { IGNORED_DIRS } from "../src/main/ignored.ts";
 import {
   fileExists,
@@ -240,6 +245,8 @@ describe("registerIpc", () => {
       prepareResultExport: async () => ({ handle: "handle", expiresAt: 3_600_000 }),
       saveResultAs: async () => "saved",
       startResultDrag: () => false,
+      describeDocuments: async () => [],
+      openDocument: async () => false,
       openPath: async () => {},
       openExternal: async () => "opened",
       listFiles: async () => ["a"],
@@ -287,6 +294,10 @@ describe("registerIpc", () => {
     await expect(Promise.resolve().then(() => call(IPC.openPath, {}))).rejects.toThrow();
     await expect(Promise.resolve().then(() => call(IPC.openExternal))).rejects.toThrow();
     expect(seen).toEqual([]);
+    expect(() => call(IPC.describeDocuments, "s", [1])).toThrow();
+    expect(() => call(IPC.describeDocuments, "s", Array(65).fill("a.pdf"))).toThrow();
+    expect(() => call(IPC.openDocument, "s", "a.txt", "run")).toThrow();
+    expect(() => call(IPC.openDocument, "../s", "a.txt", "open")).toThrow();
     expect(() => call(IPC.prepareResultExport, "../s", "m")).toThrow();
     expect(() => call(IPC.saveResultAs, "s", 42)).toThrow();
     expect(await call(IPC.listFiles, "/w", "p")).toEqual([]);
@@ -518,5 +529,113 @@ describe("result exports", () => {
     const { handle } = await exports.prepare(owner, "s1", materialId);
     setConnection({ ...conn, token: "other" });
     expect(exports.dragPath(owner, handle)).toBeUndefined();
+  });
+});
+
+describe("Документы чата", () => {
+  function setup(materials?: string) {
+    const opened: string[] = [];
+    const actions = projectDocuments({
+      session: async (id) =>
+        id === "task" ? { workdir: root, ...(materials ? { materials } : {}) } : undefined,
+      openPath: async (file) => {
+        opened.push(file);
+        return "";
+      },
+      showItemInFolder: (file) => {
+        opened.push(file);
+      },
+    });
+    return { ...actions, opened };
+  }
+
+  test("только обычные документы текущей задачи, в том числе по абсолютному пути", async () => {
+    const { describeDocuments, openDocument, opened } = setup();
+    const name = "Отчёты/Мой отчёт.PDF";
+    touch(name);
+    const file = join(root, name);
+    expect(await describeDocuments("task", [name, file])).toEqual([
+      { path: name, size: 0 },
+      { path: name, size: 0 },
+    ]);
+    expect(await openDocument("task", name, "open")).toBe(true);
+    expect(await openDocument("task", name, "reveal")).toBe(true);
+    expect(await openDocument("other", name, "open")).toBe(false);
+    // На Windows временная папка может использовать короткое имя 8.3.
+    const canonical = await realpath(file);
+    expect(opened).toEqual([canonical, canonical]);
+  });
+
+  test("полный путь через имя папки, с которым сервер открыл проект", async () => {
+    const alias = join(tmp, "Проект");
+    symlinkSync(root, alias, process.platform === "win32" ? "junction" : "dir");
+    touch("План.pdf");
+    const { describeDocuments } = projectDocuments({
+      session: async () => ({ workdir: alias }),
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    });
+    const doc = { path: "План.pdf", size: 0 };
+    expect(
+      await describeDocuments("task", [
+        join(alias, doc.path),
+        await realpath(join(root, doc.path)),
+        join(outside, "secret.txt"),
+      ]),
+    ).toEqual([doc, doc, null]);
+  });
+
+  test("запрещены выход из проекта, исполняемые файлы, ссылки, папки, UNC, ADS и URL", async () => {
+    const { describeDocuments, openDocument, opened } = setup();
+    const bad = [
+      "run.pdf.exe",
+      "run.command",
+      "x.html",
+      "x.js",
+      "x.docm",
+      "evil.desktop",
+      ".hidden.txt",
+      "run.url",
+      "go.lnk",
+    ];
+    for (const name of bad) touch(name);
+    mkdirSync(join(root, "dir.pdf"));
+    bad.push(
+      "dir.pdf",
+      "../outside/secret.txt",
+      "..\\outside\\secret.txt",
+      join(outside, "secret.txt"),
+      "//host/x.pdf",
+      "file:///secret.txt",
+      "https://host/a.pdf",
+      "x:stream.pdf",
+      "missing.pdf",
+    );
+    if (process.platform !== "win32") {
+      touch("script.txt");
+      chmodSync(join(root, "script.txt"), 0o755);
+      symlinkSync(outside, join(root, "alias"));
+      linkSync(join(outside, "secret.txt"), join(root, "hard.txt"));
+      bad.push("script.txt", "alias/secret.txt", "hard.txt");
+      touch("swap.pdf");
+      expect((await describeDocuments("task", ["swap.pdf"]))[0]).toBeTruthy();
+      unlinkSync(join(root, "swap.pdf"));
+      symlinkSync(join(outside, "secret.txt"), join(root, "swap.pdf"));
+      bad.push("swap.pdf");
+    }
+    expect(await describeDocuments("task", bad)).toEqual(bad.map(() => null));
+    for (const path of bad) expect(await openDocument("task", path, "open")).toBe(false);
+    expect(opened).toEqual([]);
+  });
+
+  test("Личное ограничено папкой беседы", async () => {
+    touch("Чат 1/Отчёт.txt");
+    touch("Чат 2/Секрет.txt");
+    const { openDocument, opened } = setup(join(root, "Чат 1"));
+    expect(await openDocument("task", "Чат 1/Отчёт.txt", "open")).toBe(true);
+    expect(await openDocument("task", "Отчёт.txt", "open")).toBe(true);
+    expect(await openDocument("task", join(root, "Чат 2/Секрет.txt"), "open")).toBe(false);
+    expect(await openDocument("task", "Чат 2/Секрет.txt", "open")).toBe(false);
+    expect(opened).toHaveLength(2);
   });
 });

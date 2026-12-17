@@ -358,3 +358,48 @@ test("messages и background передают D2-поля только при я
     { content: "", workdir, material_ids: materialIds, client_message_id: clientMessageId },
   ]);
 });
+
+test("миниатюры материалов читаются с авторизацией и только для готовых PNG и JPEG", async () => {
+  const file = {
+    id: crypto.randomUUID(),
+    sessionId: "задача/1",
+    kind: "input",
+    displayName: "кадр.png",
+    mediaType: "image/png",
+    byteSize: 3,
+    createdAt: 1,
+    status: "ready",
+  } as const;
+  let calls = 0;
+  const client = new LunaClient({
+    baseUrl: "http://example.test",
+    token: "tok",
+    async fetch(raw, init) {
+      calls++;
+      expect(new URL(raw).pathname).toBe(
+        `/sessions/${encodeURIComponent(file.sessionId)}/materials/${file.id}/content`,
+      );
+      expect(new Headers(init.headers).get("Authorization")).toBe("Bearer tok");
+      expect(init.redirect).toBe("error");
+      return new Response(Uint8Array.of(0, 255, 128), {
+        headers: { "Content-Length": "3", "Content-Type": "application/octet-stream" },
+      });
+    },
+  });
+  clients.push(client);
+  const blob = await client.materialImage(file);
+  expect(blob.type).toBe("image/png");
+  expect(new Uint8Array(await blob.arrayBuffer())).toEqual(Uint8Array.of(0, 255, 128));
+  await expect(client.materialImage({ ...file, mediaType: "image/svg+xml" })).rejects.toThrow(
+    ServerError,
+  );
+  await expect(client.materialImage({ ...file, status: "failed" })).rejects.toThrow(ServerError);
+  await expect(client.materialImage({ ...file, byteSize: 6 * 1024 * 1024 })).rejects.toThrow(
+    ServerError,
+  );
+  await expect(client.materialImage(file, AbortSignal.abort())).rejects.toThrow(ServerError);
+  expect(calls).toBe(1);
+  await expect(client.materialImage({ ...file, byteSize: 4 })).rejects.toThrow(
+    "unexpected image length",
+  );
+});

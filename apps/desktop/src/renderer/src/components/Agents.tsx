@@ -3,10 +3,15 @@ import type { AgentRun } from "@luna/protocol";
 import type { useAgentActivity } from "@luna/react";
 import { createContext, useContext, useEffect, useState } from "react";
 
-type Activity = ReturnType<typeof useAgentActivity>;
+import { Icon } from "./Icon.tsx";
+
+type Activity = ReturnType<typeof useAgentActivity> & {
+  openChat?: (run: AgentRun, source: HTMLButtonElement) => void;
+  selectedRun?: string | undefined;
+};
 export const Agents = createContext<Activity | null>(null);
 
-const labels = {
+export const agentStatus = {
   queued: "В очереди",
   running: "Работает",
   done: "Завершён",
@@ -25,25 +30,48 @@ export function AgentCard({ run, locked }: { run: AgentRun; locked: boolean }) {
   const stopping = activity?.stopping.has(run.id);
   return (
     <div className="agent" data-status={run.status}>
-      <div className="agent__title">
-        <strong>{run.name}</strong>
-        <span>{labels[run.status]}</span>
-      </div>
-      <div>
-        {run.dynamic ? "Разовая сборка" : "Сохранённый профиль"}
-        {run.background ? " · в фоне" : ""}
-      </div>
-      <div>
-        Шаги {run.steps} из {run.maxSteps}
-      </div>
+      <button
+        type="button"
+        className="agent__open"
+        aria-expanded={activity?.selectedRun === run.id}
+        aria-label={`Открыть чат агента ${run.name}`}
+        disabled={!activity?.openChat}
+        title="Открыть чат агента"
+        onClick={(e) => activity?.openChat?.(run, e.currentTarget)}
+      >
+        <span className="agent-symbol">
+          <Icon name="chat" size={17} />
+        </span>
+        <span className="agent__summary">
+          <span className="agent__title">
+            <strong>{run.name}</strong>
+            <span>{agentStatus[run.status]}</span>
+          </span>
+          <span>
+            {run.dynamic ? "Разовая сборка" : "Сохранённый профиль"}
+            {run.background ? " · в фоне" : ""}
+          </span>
+        </span>
+        <span className="agent__more">
+          <Icon name="back" size={14} />
+        </span>
+      </button>
       {live(run) && activity && (
         <button
           type="button"
+          className="agent__stop"
+          title="Остановить агента"
           disabled={locked || stopping}
           aria-label={`Остановить агента ${run.name}`}
           onClick={() => void activity.stop(run.id)}
         >
-          {stopping ? "Останавливаем…" : "Остановить"}
+          {stopping ? (
+            <>
+              <span className="agent__progress">Останавливаем…</span>…
+            </>
+          ) : (
+            <Icon name="stop" size={17} />
+          )}
         </button>
       )}
     </div>

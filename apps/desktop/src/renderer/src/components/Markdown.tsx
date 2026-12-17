@@ -2,7 +2,7 @@
 // Markdown ответа модели в React-элементы (markdown-to-jsx). Сырой HTML не разбирается и
 // выводится текстом; картинки не грузятся (окно в сеть не ходит) — вместо них ссылка;
 // ссылки открываются системным браузером через мост, окно никуда не переходит.
-import MarkdownToJsx, { type MarkdownToJSX } from "markdown-to-jsx/react";
+import MarkdownToJsx, { compiler, type MarkdownToJSX, RuleType } from "markdown-to-jsx/react";
 import {
   Fragment,
   type HTMLAttributes,
@@ -14,6 +14,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { DocumentMention, localDocument, type PreparedReply } from "./Documents.tsx";
 import { Icon } from "./Icon.tsx";
 
 /** Какие ссылки можно отдать системе: только веб и почта. */
@@ -113,22 +114,78 @@ export const Markdown = memo(function Markdown({
   streaming?: boolean;
   onLink: (url: string) => void;
 }): ReactNode {
-  const options = useMemo<MarkdownToJSX.Options>(
-    () => ({
-      disableParsingRawHTML: true,
-      wrapper: Fragment,
-      optimizeForStreaming: streaming,
-      overrides: {
-        a: { component: ExternalLink, props: { onLink } },
-        img: { component: ImageLink, props: { onLink } },
-        pre: { component: CodeBlock },
-      },
-    }),
-    [streaming, onLink],
-  );
+  const options = useMemo(() => markdownOptions(onLink, streaming), [streaming, onLink]);
   return (
     <div className="md">
       <MarkdownToJsx options={options}>{text}</MarkdownToJsx>
     </div>
   );
 });
+
+function markdownOptions(onLink: (url: string) => void, streaming: boolean): MarkdownToJSX.Options {
+  return {
+    disableParsingRawHTML: true,
+    wrapper: Fragment,
+    optimizeForStreaming: streaming,
+    overrides: {
+      a: { component: ExternalLink, props: { onLink } },
+      img: { component: ImageLink, props: { onLink } },
+      pre: { component: CodeBlock },
+    },
+  };
+}
+
+/** Только законченные ответы основного чата. Примеры в блоках кода не являются ссылками. */
+export function prepareReply(text: string, onLink: (url: string) => void): PreparedReply {
+  const paths: string[] = [];
+  const mention = (path: string, label: ReactNode) => {
+    const index = paths.push(path) - 1;
+    return (
+      <DocumentMention key={`doc-${index}`} path={path} index={index}>
+        {label}
+      </DocumentMention>
+    );
+  };
+  const body = compiler(text, {
+    ...markdownOptions(onLink, false),
+    renderRule(next, node, render, state) {
+      if (node.type === RuleType.link && node.target) {
+        const path = localDocument(node.target);
+        if (path) {
+          const child = node.children[0];
+          const label =
+            node.children.length === 1 && child?.type === RuleType.text
+              ? child.text
+              : render(node.children, state);
+          return mention(path, label);
+        }
+      }
+      // Markdown со свободными пробелами в пути парсер оставляет текстом.
+      if (node.type === RuleType.text && node.text.includes("](")) {
+        const parts: ReactNode[] = [];
+        let start = 0;
+        for (const match of node.text.matchAll(
+          /(?<!!)\[([^[\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g,
+        )) {
+          const path = localDocument(match[2] ?? "");
+          if (!path) continue;
+          parts.push(node.text.slice(start, match.index), mention(path, match[1]));
+          start = match.index + match[0].length;
+        }
+        if (start)
+          return (
+            <Fragment key={state.key}>
+              {parts}
+              {node.text.slice(start)}
+            </Fragment>
+          );
+      }
+      return next();
+    },
+  });
+  const lines = text.trim().split(/\n+/);
+  const onlyDocuments =
+    paths.length === lines.length &&
+    lines.every((line) => /^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[[^\]]*\]\([^\n]*\)\s*$/.test(line));
+  return { body, paths, onlyDocuments };
+}

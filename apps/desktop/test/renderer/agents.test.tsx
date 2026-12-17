@@ -4,6 +4,7 @@ import type { LunaClient } from "@luna/client";
 import type { AgentRun } from "@luna/protocol";
 import { type Item, SessionStore } from "@luna/react";
 import { fireEvent, render, within } from "@testing-library/react";
+import { AgentChatPanel } from "../../src/renderer/src/components/AgentChatPanel.tsx";
 import { Agents } from "../../src/renderer/src/components/Agents.tsx";
 import { Feed } from "../../src/renderer/src/components/Feed.tsx";
 import { InfoPanel } from "../../src/renderer/src/components/InfoPanel.tsx";
@@ -111,6 +112,7 @@ test("узкая панель: клавиатура, дерево независ
   expect(panel.getByText("Аналитик").closest("li")?.querySelector("ul")?.textContent).toContain(
     "Поиск",
   );
+  expect(panel.queryByText(/Шаги \d+ из \d+/)).toBeNull();
   expect(panel.getByText("Ошибка")).toBeTruthy();
   expect(panel.getByText("Разовая сборка")).toBeTruthy();
   expect(panel.getByText(/· 1 с$/)).toBeTruthy();
@@ -146,7 +148,9 @@ test("task из истории связан по runId, состояние ос�
   const chat = within(view.getByRole("log"));
   expect(chat.queryByText("Аналитик")).toBeNull();
   view.rerender(ui([child, parent]));
-  expect(chat.getByText("Шаги 3 из 12")).toBeTruthy();
+  expect(chat.getByText("Аналитик")).toBeTruthy();
+  expect(chat.getByText("Работает")).toBeTruthy();
+  expect(chat.queryByText(/Шаги \d+ из \d+/)).toBeNull();
   expect(chat.queryByText("Поиск")).toBeNull();
   fireEvent.click(chat.getByRole("button", { name: /Остановить/ }));
   expect(stops).toEqual(["p"]);
@@ -206,4 +210,56 @@ test("ошибка до запуска и неизвестный runId не да
   expect(chat.queryByText("Аналитик")).toBeNull();
   expect(chat.queryByRole("button", { name: /Остановить/ })).toBeNull();
   expect(chat.getByText("показать шаги")).toBeTruthy();
+});
+
+test("уточнения разделены по запускам, ошибка не стирает текст, завершение переводит чат в чтение", async () => {
+  const drafts = new Map<string, string>();
+  const calls: string[][] = [];
+  const client = {
+    agentChat: async (_: string, id: string) => ({
+      messages: [{ role: "task", text: `Задание ${id}` }],
+      canSend: true,
+    }),
+    sendAgentMessage: async (...args: string[]) => {
+      calls.push(args);
+      throw new Error("lost response");
+    },
+  } as unknown as LunaClient;
+  function chat(run: AgentRun) {
+    return (
+      <AgentChatPanel
+        key={run.id}
+        id="panel"
+        sessionId="s"
+        client={client}
+        run={run}
+        readOnly={false}
+        drawer={false}
+        onClose={() => {}}
+        openExternal={async () => "opened"}
+        drafts={drafts}
+      />
+    );
+  }
+  const view = render(chat(parent));
+  const field = async () => (await view.findByRole("textbox")) as HTMLTextAreaElement;
+  const first = await field();
+  first.focus();
+  fireEvent.change(first, { target: { value: "Только аналитику" } });
+  fireEvent.keyDown(first, { key: "Enter", shiftKey: true });
+  expect(calls).toHaveLength(0);
+  fireEvent.keyDown(first, { key: "Enter" });
+  await view.findByRole("alert");
+  expect(first.value).toBe("Только аналитику");
+  expect(calls).toEqual([["s", "p", "Только аналитику"]]);
+  view.rerender(chat({ ...parent, id: "other" }));
+  expect((await field()).value).toBe("");
+  await view.findByText("Задание other");
+  view.rerender(chat(parent));
+  expect((await field()).value).toBe("Только аналитику");
+  view.rerender(chat({ ...parent, status: "done" }));
+  const finished = await field();
+  expect(finished.readOnly).toBe(true);
+  fireEvent.keyDown(finished, { key: "Enter" });
+  expect(calls).toHaveLength(1);
 });

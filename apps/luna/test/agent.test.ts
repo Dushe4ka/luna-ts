@@ -17,9 +17,12 @@ import {
   approveAll,
   DockerSandbox,
   EventLog,
+  estimateTokens,
   FakeProvider,
   GatedProvider,
   LocalSandbox,
+  type ModelRequest,
+  ProviderError,
   RateGate,
   Session,
   toAbsPath,
@@ -244,6 +247,47 @@ describe("buildAgent", () => {
     const last = log.records(id).findLast((r) => r.type === "assistant");
     expect(JSON.stringify(last?.payload.message)).toContain("hello luna");
     expect(bundle.agent.model).toBe("fake-model");
+  });
+
+  test("offline context recovery uses the configured summary role and the original main model", async () => {
+    const fake = new FakeProvider([
+      FakeProvider.text("first"),
+      [
+        new ProviderError(
+          "request (102010 tokens) exceeds the available context size (88832 tokens)",
+          "context_length",
+        ),
+      ],
+      FakeProvider.text("short history"),
+      FakeProvider.text("done"),
+    ]);
+    const bundle = await build(
+      {
+        model: "custom-model",
+        roles: { summarize: "small" },
+        pricing: { small: { window: 8192 } },
+        maxTokens: 4000,
+      },
+      fake,
+    );
+    const id = session();
+    await turn(bundle, id, "x".repeat(250_000));
+    const events = await turn(bundle, id, "next");
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(fake.requests.map((r) => r.model)).toEqual([
+      "custom-model",
+      "custom-model",
+      "small",
+      "custom-model",
+    ]);
+    const rejected = fake.requests[1] as ModelRequest;
+    const summary = fake.requests[2] as ModelRequest;
+    expect(estimateTokens(summary) + (summary.maxTokens ?? 0)).toBeLessThan(8192);
+    expect(summary.tools).toEqual([]);
+    const retry = fake.requests[3] as ModelRequest;
+    expect(retry.tools).toEqual(rejected.tools);
+    expect(retry.maxTokens).toBe(4000);
+    expect(estimateTokens(retry)).toBeLessThan(estimateTokens(rejected) / 2);
   });
 
   test("yolo disables approvals for every mutating tool", async () => {

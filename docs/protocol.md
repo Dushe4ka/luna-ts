@@ -329,7 +329,10 @@ The rendered transcript, oldest first — not the raw event log. A `"tool"`
 entry summarises one finished tool call (`args_preview` is the same
 truncated, human-readable string a `tool_started` event carries — for a call
 approved with edited arguments, the edited ones; `detail` is the first line
-of the result). A `"notice"` entry is either `"прервано"` (level `dim`, where
+of the result). Successful `write_file` and `publish_file` entries can include
+`document_path`, the exact path argument after approval edits. Clients must
+validate it against the task folder before opening the file.
+A `"notice"` entry is either `"прервано"` (level `dim`, where
 a turn ended with `cancelled`) or a run's completion notice, logged when the
 run finished with no client attached (a background run, or a turn whose client
 disconnected), so a client reopening the session sees it after the finished
@@ -402,6 +405,42 @@ Missing start or end times are null. Status is one of `queued`, `running`,
 `POST /sessions/:id/agents/:runId/stop` requests cancellation and returns a
 snapshot. Cancellation is asynchronous. A repeated request for a known run
 is safe. Unknown runs and runs belonging to another session return 404.
+
+### Subagent chat
+
+`GET /sessions/:id/agents/:runId/chat` returns an `AgentChat` snapshot for
+one run in the trusted parent session. Poll while the run is queued or running
+and fetch once more on completion. Replace the previous snapshot on each poll
+because an assistant reply may still be streaming.
+
+```json
+{
+  "messages": [
+    { "role": "task", "text": "Inspect the tests" },
+    { "role": "assistant", "text": "Checking the fixtures." },
+    { "role": "activity", "text": "read_file" },
+    { "role": "user", "text": "Include the client tests" }
+  ],
+  "canSend": true
+}
+```
+
+Only the task, public assistant text, tool names and user guidance are included.
+Thinking, system or hook context, tool arguments and results are excluded.
+Resuming a child creates a separate chat. Runs recorded before chat support
+have an empty, read-only transcript.
+
+`POST /sessions/:id/agents/:runId/chat` accepts a JSON body such as
+`{"text":"Include the client tests"}` and returns the updated snapshot.
+Success means the message was queued for this child. Messages are delivered
+in order at the next step, after any outstanding tools finish. Guidance during
+a text-only reply can trigger another step within the existing limits.
+Cancellation or failure can interrupt delivery.
+
+Both endpoints return 404 for unknown or foreign runs and 403 for untrusted
+projects. POST returns 400 for missing, non-string or blank text and 409
+(`agent_read_only`) when the child cannot take another step, including queued,
+stopping and finished runs. Reading never starts or resumes an agent.
 
 ### Session extensions (Desktop D3.1)
 

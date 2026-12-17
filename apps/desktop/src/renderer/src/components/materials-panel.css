@@ -1,0 +1,189 @@
+.materials .materials__body {
+  gap: var(--space-5);
+  padding-top: var(--space-3);
+}
+
+.materials .materials__group {
+  gap: var(--space-1);
+}
+
+.materials .materials__group > h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font-weight: 580;
+}
+
+.materials__group > h3 span {
+  font-weight: 460;
+}
+
+.materials__group > h3::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  margin-inline-start: var(--space-1);
+  background: var(--border);
+}
+
+.materials .material-list {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.materials .materials__copies {
+  padding-inline-start: var(--space-3);
+}
+
+.materials .material-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-2);
+  border: 0;
+  padding: 0;
+}
+
+.materials .material-row > span {
+  flex-basis: 100%;
+  padding-bottom: var(--space-1);
+}
+
+.materials
+  :is(.materials__toggle, .materials__stack, .materials__file, .materials__save, .materials__more) {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+
+.materials button:not(:where(.file-viewer *)):disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.materials button:not(:where(.file-viewer *)):enabled:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.materials button:not(:where(.file-viewer *)):enabled:active {
+  background: var(--border);
+}
+
+.materials .materials__toggle {
+  width: 100%;
+  min-height: 56px;
+  padding-top: var(--space-3);
+  font-size: 18px;
+  font-weight: 630;
+  letter-spacing: -0.025em;
+}
+
+.materials__toggle > svg:last-child {
+  margin-inline-start: auto;
+}
+
+.materials .materials__stack {
+  width: 100%;
+  min-height: 48px;
+  padding-inline: 1px var(--space-2);
+}
+
+.materials__stack strong {
+  margin-inline-start: auto;
+  color: var(--accent);
+  font-size: var(--fs-12);
+}
+
+.materials :is(.materials__stack, .materials__more) > svg:last-child {
+  flex: none;
+  color: var(--text-2);
+}
+
+.materials :is(.materials__toggle, .materials__stack)[aria-expanded="false"] > svg:last-child {
+  transform: rotate(180deg);
+}
+
+.materials :is(.materials__toggle, .materials__stack)[aria-expanded="true"] > svg:last-child,
+.materials .materials__more[aria-expanded="false"] > svg:last-child {
+  transform: rotate(-90deg);
+}
+
+.materials .materials__more[aria-expanded="true"] > svg:last-child {
+  transform: rotate(90deg);
+}
+
+.materials .materials__more {
+  justify-self: start;
+  padding-inline: var(--space-1);
+  color: var(--accent);
+  font-size: var(--fs-13);
+  font-weight: 530;
+}
+
+.materials .materials__file {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 54px;
+  gap: var(--space-3);
+  padding: var(--space-1) 2px;
+}
+
+.materials .materials__file .material__preview {
+  width: 42px;
+}
+
+.materials .materials__file .material__preview img {
+  width: 42px;
+  height: 38px;
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+.materials .materials__file .material__file-icon {
+  width: 30px;
+  height: 36px;
+}
+
+.materials .material__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+  line-height: 1.4;
+}
+
+.materials .materials__save {
+  flex: 0 0 44px;
+  justify-content: center;
+  color: var(--text-2);
+}
+
+.materials .materials__save:enabled:hover {
+  color: var(--accent);
+}
+
+.materials .material-row[draggable="true"] .materials__file {
+  cursor: inherit;
+}
+
+@media (max-height: 790px) {
+  .materials .materials__toggle {
+    min-height: 44px;
+  }
+
+  .materials .materials__body {
+    gap: var(--space-3);
+  }
+
+  .materials .materials__file {
+    min-height: 49px;
+  }
+}

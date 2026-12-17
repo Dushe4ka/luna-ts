@@ -14,9 +14,10 @@ import type { Hooks } from "./hooks.ts";
 import { type CatalogEntries, lookup } from "./models/catalog.ts";
 import { pyJsonDumps, pyJsonDumpsAscii, pyLen, pySlice, strip } from "./policy/pystr.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
+import { contextSizes } from "./providers/retry.ts";
 import type { ModelRequest, Provider } from "./providers/types.ts";
 import type { Session } from "./session.ts";
-import type { ContextEntry } from "./store/context.ts";
+import { type ContextEntry, patchDangling, summaryMessage } from "./store/context.ts";
 
 export const SUMMARY_PROMPT = `You compress a coding session so the work can continue without the full transcript.
 Write a dense summary in the language of the conversation with these sections:
@@ -31,7 +32,7 @@ const BACKOFF_ENTRIES = 4;
 const BLOCKED_BACKOFF_ENTRIES = 30;
 /** Близко к окну backoff блокировки игнорируется: переполнение хуже уведомления. */
 const FORCE_RATIO = 0.95;
-/** Вход суммаризатора обрезается до этой доли окна модели сводки. */
+/** Доля окна для входа суммаризатора и уменьшенного повторного запроса. */
 const TRIM_RATIO = 0.7;
 const OMITTED_MARKER = "[earlier part omitted]\n\n";
 
@@ -92,8 +93,53 @@ function trimTranscript(transcript: string, maxTokens: number): string {
   const limitChars = maxTokens * 4;
   if (pyLen(transcript) <= limitChars) return transcript;
   const budget = Math.max(limitChars - pyLen(OMITTED_MARKER), 0);
-  // Python `transcript[-0:]` — вся строка; `pySlice(s, -0)` ведёт себя так же
+  if (budget === 0) return pySlice(OMITTED_MARKER, 0, limitChars);
   return OMITTED_MARKER + pySlice(transcript, -budget);
+}
+
+const windowKey = (provider: Provider, model: string) =>
+  `context_window:${JSON.stringify([provider.name, model])}`;
+
+function knownWindow(session: Session, provider: Provider, model: string, catalog: number): number {
+  const reported = session.state.get(windowKey(provider, model));
+  return typeof reported === "number" ? Math.min(catalog, reported) : catalog;
+}
+
+/** Сокращаем только текст результатов в копии запроса. Пары вызов–результат остаются целыми. */
+export function fitToolResults(request: ModelRequest, budget: number): ModelRequest {
+  const excess = estimateTokens(request) - budget;
+  if (excess <= 0) return request;
+  const marker = "\n[… tool output shortened for context …]\n";
+  // Не заменяем короткие ответы маркерами, оставляем начало и конец каждого результата.
+  const edge = 64;
+  const minimum = marker.length + 2 * edge;
+  let removable = 0;
+  for (const message of request.messages) {
+    for (const block of message.content) {
+      if (block.type !== "tool_result") continue;
+      for (const part of block.content) {
+        if (part.type === "text") removable += Math.max(0, pyLen(part.text) - minimum);
+      }
+    }
+  }
+  if (!removable) return request;
+  const fraction = Math.min(1, (excess * 4) / removable);
+  const messages = request.messages.map((message) => ({
+    ...message,
+    content: message.content.map((block) => {
+      if (block.type !== "tool_result") return block;
+      const content = block.content.map((part) => {
+        if (part.type !== "text") return part;
+        const available = pyLen(part.text) - minimum;
+        if (available <= 0) return part;
+        const half = edge + Math.floor((available * (1 - fraction)) / 2);
+        const text = pySlice(part.text, 0, half) + marker + pySlice(part.text, -half);
+        return { ...part, text };
+      });
+      return { ...block, content };
+    }),
+  }));
+  return { ...request, messages };
 }
 
 /**
@@ -154,10 +200,21 @@ export class Compactor {
   async *maybeCompact(
     agent: CompactionHost,
     session: Session,
-    opts: { window?: number; signal?: AbortSignal; request?: ModelRequest } = {},
+    opts: {
+      window?: number;
+      provider?: Provider;
+      signal?: AbortSignal;
+      request?: ModelRequest;
+    } = {},
   ): AsyncGenerator<TurnEvent> {
-    const window = opts.window ?? lookup(agent.model, agent.modelOverrides).contextWindow;
-    const estimated = estimateTokens(opts.request ?? agent.request(session));
+    const request = opts.request ?? agent.request(session);
+    const window = knownWindow(
+      session,
+      opts.provider ?? agent.provider,
+      request.model,
+      opts.window ?? lookup(request.model, agent.modelOverrides).contextWindow,
+    );
+    const estimated = estimateTokens(request);
     if (estimated < this.threshold * window) return;
     const { state } = session;
     const size = session.entries().length;
@@ -188,22 +245,55 @@ export class Compactor {
     yield* this.run(agent, session, opts.instructions ?? "", false, opts.signal);
   }
 
+  /** Одна попытка после отказа до начала ответа. Оценку калибруем по отклонённому запросу. */
+  async *recover(
+    agent: CompactionHost,
+    session: Session,
+    provider: Provider,
+    request: ModelRequest,
+    error: string,
+  ): AsyncGenerator<TurnEvent, { request: ModelRequest; budget: number } | undefined> {
+    const sizes = contextSizes(error);
+    if (sizes) session.state.set(windowKey(provider, request.model), sizes.window);
+    const window = knownWindow(
+      session,
+      provider,
+      request.model,
+      lookup(request.model, agent.modelOverrides).contextWindow,
+    );
+    const estimated = estimateTokens(request);
+    const available = window - Math.max(0, request.maxTokens ?? 0);
+    const scale = sizes ? Math.min(1, estimated / sizes.requested) : 1;
+    const budget = Math.floor(TRIM_RATIO * Math.min(estimated, available * scale));
+    if (budget <= 0) return;
+    const retry = yield* this.run(agent, session, "", true, request.signal, { request, budget });
+    if (!retry || request.signal.aborted) return;
+    yield notice("info", "context window exceeded; retrying with a shorter request");
+    return { request: retry, budget };
+  }
+
   private async *run(
     agent: CompactionHost,
     session: Session,
     instructions: string,
     automatic: boolean,
     signal: AbortSignal | undefined,
-  ): AsyncGenerator<TurnEvent> {
+    recovery?: { request: ModelRequest; budget: number },
+  ): AsyncGenerator<TurnEvent, ModelRequest | undefined> {
     const { state } = session;
     const entryCount = () => session.entries().length;
     const entries = session.entries();
     const { keys, order } = distinctTurnKeys(entries);
     let old: ContextEntry[] = [];
-    if (order.length > this.keepTurns) {
+    const keepTurns = recovery ? 1 : this.keepTurns;
+    if (order.length > keepTurns) {
       const firstKept =
-        this.keepTurns > 0 ? keys.indexOf(order[order.length - this.keepTurns]) : entries.length;
+        keepTurns > 0 ? keys.indexOf(order[order.length - keepTurns]) : entries.length;
       old = entries.slice(0, firstKept);
+    }
+    if (recovery && old.length === 0) {
+      const retry = fitToolResults(recovery.request, recovery.budget);
+      return estimateTokens(retry) <= recovery.budget ? retry : undefined;
     }
     if (old.length === 0) {
       if (automatic) state.set("compaction_backoff", entries.length);
@@ -227,22 +317,34 @@ export class Compactor {
       if (r.type === "compacted") previous = r.payload.summary as string;
     }
     const summarizeModel = this.model || agent.model;
-    const window = lookup(summarizeModel, agent.modelOverrides).contextWindow;
-    let transcript = trimTranscript(
+    const provider = this.provider ?? agent.provider;
+    const window = knownWindow(
+      session,
+      provider,
+      summarizeModel,
+      lookup(summarizeModel, agent.modelOverrides).contextWindow,
+    );
+    const focus = instructions ? `\n\nFocus of the summary: ${instructions}` : "";
+    const inputBudget = Math.min(Math.trunc(window * TRIM_RATIO), recovery?.budget ?? window);
+    const limit = inputBudget - Math.ceil((pyLen(SUMMARY_PROMPT) + pyLen(focus)) / 4);
+    if (limit <= 0) {
+      if (automatic) state.set("compaction_backoff", entryCount());
+      yield notice("warn", "compaction failed: no room for the transcript");
+      return;
+    }
+    const transcript = trimTranscript(
       render(
         old.map((e) => e.message),
         previous,
       ),
-      Math.trunc(window * TRIM_RATIO),
+      limit,
     );
-    if (instructions) transcript += `\n\nFocus of the summary: ${instructions}`;
-    const provider = this.provider ?? agent.provider;
     const request: ModelRequest = {
       model: summarizeModel,
       system: SUMMARY_PROMPT,
-      messages: [userMessage(transcript)],
+      messages: [userMessage(transcript + focus)],
       tools: [],
-      maxTokens: this.maxSummaryTokens,
+      maxTokens: Math.min(this.maxSummaryTokens, Math.floor(window / 4)),
       cache: true,
       signal: signal ?? new AbortController().signal,
     };
@@ -264,6 +366,16 @@ export class Compactor {
       yield notice("warn", "compaction failed: the model returned an empty summary");
       return;
     }
+    let retry: ModelRequest | undefined;
+    if (recovery) {
+      // Проверяем именно будущий контекст до записи отсечки в журнал.
+      const messages = patchDangling([
+        summaryMessage(summary),
+        ...entries.slice(old.length).map((e) => e.message),
+      ]);
+      retry = fitToolResults({ ...recovery.request, messages }, recovery.budget);
+      if (estimateTokens(retry) > recovery.budget) return;
+    }
     state.delete("compaction_backoff");
     state.delete("compaction_blocked");
     const removed = old.length;
@@ -273,5 +385,6 @@ export class Compactor {
       removed,
     });
     yield { event: "compacted", summary, removed };
+    return retry;
   }
 }

@@ -14,7 +14,13 @@
  */
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
-import { type AgentRun, assertNever, messageText, type TurnEvent } from "@luna/protocol";
+import {
+  type AgentChat,
+  type AgentRun,
+  assertNever,
+  messageText,
+  type TurnEvent,
+} from "@luna/protocol";
 import { buildSystemPrompt } from "../context.ts";
 import { Agent } from "../loop.ts";
 import { LSP_TOOL_NAMES } from "../lsp/tools.ts";
@@ -47,6 +53,13 @@ import { SubagentRepo, type Worktree, WorktreeCommitError } from "./worktree.ts"
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const WORKTREE_DIR = [".luna", "worktrees"] as const;
 
+/** Доступ только к публичной ленте и очереди конкретного запуска. */
+export interface RunChat {
+  readonly messages: AgentChat["messages"];
+  readonly canSend: boolean;
+  send(text: string): boolean;
+}
+
 export interface SubagentRunnerOptions {
   /** Текущие профили; вызывается на каждый запуск (правка `subagents.toml` видна сразу). */
   specs: () => Readonly<Record<string, SubagentSpec>>;
@@ -62,7 +75,7 @@ export interface SubagentRunnerOptions {
    * открывается, пока субагенты не запускались).
    */
   journal?: AssemblyLog | (() => AssemblyLog | null) | null;
-  onActivity?: (run: AgentRun, stop: () => void) => void;
+  onActivity?: (run: AgentRun, stop: () => void, chat: RunChat) => void;
   onRecorded?: (record: RunRecord, session: Session) => void;
   /** Каталог состояния для `SubagentRepo` (тесты). */
   stateDir?: string;
@@ -92,11 +105,30 @@ class RunState {
   reserved: string | null = null;
   acquired = false;
   private run?: AgentRun;
+  private child?: Session;
+  readonly steering = { canSend: false, pending: false };
+  private readonly chat: RunChat;
+  private reply?: AgentChat["messages"][number];
 
   constructor(
     private readonly observe: SubagentRunnerOptions["onActivity"],
     private readonly options: SubagentRunOptions,
+    task: string,
   ) {
+    const state = this;
+    this.chat = {
+      messages: [{ role: "task", text: task }],
+      get canSend() {
+        return state.steering.canSend && !!state.child?.busy && !state.signal.aborted;
+      },
+      send(text) {
+        if (!this.canSend || !state.child) return false;
+        state.child.queue(text);
+        state.steering.pending = true;
+        this.messages.push({ role: "user", text });
+        return true;
+      },
+    };
     const { signal } = this.controller;
     this.signal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
   }
@@ -130,13 +162,31 @@ class RunState {
     if (!this.run) return;
     Object.assign(this.run, change);
     try {
-      this.observe?.({ ...this.run }, this.stop);
+      this.observe?.({ ...this.run }, this.stop, this.chat);
     } catch (err) {
       console.warn(`luna: onActivity failed: ${errorText(err)}`);
     }
   }
 
+  attach(child: Session): void {
+    this.child = child;
+  }
+
+  text(delta: string): void {
+    if (!this.run || !delta) return;
+    if (!this.reply) {
+      this.reply = { role: "assistant", text: "" };
+      this.chat.messages.push(this.reply);
+    }
+    this.reply.text += delta;
+  }
+
+  action(name: string): void {
+    if (this.run) this.chat.messages.push({ role: "activity", text: name });
+  }
+
   step(): void {
+    delete this.reply;
     if (this.run) this.publish({ steps: this.run.steps + 1 });
   }
 
@@ -359,7 +409,7 @@ export class SubagentRunner {
     task: string,
     opts: SubagentRunOptions,
   ) {
-    const state = new RunState(this.opts.onActivity, opts);
+    const state = new RunState(this.opts.onActivity, opts, task);
     return {
       signal: state.signal,
       running: this.execute(parent, session, spec, task, opts, state),
@@ -375,7 +425,7 @@ export class SubagentRunner {
     opts: SubagentRunOptions,
     cancel: () => void,
   ) {
-    const state = new RunState(this.opts.onActivity, opts);
+    const state = new RunState(this.opts.onActivity, opts, task);
     let pending = true;
     state.signal.addEventListener("abort", cancel, { once: true });
     // Пока нет слота, только читаем профиль. Право на resume проверяем заново в runInner.
@@ -793,8 +843,10 @@ export class SubagentRunner {
       before = childSession.messages().length;
       costBefore = childSession.cost();
       session.adopt(childSession);
+      state.attach(childSession);
       if (!resume) state.publish({ childId });
-      for await (const event of child.run(childSession, { text: task }, signal)) {
+      const input = { text: task, steering: state.steering };
+      for await (const event of child.run(childSession, input, signal)) {
         switch (event.event) {
           case "approval_needed":
             for (const request of event.value.action_requests)
@@ -816,6 +868,7 @@ export class SubagentRunner {
             approvals.delete(event.call_id);
             break;
           case "tool_started":
+            state.action(event.name);
             approvals.delete(event.call_id);
             emit(notice("dim", `${name} › ${event.name} ${event.args_preview}`.trimEnd()));
             break;
@@ -834,8 +887,10 @@ export class SubagentRunner {
           case "usage_delta":
             state.step();
             break;
-          case "turn_started":
           case "text_delta":
+            state.text(event.text);
+            break;
+          case "turn_started":
           case "thinking_delta":
           case "todos":
           case "notice":

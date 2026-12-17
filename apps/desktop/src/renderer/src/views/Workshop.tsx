@@ -1,11 +1,14 @@
 /** @jsxImportSource react */
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
 import type { LunaClient } from "@luna/client";
+import type { AgentRun } from "@luna/protocol";
 import { type Scheduler, useAgentActivity } from "@luna/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { AgentChatPanel } from "../components/AgentChatPanel.tsx";
 import { Agents } from "../components/Agents.tsx";
 import { CommandPalette } from "../components/CommandPalette.tsx";
+import { CreatingComposer } from "../components/Composer.tsx";
 import { ConfirmDialog } from "../components/ConfirmDialog.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { InfoPanel, type InfoTab } from "../components/InfoPanel.tsx";
@@ -20,6 +23,7 @@ import {
   PERSONAL_KEY,
   type TaskFilter,
   type TaskStatus,
+  type TextDraft,
   useProjects,
 } from "../state/projects.ts";
 import { useSidebars } from "../state/sidebars.ts";
@@ -34,6 +38,8 @@ export interface TaskSlot {
   readOnly: boolean;
   /** Статус задачи из списка; `null` — строки ещё нет. */
   status: TaskStatus | null;
+  creating?: boolean;
+  textDraft?: TextDraft | undefined;
 }
 
 import { useOrbPrefs } from "../orb/preferences.ts";
@@ -78,6 +84,19 @@ export function Workshop({
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
   const activity = useAgentActivity(client, openedId);
+  const drafts = useRef(new Map<string, string>());
+  const [conversation, setConversation] = useState<{
+    sessionId: string;
+    run: AgentRun;
+    source: HTMLButtonElement;
+    restorePanel: boolean;
+  } | null>(null);
+  const current = conversation?.sessionId === openedId ? conversation : null;
+  const activeRun =
+    current && (activity.data?.runs.find((r) => r.id === current.run.id) ?? current.run);
+  useEffect(() => {
+    if (conversation && conversation.sessionId !== openedId) setConversation(null);
+  }, [openedId, conversation]);
   // фильтр — свой у выбранного проекта: при переключении снова «Все»
   const [filterOf, setFilterOf] = useState<{ key: string | null; value: TaskFilter }>({
     key: null,
@@ -120,7 +139,10 @@ export function Workshop({
   }, [preview, setPreview]);
   const [section, setSection] = useState<{ id: string | null; tab: InfoTab } | null>(null);
   const tab = section?.id === openedId ? section.tab : "О задаче";
-  const chooseTab = (tab: InfoTab) => setSection({ id: openedId, tab });
+  const chooseTab = (tab: InfoTab) => {
+    setConversation(null);
+    setSection({ id: openedId, tab });
+  };
   const showTab = (tab: InfoTab) => {
     chooseTab(tab);
     setPreview(null);
@@ -135,6 +157,7 @@ export function Workshop({
     if (!compact) setInfoOpen(false);
   }, [compact]);
   const closeInfo = () => {
+    setConversation(null);
     setPreview(null);
     restoreInfoFocus.current = true;
     if (compact) setInfoOpen(false);
@@ -145,18 +168,45 @@ export function Workshop({
     infoToggle.current?.focus();
     restoreInfoFocus.current = false;
   }, [showInfo]);
+  const openChat = (run: AgentRun, source: HTMLButtonElement) => {
+    if (!openedId) return;
+    if (current?.run.id === run.id) {
+      closeChat();
+      return;
+    }
+    setConversation({
+      sessionId: openedId,
+      run,
+      source,
+      restorePanel: current?.restorePanel ?? (showInfo && !previewRight),
+    });
+    setPreview(null);
+    if (compact) setInfoOpen(true);
+    else right.open();
+  };
+  function closeChat() {
+    if (!current) return;
+    if (current.restorePanel) setConversation(null);
+    else closeInfo();
+    requestAnimationFrame(() => current.source.focus({ preventScroll: true }));
+  }
   // Esc закрывает выехавшую панель (диалоги и настройки ловят свой Esc раньше)
   useEffect(() => {
-    if (!infoOpen) return;
+    if (!infoOpen && !(current && showInfo)) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
+      if (current) {
+        event.preventDefault();
+        closeChat();
+        return;
+      }
       restoreInfoFocus.current = true;
       setInfoOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [infoOpen]);
+  });
   const { addProject, addProjects, newTask, select, openPersonal } = projects;
   // стартовая цель применяется при появлении: выбор проекта или готовая задача «Личного»
   useEffect(() => {
@@ -274,6 +324,17 @@ export function Workshop({
         </div>
       </div>
     );
+  } else if (opened === null && projects.creating && projects.textDraft) {
+    center = (
+      <section className="chat" aria-label="Новая задача">
+        <div className="empty" role="status">
+          Создаём задачу…
+        </div>
+        <div className="chat__bottom">
+          <CreatingComposer draft={projects.textDraft} />
+        </div>
+      </section>
+    );
   } else if (opened === null) {
     center = (
       <div className="empty">
@@ -292,6 +353,8 @@ export function Workshop({
       workdir: opened.workdir,
       readOnly,
       status: openedRow?.status ?? null,
+      creating: projects.creating,
+      textDraft: projects.textDraft,
     }) ?? (
       <div className="empty">
         <p className="empty__title">
@@ -328,7 +391,9 @@ export function Workshop({
     });
 
   return (
-    <Agents.Provider value={activity}>
+    <Agents.Provider
+      value={{ ...activity, openChat, selectedRun: showInfo ? activeRun?.id : undefined }}
+    >
       <CommandPalette
         commands={commands}
         disabled={settingsOpen || confirming || isolationRoot !== null}
@@ -344,7 +409,7 @@ export function Workshop({
           } as React.CSSProperties
         }
         data-dragging={dragging}
-        data-review={showInfo && tab === "Изменения"}
+        data-review={showInfo && !current && tab === "Изменения"}
         data-info={right.width ? "open" : "closed"}
         data-platform={bridge.platform}
         inert={settingsOpen}
@@ -493,16 +558,30 @@ export function Workshop({
               tab={tab}
               onTab={chooseTab}
               personal={item?.kind === "personal"}
-              id={infoId}
+              id={current ? `${infoId}-under` : infoId}
               bridge={bridge}
               client={client}
               task={opened}
               status={openedRow?.status ?? null}
               readOnly={readOnly}
-              drawer={compact && infoOpen}
+              drawer={compact && infoOpen && !current}
               onPin={previewRight && !compact ? right.open : undefined}
               onClose={closeInfo}
               onReveal={(path) => void bridge.openPath(path)}
+            />
+          )}
+          {showInfo && current && activeRun && (
+            <AgentChatPanel
+              key={JSON.stringify([current.sessionId, activeRun.id])}
+              id={infoId}
+              sessionId={current.sessionId}
+              client={client}
+              run={activeRun}
+              readOnly={readOnly}
+              drawer={compact && infoOpen}
+              onClose={closeChat}
+              openExternal={bridge.openExternal}
+              drafts={drafts.current}
             />
           )}
         </Sidebar>

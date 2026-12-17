@@ -59,8 +59,8 @@ export const Bubble = memo(function Bubble({
     case "user":
       return (
         <div className="msg msg--user">
-          {item.text !== "" && <p className="msg__text">{item.text}</p>}
           <AttachedMaterials materials={item.materials ?? []} />
+          {item.text !== "" && <p className="msg__text">{item.text}</p>}
         </div>
       );
     case "assistant":

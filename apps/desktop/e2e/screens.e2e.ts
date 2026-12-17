@@ -206,6 +206,9 @@ for (const { id: theme, label } of THEMES) {
           new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }),
         );
       })()`);
+      await page()
+        .getByRole("button", { name: /^Вложения черновика/ })
+        .click();
       const draft = page().getByRole("list", { name: "Вложения черновика" });
       await expect(draft.getByText("Готово", { exact: false })).toHaveCount(2);
       const preview = draft.locator('img[alt="Предпросмотр Снимок.png"]');
@@ -214,15 +217,44 @@ for (const { id: theme, label } of THEMES) {
       await composer().fill("Посмотри квартальный отчёт");
       await shoot(run, "d2-attachments", theme);
       await send("Посмотри квартальный отчёт");
+      await feed()
+        .getByRole("button", { name: /^Вложения сообщения/ })
+        .click();
       await expect(feed().getByRole("list", { name: "Вложения сообщения" })).toBeVisible();
 
       await resize(run, NARROW);
+      await shoot(run, "d2-attachments-narrow", theme);
       await page().getByRole("button", { name: "О задаче" }).click();
       await page().getByText("Материалы", { exact: true }).click();
-      await expect(page().getByRole("heading", { name: "От вас" })).toBeVisible();
+      await expect(page().getByRole("heading", { name: /^От вас/ })).toBeVisible();
+      await expect(page().locator(".materials img")).toHaveJSProperty("naturalWidth", 1);
       await shoot(run, "d2-materials-narrow", theme);
       await page().keyboard.press("Escape");
       await resize(run, WIDE);
+
+      // Повторяющиеся имена не должны приводить к потере отдельных вложений.
+      const image = readFileSync(new URL("../build/icon.png", import.meta.url));
+      await page()
+        .locator('input[type="file"]')
+        .setInputFiles(
+          Array.from({ length: 4 }, () => ({
+            name: "image.png",
+            mimeType: "image/png",
+            buffer: image,
+          })),
+        );
+      await expect(page().getByRole("button", { name: "Отправить", exact: true })).toBeEnabled();
+      await send("Проверь четыре снимка");
+      const materials = page().locator(".materials");
+      const toggle = materials.getByRole("button", { name: "Материалы", exact: true });
+      if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+      const group = materials.getByRole("button", { name: /image.png.*×4/ });
+      await expect(group).toBeVisible();
+      await group.click();
+      const copies = materials.getByRole("list", { name: "image.png" });
+      await expect(copies.getByRole("listitem")).toHaveCount(4);
+      await expect(copies.locator("img")).toHaveCount(4);
+      await shoot(run, "d2-stack-copies", theme);
     });
 
     test("2–4. задачи во всех статусах, лента, полный доступ", async () => {

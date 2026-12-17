@@ -15,6 +15,7 @@ import {
   makeSpec,
   newToolState,
   type Provider,
+  type RunChat,
   Session,
   SubagentRunner,
   type SubagentSpec,
@@ -706,6 +707,60 @@ describe("subagent activity", () => {
       "one",
       "four",
     ]);
+  });
+
+  test("background chat accepts steering only while its own child is running", async () => {
+    const background = new BackgroundTasks(1);
+    const chats = new Map<string, RunChat>();
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fake = new FakeProvider([
+      FakeProvider.text("first"),
+      FakeProvider.text("second"),
+      FakeProvider.text("other"),
+    ]);
+    const child: Provider = {
+      name: "fake",
+      async *stream(request) {
+        ready.resolve();
+        await release.promise;
+        yield* fake.stream(request);
+      },
+    };
+    const { agent, runner } = makeParent(fx, [], child, {
+      background,
+      runner: { onActivity: (run, _stop, chat) => chats.set(run.id, chat) },
+    });
+    const session = newSession();
+    const start = (runId: string) =>
+      taskTool(runner).invoke(
+        { ...ctxFor(agent, session), runId },
+        { description: runId, subagent_type: "researcher", background: true },
+      );
+    await start("active");
+    await ready.promise;
+    try {
+      await start("waiting");
+      const queued = chats.get("waiting");
+      expect(queued?.send("too early")).toBe(false);
+      expect(queued?.messages).toEqual([{ role: "task", text: "waiting" }]);
+      expect(chats.get("active")?.send("more")).toBe(true);
+    } finally {
+      release.resolve();
+      await background.settled(agent);
+    }
+    expect(chats.get("active")?.send("too late")).toBe(false);
+    expect(chats.get("active")?.messages.map((m) => m.text)).toEqual([
+      "active",
+      "more",
+      "first",
+      "second",
+    ]);
+    expect(fake.requests[1]?.messages.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: "more" }],
+    });
+    expect(fake.requests[2]?.messages).toHaveLength(1);
   });
 
   test("both stop paths cancel tasks before the background factory starts", async () => {
