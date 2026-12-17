@@ -37,7 +37,7 @@ import { readJson, writeJson } from "./jsonfile.ts";
 import { handleClose, quitServer, trayBitmap, WindowGate } from "./lifecycle.ts";
 import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { createOrbHost } from "./orb-host.ts";
-import { pinPersonalDir } from "./personal.ts";
+import { personalEnv, pinPersonalDir } from "./personal.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
@@ -344,9 +344,7 @@ function pinPersonalOnce(): void {
 function makeSupervisor(): ServerSupervisor {
   return new ServerSupervisor({
     binary: binaryFor(app.isPackaged, process.resourcesPath, repoRoot),
-    // «Документы» ОС нужны только для поиска прежнего «Личного» без закреплённого пути.
-    // Явный LUNA_PERSONAL_DIR (в том числе e2e) передаётся как есть.
-    env: { ...process.env, LUNA_LEGACY_PERSONAL_DIR: join(app.getPath("documents"), "Luna") },
+    env: personalEnv(process.env, () => app.getPath("documents")),
     logPath: join(app.getPath("logs"), "server.log"),
     onState: setServerState,
   });

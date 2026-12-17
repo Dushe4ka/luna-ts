@@ -1,6 +1,21 @@
 // Закрепляем действующий путь сервера, в том числе запущенного TUI или CLI.
 // Подмена его при подключении оставила бы прежние чаты в отдельном проекте.
+import { join } from "node:path";
 import type { ServerConnection } from "../shared/bridge.ts";
+
+/** Системные «Документы» — только подсказка для поиска старых чатов.
+ * В профиле без такой папки Electron может выбросить исключение до создания окна. */
+export function personalEnv(env: NodeJS.ProcessEnv, documents: () => string): NodeJS.ProcessEnv {
+  const result = { ...env };
+  if (env.LUNA_PERSONAL_DIR?.trim() || env.LUNA_LEGACY_PERSONAL_DIR?.trim()) return result;
+  try {
+    const dir = documents();
+    if (dir) result.LUNA_LEGACY_PERSONAL_DIR = join(dir, "Luna");
+  } catch {
+    // Сервер сам проверит прежний путь относительно домашней папки.
+  }
+  return result;
+}
 
 /** Сколько ждать ответа сервера, мс. */
 const TIMEOUT_MS = 3000;

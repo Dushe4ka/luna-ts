@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { personalDirPatch, pinPersonalDir } from "../src/main/personal.ts";
+import { join } from "node:path";
+import { personalDirPatch, personalEnv, pinPersonalDir } from "../src/main/personal.ts";
 
 const DIR = "/Users/me/Documents/Luna";
 const CONN = { url: "http://127.0.0.1:1", token: "T", version: "1" };
@@ -73,5 +74,35 @@ describe("папка «Личного» закрепляется в конфиг
         throw new Error("ECONNREFUSED");
       }),
     ).toBe(false);
+  });
+});
+
+describe("запуск без системной папки документов", () => {
+  test("явная папка исключает запрос к ОС", () => {
+    let calls = 0;
+    const env = { LUNA_PERSONAL_DIR: DIR };
+    expect(
+      personalEnv(env, () => {
+        calls++;
+        return "ignored";
+      }),
+    ).toEqual(env);
+    expect(calls).toBe(0);
+  });
+
+  test("недоступная папка не мешает открыть окно", () => {
+    const env = { USERPROFILE: "home" };
+    expect(
+      personalEnv(env, () => {
+        throw new Error("documents unavailable");
+      }),
+    ).toEqual(env);
+    expect(personalEnv(env, () => "")).toEqual(env);
+  });
+
+  test("перенаправленная папка нужна для обнаружения старых чатов", () => {
+    expect(personalEnv({}, () => "Documents")).toEqual({
+      LUNA_LEGACY_PERSONAL_DIR: join("Documents", "Luna"),
+    });
   });
 });
