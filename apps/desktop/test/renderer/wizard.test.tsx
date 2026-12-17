@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { LunaClient, ProviderCheck, Settings, SettingsPatch, StreamEvent } from "@luna/client";
 import { ServerError } from "@luna/client";
 import type { Scheduler } from "@luna/react";
@@ -11,7 +11,7 @@ import { settingsChanged } from "../../src/renderer/src/state/settings.ts";
 import { Wizard } from "../../src/renderer/src/views/Wizard.tsx";
 import { Workshop } from "../../src/renderer/src/views/Workshop.tsx";
 import type { LunaBridge, ServerState } from "../../src/shared/bridge.ts";
-import { withDom } from "./setup.ts";
+import { withDom, withLunaMock } from "./setup.ts";
 
 withDom();
 
@@ -446,6 +446,9 @@ describe("мастер первого запуска", () => {
 });
 
 describe("первый запуск в приложении", () => {
+  withLunaMock();
+  afterEach(() => window.localStorage.removeItem("luna.wizard.pending"));
+
   const sync: Scheduler = {
     schedule(fn) {
       fn();
@@ -486,6 +489,36 @@ describe("первый запуск в приложении", () => {
 
   const projectsNav = (view: ReturnType<typeof render>) =>
     view.queryByRole("navigation", { name: "Проекты" });
+
+  test("сфера ждёт успешного последнего шага даже после сохранения модели и переоткрытия", async () => {
+    const decisions: boolean[] = [];
+    const bridge = appBridge();
+    bridge.orbCommand = (command) => {
+      if (command.type === "firstRun") decisions.push(command.wizard);
+    };
+    Object.defineProperty(window, "luna", { value: bridge, configurable: true });
+    const { client } = fakeClient();
+    const combined = { ...appClient(() => client.getSettings()), ...client } as LunaClient;
+    const launch = () => mount(<App makeClient={() => combined} />);
+    const first = await launch();
+    await saveKey(first);
+    expect(decisions).toEqual([true]);
+    first.unmount();
+    const next = await launch();
+    expect(heading(next).textContent).toBe("Модель");
+    await click(next.getByRole("button", { name: SAVE }));
+    await click(next.getByRole("button", { name: /^Нет/ }));
+    await click(next.getByRole("button", { name: "Открыть папку" }));
+    expect(decisions).toEqual([true, true]);
+    bridge.pickFolder = async () => SHOP;
+    await click(next.getByRole("button", { name: "Открыть папку" }));
+    expect(decisions).toEqual([true, true, false]);
+    expect(projectsNav(next)).not.toBeNull();
+    next.unmount();
+    const again = await launch();
+    expect(projectsNav(again)).not.toBeNull();
+    expect(decisions).toEqual([true, true, false, false]);
+  });
 
   test("мастер открывается вместо «Мастерской», когда модель не настроена", async () => {
     const { client } = fakeClient();

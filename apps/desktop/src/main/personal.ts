@@ -1,7 +1,5 @@
-// Папка «Личного» одна для любого сервера. Десктоп передаёт серверу `LUNA_PERSONAL_DIR`
-// («Документы» ОС), но сервер, запущенный TUI или `luna run`, этой переменной не видит и взял
-// бы другую папку. Поэтому после первого подключения папка записывается в конфиг
-// (`PATCH /settings`), если она там ещё не задана. Правило R1: без `electron`.
+// Закрепляем действующий путь сервера, в том числе запущенного TUI или CLI.
+// Подмена его при подключении оставила бы прежние чаты в отдельном проекте.
 import type { ServerConnection } from "../shared/bridge.ts";
 
 /** Сколько ждать ответа сервера, мс. */
@@ -11,14 +9,12 @@ const TIMEOUT_MS = 3000;
  * Правка настроек, закрепляющая папку «Личного» в конфиге, или `null`, если не нужна:
  * папка уже из конфига (`config`) или сервер старее и источник не сообщает.
  */
-export function personalDirPatch(
-  settings: unknown,
-  desired: string,
-): { personal_dir: string } | null {
+export function personalDirPatch(settings: unknown): { personal_dir: string } | null {
   if (typeof settings !== "object" || settings === null) return null;
-  const source = (settings as { personal_dir_source?: unknown }).personal_dir_source;
+  if (!("personal_dir_source" in settings) || !("personal_dir" in settings)) return null;
+  const { personal_dir_source: source, personal_dir: dir } = settings;
   if (source !== "env" && source !== "default") return null;
-  return { personal_dir: desired };
+  return typeof dir === "string" && dir.trim() ? { personal_dir: dir } : null;
 }
 
 type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
@@ -29,7 +25,6 @@ type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
  */
 export async function pinPersonalDir(
   conn: ServerConnection,
-  desired: string,
   fetchFn: FetchFn = (url, init) => fetch(url, init),
 ): Promise<boolean> {
   const headers = { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" };
@@ -39,7 +34,7 @@ export async function pinPersonalDir(
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!got.ok) return false;
-    const patch = personalDirPatch(await got.json(), desired);
+    const patch = personalDirPatch(await got.json());
     if (patch === null) return true;
     const put = await fetchFn(`${conn.url}/settings`, {
       method: "PATCH",

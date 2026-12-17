@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, toAbsPath } from "@luna/core";
 import { userMessage } from "@luna/protocol";
@@ -392,4 +392,18 @@ test("/access --project снимает full папки и в строках др
   expect(resp.status).toBe(200);
   expect((await row(a))?.access).toBe("edits");
   expect((await row(b))?.access).toBe("ask");
+});
+
+test("обзор при старте не открывает .luna.toml чужих папок, активная задача читает свой", async () => {
+  writeFileSync(join(wd, ".luna.toml"), '[agent]\naccess = "edits"\n');
+  start();
+  const id = newSession();
+  expect((await s.fetch("/projects")).status).toBe(200);
+  expect((await row(id))?.access).toBe("ask");
+  const [snap] = await readStream(s, 1);
+  expect(snap?.sessions?.find((r) => r.id === id)?.access).toBe("ask");
+  expect((await s.fetch("/health")).status).toBe(200);
+  const active = await s.fetch(`/sessions/${id}/state?workdir=${encodeURIComponent(wd)}`);
+  expect((await active.json()).access).toBe("edits");
+  expect((await row(id))?.access).toBe("edits");
 });

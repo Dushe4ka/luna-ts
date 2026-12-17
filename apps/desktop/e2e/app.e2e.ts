@@ -303,26 +303,19 @@ test("4б. кнопка копирует блок кода в системный
   }
 });
 
-test("4в. свёрнутая панель «О задаче» не добавляет строку над чатом", async () => {
+test("4в. свёрнутая панель «О задаче» не перекрывает сообщения", async () => {
   await railItem("Личное").click();
   await page.getByRole("button", { name: "Новая задача" }).click();
   await expect(page.getByRole("complementary", { name: "О задаче" })).toBeVisible();
   await page.getByRole("button", { name: "Свернуть панель «О задаче»" }).click();
   const toggle = page.getByRole("button", { name: "О задаче", exact: true });
   await expect(toggle).toBeVisible();
-  await expect(page.locator(".workshop-main__bar")).toHaveCSS("position", "absolute");
-  const rows = await page.locator(".workshop-main").evaluate((main) => {
-    const element = main as unknown as {
-      ownerDocument: {
-        defaultView: {
-          getComputedStyle: (value: unknown) => { gridTemplateRows: string };
-        };
-      };
-    };
-    return element.ownerDocument.defaultView.getComputedStyle(element).gridTemplateRows.split(" ")
-      .length;
-  });
-  expect(rows).toBe(1);
+  const control = await toggle.boundingBox();
+  const chat = await page.locator(".workshop-main__bar + *").boundingBox();
+  if (!chat || !control) throw new Error("Не видны чат и кнопка «О задаче»");
+  expect(control.y + control.height).toBeLessThanOrEqual(chat.y);
+  if (process.env.LUNA_SCREENSHOTS_DIR)
+    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "task-bar.png") });
   await toggle.click();
   await expect(page.getByRole("complementary", { name: "О задаче" })).toBeVisible();
 });
@@ -722,28 +715,118 @@ test("D4. Изоляция от незакоммиченного файла, к�
   await expect(review).toBeHidden();
 });
 
-test("Меню задачи — новое название и удаление чата с сохранением файлов", async () => {
-  const more = tasks().locator(".task-more").first();
+test("Строка чата — наведение, клавиатура, переименование и удаление с сохранением файлов", async () => {
+  const root = join(e2e.home, "Аналитика");
+  mkdirSync(root);
+  const file = join(root, "sample.txt");
+  writeFileSync(file, "sample");
+  await addFolder(root, "Аналитика");
+  const rows = tasks().getByRole("listitem");
+  const row = rows.first();
+  const actions = row.locator(".task-actions");
+  const edit = row.getByRole("button", { name: "Переименовать" });
+  const remove = row.getByRole("button", { name: "Удалить чат" });
   const dialog = page.getByRole("alertdialog");
-  await more.click();
-  if (process.env.LUNA_SCREENSHOTS_DIR)
-    await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "task-actions.png") });
-  await page.getByRole("button", { name: "Переименовать", exact: true }).click();
-  const input = dialog.getByRole("textbox");
-  await input.fill("Отчёт по проекту");
-  await input.press("Enter");
-  await expect(taskRow(0)).toContainText("Отчёт по проекту");
-  const workdir = await page
-    .locator("[data-workdir]")
-    .filter({ visible: true })
-    .first()
-    .getAttribute("data-workdir");
-  await more.click();
-  await page.getByRole("button", { name: "Удалить чат", exact: true }).click();
-  await expect(dialog).toContainText("Отчёт по проекту");
+  const shot = async (name: string) => {
+    if (process.env.LUNA_SCREENSHOTS_DIR)
+      await tasks().screenshot({
+        path: join(process.env.LUNA_SCREENSHOTS_DIR, `task-${name}.png`),
+      });
+  };
+  const create = page.getByRole("button", { name: "Новая задача" });
+  for (const title of ["План на неделю", "Отчёт"]) {
+    await create.click();
+    await send(title);
+    await expect(feed()).toContainText(`Ответ Luna: ${title}`);
+    await expect(taskRow(0)).toHaveClass(/task--idle/);
+    await expect(taskRow(0)).toContainText(title);
+  }
+  await expect(rows).toHaveCount(2);
+  await create.hover();
+  await create.focus();
+  await expect(actions).toHaveCSS("opacity", "0");
+  const before = await rows.last().boundingBox();
+  await row.hover();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await expect(row.locator(".task__label")).toHaveCSS("transform", "none");
+  await expect(rows.last().locator(".task-actions")).toHaveCSS("opacity", "0");
+  expect(await rows.last().boundingBox()).toEqual(before);
+  await shot("short");
+
+  await create.hover();
+  await taskRow(0).focus();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await page.keyboard.press("Tab");
+  await expect(edit).toBeFocused();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await shot("keyboard");
+  await page.keyboard.press("Enter");
+  const title = "Статистика обращений за квартал и сравнение с прошлым годом";
+  await dialog.getByRole("textbox").fill(title);
+  await dialog.getByRole("textbox").press("Enter");
+  await expect(taskRow(0)).toContainText(title);
+  await expect(edit).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(remove).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("button", { name: "Отмена" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(remove).toBeFocused();
+  await expect(rows).toHaveCount(2);
+
+  const label = row.locator(".task__label");
+  const theme = await page.locator("html").getAttribute("data-theme");
+  const switchTheme = async (value: string | null) =>
+    page.evaluate(
+      value === null
+        ? "delete document.documentElement.dataset.theme"
+        : `document.documentElement.dataset.theme = ${JSON.stringify(value)}`,
+    );
+  await create.focus();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await switchTheme("light");
+  await expect(actions).toHaveCSS("opacity", "0");
+  await shot("rest");
+  await row.hover();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await shot("hover");
+  await expect(label).toHaveCSS("transform", /matrix\(1, 0, 0, 1, -/);
+  if (process.env.LUNA_SCREENSHOTS_DIR) {
+    await page.evaluate(
+      'Promise.all([...document.querySelector(".task__name").getAnimations({ subtree: true })].map(a => a.finished))',
+    );
+    await shot("end");
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(label).toHaveCSS("transform", "none");
+  await switchTheme("dark");
+  await remove.hover();
+  await shot("dark");
+  await switchTheme("light");
+  await create.hover();
+  const cdp = await app.context().newCDPSession(page);
+  try {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await expect(actions).toHaveCSS("opacity", "1");
+    for (const button of [edit, remove]) {
+      await expect(button).toHaveCSS("width", "44px");
+      await expect(button).toHaveCSS("height", "44px");
+    }
+    await shot("touch");
+  } finally {
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await cdp.detach();
+  }
+  await switchTheme(theme);
+  await page.emulateMedia({ reducedMotion: null });
+
+  await row.hover();
+  await remove.click();
+  await expect(dialog).toContainText(title);
   await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
-  await expect(tasks().getByText("Отчёт по проекту")).toHaveCount(0);
-  expect(existsSync(join(workdir ?? "", "sample.txt"))).toBe(true);
+  await expect(rows).toHaveCount(1);
+  await expect(taskRow(0)).toContainText("План на неделю");
+  expect(readFileSync(file, "utf8")).toBe("sample");
 });
 
 test("7. выход — процессов luna от этого запуска не осталось", async ({}, testInfo) => {
@@ -809,6 +892,12 @@ test("Чистый профиль: колесо, каталог моделей �
     await expect(win.getByText("Шаг 3 из 3")).toBeVisible();
     await saveShot("first-folder");
     await win.getByText("Начать в Личном").click();
+    const guide = win.getByRole("heading", { name: "Быстрый старт" });
+    await expect(guide).toBeVisible();
+    await expect(win.getByRole("button", { name: "Закрыть памятку" })).toBeInViewport({ ratio: 1 });
+    await saveShot("first-guide");
+    await win.getByRole("button", { name: "Перейти к работе" }).click();
+    await expect(guide).toHaveCount(0);
     await expect(viewport).toHaveCount(0);
   } finally {
     await fresh.close().catch(() => {});

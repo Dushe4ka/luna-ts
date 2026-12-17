@@ -1,8 +1,23 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { ToolError, userConfigDir, userStateDir, Workspace } from "@luna/core";
+import { join, win32 } from "node:path";
+import {
+  canonicalPath,
+  realpathLoose,
+  ToolError,
+  userConfigDir,
+  userStateDir,
+  Workspace,
+} from "@luna/core";
 
 const posix = process.platform !== "win32";
 let dir: string;
@@ -176,11 +191,71 @@ describe("Workspace backslash paths", () => {
 });
 
 describe("userConfigDir", () => {
-  test("XDG first, then APPDATA on Windows, then ~/.config", () => {
+  const windows = () => ({ USERPROFILE: join(dir, "home"), APPDATA: join(dir, "roaming") });
+
+  test("XDG overrides even an existing Windows profile", () => {
+    const env = windows();
+    const legacy = join(env.APPDATA, "luna");
+    mkdirSync(legacy, { recursive: true });
+    writeFileSync(join(legacy, "luna.db"), "");
+    expect(userConfigDir({ ...env, XDG_CONFIG_HOME: dir }, "win32")).toBe(join(dir, "luna"));
     expect(userConfigDir({ XDG_CONFIG_HOME: "/x" }, "linux")).toBe(join("/x", "luna"));
+  });
+
+  test("Windows keeps user settings separate from a home project and Electron", () => {
+    const env = windows();
+    const profile = win32.join(env.USERPROFILE, ".luna", "profile");
+    expect(userConfigDir(env, "win32")).toBe(profile);
+    expect(existsSync(join(env.USERPROFILE, ".luna"))).toBe(false);
+    mkdirSync(join(env.USERPROFILE, ".luna"), { recursive: true });
+    writeFileSync(join(env.USERPROFILE, ".luna", "mcp.json"), "{}");
+    const legacy = join(env.APPDATA, "luna");
+    mkdirSync(join(legacy, "Cache"), { recursive: true });
+    for (const name of ["Preferences", "Local State", "desktop-state.json", "window-state.json"]) {
+      writeFileSync(join(legacy, name), "{}");
+    }
+    expect(userConfigDir(env, "win32")).toBe(profile);
+  });
+
+  test.each(["luna.db", "config.toml", "credentials.toml", "mcp.json", "sample.dpapi"])(
+    "Windows retains an existing %s without migration",
+    (name) => {
+      const env = windows();
+      const legacy = join(env.APPDATA, "luna");
+      mkdirSync(legacy, { recursive: true });
+      writeFileSync(join(legacy, name), "");
+      expect(userConfigDir(env, "win32")).toBe(win32.join(env.APPDATA, "luna"));
+      expect(existsSync(join(legacy, name))).toBe(true);
+      expect(existsSync(env.USERPROFILE)).toBe(false);
+    },
+  );
+
+  test("Windows preserves user extensions even without a database", () => {
+    const env = windows();
+    mkdirSync(join(env.APPDATA, "luna", "skills"), { recursive: true });
+    expect(userConfigDir(env, "win32")).toBe(win32.join(env.APPDATA, "luna"));
+  });
+
+  test("an existing Windows history takes priority even if the new profile exists", () => {
+    const env = windows();
+    const profile = join(env.USERPROFILE, ".luna", "profile");
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "config.toml"), "");
+    const legacy = join(env.APPDATA, "luna");
+    mkdirSync(legacy, { recursive: true });
+    writeFileSync(join(legacy, "Luna.db"), "");
+    expect(userConfigDir(env, "win32")).toBe(win32.join(env.APPDATA, "luna"));
+  });
+
+  test("partial environments stay inside the supplied home or APPDATA", () => {
+    expect(userConfigDir({ USERPROFILE: "C:\\Users\\u", HOME: "D:\\other" }, "win32")).toBe(
+      "C:\\Users\\u\\.luna\\profile",
+    );
+    expect(userConfigDir({ HOME: dir }, "win32")).toBe(win32.join(dir, ".luna", "profile"));
     expect(userConfigDir({ APPDATA: "C:\\Users\\u\\AppData\\Roaming" }, "win32")).toBe(
       "C:\\Users\\u\\AppData\\Roaming\\luna",
     );
+    expect(userConfigDir({ HOME: dir }, "linux")).toBe(join(dir, ".config", "luna"));
     expect(userConfigDir({}, "darwin")).toMatch(/\.config[\\/]luna$/);
   });
 });
@@ -194,3 +269,18 @@ describe("userStateDir", () => {
     expect(userStateDir({}, "darwin")).toMatch(/\.local[\\/]state[\\/]luna$/);
   });
 });
+
+test.skipIf(process.platform !== "darwin")(
+  "macOS: путь проекта совпадает с системным, в том числе через ссылку",
+  () => {
+    const alias = join(dir, "ссылка");
+    symlinkSync("src", alias);
+    for (const path of [dir, alias, join(alias, "a.py"), "/tmp"]) {
+      expect(canonicalPath(path)).toBe(realpathSync.native(path));
+    }
+    const missing = join(alias, "нет");
+    expect(() => canonicalPath(missing)).toThrow();
+    expect(realpathLoose(missing)).toBe(join(realpathSync.native(alias), "нет"));
+    expect(() => canonicalPath(`${alias}\0x`)).toThrow();
+  },
+);

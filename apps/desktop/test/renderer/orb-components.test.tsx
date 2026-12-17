@@ -44,10 +44,8 @@ test("сфера декоративная, меняет оформление и 
       expect(sphere?.style.width).toBe("112px");
       expect(sphere?.style.getPropertyValue("--halo")).toBe("0");
       expect(sphere?.getAttribute("aria-hidden")).toBe("true");
-      expect(sphere?.querySelectorAll(".orb-ring").length).toBe(
-        status === "working" || status === "waiting" ? 2 : 0,
-      );
-      expect(!!sphere?.querySelector("svg")).toBe(status === "done");
+      expect(sphere?.querySelector(".orb-core")).toBeTruthy();
+      expect(sphere?.querySelector(".orb-light, .orb-ring, svg")).toBeNull();
     }
   }
   ui.rerender(<Sphere prefs={{ ...DEFAULT_ORB, motion: true, intensity: 0 }} status="working" />);

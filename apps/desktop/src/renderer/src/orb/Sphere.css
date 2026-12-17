@@ -22,9 +22,13 @@
 }
 
 .orb-sphere .orb-halo {
-  inset: -28%;
-  background: radial-gradient(circle, var(--accent), transparent 71%);
-  filter: blur(8px);
+  inset: -30%;
+  background: radial-gradient(
+    circle closest-side,
+    var(--signal) 26%,
+    color-mix(in srgb, var(--signal) 35%, transparent) 63%,
+    transparent 99%
+  );
   opacity: var(--halo);
   animation: var(--orb-static, luna-breathe calc(4s * var(--tempo)) ease-in-out infinite alternate);
 }
@@ -41,46 +45,14 @@
   );
   box-shadow:
     0 0 0 1px var(--orb-rim),
-    0 0 22px color-mix(in srgb, var(--orb-glow) calc(var(--halo) * 100%), transparent),
     inset -10px -8px 18px var(--orb-shade);
 }
 
-.orb-sphere .orb-ring {
-  inset: -15.625%;
-  border: 1.5px dashed var(--signal);
-  animation: var(--orb-static, luna-spin calc(1s * var(--tempo)) linear infinite);
-}
-.orb-sphere .orb-outer {
-  inset: -31.25%;
-  animation-direction: reverse;
-}
-.orb-sphere .orb-light {
-  inset: auto -3% -3% auto;
-  width: 22%;
-  aspect-ratio: 1;
-  display: grid;
-  place-items: center;
-  border: 2px solid var(--bg);
-  background: var(--signal);
-  color: var(--bg);
-  font: 800 11px / 1 var(--font);
-}
-.orb-light svg {
-  width: 90%;
-  height: 90%;
-  stroke-width: 3;
-}
-.orb-sphere:not([data-status="idle"], [data-status="working"]) .orb-light {
-  width: 30%;
-}
 .orb-sphere[data-status="working"] {
   --signal: var(--ai);
 }
 .orb-sphere[data-status="waiting"] {
   --signal: var(--warning);
-}
-.orb-sphere[data-status="waiting"] .orb-ring {
-  animation-duration: calc(3s * var(--tempo));
 }
 .orb-sphere[data-status="error"] {
   --signal: var(--danger);
@@ -88,6 +60,10 @@
 .orb-sphere[data-status="paused"] {
   --signal: var(--text-2);
 }
+.orb-sphere[data-status="idle"] {
+  --signal: var(--accent);
+}
+
 .orb-sphere[data-status="paused"] .orb-core {
   opacity: 0.55;
 }
@@ -135,10 +111,6 @@
     inset -1px -1px 2px var(--rose);
   mask: linear-gradient(140deg, white, transparent 44%, black 80%);
 }
-.orb-sphere[data-style="pearl"] .orb-ring {
-  border: 2px solid var(--signal);
-  mask: conic-gradient(transparent, black 30%, transparent 40%, black 80%, transparent);
-}
 
 .orb-sphere[data-style="eclipse"] .orb-halo {
   background: radial-gradient(circle, var(--orb-core-3), var(--orb-glow) 49%, transparent 72%);
@@ -172,10 +144,6 @@
   );
   mask: radial-gradient(circle at 55% 56%, transparent 54%, var(--orb-rim) 57%, black 65%);
   animation: var(--orb-static, luna-eclipse calc(6s * var(--tempo)) ease-in-out infinite alternate);
-}
-.orb-sphere[data-style="eclipse"] .orb-ring {
-  border: 2px solid var(--signal);
-  mask: conic-gradient(black 16%, transparent 17% 45%, black 48%, transparent 84%);
 }
 
 .orb-sphere[data-style="aurora"] .orb-core {
@@ -220,20 +188,48 @@
   rotate: -39deg;
   filter: blur(1px);
 }
-.orb-sphere[data-style="aurora"] .orb-ring {
-  border: 1px solid var(--signal);
-  inset: -9%;
-  box-shadow: 0 0 8px var(--orb-glow);
-  mask: conic-gradient(transparent, black, transparent);
-}
-.orb-sphere[data-style="aurora"] .orb-outer {
-  inset: -19%;
-}
 .orb-sphere[data-style][data-status="working"] .orb-core::before,
 .orb-sphere[data-style][data-status="working"] .orb-core::after {
   animation-duration: calc(1.7s * var(--tempo));
 }
 
+/* Состояние читается по самой сфере, даже при отключённом внешнем свечении. */
+.orb-sphere:is([data-status="waiting"], [data-status="error"], [data-status="done"]) .orb-core {
+  outline: 2px solid var(--signal);
+  outline-offset: -2px;
+}
+.orb-sphere[data-status="done"] .orb-halo {
+  background: radial-gradient(
+    circle closest-side,
+    var(--success) 38%,
+    color-mix(in srgb, var(--success) 72%, transparent) 57%,
+    transparent 98%
+  );
+  animation: var(--orb-static, luna-ready calc(2.25s * var(--tempo)) ease-in-out infinite);
+}
+.orb-sphere[data-status="done"] .orb-core {
+  animation: var(--orb-static, luna-ready-rim calc(2.25s * var(--tempo)) ease-in-out infinite);
+}
+@keyframes luna-ready {
+  0%,
+  100% {
+    transform: scale(0.83);
+    opacity: calc(0.45 * var(--halo));
+  }
+  50% {
+    transform: scale(1);
+    opacity: var(--halo);
+  }
+}
+@keyframes luna-ready-rim {
+  0%,
+  100% {
+    outline-color: color-mix(in srgb, var(--success) 36%, transparent);
+  }
+  50% {
+    outline-color: var(--success);
+  }
+}
 @keyframes luna-north {
   from {
     transform: rotate(-25deg) scale(0.9) translateY(-6%);
@@ -258,7 +254,7 @@
     opacity: calc(var(--halo) * 0.5);
   }
   to {
-    transform: scale(calc(1 + 0.24 * var(--strength)));
+    transform: scale(1);
   }
 }
 

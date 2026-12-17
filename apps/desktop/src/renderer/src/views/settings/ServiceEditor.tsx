@@ -6,7 +6,6 @@ import { Icon } from "../../components/Icon.tsx";
 
 const errors: Record<string, string> = {
   service_auth: "Сервер отклонил вход. Проверьте способ входа и учётные данные.",
-  service_tls: "Не удалось проверить сертификат. Укажите файл сертификата вашей организации.",
   service_start: "Не удалось запустить встроенный MCP. Проверьте комплектность установки Luna.",
   service_failed: "Нет ответа от сервиса. Проверьте адрес и доступ к сети организации.",
   service_conflict: "Настройки уже изменились. Закройте это окно и откройте заново.",
@@ -36,7 +35,7 @@ export function ServiceEditor({
   const [visible, setVisible] = useState(false);
   const [pending, setPending] = useState<"test" | "save" | "clear">();
   const [confirm, setConfirm] = useState<"clear" | "discard">();
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ message: string; field?: string }>();
   const [checked, setChecked] = useState(false);
   const probe = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
@@ -55,9 +54,10 @@ export function ServiceEditor({
       },
       () => {
         if (!controller.signal.aborted)
-          setError(
-            "Не удалось прочитать настройки подключения. Закройте окно и повторите попытку.",
-          );
+          setError({
+            message:
+              "Не удалось прочитать настройки подключения. Закройте окно и повторите попытку.",
+          });
       },
     );
     return () => {
@@ -65,18 +65,29 @@ export function ServiceEditor({
       probe.current?.abort();
     };
   }, [client, session]);
+  useLayoutEffect(() => {
+    if (pending || !error?.field) return;
+    const el = dialog.current?.querySelector<HTMLElement>(`#service-${error.field}`);
+    const details = el?.closest("details");
+    if (details) details.open = true;
+    el?.focus();
+  }, [pending, error]);
   const same = initial && fields && sameService(initial, fields);
   const reuse = same && initial?.hasSecret;
+  const secretName =
+    fields?.auth === "token" ? "токен" : fields?.auth === "cookie" ? "Cookie" : "пароль";
+  const toggleLabel = `${visible ? "Скрыть" : "Показать"} ${secretName}`;
   const dirty = initial && fields && (!same || initial.timeout !== fields.timeout || !!secret);
   function reset() {
-    setError("");
+    setError(undefined);
     setChecked(false);
     setConfirm(undefined);
   }
   function change(patch: Partial<ServiceFields>) {
     if (!fields) return;
     const next = { ...fields, ...patch };
-    if (!sameService(next, fields)) {
+    // Привязка сохранённого секрета строже: sameService учитывает ещё и настройки TLS.
+    if (next.url !== fields.url || next.auth !== fields.auth || next.user !== fields.user) {
       setSecret("");
       setVisible(false);
     }
@@ -102,12 +113,8 @@ export function ServiceEditor({
       user: fields.auth === "password" ? fields.user : "",
       ca: fields.verify ? fields.ca : "",
     });
-    function invalid(id: string, message: string) {
-      setError(message);
-      const el = dialog.current?.querySelector<HTMLElement>(`#service-${id}`);
-      const details = el?.closest("details");
-      if (details) details.open = true;
-      el?.focus();
+    function invalid(field: string, message: string) {
+      setError({ field, message });
     }
     if (action !== "clear") {
       if (!parsed.success) {
@@ -124,10 +131,16 @@ export function ServiceEditor({
       if (fields.auth === "password" && !fields.user.trim())
         return invalid("user", "Введите логин.");
       if (fields.auth !== "none" && !reuse && !secret.trim())
-        return invalid("secret", "Введите данные для входа.");
+        return invalid(
+          "secret",
+          initial.hasSecret
+            ? `Настройки подключения изменились. Введите ${secretName} заново.`
+            : `Введите ${secretName}.`,
+        );
     }
     const controller = new AbortController();
     if (action === "test") probe.current = controller;
+    setVisible(false);
     setPending(action);
     try {
       await client.serviceSettings(
@@ -140,11 +153,22 @@ export function ServiceEditor({
       if (action !== "test") close(true);
       else if (!controller.signal.aborted) setChecked(true);
     } catch (e) {
-      if (!controller.signal.aborted)
-        setError(
-          (e instanceof ServerError && e.code && errors[e.code]) ||
-            "Операция не завершена. Проверьте подключение и повторите попытку.",
+      if (controller.signal.aborted) return;
+      const code = e instanceof ServerError ? e.code : undefined;
+      if (code === "service_tls") {
+        invalid(
+          fields.verify ? "ca" : "verify",
+          fields.verify
+            ? "Не удалось проверить сертификат сервера (TLS). Укажите путь к сертификату CA вашей организации и повторите проверку."
+            : "Ошибка TLS. Включите проверку сертификата и укажите путь к сертификату CA вашей организации.",
         );
+      } else {
+        setError({
+          message:
+            (code && errors[code]) ||
+            "Операция не завершена. Проверьте подключение и повторите попытку.",
+        });
+      }
     } finally {
       probe.current = null;
       setPending(undefined);
@@ -176,6 +200,7 @@ export function ServiceEditor({
           type="button"
           className="btn btn--ghost"
           aria-label="Закрыть настройки подключения"
+          title="Закрыть настройки подключения"
           disabled={!!pending && pending !== "test"}
           onClick={dismiss}
         >
@@ -239,14 +264,15 @@ export function ServiceEditor({
               </div>
             )}
             {fields.auth !== "none" && (
-              <div className="st-field">
-                <label htmlFor="service-secret">
-                  {fields.auth === "token"
-                    ? "Токен"
-                    : fields.auth === "cookie"
-                      ? "Cookie"
-                      : "Пароль"}
-                </label>
+              <div className="st-field service-credential">
+                <div className="service-secret-heading">
+                  <label htmlFor="service-secret">
+                    {secretName.charAt(0).toUpperCase() + secretName.slice(1)}
+                  </label>
+                  <span className="st-hint service-eye-hint" aria-hidden="true">
+                    {toggleLabel}
+                  </span>
+                </div>
                 <div className="service-secret">
                   <input
                     className="st-input"
@@ -265,16 +291,33 @@ export function ServiceEditor({
                     }
                     onChange={(e) => {
                       setSecret(e.target.value);
+                      if (!e.target.value) setVisible(false);
                       reset();
                     }}
                   />
                   <button
                     type="button"
-                    className="btn btn--ghost"
+                    className="btn btn--ghost service-eye"
+                    aria-label={toggleLabel}
+                    aria-controls="service-secret"
                     disabled={!secret}
                     onClick={() => setVisible(!visible)}
                   >
-                    {visible ? "Скрыть" : "Показать"}
+                    <svg
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={1.75}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+                      <circle cx="12" cy="12" r="3" />
+                      {visible && <path d="M3 3l18 18" />}
+                    </svg>
                   </button>
                 </div>
                 <span className="st-hint">Данные шифруются для вашей учётной записи Windows.</span>
@@ -285,6 +328,8 @@ export function ServiceEditor({
               <label className="service-check">
                 <input
                   type="checkbox"
+                  id="service-verify"
+                  aria-describedby={error?.field === "verify" ? "service-error" : undefined}
                   checked={fields.verify}
                   onChange={(e) => change({ verify: e.target.checked, ca: "" })}
                 />
@@ -296,6 +341,7 @@ export function ServiceEditor({
                   <input
                     className="st-input"
                     id="service-ca"
+                    aria-describedby={error?.field === "ca" ? "service-error" : undefined}
                     placeholder="C:\certs\ca.pem"
                     value={fields.ca}
                     onChange={(e) => change({ ca: e.target.value })}
@@ -332,8 +378,8 @@ export function ServiceEditor({
         </div>
       )}
       {error && (
-        <div className="st-outcome st-outcome--error" role="alert">
-          {error}
+        <div id="service-error" className="st-outcome st-outcome--error" role="alert">
+          {error.message}
         </div>
       )}
       {checked && (

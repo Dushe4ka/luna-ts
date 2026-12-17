@@ -1,7 +1,7 @@
 /** @jsxImportSource react */
 import { expect, test } from "bun:test";
-import type { LunaClient } from "@luna/client";
-import type { ExtensionChange, ExtensionList } from "@luna/protocol";
+import { type LunaClient, ServerError } from "@luna/client";
+import type { ExtensionChange, ExtensionList, ServiceRequest } from "@luna/protocol";
 import { act, fireEvent, render } from "@testing-library/react";
 import { Extensions } from "../../src/renderer/src/views/settings/Extensions.tsx";
 import { withDom } from "./setup.ts";
@@ -284,12 +284,12 @@ test("только встроенный MCP: виден статус, нет п�
   expect(ui.queryByText("Пока нет скилов и MCP.")).toBeNull();
 });
 
-test("настройки встроенного MCP: включение открывает форму, проверка отделена от записи", async () => {
-  const operations: unknown[] = [];
+async function openService(saved = false, failures: string[] = []) {
+  const operations: ServiceRequest[] = [];
   const fields = {
     url: "https://test.invalid",
     auth: "password" as const,
-    user: "",
+    user: saved ? "test" : "",
     verify: true,
     ca: "",
     timeout: 120,
@@ -314,10 +314,17 @@ test("настройки встроенного MCP: включение откр
     undefined,
     async (_, op) => {
       operations.push(op);
-      return { ...fields, revision: "test", saved: false, hasSecret: false };
+      const code = op.action !== "read" && failures.shift();
+      if (code) throw new ServerError("private detail", { code });
+      return { ...fields, revision: "test", saved, hasSecret: saved };
     },
   );
   await act(async () => fireEvent.click(ui.getByRole("switch", { name: /Сервис/ })));
+  return { ui, click, calls, enter, fields, operations };
+}
+
+test("настройки встроенного MCP: включение открывает форму, проверка отделена от записи", async () => {
+  const { ui, click, calls, enter, fields, operations } = await openService();
   expect(calls).toEqual([]);
   expect(ui.getByLabelText("Адрес сервера")).toHaveProperty("value", fields.url);
   click("Проверить");
@@ -330,7 +337,7 @@ test("настройки встроенного MCP: включение откр
   enter("Токен", "sample");
   const data = {
     ...fields,
-    auth: "token",
+    auth: "token" as const,
     secret: "sample",
     revision: "test",
     url: "https://other.invalid",
@@ -341,4 +348,147 @@ test("настройки встроенного MCP: включение откр
   await act(async () => click("Сохранить и включить"));
   expect(operations.at(-1)).toEqual({ action: "save", ...data });
   expect(ui.queryByRole("dialog")).toBeNull();
+});
+
+test("ошибка TLS открывает CA, введённый пароль остаётся до закрытия формы", async () => {
+  const { ui, click, enter, operations } = await openService(true, ["service_tls", "service_auth"]);
+  const password = ui.getByLabelText("Пароль");
+  enter("Пароль", "draft");
+  click("Показать пароль");
+  await act(async () => click("Проверить"));
+  const ca = ui.getByLabelText(/Путь к сертификату CA/);
+  expect(ca.closest("details")?.open).toBe(true);
+  expect(document.activeElement === ca).toBe(true);
+  expect(ca.getAttribute("aria-describedby")).toBe(ui.getByRole("alert").id);
+  expect(ui.getByRole("alert").textContent).toContain("CA");
+  expect(ui.queryByText(/private detail/)).toBeNull();
+  const verify = ui.getByLabelText("Проверять сертификат сервера");
+  expect(verify).toHaveProperty("checked", true);
+  expect(password).toHaveProperty("type", "password");
+  expect(password).toHaveProperty("value", "draft");
+  fireEvent.click(verify);
+  expect(password).toHaveProperty("value", "draft");
+  fireEvent.click(verify);
+  enter("Путь к сертификату CA · необязательно", "ca.pem");
+  await act(async () => click("Сохранить и включить"));
+  expect(operations.at(-1)).toMatchObject({
+    action: "save",
+    verify: true,
+    ca: "ca.pem",
+    secret: "draft",
+  });
+  expect(ui.getByRole("alert").textContent).toContain("вход");
+  expect(password).toHaveProperty("value", "draft");
+  click("Закрыть настройки подключения");
+  click("Закрыть");
+  await act(async () => fireEvent.click(ui.getByRole("switch", { name: /Сервис/ })));
+  expect(ui.getByLabelText("Пароль")).toHaveProperty("value", "");
+});
+
+test("ошибка TLS без проверки ведёт к переключателю, затем можно повторить с CA", async () => {
+  const { ui, click, enter, operations } = await openService(false, ["service_tls"]);
+  enter("Логин", "test");
+  enter("Пароль", "draft");
+  const summary = ui.getByText("Сертификат и время ожидания");
+  fireEvent.click(summary);
+  const verify = ui.getByLabelText("Проверять сертификат сервера");
+  fireEvent.click(verify);
+  fireEvent.click(summary);
+  await act(async () => click("Проверить"));
+  expect(document.activeElement === verify).toBe(true);
+  expect(ui.getByText(/Включите проверку сертификата/)).toBeTruthy();
+  fireEvent.click(verify);
+  enter("Путь к сертификату CA · необязательно", "ca.pem");
+  await act(async () => click("Проверить"));
+  expect(operations.at(-1)).toMatchObject({
+    action: "test",
+    verify: true,
+    ca: "ca.pem",
+    secret: "draft",
+  });
+  expect(ui.getByText(/Сервис ответил/)).toBeTruthy();
+});
+
+test("сохранённый секрет доступен только для прежнего адреса, входа и TLS", async () => {
+  const { ui, click, enter, fields, operations } = await openService(true);
+  await act(async () => click("Проверить"));
+  expect(operations.at(-1)).toMatchObject({ action: "test", secret: "" });
+  function requireSecret(label = "Пароль") {
+    expect(ui.getByLabelText(label)).toHaveProperty("value", "");
+    click("Проверить");
+    expect(document.activeElement === ui.getByLabelText(label)).toBe(true);
+    click("Сохранить и включить");
+    expect(operations).toHaveLength(2);
+  }
+  fireEvent.click(ui.getByText("Сертификат и время ожидания"));
+  const verify = ui.getByLabelText("Проверять сертификат сервера");
+  fireEvent.click(verify);
+  requireSecret();
+  fireEvent.click(verify);
+  enter("Путь к сертификату CA · необязательно", "ca.pem");
+  requireSecret();
+  enter("Путь к сертификату CA · необязательно", "");
+  enter("Адрес сервера", "https://other.invalid");
+  requireSecret();
+  enter("Адрес сервера", fields.url);
+  enter("Пароль", "draft");
+  enter("Логин", "other");
+  requireSecret();
+  enter("Логин", fields.user);
+  enter("Пароль", "draft");
+  fireEvent.change(ui.getByLabelText("Способ входа"), { target: { value: "token" } });
+  requireSecret("Токен");
+});
+
+test("глаз показывает только введённые данные и меняет доступное имя", async () => {
+  const { ui, click, enter } = await openService(true);
+  const password = ui.getByLabelText("Пароль");
+  const eye = ui.getByRole("button", { name: "Показать пароль" });
+  expect(eye).toHaveProperty("disabled", true);
+  enter("Пароль", "draft");
+  eye.focus();
+  expect(document.activeElement === eye).toBe(true);
+  click("Показать пароль");
+  expect(password).toHaveProperty("type", "text");
+  click("Скрыть пароль");
+  expect(password).toHaveProperty("type", "password");
+  click("Показать пароль");
+  enter("Пароль", "");
+  expect(password).toHaveProperty("type", "password");
+  for (const [auth, name] of [
+    ["token", "токен"],
+    ["cookie", "Cookie"],
+  ] as const) {
+    fireEvent.change(ui.getByLabelText("Способ входа"), { target: { value: auth } });
+    expect(ui.getByRole("button", { name: `Показать ${name}` })).toHaveProperty("disabled", true);
+  }
+});
+
+test("для встроенного MCP показываем подключение отдельно от наличия программы", async () => {
+  const { ui } = await mount(true, false, {
+    builtins: [
+      {
+        kind: "mcp",
+        name: "wireshark",
+        description: "Трафик",
+        title: "Wireshark",
+        enabled: true,
+        shadowed: false,
+        status: "connected",
+        programStatus: "missing",
+      },
+      {
+        kind: "mcp",
+        name: "ida",
+        description: "Локально",
+        title: "IDA",
+        enabled: true,
+        shadowed: false,
+        status: "pending",
+        programStatus: "found",
+      },
+    ],
+  });
+  expect(ui.getByRole("switch", { name: /Wireshark.*TShark не найден.*Подключён/ })).toBeTruthy();
+  expect(ui.getByRole("switch", { name: /IDA.*IDALib найдены.*следующем сообщении/ })).toBeTruthy();
 });

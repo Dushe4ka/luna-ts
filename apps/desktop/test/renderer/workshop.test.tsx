@@ -983,7 +983,7 @@ describe("ConfirmDialog", () => {
   });
 });
 
-describe("Меню задач", () => {
+describe("Действия в строке чата", () => {
   async function setupActions() {
     const result = await mount(
       [project(SHOP, "shop-api")],
@@ -1000,19 +1000,33 @@ describe("Меню задач", () => {
     };
     const open = (id: string) =>
       fireEvent.click(view.getByRole("button", { name: new RegExp(`Задача ${id}`) }));
-    const menu = (id: string) =>
-      fireEvent.click(
-        view.getByRole("button", { name: "Действия с задачей", description: `Задача ${id}` }),
-      );
+    const action = (id: string, name: string) =>
+      view.getByRole("button", { name, description: `Задача ${id}` });
     const click = (name: string) => fireEvent.click(view.getByRole("button", { name }));
     open("a");
     await settle();
-    return { ...result, calls, open, menu, click };
+    return { ...result, calls, open, action, click };
   }
+  test("кнопки подписаны, Escape возвращает фокус к действию соседнего чата", async () => {
+    const { view, action, calls } = await setupActions();
+    expect(view.queryByRole("button", { name: "Действия с задачей" })).toBeNull();
+    for (const name of ["Переименовать", "Удалить чат"]) {
+      const button = action("b", name);
+      expect(button.getAttribute("title")).toBe(name);
+      button.focus();
+      fireEvent.click(button);
+      expect(view.getByRole("alertdialog")).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(document.activeElement === button).toBe(true);
+    }
+    expect(calls).toEqual([]);
+    expect(view.container.querySelector('[data-task="a"]')?.getAttribute("aria-current")).toBe(
+      "true",
+    );
+  });
   test("переименование по Enter сохраняет выбранный чат и принимает последующие события", async () => {
-    const { view, menu, click, calls, stream } = await setupActions();
-    menu("a");
-    click("Переименовать");
+    const { view, action, calls, stream } = await setupActions();
+    fireEvent.click(action("a", "Переименовать"));
     const input = view.getByRole("textbox");
     expect(document.activeElement === input).toBe(true);
     fireEvent.input(input, { target: { value: "   " } });
@@ -1030,15 +1044,13 @@ describe("Меню задач", () => {
     expect(view.getAllByText("Другое имя")).toHaveLength(2);
   });
   test("отмена безопасна, удаление соседнего чата сохраняет выбор, активного — закрывает", async () => {
-    const { view, menu, click, calls, bridgeCalls } = await setupActions();
-    menu("b");
-    click("Удалить чат");
+    const { view, action, click, calls, bridgeCalls } = await setupActions();
+    fireEvent.click(action("b", "Удалить чат"));
     expect(document.activeElement?.textContent).toBe("Отмена");
     click("Отмена");
     expect(calls).toEqual([]);
     for (const id of ["b", "a"]) {
-      menu(id);
-      click("Удалить чат");
+      fireEvent.click(action(id, "Удалить чат"));
       click("Удалить");
       await settle();
       expect(view.container.querySelector(`[data-task="${id}"]`)).toBeNull();
@@ -1047,14 +1059,13 @@ describe("Меню задач", () => {
     expect(calls).toEqual(["b", "a"]);
   });
   test("запоздалый ответ удаления не закрывает другой чат", async () => {
-    const { client, menu, click, open, bridgeCalls } = await setupActions();
+    const { client, action, click, open, bridgeCalls } = await setupActions();
     let finish = () => {};
     client.deleteSession = () =>
       new Promise((resolve) => {
         finish = () => resolve({ deleted: true });
       });
-    menu("a");
-    click("Удалить чат");
+    fireEvent.click(action("a", "Удалить чат"));
     click("Удалить");
     open("b");
     await settle();
@@ -1063,12 +1074,11 @@ describe("Меню задач", () => {
     expect(bridgeCalls.opened.at(-1)).toBe("b");
   });
   test("ошибка удаления оставляет чат и позволяет отменить", async () => {
-    const { view, menu, click, client } = await setupActions();
+    const { view, action, click, client } = await setupActions();
     client.deleteSession = async () => {
       throw new Error("offline");
     };
-    menu("a");
-    click("Удалить чат");
+    fireEvent.click(action("a", "Удалить чат"));
     click("Удалить");
     await settle();
     expect(view.getByText(/Не удалось удалить чат/)).toBeTruthy();

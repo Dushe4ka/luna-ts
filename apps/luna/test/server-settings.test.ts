@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FakeProvider, SlotGate } from "@luna/core";
+import { FakeProvider, SlotGate, userStateDir } from "@luna/core";
 import { configPath } from "../src/config/config.ts";
 import { createApp } from "../src/server/app.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
@@ -43,8 +43,8 @@ describe("GET /settings", () => {
     expect(body.max_concurrent).toBeNull();
     expect(body.max_concurrent_effective).toBe(4);
     expect(body.max_cost).toBeNull();
-    // действующая папка «Личного»: конфиг → LUNA_PERSONAL_DIR → ~/Documents/Luna
-    expect(body.personal_dir).toBe(join(env.HOME as string, "Documents", "Luna"));
+    // действующая папка «Личного»: конфиг → LUNA_PERSONAL_DIR → каталог состояния
+    expect(body.personal_dir).toBe(join(userStateDir(env), "personal"));
     expect(body.personal_dir_source).toBe("default");
     expect(body.providers.map((p: { name: string }) => p.name)).toContain("anthropic");
     expect(JSON.stringify(body)).not.toContain("sk-");

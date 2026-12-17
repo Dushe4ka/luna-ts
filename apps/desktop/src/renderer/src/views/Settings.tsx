@@ -11,11 +11,13 @@ import { useSettings } from "../state/settings.ts";
 import { Access } from "./settings/Access.tsx";
 import { Appearance, type ThemeControl } from "./settings/Appearance.tsx";
 import { Extensions } from "./settings/Extensions.tsx";
+import { Guide } from "./settings/Guide.tsx";
 import { ModelServer } from "./settings/ModelServer.tsx";
 import { Offline } from "./settings/Offline.tsx";
 import { Projects } from "./settings/Projects.tsx";
 
 export type SettingsSection =
+  | "guide"
   | "extensions"
   | "model"
   | "offline"
@@ -30,12 +32,13 @@ export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
   { id: "extensions", label: "Скилы и MCP" },
   { id: "projects", label: "Проекты" },
   { id: "appearance", label: "Внешний вид" },
+  { id: "guide", label: "Быстрый старт" },
 ];
 
 export interface SettingsProps {
   /** `null` — связь потеряна: настройки агента недоступны, внешний вид — работает. */
   client: LunaClient | null;
-  section: SettingsSection;
+  section: SettingsSection | "welcome";
   onSection: (section: SettingsSection) => void;
   onClose: () => void;
   theme: ThemeControl;
@@ -66,8 +69,19 @@ export function Settings({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  if (section === "welcome") {
+    return (
+      <main className="settings guide-welcome">
+        <Guide onClose={onClose} />
+      </main>
+    );
+  }
+
   let panel: ReactNode;
   switch (section) {
+    case "guide":
+      panel = <Guide onClose={onClose} />;
+      break;
     case "model":
       panel = <ModelServer client={client} settings={settings} patch={patch} />;
       break;
@@ -98,12 +112,12 @@ export function Settings({
           </button>
           <h1 className="settings__title">Настройки</h1>
         </header>
-        {client === null && section !== "appearance" && (
+        {client === null && section !== "appearance" && section !== "guide" && (
           <p className="st-outcome st-outcome--error" role="status">
             Нет связи с Luna — настройки агента изменить нельзя.
           </p>
         )}
-        {error !== null && client !== null && (
+        {section !== "guide" && error !== null && client !== null && (
           <p className="st-outcome st-outcome--error" role="alert">
             Не удалось прочитать настройки: {error}
           </p>

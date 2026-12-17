@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import type { BrowserWindow, Point, Rectangle, Size } from "electron";
 import type { OrbPrefs } from "../shared/orb.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
@@ -13,7 +12,7 @@ interface Options {
   onLimit?: (width: number, height: number) => void;
 }
 
-type Desktop = {
+export type OrbDesktop = {
   screen: {
     getPrimaryDisplay(): { workArea: Rectangle };
     getDisplayNearestPoint(point: Point): { workArea: Rectangle };
@@ -89,6 +88,8 @@ export class OrbWindows {
   private floating = false;
   private opened = false;
   private started = false;
+  private wizard: boolean | null = null;
+  private restoreOrb = true;
   private disposed = false;
   private sheet = false;
   private automatic = false;
@@ -99,13 +100,13 @@ export class OrbWindows {
 
   constructor(
     private readonly options: Options,
-    private readonly desktop: Desktop = createRequire(import.meta.url)("electron"),
+    private readonly desktop: OrbDesktop,
   ) {
     this.prefs = options.prefs;
     this.desired = { width: this.prefs.width, height: this.prefs.height };
   }
 
-  start(): void {
+  start(showMain = false): void {
     if (this.started || this.disposed) return;
     this.started = true;
     const { main, file } = this.options;
@@ -125,16 +126,42 @@ export class OrbWindows {
     main.on("sheet-end", this.endSheet);
     main.once("closed", this.destroyOnClose);
     for (const event of changes) this.desktop.screen.on(event, this.reflow);
-    if (mode === "orb" && this.prefs.enabled) this.collapse();
-    else {
-      this.expand();
-      this.warmOrb();
+    this.restoreOrb &&= !showMain && mode === "orb" && this.prefs.enabled && !main.isMinimized();
+    if (this.restoreOrb && !this.blocked) {
+      this.collapse();
+      return;
     }
+    if (!main.isMinimized()) this.showMain();
+    if (!this.restoreOrb) this.scheduleSave();
+    this.warmOrb();
+  }
+
+  // До первого ответа renderer и при его перезагрузке мастер может быть активен.
+  get blocked(): boolean {
+    return this.wizard !== false;
+  }
+
+  setFirstRun(wizard: boolean | null): void {
+    if (this.disposed || this.wizard === wizard) return;
+    this.wizard = wizard;
+    if (wizard) this.restoreOrb = false;
+    if (!this.started) return;
+    if (this.blocked) {
+      clearTimeout(this.blurTimer);
+      clearTimeout(this.warmTimer);
+      if (this.floating) this.expand();
+      return;
+    }
+    // Запуск сразу в сфере допустим только если мастер не понадобился и пользователь
+    // ещё не запросил полное окно через Dock, уведомление или второй запуск.
+    if (this.restoreOrb && this.prefs.enabled && !this.options.main.isMinimized()) this.collapse();
+    else this.warmOrb();
+    this.restoreOrb = false;
   }
 
   // Создаём только скрытую сферу после показа чата. Панель ждёт явного запроса.
   private warmOrb(): void {
-    if (!this.started || !this.prefs.enabled || this.windows.orb) return;
+    if (!this.started || this.blocked || !this.prefs.enabled || this.windows.orb) return;
     clearTimeout(this.warmTimer);
     this.warmTimer = setTimeout(() => {
       if (
@@ -172,6 +199,7 @@ export class OrbWindows {
   private readonly blur = () => {
     const { main } = this.options;
     if (
+      this.blocked ||
       this.floating ||
       this.cancelHide ||
       !this.prefs.enabled ||
@@ -207,7 +235,9 @@ export class OrbWindows {
   }
 
   collapse(): void {
-    if (this.disposed || !this.prefs.enabled || this.floating) return;
+    if (!this.started || this.blocked || this.disposed || !this.prefs.enabled || this.floating)
+      return;
+    this.restoreOrb = false;
     clearTimeout(this.blurTimer);
     this.cancelHide?.();
     this.dismiss();
@@ -220,6 +250,7 @@ export class OrbWindows {
 
   expand(): void {
     if (this.disposed) return;
+    this.restoreOrb = false;
     clearTimeout(this.blurTimer);
     this.cancelHide?.();
     this.automatic = false;
@@ -227,16 +258,18 @@ export class OrbWindows {
     this.scheduleSave();
     this.hideBefore(this.windows.panel, () => {
       this.dismiss();
-      this.hideBefore(this.windows.orb, () => {
-        const { main } = this.options;
-        if (main.isDestroyed()) return;
-        this.releaseDisabledOrb();
-        if (main.isMinimized()) main.restore();
-        main.show();
-        if (process.platform === "darwin") this.desktop.app.focus({ steal: true });
-        main.focus();
-      });
+      this.hideBefore(this.windows.orb, () => this.showMain());
     });
+  }
+
+  private showMain(): void {
+    const { main } = this.options;
+    if (main.isDestroyed()) return;
+    this.releaseDisabledOrb();
+    if (main.isMinimized()) main.restore();
+    main.show();
+    if (process.platform === "darwin") this.desktop.app.focus({ steal: true });
+    main.focus();
   }
 
   configure(prefs: OrbPrefs): void {
@@ -246,6 +279,7 @@ export class OrbWindows {
     const wasEnabled = this.prefs.enabled;
     this.prefs = prefs;
     if (!prefs.enabled) {
+      this.restoreOrb = false;
       clearTimeout(this.warmTimer);
       if (this.floating) this.expand();
       else if (!this.cancelHide) this.releaseDisabledOrb();
@@ -453,7 +487,7 @@ export class OrbWindows {
     this.disposed = true;
     clearTimeout(this.saveTimer);
     clearTimeout(this.warmTimer);
-    if (this.started) this.save();
+    if (this.started && !this.restoreOrb) this.save();
     this.floating = false;
     this.opened = false;
     clearTimeout(this.blurTimer);

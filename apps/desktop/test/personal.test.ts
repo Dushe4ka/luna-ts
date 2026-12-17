@@ -6,15 +6,19 @@ const CONN = { url: "http://127.0.0.1:1", token: "T", version: "1" };
 
 describe("папка «Личного» закрепляется в конфиге", () => {
   test("решение: env и default — записать, config и старый сервер — нет", () => {
-    expect(personalDirPatch({ personal_dir_source: "env" }, DIR)).toEqual({ personal_dir: DIR });
-    expect(personalDirPatch({ personal_dir_source: "default" }, DIR)).toEqual({
+    expect(personalDirPatch({ personal_dir_source: "env", personal_dir: DIR })).toEqual({
       personal_dir: DIR,
     });
-    expect(personalDirPatch({ personal_dir_source: "config" }, DIR)).toBeNull();
+    expect(personalDirPatch({ personal_dir_source: "default", personal_dir: DIR })).toEqual({
+      personal_dir: DIR,
+    });
+    expect(personalDirPatch({ personal_dir_source: "config", personal_dir: DIR })).toBeNull();
+    expect(personalDirPatch({ personal_dir_source: "default" })).toBeNull();
+    expect(personalDirPatch({ personal_dir_source: "env", personal_dir: " " })).toBeNull();
     // сервер старее: поля нет — не трогаем
-    expect(personalDirPatch({ personal_dir: "/x" }, DIR)).toBeNull();
-    expect(personalDirPatch(null, DIR)).toBeNull();
-    expect(personalDirPatch("x", DIR)).toBeNull();
+    expect(personalDirPatch({ personal_dir: "/x" })).toBeNull();
+    expect(personalDirPatch(null)).toBeNull();
+    expect(personalDirPatch("x")).toBeNull();
   });
 
   /** Поддельный сервер: ответ GET и запись запросов. */
@@ -36,36 +40,36 @@ describe("папка «Личного» закрепляется в конфиг
   }
 
   test("источник default — PATCH /settings с папкой, с токеном", async () => {
-    const s = server({ personal_dir_source: "default" });
-    expect(await pinPersonalDir(CONN, DIR, s.fetchFn)).toBe(true);
+    const workspace = "/Users/me/.local/state/luna/personal";
+    const s = server({ personal_dir_source: "default", personal_dir: workspace });
+    expect(await pinPersonalDir(CONN, s.fetchFn)).toBe(true);
     expect(s.calls).toEqual([
       { method: "GET", url: "http://127.0.0.1:1/settings", auth: "Bearer T" },
       {
         method: "PATCH",
         url: "http://127.0.0.1:1/settings",
-        body: { personal_dir: DIR },
+        body: { personal_dir: workspace },
         auth: "Bearer T",
       },
     ]);
   });
 
   test("источник config — только чтение", async () => {
-    const s = server({ personal_dir_source: "config" });
-    expect(await pinPersonalDir(CONN, DIR, s.fetchFn)).toBe(true);
+    const s = server({ personal_dir_source: "config", personal_dir: DIR });
+    expect(await pinPersonalDir(CONN, s.fetchFn)).toBe(true);
     expect(s.calls.map((c) => c.method)).toEqual(["GET"]);
   });
 
   test("ошибка сервера или сети — false (повторить при следующем подключении)", async () => {
-    expect(await pinPersonalDir(CONN, DIR, server({}, { getOk: false }).fetchFn)).toBe(false);
+    expect(await pinPersonalDir(CONN, server({}, { getOk: false }).fetchFn)).toBe(false);
     expect(
       await pinPersonalDir(
         CONN,
-        DIR,
-        server({ personal_dir_source: "env" }, { patchOk: false }).fetchFn,
+        server({ personal_dir_source: "env", personal_dir: DIR }, { patchOk: false }).fetchFn,
       ),
     ).toBe(false);
     expect(
-      await pinPersonalDir(CONN, DIR, async () => {
+      await pinPersonalDir(CONN, async () => {
         throw new Error("ECONNREFUSED");
       }),
     ).toBe(false);

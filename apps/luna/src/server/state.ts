@@ -43,11 +43,13 @@ export function stateRoutes(app: Hono, state: ServerState): void {
     const runtime = await runtimeFor(state.runtimes, sessionId, workdir || ".");
     if (runtime instanceof Response) return runtime;
     const cfg = runtime.displayConfig();
+    if (runtime.state.access === null)
+      state.status.rememberFolderAccess(runtime.workdir, cfg.access);
     return c.json({
       provider: cfg.provider,
       model: cfg.model,
       plan: runtime.state.plan,
-      access: runtime.access(),
+      access: cfg.access,
       pinned: runtime.state.pinned.paths,
       usage_summary: usageSummary(runtime.session),
       undo_depth: await runtime.session.undoDepth(),

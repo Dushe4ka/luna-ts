@@ -1,48 +1,120 @@
 .task-row {
+  --action-size: 28px;
   position: relative;
   min-width: 0;
 }
-.task-row .task {
-  padding-right: 44px;
+
+/* Только первая строка уступает место кнопкам. Дата и статус не сдвигаются. */
+.task-row .task__top {
+  transition: padding-right var(--dur) var(--ease);
 }
-.task-more,
-.task-options button {
-  min-height: 44px;
-  background: transparent;
-  color: var(--text-2);
-  border: none;
+.task-row:is(:hover, :focus-within) .task__top {
+  padding-right: calc(2 * var(--action-size));
+}
+.task-row:hover .task:not([aria-current]):not(:active) {
+  background: var(--surface);
+}
+
+.task-actions {
+  position: absolute;
+  top: 5px;
+  right: var(--space-1);
+  display: flex;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) ease-in;
+}
+
+.task-row:is(:hover, :focus-within) .task-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transition-timing-function: ease-out;
+}
+
+.task-actions button {
+  display: grid;
+  place-items: center;
+  width: var(--action-size);
+  height: var(--action-size);
+  padding: 0;
+  border: 0;
   border-radius: var(--radius-s);
+  color: var(--text-2);
+  background: transparent;
   cursor: pointer;
   outline-offset: -2px;
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
 }
-.task-more {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 44px;
-  font-size: var(--fs-20);
+
+.task-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
-.task-options {
-  margin: 0;
-  min-width: 0;
-  display: grid;
-  padding: var(--space-1);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+
+.task-actions button:enabled:is(:hover, :focus-visible) {
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
-.task-options button {
-  text-align: left;
-  padding-inline: var(--space-3);
+
+.task-actions button:last-child:enabled:is(:hover, :focus-visible) {
+  color: var(--danger);
 }
-.task-more:hover,
-.task-more[aria-expanded="true"],
-.task-options button:hover {
-  background: var(--surface);
-  color: var(--text);
+
+.task__label {
+  display: block;
+  width: max-content;
+  transition: transform var(--dur) var(--ease);
 }
-.task-options button:last-child,
-.task-edit span,
+
+/* Затухание следует за краем текста, оставляя последний символ читаемым. */
+.task__name[data-overflow] {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 18px,
+    black calc(100% - 18px),
+    transparent
+  );
+  mask-size: calc(100% + 18px) 100%;
+  mask-position: right;
+  mask-repeat: no-repeat;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .task-row:is(:hover, :focus-within) .task__name[data-overflow] {
+    mask-position: left;
+    transition: mask-position var(--pan-time) linear 600ms;
+  }
+  :root:not([data-motion="reduce"])
+    .task-row:is(:hover, :focus-within)
+    .task__name[data-overflow]
+    .task__label {
+    transform: translateX(calc(-1 * var(--travel)));
+    transition: transform var(--pan-time) linear 600ms;
+  }
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .task-row {
+    --action-size: 44px;
+  }
+  .task-row .task__top {
+    min-height: var(--action-size);
+    padding-right: calc(2 * var(--action-size));
+  }
+  .task-row .task > .status-dot {
+    margin-top: 18px;
+  }
+  .task-actions {
+    top: var(--space-2);
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.task-edit [role="alert"],
 .task-action-error {
   color: var(--danger);
 }

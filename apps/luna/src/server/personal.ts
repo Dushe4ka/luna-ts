@@ -1,13 +1,14 @@
 /**
- * «Личное»: одна папка для всех личных бесед (по умолчанию `<Документы>/Luna`) и ленивая
+ * «Личное»: одна папка для всех личных бесед (для новых профилей в каталоге состояния) и ленивая
  * папка материалов беседы `<папка>/<ГГГГ-ММ-ДД название>/`. Сама папка беседы не создаётся:
  * агенту только сообщается её путь, он создаёт её при записи первого файла.
  */
-import { mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { type AbsPath, isWithinReal, type ProjectIndex, toAbsPath } from "@luna/core";
+import { basename, dirname, join, resolve } from "node:path";
+import { type AbsPath, isWithinReal, ProjectIndex, toAbsPath, userStateDir } from "@luna/core";
 import { userSetting } from "../config/config.ts";
+import { dbPath } from "../store.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -19,7 +20,7 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 /**
  * Папка «Личного»: `[personal] dir` пользовательского конфига, иначе `LUNA_PERSONAL_DIR`
- * (десктоп передаёт «Документы» ОС), иначе `<домашняя>/Documents/Luna`.
+ * или общий каталог по умолчанию. Старые пути не переносим: по ним хранится история.
  */
 export function personalDir(env: Env): string {
   return personalDirWithSource(env).dir;
@@ -38,18 +39,48 @@ export function personalDirWithSource(env: Env): { dir: string; source: Personal
   if (fromEnv !== undefined && fromEnv.trim() !== "") {
     return { dir: resolve(fromEnv), source: "env" };
   }
-  return {
-    dir: join(env.HOME || env.USERPROFILE || homedir(), "Documents", "Luna"),
-    source: "default",
-  };
+  const dir = join(userStateDir(env), "personal");
+  // До закрепления через PATCH /settings мог остаться только ключ в индексе.
+  // Само наличие папки Documents/Luna не означает, что она принадлежит приложению.
+  const index = new ProjectIndex(dbPath(env), { readonly: true });
+  try {
+    if (index.isOpen && !knownRoot(index, dir)) {
+      for (const candidate of legacyDirs(env)) {
+        if (knownRoot(index, candidate)) return { dir: candidate, source: "default" };
+      }
+    }
+  } finally {
+    index.close();
+  }
+  return { dir, source: "default" };
 }
 
-/** Реальный путь папки «Личного» (ключ сравнения, как у журнала и `ProjectIndex`). */
-export function personalKey(env: Env): string {
+/** Не принимаем симлинк на другой доверенный проект за прежнее «Личное». */
+function knownRoot(index: ProjectIndex, dir: string): boolean {
   try {
-    return toAbsPath(personalDir(env));
+    const real = toAbsPath(dir);
+    return real === join(toAbsPath(dirname(dir)), basename(dir)) && index.isTrusted(real);
   } catch {
-    return personalDir(env);
+    return false;
+  }
+}
+
+function legacyDirs(env: Env): string[] {
+  const docs = join(env.HOME || env.USERPROFILE || homedir(), "Documents", "Luna");
+  const osDir = env.LUNA_LEGACY_PERSONAL_DIR;
+  return osDir && osDir !== docs ? [osDir, docs] : [docs];
+}
+
+/** Ключ журнала. Подмена самого корня ссылкой не превращает её цель в «Личное». */
+export function personalKey(env: Env): string {
+  const dir = personalDir(env);
+  try {
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return join(toAbsPath(dirname(dir)), basename(dir));
+    }
+    return toAbsPath(dir);
+  } catch {
+    return dir;
   }
 }
 
@@ -93,15 +124,48 @@ export function materialsName(created: number, title: string): string {
 }
 
 /**
- * Создать папку «Личного» и отметить её доверенной. Возвращает реальный путь. Вызывается при
- * первой личной беседе: пользователь выбрал «Личное» сам, отдельного вопроса о доверии нет.
+ * Создать папку при явном выборе «Личного». Клиентам нужен свежий список проектов
+ * только при появлении папки или первой выдаче доверия.
  */
-export function ensurePersonal(env: Env, index: ProjectIndex): AbsPath {
+export function ensurePersonal(
+  env: Env,
+  index: ProjectIndex,
+): { workdir: AbsPath; changed: boolean } {
   const dir = personalDir(env);
-  mkdirSync(dir, { recursive: true });
+  const expected = toAbsPath(dir);
+  const created = mkdirSync(dir, { recursive: true, mode: 0o700 });
   const real = toAbsPath(dir);
-  if (!index.isTrusted(real)) index.trust(real);
-  return real;
+  if (!lstatSync(dir).isDirectory() || real !== expected) {
+    throw new Error("Invalid personal workspace");
+  }
+  const trusted = index.isTrusted(real);
+  if (!trusted) index.trust(real);
+  return { workdir: real, changed: !trusted || created !== undefined };
+}
+
+/**
+ * Восстановить только корень уже доверенного «Личного». Берём сохранённый реальный
+ * путь из индекса или журнала, не путь из запроса. Не выдаём доверие, не создаём
+ * родителей и папки материалов. При ошибке история остаётся доступна для чтения.
+ */
+export function restorePersonal(env: Env, trustedPath: string): boolean {
+  try {
+    if (existsSync(trustedPath)) return false;
+    const dir = personalDir(env);
+    // Произвольный путь из настроек может быть на отключённом диске.
+    // Автоматически воссоздаём только служебный корень и прежние стандартные пути.
+    const managed = [
+      join(userStateDir(env), "personal"),
+      ...legacyDirs(env),
+      env.LUNA_PERSONAL_DIR,
+    ];
+    if (!managed.includes(dir) || lstatSync(dir, { throwIfNoEntry: false })) return false;
+    if (toAbsPath(dir) !== trustedPath || toAbsPath(trustedPath) !== trustedPath) return false;
+    mkdirSync(trustedPath, { mode: 0o700 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Лежит ли `path` строго внутри `root` (реальные пути, симлинки раскрыты). */

@@ -1,7 +1,6 @@
 /** @jsxImportSource react */
 import type { CSSProperties } from "react";
 import type { OrbPrefs, OrbStatus } from "../../../shared/orb.ts";
-import { Icon } from "../components/Icon.tsx";
 import "./Sphere.css";
 
 /** Декоративная часть кнопки. Подпись и обработчики принадлежат обёртке. */
@@ -23,19 +22,7 @@ export function Sphere({ prefs, status }: { prefs: OrbPrefs; status: OrbStatus }
       style={style}
     >
       <span className="orb-halo" />
-      {(status === "working" || status === "waiting") && (
-        <>
-          <span className="orb-ring" />
-          <span className="orb-ring orb-outer" />
-        </>
-      )}
       <span className="orb-core" />
-      <span className="orb-light">
-        {status === "done" && <Icon name="check" />}
-        {status === "paused" && "Ⅱ"}
-        {status === "error" && "!"}
-        {status === "waiting" && "?"}
-      </span>
     </span>
   );
 }

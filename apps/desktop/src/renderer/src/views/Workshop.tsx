@@ -301,6 +301,8 @@ export function Workshop({
     );
   }
 
+  const showTasksButton = !left.width && !left.dragging;
+  const showInfoButton = opened !== null && !right.dragging && (compact || infoCollapsed);
   const settingsOpen = renderSettings !== null;
   const commands: { label: string; run: () => void }[] = [
     { label: "Открыть папку", run: () => void pick() },
@@ -426,35 +428,45 @@ export function Workshop({
           data-workdir={opened?.workdir}
           data-readonly={opened === null ? undefined : readOnly}
         >
-          {!left.width && !left.dragging && (
-            <button
-              ref={leftToggle}
-              type="button"
-              className="info-toggle btn btn--small tasks-open"
-              onClick={left.open}
-              title="Открыть панель задач"
-              aria-label="Открыть панель задач"
-            >
-              <Icon name="sidebar" size={16} />
-            </button>
-          )}
-          {opened !== null && !right.dragging && (compact || infoCollapsed) && (
+          {(showTasksButton || showInfoButton) && (
             <div className="workshop-main__bar">
-              <button
-                ref={infoToggle}
-                type="button"
-                className="btn btn--small info-toggle"
-                aria-expanded={showInfo}
-                aria-controls={showInfo ? infoId : undefined}
-                onClick={() => {
-                  if (compact) {
-                    if (infoOpen) closeInfo();
-                    else setInfoOpen(true);
-                  } else right.open();
-                }}
-              >
-                <Icon name="info" size={16} />О задаче
-              </button>
+              {showTasksButton && (
+                <button
+                  ref={leftToggle}
+                  type="button"
+                  className="info-toggle tasks-open"
+                  onClick={left.open}
+                  title="Открыть панель задач"
+                  aria-label="Открыть панель задач"
+                >
+                  <Icon name="sidebar" size={16} />
+                </button>
+              )}
+              {openedRow && renderTask && (
+                <span className="workshop-main__title" title={displayTitle(openedRow)}>
+                  {displayTitle(openedRow)}
+                </span>
+              )}
+              {showInfoButton && (
+                <button
+                  ref={infoToggle}
+                  type="button"
+                  className="info-toggle info-open"
+                  aria-label="О задаче"
+                  title="О задаче, агенты и изменения"
+                  aria-expanded={showInfo}
+                  aria-controls={showInfo ? infoId : undefined}
+                  onClick={() => {
+                    if (compact) {
+                      if (infoOpen) closeInfo();
+                      else setInfoOpen(true);
+                    } else right.open();
+                  }}
+                >
+                  <Icon name="sidebar" size={18} />
+                  <span>О задаче</span>
+                </button>
+              )}
             </div>
           )}
           {center}

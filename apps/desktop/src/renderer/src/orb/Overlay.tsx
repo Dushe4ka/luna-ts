@@ -12,9 +12,12 @@ import {
 import { FILE_ACCEPT } from "../components/useAttachmentDraft.ts";
 import { invalidFile } from "./orbMaterial.ts";
 import { type Dictation, localEngine, useMicAvailable } from "./preferences.ts";
-import { QuickPanel } from "./QuickPanel.tsx";
+import { orbStatusLabel, QuickPanel } from "./QuickPanel.tsx";
 import { Sphere } from "./Sphere.tsx";
 import "./overlay.css";
+
+// Резерв под плавное затухание тени входит в размер нативного окна.
+const gutter = 16;
 
 function command(c: OrbCommand) {
   window.luna.orbCommand?.(c);
@@ -149,10 +152,10 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
     const measure = () =>
       command({
         type: "resize",
-        width: view === "menu" ? 264 : prefs.width,
+        width: (view === "menu" ? 264 : prefs.width) + 2 * gutter,
         height:
           limit.height && root.offsetHeight >= limit.height
-            ? prefs.height
+            ? prefs.height + 2 * gutter
             : Math.ceil(root.offsetHeight),
       });
     const observer = new ResizeObserver(measure);
@@ -286,7 +289,8 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         type="button"
         className="orb-trigger"
         aria-label="Плавающая Луна"
-        title="Нажмите для ввода · Правая кнопка для меню"
+        aria-description={orbStatusLabel[status]}
+        title={`${orbStatusLabel[status]} · Нажмите для ввода · Правая кнопка для меню`}
         onPointerDown={(e) => {
           if (e.button === 0) {
             drag.current = { x: e.screenX, y: e.screenY, distance: 0 };
@@ -324,7 +328,8 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       className="orb-wrap"
       ref={wrap}
       style={{
-        maxHeight: limit.height || prefs.height,
+        padding: gutter,
+        maxHeight: limit.height || prefs.height + 2 * gutter,
         maxWidth: limit.width || screen.availWidth,
       }}
     >

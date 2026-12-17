@@ -229,7 +229,7 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
                   onClick={() => void startPersonal()}
                 >
                   <strong id="wizard-personal">Начать в Личном</strong>
-                  <span id="wizard-personal-hint">Создать задачу в отдельной папке Luna</span>
+                  <span id="wizard-personal-hint">Общаться с Luna без проекта</span>
                 </button>
               </div>
               <OutcomeLine outcome={outcome} />

@@ -2,7 +2,7 @@
 // своего сервера (размер и положение окна — в window.ts). Правило R1: рантайм-импорта `electron` нет — объекты подставляет index.ts.
 import type { ServerSupervisor } from "./server.ts";
 
-export type CloseDecision = "hide-to-dock" | "hide-to-tray" | "quit";
+export type CloseDecision = "hide-to-dock" | "hide-to-tray" | "minimize" | "quit";
 
 /** Подсказка при первом уходе в трей (Windows). */
 export const TRAY_HINT = "Luna продолжает работать в трее";
@@ -26,6 +26,8 @@ export interface CloseDeps {
   running(): number;
   /** Идёт выход из приложения: окно закрывается без вопросов. */
   quitting(): boolean;
+  firstRun: boolean;
+  minimize(): void;
   preventDefault(): void;
   hide(): void;
   /** Показать значок в трее (создать при первом вызове). */
@@ -38,6 +40,11 @@ export interface CloseDeps {
 /** Обработчик `close` окна: решение {@link decideClose}, подсказка трея — один раз. */
 export function handleClose(deps: CloseDeps): CloseDecision {
   if (deps.quitting()) return "quit";
+  if (deps.firstRun) {
+    deps.preventDefault();
+    deps.minimize();
+    return "minimize";
+  }
   const decision = decideClose(deps.platform, deps.running());
   if (decision === "quit") return decision;
   deps.preventDefault();

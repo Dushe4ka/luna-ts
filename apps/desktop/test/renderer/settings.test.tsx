@@ -508,7 +508,7 @@ describe("Проекты", () => {
     const q = within(view.container);
     // путь — коротко, полностью — в подсказке
     expect(q.getByTitle(SHOP).textContent).toBe("~/Мои проекты/сайт");
-    // «Личное» не убирается
+    expect(q.queryByTitle(PERSONAL)).toBeNull();
     expect(q.getAllByRole("button", { name: /Убрать из списка/ }).length).toBe(1);
     await click(q.getByRole("button", { name: "Убрать из списка: сайт" }));
     const dialog = within(view.baseElement).getByRole("alertdialog");

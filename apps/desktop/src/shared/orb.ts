@@ -89,6 +89,7 @@ export type OrbSnapshot = {
   paused: boolean;
 };
 export type OrbCommand =
+  | { type: "firstRun"; wizard: boolean }
   | { type: "configure"; prefs: OrbPrefs }
   | {
       type:

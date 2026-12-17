@@ -224,9 +224,12 @@ session_busy` (cancel it first).
 ### `GET /sessions?all=1` and session `status`
 
 Desktop clients list every trusted project at once: `?all=1` returns the visible
-sessions of all folders, each row also with `workdir`, `access` — the effective
-level: the session's own, otherwise the folder's from config (`[agent] access`,
-`[access.projects]`) — and, for an `error` status, `error` (the message). Every row, in both modes,
+sessions of all folders, each row also with `workdir`, `access` and, for an
+`error` status, `error` (the message). The `access` badge uses the session override
+or the user configuration (including `[access.projects]`). The overview skips
+project files to avoid permission prompts at startup. Opening a session via
+`/state` resolves its project settings. Authorization always uses the full policy.
+Every row, in both modes,
 carries `status`: `running`, `queued` (waits for a model slot, see
 `[model] max_concurrent`), `waiting` (an approval is pending), `done` and `error`
 (the last run finished and the result has not been seen), `idle`. `POST

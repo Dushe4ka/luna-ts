@@ -54,6 +54,7 @@ export const ExtensionList = z.object({
     .array(
       ExtensionItem.omit({ scope: true, revision: true }).extend({
         title: z.string(),
+        programStatus: z.enum(["found", "missing"]).optional(),
         configurable: z.boolean().optional(),
         configured: z.boolean().optional(),
         description: z.string(),

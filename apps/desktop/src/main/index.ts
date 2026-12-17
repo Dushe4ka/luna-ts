@@ -228,7 +228,7 @@ function showWindow(): void {
   const action = windowGate.request(hasWindow());
   if (action === "defer") return;
   if (action === "create") {
-    createWindow();
+    createWindow(true);
     return;
   }
   focusWindow();
@@ -250,7 +250,7 @@ function focusWindow(): void {
 
 /** Значок в трее (Windows/Linux): «Открыть Luna», «Выйти»; щелчок — окно. */
 function ensureTray(): void {
-  if (tray !== null) return;
+  if (tray !== null || !orbHost || orbHost.blocked()) return;
   const icon = nativeImage.createFromBitmap(trayBitmap(32), {
     width: 32,
     height: 32,
@@ -325,10 +325,6 @@ function setAppMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-/** Папка «Личного»: «Документы» ОС; заданный снаружи LUNA_PERSONAL_DIR (e2e) важнее. */
-const personalDirFor = (): string =>
-  process.env.LUNA_PERSONAL_DIR ?? join(app.getPath("documents"), "Luna");
-
 /** Папка «Личного» уже закреплена в конфиге сервера (или не требовалось). */
 let personalPinned = false;
 
@@ -340,7 +336,7 @@ function pinPersonalOnce(): void {
   const conn = supervisor?.current() ?? null;
   if (personalPinned || conn === null) return;
   personalPinned = true;
-  void pinPersonalDir(conn, personalDirFor()).then((done) => {
+  void pinPersonalDir(conn).then((done) => {
     if (!done) personalPinned = false;
   });
 }
@@ -348,9 +344,9 @@ function pinPersonalOnce(): void {
 function makeSupervisor(): ServerSupervisor {
   return new ServerSupervisor({
     binary: binaryFor(app.isPackaged, process.resourcesPath, repoRoot),
-    // окружение целиком: spawn с `env` заменяет его полностью; заданный снаружи
-    // LUNA_PERSONAL_DIR (e2e, временный каталог) сохраняется
-    env: { ...process.env, LUNA_PERSONAL_DIR: personalDirFor() },
+    // «Документы» ОС нужны только для поиска прежнего «Личного» без закреплённого пути.
+    // Явный LUNA_PERSONAL_DIR (в том числе e2e) передаётся как есть.
+    env: { ...process.env, LUNA_LEGACY_PERSONAL_DIR: join(app.getPath("documents"), "Luna") },
     logPath: join(app.getPath("logs"), "server.log"),
     onState: setServerState,
   });
@@ -400,7 +396,7 @@ const originOf = (url: string): string | null => {
 
 /** Создать главное окно; уже есть — ничего (окно одно). */
 let orbHost: ReturnType<typeof createOrbHost> | null = null;
-function createWindow(): void {
+function createWindow(showMain: boolean): void {
   if (hasWindow()) return;
   const saved = loadWindowState(windowStateFile(), screen.getAllDisplays());
   const win = new BrowserWindow({
@@ -424,7 +420,7 @@ function createWindow(): void {
     appOrigin,
     join(import.meta.dirname, "../preload/index.cjs"),
   );
-  win.once("ready-to-show", () => orbHost?.start());
+  win.once("ready-to-show", () => orbHost?.start(showMain));
   const id = win.webContents.id;
   win.on("closed", () => {
     loadedWith.delete(id);
@@ -452,13 +448,15 @@ function createWindow(): void {
   });
   // Windows: выход из системы/выключение — `close` может не прийти
   win.on("session-end", () => saveBounds(win));
-  // закрытие: macOS — в док, Windows с задачами — в трей (подсказка один раз), иначе выход
+  // До завершения мастера — системное сворачивание, затем обычные правила дока/трея.
   win.on("close", (event) => {
     saveBounds(win);
     handleClose({
       platform: process.platform,
       running: () => notifier.running(),
       quitting: () => quitting,
+      firstRun: orbHost?.blocked() === true,
+      minimize: () => win.minimize(),
       preventDefault: () => event.preventDefault(),
       hide: () => hideWindow(win),
       toTray: ensureTray,
@@ -641,7 +639,7 @@ async function onReady(): Promise<void> {
   // первое окно — ровно одно, даже если за время ожидания его просили показать
   const first = windowGate.started(hasWindow());
   if (first.create) {
-    createWindow();
+    createWindow(first.show);
     // окно покажется само на `ready-to-show`; запрос из второго запуска — ещё и вперёд
     if (first.show && process.platform === "darwin") app.focus({ steal: true });
   } else if (first.show) {

@@ -69,11 +69,21 @@ function Choice({
   );
 }
 
+function programHint(name: string, status: "found" | "missing") {
+  if (name === "wireshark")
+    return status === "found"
+      ? "TShark найден"
+      : "TShark не найден. Установите компонент TShark вместе с Wireshark и обновите список.";
+  return status === "found"
+    ? "IDA и IDALib найдены"
+    : "IDA с IDALib не найдена. Проверьте установку IDA Pro 9 и обновите список.";
+}
+
 const statuses = {
   connected: "Подключён",
   error: "Ошибка подключения",
   offline: "Офлайн",
-  pending: "Ожидает подключения",
+  pending: "Подключение при следующем сообщении",
 };
 function hint(item: ExtensionItem, project: string) {
   return [
@@ -318,6 +328,9 @@ export function Extensions({
                                 label={item.title}
                                 hint={[
                                   item.description,
+                                  !item.shadowed &&
+                                    item.programStatus &&
+                                    programHint(item.name, item.programStatus),
                                   item.shadowed
                                     ? `В этом проекте приоритет у расширения с тем же именем «${item.name}».`
                                     : item.enabled && item.status && statuses[item.status],

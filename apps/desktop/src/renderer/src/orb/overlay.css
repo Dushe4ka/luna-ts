@@ -27,3 +27,27 @@ html[data-overlay="orb"] #root {
   display: flex;
   flex-direction: column;
 }
+
+/* Прозрачные пиксели по всему периметру обоих окон, включая крайние размеры и анимацию. */
+html[data-overlay="orb"] #root {
+  mask-image: radial-gradient(circle closest-side, black 73%, transparent 99%);
+}
+.orb-wrap {
+  --fade: 14px;
+  mask-image:
+    linear-gradient(
+      to right,
+      transparent 1px,
+      black var(--fade),
+      black calc(100% - var(--fade)),
+      transparent calc(100% - 1px)
+    ),
+    linear-gradient(
+      to bottom,
+      transparent 1px,
+      black var(--fade),
+      black calc(100% - var(--fade)),
+      transparent calc(100% - 1px)
+    );
+  mask-composite: intersect;
+}
