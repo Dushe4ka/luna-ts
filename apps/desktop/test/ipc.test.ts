@@ -563,6 +563,25 @@ describe("Документы чата", () => {
     expect(opened).toEqual([file, file]);
   });
 
+  test("полный путь через имя папки, с которым сервер открыл проект", async () => {
+    const alias = join(tmp, "Проект");
+    symlinkSync(root, alias, process.platform === "win32" ? "junction" : "dir");
+    touch("План.pdf");
+    const { describeDocuments } = projectDocuments({
+      session: async () => ({ workdir: alias }),
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    });
+    const doc = { path: "План.pdf", size: 0 };
+    expect(
+      await describeDocuments("task", [
+        join(alias, doc.path),
+        join(root, doc.path),
+        join(outside, "secret.txt"),
+      ]),
+    ).toEqual([doc, doc, null]);
+  });
+
   test("запрещены выход из проекта, исполняемые файлы, ссылки, папки, UNC, ADS и URL", async () => {
     const { describeDocuments, openDocument, opened } = setup();
     const bad = [

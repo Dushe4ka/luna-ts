@@ -17,23 +17,30 @@ async function scope(session: SessionFolder) {
   const { workdir, materials } = session;
   if (!isAbsolute(workdir) || /^[\\/]{2}/.test(workdir)) return null;
   const project = await realpath(workdir);
-  if (!("materials" in session)) return { project, root: project };
+  if (!("materials" in session)) return { project, root: project, workdir };
   if (typeof materials !== "string" || !isWithin(materials, workdir)) return null;
   const root = join(project, basename(materials));
   if (!(await lstat(root)).isDirectory() || (await realpath(root)) !== root) return null;
-  return { project, root };
+  return { project, root, workdir };
 }
 
-async function inspect(folder: { project: string; root: string }, input: string) {
+async function inspect(folder: NonNullable<Awaited<ReturnType<typeof scope>>>, input: string) {
   const path = documentPath(input);
   if (!path) return null;
-  const { project, root } = folder;
-  const relativeToProject = project !== root && path.startsWith(`${basename(root)}/`);
-  const target = resolve(relativeToProject ? project : root, path);
-  if (!isWithin(target, root) || !documentPath(relative(root, target))) return null;
+  const { project, root, workdir } = folder;
+  // Windows может вернуть другое написание диска или каталога после realpath.
+  // Переносим только относительный остаток пути на проверенный корень сервера.
+  const absolute = isAbsolute(path);
+  const base = absolute && isWithin(path, workdir) ? workdir : project;
+  const fromProject = absolute || (project !== root && path.startsWith(`${basename(root)}/`));
+  if (absolute && !isWithin(path, base)) return null;
+  const target = resolve(fromProject ? project : root, absolute ? relative(base, path) : path);
+  if (!isWithin(target, root)) return null;
+  const local = relative(root, target);
+  if (!documentPath(local)) return null;
   // Не идём по ссылкам даже в промежуточных каталогах (включая сетевые назначения).
   let file = root;
-  for (const part of relative(root, target).split(sep)) {
+  for (const part of local.split(sep)) {
     file = join(file, part);
     const info = await lstat(file);
     if (file !== target) {
