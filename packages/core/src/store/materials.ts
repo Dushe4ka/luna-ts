@@ -14,7 +14,12 @@ import {
 import { open, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Material, MaterialList, Submission } from "@luna/protocol";
+import {
+  MAX_MESSAGE_FILES,
+  type Material,
+  type MaterialList,
+  type Submission,
+} from "@luna/protocol";
 
 const MiB = 1024 * 1024;
 export const DOCUMENT_LIMIT = 25 * MiB;
@@ -538,7 +543,10 @@ export class MaterialStore {
   }
 
   resolveAttachments(sessionId: string, materialIds: readonly string[]): Material[] {
-    if (materialIds.length > 10 || new Set(materialIds).size !== materialIds.length) {
+    if (
+      materialIds.length > MAX_MESSAGE_FILES ||
+      new Set(materialIds).size !== materialIds.length
+    ) {
       throw new MaterialStoreError(400, "bad_request");
     }
     const items = materialIds.map((id) => {

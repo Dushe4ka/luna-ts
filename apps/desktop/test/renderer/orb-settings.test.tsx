@@ -87,7 +87,16 @@ test("Вложение, ответ и выход из примера не выз
   const { ui, button } = setup();
   fireEvent.click(button("Быстрая панель"));
   fireEvent.click(button("Прикрепить файл"));
-  expect(ui.getByText("Заметки.md")).toBeTruthy();
+  fireEvent.click(ui.getByRole("button", { name: /^Вложения.*Заметки\.md/ }));
+  const preview = button("Посмотреть Заметки.md");
+  fireEvent.click(preview);
+  const dialog = ui.getByRole("dialog", { name: "Заметки.md" });
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(ui.getByRole("textbox")).toBeTruthy();
+  fireEvent.click(button("Закрыть просмотр"));
+  expect(ui.queryByRole("dialog")).toBeNull();
+  fireEvent.input(ui.getByRole("slider", { name: "Ширина окна" }), { target: { value: "340" } });
+  expect(button("Посмотреть Заметки.md")).toBe(preview);
   fireEvent.click(button("Отправить"));
   expect(ui.getByText(/На встрече договорились/)).toBeTruthy();
   fireEvent.click(button("Копировать"));

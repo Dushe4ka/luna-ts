@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { AgentRun, Material } from "@luna/protocol";
+import { AgentChat, AgentRun, Material } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
@@ -47,6 +47,9 @@ export interface EventRecord {
 }
 
 const DDL = [
+  `CREATE TABLE IF NOT EXISTS agent_chats(
+    session_id TEXT NOT NULL, run_id TEXT NOT NULL, messages TEXT NOT NULL,
+    PRIMARY KEY (session_id,run_id))`,
   `CREATE TABLE IF NOT EXISTS agent_activity(
     session_id TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (session_id,run_id))`,
@@ -146,6 +149,23 @@ export class EventLog {
       .query(`INSERT OR REPLACE INTO agent_activity(session_id,run_id,payload)
       SELECT id, ?, ? FROM sessions WHERE id = ?`)
       .run(run.id, JSON.stringify(AgentRun.parse(run)), run.sessionId);
+  }
+
+  /** Лента не попадает в общий список запусков. При resume у того же ребёнка новый run_id. */
+  recordAgentChat(sessionId: string, runId: string, messages: AgentChat["messages"]): void {
+    this.db
+      .query(`INSERT OR REPLACE INTO agent_chats(session_id, run_id, messages)
+        SELECT session_id, run_id, ? FROM agent_activity WHERE session_id = ? AND run_id = ?`)
+      .run(JSON.stringify(messages), sessionId, runId);
+  }
+
+  agentMessages(sessionId: string, runId: string): AgentChat["messages"] {
+    const row = this.db
+      .query<{ messages: string }, [string, string]>(
+        "SELECT messages FROM agent_chats WHERE session_id = ? AND run_id = ?",
+      )
+      .get(sessionId, runId);
+    return row ? AgentChat.shape.messages.parse(JSON.parse(row.messages)) : [];
   }
 
   activity(id: string): AgentRun[] {
@@ -351,6 +371,7 @@ export class EventLog {
       );
       for (const sid of doomed.reverse()) {
         for (const material of materialsBySession.all(sid)) materialIds.push(material.id);
+        this.db.query("DELETE FROM agent_chats WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM agent_activity WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM events WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM sessions WHERE id = ?").run(sid);

@@ -1,7 +1,12 @@
 /** @jsxImportSource react */
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { OrbAction, OrbStatus, QuickProps } from "../../../shared/orb.ts";
 import { MaterialDetails } from "../components/AttachmentCards.tsx";
+import {
+  AttachmentGroup,
+  FilePreviewButton,
+  FileThumbnail,
+} from "../components/AttachmentGroup.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
 import "./QuickPanel.css";
@@ -91,41 +96,6 @@ function fileId(file: File) {
   return id;
 }
 
-function FileCard({ file, remove }: { file: File; remove: () => void }) {
-  const [url, setUrl] = useState("");
-  const image = /\.(png|jpe?g)$/i.test(file.name);
-  useEffect(() => {
-    if (!image) return;
-    const src = URL.createObjectURL(file);
-    setUrl(src);
-    return () => URL.revokeObjectURL(src);
-  }, [file, image]);
-  const kind = /\.(xlsx|csv)$/i.test(file.name)
-    ? "sheet"
-    : /\.(pdf|pptx)$/i.test(file.name)
-      ? "print"
-      : "text";
-  return (
-    <li className="oq-file" data-kind={kind}>
-      {image && url ? (
-        <img src={url} alt="" onError={() => setUrl("")} />
-      ) : (
-        <span className="oq-doc">
-          <Icon name="journal" size={21} />
-        </span>
-      )}
-      <MaterialDetails name={file.name} size={file.size} />
-      <button
-        type="button"
-        title={`Убрать ${file.name}`}
-        aria-label={`Убрать файл ${file.name}`}
-        onClick={remove}
-      >
-        <Icon name="close" size={16} />
-      </button>
-    </li>
-  );
-}
 export function QuickPanel(props: QuickProps) {
   const { prefs, status, view, text, onText, files, answer, micAvailable, preview, onAction } =
     props;
@@ -136,7 +106,13 @@ export function QuickPanel(props: QuickProps) {
   const busy = status === "working" || status === "waiting";
   const mic = prefs.mic && micAvailable;
   const listening = mic && props.listening;
-  const hasFiles = files.length > 0;
+  const attachments = files.map((file) => ({
+    key: fileId(file),
+    name: file.name,
+    size: file.size,
+    file,
+  }));
+  const hasFiles = attachments.length > 0;
   const canSend = !busy && !paused && !listening && Boolean(text.trim() || hasFiles);
   const shortcuts = !listening && status === "idle" && (tools || hasFiles);
   function button(action: OrbAction, label: string) {
@@ -245,11 +221,32 @@ export function QuickPanel(props: QuickProps) {
         </div>
       )}
       {hasFiles && (
-        <ul className="oq-files" aria-label={`Вложения (${files.length})`}>
-          {files.map((file, index) => (
-            <FileCard key={fileId(file)} file={file} remove={() => onAction("remove", index)} />
+        <AttachmentGroup files={attachments} label="Вложения">
+          {attachments.map(({ key, name, size, file }, index) => (
+            <li key={key} className="oq-file">
+              <FilePreviewButton name={name} size={size} file={file} title={name}>
+                <FileThumbnail name={name} file={file} />
+                <MaterialDetails compact name={name} size={size} />
+              </FilePreviewButton>
+              <button
+                type="button"
+                className="btn btn--small material__remove"
+                title={`Убрать ${name}`}
+                aria-label={`Убрать файл ${name}`}
+                onClick={(event) => {
+                  const row = event.currentTarget.parentElement;
+                  const next = row?.nextElementSibling ?? row?.previousElementSibling;
+                  (
+                    next?.querySelector<HTMLButtonElement>(".material__remove") ?? field.current
+                  )?.focus();
+                  onAction("remove", index);
+                }}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </li>
           ))}
-        </ul>
+        </AttachmentGroup>
       )}
       {shortcuts && (
         <div className="oq-row">

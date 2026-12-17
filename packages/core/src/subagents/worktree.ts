@@ -335,7 +335,8 @@ export class SubagentRepo {
       }
     }
     secureStatePath(this.stateDir, this.gitDir, this.root, false, off);
-    resetRepo(this.gitDir);
+    // init.lock защищает только создание. Сброс hooks и конфига выполняет git()
+    // под общей блокировкой worktree, иначе можно задеть уже работающий процесс.
   }
 
   /**

@@ -1,5 +1,7 @@
 // Контракт моста main <-> renderer (общий для preload и renderer).
 
+import type { DocumentAction, ProjectDocument } from "./documents.ts";
+
 export type ServerConnection = { url: string; token: string; version: string };
 
 export type ServerState =
@@ -50,6 +52,8 @@ export interface LunaBridge {
   saveResultAs?(sessionId: string, id: string): Promise<"saved" | "cancelled">;
   /** Вызвать сразу из dragstart. false — main отклонил запуск перетаскивания. */
   startResultDrag?(handle: string): Promise<boolean>;
+  describeDocuments?(sessionId: string, paths: string[]): Promise<(ProjectDocument | null)[]>;
+  openDocument?(sessionId: string, path: string, action: DocumentAction): Promise<boolean>;
   /** «Показать в папке». */
   openPath(path: string): Promise<void>;
   /** Открыть ссылку в системном браузере; в офлайне — скопировать в буфер обмена. */
@@ -90,6 +94,8 @@ export const IPC = {
   prepareResultExport: "luna:prepare-result-export",
   saveResultAs: "luna:save-result-as",
   startResultDrag: "luna:start-result-drag",
+  describeDocuments: "luna:describe-documents",
+  openDocument: "luna:open-document",
   openPath: "luna:open-path",
   openExternal: "luna:open-external",
   listFiles: "luna:list-files",

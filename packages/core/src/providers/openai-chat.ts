@@ -12,6 +12,7 @@ import { arr, type Json, num, obj, str } from "./json.ts";
 import {
   DEFAULT_RETRY,
   defaultSleep,
+  isContextOverflow,
   malformed,
   type RetryPolicy,
   truncated,
@@ -176,9 +177,10 @@ export class OpenAIChat implements Provider {
       }
       if (chunk.error) {
         const err = chunk.error;
+        const message = typeof err === "string" ? err : str(obj(err).message, "unknown error");
         throw new ProviderError(
-          `stream error: ${typeof err === "string" ? err : str(obj(err).message, "unknown error")}`,
-          "server",
+          `stream error: ${message}`,
+          isContextOverflow(message) ? "context_length" : "server",
         );
       }
       if (chunk.usage) yield { type: "usage", usage: parseOpenAIUsage(obj(chunk.usage)) };

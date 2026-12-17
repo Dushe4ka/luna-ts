@@ -1,7 +1,15 @@
 // Проекты и задачи «Мастерской»: поток статусов ProjectsStore, выбор проекта и задачи.
 import { type LunaClient, type ProjectRow, ServerError, type SessionStatusRow } from "@luna/client";
 import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { settingsChanged } from "./settings.ts";
 
 /** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
@@ -45,6 +53,13 @@ export interface OpenTask {
   projectRoot?: string;
 }
 
+/** Живёт в окне, переживает смену ленты. До ответа сервера у черновика ещё нет id. */
+export interface TextDraft {
+  text: string;
+  focus?: boolean;
+  selection?: [number, number];
+}
+
 export type TaskFilter = "all" | "active" | "waiting";
 
 export interface ProjectsApi extends ProjectsView {
@@ -62,6 +77,7 @@ export interface ProjectsApi extends ProjectsView {
   actionError: string | null;
   /** Новая задача создаётся: кнопка показывает ожидание до ответа сервера. */
   creating: boolean;
+  textDraft: TextDraft | undefined;
   /** Папки добавляются (выбор или перетаскивание). */
   adding: boolean;
   select(key: string): void;
@@ -178,8 +194,25 @@ export function useProjects(
   const [opened, setOpened] = useState<OpenTask | null>(null);
   const [personalDir, setPersonalDir] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [creatingTask, setCreatingTask] = useState(false);
   const [adding, setAdding] = useState(false);
+  const drafts = useRef(new Map<string, TextDraft>());
+  const retries = useRef(new Map<string, TextDraft>());
+  // Один объект на запрос: даже при возврате в тот же проект старый ответ не меняет выбор.
+  const creating = useRef<{ project: string } | null>(null);
+  const [creatingTask, setCreatingTask] = useState<TextDraft | null>(null);
+
+  const leaveCreation = useCallback(() => {
+    creating.current = null;
+    setCreatingTask(null);
+  }, []);
+  const open = useCallback(
+    (task: OpenTask) => {
+      leaveCreation();
+      if (!drafts.current.has(task.id)) drafts.current.set(task.id, { text: "" });
+      setOpened(task);
+    },
+    [leaveCreation],
+  );
 
   const rail = useMemo<RailItem[]>(() => {
     const personalRow = view.projects.find((p) => p.kind === "personal");
@@ -240,6 +273,7 @@ export function useProjects(
     if (!client || !row) throw new Error("unavailable");
     if (title === null) {
       await client.deleteSession(id);
+      drafts.current.delete(id);
       setOpened((current) => (current?.id === id ? null : current));
     } else {
       await client.renameSession(id, title);
@@ -281,56 +315,70 @@ export function useProjects(
     });
   }, [client, openedId, openedStatus, openedReadOnly]);
 
-  const select = useCallback((key: string) => {
-    setChosen(key);
-    setOpened(null);
-    setActionError(null);
-  }, []);
+  const select = useCallback(
+    (key: string) => {
+      leaveCreation();
+      setChosen(key);
+      setOpened(null);
+      setActionError(null);
+    },
+    [leaveCreation],
+  );
 
   const openTask = useCallback(
     (id: string) => {
       const row = tasks.find((t) => t.id === id);
       if (row !== undefined)
-        setOpened(
+        open(
           row.projectRoot === undefined
             ? { id, workdir: row.workdir }
             : { id, workdir: row.workdir, projectRoot: row.projectRoot },
         );
     },
-    [tasks],
+    [tasks, open],
   );
 
-  // создание уже идёт: второй щелчок до ответа сервера не создаёт вторую сессию
-  const activeProject = useRef(selected);
-  useEffect(() => {
-    activeProject.current = selected;
-  }, [selected]);
-  const creating = useRef(false);
+  // В том числе при исчезновении проекта из живого списка.
+  useLayoutEffect(() => {
+    const request = creating.current;
+    if (request && (!selectedItem?.exists || request.project !== selectedItem.key)) leaveCreation();
+  }, [selectedItem, leaveCreation]);
+
   const createTask = useCallback(
     async (isolated: boolean) => {
       if (isolated && selectedItem?.kind !== "project") return;
       if (client === null || selectedItem === null || !selectedItem.exists) return;
       if (creating.current) return;
-      creating.current = true;
-      setCreatingTask(true);
+      const key = JSON.stringify([selectedItem.key, isolated]);
+      const draft: TextDraft = retries.current.get(key) ?? { text: "" };
+      retries.current.delete(key);
+      draft.focus = true;
+      const request = { project: selectedItem.key };
+      creating.current = request;
+      setCreatingTask(draft);
       setActionError(null);
       try {
+        let made: OpenTask;
         if (selectedItem.kind === "personal") {
-          // папку материалов создаёт сервер при первой записи — приложение её не трогает
-          const made = await client.createPersonalSession();
+          made = await client.createPersonalSession();
           setPersonalDir(made.workdir);
-          setOpened({ id: made.id, workdir: made.workdir });
-        } else if (selectedItem.workdir !== null) {
-          if (isolated) {
-            const made = await client.createIsolatedSession(selectedItem.workdir);
-            if (activeProject.current === selectedItem.key) setOpened(made);
-            return;
-          }
-          const id = await client.createSession(selectedItem.workdir);
-          setOpened({ id, workdir: selectedItem.workdir });
+        } else {
+          const { workdir } = selectedItem;
+          if (workdir === null) return;
+          made = isolated
+            ? await client.createIsolatedSession(workdir)
+            : { id: await client.createSession(workdir), workdir };
         }
+        // Даже после ухода текст принадлежит созданной задаче, но выбор уже другой.
+        drafts.current.set(made.id, draft);
+        if (creating.current !== request) {
+          draft.focus = false;
+          return;
+        }
+        setOpened(made);
       } catch (err) {
-        if (isolated && activeProject.current !== selectedItem.key) return;
+        if (draft.text) retries.current.set(key, draft);
+        if (creating.current !== request) return;
         const code = err instanceof ServerError ? err.code : undefined;
         if (isolated && code === "not_git") {
           setActionError(
@@ -340,22 +388,24 @@ export function useProjects(
           setActionError("Git не смог создать рабочую копию. Проверьте доступ к папке проекта.");
         } else setActionError(errorText(err));
       } finally {
-        creating.current = false;
-        setCreatingTask(false);
+        if (creating.current === request) leaveCreation();
       }
     },
-    [client, selectedItem],
+    [client, selectedItem, leaveCreation],
   );
 
   const newTask = useCallback(() => createTask(false), [createTask]);
   const newIsolatedTask = useCallback(() => createTask(true), [createTask]);
 
-  const openPersonal = useCallback((task: OpenTask) => {
-    setChosen(PERSONAL_KEY);
-    setPersonalDir(task.workdir);
-    setOpened(task);
-    setActionError(null);
-  }, []);
+  const openPersonal = useCallback(
+    (task: OpenTask) => {
+      setChosen(PERSONAL_KEY);
+      setPersonalDir(task.workdir);
+      open(task);
+      setActionError(null);
+    },
+    [open],
+  );
 
   const addProjects = useCallback(
     async (workdirs: readonly string[]) => {
@@ -374,13 +424,12 @@ export function useProjects(
         }
       }
       if (added !== null) {
-        setChosen(added);
-        setOpened(null);
+        select(added);
       }
       setAdding(false);
       setActionError(errors.length === 0 ? null : errors.join("\n"));
     },
-    [client],
+    [client, select],
   );
 
   const addProject = useCallback((workdir: string) => addProjects([workdir]), [addProjects]);
@@ -395,7 +444,8 @@ export function useProjects(
     openedTask: opened,
     busy,
     actionError,
-    creating: creatingTask,
+    creating: creatingTask !== null,
+    textDraft: creatingTask ?? (opened ? drafts.current.get(opened.id) : undefined),
     adding,
     select,
     openTask,

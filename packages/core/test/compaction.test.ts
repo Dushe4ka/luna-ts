@@ -9,7 +9,10 @@ import {
   type CatalogEntries,
   Compactor,
   contextEntries,
+  contextSizes,
+  defineTool,
   EventLog,
+  errorFromResponse,
   estimateTokens,
   FakeProvider,
   type HookResult,
@@ -17,6 +20,8 @@ import {
   type ModelEvent,
   type ModelRequest,
   ModelRoles,
+  OpenAIChat,
+  ok,
   Policy,
   type Provider,
   ProviderError,
@@ -33,6 +38,7 @@ import {
   TurnEvent as TurnEventSchema,
   userMessage,
 } from "@luna/protocol";
+import { z } from "zod";
 import { pyJsonDumpsAscii } from "../src/policy/pystr.ts";
 
 let dir: string;
@@ -524,5 +530,233 @@ describe("compaction in the loop", () => {
     });
     const events = await all(a.run(session, { text: "next" }));
     expect(events.some((e) => e.event === "compacted")).toBe(true);
+  });
+});
+
+const overflowText =
+  "LiteLLM.ContextWindowExceededError:litellm.BadRequestError: Context WindowExceededError:OpenAI exception - request (102010 tokens) exceeds the lable context size (88832 tokens) try increasing it model = qwen3.8-27b context_window_fallbacks=None.Fallbacks=None";
+const overflow = () => new ProviderError(overflowText, "context_length", 400);
+
+describe("context overflow recovery", () => {
+  test("extracts only credible token counts, including LiteLLM's misspelled label", () => {
+    expect(contextSizes(overflowText)).toEqual({ requested: 102010, window: 88832 });
+    expect(contextSizes(overflowText.replace("88832", "0"))).toBeNull();
+    expect(contextSizes(overflowText.replace("88832", "102011"))).toBeNull();
+    expect(contextSizes("model qwen3.8-27b max_tokens=4000")).toBeNull();
+    for (const status of [400, 413, 422, 502]) {
+      const err = errorFromResponse(status, overflowText, new Headers());
+      expect(err.kind).toBe("context_length");
+      expect(err.retryable).toBe(false);
+    }
+    expect(errorFromResponse(429, overflowText, new Headers()).kind).toBe("rate_limit");
+    expect(errorFromResponse(403, overflowText, new Headers()).kind).toBe("auth");
+  });
+
+  test("an SSE overflow bypasses the adapter's ordinary server retries", async () => {
+    let attempts = 0;
+    const provider = new OpenAIChat({
+      apiKey: null,
+      sleep: async () => {},
+      fetch: async () => {
+        attempts++;
+        return new Response(`data: ${JSON.stringify({ error: { message: overflowText } })}\n\n`);
+      },
+    });
+    const events = await all(makeAgent(provider).run(session, { text: "next" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(attempts).toBe(1);
+  });
+
+  test("LiteLLM: shrink both the summary input and the actual chat payload, even within keepTurns", async () => {
+    const s = Session.create(log, ws.root);
+    const original = "фрагмент ".repeat(32_000);
+    s.append("turn_started", { turn_id: "old" });
+    s.append("user", { message: user(original) });
+    const bodies: string[] = [];
+    const provider = new OpenAIChat({
+      apiKey: null,
+      name: "custom",
+      fetch: async (_, init) => {
+        bodies.push(String(init.body));
+        if (bodies.length === 1)
+          return new Response(JSON.stringify({ error: { message: overflowText } }), {
+            status: 400,
+          });
+        const content = bodies.length === 2 ? "short summary" : "done";
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`,
+        );
+      },
+    });
+    const agent = makeAgent(provider, {}, { compactor: new Compactor(), maxSteps: 1 });
+    const events = await all(agent.run(s, { text: "continue" }));
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(events.filter((e) => e.event === "compacted")).toHaveLength(1);
+    expect(bodies).toHaveLength(3);
+    expect(bodies[1]).toContain(SUMMARY_PROMPT.slice(0, 30));
+    const rejectedLength = (bodies[0] as string).length;
+    expect(bodies[1]?.length).toBeLessThan(rejectedLength * 0.65);
+    expect(bodies[2]?.length).toBeLessThan(rejectedLength * 0.1);
+    expect(bodies[2]).toContain("short summary");
+    expect(bodies[2]).toContain("continue");
+    expect(s.records().find((r) => r.type === "user")?.payload.message).toEqual(user(original));
+    expect(s.records().some((r) => r.type === "turn_error")).toBe(false);
+  });
+
+  test("the reported window lowers the next automatic threshold only for the affected model", async () => {
+    const main = new FakeProvider([
+      [
+        new ProviderError(
+          "request (1600 tokens) exceeds the context size (1400 tokens)",
+          "context_length",
+        ),
+      ],
+      FakeProvider.text("first summary"),
+      FakeProvider.text("done"),
+      FakeProvider.text("next summary"),
+      FakeProvider.text("done"),
+    ]);
+    const compactor = new Compactor();
+    const agent = makeAgent(main, {}, { compactor });
+    await all(agent.run(session, { text: "next" }));
+    appendTurns(sid, 6, 12);
+    const other = makeAgent(main, {}, { model: "other", compactor });
+    expect(await all(compactor.maybeCompact(other, session))).toEqual([]);
+    const events = await all(agent.run(session, { text: "again" }));
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(main.requests[3]?.system).toBe(SUMMARY_PROMPT);
+    const summary = main.requests[3] as ModelRequest;
+    expect(estimateTokens(summary) + (summary.maxTokens ?? 0)).toBeLessThan(1400);
+    expect(sentText(main, 4)).toContain("next summary");
+  });
+
+  test("one long turn: sends shorter tool results, keeps pairs and originals across steps", async () => {
+    const s = Session.create(log, ws.root);
+    let runs = 0;
+    const output = `start${"я".repeat(28_000)}end`;
+    const tool = defineTool({
+      name: "once",
+      description: "Produce output.",
+      params: z.object({}),
+      run: async () => {
+        runs++;
+        return ok(output);
+      },
+    });
+    const main = new FakeProvider([
+      FakeProvider.call("once", {}, "id1"),
+      [overflow()],
+      FakeProvider.call("missing", {}, "id2"),
+      FakeProvider.text("done"),
+    ]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor(), tools: [tool] });
+    const events = await all(agent.run(s, { text: "go" }));
+    expect(events.at(-1)?.event).toBe("turn_done");
+    expect(runs).toBe(1);
+    expect(main.requests).toHaveLength(4);
+    for (const request of main.requests.slice(2)) {
+      expect(estimateTokens(request)).toBeLessThan(
+        estimateTokens(main.requests[1] as ModelRequest) * 0.65,
+      );
+      expect(request.messages.slice(0, 3).map((m) => m.role)).toEqual([
+        "user",
+        "assistant",
+        "tool",
+      ]);
+      expect(request.messages[2]?.content[0]).toMatchObject({
+        type: "tool_result",
+        call_id: "id1",
+      });
+      expect(JSON.stringify(request.messages)).toContain("start");
+      expect(JSON.stringify(request.messages)).toContain("end");
+    }
+    expect(JSON.stringify(main.requests[1]?.messages)).toContain(output);
+    expect(JSON.stringify(s.messages())).toContain(output);
+    expect(s.records().filter((r) => r.type === "user")).toHaveLength(1);
+  });
+
+  test("repeated overflow is terminal, even when the retry produces a tool call first", async () => {
+    const main = new FakeProvider([
+      [overflow()],
+      FakeProvider.text("S"),
+      FakeProvider.call("missing", {}),
+      [overflow()],
+    ]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor() });
+    const events = await all(agent.run(session, { text: "next" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(main.requests).toHaveLength(4);
+    expect(session.records().filter((r) => r.type === "turn_error")).toHaveLength(1);
+  });
+
+  test("a failed summary leaves the original context error and history intact", async () => {
+    const main = new FakeProvider([[overflow()], [new ProviderError("summary failed", "server")]]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor() });
+    const before = messages();
+    const events = await all(agent.run(session, { text: "next" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(main.requests).toHaveLength(2);
+    expect(messages()).toEqual([...before, user("next")]);
+  });
+
+  test("a second overflow on the retry ends the turn once", async () => {
+    const main = new FakeProvider([[overflow()], FakeProvider.text("S"), [overflow()]]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor() });
+    const events = await all(agent.run(session, { text: "next" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(events.filter((e) => e.event === "error")).toHaveLength(1);
+    expect(main.requests).toHaveLength(3);
+  });
+
+  test("an oversized summary is neither committed nor retried", async () => {
+    const main = new FakeProvider([[overflow()], FakeProvider.text("S".repeat(10_000))]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor() });
+    const before = messages();
+    const events = await all(agent.run(session, { text: "next" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(main.requests).toHaveLength(2);
+    expect(messages()).toEqual([...before, user("next")]);
+  });
+
+  test("emergency compaction respects pre_compact and leaves the cut untouched", async () => {
+    const hooks = new Hooks();
+    hooks.add("pre_compact", async () => ({ block: true, message: "no summary" }));
+    const main = new FakeProvider([[overflow()]]);
+    const agent = makeAgent(main, { hooks }, { compactor: new Compactor() });
+    const events = await all(agent.run(session, { text: "next" }));
+    expect(events.some((e) => noticeText(e).includes("no summary"))).toBe(true);
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(main.requests).toHaveLength(1);
+    expect(session.records().some((r) => r.type === "compacted")).toBe(false);
+  });
+
+  test("cancelling the summary cancels the turn without a retry", async () => {
+    const ac = new AbortController();
+    const blocking = new BlockingProvider();
+    const main = new FakeProvider([[overflow()]]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor({ provider: blocking }) });
+    const done = all(agent.run(session, { text: "go" }, ac.signal));
+    await blocking.started.promise;
+    ac.abort();
+    const events = await done;
+    expect(events.at(-1)?.event).toBe("cancelled");
+    expect(main.requests).toHaveLength(1);
+    expect(session.records().some((r) => r.type === "compacted" || r.type === "turn_error")).toBe(
+      false,
+    );
+  });
+
+  test("no retry after a delta, or when there is only the current user input", async () => {
+    const main = new FakeProvider([
+      [{ type: "text_delta", text: "partial" }, overflow()],
+      [overflow()],
+    ]);
+    const agent = makeAgent(main, {}, { compactor: new Compactor() });
+    await all(agent.run(session, { text: "next" }));
+    expect(texts().at(-1)).toBe("partial");
+    const fresh = Session.create(log, ws.root);
+    const events = await all(agent.run(fresh, { text: "only" }));
+    expect(events.at(-1)).toMatchObject({ event: "error", kind: "context_length" });
+    expect(main.requests).toHaveLength(2);
   });
 });

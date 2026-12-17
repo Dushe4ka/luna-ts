@@ -74,6 +74,30 @@ const CONTEXT_MARKERS = [
   "input is too long",
 ];
 
+/** Только явно подписанные размеры, без догадок по цифрам из имён моделей и fallback. */
+export function contextSizes(message: string): { requested: number; window: number } | null {
+  const match =
+    /request\s*\((\d+) tokens\)\s+exceeds [^\n]{0,64}context size\s*\((\d+) tokens\)/i.exec(
+      message,
+    );
+  if (!match) return null;
+  const requested = Number(match[1]);
+  const window = Number(match[2]);
+  return Number.isSafeInteger(requested) &&
+    Number.isSafeInteger(window) &&
+    requested > window &&
+    window > 0
+    ? { requested, window }
+    : null;
+}
+
+/** LiteLLM иногда возвращает явное превышение окна внутри SSE или HTTP 5xx. */
+export function isContextOverflow(message: string): boolean {
+  return (
+    /context[ _]?(?:window|length)[ _]?exceeded/i.test(message) || contextSizes(message) !== null
+  );
+}
+
 function errorMessage(body: string): string {
   let data: unknown;
   try {
@@ -116,6 +140,7 @@ export function errorFromResponse(status: number, body: string, headers: Headers
   let kind: ProviderErrorKind;
   if (status === 401 || status === 403) kind = "auth";
   else if (status === 429) kind = "rate_limit";
+  else if (isContextOverflow(message)) kind = "context_length";
   else if ([400, 413, 422].includes(status) && CONTEXT_MARKERS.some((m) => lowered.includes(m)))
     kind = "context_length";
   else if (status >= 400 && status < 500) kind = "bad_request";

@@ -993,34 +993,15 @@
   min-width: 3px;
   background: var(--accent);
 }
-.agent {
-  border-left: 2px solid var(--border);
-  padding-left: var(--space-2);
-}
-.feed .agent {
-  width: min(100%, 26rem);
-  padding: var(--space-3);
-  margin-block: var(--space-1);
-  border-radius: var(--radius-s);
-  background: var(--bg-2);
-}
 .agent__title {
+  align-items: center;
+  margin-bottom: var(--space-1);
   display: flex;
   justify-content: space-between;
   gap: var(--space-1);
   flex-wrap: wrap;
   color: var(--text);
 }
-.agent[data-status="running"] .agent__title span {
-  color: var(--accent);
-}
-.agent[data-status="error"] .agent__title span {
-  color: var(--danger);
-}
-.agent[data-status="done"] .agent__title span {
-  color: var(--success);
-}
-
 .workshop[data-review="true"][data-compact="true"] .info--drawer {
   width: min(560px, 92vw);
 }
@@ -1135,4 +1116,233 @@
   .info__head {
     gap: var(--space-1);
   }
+}
+
+/* Оставляем исходную панель в дереве, чтобы сохранить комментарий к изменениям. */
+.sidebar-content:has(> .agent-chat) > .info:not(.agent-chat) {
+  display: none;
+}
+.agent {
+  display: flex;
+  align-items: center;
+  padding: 0;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.feed .agent {
+  margin-block: var(--space-1);
+  width: min(100%, 34rem);
+  background: var(--surface-strong);
+  border-radius: var(--radius);
+}
+.agent:has(.agent__open:is(:hover, [aria-expanded="true"])) {
+  border-color: color-mix(in srgb, var(--ai) 52%, var(--border));
+}
+.agent button.agent__open {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: var(--space-3) var(--space-2);
+  flex: 1;
+  text-align: left;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font-weight: 400;
+  border-radius: var(--radius);
+  font-size: var(--fs-12);
+}
+.agent button.agent__open:enabled:hover {
+  text-decoration: none;
+  background: var(--surface);
+}
+.agent-symbol {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  color: var(--ai);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--ai) 11%, transparent);
+}
+.agent__summary {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agent__title strong {
+  font-size: var(--fs-14);
+}
+.agent__title span {
+  font-weight: 600;
+}
+.agent__more {
+  transform: rotate(180deg);
+  display: flex;
+}
+.agent button.agent__stop,
+.agent-action {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: var(--radius);
+  border: 0;
+  background: none;
+  cursor: pointer;
+  color: var(--text-2);
+}
+.agent-action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.info.agent-chat {
+  overflow: hidden;
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.agent-chat__head {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.agent-chat__head div {
+  flex: 1;
+  min-width: 0;
+  padding-left: var(--space-1);
+}
+.agent-chat small {
+  display: block;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.agent-chat__log {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.agent-chat__message {
+  margin-block: var(--space-1) var(--space-4);
+}
+.agent-chat__message > span {
+  white-space: pre-wrap;
+}
+.agent-chat__message[data-role="task"] {
+  border-left: 2px solid var(--ai);
+  padding-left: var(--space-3);
+}
+.agent-chat__message[data-role="task"] strong {
+  display: block;
+  font-size: var(--fs-12);
+  color: var(--ai);
+  margin-bottom: var(--space-1);
+}
+.agent-chat__message[data-role="activity"] {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.agent-chat__message[data-role="activity"] svg {
+  flex: none;
+  align-self: center;
+}
+.agent-chat__message:is([data-role="user"], [data-role="assistant"]) {
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-strong);
+}
+.agent-chat__message[data-role="user"] {
+  margin-left: auto;
+  max-width: 92%;
+  background: var(--bubble-user);
+}
+.agent-chat__message .md {
+  font-size: inherit;
+  overflow-x: auto;
+}
+.agent-chat__input {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  background: var(--surface-strong);
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border-radius: var(--radius-l);
+  border: 1px solid var(--border);
+  margin-bottom: var(--space-2);
+}
+.agent-chat__input:focus-within {
+  border-color: var(--ai);
+}
+.agent-chat__input textarea {
+  outline: none;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  resize: none;
+  color: var(--text);
+  font: inherit;
+  field-sizing: content;
+  max-height: 8lh;
+  padding-block: var(--space-2);
+}
+.agent-chat__input textarea::placeholder {
+  color: var(--text-2);
+}
+.agent-chat__input .agent-action {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-radius: var(--radius-pill);
+}
+.agent button.agent__stop:enabled:hover,
+.agent-action:enabled:hover {
+  color: var(--text);
+  background: var(--surface-strong);
+}
+.agent button.agent__stop:enabled:hover {
+  color: var(--danger);
+}
+.agent-chat__input .agent-action:enabled:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+  filter: brightness(1.08);
+}
+.agent-chat form small {
+  text-align: center;
+}
+@container (max-width: 310px) {
+  .agent .agent-symbol,
+  .agent__more {
+    display: none;
+  }
+}
+.agent__progress {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.agent[data-status="running"] .agent__title span {
+  color: var(--accent);
+}
+.agent[data-status="error"] .agent__title span {
+  color: var(--danger);
+}
+.agent[data-status="done"] .agent__title span {
+  color: var(--success);
 }

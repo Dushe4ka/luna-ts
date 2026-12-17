@@ -110,6 +110,11 @@ function decide(body: Json): Reply {
   if (last?.role === "tool") return { text: "Готово: файл записан." };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (said.includes("Собери документы по квартирам")) {
+    return {
+      text: "Готовы [отчёт](report.txt), [смета](Смета%20ремонта.xlsx), [список](Осмотр.docx), [тарифы](Тарифы.pdf) и [данные](Данные.csv).",
+    };
+  }
   if (said.includes("D32-start") && tools.includes("task")) {
     return { tool: "task", args: { subagent_type: "researcher", description: "D32-child" } };
   }

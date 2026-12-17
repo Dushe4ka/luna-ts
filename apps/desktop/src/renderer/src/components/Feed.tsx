@@ -3,11 +3,13 @@
 // Прокрутка вниз за новым текстом — только если пользователь и так был внизу.
 import type { ApprovalRequest } from "@luna/protocol";
 import type { Item } from "@luna/react";
-import { type ReactNode, useContext, useLayoutEffect, useRef } from "react";
+import { type ReactNode, useCallback, useContext, useLayoutEffect, useRef } from "react";
 import type { DecisionKind } from "../state/session.ts";
 import { AgentCard, Agents } from "./Agents.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
 import { Bubble, type ErrorHint } from "./Bubble.tsx";
+import { type DocumentActions, useDocuments } from "./Documents.tsx";
+import { prepareReply } from "./Markdown.tsx";
 import { type ToolItem, ToolSummary } from "./ToolSummary.tsx";
 
 /** Насколько близко к низу (px) считается «внизу». */
@@ -53,6 +55,7 @@ function Thinking({ thought }: { thought: string }) {
 }
 
 export interface FeedProps {
+  documents?: DocumentActions | undefined;
   items: readonly Item[];
   approvals: readonly ApprovalRequest[];
   thinking: boolean;
@@ -76,6 +79,7 @@ export interface FeedProps {
 
 export function Feed({
   items,
+  documents,
   approvals,
   thinking,
   thought,
@@ -91,6 +95,16 @@ export function Feed({
 }: FeedProps): ReactNode {
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const prepare = useCallback((text: string) => prepareReply(text, onLink), [onLink]);
+  const last = items.at(-1);
+  const replies = useDocuments(
+    items,
+    documents,
+    prepare,
+    thinking ||
+      (last?.kind === "assistant" && !last.done) ||
+      (last?.kind === "tool" && last.status === "running"),
+  );
   const rows = groupItems(items);
   const activity = useContext(Agents);
   const runs = activity?.data?.runs;
@@ -105,6 +119,7 @@ export function Feed({
       if (stick.current) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
     return () => observer.disconnect();
   }, []);
 
@@ -136,18 +151,21 @@ export function Feed({
                 );
               })}
               <ToolSummary items={row.items} />
+              {replies.get(row.items.at(-1)?.id ?? "")}
             </div>
           ) : (
             <div
               key={row.key}
               className={`feed__row feed__row--${row.item.kind === "user" ? "user" : "luna"}`}
             >
-              <Bubble
-                item={row.item}
-                onLink={onLink}
-                errorHint={errorHint}
-                last={index === rows.length - 1}
-              />
+              {replies.get(row.key) ?? (
+                <Bubble
+                  item={row.item}
+                  onLink={onLink}
+                  errorHint={errorHint}
+                  last={index === rows.length - 1}
+                />
+              )}
             </div>
           ),
         )}

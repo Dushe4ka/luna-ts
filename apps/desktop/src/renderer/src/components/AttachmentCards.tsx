@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import type { Material } from "@luna/protocol";
-import { useEffect, useId, useState } from "react";
+import { useId } from "react";
+import { AttachmentGroup, FilePreviewButton, FileThumbnail, fileSize } from "./AttachmentGroup.tsx";
 import { Icon } from "./Icon.tsx";
 import type { DraftCard } from "./useAttachmentDraft.ts";
 
@@ -12,46 +13,53 @@ const PHASE = {
   removing: "Удаляется",
 };
 
-const quantity = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
-
-function fileSize(bytes: number) {
-  if (bytes < 1_024) return `${bytes} Б`;
-  if (bytes < 1_048_576) return `${quantity.format(bytes / 1_024)} КиБ`;
-  return `${quantity.format(bytes / 1_048_576)} МиБ`;
-}
-
 export function MaterialDetails({
   name,
   size,
   type,
+  compact = false,
+  status,
 }: {
   name: string;
   size: number;
   type?: string | undefined;
+  compact?: boolean;
+  status?: string | undefined;
 }) {
   const format = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1]?.toUpperCase() ?? type ?? "Файл";
   return (
-    <div className="material__details">
+    <span className="material__details">
       <bdi className="material__name" title={name}>
         {name}
       </bdi>
       <span className="material__meta">
-        {format} · {fileSize(size)}
+        {!compact && `${format} · `}
+        {status ?? fileSize(size)}
       </span>
-    </div>
+    </span>
   );
 }
 
 export function AttachedMaterials({ materials }: { materials: readonly Material[] }) {
   if (materials.length === 0) return null;
   return (
-    <ul className="material-list" aria-label="Вложения сообщения">
+    <AttachmentGroup
+      files={materials.map((m) => ({
+        key: m.id,
+        name: m.displayName,
+        size: m.byteSize,
+        material: m,
+      }))}
+    >
       {materials.map((file) => (
         <li key={file.id} className="material-row">
-          <MaterialDetails name={file.displayName} size={file.byteSize} type={file.mediaType} />
+          <FilePreviewButton name={file.displayName} size={file.byteSize} material={file}>
+            <FileThumbnail name={file.displayName} material={file} />
+            <MaterialDetails compact name={file.displayName} size={file.byteSize} />
+          </FilePreviewButton>
         </li>
       ))}
-    </ul>
+    </AttachmentGroup>
   );
 }
 
@@ -67,47 +75,37 @@ function AttachmentCard({
   onRetry: () => void;
 }) {
   const statusId = useId();
-  const [preview, setPreview] = useState<string | null>(null);
-  const file = card.file;
-  const image = /\.(png|jpe?g)$/i.test(card.name);
-  useEffect(() => {
-    if (!file || !image) {
-      setPreview(null);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    setPreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file, image]);
+  const pending = card.phase !== "failed" && card.phase !== "ready";
   return (
     <li className="material-row material-row--draft" data-name={card.name}>
-      <div className="material__preview">
-        {preview ? (
-          <img src={preview} alt={`Предпросмотр ${card.name}`} />
-        ) : (
-          <span className="material__file-icon">
-            <Icon name="journal" size={30} />
-          </span>
-        )}
-      </div>
       <div className="material__body">
-        <MaterialDetails name={card.name} size={card.size} type={card.material?.mediaType} />
+        <FilePreviewButton
+          name={card.name}
+          size={card.size}
+          file={card.file}
+          material={card.material}
+        >
+          <FileThumbnail
+            name={card.name}
+            file={card.file}
+            material={card.material}
+            alt={`Предпросмотр ${card.name}`}
+          />
+          <MaterialDetails
+            compact
+            name={card.name}
+            size={card.size}
+            status={pending ? PHASE[card.phase] : undefined}
+          />
+        </FilePreviewButton>
         <span
           id={statusId}
-          role={card.phase === "failed" ? "alert" : "status"}
-          className={
-            card.phase === "failed"
-              ? "material__error"
-              : card.phase === "ready"
-                ? "visually-hidden"
-                : "material__meta"
-          }
+          role={card.phase === "failed" ? "alert" : undefined}
+          className={card.phase === "failed" ? "material__error" : "visually-hidden"}
         >
           <span className="visually-hidden">{card.name}: </span>
           {card.error ?? PHASE[card.phase]}
         </span>
-      </div>
-      <div className="material__actions">
         {card.phase === "failed" && card.retryable && (
           <button
             type="button"
@@ -120,6 +118,8 @@ function AttachmentCard({
             {card.file ? "Повторить" : "Выбрать файл заново"}
           </button>
         )}
+      </div>
+      <div className="material__actions">
         <button
           type="button"
           className="btn btn--small material__action material__remove"
@@ -149,7 +149,7 @@ export function AttachmentCards({
 }) {
   if (cards.length === 0) return null;
   return (
-    <ul className="material-list material-list--draft" aria-label="Вложения черновика">
+    <AttachmentGroup files={cards} draft>
       {cards.map((card) => (
         <AttachmentCard
           key={card.key}
@@ -159,6 +159,6 @@ export function AttachmentCards({
           onRetry={() => onRetry(card)}
         />
       ))}
-    </ul>
+    </AttachmentGroup>
   );
 }

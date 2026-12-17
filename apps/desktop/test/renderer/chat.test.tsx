@@ -19,7 +19,7 @@ import {
   sessionKey,
   useSessionCache,
 } from "../../src/renderer/src/state/session-cache.ts";
-import { Chat } from "../../src/renderer/src/views/Chat.tsx";
+import { Chat, type ChatProps } from "../../src/renderer/src/views/Chat.tsx";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -151,6 +151,7 @@ async function settle() {
 }
 
 interface MountOptions extends FakeOptions {
+  documents?: ChatProps["documents"];
   readOnly?: boolean;
   status?: TaskStatus | null;
   /** Свои серверы модели и «Проверить подключение» (как в App). */
@@ -161,6 +162,7 @@ interface MountOptions extends FakeOptions {
 }
 
 interface HarnessProps {
+  documents?: ChatProps["documents"];
   client: LunaClient | null;
   sessionId: string;
   status: TaskStatus | null;
@@ -175,6 +177,7 @@ interface HarnessProps {
 
 /** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
 function Harness({
+  documents,
   client,
   sessionId,
   status,
@@ -190,6 +193,7 @@ function Harness({
   onCache?.(cache);
   return (
     <Chat
+      {...(documents ? { documents } : {})}
       key={sessionId}
       client={client}
       sessionId={sessionId}
@@ -225,6 +229,7 @@ async function mount(opts: MountOptions = {}) {
   };
   const ui = () => (
     <Harness
+      documents={opts.documents}
       client={state.client}
       sessionId={state.sessionId}
       status={state.status}
@@ -962,4 +967,206 @@ test("D2: действие закрытой задачи отклоняется 
     });
   });
   expect(calls.send).toEqual([]);
+});
+
+describe("Документы основного чата", () => {
+  function bridge() {
+    const calls: string[] = [];
+    const opened: string[][] = [];
+    const documents: NonNullable<ChatProps["documents"]> = {
+      describeDocuments: async (id, paths) => {
+        expect(id).toBe(SID);
+        return paths.map((path) => {
+          calls.push(path);
+          if (path === "missing.pdf") return null;
+          return { path: path.replace(/^\/private\/work\//, ""), size: 2048 };
+        });
+      },
+      openDocument: async (id, path, action) => {
+        opened.push([id, path, action]);
+        return action === "open";
+      },
+    };
+    return { documents, calls, opened };
+  }
+
+  test("стриминг до конца, карточка один раз и повторные ссылки внутри ответа и в истории", async () => {
+    const { documents, opened, calls } = bridge();
+    const { view, turn, session, links } = await mount({
+      documents,
+      history: [
+        { role: "user", content: "[не мой](user.pdf)" },
+        {
+          role: "assistant",
+          content: "Готов [отчёт](<Мой отчёт.pdf>). См. [повтор](Мой%20отчёт.pdf).",
+        },
+      ],
+    });
+    expect(view.getAllByRole("button", { name: "Открыть Мой отчёт.pdf" })).toHaveLength(1);
+    expect(view.getByRole("button", { name: "повтор" })).toBeTruthy();
+    expect(calls).toEqual(["Мой отчёт.pdf"]);
+    await act(async () => {
+      void session().send("ещё");
+    });
+    turn.push({
+      event: "text_delta",
+      text: "См. [тут](file:///private/work/Мой%20отчёт.pdf#page=2)",
+    });
+    await settle();
+    expect(calls).toHaveLength(1);
+    turn.close();
+    await settle();
+    expect(view.container.querySelectorAll(".doc-card")).toHaveLength(1);
+    expect(view.container.innerHTML).not.toContain("/private/work");
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "тут" }));
+      fireEvent.click(view.getByRole("button", { name: "Открыть Мой отчёт.pdf" }));
+      fireEvent.click(view.getByRole("button", { name: "Показать в папке Мой отчёт.pdf" }));
+    });
+    expect(opened).toEqual([
+      [SID, "/private/work/Мой отчёт.pdf", "open"],
+      [SID, "Мой отчёт.pdf", "open"],
+      [SID, "Мой отчёт.pdf", "reveal"],
+    ]);
+    expect(links).toEqual([]);
+    expect(view.getByText(/Не удалось открыть документ/)).toBeTruthy();
+  });
+
+  test("список с пробелами и кириллицей, заголовок и раскрытие после трёх", async () => {
+    const { documents } = bridge();
+    const { view } = await mount({
+      documents,
+      history: [
+        {
+          role: "assistant",
+          content: [
+            "- [раз](Отчёты/Мой отчёт (1).pdf)",
+            "- [два](./Смета.xlsx)",
+            "- [три](Цены.csv)",
+            "- [четыре](Доклад.docx)",
+            "- [пять](Слайды.pptx)",
+          ].join("\n"),
+        },
+      ],
+    });
+    expect(view.getByRole("heading", { name: "Документы · 5" })).toBeTruthy();
+    expect(view.getAllByRole("button", { name: /^Открыть / })).toHaveLength(3);
+    expect(view.getByText("Мой отчёт (1).pdf")).toBeTruthy();
+    expect(view.queryByText("Слайды.pptx")).toBeNull();
+    const more = view.getByRole("button", { name: "Показать ещё (2)" });
+    fireEvent.click(more);
+    expect(view.getByText("Слайды.pptx")).toBeTruthy();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(view.getByRole("button", { name: "Свернуть" }));
+    expect(view.queryByText("Слайды.pptx")).toBeNull();
+  });
+
+  test("картинки, код, опасные адреса, внешний URL и недоступный документ не дают карточек", async () => {
+    const { documents, calls } = bridge();
+    const { view, links } = await mount({
+      documents,
+      history: [
+        {
+          role: "assistant",
+          content: [
+            "[сайт](https://example.com/a.pdf) ![фото](photo.pdf) [опасно](a.exe) [запуск](javascript:run.pdf)",
+            "[сеть](file://server/a.pdf) [выход](%2e%2e%2fescape.pdf) [битая](%zz.pdf)",
+            "`[пример](foo.pdf)` [нет](missing.pdf)",
+            "```md\n[код](bar.pdf)\n```",
+          ].join("\n\n"),
+        },
+      ],
+    });
+    expect(calls).toEqual(["missing.pdf"]);
+    expect(view.container.querySelector(".doc-card, img, iframe")).toBeNull();
+    await act(async () => {
+      fireEvent.click(view.getByRole("link", { name: "сайт" }));
+    });
+    expect(links).toEqual(["https://example.com/a.pdf"]);
+  });
+
+  test("точный documentPath из истории и потока важнее укороченного превью", async () => {
+    const { documents, calls, opened } = bridge();
+    const old = "Мои документы/Подбор квартир в Орле/Квартиры в Орле.pdf";
+    const path = "Мои документы/Подбор квартир в Орле/Смета  ремонта.xlsx";
+    const { view, turn, session } = await mount({
+      documents,
+      history: [
+        {
+          role: "tool",
+          name: "publish_file",
+          ok: true,
+          document_path: old,
+          args_preview: "Мои документы/Подбор…",
+        },
+        {
+          role: "tool",
+          name: "write_file",
+          ok: true,
+          document_path: "run.exe",
+          detail: "wrote ложный.txt",
+        },
+        { role: "assistant", content: "Готово." },
+      ],
+    });
+    expect(calls).toEqual([old]);
+    await act(async () => {
+      void session().send("Теперь смету");
+    });
+    turn.push({
+      event: "tool_started",
+      name: "publish_file",
+      args: { path },
+      call_id: "pub",
+      args_preview: "Мои документы/Подбор…",
+    });
+    turn.push({
+      event: "tool_finished",
+      name: "publish_file",
+      call_id: "pub",
+      ok: true,
+      detail: "Смета ремонта.xlsx",
+      duration: 0.1,
+    });
+    turn.push({ event: "text_delta", text: "Смета готова." });
+    turn.close();
+    await settle();
+    expect(view.container.querySelectorAll(".doc-card")).toHaveLength(2);
+    expect(calls).toContain(path);
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /Открыть Смета/ }));
+    });
+    expect(opened).toEqual([[SID, path, "open"]]);
+  });
+
+  test("результаты записи и публикации без ссылок, без провалов и дублей", async () => {
+    const { documents } = bridge();
+    const { view } = await mount({
+      documents,
+      history: [
+        { role: "tool", name: "write_file", ok: true, detail: "wrote Папка/Отчёт.md (1 lines)" },
+        { role: "tool", name: "publish_file", ok: true, args_preview: "Папка/Отчёт.md" },
+        { role: "tool", name: "publish_file", ok: false, args_preview: "не готов.pdf" },
+        {
+          role: "tool",
+          name: "publish_file",
+          ok: true,
+          args_preview: "/private/work/длинный…",
+          detail: "Пропустить.pdf",
+        },
+        {
+          role: "tool",
+          name: "publish_file",
+          ok: true,
+          args_preview: "/private/work/полный длинный путь с пробелами/Итог.pdf",
+          detail: "Итог.pdf",
+        },
+        { role: "assistant", content: "Готово." },
+      ],
+    });
+    expect(view.getByText("Документы · 2")).toBeTruthy();
+    expect(view.getByText("Итог.pdf")).toBeTruthy();
+    expect(view.getByText("Отчёт.md")).toBeTruthy();
+    expect(view.queryByText("не готов.pdf")).toBeNull();
+  });
 });

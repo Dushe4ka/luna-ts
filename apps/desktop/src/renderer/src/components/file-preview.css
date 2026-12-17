@@ -1,0 +1,138 @@
+/* Общие элементы стопки в ленте, черновике, быстрой панели и инспекторе. */
+.file-preview-button {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.file-preview-button:focus-visible {
+  outline-offset: -2px;
+}
+.file-viewer {
+  width: min(580px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  color: var(--text);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  -webkit-app-region: no-drag;
+  overflow: auto;
+}
+.file-viewer::backdrop {
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+}
+.file-viewer__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-left: var(--space-1);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+.file-viewer__bar bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-viewer__bar button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+.file-viewer > .material__preview {
+  width: 100%;
+  min-height: min(124px, 28dvh);
+  align-content: center;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  border-radius: var(--radius);
+}
+.file-viewer .material__preview img {
+  height: auto;
+  width: auto;
+  max-width: 100%;
+  max-height: calc(100dvh - 160px);
+  border-radius: var(--radius-s);
+  object-fit: contain;
+}
+.file-viewer .material__file-icon {
+  transform: scale(1.5);
+  margin: var(--space-3);
+}
+.file-viewer__meta,
+.preview-state {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  line-height: 1.4;
+}
+.file-viewer__meta {
+  padding: var(--space-2) var(--space-1) 0;
+}
+@media (max-height: 280px) {
+  .file-viewer {
+    padding: var(--space-1);
+    max-height: calc(100dvh - 6px);
+  }
+  .file-viewer .material__preview img {
+    max-height: calc(100dvh - 90px);
+  }
+}
+.file-preview-button:hover,
+.file-viewer__bar button:hover {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.attachment-group__stack {
+  display: flex;
+  flex: none;
+  padding-inline: 2px;
+  isolation: isolate;
+}
+.attachment-group__stack .material__preview {
+  position: relative;
+  width: 28px;
+  height: 31px;
+  background: var(--surface-strong);
+  border-radius: 5px;
+  box-shadow: 0 0 0 1.5px var(--surface-strong);
+}
+.attachment-group__stack .material__preview:has(img) {
+  width: 34px;
+}
+.attachment-group__stack .material__preview img {
+  width: 34px;
+  height: 31px;
+  border-radius: 5px;
+}
+.attachment-group__stack .material__file-icon {
+  width: 28px;
+  height: 31px;
+}
+.attachment-group__stack .material__preview:not(:last-child) {
+  margin-right: -19px;
+  transform: rotate(-6deg);
+}
+.attachment-group__stack .material__preview:nth-last-child(2) {
+  transform: rotate(-2deg);
+}
+.attachment-group__stack .material__preview:not(:last-child) .material__file-icon {
+  color: transparent;
+}

@@ -9,6 +9,7 @@
 
 import {
   AgentActivity,
+  AgentChat,
   type CommandInfo,
   type CommandResultWire,
   ExtensionChange,
@@ -421,6 +422,16 @@ export class LunaClient {
     return validated(AgentActivity, await this.json("GET", path), "agent activity");
   }
 
+  async agentChat(sessionId: string, runId: string): Promise<AgentChat> {
+    const path = `/sessions/${seg(sessionId)}/agents/${seg(runId)}/chat`;
+    return validated(AgentChat, await this.json("GET", path), "agent chat");
+  }
+
+  async sendAgentMessage(sessionId: string, runId: string, text: string): Promise<AgentChat> {
+    const path = `/sessions/${seg(sessionId)}/agents/${seg(runId)}/chat`;
+    return validated(AgentChat, await this.json("POST", path, { body: { text } }), "agent chat");
+  }
+
   async stopAgent(sessionId: string, runId: string): Promise<AgentActivity> {
     const path = `/sessions/${seg(sessionId)}/agents/${seg(runId)}/stop`;
     return validated(AgentActivity, await this.json("POST", path, { body: {} }), "agent activity");
@@ -479,6 +490,40 @@ export class LunaClient {
   async getMaterial(sessionId: string, id: string): Promise<Material> {
     const path = `/sessions/${seg(sessionId)}/materials/${seg(id)}`;
     return validated(Material, await this.json("GET", path), "material");
+  }
+
+  /** Только растровые вложения. Сервер возвращает оригинал как octet-stream. */
+  async materialImage(material: Material, signal?: AbortSignal): Promise<Blob> {
+    const { sessionId, id, byteSize, mediaType } = material;
+    if (
+      material.status !== "ready" ||
+      (mediaType !== "image/jpeg" && mediaType !== "image/png") ||
+      byteSize <= 0 ||
+      byteSize > 5 * 1024 * 1024
+    )
+      throw new ServerError("unsupported material preview");
+    const call = this.open(REQUEST_TIMEOUT_MS, signal);
+    try {
+      const path = `/sessions/${seg(sessionId)}/materials/${seg(id)}/content`;
+      if (call.signal.aborted) throw call.signal.reason;
+      const response = await this.fetchImpl(this.url(path, undefined), {
+        ...this.init("GET", {}, call),
+        redirect: "error",
+      });
+      if (!response.ok) throw httpError(response, await response.text());
+      if (Number(response.headers.get("content-length")) !== byteSize) {
+        await response.body?.cancel();
+        throw new ServerError("unexpected image length");
+      }
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== byteSize) throw new ServerError("incomplete image");
+      return new Blob([bytes], { type: mediaType });
+    } catch (error) {
+      if (error instanceof ServerError) throw error;
+      throw this.failure("cannot load material preview", error, call);
+    } finally {
+      call.done();
+    }
   }
 
   async deleteDraftMaterial(sessionId: string, id: string): Promise<void> {

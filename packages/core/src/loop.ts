@@ -18,7 +18,7 @@ import {
   userMessage,
 } from "@luna/protocol";
 import type { BackgroundTasks } from "./background.ts";
-import type { CompactionHost, Compactor } from "./compaction.ts";
+import { type CompactionHost, type Compactor, fitToolResults } from "./compaction.ts";
 import { LunaError, ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
 import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
@@ -120,6 +120,8 @@ export interface AgentOptions {
 
 export interface TurnInput {
   text: string;
+  /** Принимать уточнения до последнего доступного шага, даже при ответе без инструментов. */
+  steering?: { canSend: boolean; pending: boolean };
   images?: ImageBlock[];
   submission?: {
     turnId: string;
@@ -562,6 +564,7 @@ export class Agent implements CompactionHost {
 
     let total = emptyUsage();
     let steps = 0;
+    let recoveryBudget: number | undefined;
     let stopReason: StopReason | "max_steps" = "end";
     for (;;) {
       if (signal.aborted) {
@@ -569,6 +572,10 @@ export class Agent implements CompactionHost {
         return;
       }
       // сообщения, поставленные в очередь во время шага, приходят на его границе
+      if (input.steering) {
+        input.steering.canSend = steps + 1 < this.maxSteps;
+        input.steering.pending = false;
+      }
       for (const queued of session.drainQueue()) {
         session.append("user", { message: userMessage(queued) });
       }
@@ -582,6 +589,7 @@ export class Agent implements CompactionHost {
         let compacted = false;
         for await (const event of this.opts.compactor.maybeCompact(this, session, {
           window: modelInfo.contextWindow,
+          provider,
           signal,
           request,
         })) {
@@ -612,28 +620,55 @@ export class Agent implements CompactionHost {
       }
       steps++;
       const acc = new StreamAccumulator(provider.name);
-      st.acc = acc;
-      try {
-        for await (const event of provider.stream(request)) {
-          acc.feed(event);
-          if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
-          else if (event.type === "thinking_delta" && event.text)
-            yield { event: "thinking_delta", text: event.text };
-        }
-      } catch (err) {
-        st.acc = null;
-        this.recordPartial(session, acc);
-        if (signal.aborted) {
-          yield this.cancelled(session, turnId, st);
+      if (recoveryBudget !== undefined) request = fitToolResults(request, recoveryBudget);
+      // Повторяем только запрос шага, максимум один раз за весь ход, до первого события.
+      for (;;) {
+        st.acc = acc;
+        let started = false;
+        try {
+          for await (const event of provider.stream(request)) {
+            started = true;
+            acc.feed(event);
+            if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
+            else if (event.type === "thinking_delta" && event.text)
+              yield { event: "thinking_delta", text: event.text };
+          }
+          break;
+        } catch (err) {
+          st.acc = null;
+          this.recordPartial(session, acc);
+          const error =
+            err instanceof ProviderError ? err : new ProviderError(String(err), "unknown");
+          if (
+            !started &&
+            !signal.aborted &&
+            recoveryBudget === undefined &&
+            error.kind === "context_length" &&
+            this.opts.compactor
+          ) {
+            const retry = yield* this.opts.compactor.recover(
+              this,
+              session,
+              provider,
+              request,
+              error.message,
+            );
+            if (retry && !signal.aborted) {
+              recoveryBudget = retry.budget;
+              request = retry.request;
+              continue;
+            }
+          }
+          if (signal.aborted) {
+            yield this.cancelled(session, turnId, st);
+            return;
+          }
+          const message = readableError(error, provider.name);
+          session.append("turn_error", { turn_id: turnId, message, kind: error.kind });
+          st.terminated = true;
+          yield { event: "error", message, kind: error.kind };
           return;
         }
-        const error =
-          err instanceof ProviderError ? err : new ProviderError(String(err), "unknown");
-        const message = readableError(error, provider.name);
-        session.append("turn_error", { turn_id: turnId, message, kind: error.kind });
-        st.terminated = true;
-        yield { event: "error", message, kind: error.kind };
-        return;
       }
       st.acc = null;
       const message = acc.message();
@@ -660,6 +695,7 @@ export class Agent implements CompactionHost {
           session.append("user", { message: userMessage(outcome.message) });
           continue;
         }
+        if (input.steering?.pending && steps < this.maxSteps) continue;
         break;
       }
       const pending = st.pending as Pending;

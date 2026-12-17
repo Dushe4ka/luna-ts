@@ -9,6 +9,7 @@ import {
 } from "@luna/client";
 import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
+import { Composer } from "../../src/renderer/src/components/Composer.tsx";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
 import { interruptedText } from "../../src/renderer/src/components/TaskList.tsx";
 import { usageText } from "../../src/renderer/src/lib/usage.ts";
@@ -197,6 +198,174 @@ async function mount(
 }
 
 beforeEach(() => setWidth(1280));
+
+async function mountComposer(withPrevious = true) {
+  const fake = fakeClient([project(SHOP, "shop"), project(BLOG, "blog")]);
+  const { bridge } = fakeBridge();
+  const sent: [string, string][] = [];
+  const commands: string[] = [];
+  const gate = Promise.withResolvers<string>();
+  Object.assign(fake.client, {
+    createSession: () => gate.promise,
+    commands: async () => [],
+    runCommand: async (id: string) => {
+      commands.push(id);
+      throw new Error("unexpected command");
+    },
+  });
+  const view = render(
+    <Workshop
+      bridge={bridge}
+      client={fake.client}
+      scheduler={syncScheduler}
+      renderTask={(slot) => (
+        <Composer
+          key={slot.sessionId}
+          {...slot}
+          listFiles={async () => []}
+          session={{
+            live: true,
+            view: {
+              items: [],
+              busy: false,
+              thought: "",
+              approvals: [],
+              usage: null,
+              cost: null,
+              todos: [],
+              error: null,
+            },
+            send: async (text) => {
+              sent.push([slot.sessionId, text]);
+            },
+            decide: async () => {},
+            cancel: async () => {},
+          }}
+        />
+      )}
+    />,
+  );
+  await act(async () => {
+    fake.stream.push({
+      event: "snapshot",
+      sessions: [task("old", SHOP, "idle"), task("other", BLOG, "idle")],
+    });
+  });
+  const box = () =>
+    view.getByRole("combobox", { name: "Сообщение для Luna" }) as HTMLTextAreaElement;
+  const type = (value: string) => {
+    box().focus();
+    fireEvent.change(box(), { target: { value } });
+    fireEvent.keyUp(box(), { key: "Unidentified" });
+  };
+  const create = () => fireEvent.click(view.getByRole("button", { name: "Новая задача" }));
+  const enter = () => fireEvent.keyDown(box(), { key: "Enter" });
+  const open = (id: string) =>
+    act(async () => {
+      fireEvent.click(view.getByText(`Задача ${id}`));
+    });
+  if (withPrevious) {
+    await open("old");
+    type("Старый черновик");
+  }
+  create();
+  return { ...fake, view, gate, sent, commands, box, type, create, enter, open };
+}
+
+describe("Набор во время создания задачи", () => {
+  test("без открытого чата можно сразу набирать текст до получения первого id", async () => {
+    const { gate, sent, box, type, enter } = await mountComposer(false);
+    expect(document.activeElement === box()).toBe(true);
+    type("Первый запрос");
+    enter();
+    expect(sent).toEqual([]);
+    box().setSelectionRange(3, 5);
+    await act(async () => gate.resolve("first"));
+    expect(box().value).toBe("Первый запрос");
+    expect(document.activeElement === box()).toBe(true);
+    expect([box().selectionStart, box().selectionEnd]).toEqual([3, 5]);
+    enter();
+    await settle();
+    expect(sent).toEqual([["first", "Первый запрос"]]);
+  });
+
+  test("до ответа нельзя отправить текст или команду, после — отправка только в новую задачу", async () => {
+    const { view, gate, sent, commands, box, type, enter, open } = await mountComposer();
+    expect(box().value).toBe("");
+    expect(document.activeElement === box()).toBe(true);
+    expect(
+      (view.getByRole("button", { name: "Добавить файлы" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    type("/usage");
+    enter();
+    type("Отчёт");
+    const send = () => view.getByRole("button", { name: "Отправить" }) as HTMLButtonElement;
+    expect(send().disabled).toBe(true);
+    fireEvent.click(send());
+    enter();
+    expect(commands).toEqual([]);
+    expect(sent).toEqual([]);
+    box().setSelectionRange(2, 4);
+    await act(async () => gate.resolve("new"));
+    expect([box().selectionStart, box().selectionEnd]).toEqual([2, 4]);
+    expect(box().value).toBe("Отчёт");
+    expect(document.activeElement === box()).toBe(true);
+    expect(send().disabled).toBe(false);
+    enter();
+    expect(sent).toEqual([["new", "Отчёт"]]);
+    await open("old");
+    expect(box().value).toBe("Старый черновик");
+  });
+
+  test("ошибка возвращает прежний черновик, повтор создания восстанавливает новый", async () => {
+    const { client, view, gate, box, type, create, sent } = await mountComposer();
+    type("Повторить");
+    await act(async () => gate.reject(new Error("failed")));
+    expect(view.getByRole("alert")).toBeTruthy();
+    expect(box().value).toBe("Старый черновик");
+    client.createSession = async () => "retry";
+    await act(async () => {
+      create();
+    });
+    expect(box().value).toBe("Повторить");
+    expect(sent).toEqual([]);
+  });
+
+  test("после смены проекта поздний ответ не меняет чат и черновик", async () => {
+    const { view, gate, box, type, open, stream } = await mountComposer();
+    type("Для shop");
+    fireEvent.click(view.getByRole("button", { name: /^blog/ }));
+    await open("other");
+    type("Для blog");
+    await act(async () => {
+      stream.push({ event: "session_status", session: task("new", SHOP, "idle") });
+      gate.resolve("new");
+    });
+    expect(view.container.querySelector("main")?.dataset.session).toBe("other");
+    expect(box().value).toBe("Для blog");
+    fireEvent.click(view.getByRole("button", { name: /^shop/ }));
+    await open("new");
+    expect(box().value).toBe("Для shop");
+  });
+
+  test("поздняя ошибка из другого проекта не снимает блокировку новой отправки", async () => {
+    const { client, view, gate, box, type, create, open, enter, sent } = await mountComposer();
+    const next = Promise.withResolvers<string>();
+    client.createSession = () => next.promise;
+    fireEvent.click(view.getByRole("button", { name: /^blog/ }));
+    await open("other");
+    create();
+    type("Другой проект");
+    await act(async () => gate.reject(new Error("failed")));
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(box().value).toBe("Другой проект");
+    enter();
+    expect(sent).toEqual([]);
+    await act(async () => next.resolve("new-blog"));
+    enter();
+    expect(sent).toEqual([["new-blog", "Другой проект"]]);
+  });
+});
 
 describe("вспомогательное", () => {
   test("две буквы имени", () => {

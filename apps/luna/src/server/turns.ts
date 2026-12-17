@@ -35,6 +35,7 @@ import {
   MaterialSendFields,
   Message,
   messageText,
+  outputDocumentPath,
   resultText,
   type TurnEvent,
   toolCalls,
@@ -676,6 +677,7 @@ export type HistoryEntry =
       name: string;
       call_id?: string;
       run_id?: string;
+      document_path?: string;
       args_preview: string;
       ok: boolean;
       detail: string;
@@ -758,6 +760,7 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
       if (result.type !== "tool_result") continue;
       const call = calls.get(result.call_id) ?? {};
       const name = result.name || call.name || "";
+      const path = result.is_error ? undefined : outputDocumentPath(name, call.args ?? {});
       const text =
         name === "read_attachment" && !result.is_error
           ? "прочитано вложение"
@@ -771,6 +774,7 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
               ...(result.run_id !== undefined ? { run_id: result.run_id } : {}),
             }
           : {}),
+        ...(path ? { document_path: path } : {}),
         args_preview: argsPreview(call.args ?? {}),
         ok: !result.is_error,
         detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",
@@ -966,12 +970,16 @@ export function turnRoutes(app: Hono, state: ServerState): void {
   });
 
   // Папку берём только из журнала. Чтение истории не должно запускать MCP и модель.
-  async function activity(sessionId: string, stopId?: string): Promise<Response> {
+  async function activityRuntime(sessionId: string): Promise<SessionRuntime | Response> {
     const session = state.log.info(sessionId);
     if (!session) return Response.json({ error: "session_not_found" }, { status: 404 });
     const error = trustError(state.trustCheck, session.workdir);
     if (error) return error;
-    const runtime = await runtimeFor(state.runtimes, sessionId, session.workdir);
+    return runtimeFor(state.runtimes, sessionId, session.workdir);
+  }
+
+  async function activity(sessionId: string, stopId?: string): Promise<Response> {
+    const runtime = await activityRuntime(sessionId);
     if (runtime instanceof Response) return runtime;
     if (stopId !== undefined && !runtime.activity.stop(stopId)) {
       return Response.json({ error: "agent_not_found" }, { status: 404 });
@@ -981,6 +989,28 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       maxParallel: runtime.currentBundle?.maxParallel ?? runtime.displayConfig().maxParallel,
     });
   }
+
+  async function agentChat(sessionId: string, runId: string, text?: string): Promise<Response> {
+    const runtime = await activityRuntime(sessionId);
+    if (runtime instanceof Response) return runtime;
+    const chat = runtime.activity.chat(runId, text);
+    if (!chat) return Response.json({ error: "agent_not_found" }, { status: 404 });
+    if (chat === "read_only") {
+      return Response.json({ error: "agent_read_only" }, { status: 409 });
+    }
+    return Response.json(chat, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  app.get("/sessions/:id/agents/:runId/chat", (c) =>
+    agentChat(c.req.param("id"), c.req.param("runId")),
+  );
+  app.post("/sessions/:id/agents/:runId/chat", async (c) => {
+    const body = await jsonObject(c.req.raw);
+    if (typeof body?.text !== "string" || !body.text.trim()) {
+      return c.json({ error: "invalid_message" }, 400);
+    }
+    return agentChat(c.req.param("id"), c.req.param("runId"), body.text);
+  });
 
   app.get("/sessions/:id/agents", (c) => activity(c.req.param("id")));
   app.post("/sessions/:id/agents/:runId/stop", (c) =>

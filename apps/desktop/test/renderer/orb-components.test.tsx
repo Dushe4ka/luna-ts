@@ -106,6 +106,15 @@ test("панель растёт независимо от текущего ок�
   expect(root.style.maxHeight).toBe("640px");
   expect(ui.getByRole("textbox").getAttribute("rows")).toBe("5");
   ui.click("Отправить");
+  const toggle = ui.getByRole("button", { name: /^Вложения.*Заметки\.md/ });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(ui.queryByRole("list", { name: "Вложения" })).toBeNull();
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  const list = ui.getByRole("list", { name: "Вложения" });
+  expect(list.querySelector(".material__file-icon")?.textContent).toBe("MD");
+  expect(list.querySelector(".material__meta")?.textContent).toBe("4 Б");
+  expect(ui.getByTitle("Убрать Заметки.md")).toBeTruthy();
   ui.click("Убрать файл Заметки.md");
   ui.update({ files: [], answer: "<b>Ответ</b>", status: "done" });
   expect(ui.getByText("<b>Ответ</b>")).toBeTruthy();

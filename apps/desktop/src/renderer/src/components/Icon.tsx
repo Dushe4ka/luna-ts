@@ -2,6 +2,8 @@
 import type { ReactElement } from "react";
 
 export type IconName =
+  | "paperclip"
+  | "download"
   | "send"
   | "stop"
   | "plus"
@@ -30,6 +32,10 @@ export type IconName =
 
 /** Контуры иконок в сетке 24×24. Цвет — от текста (currentColor). */
 const PATHS: Record<IconName, ReactElement> = {
+  paperclip: (
+    <path d="M20 11 11 20a6 6 0 0 1-8-9l9-9a4.5 4.5 0 0 1 6 6l-9 9a2.3 2.3 0 0 1-3-3l8-8" />
+  ),
+  download: <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" />,
   send: (
     <>
       <path d="M21 3 10.5 13.5" />

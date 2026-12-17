@@ -44,7 +44,7 @@ function Preview({
   const [status, setStatus] = useState<OrbStatus>("idle");
   const [light, setLight] = useState(false);
   const [text, setText] = useState(question);
-  const [file, setFile] = useState("");
+  const [file, setFile] = useState<File | null>(null);
   const [note, setNote] = useState("");
   const [position, setPosition] = useState({ x: 50, y: 50 });
   const sphere = useRef<HTMLButtonElement>(null);
@@ -55,7 +55,7 @@ function Preview({
   const [scale, setScale] = useState(1);
   const width = view === "menu" ? 264 : prefs.width;
   const height =
-    view === "answer"
+    view === "answer" || (view === "input" && file)
       ? prefs.height
       : view === "menu"
         ? Math.min(prefs.height, 360)
@@ -80,7 +80,7 @@ function Preview({
     setNote("");
     if (!open) return;
     function onEscape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || document.querySelector("dialog.file-viewer[open]")) return;
       event.preventDefault();
       event.stopPropagation();
       show("icon");
@@ -103,7 +103,7 @@ function Preview({
         break;
       case "new":
         setText("");
-        setFile("");
+        setFile(null);
         setStatus("idle");
         show("input");
         break;
@@ -112,10 +112,10 @@ function Preview({
         show("answer");
         break;
       case "attach":
-        setFile("Заметки.md");
+        setFile(new File(["Встреча в пятницу"], "Заметки.md"));
         break;
       case "remove":
-        setFile("");
+        setFile(null);
         break;
       case "mic":
       case "paste":
@@ -203,7 +203,7 @@ function Preview({
               view={view === "menu" ? "menu" : "input"}
               text={text}
               onText={setText}
-              files={file ? [new File(["Встреча в пятницу"], file)] : []}
+              files={file ? [file] : []}
               answer={view === "answer" ? response : ""}
               micAvailable={micAvailable}
               onAction={simulate}

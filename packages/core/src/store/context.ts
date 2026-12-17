@@ -72,12 +72,14 @@ export function contextEntries(records: readonly EventRecord[]): ContextEntry[] 
   return visible(scanRecords(records));
 }
 
+export function summaryMessage(summary: string): Message {
+  return userMessage(`<summary of the earlier conversation>\n${summary}\n</summary>`);
+}
+
 /** Контекст модели: сводка (если была компакция), затем видимые сообщения, вызовы закрыты. */
 export function buildContext(records: readonly EventRecord[]): Message[] {
   const scan = scanRecords(records);
-  const out = scan.summary
-    ? [userMessage(`<summary of the earlier conversation>\n${scan.summary}\n</summary>`)]
-    : [];
+  const out = scan.summary ? [summaryMessage(scan.summary)] : [];
   out.push(...visible(scan).map((e) => e.message));
   return patchDangling(out);
 }

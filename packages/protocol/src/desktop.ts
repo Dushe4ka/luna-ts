@@ -266,12 +266,14 @@ export const MaterialUploadQuery = z.object({
 });
 export type MaterialUploadQuery = z.output<typeof MaterialUploadQuery>;
 
+export const MAX_MESSAGE_FILES = 10;
+
 /** Общие поля POST messages и background. Порядок входов сохраняется. */
 export const MaterialSendFields = z
   .object({
     material_ids: z
       .array(MaterialId)
-      .max(10)
+      .max(MAX_MESSAGE_FILES)
       .refine(
         (ids) => new Set(ids.map((id) => id.toLowerCase())).size === ids.length,
         "Duplicate material IDs",

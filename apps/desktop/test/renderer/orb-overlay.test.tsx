@@ -186,8 +186,14 @@ test("вставка из items не меняет подпись, текст о�
     }),
   ).toBe(false);
   expect(field.value).toBe("сравни");
+  const toggle = ui.getByRole("button", { name: /^Вложения.*2 файла/ });
+  expect(ui.queryByRole("list", { name: "Вложения" })).toBeNull();
+  fireEvent.click(toggle);
   expect(ui.getAllByRole("listitem")).toHaveLength(2);
   fireEvent.click(ui.getByRole("button", { name: "Убрать файл раз.txt" }));
+  expect(document.activeElement).toBe(ui.getByRole("button", { name: "Убрать файл два.csv" }));
+  fireEvent.click(toggle);
+  expect(ui.queryByRole("list", { name: "Вложения" })).toBeNull();
   expect(ui.getByText("два.csv")).toBeTruthy();
   expect(ui.queryByText("раз.txt")).toBeNull();
 });
@@ -199,4 +205,31 @@ test("слишком много файлов не заменяют уже доб
   });
   expect(ui.getByText("первый.txt")).toBeTruthy();
   expect(ui.getByText(/до 10 файлов/)).toBeTruthy();
+});
+
+test("одноимённые вложения сохраняют свои строки и удаляются по отдельности", () => {
+  const { field, ui, change, drop } = setup();
+  drop("image.png");
+  drop("image.png");
+  drop("image.png");
+  fireEvent.click(ui.getByRole("button", { name: /^Вложения.*3 файла/ }));
+  const [first, , last] = ui.getAllByRole("listitem");
+  function removeButton(index: number) {
+    const button = ui.getAllByRole("button", { name: "Убрать файл image.png" })[index];
+    if (!button) throw Error("Нет кнопки удаления");
+    return button;
+  }
+  change("Сравни");
+  fireEvent.click(removeButton(1));
+  const remaining = ui.getAllByRole("listitem");
+  expect(remaining).toHaveLength(2);
+  expect(remaining[0]).toBe(first);
+  expect(remaining[1]).toBe(last);
+  expect(document.activeElement).toBe(removeButton(1));
+  fireEvent.click(removeButton(1));
+  expect(document.activeElement).toBe(removeButton(0));
+  fireEvent.click(removeButton(0));
+  expect(ui.queryByRole("button", { name: /^Вложения/ })).toBeNull();
+  expect(document.activeElement).toBe(field);
+  expect(field.value).toBe("Сравни");
 });

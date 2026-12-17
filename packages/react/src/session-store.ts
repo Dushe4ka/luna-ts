@@ -22,6 +22,7 @@ import {
   type Material,
   NOTICE_LEVELS,
   type NoticeLevel,
+  outputDocumentPath,
   type TurnEvent,
   type Usage,
   UserHistoryMessage,
@@ -40,6 +41,7 @@ export type Item =
       runId?: string;
       name: string;
       preview: string;
+      documentPath?: string;
       status: "running" | "ok" | "failed";
       detail: string;
       /**
@@ -567,7 +569,8 @@ export class SessionStore {
       case "thinking_delta":
         this.addThought(event.text);
         break;
-      case "tool_started":
+      case "tool_started": {
+        const path = outputDocumentPath(event.name, event.args);
         this.dropThought();
         this.closeAssistant();
         this.dropApproval(event.call_id);
@@ -578,12 +581,14 @@ export class SessionStore {
           callId: event.call_id,
           ...(event.run_id ? { runId: event.run_id } : {}),
           name: event.name,
+          ...(path ? { documentPath: path } : {}),
           preview: event.args_preview,
           status: "running",
           detail: "",
           startedAt: this.now(),
         });
         break;
+      }
       case "tool_finished":
         this.dropApproval(event.call_id);
         this.finishTool(event.call_id, event.ok, event.detail);
@@ -751,6 +756,7 @@ export class SessionStore {
           callId: str(m.call_id),
           ...(typeof m.run_id === "string" ? { runId: m.run_id } : {}),
           name: str(m.name),
+          ...(typeof m.document_path === "string" ? { documentPath: m.document_path } : {}),
           preview: str(m.args_preview),
           status: m.ok === true ? "ok" : "failed",
           detail: str(m.detail),
