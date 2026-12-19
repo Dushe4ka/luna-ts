@@ -82,7 +82,8 @@ test("после flush запрашивается только выбранна�
 test("текущая версия локальна, при переключении старый текст нельзя восстановить", async () => {
   const { props, requests } = setup();
   const ui = render(<CanvasHistory {...props} />);
-  const select = await ui.findByRole("combobox");
+  await waitFor(() => expect(requests.map((r) => r.version)).toEqual([3]));
+  const select = ui.getByRole("combobox");
   const restore = ui.getByRole("button", { name: "Восстановить" }) as HTMLButtonElement;
   await act(async () => requests[0]?.resolve({ version: 3, createdAt: 0, content: "Раньше" }));
   expect(restore.disabled).toBe(false);
