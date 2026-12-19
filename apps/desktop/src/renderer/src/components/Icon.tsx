@@ -13,6 +13,7 @@ export type IconName =
   | "memory"
   | "journal"
   | "settings"
+  | "miniWindow"
   | "collapse"
   | "expand"
   | "trash"
@@ -74,6 +75,13 @@ const PATHS: Record<IconName, ReactElement> = {
     <>
       <path d="M9.7 3.8h4.6l.5 2.1c.5.2 1 .5 1.4.9l2.1-.4 2.3 4-1.5 1.5v1.7l1.5 1.5-2.3 4-2.1-.4c-.4.4-.9.7-1.4.9l-.5 2.1H9.7l-.5-2.1c-.5-.2-1-.5-1.4-.9l-2.1.4-2.3-4 1.5-1.5v-1.7l-1.5-1.5 2.3-4 2.1.4c.4-.4.9-.7 1.4-.9l.5-2.1z" />
       <circle cx="12" cy="12.5" r="3" />
+    </>
+  ),
+  miniWindow: (
+    <>
+      <path d="M9 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4" />
+      <rect x="12" y="13" width="10" height="7" rx="1.5" />
+      <path d="m6 8 4 4m-4 0h4V8" />
     </>
   ),
   collapse: <path d="M4 14h6v6M20 10h-6V4M14 10l6.5-6.5M3.5 20.5 10 14" />,

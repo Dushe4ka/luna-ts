@@ -76,6 +76,7 @@ import {
   makeOnRecorded,
   openJournal,
 } from "./extensions/autoprofiles.ts";
+import { CANVAS_PROMPT, canvasTool } from "./extensions/canvas.ts";
 import { mcpRedactions, mcpSnapshot } from "./extensions/mcp.ts";
 import { type SkillChange, skillDirs, skillSnapshot } from "./extensions/skills.ts";
 import { SubagentCatalog } from "./extensions/subagents.ts";
@@ -158,6 +159,7 @@ export interface BuildAgentOptions {
   planFlag?: () => boolean;
   /** Дополнительная строка системного промпта (папка материалов «Личного»); `null` — нет. */
   extraSystem?: () => string | null;
+  canvas?: boolean;
   materials?: { store: MaterialStore; personalRoot: () => string | null };
   /**
    * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
@@ -355,6 +357,16 @@ function readAttachmentTool(store: MaterialStore): Tool {
   });
 }
 
+/** Чтение холста доступно и в режиме плана. Явные правила проверяются для всех действий. */
+class LunaPolicy extends Policy {
+  override check(tool: Tool, args: Record<string, unknown>) {
+    if (tool === canvasTool && (args.action === "list" || args.action === "read")) {
+      return super.check({ ...tool, mutating: false, requiresApproval: false }, args);
+    }
+    return super.check(tool, args);
+  }
+}
+
 /**
  * Собрать агента Luna. Проектные файлы (`[[hooks]]`, `[sandbox]`, `.luna/permissions.toml`,
  * `.luna/mcp.json`) могут запускать код, поэтому агента собирают только для доверенной папки.
@@ -388,7 +400,7 @@ export async function buildAgent(
     if (err instanceof RulesFileError) throw new LunaConfigError(err.message);
     throw err;
   }
-  const policy = new Policy({
+  const policy = new LunaPolicy({
     rules,
     approvalTools: new Set([...DEFAULT_APPROVAL, ...EXTENSION_APPROVALS]),
     yolo: config.yolo,
@@ -433,6 +445,7 @@ export async function buildAgent(
       skills: () => discover(dirs()),
     }),
   ];
+  if (opts.canvas) tools.push(canvasTool);
   if (opts.materials) {
     const { store, personalRoot } = opts.materials;
     tools.push(
@@ -566,12 +579,13 @@ export async function buildAgent(
         : new LocalSandbox({ envPassthrough: config.executePassEnv });
     const summarize = roles.get("summarize", provider, model);
     const pricing = Object.keys(config.pricing).length ? config.pricing : undefined;
+    const prompt = opts.canvas ? LUNA_SYSTEM_PROMPT + CANVAS_PROMPT : LUNA_SYSTEM_PROMPT;
     const agent = new Agent({
       provider,
       model,
       tools,
       system: () =>
-        buildSystemPrompt(`${LUNA_SYSTEM_PROMPT}${extraLine(opts.extraSystem)}`, {
+        buildSystemPrompt(`${prompt}${extraLine(opts.extraSystem)}`, {
           root: workdir,
           skills: discover(dirs()),
         }),

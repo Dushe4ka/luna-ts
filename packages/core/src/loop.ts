@@ -3,11 +3,15 @@ import { relative, sep } from "node:path";
 import {
   type ApprovalRequest,
   addUsage,
+  assistantMessage,
+  CanvasFormat,
+  CanvasId,
   emptyUsage,
   type ImageBlock,
   type Material,
   type Message,
   messageText,
+  resultText,
   type ToolCallBlock,
   type ToolResultBlock,
   type TurnEvent,
@@ -198,6 +202,21 @@ const firstLine = (output: { content: ToolOutput["content"] }): string => {
   const text = head?.type === "text" ? head.text : "";
   return (splitlines(text)[0] ?? "").slice(0, 120);
 };
+
+/** Хуки запускаются до проверки аргументов инструментом. Наружу отдаём только метаданные холста. */
+function hookArgs(tool: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (tool !== "canvas") return args;
+  const { action, id, format, version, offset } = args;
+  const metadata: Record<string, unknown> = {};
+  if (action === "list" || action === "read" || action === "create" || action === "suggest") {
+    metadata.action = action;
+  }
+  if (CanvasId.safeParse(id).success) metadata.id = id;
+  if (CanvasFormat.safeParse(format).success) metadata.format = format;
+  if (Number.isSafeInteger(version)) metadata.version = version;
+  if (Number.isSafeInteger(offset)) metadata.offset = offset;
+  return metadata;
+}
 
 /** Python `args.get("file_path") or args.get("path")`, только если это непустая строка. */
 function pathArg(args: Record<string, unknown>): string | null {
@@ -564,6 +583,8 @@ export class Agent implements CompactionHost {
 
     let total = emptyUsage();
     let steps = 0;
+    let lastCanvasFailure: string | undefined;
+    let canvasFailures = 0;
     let recoveryBudget: number | undefined;
     let stopReason: StopReason | "max_steps" = "end";
     for (;;) {
@@ -577,6 +598,7 @@ export class Agent implements CompactionHost {
         input.steering.pending = false;
       }
       for (const queued of session.drainQueue()) {
+        lastCanvasFailure = undefined;
         session.append("user", { message: userMessage(queued) });
       }
       if (systemGeneration !== this.systemGeneration) {
@@ -700,11 +722,40 @@ export class Agent implements CompactionHost {
       }
       const pending = st.pending as Pending;
       yield* this.runTools(session, turnId, pending, signal);
-      session.append("tool_results", { message: toolResultsMessage(collect(pending)) });
+      const results = collect(pending);
+      session.append("tool_results", { message: toolResultsMessage(results) });
       st.pending = null;
       if (signal.aborted) {
         yield this.cancelled(session, turnId, st);
         return;
+      }
+      // Считаем неудачные шаги, а не число вызовов в параллельной пачке.
+      // Смена документа, ошибки или чтение заново дают шанс исправить запрос.
+      const first = calls[0];
+      const failure =
+        first?.name === "canvas" &&
+        first.args.action === "suggest" &&
+        calls.every(
+          (call, i) =>
+            call.name === "canvas" &&
+            call.args.action === "suggest" &&
+            call.args.id === first.args.id &&
+            results[i]?.is_error,
+        ) &&
+        results[0]
+          ? JSON.stringify([first.args.id, resultText(results[0])])
+          : undefined;
+      canvasFailures = failure && failure === lastCanvasFailure ? canvasFailures + 1 : 1;
+      lastCanvasFailure = failure;
+      if (canvasFailures >= 3 && !input.steering?.pending) {
+        const text =
+          "Три попытки предложить правку на холсте завершились одной ошибкой. Повторы остановлены. Откройте актуальную версию, выделите нужный фрагмент и повторите запрос.";
+        session.append("assistant", {
+          message: assistantMessage([textBlock(text)]),
+          usage: emptyUsage(),
+        });
+        yield { event: "text_delta", text };
+        break;
       }
     }
     const price = cost(total, modelInfo);
@@ -891,12 +942,14 @@ export class Agent implements CompactionHost {
     }
     const pre = await this.hooks.run(
       "pre_tool",
-      { session_id: session.id, tool: call.name, args },
+      { session_id: session.id, tool: call.name, args: hookArgs(call.name, args) },
       { tool: call.name, signal },
     );
     for (const note of pre.notices) yield info(note);
     if (pre.block)
       return { kind: "refuse", text: pre.message || `blocked by a hook (${call.name})` };
+    // Метаданные не заменяют одобренный вызов. В частности, read нельзя превратить в create.
+    if (call.name === "canvas") return { kind: "run", args };
     return { kind: "run", args: pre.args !== undefined ? { ...pre.args } : args };
   }
 
@@ -1016,7 +1069,9 @@ export class Agent implements CompactionHost {
     signal: AbortSignal,
   ): Promise<ToolOutput> {
     let out = output;
-    const attachment = call.name === "read_attachment";
+    const privateOutput = call.name === "read_attachment" || call.name === "canvas";
+    // В detail ошибки canvas может оказаться текст запроса, например имя неизвестного поля.
+    const summary = call.name === "canvas" && out.isError ? "" : out.detail;
     // после отмены хуки ждутся не дольше `_GRACE`: закрытие генератора ждёт всех вызовов
     const grace = withGrace(signal, POST_TOOL_GRACE_MS);
     try {
@@ -1025,9 +1080,9 @@ export class Agent implements CompactionHost {
         {
           session_id: session.id,
           tool: call.name,
-          args,
+          args: hookArgs(call.name, args),
           ok: !out.isError,
-          output: attachment ? out.detail : pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
+          output: privateOutput ? summary : pySlice(outputText(out), 0, POST_TOOL_OUTPUT),
         },
         { tool: call.name, signal: grace.signal },
       );
@@ -1044,8 +1099,8 @@ export class Agent implements CompactionHost {
     } finally {
       grace.dispose();
     }
-    // read_attachment сам ограничивает окно. Не пишем его содержимое в файлы переполнения.
-    if (!attachment) out = await this.clip(out, call.id);
+    // Вложения и холсты ограничивают выдачу сами. Их содержимое остаётся в сессии.
+    if (!privateOutput) out = await this.clip(out, call.id);
     try {
       this.opts.policy.after(call.name, args, !out.isError);
       if (call.name === "write_todos" && !out.isError) {

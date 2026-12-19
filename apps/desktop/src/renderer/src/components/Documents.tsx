@@ -43,7 +43,7 @@ export function localDocument(target: string): string | null {
   try {
     let value = decodeURIComponent(target.split(/[?#]/, 1)[0] ?? "").replaceAll("\\", "/");
     if (/^file:\/\/\//i.test(value)) value = value.slice(7).replace(/^\/(?=[a-z]:\/)/i, "");
-    return documentPath(value);
+    return documentPath(value, true);
   } catch {
     return null;
   }
@@ -77,10 +77,7 @@ function DocumentList({ docs, open }: { docs: ReadyDocument[]; open: DocumentAct
   const [expanded, setExpanded] = useState(false);
   const limit = 3;
   return (
-    <section
-      className={docs.length > 1 ? "doc-list doc-list--group" : "doc-list"}
-      aria-label="Документы"
-    >
+    <section className="doc-list" aria-label="Документы">
       {docs.length > 1 && <h3 className="doc-heading">Документы · {docs.length}</h3>}
       {docs.slice(0, expanded ? docs.length : limit).map((doc) => {
         const name = nameOf(doc.path);
@@ -93,11 +90,10 @@ function DocumentList({ docs, open }: { docs: ReadyDocument[]; open: DocumentAct
               aria-label={`Открыть ${name}`}
               onClick={() => open(doc.input, "open")}
             >
-              <span aria-hidden="true" className="doc-cover" data-format={format}>
-                <Icon name="journal" size={30} />
-                <span>{format}</span>
+              <span aria-hidden="true" className="doc-format" data-format={format}>
+                {format}
               </span>
-              <MaterialDetails name={name} size={doc.size} />
+              <MaterialDetails compact name={name} size={doc.size} />
             </button>
             <button
               type="button"
@@ -107,8 +103,8 @@ function DocumentList({ docs, open }: { docs: ReadyDocument[]; open: DocumentAct
               onClick={() => open(doc.input, "reveal")}
             >
               <svg
-                width="20"
-                height="20"
+                width="18"
+                height="18"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -140,11 +136,11 @@ function DocumentList({ docs, open }: { docs: ReadyDocument[]; open: DocumentAct
 // Превью publish_file бывает обрезано. По одному имени без папки путь не угадываем.
 function toolDocument(item: Extract<Item, { kind: "tool" }>) {
   if (item.status !== "ok") return null;
-  if (item.documentPath !== undefined) return documentPath(item.documentPath);
+  if (item.documentPath !== undefined) return documentPath(item.documentPath, true);
   if (item.name === "write_file" && item.detail.startsWith("wrote ")) {
-    return documentPath(item.detail.slice(6).replace(/ \(\d+ lines\)$/, ""));
+    return documentPath(item.detail.slice(6).replace(/ \(\d+ lines\)$/, ""), true);
   }
-  if (item.name === "publish_file") return documentPath(item.preview);
+  if (item.name === "publish_file") return documentPath(item.preview, true);
   return null;
 }
 

@@ -159,6 +159,12 @@ test("D5 · из настроек в сферу, черновик, запрос 
     await expect(viewer).toHaveCount(0);
     await expect.poll(visible).toEqual(["orb", "panel"]);
     await expect(input).toHaveValue("обработай заметки");
+    await list.getByRole("button", { name: "Посмотреть Заметки.txt" }).click();
+    const textPanel = panel.getByRole("dialog", { name: "Заметки.txt" });
+    await expect(textPanel.getByText("Встреча в пятницу")).toBeVisible();
+    await panel.keyboard.press("Escape");
+    await expect(textPanel).toHaveCount(0);
+    await expect(input).toHaveValue("обработай заметки");
     await panel.getByRole("button", { name: "Убрать файл Данные.csv" }).click();
     await expect(panel.locator(".oq-file")).toHaveCount(2);
     await panel.locator(".orb-quick").screenshot({ path: info.outputPath("attachments.png") });

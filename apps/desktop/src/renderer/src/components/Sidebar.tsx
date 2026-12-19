@@ -15,6 +15,7 @@ interface Props {
   setPreview: ReturnType<typeof useSidebars>["setPreview"];
   drawer?: boolean;
   disabled?: boolean;
+  gripLabel?: string;
 }
 
 export function Sidebar({
@@ -24,6 +25,7 @@ export function Sidebar({
   setPreview,
   drawer = false,
   disabled = false,
+  gripLabel,
 }: Props) {
   const { side, width, limit, dragging, onResize, onCancel } = panel;
   const left = side === "left";
@@ -91,7 +93,7 @@ export function Sidebar({
       {!drawer && !preview && (width > 0 || dragging) && (
         <hr
           aria-orientation="vertical"
-          aria-label={left ? "Ширина панели задач" : "Ширина панели «О задаче»"}
+          aria-label={left ? "Ширина панели задач" : (gripLabel ?? "Ширина панели «О задаче»")}
           aria-valuemin={0}
           aria-valuemax={limit}
           aria-valuenow={width}

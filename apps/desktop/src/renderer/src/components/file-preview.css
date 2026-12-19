@@ -136,3 +136,9 @@
 .attachment-group__stack .material__preview:not(:last-child) .material__file-icon {
   color: transparent;
 }
+
+.quick-reader {
+  height: clamp(120px, calc(100dvh - 130px), 560px);
+  overflow: auto;
+  min-width: 0;
+}

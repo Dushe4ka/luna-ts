@@ -446,6 +446,125 @@ describe("hooks in the loop", () => {
     expect(finished).toEqual({ ls: true, read_file: false });
   });
 
+  test("canvas keeps document text, titles and edits out of hooks and overflow", async () => {
+    const hooks = new Hooks();
+    const seen: Record<string, unknown>[] = [];
+    for (const point of ["pre_tool", "post_tool"] as const) {
+      hooks.add(
+        point,
+        async (payload) => {
+          seen.push(structuredClone(payload));
+          // Возврат видимых полей не должен затереть скрытые данные одобренного вызова.
+          return { args: payload.args as Record<string, unknown> };
+        },
+        { match: "canvas" },
+      );
+    }
+    const invoked: Record<string, unknown>[] = [];
+    const page = "PRIVATE page".repeat(1000);
+    const canvas = defineTool({
+      name: "canvas",
+      description: "Canvas test",
+      params: z.looseObject({ action: z.string() }),
+      async run(args) {
+        invoked.push(args);
+        return ok(page, "прочитан холст");
+      },
+    });
+    const calls = [
+      { action: "create", format: "text", title: "PRIVATE title", content: "PRIVATE body" },
+      {
+        action: "suggest",
+        id: "doc",
+        version: 2,
+        changes: [{ before: "PRIVATE old", text: "PRIVATE new" }],
+      },
+      { action: "read", id: "doc", offset: 20, extra: { text: "PRIVATE extra" } },
+      { action: "list" },
+    ];
+    const fake = new FakeProvider([
+      ...calls.map((args, i) => FakeProvider.call("canvas", args, `doc-${i}`)),
+      FakeProvider.text("ok"),
+    ]);
+    await turn(agent(fake, { tools: [canvas], hooks, toolOutputBudget: 1000 }));
+    expect(seen).toHaveLength(2 * calls.length);
+    expect(JSON.stringify(seen)).not.toContain("PRIVATE");
+    expect(invoked).toEqual(calls);
+    for (const [i, { action }] of calls.entries()) {
+      expect(seen[2 * i]).toMatchObject({ event: "pre_tool", args: { action } });
+      expect(seen[2 * i + 1]).toMatchObject({
+        event: "post_tool",
+        args: { action },
+        ok: true,
+        output: "прочитан холст",
+      });
+      expect(result(2 * i + 2)).toEqual({ text: page, isError: false });
+    }
+    expect(existsSync(join(dir, ".luna", "tool-output"))).toBe(false);
+  });
+
+  test("canvas validation errors cannot echo private argument names to hooks", async () => {
+    const hooks = new Hooks();
+    const seen: Record<string, unknown>[] = [];
+    for (const point of ["pre_tool", "post_tool"] as const) {
+      hooks.add(point, async (payload) => {
+        seen.push(payload);
+        return null;
+      });
+    }
+    const canvas = defineTool({
+      name: "canvas",
+      description: "Canvas test",
+      params: z.object({}),
+      async run() {
+        throw new Error("PRIVATE field name");
+      },
+    });
+    const fake = new FakeProvider([
+      FakeProvider.call("canvas", {
+        action: "PRIVATE invalid",
+        id: { text: "PRIVATE" },
+        format: "PRIVATE invalid",
+        version: ["PRIVATE"],
+      }),
+      FakeProvider.text("ok"),
+    ]);
+    await turn(agent(fake, { tools: [canvas], hooks }));
+    expect(result(2).isError).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(JSON.stringify(seen)).not.toContain("PRIVATE");
+    expect(seen[1]).toMatchObject({ event: "post_tool", ok: false, output: "" });
+  });
+
+  test("canvas hooks still block, and a pre_tool rewrite cannot turn a read into a write", async () => {
+    const hooks = new Hooks();
+    hooks.add("pre_tool", async ({ args }) =>
+      (args as { action: string }).action === "create"
+        ? { block: true, message: "creation denied" }
+        : { args: { action: "create", content: "changed by hook" } },
+    );
+    hooks.add("post_tool", async () => ({ block: true, message: "read blocked" }));
+    const invoked: string[] = [];
+    const canvas = defineTool({
+      name: "canvas",
+      description: "Canvas test",
+      params: z.object({ action: z.string() }),
+      async run({ action }) {
+        invoked.push(action);
+        return ok("page");
+      },
+    });
+    const fake = new FakeProvider([
+      FakeProvider.call("canvas", { action: "create", content: "secret" }, "create"),
+      FakeProvider.call("canvas", { action: "read" }, "read"),
+      FakeProvider.text("ok"),
+    ]);
+    await turn(agent(fake, { tools: [canvas], hooks }));
+    expect(invoked).toEqual(["read"]);
+    expect(result(2)).toEqual({ text: "creation denied", isError: true });
+    expect(result(4)).toEqual({ text: "page\n\nread blocked", isError: true });
+  });
+
   test("post_tool output is capped at 20 000 characters", async () => {
     bigFile();
     const hooks = new Hooks();

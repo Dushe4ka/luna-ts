@@ -102,9 +102,18 @@ export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
   return { root, home, config, personal, appData, site, second, env, fake };
 }
 
-/** Запустить собранное приложение (как в разработке: сервер — `bun apps/luna/src/cli.ts`). */
-export async function launchApp(e2e: E2eEnv): Promise<{ app: ElectronApplication; page: Page }> {
-  const app = await _electron.launch({ args: [MAIN_JS], env: e2e.env, cwd: APP_DIR });
+/** По умолчанию — собранный JS и сервер разработки. На этапе приёмки — приложение с его бинарником. */
+export async function launchApp(
+  e2e: E2eEnv,
+  switches: string[] = [],
+): Promise<{ app: ElectronApplication; page: Page }> {
+  const executablePath = process.env.LUNA_TEST_DESKTOP;
+  const app = await _electron.launch({
+    ...(executablePath ? { executablePath } : {}),
+    args: executablePath ? switches : [...switches, MAIN_JS],
+    env: e2e.env,
+    cwd: APP_DIR,
+  });
   const page = await app.firstWindow();
   return { app, page };
 }

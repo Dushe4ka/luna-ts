@@ -268,6 +268,26 @@ export type MaterialUploadQuery = z.output<typeof MaterialUploadQuery>;
 
 export const MAX_MESSAGE_FILES = 10;
 
+export const MaterialReading = z.strictObject({
+  encoding: z.enum(["utf-8", "utf-16le", "utf-16be", "windows-1251"]),
+  separator: z.enum([",", ";", "\t", "|"]),
+  header: z.boolean(),
+});
+export type MaterialReading = z.output<typeof MaterialReading>;
+
+const materialReadings = z
+  .unknown()
+  .refine(
+    (raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+      // Ограничиваем карту до разбора значений. z.record пропускает __proto__.
+      const keys = Object.keys(raw);
+      return keys.length <= MAX_MESSAGE_FILES && !keys.includes("__proto__");
+    },
+    { abort: true },
+  )
+  .pipe(z.record(MaterialId, MaterialReading));
+
 /** Общие поля POST messages и background. Порядок входов сохраняется. */
 export const MaterialSendFields = z
   .object({
@@ -279,12 +299,22 @@ export const MaterialSendFields = z
         "Duplicate material IDs",
       )
       .optional(),
+    material_readings: materialReadings.optional(),
     client_message_id: SubmissionKey.optional(),
   })
   .refine((body) => body.material_ids === undefined || body.client_message_id !== undefined, {
     path: ["client_message_id"],
     message: "Required with material_ids",
-  });
+  })
+  .refine(
+    ({ material_ids, material_readings }) => {
+      if (material_readings === undefined) return true;
+      if (!material_ids) return false;
+      const ids = new Set(material_ids.map((id) => id.toLowerCase()));
+      return Object.keys(material_readings).every((id) => ids.delete(id.toLowerCase()));
+    },
+    { path: ["material_readings"], message: "Expected unique attached material IDs" },
+  );
 export type MaterialSendFields = z.output<typeof MaterialSendFields>;
 
 /** Строка истории UI. Блоки Message и события TurnEvent идут по прежней схеме. */

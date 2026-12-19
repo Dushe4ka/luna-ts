@@ -795,6 +795,28 @@ function selectFiles(view: ReturnType<typeof render>, ...files: File[]) {
   fireEvent.change(picker, { target: { files } });
 }
 
+test("D6: поле ввода принимает LOG, TSV и исходный HTML, но не скрипты и SVG", async () => {
+  const f = fake();
+  const uploaded: string[] = [];
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async (id: string, file: File) => {
+      uploaded.push(file.name);
+      return readyFile(id, file);
+    },
+  });
+  const { ui } = await mount({ reuse: f });
+  const accept = ui.container
+    .querySelector('input[type="file"]')
+    ?.getAttribute("accept")
+    ?.split(",");
+  const names = ["trace.LOG", "lines.TSV", "index.html", "report.htm"];
+  for (const ext of [".log", ".tsv", ".html", ".htm"]) expect(accept).toContain(ext);
+  selectFiles(ui, ...[...names, "app.js", "icon.svg"].map((name) => new File(["x"], name)));
+  await settle();
+  expect(uploaded).toEqual(names);
+});
+
 test("D2: большая группа видна одной строкой, лимит проверяется до отправки", async () => {
   const f = fake();
   const files = Array.from({ length: 11 }, (_, i) => new File(["x"], `лист-${i}.txt`));

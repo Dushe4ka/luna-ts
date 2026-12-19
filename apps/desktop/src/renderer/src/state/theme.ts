@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { useMediaQuery } from "./media.ts";
 
 export type ThemeMode = "system" | "dark" | "light";
 
@@ -15,13 +16,33 @@ function readMode(): ThemeMode {
   return "system";
 }
 
-function subscribe(callback: () => void): () => void {
-  const media = window.matchMedia(DARK_QUERY);
-  media.addEventListener("change", callback);
-  return () => media.removeEventListener("change", callback);
+// В одном окне событие storage не приходит отправителю. Панель и настройки
+// подписаны на один выбор, даже если localStorage недоступен.
+const listeners = new Set<() => void>();
+let currentMode: ThemeMode | undefined;
+
+function getMode(): ThemeMode {
+  return currentMode ?? readMode();
 }
 
-const systemIsDark = (): boolean => window.matchMedia(DARK_QUERY).matches;
+function subscribe(listener: () => void): () => void {
+  currentMode ??= readMode();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) currentMode = undefined;
+  };
+}
+
+function setMode(next: ThemeMode): void {
+  currentMode = next;
+  try {
+    window.localStorage.setItem(KEY, next);
+  } catch {
+    // Не сохранилось — выбор действует до закрытия окна.
+  }
+  for (const listener of listeners) listener();
+}
 
 /**
  * Тема окна. Выбор хранится в localStorage (`luna.theme`); «системная» следует за ОС.
@@ -32,22 +53,14 @@ export function useTheme(): {
   resolved: "dark" | "light";
   setMode: (mode: ThemeMode) => void;
 } {
-  const [mode, setModeState] = useState<ThemeMode>(readMode);
-  const systemDark = useSyncExternalStore(subscribe, systemIsDark);
+  const mode = useSyncExternalStore(subscribe, getMode);
+  const systemDark = useMediaQuery(DARK_QUERY);
   const resolved = mode === "system" ? (systemDark ? "dark" : "light") : mode;
 
   useEffect(() => {
-    document.documentElement.dataset.theme = resolved;
+    const root = document.documentElement;
+    if (root.dataset.theme !== resolved) root.dataset.theme = resolved;
   }, [resolved]);
-
-  const setMode = useCallback((next: ThemeMode) => {
-    setModeState(next);
-    try {
-      window.localStorage.setItem(KEY, next);
-    } catch {
-      // не сохранилось — выбор действует до закрытия окна
-    }
-  }, []);
 
   return { mode, resolved, setMode };
 }

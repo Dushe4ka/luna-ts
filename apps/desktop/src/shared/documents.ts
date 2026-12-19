@@ -9,13 +9,14 @@ export interface ProjectDocument {
 export type DocumentAction = "open" | "reveal";
 
 /** Фильтр до обращения к диску. Границы папки и тип файла проверяет main. */
-export function documentPath(path: string): string | null {
+export function documentPath(path: string, preview = false): string | null {
   const value = path.replaceAll("\\", "/");
   if (
     value.length > 4096 ||
     value.startsWith("//") ||
     /[\p{Cc}\p{Cf}<>?"|*]/u.test(value) ||
-    !/\.(?:pdf|docx|xlsx|pptx|odt|ods|odp|rtf|txt|md|csv|tsv)$/i.test(value)
+    (!(preview && /\.(?:html?|log|png|jpe?g)$/i.test(value)) &&
+      !/\.(?:pdf|docx|xlsx|pptx|odt|ods|odp|rtf|txt|md|markdown|csv|tsv)$/i.test(value))
   )
     return null;
   const absolute = /^(?:[a-z]:)?\//i.test(value);

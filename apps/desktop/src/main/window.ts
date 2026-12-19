@@ -1,13 +1,45 @@
 // Чистые функции окна. Без runtime-импорта electron (правило R1) — тестируются под bun.
 import { realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { WebPreferences } from "electron";
+import type { App, Menu, MenuItemConstructorOptions, WebPreferences } from "electron";
 import { readJson, writeJson } from "./jsonfile.ts";
 import { isWithin } from "./paths.ts";
 
 /** Origin окна в продакшене: renderer отдаётся по привилегированной схеме `app://bundle/`. */
 export const APP_SCHEME = "app";
 export const APP_ORIGIN = "app://bundle";
+
+/** Настраиваем меню до создания окон. У трея собственное контекстное меню. */
+export function setAppMenu(
+  platform: NodeJS.Platform,
+  app: Pick<App, "name" | "isPackaged">,
+  menu: Pick<typeof Menu, "buildFromTemplate" | "setApplicationMenu">,
+): void {
+  // На Windows без явного null Electron добавляет File/Edit/View/Window.
+  if (platform === "win32") {
+    menu.setApplicationMenu(null);
+    return;
+  }
+  if (platform !== "darwin") return;
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: "about", label: "О программе Luna" },
+        { type: "separator" },
+        { role: "hide", label: "Скрыть Luna" },
+        { role: "hideOthers", label: "Скрыть остальные" },
+        { role: "unhide", label: "Показать все" },
+        { type: "separator" },
+        { role: "quit", label: "Выйти" },
+      ],
+    },
+    { role: "editMenu", label: "Правка" },
+    ...(app.isPackaged ? [] : [{ role: "viewMenu" as const, label: "Вид" }]),
+    { role: "windowMenu", label: "Окно" },
+  ];
+  menu.setApplicationMenu(menu.buildFromTemplate(template));
+}
 
 /** Безопасные webPreferences: изоляция контекста, sandbox, без Node в renderer. */
 export function secureWebPreferences(preloadPath: string): WebPreferences {
@@ -130,6 +162,7 @@ export function corsFor(
   }
   out["Access-Control-Allow-Origin"] = [appOrigin];
   out["Access-Control-Allow-Headers"] = ["Authorization, Content-Type"];
+  out["Access-Control-Expose-Headers"] = ["Content-Range"];
   out["Access-Control-Allow-Methods"] = [CORS_METHODS.join(", ")];
   out["Access-Control-Max-Age"] = ["600"];
   out.Vary = ["Origin"];

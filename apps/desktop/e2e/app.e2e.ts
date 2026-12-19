@@ -79,6 +79,25 @@ async function send(text: string): Promise<void> {
   await box.press("Enter");
 }
 
+async function captureDocuments(list: Locator, file: string) {
+  const rows = list.locator(".doc-card");
+  for (const row of await rows.all()) {
+    const box = await row.boundingBox();
+    expect(box?.height).toBeGreaterThanOrEqual(44);
+    expect(box?.height).toBeLessThanOrEqual(48);
+    const name = row.locator(".material__name");
+    await expect(name).toHaveAttribute("title", (await name.textContent()) ?? "");
+    await expect(name).toHaveCSS("text-overflow", "ellipsis");
+    await expect(row.locator(".material__meta")).toHaveText(/^\d[\d\s,]* (Ки|Ми)?Б$/);
+  }
+  await page.mouse.move(0, 0);
+  await list.screenshot({
+    path: test.info().outputPath(file),
+    scale: "css",
+    animations: "disabled",
+  });
+}
+
 async function addFolder(path: string, name: string): Promise<Locator> {
   await stubFolderDialog(app, path);
   await rail().getByRole("button", { name: "Открыть папку" }).click();
@@ -182,7 +201,7 @@ test("D2. Таблица и вставленный снимок в контек�
   const exported = join(e2e.root, "Копия отчёта.txt");
   writeFileSync(report, "Результат D2\n");
 
-  await page.locator('input[type="file"]').setInputFiles({
+  await page.locator('input[type="file"][multiple]').setInputFiles({
     name: "Данные.csv",
     mimeType: "text/csv",
     buffer: Buffer.from("код,значение\nD2-421,42\n"),
@@ -233,7 +252,28 @@ test("D2. Таблица и вставленный снимок в контек�
   await expect(feed()).toContainText("Данные.csv");
   await expect(feed()).toContainText("Снимок.png");
 
-  await expect(feed().getByRole("button", { name: "Открыть report.txt" })).toBeVisible();
+  const workspace = page.locator(".canvas-panel");
+  const closePreview = workspace.getByRole("button", { name: "Закрыть холст" });
+  await feed()
+    .getByRole("button", { name: /Посмотреть Данные.csv/ })
+    .click();
+  await expect(workspace.getByRole("cell", { name: "D2-421" })).toBeVisible();
+  await closePreview.click();
+  const reportLink = feed().getByRole("button", { name: "Открыть report.txt" });
+  await expect(reportLink).toBeVisible();
+  const single = feed().locator(".doc-list").filter({ hasText: "report.txt" });
+  await expect(single.locator(".doc-card")).toHaveCount(1);
+  await captureDocuments(single, "document-single.png");
+  expect(
+    await single.locator(".material__name").evaluate((node) => {
+      const el = node as unknown as { scrollWidth: number; clientWidth: number };
+      return el.scrollWidth <= el.clientWidth;
+    }),
+  ).toBe(true);
+  await reportLink.click();
+  await expect(workspace.getByText("Результат D2", { exact: true })).toBeVisible();
+  await closePreview.click();
+  await expect(workspace).toHaveCount(0);
   writeFileSync(report, "Следующая версия");
   await app.evaluate(({ dialog }, filePath) => {
     dialog.showSaveDialog = (async () => ({
@@ -289,6 +329,7 @@ test("Документы в ответе — ссылка на прежний ф
   await expect(group.locator(".doc-open")).toHaveCount(3);
   const expand = group.getByRole("button", { name: /Показать ещё/ });
   await expect(expand).toBeVisible();
+  await captureDocuments(group, "document-group.png");
   if (process.env.LUNA_SCREENSHOTS_DIR)
     await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, "agent-documents.png") });
   await expand.click();
@@ -311,7 +352,7 @@ test("D2. Десять вложений занимают одну строку �
     "Предложение по работам с длинным названием от подрядчика.csv",
     "Черновик.txt",
   ];
-  await page.locator('input[type="file"]').setInputFiles(
+  await page.locator('input[type="file"][multiple]').setInputFiles(
     names.map((name) => ({
       name,
       mimeType: name.endsWith(".csv")

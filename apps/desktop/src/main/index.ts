@@ -1,5 +1,7 @@
+/// <reference types="vite/client" />
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LunaClient } from "@luna/client";
 import {
@@ -11,7 +13,6 @@ import {
   type IpcMainInvokeEvent,
   ipcMain,
   Menu,
-  type MenuItemConstructorOptions,
   Notification,
   nativeImage,
   net,
@@ -21,7 +22,9 @@ import {
   session,
   shell,
   Tray,
+  WebContentsView,
 } from "electron";
+import tokens from "../renderer/src/styles/tokens.css?raw";
 import { IPC, type ServerState } from "../shared/bridge.ts";
 import { projectDocuments } from "./documents.ts";
 import {
@@ -39,6 +42,9 @@ import { handleClose, quitServer, WindowGate } from "./lifecycle.ts";
 import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { createOrbHost } from "./orb-host.ts";
 import { personalEnv, pinPersonalDir } from "./personal.ts";
+import { registerPreview } from "./preview.ts";
+import { indicatorColors } from "./preview-inspector.ts";
+import { resumeProject, serveHtml, startProject } from "./preview-project.ts";
 import { binaryFor, ServerSupervisor } from "./server.ts";
 import {
   APP_ORIGIN,
@@ -53,6 +59,7 @@ import {
   resolveAppFile,
   saveWindowState,
   secureWebPreferences,
+  setAppMenu,
   withCsp,
 } from "./window.ts";
 
@@ -60,6 +67,9 @@ import {
 // он лежит в userData. Журналы — туда же (на macOS они иначе идут в ~/Library/Logs).
 // Каталог не создаётся — остаёмся на обычном userData (и пишем об этом в журнал).
 const dataDirRaw = process.env.LUNA_DESKTOP_DATA_DIR;
+// Chromium может обработать dns-prefetch до загрузки заголовков и мимо webRequest.
+// Выключаем только предварительное разрешение имён, обычная сеть провайдера независима.
+app.commandLine.appendSwitch("blink-settings", "dnsPrefetchingEnabled=false");
 if (dataDirRaw !== undefined && dataDirRaw.trim() !== "") {
   const dataDir = resolve(dataDirRaw);
   try {
@@ -77,7 +87,10 @@ if (!primary) app.quit();
 
 // До `ready`: схема app:// — стандартная и безопасная (свой origin, fetch, модули).
 protocol.registerSchemesAsPrivileged([
-  { scheme: APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } },
+  {
+    scheme: APP_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+  },
 ]);
 
 const devUrl = process.env.ELECTRON_RENDERER_URL;
@@ -94,6 +107,7 @@ const FIRST_WINDOW_WAIT_MS = 1500;
 let serverState: ServerState = { kind: "starting" };
 /** Origin локального сервера для CSP `connect-src`; выставляется на `ready`. */
 let serverOrigin: string | null = null;
+let preview: ReturnType<typeof registerPreview> | undefined;
 /** С каким `serverOrigin` загружена страница окна (CSP вычислен для него). */
 const loadedWith = new Map<number, string | null>();
 
@@ -299,29 +313,6 @@ function hideWindow(win: BrowserWindow): void {
   }
 }
 
-/** Меню macOS по-русски: «Выйти» (⌘Q) идёт через `before-quit`, как и «Выйти» трея. */
-function setAppMenu(): void {
-  if (process.platform !== "darwin") return;
-  const template: MenuItemConstructorOptions[] = [
-    {
-      label: app.name,
-      submenu: [
-        { role: "about", label: "О программе Luna" },
-        { type: "separator" },
-        { role: "hide", label: "Скрыть Luna" },
-        { role: "hideOthers", label: "Скрыть остальные" },
-        { role: "unhide", label: "Показать все" },
-        { type: "separator" },
-        { role: "quit", label: "Выйти" },
-      ],
-    },
-    { role: "editMenu", label: "Правка" },
-    ...(app.isPackaged ? [] : [{ role: "viewMenu" as const, label: "Вид" }]),
-    { role: "windowMenu", label: "Окно" },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
-}
-
 /** Папка «Личного» уже закреплена в конфиге сервера (или не требовалось). */
 let personalPinned = false;
 
@@ -357,6 +348,7 @@ const externalDeps: ExternalDeps = {
 function setServerState(state: ServerState): void {
   serverState = state;
   syncNotifier(state);
+  preview?.serverChanged(state.kind === "ready" ? state.url : null);
   if (state.kind === "ready") {
     serverOrigin = new URL(state.url).origin;
     pinPersonalOnce();
@@ -533,7 +525,7 @@ async function onReady(): Promise<void> {
   // Windows: без AppUserModelID уведомления не показываются (и в dev, где его не задаёт установщик).
   if (process.platform === "win32") app.setAppUserModelId("dev.luna.desktop");
   supervisor = makeSupervisor();
-  setAppMenu();
+  setAppMenu(process.platform, app, Menu);
   const sup = supervisor;
   // Независимо от мастера и доступности сервера, без задержки показа окна.
   if (process.platform === "win32" && app.isPackaged && devUrl === undefined) {
@@ -646,6 +638,58 @@ async function onReady(): Promise<void> {
     },
     trustedEvent,
   );
+  preview = registerPreview({
+    ipcMain,
+    session,
+    WebContentsView,
+    window: () => mainWindow,
+    trusted: trustedEvent,
+    colors: indicatorColors(tokens),
+    hours: readJson(prefsFile()).previewHours,
+    saveHours: (hours) => writeJson(prefsFile(), { ...readJson(prefsFile()), previewHours: hours }),
+    openExternal: (url) => shell.openExternal(url),
+    serveHtml,
+    resumeProject,
+    async projectRoot(window, sessionId, signal) {
+      const client = streamClient;
+      const unavailable = "Откройте задачу в папке доверенного проекта с установленным Vite.";
+      if (!client) throw new Error(unavailable);
+      // Путь никогда не приходит из renderer. После подтверждения повторно сверяем корень.
+      async function currentRoot() {
+        const path = await client?.previewRoot(sessionId, signal).catch(() => undefined);
+        if (
+          signal.aborted ||
+          client !== streamClient ||
+          !path ||
+          !isAbsolute(path) ||
+          /^[\\/]{2}/.test(path) ||
+          /[\p{Cc}\p{Cf}]/u.test(path)
+        )
+          throw new Error(unavailable);
+        const root = await realpath(path).catch(() => undefined);
+        if (!root || /[\p{Cc}\p{Cf}]/u.test(root) || signal.aborted || window.isDestroyed())
+          throw new Error(unavailable);
+        return root;
+      }
+      return currentRoot();
+    },
+    async confirmProject(window, sessionId, signal, root) {
+      const result = await dialog.showMessageBox(window, {
+        type: "question",
+        buttons: ["Отмена", "Собрать и открыть"],
+        defaultId: 0,
+        cancelId: 0,
+        message: "Запустить локальный просмотр проекта?",
+        detail: `${root}\n\nLuna запустит установленный в проекте Vite с правами вашего пользователя. Продолжайте, только если доверяете коду и зависимостям. Установка пакетов не требуется. Сервер будет доступен только на этом компьютере.`,
+        signal,
+      });
+      if (result.response !== 1 || signal.aborted) throw new Error("Запуск проекта отменён.");
+      if ((await this.projectRoot(window, sessionId, signal)) !== root)
+        throw new Error("Папка проекта изменилась.");
+    },
+    startProject,
+    devOrigin,
+  });
   registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
@@ -674,6 +718,7 @@ app.on("window-all-closed", () => {
  */
 app.on("before-quit", (event) => {
   quitting = true;
+  preview?.close();
   orbHost?.destroy();
   orbHost = null;
   if (quitReady || supervisor === null) {

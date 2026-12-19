@@ -1,0 +1,4 @@
+/* Только первая кнопка нижней группы забирает свободное место над ней. */
+.rail-item--settings + .rail-item--settings {
+  margin-top: 0;
+}

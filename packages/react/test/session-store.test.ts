@@ -1220,3 +1220,17 @@ describe("SessionStore: приём вложений D2", () => {
     store.dispose();
   });
 });
+
+test("SessionStore передаёт настройки таблиц вместе с ID и требует ключ сообщения", async () => {
+  const { store, calls } = makeStore({ submission: { status: "accepted" } });
+  const id = crypto.randomUUID();
+  const materialReadings = {
+    [id]: { encoding: "windows-1251", separator: "|", header: false },
+  } as const;
+  expect(await store.send("таблица", { materialReadings })).toEqual({ status: "rejected" });
+  expect(calls.send).toHaveLength(0);
+  const options = { clientMessageId: crypto.randomUUID(), materialIds: [id], materialReadings };
+  expect(await store.send("таблица", options)).toMatchObject({ status: "accepted" });
+  expect(calls.send[0]?.options).toMatchObject(options);
+  store.dispose();
+});

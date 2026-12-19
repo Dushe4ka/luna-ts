@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { AgentChat, AgentRun, Material } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
 import { openSqlite } from "./sqlite.ts";
 
@@ -117,6 +118,7 @@ function parseMeta(raw: string | null): Record<string, unknown> {
 export class EventLog {
   private readonly db: Database;
   private readonly path: string;
+  private readonly canvases: CanvasStore;
   private materials: MaterialStore | null = null;
 
   constructor(path: string) {
@@ -128,9 +130,15 @@ export class EventLog {
       schema: (db) => {
         for (const statement of DDL) db.run(statement);
         initMaterialSchema(db);
+        initCanvasSchema(db);
       },
       after: migrate,
     });
+    this.canvases = new CanvasStore(this.db);
+  }
+
+  canvasStore(): CanvasStore {
+    return this.canvases;
   }
 
   /** Материалы и журнал используют одно соединение для атомарной записи хода. */

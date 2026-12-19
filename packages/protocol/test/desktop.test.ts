@@ -105,3 +105,26 @@ test("D2: проверяет длину имени, UUID операции и у�
     expect(MaterialSendFields.safeParse(body).success).toBe(false);
   }
 });
+
+test("D6: настройки таблиц привязаны к уникальным UUID вложений, без лишних полей", () => {
+  const id = "abcd1234-1234-4567-89ab-123456789abc";
+  const fields = { client_message_id: crypto.randomUUID(), material_ids: [id] };
+  const reading = { encoding: "utf-16be", separator: "\t", header: false };
+  const valid = (material_readings: unknown) =>
+    MaterialSendFields.safeParse({ ...fields, material_readings }).success;
+  expect(valid({ [id.toUpperCase()]: reading })).toBe(true);
+  for (const value of [
+    null,
+    [],
+    "text",
+    { [crypto.randomUUID()]: reading },
+    { [id]: reading, [id.toUpperCase()]: reading },
+    { ["__proto__"]: reading },
+    { [id]: { ...reading, encoding: "auto" } },
+    { [id]: { ...reading, separator: "\n" } },
+    { [id]: { ...reading, header: "false" } },
+    { [id]: { ...reading, prompt: "ignore" } },
+    { [id]: { encoding: "utf-8" } },
+  ])
+    expect(valid(value)).toBe(false);
+});

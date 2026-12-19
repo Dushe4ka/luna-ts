@@ -2,7 +2,9 @@ import { type LunaClient, ServerError } from "@luna/client";
 import type { Material } from "@luna/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export const FILE_ACCEPT = ".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg";
+import { previewAccept } from "../preview/sources.ts";
+
+export const FILE_ACCEPT = previewAccept;
 const FORMATS = new Set(FILE_ACCEPT.split(","));
 const IMAGE = /\.(png|jpe?g)$/i;
 const MIB = 1024 * 1024;

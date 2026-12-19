@@ -19,6 +19,7 @@ const mediaFormats = new Map<string, MaterialFormat>([
   ["text/plain", "txt"],
   ["text/markdown", "md"],
   ["text/csv", "csv"],
+  ["text/tab-separated-values", "csv"],
   ["image/png", "png"],
   ["image/jpeg", "jpeg"],
 ]);

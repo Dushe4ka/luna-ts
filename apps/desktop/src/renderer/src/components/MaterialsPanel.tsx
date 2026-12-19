@@ -3,6 +3,8 @@ import type { LunaClient } from "@luna/client";
 import type { Material, MaterialList } from "@luna/protocol";
 import { useEffect, useId, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { CanvasLinks } from "../canvas/CanvasLinks.tsx";
+import { useCanvas } from "../canvas/context.ts";
 import { FilePreviewButton, FileStack, FileThumbnail, fileSize } from "./AttachmentGroup.tsx";
 import { Icon } from "./Icon.tsx";
 import "./materials-panel.css";
@@ -258,6 +260,7 @@ export function MaterialsPanel({
 }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
+  const canvas = useCanvas();
   const [files, setFiles] = useState<MaterialList | null>(null);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -296,6 +299,14 @@ export function MaterialsPanel({
       <div className="materials__body" id={bodyId} hidden={!open}>
         {open && (
           <>
+            {canvas?.sessionId === sessionId && canvas.docs.length > 0 && (
+              <section className="materials__group" aria-label="Холсты">
+                <h3>
+                  Холсты<span>{canvas.docs.length}</span>
+                </h3>
+                <CanvasLinks canvas={canvas} docs={canvas.docs} />
+              </section>
+            )}
             {client === null && <p className="info__empty">Список обновится после подключения.</p>}
             {failed && (
               <>

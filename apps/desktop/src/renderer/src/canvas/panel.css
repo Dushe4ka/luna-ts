@@ -1,0 +1,247 @@
+.workshop:has(.canvas-panel),
+.workshop[data-canvas-motion="true"] {
+  transition: grid-template-columns var(--dur) var(--ease);
+}
+.workshop[data-dragging="true"] {
+  transition: none;
+}
+.workshop[data-focus="true"] :is(.workshop-main, .sidebar-grip, .sidebar[data-side="left"]) {
+  visibility: hidden;
+}
+.sidebar-content:has(> .canvas-panel) > :not(.canvas-panel) {
+  display: none;
+}
+.canvas-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg);
+  border-left: 1px solid var(--border);
+  font-size: var(--fs-13);
+}
+.canvas-panel :where(.canvas-tabs, .canvas-tools, .canvas-error, .canvas-page > nav) button,
+.canvas-tools select {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-height: 36px;
+  min-width: 36px;
+  padding-inline: var(--space-2);
+  background: transparent;
+  color: var(--text-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  font: inherit;
+  -webkit-app-region: no-drag;
+}
+.canvas-panel
+  :where(.canvas-tabs, .canvas-tools, .canvas-error, .canvas-page > nav)
+  button:where(:enabled:hover),
+.canvas-tools select:hover {
+  background: var(--border);
+  color: var(--text);
+}
+.canvas-panel button:where(:disabled) {
+  opacity: 0.45;
+  cursor: default;
+}
+.canvas-panel :is(.canvas-tabs, .canvas-tools, .canvas-error) {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 46px;
+  padding-inline: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.canvas-panel .canvas-tabs {
+  background: var(--bg-2);
+  -webkit-app-region: drag;
+  padding-right: var(--space-3);
+}
+.workshop[data-platform="darwin"] .canvas-panel[data-focus="true"] .canvas-tabs {
+  padding-left: 94px;
+}
+.canvas-tabs nav {
+  display: flex;
+  min-width: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  margin-right: auto;
+  -webkit-app-region: no-drag;
+}
+.canvas-tabs button span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.canvas-tabs b {
+  color: var(--ai);
+}
+.canvas-panel .canvas-tools .canvas-ask {
+  color: var(--ai);
+}
+.canvas-save {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  margin-right: auto;
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+.canvas-panel .canvas-error {
+  flex-wrap: wrap;
+  height: auto;
+  background: var(--bg-2);
+  padding: var(--space-2);
+}
+.canvas-panel .canvas-error > button:enabled {
+  color: var(--accent);
+}
+.canvas-page {
+  display: flex;
+  justify-content: center;
+  min-height: 0;
+  flex: 1;
+}
+.canvas-page > article {
+  padding: var(--space-6) clamp(36px, 5cqi, 56px) var(--space-8);
+  overflow: auto;
+  flex: 1;
+  max-width: 900px;
+  overflow-wrap: anywhere;
+  scroll-padding: var(--space-5);
+}
+.canvas-page > article > h1 {
+  font-size: var(--fs-28);
+  letter-spacing: -0.035em;
+  line-height: 1.25;
+  margin: 0 0 var(--space-5);
+}
+.canvas-page > nav {
+  padding: var(--space-8) var(--space-3);
+  width: 220px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.canvas-page > nav strong {
+  margin: 0 var(--space-2) var(--space-2);
+}
+.canvas-panel .canvas-page > nav button:enabled {
+  text-align: left;
+  justify-content: flex-start;
+  overflow-wrap: anywhere;
+}
+.canvas-form,
+.canvas-form label {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.canvas-form {
+  gap: var(--space-4);
+  margin-block: var(--space-4);
+}
+.canvas-form :is(input, select, pre) {
+  font-size: var(--fs-14);
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  color: var(--text);
+  background: var(--bg);
+  padding: var(--space-3);
+}
+.canvas-form pre {
+  max-height: 32vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.canvas-print {
+  display: none;
+}
+.canvas-panel[data-focus="true"] .canvas-page {
+  background: var(--bg-2);
+  padding: var(--space-4) var(--space-4) 0;
+}
+.canvas-panel[data-focus="true"] .canvas-page > article {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+[data-theme="light"] .canvas-panel .canvas-page > article {
+  background: color-mix(in srgb, var(--surface-strong) 98%, white);
+}
+.canvas-page .cvb-change {
+  scroll-margin-top: 100px;
+}
+@container (max-width: 500px) {
+  .canvas-tools:not(.local-address) button span,
+  .canvas-save {
+    display: none;
+  }
+  .canvas-tools select {
+    width: 104px;
+  }
+  .canvas-panel .canvas-tools {
+    justify-content: space-between;
+    gap: 0;
+    padding-inline: 2px;
+  }
+}
+@container (max-width: 760px) {
+  .canvas-page > nav {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .canvas-panel :where(.canvas-tabs, .canvas-tools, .canvas-error, .canvas-page > nav) button,
+  .canvas-tools select {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .canvas-panel .canvas-tools {
+    flex-wrap: wrap;
+  }
+}
+@media print {
+  html:has(.canvas-print),
+  body:has(.canvas-print) {
+    height: auto;
+    overflow: visible;
+    background: white;
+    color: black;
+  }
+  body > :not(.canvas-print) {
+    display: none;
+  }
+  .canvas-print {
+    display: block;
+    --text: black;
+    --text-2: black;
+    --accent: black;
+    --bg: white;
+    --bg-2: white;
+    --surface: white;
+    color: black;
+    overflow-wrap: anywhere;
+  }
+  .canvas-print :is(button, svg) {
+    display: none;
+  }
+  .canvas-print :is(pre, code, table, .cvb, .markdown) {
+    overflow: visible;
+    white-space: pre-wrap;
+    max-height: none;
+  }
+  .canvas-print table {
+    width: 100%;
+    table-layout: fixed;
+  }
+}

@@ -2,9 +2,11 @@
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { useCanvas } from "../canvas/context.ts";
 import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
 import { isCustomServerDown } from "../lib/model-error.ts";
+import { format as previewFormat } from "../preview/sources.ts";
 import { WORKING_STATUSES } from "../state/projects.ts";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
 import type { SessionCache } from "../state/session-cache.ts";
@@ -33,6 +35,40 @@ export interface ChatProps extends TaskSlot {
 export const SERVER_DOWN_TITLE = "Свой сервер модели недоступен";
 export const SERVER_DOWN_HINT = "Проверьте адрес в Настройки → Модель и сервер.";
 
+/** При загрузке истории SessionStore заново выдаёт id, а callId может повторяться. */
+function useCanvasRefresh(sessionId: string, { live, view: { items, busy } }: SessionApi) {
+  const canvas = useCanvas();
+  const refresh = canvas?.sessionId === sessionId ? canvas.refresh : null;
+  const previous = useRef<{
+    sessionId: string;
+    results: number;
+    inTurn: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!live || !refresh) {
+      previous.current = null;
+      return;
+    }
+
+    // Первый живой снимок задаёт исходную точку, в том числе после переподключения.
+    const before = previous.current?.sessionId === sessionId ? previous.current : null;
+    let results = 0;
+    let active = false;
+    for (const item of items) {
+      if (item.kind === "user") active = false;
+      if (item.kind !== "tool" || item.name !== "canvas") continue;
+      if (item.status === "ok") results++;
+      // Можно вернуться в кэшированный ход уже после результата. В истории startedAt нет.
+      if (item.status === "running" || (!before && item.startedAt !== undefined)) active = true;
+    }
+    const received = before !== null && results > before.results;
+    const inTurn = busy && (active || received || before?.inTurn === true);
+    previous.current = { sessionId, results, inTurn };
+    if (received || (before?.inTurn && !busy)) refresh(true);
+  }, [live, sessionId, items, busy, refresh]);
+}
+
 export function Chat({
   client,
   sessionId,
@@ -48,6 +84,7 @@ export function Chat({
   fileExists,
 }: ChatProps) {
   const session = useSession(cache, sessionId, workdir, { readOnly, status });
+  useCanvasRefresh(sessionId, session);
   const { view, decide } = session;
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   // отправленные решения — и в ref: второй щелчок до перерисовки не шлёт второе решение
@@ -97,12 +134,17 @@ export function Chat({
     [openExternal],
   );
 
+  const preview = useCanvas()?.preview;
   const documentActions = useMemo<DocumentActions | undefined>(() => {
     const { describeDocuments, openDocument } = documents ?? {};
     if (!describeDocuments || !openDocument || readOnly || !client) return;
     return {
       describe: (paths) => describeDocuments(sessionId, paths),
       open(path, action) {
+        if (action === "open" && preview && previewFormat(path)) {
+          preview({ kind: "project", path });
+          return;
+        }
         void openDocument(sessionId, path, action)
           .catch(() => false)
           .then((ok) => {
@@ -114,7 +156,7 @@ export function Chat({
           });
       },
     };
-  }, [documents, sessionId, readOnly, client]);
+  }, [documents, sessionId, readOnly, client, preview]);
 
   const last = view.items.at(-1);
   const writing =
@@ -171,6 +213,7 @@ export function Chat({
   return (
     <section className="chat" aria-label="Задача">
       <Feed
+        sessionId={sessionId}
         documents={documentActions}
         items={view.items}
         approvals={view.approvals}

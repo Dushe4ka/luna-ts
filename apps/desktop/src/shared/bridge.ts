@@ -1,6 +1,9 @@
 // Контракт моста main <-> renderer (общий для preload и renderer).
 
 import type { DocumentAction, ProjectDocument } from "./documents.ts";
+import type { PreviewAdmin, PreviewEvent, PreviewRequest, PreviewStatus } from "./preview.ts";
+
+export type { PreviewBounds, PreviewEvent, PreviewRequest, PreviewSource } from "./preview.ts";
 
 export type ServerConnection = { url: string; token: string; version: string };
 
@@ -28,7 +31,51 @@ export type Platform = "darwin" | "win32" | "linux";
 
 export type ResultDragHandle = { handle: string; expiresAt: number };
 
+export const CANVAS_EXPORT_EXTENSIONS = {
+  markdown: "md",
+  html: "html",
+  code: "txt",
+  text: "txt",
+  pdf: "pdf",
+} as const;
+
+export interface CanvasExportRequest {
+  title: string;
+  content: string;
+  format: keyof typeof CANVAS_EXPORT_EXTENSIONS;
+  /** Для PDF обязателен тот же crypto.randomUUID(), что в data-snapshot печатного портала. */
+  snapshot?: string;
+}
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Проверяем до копирования в IPC и повторно в main. Лимиты в UTF-16, как у холста. */
+export function isCanvasExportRequest(value: unknown): value is CanvasExportRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { title, content, format, snapshot } = value as Partial<CanvasExportRequest>;
+  const hasSnapshot = Object.hasOwn(value, "snapshot");
+  return (
+    Object.keys(value).length === (hasSnapshot ? 4 : 3) &&
+    (hasSnapshot ? typeof snapshot === "string" && UUID_V4.test(snapshot) : format !== "pdf") &&
+    Object.hasOwn(value, "title") &&
+    Object.hasOwn(value, "content") &&
+    Object.hasOwn(value, "format") &&
+    typeof title === "string" &&
+    title.length <= 200 &&
+    typeof content === "string" &&
+    content.length <= 256 * 1024 &&
+    !content.includes("\0") &&
+    !/\p{Cs}/u.test(content) &&
+    typeof format === "string" &&
+    Object.hasOwn(CANVAS_EXPORT_EXTENSIONS, format)
+  );
+}
+
 export interface LunaBridge {
+  /** Сайты и внешние действия требуют пользовательского жеста. Результат загрузки приходит через onPreview. */
+  previewServers?(action?: PreviewAdmin): Promise<PreviewStatus>;
+  preview?(request: PreviewRequest): Promise<boolean>;
+  onPreview?(listener: (event: PreviewEvent) => void): () => void;
   orbCommand?(command: import("./orb.ts").OrbCommand): void;
   onOrb?(cb: (event: import("./orb.ts").OrbEvent) => void): () => void;
   /** Адрес и токен сервера; отклоняется, пока сервер не готов. */
@@ -50,8 +97,23 @@ export interface LunaBridge {
   prepareResultExport?(sessionId: string, id: string): Promise<ResultDragHandle>;
   /** Сохранить снимок результата в путь, выбранный в системном диалоге. */
   saveResultAs?(sessionId: string, id: string): Promise<"saved" | "cancelled">;
+  /** Из обработчика кнопки. true — сохранено, false — отмена или отказ. PDF печатает окно. */
+  exportCanvas?(request: CanvasExportRequest): Promise<boolean>;
   /** Вызвать сразу из dragstart. false — main отклонил запуск перетаскивания. */
   startResultDrag?(handle: string): Promise<boolean>;
+  readProjectPreview?(sessionId: string, path: string): Promise<Uint8Array | null>;
+  projectPreviewInfo?(
+    sessionId: string,
+    path: string,
+  ): Promise<{ size: number; version: string } | null>;
+  /** Ровно length байт (1…1 МиБ). За концом файла или при смене версии — null. */
+  readProjectRange?(
+    sessionId: string,
+    path: string,
+    version: string,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array | null>;
   describeDocuments?(sessionId: string, paths: string[]): Promise<(ProjectDocument | null)[]>;
   openDocument?(sessionId: string, path: string, action: DocumentAction): Promise<boolean>;
   /** «Показать в папке». */
@@ -93,7 +155,11 @@ export const IPC = {
   pickFolder: "luna:pick-folder",
   prepareResultExport: "luna:prepare-result-export",
   saveResultAs: "luna:save-result-as",
+  exportCanvas: "luna:export-canvas",
   startResultDrag: "luna:start-result-drag",
+  readProjectPreview: "luna:read-project-preview",
+  projectPreviewInfo: "luna:project-preview-info",
+  readProjectRange: "luna:read-project-range",
   describeDocuments: "luna:describe-documents",
   openDocument: "luna:open-document",
   openPath: "luna:open-path",

@@ -32,6 +32,14 @@ const options = { cwd: toAbsPath(tmp), env, timeoutMs: 30_000 };
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 describe("material parser process ABI", () => {
+  test("a large UTF-8 reply is flushed to the pipe before the parser exits", async () => {
+    const path = join(tmp, "large.csv");
+    const text = `${"Тула|15\n".repeat(105000)}последняя строка|42`;
+    writeFileSync(path, text);
+    const result = await extractMaterial(path, "text/csv", new AbortController().signal);
+    expect(result[0]?.text.length).toBe(text.length);
+    expect(result[0]?.text.endsWith("последняя строка|42")).toBe(true);
+  });
   test("development command disables cwd autoload and uses the local worker", () => {
     const command = materialParserCommand();
     expect(command).toContain("--no-env-file");
@@ -196,6 +204,41 @@ describe("extractMaterial", () => {
     await expect(extractMaterial(invalid, "text/plain", signal)).rejects.toMatchObject({
       code: "corrupt",
     });
+  });
+
+  test("decodes BOMs and Cyrillic Windows-1251 without normalizing tabs or line endings", async () => {
+    const path = join(tmp, "table.tsv");
+    const value = "Луна\t123\r\n";
+    for (const bytes of [
+      Buffer.from(`\ufeff${value}`),
+      Buffer.from(`\ufeff${value}`, "utf16le"),
+      Buffer.from(`\ufeff${value}`, "utf16le").swap16(),
+      Buffer.from([0xcb, 0xf3, 0xed, 0xe0, 9, 49, 50, 51, 13, 10]),
+    ]) {
+      writeFileSync(path, bytes);
+      expect(await extractMaterial(path, "text/tab-separated-values", signal)).toEqual([
+        { locator: "text", text: value },
+      ]);
+    }
+  });
+
+  test("rejects binary data, broken BOM text and disguised files", async () => {
+    const path = join(tmp, "fake.log");
+    for (const bytes of [
+      Buffer.from([0xcb, 0xf3, 0xed, 0xe0, 0x00]),
+      Buffer.from([0xcb, 0xf3, 0xed, 0xe0, 0x01]),
+      Buffer.from([0xff, 0xfe, 65]),
+      Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      Buffer.from("%PDF-1.4\n%%EOF"),
+      Buffer.from([0xef, 0xbb, 0xbf, 0xcb, 0xf3, 0xed, 0xe0]),
+      Buffer.from("\ufeffЛуна\u0000", "utf16le"),
+      readFileSync(join(fixtures, "pixel.png")),
+    ]) {
+      writeFileSync(path, bytes);
+      await expect(extractMaterial(path, "text/plain", signal)).rejects.toMatchObject({
+        code: "corrupt",
+      });
+    }
   });
 
   test("PNG is validated and returns an empty text index", async () => {

@@ -324,13 +324,20 @@ export class SessionStore {
   ): Promise<SubmissionResult>;
   send(
     text: string,
-    opts?: SendTurnOptions & { clientMessageId?: undefined; materialIds?: undefined },
+    opts?: SendTurnOptions & {
+      clientMessageId?: undefined;
+      materialIds?: undefined;
+      materialReadings?: undefined;
+    },
   ): Promise<void>;
   send(text: string, opts?: SendTurnOptions): Promise<SubmissionResult | undefined>;
   // biome-ignore lint/suspicious/noConfusingVoidType: реализация покрывает прежний Promise<void>.
   async send(text: string, opts: SendTurnOptions = {}): Promise<SubmissionResult | void> {
     const { clientMessageId } = opts;
-    const d2 = clientMessageId !== undefined || opts.materialIds !== undefined;
+    const d2 =
+      clientMessageId !== undefined ||
+      opts.materialIds !== undefined ||
+      opts.materialReadings !== undefined;
     const rejected = d2 ? { status: "rejected" as const } : undefined;
     if (this.disposed) return rejected;
     if (this.turnActive()) {
@@ -380,6 +387,7 @@ export class SessionStore {
         ...(opts.images ? { images: opts.images } : {}),
         ...(opts.reloadAfter ? { reloadAfter: true } : {}),
         ...(opts.materialIds === undefined ? {} : { materialIds }),
+        ...(opts.materialReadings === undefined ? {} : { materialReadings: opts.materialReadings }),
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
       });
       for await (const event of stream) {

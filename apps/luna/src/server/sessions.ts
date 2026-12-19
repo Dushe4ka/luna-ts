@@ -8,6 +8,7 @@ import {
   type AbsPath,
   conversations,
   descendants,
+  isConversation,
   ProjectIndex,
   parseAccess,
   type SessionInfo,
@@ -283,6 +284,22 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       return c.json({ id, workdir, projectRoot: tree.projectRoot });
     }
     return c.json(personal ? { id, workdir } : { id });
+  });
+
+  // Новые пустые чаты ещё не отображаются в /sessions?all=1.
+  // Доверие проверяем по журналу даже для задач вне видимой истории.
+  app.get("/sessions/:id/preview-root", (c) => {
+    const info = state.log.info(c.req.param("id"));
+    if (
+      !info ||
+      !isConversation(info) ||
+      state.runtimes.deleting.has(info.id) ||
+      norm(info.workdir) === personalKey(state.env)
+    )
+      return c.json({ error: "not_found" }, 404);
+    const denied = trustError(state.trustCheck, info.workdir);
+    if (denied) return denied;
+    return c.json({ workdir: info.workdir });
   });
 
   app.patch("/sessions/:id", async (c) => {

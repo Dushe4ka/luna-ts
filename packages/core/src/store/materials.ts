@@ -18,8 +18,10 @@ import {
   MAX_MESSAGE_FILES,
   type Material,
   type MaterialList,
+  type MaterialReading,
   type Submission,
 } from "@luna/protocol";
+import { decodeTable, TABLE_BYTES_LIMIT } from "./material-reading.ts";
 
 const MiB = 1024 * 1024;
 export const DOCUMENT_LIMIT = 25 * MiB;
@@ -60,6 +62,7 @@ interface MaterialRow {
   digest: string | null;
   turnId: string | null;
   indexSize: number;
+  readEncoding: MaterialReading["encoding"] | null;
 }
 
 interface SubmissionRow {
@@ -80,7 +83,11 @@ export function initMaterialSchema(db: Database): void {
     displayName TEXT NOT NULL, mediaType TEXT NOT NULL, byteSize INTEGER NOT NULL,
     createdAt REAL NOT NULL, updatedAt REAL NOT NULL, status TEXT NOT NULL,
     requestId TEXT, digest TEXT, turnId TEXT, errorCode TEXT, locatorCount INTEGER,
-    indexSize INTEGER NOT NULL DEFAULT 0, UNIQUE(sessionId, requestId))`);
+    indexSize INTEGER NOT NULL DEFAULT 0, readEncoding TEXT, UNIQUE(sessionId, requestId))`);
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(materials)").all();
+  if (!columns.some((column) => column.name === "readEncoding")) {
+    db.run("ALTER TABLE materials ADD COLUMN readEncoding TEXT");
+  }
   db.run("CREATE INDEX IF NOT EXISTS materials_by_session ON materials(sessionId, createdAt)");
   db.run(`CREATE TABLE IF NOT EXISTS cancelled_material_uploads(
     sessionId TEXT NOT NULL, requestId TEXT NOT NULL, PRIMARY KEY(sessionId, requestId))`);
@@ -426,9 +433,22 @@ export class MaterialStore {
     );
   }
 
-  async readIndex(sessionId: string, id: string): Promise<MaterialSegment[]> {
+  async readIndex(
+    sessionId: string,
+    id: string,
+    preview?: { encoding: MaterialReading["encoding"]; limit: number },
+  ): Promise<MaterialSegment[]> {
     const item = this.row(sessionId, id);
     if (item?.kind !== "input" || item.status !== "ready") throw missing();
+    // До принятия сообщения настройки принадлежат только запросу. После принятия
+    // read_attachment использует ту же кодировку, даже после перезапуска и в форке.
+    const encoding = item.readEncoding ?? preview?.encoding;
+    if (encoding) {
+      if (item.byteSize > TABLE_BYTES_LIMIT) throw limit();
+      const file = Bun.file(this.path(item.id, "bin"));
+      const text = await decodeTable(file, item.byteSize, encoding, preview?.limit);
+      return [{ locator: "text", text }];
+    }
     if (!item.locatorCount) return [];
     return JSON.parse(await readFile(this.path(item.id, "json"), "utf8")) as MaterialSegment[];
   }
@@ -477,9 +497,10 @@ export class MaterialStore {
     const copyId = randomUUID();
     this.db.run(
       `INSERT INTO materials(id, sessionId, kind, displayName, mediaType, byteSize, createdAt,
-        updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize)
+        updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize, readEncoding)
       SELECT ?, ?, kind, displayName, mediaType, byteSize, createdAt,
-        updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize
+        updatedAt, status, digest, turnId, errorCode, locatorCount,
+        CASE WHEN readEncoding IS NULL THEN indexSize ELSE 0 END, readEncoding
       FROM materials WHERE id = ?`,
       [copyId, childId, source.id],
     );
@@ -490,7 +511,7 @@ export class MaterialStore {
     ]);
     copiedFiles.push(copyId);
     copyFileSync(this.path(source.id, "bin"), this.path(copyId, "bin"), constants.COPYFILE_EXCL);
-    if (source.indexSize > 0) {
+    if (source.indexSize > 0 && !source.readEncoding) {
       copyFileSync(
         this.path(source.id, "json"),
         this.path(copyId, "json"),
@@ -624,7 +645,12 @@ export class MaterialStore {
       .immediate();
   }
 
-  acceptSubmission(sessionId: string, key: string, turnId: string): void {
+  acceptSubmission(
+    sessionId: string,
+    key: string,
+    turnId: string,
+    readings: Readonly<Record<string, MaterialReading>> = {},
+  ): void {
     const change = this.db.run(
       `UPDATE submissions SET status = 'accepted', turnId = ?
       WHERE sessionId = ? AND key = ? AND status = 'reserved'
@@ -632,6 +658,16 @@ export class MaterialStore {
       [turnId, sessionId, key, turnId],
     );
     if (change.changes !== 1) throw new MaterialStoreError(409, "submission_conflict");
+    // В транзакции Session.appendSubmission. Только собственные вложения этого сообщения.
+    for (const [id, reading] of Object.entries(readings)) {
+      const saved = this.db.run(
+        `UPDATE materials SET readEncoding = ? WHERE sessionId = ? AND id = ?
+          AND mediaType IN ('text/csv', 'text/tab-separated-values')
+          AND id IN (SELECT materialId FROM submission_materials WHERE sessionId = ? AND key = ?)`,
+        [reading.encoding, sessionId, id, sessionId, key],
+      );
+      if (saved.changes !== 1) throw new MaterialStoreError(400, "bad_request");
+    }
   }
 
   interruptSubmission(sessionId: string, key: string, turnId?: string): void {

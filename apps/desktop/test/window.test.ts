@@ -42,6 +42,16 @@ describe("окно", () => {
     expect(csp).toContain("object-src 'none'");
     expect(cspFor(null)).toContain("connect-src 'self';");
   });
+  test("офлайн-воркеры renderer разрешены только со своего origin", () => {
+    // Если worker-src отсутствует, CSP выбирает первую заданную резервную директиву.
+    for (const csp of [cspFor(null), cspFor("http://127.0.0.1:51234")]) {
+      const directives = csp.split("; ");
+      const policy = ["worker-src", "child-src", "script-src", "default-src"]
+        .map((name) => directives.find((rule) => rule.split(" ")[0] === name))
+        .find((rule) => rule !== undefined);
+      expect(policy?.split(" ").slice(1)).toEqual(["'self'"]);
+    }
+  });
   test("CSP разрешает локальные blob-превью вложений", () => {
     const csp = cspFor("http://127.0.0.1:51234");
     expect(csp).toContain("img-src 'self' data: blob:;");
@@ -141,10 +151,26 @@ describe("CORS ответов сервера для окна", () => {
       "content-type": ["application/json"],
       "Access-Control-Allow-Origin": ["app://bundle"],
       "Access-Control-Allow-Headers": ["Authorization, Content-Type"],
+      "Access-Control-Expose-Headers": ["Content-Range"],
       "Access-Control-Allow-Methods": ["GET, POST, PUT, PATCH, DELETE"],
       "Access-Control-Max-Age": ["600"],
       Vary: ["Origin"],
     });
+  });
+  test("для ответа 206 окно видит Content-Range, сервер не может открыть другие заголовки", () => {
+    const { responseHeaders } = corsFor(
+      "GET",
+      {
+        "Content-Range": ["bytes 10-24/100"],
+        "access-control-expose-headers": ["*"],
+        "Access-Control-Allow-Origin": ["*"],
+      },
+      APP_ORIGIN,
+    );
+    expect(responseHeaders["Content-Range"]).toEqual(["bytes 10-24/100"]);
+    expect(responseHeaders["Access-Control-Expose-Headers"]).toEqual(["Content-Range"]);
+    expect(responseHeaders["access-control-expose-headers"]).toBeUndefined();
+    expect(responseHeaders["Access-Control-Allow-Origin"]).toEqual([APP_ORIGIN]);
   });
   test("preflight OPTIONS (сервер ответил 401 без токена) — 204", () => {
     const r = corsFor("OPTIONS", { "Content-Type": ["application/json"] }, "app://bundle");

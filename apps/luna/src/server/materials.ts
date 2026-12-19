@@ -19,7 +19,12 @@ const mediaTypes: Readonly<Record<string, string>> = {
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ".txt": "text/plain",
+  ".log": "text/plain",
+  ".html": "text/plain",
+  ".htm": "text/plain",
+  ".tsv": "text/tab-separated-values",
   ".md": "text/markdown",
+  ".markdown": "text/markdown",
   ".csv": "text/csv",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -182,6 +187,16 @@ async function* uploadBytes(
   }
 }
 
+// Только один точный интервал. Пустые, открытые и составные диапазоны не поддерживаются.
+function previewRange(range: string, size: number) {
+  const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (end < start || end >= size || end - start >= 1024 * 1024) return null;
+  return { start, end };
+}
+
 function attachmentHeader(name: string): string {
   let safe = name
     .toWellFormed()
@@ -282,12 +297,25 @@ export function materialRoutes(app: Hono, state: ServerState): void {
     `${path}/:materialId/content`,
     checked(state, async (c, sessionId) => {
       const { material, file } = store.content(sessionId, materialId(c));
-      if (!(await file.exists())) return c.json({ error: "not_found" }, 404);
-      return new Response(file, {
+      const size = material.byteSize;
+      if (!(await file.exists()) || file.size !== size) return c.json({ error: "not_found" }, 404);
+      const header = c.req.header("range");
+      const range = header === undefined ? null : previewRange(header, size);
+      if (header !== undefined && !range) {
+        return new Response(null, {
+          status: 416,
+          headers: { "Content-Range": `bytes */${size}`, "Cache-Control": "no-store" },
+        });
+      }
+      c.req.raw.signal.throwIfAborted();
+      return new Response(range ? file.slice(range.start, range.end + 1) : file, {
+        status: range ? 206 : 200,
         headers: {
           "Content-Type": "application/octet-stream",
           "Content-Disposition": attachmentHeader(material.displayName),
-          "Content-Length": String(material.byteSize),
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(range ? range.end - range.start + 1 : size),
+          ...(range ? { "Content-Range": `bytes ${range.start}-${range.end}/${size}` } : {}),
           "X-Content-Type-Options": "nosniff",
           "Cache-Control": "no-store",
         },

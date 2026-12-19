@@ -1,4 +1,5 @@
 export * from "./activity.ts";
+export * from "./canvas.ts";
 export * from "./commands.ts";
 export * from "./decision.ts";
 export * from "./desktop.ts";

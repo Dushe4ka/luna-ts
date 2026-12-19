@@ -1,10 +1,15 @@
 /** @jsxImportSource react */
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
+
 import type { LunaClient } from "@luna/client";
 import type { AgentRun } from "@luna/protocol";
 import { type Scheduler, useAgentActivity } from "@luna/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { NewCanvas } from "../canvas/CanvasPanel.tsx";
+import { CanvasContext } from "../canvas/context.ts";
+import { useCanvasSize, useCanvasWorkspace } from "../canvas/useWorkspace.ts";
+import { WorkspacePanel } from "../canvas/WorkspacePanel.tsx";
 import { AgentChatPanel } from "../components/AgentChatPanel.tsx";
 import { Agents } from "../components/Agents.tsx";
 import { CommandPalette } from "../components/CommandPalette.tsx";
@@ -25,6 +30,7 @@ import {
   type TaskStatus,
   type TextDraft,
   useProjects,
+  WORKING_STATUSES,
 } from "../state/projects.ts";
 import { useSidebars } from "../state/sidebars.ts";
 
@@ -83,6 +89,18 @@ export function Workshop({
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
+  const openedRow =
+    opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
+  const readOnly = opened !== null && projects.isReadOnly(opened.projectRoot ?? opened.workdir);
+  const {
+    session: canvas,
+    state: canvasState,
+    context: canvasContext,
+    busy: canvasBusy,
+    forget: forgetCanvas,
+  } = useCanvasWorkspace(openedId, client, readOnly, WORKING_STATUSES.has(openedRow?.status ?? ""));
+  const doc = canvas.doc ?? canvasState.preview;
+  const focus = !!doc && canvasState.focus;
   const activity = useAgentActivity(client, openedId);
   const drafts = useRef(new Map<string, string>());
   const [conversation, setConversation] = useState<{
@@ -105,13 +123,32 @@ export function Workshop({
   const [confirming, setConfirming] = useState(false);
   // узкое окно: панель «О задаче» спрятана за кнопкой и выезжает поверх ленты
   const [infoOpen, setInfoOpen] = useState(false);
-  const { left, right, preview, setPreview, floatingWidth, dragging } = useSidebars(
-    !!opened,
-    compact,
-  );
+  const {
+    left,
+    right,
+    preview,
+    setPreview,
+    floatingWidth,
+    viewport,
+    dragging: sidebarDragging,
+  } = useSidebars(!!opened, compact);
+  const size = useCanvasSize(viewport, left.width, !!doc, focus);
+  const dragging = sidebarDragging || (!!doc && size.dragging);
+  const rightWidth = doc ? size.width : right.width;
+  const visibleCanvas = !!doc;
+  const [transition, setTransition] = useState(false);
+  useEffect(() => {
+    if (!visibleCanvas) {
+      const end = setTimeout(() => setTransition(false), 350);
+      return () => clearTimeout(end);
+    }
+    setPreview(null);
+    setInfoOpen(false);
+    setTransition(true);
+  }, [visibleCanvas, setPreview]);
   const leftToggle = useRef<HTMLButtonElement>(null);
-  const previewLeft = preview === "left" && !left.width;
-  const previewRight = preview === "right" && !!opened && !right.width && !infoOpen;
+  const previewLeft = preview === "left" && !size.leftWidth && !focus;
+  const previewRight = !doc && preview === "right" && !!opened && !right.width && !infoOpen;
   const infoCollapsed = !right.width;
   const restoreLeft = useRef(false);
   useEffect(() => {
@@ -144,6 +181,7 @@ export function Workshop({
     setSection({ id: openedId, tab });
   };
   const showTab = (tab: InfoTab) => {
+    if (doc) canvas.close();
     chooseTab(tab);
     setPreview(null);
     if (compact) setInfoOpen(true);
@@ -152,7 +190,8 @@ export function Workshop({
   const infoId = useId();
   const infoToggle = useRef<HTMLButtonElement>(null);
   const restoreInfoFocus = useRef(false);
-  const showInfo = opened !== null && (previewRight || (compact ? infoOpen : !infoCollapsed));
+  const showInfo =
+    !doc && opened !== null && (previewRight || (compact ? infoOpen : !infoCollapsed));
   useEffect(() => {
     if (!compact) setInfoOpen(false);
   }, [compact]);
@@ -170,6 +209,7 @@ export function Workshop({
   }, [showInfo]);
   const openChat = (run: AgentRun, source: HTMLButtonElement) => {
     if (!openedId) return;
+    if (doc) canvas.close();
     if (current?.run.id === run.id) {
       closeChat();
       return;
@@ -294,9 +334,6 @@ export function Workshop({
   }, [reveal, sessions, rail, selected, tasks, openTask, select, openPersonal]);
 
   const item = projects.selectedItem;
-  const openedRow =
-    opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
-  const readOnly = opened !== null && projects.isReadOnly(opened.projectRoot ?? opened.workdir);
   // поток статусов не работает (а связь с сервером есть) — список может быть устаревшим
   const notice =
     client !== null && !projects.connected && projects.error !== null
@@ -364,8 +401,8 @@ export function Workshop({
     );
   }
 
-  const showTasksButton = !left.width && !left.dragging;
-  const showInfoButton = opened !== null && !right.dragging && (compact || infoCollapsed);
+  const showTasksButton = !size.leftWidth && !left.dragging;
+  const showInfoButton = !doc && opened !== null && !right.dragging && (compact || infoCollapsed);
   const settingsOpen = renderSettings !== null;
   const commands: { label: string; run: () => void }[] = [
     { label: "Открыть папку", run: () => void pick() },
@@ -382,6 +419,7 @@ export function Workshop({
       { label: "О задаче", run: () => showTab("О задаче") },
     );
   }
+  if (canvasContext && !canvasBusy) commands.push({ label: "Создать холст", run: canvas.create });
   if (orbPrefs.enabled) commands.push({ label: "Свернуть в Луну", run: collapse });
   if (onOpenSettings) commands.push({ label: "Настройки", run: onOpenSettings });
   for (const task of projects.tasks)
@@ -391,230 +429,259 @@ export function Workshop({
     });
 
   return (
-    <Agents.Provider
-      value={{ ...activity, openChat, selectedRun: showInfo ? activeRun?.id : undefined }}
-    >
-      <CommandPalette
-        commands={commands}
-        disabled={settingsOpen || confirming || isolationRoot !== null}
-      />
-      <div
-        className="workshop"
-        data-compact={compact}
-        style={
-          {
-            gridTemplateColumns: `${left.width}px minmax(0,1fr) ${right.width}px`,
-            "--info-w": `${right.width || 324}px`,
-            "--peek-w": `${floatingWidth}px`,
-          } as React.CSSProperties
-        }
-        data-dragging={dragging}
-        data-review={showInfo && !current && tab === "Изменения"}
-        data-info={right.width ? "open" : "closed"}
-        data-platform={bridge.platform}
-        inert={settingsOpen}
+    <CanvasContext.Provider value={canvasContext}>
+      <Agents.Provider
+        value={{ ...activity, openChat, selectedRun: showInfo ? activeRun?.id : undefined }}
       >
-        <div className="workshop-drag" aria-hidden="true" />
-        <Sidebar
-          panel={{ ...left, close: hideLeft }}
-          preview={previewLeft}
-          disabled={dragging || infoOpen || settingsOpen}
-          setPreview={setPreview}
+        <CommandPalette
+          commands={commands}
+          disabled={settingsOpen || confirming || isolationRoot !== null}
+        />
+        <div
+          className="workshop"
+          data-compact={compact}
+          data-focus={focus}
+          data-canvas-motion={transition}
+          style={
+            {
+              gridTemplateColumns: `${size.leftWidth}px minmax(0,1fr) ${rightWidth}px`,
+              "--info-w": `${rightWidth || 324}px`,
+              "--peek-w": `${floatingWidth}px`,
+            } as React.CSSProperties
+          }
+          data-dragging={dragging}
+          data-review={showInfo && !current && tab === "Изменения"}
+          data-info={rightWidth ? "open" : "closed"}
+          data-platform={bridge.platform}
+          inert={settingsOpen}
         >
-          <button
-            type="button"
-            className="info__close tasks-toggle"
-            onClick={previewLeft ? left.open : hideLeft}
-            title={previewLeft ? "Закрепить панель задач" : "Свернуть панель задач"}
-            aria-label={previewLeft ? "Закрепить панель задач" : "Свернуть панель задач"}
+          <div className="workshop-drag" aria-hidden="true" />
+          <Sidebar
+            panel={{ ...left, width: size.leftWidth, close: hideLeft }}
+            preview={previewLeft}
+            disabled={focus || dragging || infoOpen || settingsOpen}
+            setPreview={setPreview}
           >
-            <Icon name={previewLeft ? "pin" : "sidebar"} size={16} />
-          </button>
-          <ProjectRail
-            {...(orbPrefs.enabled ? { onCollapse: collapse } : {})}
-            items={projects.rail}
-            selected={projects.selected}
-            onSelect={projects.select}
-            onAdd={() => void pick()}
-            adding={projects.adding}
-            {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
-          />
-          {item === null ? (
-            <aside className="tasks" aria-label="Задачи проекта">
-              <div className="tasks__intro">
-                <p className="tasks__intro-title">Здесь будут задачи проекта</p>
-                <p className="tasks__intro-hint">
-                  Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
-                </p>
+            <button
+              type="button"
+              className="info__close tasks-toggle"
+              onClick={size.temporary ? () => setPreview(null) : previewLeft ? left.open : hideLeft}
+              title={
+                previewLeft && !size.temporary ? "Закрепить панель задач" : "Свернуть панель задач"
+              }
+              aria-label={
+                previewLeft && !size.temporary ? "Закрепить панель задач" : "Свернуть панель задач"
+              }
+            >
+              <Icon name={previewLeft && !size.temporary ? "pin" : "sidebar"} size={16} />
+            </button>
+            <ProjectRail
+              {...(orbPrefs.enabled ? { onCollapse: collapse } : {})}
+              items={projects.rail}
+              selected={projects.selected}
+              onSelect={projects.select}
+              onAdd={() => void pick()}
+              adding={projects.adding}
+              {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
+            />
+            {item === null ? (
+              <aside className="tasks" aria-label="Задачи проекта">
+                <div className="tasks__intro">
+                  <p className="tasks__intro-title">Здесь будут задачи проекта</p>
+                  <p className="tasks__intro-hint">
+                    Откройте папку — Luna будет работать с её файлами. Или перетащите папку в окно.
+                  </p>
+                </div>
+                {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
+                <button
+                  type="button"
+                  className="btn tasks__new"
+                  aria-busy={projects.adding || undefined}
+                  onClick={() => void pick()}
+                >
+                  <Icon name="plus" size={16} />
+                  <span>Открыть папку</span>
+                </button>
+                {notice !== null && (
+                  <p className="tasks__notice" role="status">
+                    {notice}
+                  </p>
+                )}
+                {projects.actionError !== null && (
+                  <p className="tasks__error" role="alert">
+                    {projects.actionError}
+                  </p>
+                )}
+              </aside>
+            ) : (
+              <TaskList
+                title={item.name}
+                tasks={projects.tasks}
+                filter={filter}
+                onFilter={setFilter}
+                selectedTask={projects.selectedTask}
+                onOpen={projects.openTask}
+                onChangeTask={
+                  client
+                    ? async (id, title) => {
+                        await projects.changeTask(id, title);
+                        if (title === null) forgetCanvas(id);
+                      }
+                    : null
+                }
+                onNew={onNew}
+                onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
+                creating={projects.creating}
+                missing={!item.exists}
+                error={projects.actionError}
+                notice={notice}
+              />
+            )}
+          </Sidebar>
+          <main
+            onPointerDown={() => setPreview(null)}
+            className="workshop-main"
+            inert={focus}
+            data-session={opened?.id}
+            data-workdir={opened?.workdir}
+            data-readonly={opened === null ? undefined : readOnly}
+          >
+            {(showTasksButton || showInfoButton) && (
+              <div className="workshop-main__bar">
+                {showTasksButton && (
+                  <button
+                    ref={leftToggle}
+                    type="button"
+                    className="info-toggle tasks-open"
+                    onClick={size.temporary ? () => setPreview("left") : left.open}
+                    title="Открыть панель задач"
+                    aria-label="Открыть панель задач"
+                  >
+                    <Icon name="sidebar" size={16} />
+                  </button>
+                )}
+                {openedRow && renderTask && (
+                  <span className="workshop-main__title" title={displayTitle(openedRow)}>
+                    {displayTitle(openedRow)}
+                  </span>
+                )}
+                {showInfoButton && (
+                  <button
+                    ref={infoToggle}
+                    type="button"
+                    className="info-toggle info-open"
+                    aria-label="О задаче"
+                    title="О задаче, агенты и изменения"
+                    aria-expanded={showInfo}
+                    aria-controls={showInfo ? infoId : undefined}
+                    onClick={() => {
+                      if (compact) {
+                        if (infoOpen) closeInfo();
+                        else setInfoOpen(true);
+                      } else right.open();
+                    }}
+                  >
+                    <Icon name="sidebar" size={18} />
+                    <span>О задаче</span>
+                  </button>
+                )}
               </div>
-              {/* главная кнопка — в центре окна; здесь та же, но тише: два залитых рядом спорят */}
-              <button
-                type="button"
-                className="btn tasks__new"
-                aria-busy={projects.adding || undefined}
-                onClick={() => void pick()}
-              >
-                <Icon name="plus" size={16} />
-                <span>Открыть папку</span>
-              </button>
-              {notice !== null && (
-                <p className="tasks__notice" role="status">
-                  {notice}
-                </p>
-              )}
-              {projects.actionError !== null && (
-                <p className="tasks__error" role="alert">
-                  {projects.actionError}
-                </p>
-              )}
-            </aside>
-          ) : (
-            <TaskList
-              title={item.name}
-              tasks={projects.tasks}
-              filter={filter}
-              onFilter={setFilter}
-              selectedTask={projects.selectedTask}
-              onOpen={projects.openTask}
-              onChangeTask={client ? projects.changeTask : null}
-              onNew={onNew}
-              onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
-              creating={projects.creating}
-              missing={!item.exists}
-              error={projects.actionError}
-              notice={notice}
+            )}
+            {center}
+          </main>
+          {!doc && compact && infoOpen && (
+            <button
+              type="button"
+              className="info-scrim"
+              aria-label="Закрыть панель «О задаче»"
+              tabIndex={-1}
+              onClick={closeInfo}
             />
           )}
-        </Sidebar>
-        <main
-          onPointerDown={() => setPreview(null)}
-          className="workshop-main"
-          data-session={opened?.id}
-          data-workdir={opened?.workdir}
-          data-readonly={opened === null ? undefined : readOnly}
-        >
-          {(showTasksButton || showInfoButton) && (
-            <div className="workshop-main__bar">
-              {showTasksButton && (
-                <button
-                  ref={leftToggle}
-                  type="button"
-                  className="info-toggle tasks-open"
-                  onClick={left.open}
-                  title="Открыть панель задач"
-                  aria-label="Открыть панель задач"
-                >
-                  <Icon name="sidebar" size={16} />
-                </button>
-              )}
-              {openedRow && renderTask && (
-                <span className="workshop-main__title" title={displayTitle(openedRow)}>
-                  {displayTitle(openedRow)}
-                </span>
-              )}
-              {showInfoButton && (
-                <button
-                  ref={infoToggle}
-                  type="button"
-                  className="info-toggle info-open"
-                  aria-label="О задаче"
-                  title="О задаче, агенты и изменения"
-                  aria-expanded={showInfo}
-                  aria-controls={showInfo ? infoId : undefined}
-                  onClick={() => {
-                    if (compact) {
-                      if (infoOpen) closeInfo();
-                      else setInfoOpen(true);
-                    } else right.open();
-                  }}
-                >
-                  <Icon name="sidebar" size={18} />
-                  <span>О задаче</span>
-                </button>
-              )}
-            </div>
-          )}
-          {center}
-        </main>
-        {compact && infoOpen && (
-          <button
-            type="button"
-            className="info-scrim"
-            aria-label="Закрыть панель «О задаче»"
-            tabIndex={-1}
-            onClick={closeInfo}
-          />
-        )}
-        <Sidebar
-          panel={{ ...right, close: closeInfo }}
-          drawer={compact && infoOpen}
-          preview={previewRight}
-          disabled={!opened || dragging || settingsOpen}
-          setPreview={setPreview}
-        >
-          {/* Не теряем набранный комментарий, когда курсор уходит с временной панели. */}
-          {(showInfo || (opened && tab === "Изменения")) && (
-            <InfoPanel
-              tab={tab}
-              onTab={chooseTab}
-              personal={item?.kind === "personal"}
-              id={current ? `${infoId}-under` : infoId}
-              bridge={bridge}
-              client={client}
-              task={opened}
-              status={openedRow?.status ?? null}
-              readOnly={readOnly}
-              drawer={compact && infoOpen && !current}
-              onPin={previewRight && !compact ? right.open : undefined}
-              onClose={closeInfo}
-              onReveal={(path) => void bridge.openPath(path)}
+          <Sidebar
+            panel={
+              doc ? { ...right, ...size, close: canvas.close } : { ...right, close: closeInfo }
+            }
+            gripLabel={doc ? "Ширина холста" : "Ширина панели «О задаче»"}
+            drawer={!doc && compact && infoOpen}
+            preview={previewRight}
+            disabled={!opened || dragging || settingsOpen}
+            setPreview={setPreview}
+          >
+            {doc && (
+              <WorkspacePanel
+                key={canvas.sessionId}
+                client={client}
+                bridge={bridge}
+                session={canvas}
+                busy={canvasBusy}
+              />
+            )}
+            {/* Не теряем набранный комментарий, когда курсор уходит с временной панели. */}
+            {(showInfo || (opened && tab === "Изменения")) && (
+              <InfoPanel
+                tab={tab}
+                onTab={chooseTab}
+                personal={item?.kind === "personal"}
+                id={current ? `${infoId}-under` : infoId}
+                bridge={bridge}
+                client={client}
+                task={opened}
+                status={openedRow?.status ?? null}
+                readOnly={readOnly}
+                drawer={compact && infoOpen && !current}
+                onPin={previewRight && !compact ? right.open : undefined}
+                onClose={closeInfo}
+                onReveal={(path) => void bridge.openPath(path)}
+              />
+            )}
+            {showInfo && current && activeRun && (
+              <AgentChatPanel
+                key={JSON.stringify([current.sessionId, activeRun.id])}
+                id={infoId}
+                sessionId={current.sessionId}
+                client={client}
+                run={activeRun}
+                readOnly={readOnly}
+                drawer={!doc && compact && infoOpen}
+                onClose={closeChat}
+                openExternal={bridge.openExternal}
+                drafts={drafts.current}
+              />
+            )}
+          </Sidebar>
+          {isolationRoot !== null && isolationRoot === item?.key && (
+            <ConfirmDialog
+              title="Создать изолированную задачу?"
+              message="Luna создаст отдельную ветку и рабочую копию от текущего коммита (HEAD). Несохранённые изменения и правки без коммита в неё не попадут."
+              confirmLabel="Создать"
+              onCancel={() => setIsolationRoot(null)}
+              onConfirm={() => {
+                setIsolationRoot(null);
+                void projects.newIsolatedTask();
+              }}
             />
           )}
-          {showInfo && current && activeRun && (
-            <AgentChatPanel
-              key={JSON.stringify([current.sessionId, activeRun.id])}
-              id={infoId}
-              sessionId={current.sessionId}
-              client={client}
-              run={activeRun}
-              readOnly={readOnly}
-              drawer={compact && infoOpen}
-              onClose={closeChat}
-              openExternal={bridge.openExternal}
-              drafts={drafts.current}
+          {canvasState.creating && <NewCanvas key={openedId} session={canvas} />}
+          {confirming && (
+            <ConfirmDialog
+              title="Задачи правят одни файлы — запустить всё равно?"
+              message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
+              confirmLabel="Запустить"
+              onCancel={() => setConfirming(false)}
+              onConfirm={() => {
+                setConfirming(false);
+                void newTask();
+              }}
             />
           )}
-        </Sidebar>
-        {isolationRoot !== null && isolationRoot === item?.key && (
-          <ConfirmDialog
-            title="Создать изолированную задачу?"
-            message="Luna создаст отдельную ветку и рабочую копию от текущего коммита (HEAD). Несохранённые изменения и правки без коммита в неё не попадут."
-            confirmLabel="Создать"
-            onCancel={() => setIsolationRoot(null)}
-            onConfirm={() => {
-              setIsolationRoot(null);
-              void projects.newIsolatedTask();
-            }}
-          />
-        )}
-        {confirming && (
-          <ConfirmDialog
-            title="Задачи правят одни файлы — запустить всё равно?"
-            message="В этом проекте уже идёт задача. Две задачи могут менять одни и те же файлы."
-            confirmLabel="Запустить"
-            onCancel={() => setConfirming(false)}
-            onConfirm={() => {
-              setConfirming(false);
-              void newTask();
-            }}
-          />
-        )}
-      </div>
-      {settingsOpen && (
-        <div className="settings-layer" data-platform={bridge.platform}>
-          {renderSettings(opened)}
         </div>
-      )}
-    </Agents.Provider>
+        {settingsOpen && (
+          <div className="settings-layer" data-platform={bridge.platform}>
+            {renderSettings(opened)}
+          </div>
+        )}
+      </Agents.Provider>
+    </CanvasContext.Provider>
   );
 }

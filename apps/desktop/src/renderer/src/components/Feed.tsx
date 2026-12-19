@@ -4,6 +4,8 @@
 import type { ApprovalRequest } from "@luna/protocol";
 import type { Item } from "@luna/react";
 import { type ReactNode, useCallback, useContext, useLayoutEffect, useRef } from "react";
+import { CanvasLinks, linkedCanvases } from "../canvas/CanvasLinks.tsx";
+import { useCanvas } from "../canvas/context.ts";
 import type { DecisionKind } from "../state/session.ts";
 import { AgentCard, Agents } from "./Agents.tsx";
 import { ApprovalCard } from "./ApprovalCard.tsx";
@@ -55,6 +57,7 @@ function Thinking({ thought }: { thought: string }) {
 }
 
 export interface FeedProps {
+  sessionId?: string;
   documents?: DocumentActions | undefined;
   items: readonly Item[];
   approvals: readonly ApprovalRequest[];
@@ -78,6 +81,7 @@ export interface FeedProps {
 }
 
 export function Feed({
+  sessionId,
   items,
   documents,
   approvals,
@@ -106,6 +110,8 @@ export function Feed({
       (last?.kind === "tool" && last.status === "running"),
   );
   const rows = groupItems(items);
+  const context = useCanvas();
+  const canvas = sessionId === undefined || context?.sessionId === sessionId ? context : null;
   const activity = useContext(Agents);
   const runs = activity?.data?.runs;
   const cards = new Map(runs?.map((run) => [run.id, run]));
@@ -151,6 +157,9 @@ export function Feed({
                 );
               })}
               <ToolSummary items={row.items} />
+              {canvas && (
+                <CanvasLinks canvas={canvas} docs={linkedCanvases(row.items, canvas.docs)} />
+              )}
               {replies.get(row.items.at(-1)?.id ?? "")}
             </div>
           ) : (

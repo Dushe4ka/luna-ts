@@ -6,6 +6,9 @@ directories:
 files:
   - out/**
   - package.json
+  - resources/preview-project.cjs
+asarUnpack:
+  - resources/preview-project.cjs
 # scripts/desktop/prepare-luna.ts готовит бинарник для архитектуры раннера,
 # PDF worker, таблицы символов, стандартные шрифты и лицензии.
 extraResources:

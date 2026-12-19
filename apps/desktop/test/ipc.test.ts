@@ -9,6 +9,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -245,6 +246,9 @@ describe("registerIpc", () => {
       prepareResultExport: async () => ({ handle: "handle", expiresAt: 3_600_000 }),
       saveResultAs: async () => "saved",
       startResultDrag: () => false,
+      readProjectPreview: async () => null,
+      projectPreviewInfo: async () => null,
+      readProjectRange: async () => null,
       describeDocuments: async () => [],
       openDocument: async () => false,
       openPath: async () => {},
@@ -304,6 +308,43 @@ describe("registerIpc", () => {
     expect(seen).toEqual([["/w", "p"]]);
     await expect(Promise.resolve().then(() => call(IPC.fileExists, "/w", 5))).rejects.toThrow();
     expect(await call(IPC.fileExists, "/w", "a.md")).toBe(true);
+  });
+
+  test("readProjectPreview проверяет ID и путь до вызова моста", async () => {
+    const bytes = Uint8Array.of(0, 255);
+    const { call, used } = setup({
+      readProjectPreview: async (id, path) => (id === "task" && path === "a.pdf" ? bytes : null),
+    });
+    expect(() => call(IPC.readProjectPreview, "../task", "a.pdf")).toThrow();
+    expect(() => call(IPC.readProjectPreview, "task", {})).toThrow();
+    expect(used).toEqual([]);
+    expect(await call(IPC.readProjectPreview, "task", "a.pdf")).toEqual(bytes);
+  });
+
+  test("IPC проверяет аргументы диапазона до обращения к документу", async () => {
+    const { call, used } = setup({
+      projectPreviewInfo: async () => ({ size: 3, version: "v1" }),
+      readProjectRange: async (id, path, version, offset, length) =>
+        id === "task" && path === "a.pdf" && version === "v1" && offset === 1 && length === 2
+          ? Uint8Array.of(0, 255)
+          : null,
+    });
+    const range = (offset: unknown, length: unknown) =>
+      call(IPC.readProjectRange, "task", "a.pdf", "v1", offset, length);
+    expect(() => call(IPC.projectPreviewInfo, "../task", "a.pdf")).toThrow();
+    expect(() => call(IPC.projectPreviewInfo, "task", {})).toThrow();
+    expect(() => call(IPC.readProjectRange, "../task", "a.pdf", "v1", 0, 1)).toThrow();
+    expect(() => call(IPC.readProjectRange, "task", {}, "v1", 0, 1)).toThrow();
+    expect(() => call(IPC.readProjectRange, "task", "a.pdf", {}, 0, 1)).toThrow();
+    for (const invalid of ["1", null, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+      expect(() => range(invalid, 1)).toThrow();
+      expect(() => range(0, invalid)).toThrow();
+    }
+    expect(() => range(0, 0)).toThrow();
+    expect(() => range(0, 1024 * 1024 + 1)).toThrow();
+    expect(used).toEqual([]);
+    expect(await call(IPC.projectPreviewInfo, "task", "a.pdf")).toEqual({ size: 3, version: "v1" });
+    expect(await range(1, 2)).toEqual(Uint8Array.of(0, 255));
   });
 
   test("server() без готового сервера — ошибка", async () => {
@@ -549,6 +590,165 @@ describe("Документы чата", () => {
     return { ...actions, opened };
   }
 
+  test("readProjectPreview возвращает исходные байты без открытия файла в системе", async () => {
+    const { readProjectPreview, openDocument, opened } = setup();
+    const html = "<script>throw 1</script>";
+    writeFileSync(join(root, "страница.HTML"), html);
+    expect(await readProjectPreview("task", "страница.HTML")).toEqual(
+      new TextEncoder().encode(html),
+    );
+    expect(await openDocument("task", "страница.HTML", "open")).toBe(false);
+    const bytes = new Uint8Array(1024 * 1024 + 3);
+    bytes.set([0, 128, 255], bytes.length - 3);
+    const path = join(root, "данные.pdf");
+    writeFileSync(path, bytes);
+    expect(await readProjectPreview("task", path)).toEqual(bytes);
+    expect(await readProjectPreview("other", path)).toBeNull();
+    truncateSync(path, 25 * 1024 * 1024 + 1);
+    expect(await readProjectPreview("task", path)).toBeNull();
+    expect(opened).toEqual([]);
+  });
+
+  test("диапазон выдаёт ровно запрошенные байты проверенной версии", async () => {
+    const { projectPreviewInfo, readProjectRange, opened } = setup();
+    const name = "данные.pdf";
+    const path = join(root, name);
+    const mib = 1024 * 1024;
+    const bytes = new Uint8Array(mib + 3);
+    bytes.set([128, 0, 255], mib);
+    writeFileSync(path, bytes);
+    const info = await projectPreviewInfo("task", name);
+    if (!info) throw new Error("Нет версии");
+    expect(info).toEqual({ size: bytes.length, version: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(await projectPreviewInfo("task", path)).toEqual(info);
+    const read = (offset: number, length: number) =>
+      readProjectRange("task", name, info.version, offset, length);
+    const chunk = await read(3, mib);
+    expect(chunk).toEqual(bytes.slice(3));
+    expect(chunk?.buffer.byteLength).toBe(mib);
+    expect(await read(mib + 2, 1)).toEqual(Uint8Array.of(255));
+    expect(await read(mib + 2, 2)).toBeNull();
+    expect(await read(mib + 3, 1)).toBeNull();
+    expect(await read(0, mib + 1)).toBeNull();
+    expect(await read(0, 0)).toBeNull();
+    expect(await read(-1, 1)).toBeNull();
+    expect(await read(0.1, 1)).toBeNull();
+    expect(await readProjectRange("task", name, "wrong", 0, 1)).toBeNull();
+    expect(await readProjectRange("other", name, info.version, 0, 1)).toBeNull();
+    truncateSync(path, 25 * mib);
+    const max = await projectPreviewInfo("task", name);
+    if (!max) throw new Error("Файл на границе лимита отклонён");
+    expect(await readProjectRange("task", name, max.version, 25 * mib - 1, 1)).toEqual(
+      Uint8Array.of(0),
+    );
+    truncateSync(path, 25 * mib + 1);
+    expect(await projectPreviewInfo("task", name)).toBeNull();
+    expect(await readProjectRange("task", name, max.version, 0, 1)).toBeNull();
+    truncateSync(path, 0);
+    expect((await projectPreviewInfo("task", name))?.size).toBe(0);
+    expect(opened).toEqual([]);
+  });
+
+  test("версия привязана к задаче и разрешённой папке чата", async () => {
+    const chat = join(root, "Чат");
+    mkdirSync(chat);
+    const file = join(chat, "отчёт.txt");
+    writeFileSync(file, "abc");
+    writeFileSync(join(root, "секрет.txt"), "xyz");
+    let materials: string | undefined = chat;
+    const docs = projectDocuments({
+      session: async () => ({ workdir: root, ...(materials ? { materials } : {}) }),
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    });
+    const info = await docs.projectPreviewInfo("task", "отчёт.txt");
+    if (!info) throw new Error("Нет версии");
+    expect(await docs.projectPreviewInfo("task", join(root, "секрет.txt"))).toBeNull();
+    expect(await docs.readProjectRange("task", file, info.version, 0, 1)).toEqual(
+      Uint8Array.of(97),
+    );
+    expect(await docs.readProjectRange("other", file, info.version, 0, 1)).toBeNull();
+    materials = undefined;
+    expect(await docs.readProjectRange("task", file, info.version, 0, 1)).toBeNull();
+  });
+
+  test("смена файла того же размера и отзыв доступа отменяют чтение диапазона", async () => {
+    const path = join(root, "данные.log");
+    writeFileSync(path, "abc");
+    const { projectPreviewInfo, readProjectRange } = setup();
+    const old = await projectPreviewInfo("task", path);
+    if (!old) throw new Error("Нет версии");
+    writeFileSync(path, "xyz");
+    utimesSync(path, 1000, 1000);
+    expect(await readProjectRange("task", path, old.version, 0, 3)).toBeNull();
+    const info = await projectPreviewInfo("task", path);
+    if (!info) throw new Error("Нет новой версии");
+    expect(info.version).not.toBe(old.version);
+    for (const revoke of [true, false]) {
+      let checks = 0;
+      const docs = projectDocuments({
+        async session() {
+          if (++checks === 2) {
+            if (revoke) return undefined;
+            unlinkSync(path);
+            writeFileSync(path, "new");
+            utimesSync(path, 1000, 1000);
+          }
+          return { workdir: root };
+        },
+        openPath: async () => "",
+        showItemInFolder: () => {},
+      });
+      expect(await docs.readProjectRange("task", path, info.version, 0, 3)).toBeNull();
+      expect(checks).toBe(2);
+    }
+    expect(await readProjectRange("task", path, info.version, 0, 3)).toBeNull();
+  });
+
+  test("readProjectPreview ограничен папкой чата и не подменяет вложенный путь одноимённой папкой", async () => {
+    const chat = join(root, "Чат");
+    touch("Чат/данные.tsv");
+    touch("Другой/данные.tsv");
+    const { readProjectPreview } = setup(chat);
+    expect(await readProjectPreview("task", "данные.tsv")).toEqual(new Uint8Array());
+    expect(await readProjectPreview("task", "Чат/данные.tsv")).toEqual(new Uint8Array());
+    expect(await readProjectPreview("task", join(root, "Другой", "данные.tsv"))).toBeNull();
+    expect(
+      await setup(join(root, "Другой", "Чат")).readProjectPreview("task", "данные.tsv"),
+    ).toBeNull();
+  });
+
+  test("readProjectPreview не выдаёт байты после потери доступа к задаче", async () => {
+    touch("документ.log");
+    let active = true;
+    const { readProjectPreview } = projectDocuments({
+      async session() {
+        if (!active) return undefined;
+        active = false;
+        return { workdir: root };
+      },
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    });
+    expect(await readProjectPreview("task", "документ.log")).toBeNull();
+  });
+
+  test("readProjectPreview отбрасывает снимок, если файл изменился до выдачи", async () => {
+    const file = join(root, "данные.csv");
+    writeFileSync(file, "до");
+    let checks = 0;
+    const { readProjectPreview } = projectDocuments({
+      async session() {
+        if (++checks === 2) writeFileSync(file, "после");
+        return { workdir: root };
+      },
+      openPath: async () => "",
+      showItemInFolder: () => {},
+    });
+    expect(await readProjectPreview("task", "данные.csv")).toBeNull();
+    expect(readFileSync(file, "utf8")).toBe("после");
+  });
+
   test("только обычные документы текущей задачи, в том числе по абсолютному пути", async () => {
     const { describeDocuments, openDocument, opened } = setup();
     const name = "Отчёты/Мой отчёт.PDF";
@@ -586,7 +786,8 @@ describe("Документы чата", () => {
   });
 
   test("запрещены выход из проекта, исполняемые файлы, ссылки, папки, UNC, ADS и URL", async () => {
-    const { describeDocuments, openDocument, opened } = setup();
+    const { describeDocuments, openDocument, readProjectPreview, projectPreviewInfo, opened } =
+      setup();
     const bad = [
       "run.pdf.exe",
       "run.command",
@@ -624,7 +825,13 @@ describe("Документы чата", () => {
       bad.push("swap.pdf");
     }
     expect(await describeDocuments("task", bad)).toEqual(bad.map(() => null));
-    for (const path of bad) expect(await openDocument("task", path, "open")).toBe(false);
+    for (const path of bad) {
+      expect(await openDocument("task", path, "open")).toBe(false);
+      if (path !== "x.html") {
+        expect(await readProjectPreview("task", path)).toBeNull();
+        expect(await projectPreviewInfo("task", path)).toBeNull();
+      }
+    }
     expect(opened).toEqual([]);
   });
 

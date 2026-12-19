@@ -13,6 +13,9 @@ import {
 } from "react";
 import { Icon } from "./Icon.tsx";
 import "./file-preview.css";
+import { useCanvas } from "../canvas/context.ts";
+import { QuickReader } from "../preview/Readers.tsx";
+import { format, isMarkdown } from "../preview/sources.ts";
 
 type ImageClient = Pick<LunaClient, "materialImage">;
 export const MaterialImageClient = createContext<ImageClient | null>(null);
@@ -31,7 +34,9 @@ interface Source {
 }
 
 function FileBadge({ name }: { name: string }) {
-  const format = /\.([a-z0-9]{1,4})$/i.exec(name)?.[1]?.toUpperCase() ?? "Файл";
+  const format = isMarkdown(name)
+    ? "MD"
+    : (/\.([a-z0-9]{1,4})$/i.exec(name)?.[1]?.toUpperCase() ?? "Файл");
   return (
     <span aria-hidden="true" className="material__file-icon" data-format={format}>
       {format}
@@ -179,6 +184,9 @@ export function FileStack({ files }: { files: readonly (Source & { key: string }
 }
 
 function FileViewer({ source, size, close }: { source: Source; size: number; close: () => void }) {
+  const canvas = useCanvas();
+  const kind = format(source.name);
+  const local = kind && kind !== "image" && size <= 25 * 1024 * 1024 ? source.file : undefined;
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   useLayoutEffect(() => {
@@ -202,10 +210,23 @@ function FileViewer({ source, size, close }: { source: Source; size: number; clo
           <Icon name="close" />
         </button>
       </div>
-      <FileThumbnail {...source} full alt={source.name} />
+      {local ? <QuickReader file={local} /> : <FileThumbnail {...source} full alt={source.name} />}
       <div className="file-viewer__meta">
         {fileSize(size)}
-        {!isPhoto(source) && " · Предпросмотр доступен для PNG и JPEG"}
+        {isPhoto(source) && canvas?.preview && (
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              if (source.file) canvas.preview?.({ kind: "local", file: source.file });
+              else if (source.material)
+                canvas.preview?.({ kind: "material", material: source.material });
+            }}
+          >
+            Открыть рядом
+          </button>
+        )}
+        {!local && !isPhoto(source) && " · Просмотр этого файла недоступен"}
       </div>
     </dialog>
   );
@@ -224,15 +245,23 @@ export function FilePreviewButton({
   size: number;
 }) {
   const [open, setOpen] = useState(false);
+  const preview = useCanvas()?.preview;
+  const inline =
+    !!preview && !!format(source.name) && !isPhoto(source) && !!(source.file || source.material);
   return (
     <>
       <button
         className={`file-preview-button ${className}`}
         type="button"
-        aria-haspopup="dialog"
+        aria-haspopup={inline ? undefined : "dialog"}
         aria-label={`Посмотреть ${title ?? source.name}`}
         title={title ?? `Посмотреть ${source.name}`}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          if (inline && source.file) preview({ kind: "local", file: source.file });
+          else if (inline && source.material)
+            preview({ kind: "material", material: source.material });
+          else setOpen(true);
+        }}
       >
         {children}
       </button>
