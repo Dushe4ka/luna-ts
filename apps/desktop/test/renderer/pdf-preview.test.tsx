@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import * as loader from "../../src/renderer/src/preview/pdf/loadPdf.ts";
 import { rasterScale } from "../../src/renderer/src/preview/pdf/PdfPage.tsx";
 import PdfPreview from "../../src/renderer/src/preview/pdf/PdfPreview.tsx";
@@ -185,6 +185,9 @@ test("PDF: у двух вкладок с одним Blob независимые 
   fireEvent.click(ui.getByLabelText("Увеличить"));
   await ui.findByText("Лист 2");
   const scroll = ui.getByLabelText("Страница 2 из 3");
+  // PDF.js добавляет текст в DOM до завершения отрисовки. Позиция
+  // восстанавливается в layout effect только после снятия aria-busy.
+  await waitFor(() => expect(scroll.getAttribute("aria-busy")).toBe("false"));
   scroll.scrollTop = 123;
   scroll.scrollLeft = 32;
   fireEvent.scroll(scroll);
@@ -201,6 +204,7 @@ test("PDF: у двух вкладок с одним Blob независимые 
   ui.rerender(tab(first));
   await ui.findByText("Лист 2");
   const restored = ui.getByLabelText("Страница 2 из 3");
+  await waitFor(() => expect(restored.getAttribute("aria-busy")).toBe("false"));
   expect(restored.scrollTop).toBe(123);
   expect(restored.scrollLeft).toBe(32);
   expect(ui.getByTitle("По ширине").textContent).toBe("125%");
