@@ -257,8 +257,14 @@ test("Локальные файлы на холсте, поиск и возвр�
       await expect(button("Ошибки")).toHaveAttribute("aria-pressed", "true");
       await expect(panel.locator("mark")).toHaveText("таймаут");
       const theme = page.getByRole("switch", { name: "Тёмная тема" });
+      // macOS ограничивает размер окна рабочей областью экрана. В узком окне
+      // холст сворачивает панель проектов вместе с переключателем темы.
+      const openTasks = page.getByRole("button", { name: "Открыть панель задач" });
+      const collapsed = await openTasks.isVisible();
+      if (collapsed) await openTasks.click();
       if ((await theme.getAttribute("aria-checked")) !== "true") await theme.click();
       await expect(theme).toBeChecked();
+      if (collapsed) await page.getByRole("button", { name: "Свернуть панель задач" }).click();
       await button("Фокус").click();
       await expect(panel).toHaveAttribute("data-focus", "true");
       await revisit("План.docx");
