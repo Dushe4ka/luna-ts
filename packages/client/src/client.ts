@@ -10,6 +10,14 @@
 import {
   AgentActivity,
   AgentChat,
+  CANVAS_DOC_LIMIT,
+  CANVAS_HISTORY_LIMIT,
+  CanvasAction,
+  CanvasDoc,
+  CanvasHistory,
+  CanvasId,
+  CanvasList,
+  CanvasVersion,
   type CommandInfo,
   type CommandResultWire,
   ExtensionChange,
@@ -17,6 +25,7 @@ import {
   IsolatedSession,
   Material,
   MaterialList,
+  type MaterialReading,
   type Permissions,
   ProjectRow,
   ProtocolError,
@@ -58,6 +67,11 @@ import {
 } from "./sse.ts";
 
 export type {
+  CanvasAction,
+  CanvasChange,
+  CanvasDoc,
+  CanvasFormat,
+  CanvasVersion,
   CommandInfo,
   CommandResultWire,
   ExtensionChange,
@@ -104,6 +118,7 @@ export interface LunaClientOptions {
 
 export interface MaterialSendOptions {
   materialIds?: readonly string[];
+  materialReadings?: Readonly<Record<string, MaterialReading>>;
   clientMessageId?: string;
 }
 
@@ -115,6 +130,8 @@ export interface SendOptions extends MaterialSendOptions {
   /** Отмена чтения: поток тихо заканчивается, ответ закрывается. Ход на сервере не отменяет. */
   signal?: AbortSignal;
 }
+
+export type SendTurnOptions = SendOptions;
 
 /** Настройки новой сессии (`POST /sessions`). */
 export interface SessionOptions {
@@ -168,6 +185,13 @@ type RequestSpec = { query?: Record<string, string> } & ({ file: File } | { body
 function materialFields(options: MaterialSendOptions): JsonObject {
   return {
     ...(options.materialIds === undefined ? {} : { material_ids: [...options.materialIds] }),
+    ...(options.materialReadings === undefined
+      ? {}
+      : {
+          material_readings: Object.fromEntries(
+            Object.entries(options.materialReadings).map(([id, reading]) => [id, { ...reading }]),
+          ),
+        }),
     ...(options.clientMessageId === undefined
       ? {}
       : { client_message_id: options.clientMessageId }),
@@ -210,8 +234,81 @@ function validated<T>(
   });
 }
 
+const canvasRef = CanvasVersion.pick({ version: true }).extend({ id: CanvasId });
+const canvasDelta = canvasRef.or(CanvasDoc).array().max(CANVAS_DOC_LIMIT);
+
 /** Сегмент пути: id сессии не может уйти в соседний маршрут. */
 const seg = (value: string): string => encodeURIComponent(value);
+
+const MIB = 1024 * 1024;
+const previewTypes = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "text/tab-separated-values",
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+]);
+
+interface PreviewRange {
+  offset: number;
+  length: number;
+}
+
+function previewType(item: Material, imageOnly: boolean): string {
+  const { mediaType, byteSize, status, kind, errorCode, sessionId } = item;
+  const image = mediaType === "image/jpeg" || mediaType === "image/png";
+  // У опубликованного HTML тип берётся из имени файла. Никогда не создаём активный Blob.
+  const type = kind === "result" && mediaType === "text/html" ? "text/plain" : mediaType;
+  const max = image ? 5 : kind === "result" ? 100 : 25;
+  // Отсутствие текстового слоя PDF и предел индексатора не мешают просмотру оригинала.
+  const originalOnly =
+    kind === "input" &&
+    status === "failed" &&
+    ((type === "application/pdf" && errorCode === "no_text") ||
+      (type.startsWith("text/") && errorCode === "limit"));
+  if (
+    sessionId === "." ||
+    sessionId === ".." ||
+    (status !== "ready" && !originalOnly) ||
+    (!image && (imageOnly || !previewTypes.has(type))) ||
+    byteSize <= 0 ||
+    byteSize > max * MIB
+  )
+    throw new ServerError("unsupported material preview");
+  return type;
+}
+
+/** Контролируем фактическую длину при чтении, даже если сервер объявил меньший размер. */
+async function previewBytes(response: Response, limit: number, signal: AbortSignal) {
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const bytes = new Uint8Array(limit);
+    let offset = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) return bytes.subarray(0, offset);
+      if (chunk.value.length > limit - offset) throw new ServerError("oversized material response");
+      bytes.set(chunk.value, offset);
+      offset += chunk.value.length;
+    }
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
 
 /**
  * REST + SSE клиент HTTP API Luna (протокол v1).
@@ -244,6 +341,19 @@ export class LunaClient {
   }
 
   /** Сессии проекта, новые первыми. */
+  async previewRoot(sessionId: string, signal?: AbortSignal): Promise<string> {
+    const data = await this.json(
+      "GET",
+      `/sessions/${seg(sessionId)}/preview-root`,
+      {},
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+    const root = field(data, "workdir");
+    if (typeof root !== "string" || !root) throw new ServerError("invalid project directory");
+    return root;
+  }
+
   async listSessions(workdir: string): Promise<JsonObject[]> {
     const data = await this.json("GET", "/sessions", { query: { workdir } });
     return field(data, "sessions") as JsonObject[];
@@ -265,6 +375,90 @@ export class LunaClient {
       await this.json("POST", "/sessions", { body: { workdir, isolated: true } }, 120_000),
       "isolated session",
     );
+  }
+
+  /** known — сохранённые документы этой сессии, без локальных правок. */
+  async canvases(
+    sessionId: string,
+    known?: readonly CanvasDoc[],
+    signal?: AbortSignal,
+  ): Promise<CanvasDoc[]> {
+    const path = `/sessions/${seg(sessionId)}/canvases`;
+    if (!known?.length) {
+      const data = await this.json("GET", path, {}, REQUEST_TIMEOUT_MS, signal);
+      return validated(CanvasList, data, "canvas list").canvases;
+    }
+
+    if (known.length > CANVAS_DOC_LIMIT) throw new ServerError("too many known canvases");
+    const cache = new Map(known.map((doc) => [doc.id, doc]));
+    if (cache.size !== known.length) throw new ServerError("duplicate known canvas");
+    const refs = known.map(({ id, version }) =>
+      validated(canvasRef, { id, version }, "canvas ref"),
+    );
+    const spec = { query: { known: JSON.stringify(refs) } };
+    const data = await this.json("GET", path, spec, REQUEST_TIMEOUT_MS, signal);
+    const rows = validated(canvasDelta, field(data, "canvases"), "canvas list");
+    // Порядок и состав задаёт сервер. Старый сервер может вернуть все тексты.
+    const seen = new Set<string>();
+    return rows.map((row) => {
+      if (seen.has(row.id)) throw new ServerError("duplicate canvas in response");
+      seen.add(row.id);
+      const cached = cache.get(row.id);
+      if (cached?.version === row.version) return cached;
+      if ("content" in row) return row;
+      throw new ServerError("unknown canvas version in response");
+    });
+  }
+
+  async canvasAction(sessionId: string, action: CanvasAction): Promise<CanvasDoc> {
+    const body = validated(CanvasAction, action, "canvas action");
+    const data = await this.json("POST", `/sessions/${seg(sessionId)}/canvases`, { body });
+    return validated(CanvasDoc, data, "canvas");
+  }
+
+  /** Список без текстов, начиная с последней сохранённой версии. */
+  async canvasVersions(
+    sessionId: string,
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<Omit<CanvasVersion, "content">[]> {
+    const canvasId = validated(CanvasId, id, "canvas id");
+    const path = `/sessions/${seg(sessionId)}/canvases/${seg(canvasId)}/versions`;
+    const data = await this.json("GET", path, {}, REQUEST_TIMEOUT_MS, signal);
+    const schema = CanvasVersion.omit({ content: true }).array().min(1).max(CANVAS_HISTORY_LIMIT);
+    const versions = validated(schema, field(data, "versions"), "canvas versions");
+    let previous = Infinity;
+    for (const row of versions) {
+      if (row.version >= previous || Number.isNaN(new Date(row.createdAt).getTime())) {
+        throw new ServerError("malformed canvas versions");
+      }
+      previous = row.version;
+    }
+    return versions;
+  }
+
+  async canvasVersion(
+    sessionId: string,
+    id: string,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<CanvasVersion> {
+    const canvasId = validated(CanvasId, id, "canvas id");
+    const number = validated(CanvasVersion.shape.version, version, "canvas version");
+    const path = `/sessions/${seg(sessionId)}/canvases/${seg(canvasId)}/versions/${number}`;
+    const data = await this.json("GET", path, {}, REQUEST_TIMEOUT_MS, signal);
+    const result = validated(CanvasVersion, data, "canvas version");
+    if (result.version !== number) throw new ServerError("unexpected canvas version");
+    return result;
+  }
+
+  async canvasHistory(sessionId: string, id: string): Promise<CanvasVersion[]> {
+    const canvasId = validated(CanvasId, id, "canvas id");
+    const data = await this.json(
+      "GET",
+      `/sessions/${seg(sessionId)}/canvases/${seg(canvasId)}/history`,
+    );
+    return validated(CanvasHistory, data, "canvas history").versions;
   }
 
   async review(sessionId: string, query?: ReviewQuery): Promise<Review> {
@@ -494,30 +688,77 @@ export class LunaClient {
 
   /** Только растровые вложения. Сервер возвращает оригинал как octet-stream. */
   async materialImage(material: Material, signal?: AbortSignal): Promise<Blob> {
-    const { sessionId, id, byteSize, mediaType } = material;
+    return this.readMaterial(material, signal, true);
+  }
+
+  /** Исходные байты вложения или результата. HTML доступен только как обычный текст. */
+  async materialPreview(material: Material, signal?: AbortSignal): Promise<Blob> {
+    return this.readMaterial(material, signal, false);
+  }
+
+  /** Точный интервал в байтах (не символах), до 1 МиБ за запрос. */
+  async materialPreviewRange(
+    material: Material,
+    offset: number,
+    length: number,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    return this.readMaterial(material, signal, false, { offset, length });
+  }
+
+  private async readMaterial(
+    material: Material,
+    signal: AbortSignal | undefined,
+    imageOnly: boolean,
+    range?: PreviewRange,
+  ): Promise<Blob> {
+    const item = validated(Material, material, "material");
+    const type = previewType(item, imageOnly);
+    const { sessionId, id, byteSize } = item;
+    const { offset, length } = range ?? { offset: 0, length: byteSize };
     if (
-      material.status !== "ready" ||
-      (mediaType !== "image/jpeg" && mediaType !== "image/png") ||
-      byteSize <= 0 ||
-      byteSize > 5 * 1024 * 1024
-    )
-      throw new ServerError("unsupported material preview");
+      range &&
+      (!Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(length) ||
+        length < 1 ||
+        length > MIB ||
+        offset + length > byteSize)
+    ) {
+      throw new ServerError("invalid material range");
+    }
+    const interval = `${offset}-${offset + length - 1}`;
     const call = this.open(REQUEST_TIMEOUT_MS, signal);
     try {
       const path = `/sessions/${seg(sessionId)}/materials/${seg(id)}/content`;
-      if (call.signal.aborted) throw call.signal.reason;
+      call.signal.throwIfAborted();
       const response = await this.fetchImpl(this.url(path, undefined), {
-        ...this.init("GET", {}, call),
+        method: "GET",
+        headers: { ...this.headers, ...(range ? { Range: `bytes=${interval}` } : {}) },
+        signal: call.signal,
         redirect: "error",
+        cache: "no-store",
       });
-      if (!response.ok) throw httpError(response, await response.text());
-      if (Number(response.headers.get("content-length")) !== byteSize) {
-        await response.body?.cancel();
-        throw new ServerError("unexpected image length");
+      if (response.status >= 400) {
+        const body = await previewBytes(response, 8192, call.signal);
+        throw httpError(response, new TextDecoder().decode(body));
       }
-      const bytes = await response.arrayBuffer();
-      if (bytes.byteLength !== byteSize) throw new ServerError("incomplete image");
-      return new Blob([bytes], { type: mediaType });
+      if (
+        response.redirected ||
+        response.status !== (range ? 206 : 200) ||
+        response.headers.get("content-type") !== "application/octet-stream" ||
+        response.headers.get("content-range") !==
+          (range ? `bytes ${interval}/${byteSize}` : null) ||
+        response.headers.get("content-length") !== String(length)
+      ) {
+        await response.body?.cancel();
+        throw new ServerError(
+          imageOnly ? "unexpected image length" : "unexpected material response",
+        );
+      }
+      const bytes = await previewBytes(response, length, call.signal);
+      if (bytes.byteLength !== length) throw new ServerError("incomplete material");
+      return new Blob([bytes], { type });
     } catch (error) {
       if (error instanceof ServerError) throw error;
       throw this.failure("cannot load material preview", error, call);

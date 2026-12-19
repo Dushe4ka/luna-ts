@@ -1,9 +1,22 @@
 // Мост preload: renderer видит только `window.luna`, без Node и без `ipcRenderer` целиком.
 import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
-import { IPC, type LunaBridge, type Platform, type ServerState } from "../shared/bridge.ts";
+import {
+  IPC,
+  isCanvasExportRequest,
+  type LunaBridge,
+  type Platform,
+  type ServerState,
+} from "../shared/bridge.ts";
 import { ORB_IPC, type OrbEvent } from "../shared/orb.ts";
+import {
+  isPreviewAdmin,
+  isPreviewRequest,
+  PREVIEW_IPC,
+  type PreviewEvent,
+} from "../shared/preview.ts";
 
 declare const window: {
+  navigator: { userActivation: { isActive: boolean } };
   addEventListener(
     type: "dragover" | "drop",
     listener: (event: { preventDefault(): void }) => void,
@@ -11,6 +24,37 @@ declare const window: {
 };
 
 const bridge: Required<LunaBridge> = {
+  async previewServers(action) {
+    if (
+      action !== undefined &&
+      (!isPreviewAdmin(action) || !window.navigator.userActivation.isActive)
+    )
+      throw new Error("Действие недоступно");
+    return ipcRenderer.invoke(PREVIEW_IPC.admin, action);
+  },
+  async preview(request) {
+    if (!isPreviewRequest(request)) return false;
+    if (
+      (request.kind === "external" ||
+        request.kind === "pin" ||
+        request.kind === "stop" ||
+        request.kind === "reload") &&
+      !window.navigator.userActivation.isActive
+    )
+      return false;
+    return ipcRenderer.invoke(
+      PREVIEW_IPC.request,
+      request,
+      window.navigator.userActivation.isActive,
+    );
+  },
+  onPreview(listener) {
+    const receive = (_event: IpcRendererEvent, event: PreviewEvent) => listener(event);
+    ipcRenderer.on(PREVIEW_IPC.event, receive);
+    return () => {
+      ipcRenderer.removeListener(PREVIEW_IPC.event, receive);
+    };
+  },
   orbCommand: (command) => ipcRenderer.send(ORB_IPC.command, command),
   onOrb(cb) {
     const receive = (_event: IpcRendererEvent, event: OrbEvent) => cb(event);
@@ -44,7 +88,15 @@ const bridge: Required<LunaBridge> = {
   prepareResultExport: (sessionId, id) =>
     ipcRenderer.invoke(IPC.prepareResultExport, sessionId, id),
   saveResultAs: (sessionId, id) => ipcRenderer.invoke(IPC.saveResultAs, sessionId, id),
+  async exportCanvas(request) {
+    if (!window.navigator.userActivation.isActive || !isCanvasExportRequest(request)) return false;
+    return ipcRenderer.invoke(IPC.exportCanvas, request);
+  },
   startResultDrag: (handle) => ipcRenderer.invoke(IPC.startResultDrag, handle),
+  readProjectPreview: (id, path) => ipcRenderer.invoke(IPC.readProjectPreview, id, path),
+  projectPreviewInfo: (id, path) => ipcRenderer.invoke(IPC.projectPreviewInfo, id, path),
+  readProjectRange: (id, path, version, offset, length) =>
+    ipcRenderer.invoke(IPC.readProjectRange, id, path, version, offset, length),
   describeDocuments: (id, paths) => ipcRenderer.invoke(IPC.describeDocuments, id, paths),
   openDocument: (id, path, action) => ipcRenderer.invoke(IPC.openDocument, id, path, action),
   openPath: (path) => ipcRenderer.invoke(IPC.openPath, path),

@@ -5,6 +5,7 @@
 import type { Item } from "@luna/react";
 import { memo, type ReactNode } from "react";
 import { modelErrorText } from "../lib/model-error.ts";
+import { selectionInMessage } from "../preview/selection.ts";
 import { AttachedMaterials } from "./AttachmentCards.tsx";
 import { Icon } from "./Icon.tsx";
 import { Markdown } from "./Markdown.tsx";
@@ -56,13 +57,38 @@ export const Bubble = memo(function Bubble({
   last?: boolean;
 }): ReactNode {
   switch (item.kind) {
-    case "user":
+    case "user": {
+      const suffix = /\n\n\[Холст Luna · [^\r\n]+\]$/.exec(item.text);
+      const raw = suffix ? item.text.slice(0, suffix.index) : item.text;
+      const selection = selectionInMessage(raw);
+      const text = selection?.question ?? raw;
       return (
         <div className="msg msg--user">
           <AttachedMaterials materials={item.materials ?? []} />
-          {item.text !== "" && <p className="msg__text">{item.text}</p>}
+          {text !== "" && <p className="msg__text">{text}</p>}
+          {selection && (
+            <details className="canvas-prompt">
+              <summary>
+                Фрагмент
+                {selection.source && (
+                  <>
+                    {" "}
+                    · <bdi>{selection.source}</bdi>
+                  </>
+                )}
+              </summary>
+              <p className="msg__text">{selection.quote}</p>
+            </details>
+          )}
+          {suffix && (
+            <details className="canvas-prompt">
+              <summary>Холст Luna</summary>
+              {suffix[0].trim()}
+            </details>
+          )}
         </div>
       );
+    }
     case "assistant":
       if (item.text.trim() === "") return null;
       return (

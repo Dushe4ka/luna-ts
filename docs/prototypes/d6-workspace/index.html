@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luna · Продажи туров</title>
+<link rel="icon" href="../../../apps/desktop/build/icon.svg">
+<link rel="stylesheet" href="../../../apps/desktop/src/renderer/src/styles/tokens.css">
+<link rel="stylesheet" href="style.css">
+<body>
+<div id="app">
+<nav id="rail" aria-label="Проекты"></nav>
+<aside id="tasks"></aside>
+<main id="chat">
+<header id="chathead"></header>
+<div id="feed" role="log" aria-label="Чат"></div>
+<section id="compose"><div id="target"></div><form id="ask">
+<button type="button" data-a="add" title="Добавить файл или открыть материал" aria-label="Добавить файл или открыть материал"></button>
+<textarea rows="1" id="prompt" placeholder="Напишите задачу…" aria-label="Сообщение для Luna"></textarea>
+<button id="send" title="Отправить" aria-label="Отправить"></button>
+</form></section></main>
+<div id="resize" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Ширина холста" title="Потяните или используйте стрелки. Двойной щелчок сбросит ширину"></div>
+<section id="side" aria-label="Рабочая область">
+<header id="top"></header>
+<div id="tools"></div><div id="review"></div>
+<div id="page"></div>
+</section>
+</div>
+<div id="menu" hidden></div>
+<dialog id="dialog"></dialog>
+<div id="notice" role="status"></div>
+<input id="upload" hidden type="file" accept=".csv,.tsv,.txt,.log,.md">
+<script src="workspace.js"></script>
+</body></html>

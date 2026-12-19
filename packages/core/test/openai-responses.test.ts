@@ -61,6 +61,9 @@ describe("OpenAIResponses", () => {
     expect(body.include).toEqual(["reasoning.encrypted_content"]);
     expect(body.reasoning).toEqual({ effort: "medium", summary: "auto" });
     expect(body.instructions).toBe("sys");
+    expect(body.tools).toMatchObject([
+      { name: LS_TOOL.name, strict: false, parameters: LS_TOOL.parameters },
+    ]);
   });
 
   test("history items: reasoning, message, function_call, output, tool images", () => {

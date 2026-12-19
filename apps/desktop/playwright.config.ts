@@ -7,7 +7,7 @@ export default defineConfig({
   // «e2e» — проверки (CI, `desktop:e2e`); «screens» — снимки экранов для дизайн-прохода
   // (`desktop:screens`, только локально)
   projects: [
-    { name: "e2e", testMatch: ["**/app.e2e.ts", "**/orb.e2e.ts"] },
+    { name: "e2e", testMatch: ["**/app.e2e.ts", "**/orb.e2e.ts", "**/canvas*.e2e.ts"] },
     { name: "screens", testMatch: "**/screens.e2e.ts", timeout: 300_000 },
   ],
   outputDir: "test-results",

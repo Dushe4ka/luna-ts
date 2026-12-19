@@ -70,6 +70,8 @@ export class OpenAIResponses implements Provider {
         type: "function",
         name: t.name,
         description: t.description,
+        // Responses иначе может сделать необязательные поля обязательными.
+        strict: false,
         parameters: t.parameters,
       }));
     }

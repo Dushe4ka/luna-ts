@@ -34,6 +34,7 @@ export interface FakeModel {
   /** Сколько запросов к `/chat/completions` идёт сейчас и сколько шло одновременно максимум. */
   inFlight(): number;
   maxInFlight(): number;
+  lastUser(): string;
   /** Запросы с текстом пользователя, содержащим `marker`, ждут `open()` ворот. */
   hold(marker: string): Gate;
   /** Ответ после результата инструмента ждёт `open()` ворот. */
@@ -101,15 +102,172 @@ const NOTES_MD = [
   "",
 ].join("\n");
 
+export const CANVAS = {
+  request: "Составь на холсте план запуска сайта.",
+  title: "План запуска сайта",
+  instruction: "Уточни, как проверить форму обратной связи.",
+  before: "Проверить форму обратной связи.",
+  after: "Отправить тестовую заявку и проверить, что письмо пришло на почту команды.",
+};
+
+const CANVAS_MD = [
+  `# ${CANVAS.title}`,
+  "В пятницу откроем сайт для первых посетителей. До публикации пройдём путь от главной страницы до отправки заявки.",
+  "## Перед публикацией",
+  CANVAS.before,
+  "Проверить меню и ссылки на телефоне и ноутбуке. Убедиться, что цены на странице услуг совпадают с прайсом.",
+  "## В день запуска",
+  "Сохранить резервную копию, опубликовать новую версию и открыть сайт в приватном окне.",
+  "## После запуска",
+  "Собрать первые отзывы и отметить в списке задач, что мешает посетителям оставить заявку.",
+].join("\n\n");
+
+/** Действия второго хода зависят от адресата из чата и фактического ответа canvas read. */
+function canvasReply(said: string, last: Json | undefined): Reply | undefined {
+  const result = last?.role === "tool" ? textOf(last.content) : undefined;
+  const createDashboard = said.includes("Сделай интерактивный дашборд");
+  if (createDashboard || said.includes("Переименуй выбранную кнопку в «Окт. 2026»")) {
+    const title = "Бронирования туров";
+    const content = `<!doctype html>
+<html lang="ru"><meta charset="utf-8"><title>Север · Бронирования туров</title>
+<style>
+body{margin:0;background:#f6f3fb;color:#1b1d2a;font:16px/1.5 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:36rem;margin:auto;padding:clamp(16px,5vw,40px)}
+h1{font-size:clamp(24px,5vw,34px);line-height:1.2;margin:6px 0 24px}
+div{display:flex;gap:8px;flex-wrap:wrap}
+button{font:inherit;cursor:pointer;min-height:44px;padding:6px 16px;border:none;border-radius:10px;background:#ece7f6;color:#1b1d2a}
+button[aria-pressed=true]{background:#1f5fae;color:white}
+button:focus-visible{outline:2px solid #1f5fae;outline-offset:3px}
+p{color:#4d5166;margin:24px 0 12px}
+output{font-size:36px;font-weight:650;color:#1b1d2a}
+label{display:grid;grid-template-columns:1fr auto;margin-top:16px}
+progress{grid-column:1/-1;width:100%;accent-color:#1f5fae}
+</style>
+<main>Север · 2026<h1>Бронирования туров</h1>
+<div><button id="oct" aria-pressed="true">Октябрь</button>
+<button id="nov" aria-pressed="false">Ноябрь</button></div>
+<p><output>120</output> бронирований</p>
+<label>Карелия <b>72</b><progress value="72" max="100"></progress></label>
+<label>Алтай <b>48</b><progress value="48" max="100"></progress></label>
+</main>
+<script>
+const buttons = document.querySelectorAll("button");
+for (const button of buttons) button.onclick = () => {
+  for (const item of buttons) item.setAttribute("aria-pressed", item === button);
+  const values = button.id === "nov" ? [54, 96] : [72, 48];
+  document.querySelector("output").value = values[0] + values[1];
+  document.querySelectorAll("label").forEach((row, i) => {
+    row.querySelector("b").textContent = row.querySelector("progress").value = values[i];
+  });
+};
+</script></html>`;
+    if (createDashboard) {
+      if (result === undefined)
+        return { tool: "canvas", args: { action: "create", title, format: "html", content } };
+      return {
+        text: /\[canvas:[\w-]+\]/.test(result) ? "Дашборд готов на холсте." : "Холст не создан.",
+      };
+    }
+
+    const target = /Холст Luna · id=([\w-]+) · version=(\d+)/.exec(said);
+    if (!target || !said.includes(title) || !said.includes("button:nth-child(1)"))
+      return { text: "Не передан выбранный элемент дашборда." };
+    const id = target[1];
+    const version = Number(target[2]);
+    if (result === undefined) return { tool: "canvas", args: { action: "read", id } };
+    let doc: Json;
+    try {
+      doc = JSON.parse(result) as Json;
+    } catch {
+      return { text: "Не удалось прочитать дашборд." };
+    }
+    if (
+      last?.tool_call_id === "call_canvas_read" &&
+      doc.id === id &&
+      doc.version === version &&
+      doc.content === content
+    ) {
+      return {
+        tool: "canvas",
+        args: {
+          action: "suggest",
+          id,
+          version,
+          changes: [{ before: "Октябрь", text: "Окт. 2026" }],
+        },
+      };
+    }
+    return {
+      text:
+        last?.tool_call_id === "call_canvas_suggest" && doc.id === id && doc.pending === 1
+          ? "Предложила переименовать кнопку."
+          : "Не удалось изменить дашборд.",
+    };
+  }
+  if (said.includes(CANVAS.request)) {
+    if (result === undefined) {
+      return {
+        tool: "canvas",
+        args: { action: "create", title: CANVAS.title, format: "markdown", content: CANVAS_MD },
+      };
+    }
+    return {
+      text: /\[canvas:[\w-]+\]/.test(result) ? "План готов на холсте." : "Холст не создан.",
+    };
+  }
+  if (!said.includes(CANVAS.instruction)) return;
+  const target = /Холст Luna · id=([\w-]+) · version=(\d+)/.exec(said);
+  if (!target) return { text: "Чат не передал адрес холста." };
+  const id = target[1];
+  const version = Number(target[2]);
+  if (result === undefined) return { tool: "canvas", args: { action: "read", id } };
+  let doc: Json;
+  try {
+    doc = JSON.parse(result) as Json;
+  } catch {
+    return { text: "Не удалось обработать ответ холста." };
+  }
+  if (doc.id !== id) return { text: "Ответ относится к другому холсту." };
+  if (
+    last?.tool_call_id === "call_canvas_read" &&
+    doc.version === version &&
+    doc.content === CANVAS_MD
+  ) {
+    return {
+      tool: "canvas",
+      args: {
+        action: "suggest",
+        id,
+        version,
+        changes: [{ start: 0, end: 0, before: CANVAS.before, text: CANVAS.after }],
+      },
+    };
+  }
+  return {
+    text:
+      last?.tool_call_id === "call_canvas_suggest" && doc.pending === 1
+        ? "Предложила уточнение на холсте."
+        : "Не удалось предложить правку.",
+  };
+}
+
+function callId(reply: Extract<Reply, { tool: string }>): string {
+  return reply.tool === "canvas" ? `call_canvas_${reply.args.action}` : "call_e2e_1";
+}
+
 /** Что ответить: проверка — вызов `ping`; «напиши файл X» — `write_file`; иначе — текст. */
 function decide(body: Json): Reply {
   const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
   const last = messages.at(-1);
   const tools = toolNames(body);
   if (tools.includes("ping")) return { tool: "ping", args: {} };
-  if (last?.role === "tool") return { text: "Готово: файл записан." };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (tools.includes("canvas")) {
+    const reply = canvasReply(said, last);
+    if (reply) return reply;
+  }
+  if (last?.role === "tool") return { text: "Готово: файл записан." };
   if (said.includes("Собери документы по квартирам")) {
     return {
       text: "Готовы [отчёт](report.txt), [смета](Смета%20ремонта.xlsx), [список](Осмотр.docx), [тарифы](Тарифы.pdf) и [данные](Данные.csv).",
@@ -172,7 +330,7 @@ function streamReply(res: ServerResponse, reply: Reply): void {
             tool_calls: [
               {
                 index: 0,
-                id: "call_e2e_1",
+                id: callId(reply),
                 type: "function",
                 function: { name: reply.tool, arguments: JSON.stringify(reply.args) },
               },
@@ -197,7 +355,7 @@ function jsonReply(res: ServerResponse, reply: Reply): void {
           content: null,
           tool_calls: [
             {
-              id: "call_e2e_1",
+              id: callId(reply),
               type: "function",
               function: { name: reply.tool, arguments: JSON.stringify(reply.args) },
             },
@@ -224,6 +382,7 @@ function jsonReply(res: ServerResponse, reply: Reply): void {
 export async function startFakeModel(): Promise<FakeModel> {
   let inFlight = 0;
   let maxInFlight = 0;
+  let lastUser = "";
   const holds = new Map<string, Gate>();
   let afterTool: Gate | null = null;
   const failing = new Set<string>();
@@ -252,6 +411,7 @@ export async function startFakeModel(): Promise<FakeModel> {
         const body = JSON.parse(await readBody(req)) as Json;
         const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
         const said = messages.map((m) => (m.role === "user" ? textOf(m.content) : "")).join("\n");
+        lastUser = textOf(messages.findLast((m) => m.role === "user")?.content).slice(0, 16384);
         for (const [marker, gate] of holds) {
           if (said.includes(marker)) await gate.wait();
         }
@@ -279,6 +439,7 @@ export async function startFakeModel(): Promise<FakeModel> {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     inFlight: () => inFlight,
     maxInFlight: () => maxInFlight,
+    lastUser: () => lastUser,
     hold(marker) {
       const gate = new Gate();
       holds.set(marker, gate);

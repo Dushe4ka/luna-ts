@@ -1,0 +1,160 @@
+.pdf-preview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-2);
+  color: var(--text);
+  font: var(--fs-13) / 1.5 var(--font);
+}
+
+.pdf-tools,
+.pdf-tools > div {
+  display: flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-tools {
+  flex-wrap: wrap;
+  flex: none;
+  justify-content: space-between;
+  padding: 0 var(--space-2);
+  background: var(--surface-strong);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+
+.pdf-tools :is(button, input) {
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  height: 44px;
+  border: none;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-s);
+  background: transparent;
+  cursor: pointer;
+}
+
+.pdf-tools input {
+  appearance: textfield;
+  text-align: center;
+  cursor: text;
+}
+
+.pdf-tools input::-webkit-inner-spin-button,
+.pdf-tools input::-webkit-outer-spin-button {
+  appearance: none;
+}
+
+.pdf-tools span {
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.pdf-fit {
+  width: 7ch;
+}
+
+.pdf-next svg {
+  transform: rotate(180deg);
+}
+
+.pdf-tools button:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
+.pdf-tools :is(button:enabled, input):hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.pdf-tools button:enabled:active {
+  color: var(--accent);
+}
+
+.pdf-preview :focus-visible {
+  outline-offset: -3px;
+}
+
+.pdf-scroll {
+  position: relative;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable both-edges;
+  padding: var(--space-3);
+}
+
+.pdf-message {
+  margin: auto;
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--text-2);
+}
+
+.pdf-scroll[aria-busy="true"] .pdf-message {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  background: var(--surface-strong);
+  pointer-events: none;
+}
+
+.pdf-sheet {
+  position: relative;
+  width: max-content;
+  margin-inline: auto;
+  overflow: clip;
+  box-shadow: var(--shadow-1);
+}
+
+.pdf-sheet canvas {
+  display: block;
+}
+
+/* Геометрия TextLayer из PDF.js 4.8.69, без глобальных стилей pdf_viewer.css. */
+.pdf-text {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  user-select: text;
+}
+
+.pdf-text :is(span, br) {
+  position: absolute;
+  white-space: pre;
+  transform-origin: 0 0;
+  color: transparent;
+  cursor: text;
+}
+
+.pdf-text ::selection {
+  color: transparent;
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.pdf-text br::selection {
+  background: transparent;
+}
+
+.pdf-text[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.pdf-text[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.pdf-text[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}

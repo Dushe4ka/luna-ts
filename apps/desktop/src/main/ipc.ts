@@ -23,7 +23,8 @@ import {
   type ServerState,
 } from "../shared/bridge.ts";
 import { DOCUMENT_BATCH } from "../shared/documents.ts";
-import type { projectDocuments } from "./documents.ts";
+import { createCanvasExporter } from "./canvas-export.ts";
+import { type projectDocuments, validProjectRange } from "./documents.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
 
@@ -247,6 +248,10 @@ export function registerIpc<E>(
   handleEvent(IPC.saveResultAs, (event, sessionId, id) =>
     bridge.saveResultAs(event, resultId(sessionId), resultId(id)),
   );
+  const exportCanvas = createCanvasExporter();
+  handleEvent(IPC.exportCanvas, (event, request) =>
+    exportCanvas(event, request, () => isTrusted(event)),
+  );
   handleEvent(IPC.startResultDrag, (event, handle) =>
     bridge.startResultDrag(event, resultId(handle)),
   );
@@ -258,7 +263,29 @@ export function registerIpc<E>(
     ) {
       throw new TypeError("Некорректный список документов");
     }
-    return bridge.describeDocuments(resultId(id), paths);
+    return bridge.describeDocuments(resultId(id), paths, true);
+  });
+  handle(IPC.readProjectPreview, (id, path) =>
+    bridge.readProjectPreview(resultId(id), str(path, "path")),
+  );
+  handle(IPC.projectPreviewInfo, (id, path) =>
+    bridge.projectPreviewInfo(resultId(id), str(path, "path")),
+  );
+  handle(IPC.readProjectRange, (id, path, version, offset, length) => {
+    if (
+      typeof offset !== "number" ||
+      typeof length !== "number" ||
+      !validProjectRange(offset, length)
+    ) {
+      throw new TypeError("Некорректный диапазон документа");
+    }
+    return bridge.readProjectRange(
+      resultId(id),
+      str(path, "path"),
+      str(version, "version"),
+      offset,
+      length,
+    );
   });
   handle(IPC.openDocument, (id, path, action) => {
     if (action !== "open" && action !== "reveal") throw new TypeError("Недопустимое действие");

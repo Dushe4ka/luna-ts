@@ -15,7 +15,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { useCanvas } from "../canvas/context.ts";
 import { accessLabel } from "../lib/access.ts";
+import { previewAccept } from "../preview/sources.ts";
 import {
   type AccessLevel,
   type AccessScope,
@@ -173,10 +175,82 @@ export function CreatingComposer({ draft }: { draft: TextDraft }) {
   );
 }
 
+function AddMenu({
+  busy,
+  onFiles,
+  onCreate,
+  onBrowse,
+  onView,
+  close,
+}: {
+  busy: boolean;
+  onFiles: () => void;
+  onCreate: () => void;
+  onBrowse: () => void;
+  onView: () => void;
+  close: (restoreFocus?: boolean) => void;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    menu.current?.querySelector("button")?.focus();
+  }, []);
+  return (
+    <div
+      ref={menu}
+      role="menu"
+      aria-label="Добавить"
+      className="menu canvas-add"
+      tabIndex={-1}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) close(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const buttons = Array.from(
+            event.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
+          ).filter((b) => !b.disabled);
+          const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+          buttons[
+            (index + buttons.length + (event.key === "ArrowDown" ? 1 : -1)) % buttons.length
+          ]?.focus();
+        }
+      }}
+    >
+      <button type="button" className="menu__item" role="menuitem" onClick={onFiles}>
+        <Icon name="paperclip" size={18} /> Добавить файлы
+      </button>
+      <button
+        type="button"
+        className="menu__item"
+        role="menuitem"
+        disabled={busy}
+        onClick={onCreate}
+      >
+        <Icon name="journal" size={18} /> Создать пустой холст
+      </button>
+      <button type="button" className="menu__item" role="menuitem" onClick={onView}>
+        <Icon name="search" size={18} />
+        Открыть для просмотра
+      </button>
+      <button type="button" className="menu__item" role="menuitem" onClick={onBrowse}>
+        <Icon name="sidebar" size={18} />
+        Локальный сайт
+      </button>
+    </div>
+  );
+}
+
 interface SubmissionDraft {
+  readingKey: string | undefined;
   key: string;
   text: string;
   ids: string[];
+  message: string;
 }
 
 const pendingSubmissions = new Map<string, SubmissionDraft>();
@@ -193,6 +267,13 @@ function SessionComposer({
   debounceMs = FILES_DEBOUNCE_MS,
 }: ComposerProps) {
   const { view, send, cancel } = session;
+  const context = useCanvas();
+  const canvas = context?.sessionId === sessionId ? context : null;
+  const previewFile = useRef<HTMLInputElement>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [detached, setDetached] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const target = canvas?.active && canvas.active.id !== detached ? canvas : null;
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   // конец хода и смена статуса — повод перечитать модель, доступ и расход
   const { state, reload } = useTaskState(
@@ -206,6 +287,12 @@ function SessionComposer({
   const [compact, setCompact] = useState(true);
 
   const draft = useAttachmentDraft(readOnly ? null : client, sessionId);
+  const readings = canvas?.readings;
+  useLayoutEffect(() => {
+    if (!readings) return;
+    for (const { file, material } of draft.cards)
+      if (file && material && /\.(?:csv|tsv)$/i.test(file.name)) readings.bind(file, material.id);
+  }, [readings, draft.cards]);
   const pending = pendingSubmissions.get(sessionId);
   const [text, setText] = useState(() => pending?.text ?? textDraft?.text ?? "");
   const [sendingFiles, setSendingFiles] = useState(false);
@@ -253,7 +340,24 @@ function SessionComposer({
   const disabled = reason !== null;
   const overLimit = draft.cards.length > MAX_MESSAGE_FILES;
   const attachmentsReady = !overLimit && draft.cards.every((card) => card.phase === "ready");
-  const draftLocked = sendingFiles || unknown !== null;
+  const draftLocked = preparing || sendingFiles || unknown !== null;
+  // За время сохранения можно сменить документ или потерять соединение с задачей.
+  const recipient = useRef<string | undefined>(undefined);
+  const recipientId = session.live && !disabled && !working ? target?.active?.id : undefined;
+  useLayoutEffect(() => {
+    recipient.current = recipientId;
+    return () => {
+      recipient.current = undefined;
+    };
+  }, [recipientId]);
+  const pickFiles = () => {
+    replacement.current = null;
+    filePicker.current?.click();
+  };
+  const closeAdd = (restoreFocus = true) => {
+    setAddOpen(false);
+    if (restoreFocus) attachButton.current?.focus();
+  };
   const edit = useCallback(
     (value: string, at: number) => {
       if (textDraft) textDraft.text = value;
@@ -347,7 +451,8 @@ function SessionComposer({
       to: caret,
     };
   }
-  if (dismissed === text || disabled || draft.cards.length > 0) popup = null;
+  if (dismissed === text || disabled || draftLocked || addOpen || draft.cards.length > 0)
+    popup = null;
   const shownActive = popup === null ? 0 : Math.min(active, popup.options.length - 1);
   const popupKey =
     popup === null ? "" : `${popup.kind}:${popup.options.map((o) => o.value).join("|")}`;
@@ -521,19 +626,35 @@ function SessionComposer({
     }
   };
 
-  const submitFiles = async (materials: Material[]) => {
+  const submitFiles = async (materials: Material[], message: string) => {
     const ids = materials.map((file) => file.id);
     const previous = retryKey;
-    const same = previous?.text === text && previous.ids.join() === ids.join();
-    const submission = { key: same ? previous.key : crypto.randomUUID(), text, ids };
+    if (readings?.pendingFor(ids)) {
+      setHint("Применяем настройки таблицы. Отправьте сообщение ещё раз через несколько секунд.");
+      return;
+    }
+    const materialReadings = readings?.forTurn(ids);
+    const readingKey = JSON.stringify(materialReadings);
+    const same =
+      previous?.message === message &&
+      previous.ids.join() === ids.join() &&
+      previous.readingKey === readingKey;
+    const submission = {
+      key: same ? previous.key : crypto.randomUUID(),
+      text,
+      ids,
+      message,
+      readingKey,
+    };
     pendingSubmissions.set(sessionId, submission);
     submissionBusy.current = true;
     setSendingFiles(true);
     setNote(null);
     rememberTitle(sessionId, text.trim() ? text : (draft.cards[0]?.name ?? ""));
     try {
-      const result = await send(text, {
+      const result = await send(message, {
         materialIds: ids,
+        ...(materialReadings ? { materialReadings } : {}),
         clientMessageId: submission.key,
         materials,
       });
@@ -559,7 +680,7 @@ function SessionComposer({
     }
   };
 
-  const submit = () => {
+  const submit = async () => {
     if (disabled || draftLocked || submissionBusy.current) return;
     const line = text.trim();
     if (line === "" && draft.cards.length === 0) return;
@@ -594,20 +715,50 @@ function SessionComposer({
       setHint("Загружается черновик вложений. Попробуйте чуть позже.");
       return;
     }
-    if (draft.cards.length > 0) {
-      if (overLimit) return;
-      if (!attachmentsReady) {
-        setHint("Дождитесь обработки файлов или удалите вложения с ошибками.");
-        return;
-      }
-      const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
-      void submitFiles(materials);
+    if (overLimit) return;
+    if (!attachmentsReady) {
+      setHint("Дождитесь обработки файлов или удалите вложения с ошибками.");
       return;
     }
-    edit("", 0);
+    let message = text;
+    if (target) {
+      if (target.busy) {
+        setHint("Дождитесь завершения операции с холстом.");
+        return;
+      }
+      submissionBusy.current = true;
+      setPreparing(true);
+      try {
+        message = await target.prepare(text);
+        if (recipient.current !== target.active?.id) return;
+      } catch (error) {
+        setHint(
+          error instanceof Error
+            ? error.message
+            : "Не удалось подготовить холст. Повторите попытку.",
+        );
+        return;
+      } finally {
+        submissionBusy.current = false;
+        setPreparing(false);
+      }
+    }
+    if (draft.cards.length > 0) {
+      const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
+      void submitFiles(materials, message);
+      return;
+    }
     setNote(null);
     rememberTitle(sessionId, text);
-    void send(text);
+    try {
+      const sent = send(message);
+      edit("", 0);
+      await sent;
+    } catch {
+      // Не затираем следующий черновик, если пользователь уже начал печатать.
+      if (field.current && !field.current.value) edit(text, text.length);
+      setHint("Не удалось отправить сообщение. Повторите попытку.");
+    }
   };
 
   const stop = () => {
@@ -707,6 +858,26 @@ function SessionComposer({
             }}
           >
             {state.model}
+          </button>
+        )}
+        {canvas?.active && (
+          <button
+            type="button"
+            className="canvas-target"
+            aria-pressed={!!target}
+            aria-label={`Адресовать запрос холсту «${canvas.active.title}»`}
+            title={`${target ? "Отключить" : "Подключить"} холст «${canvas.active.title}»`}
+            disabled={disabled || draftLocked}
+            onClick={() => {
+              setDetached(target && canvas.active ? canvas.active.id : null);
+              field.current?.focus();
+            }}
+          >
+            <Icon name={target ? "pin" : "plus"} size={16} />
+            <span>
+              {target ? "Холст" : "Подключить холст"} · {canvas.active.title}
+            </span>
+            {target && <Icon name="close" size={14} />}
           </button>
         )}
         {hint !== null && (
@@ -811,16 +982,58 @@ function SessionComposer({
           ref={attachButton}
           type="button"
           className="composer__btn composer__btn--attach"
-          aria-label="Добавить файлы"
-          title="Добавить файлы"
+          aria-label={canvas ? "Добавить файлы или холст" : "Добавить файлы"}
+          title={canvas ? "Добавить файлы или холст" : "Добавить файлы"}
+          aria-haspopup={canvas ? "menu" : undefined}
+          aria-expanded={canvas ? addOpen : undefined}
+          onMouseDown={(event) => {
+            // При повторном клике меню закрывает onClick, без гонки с onBlur.
+            if (addOpen) event.preventDefault();
+          }}
           disabled={disabled || draftLocked}
           onClick={() => {
-            replacement.current = null;
-            filePicker.current?.click();
+            if (canvas) setAddOpen(!addOpen);
+            else pickFiles();
           }}
         >
           <Icon name="plus" size={18} />
         </button>
+        {canvas && (
+          <input
+            hidden
+            type="file"
+            aria-label="Файл для просмотра"
+            ref={previewFile}
+            accept={previewAccept}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) canvas.preview?.({ kind: "local", file });
+              e.target.value = "";
+            }}
+          />
+        )}
+        {canvas && addOpen && !disabled && !draftLocked && (
+          <AddMenu
+            onView={() => {
+              closeAdd();
+              previewFile.current?.click();
+            }}
+            onBrowse={() => {
+              closeAdd();
+              canvas.preview?.({ kind: "site", url: "" });
+            }}
+            busy={canvas.busy}
+            close={closeAdd}
+            onFiles={() => {
+              closeAdd();
+              pickFiles();
+            }}
+            onCreate={() => {
+              closeAdd();
+              canvas.create();
+            }}
+          />
+        )}
         <textarea
           ref={field}
           className="composer__input"
@@ -832,7 +1045,7 @@ function SessionComposer({
           }}
           rows={1}
           value={sendingFiles ? "" : text}
-          placeholder={compact ? PLACEHOLDER_SHORT : PLACEHOLDER}
+          placeholder={target ? "Как изменить холст?" : compact ? PLACEHOLDER_SHORT : PLACEHOLDER}
           aria-label="Сообщение для Luna"
           role="combobox"
           aria-autocomplete="list"

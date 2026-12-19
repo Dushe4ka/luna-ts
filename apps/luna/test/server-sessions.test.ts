@@ -49,6 +49,23 @@ const age = (sessionId: string, updated: number) => {
   }
 };
 
+test("Папка просмотра доступна для пустой задачи только в доверенном проекте", async () => {
+  const root = toAbsPath(wd);
+  env.LUNA_PERSONAL_DIR = join(tmp, "personal");
+  mkdirSync(env.LUNA_PERSONAL_DIR);
+  let trusted = true;
+  const { app, s } = start({ trustCheck: () => trusted });
+  const log = app.state.log;
+  const id = log.create(root);
+  const child = log.create(root, { parentId: id, meta: { kind: "subagent" } });
+  const personal = log.create(toAbsPath(env.LUNA_PERSONAL_DIR));
+  const get = (key: string) => s.fetch(`/sessions/${key}/preview-root`);
+  expect(await (await get(id)).json()).toEqual({ workdir: root });
+  for (const key of [personal, child, "unknown"]) expect((await get(key)).status).toBe(404);
+  trusted = false;
+  expect((await get(id)).status).toBe(403);
+});
+
 const list = async (s: Served, dir = wd) => {
   const resp = await s.fetch(`/sessions?workdir=${encodeURIComponent(dir)}`);
   return ((await resp.json()) as { sessions: Record<string, unknown>[] }).sessions;

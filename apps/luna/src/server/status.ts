@@ -173,13 +173,16 @@ export class StatusHub {
   /**
    * Видна ли сессия в списке задач — одно правило для снимка, `?all=1` и `session_status`:
    * разговор (не дочерний запуск) доверенной папки, в котором есть сообщение пользователя
-   * либо идёт запуск или уже создан worktree.
+   * либо идёт запуск, создан worktree или есть холст.
    */
   private shown(info: SessionInfo, cache?: Map<string, boolean>): boolean {
     return (
       isConversation(info) &&
       this.trusted(info.workdir, cache) &&
-      (taskTree(info) !== undefined || this.live(info.id) || this.hasSpoken(info.id))
+      (taskTree(info) !== undefined ||
+        this.live(info.id) ||
+        this.hasSpoken(info.id) ||
+        this.deps.log.canvasStore().has(info.id))
     );
   }
 

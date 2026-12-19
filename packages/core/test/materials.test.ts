@@ -7,6 +7,7 @@ import { userMessage } from "@luna/protocol";
 import { toAbsPath } from "../src/platform/paths.ts";
 import { Session } from "../src/session.ts";
 import { EventLog } from "../src/store/eventlog.ts";
+import { initMaterialSchema } from "../src/store/materials.ts";
 
 const input = { displayName: "a.txt", mediaType: "text/plain" };
 
@@ -311,5 +312,88 @@ test("expiration preserves accepted inputs, result snapshots and the original fi
   } finally {
     log.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("настройки чтения не меняют индекс черновика и откатываются вместе с принятием", async () => {
+  const log = new EventLog(":memory:");
+  try {
+    const store = log.materialStore();
+    const session = log.create(toAbsPath(process.cwd()));
+    const { id } = await store.upload(
+      session,
+      { displayName: "data.csv", mediaType: "text/csv", requestId: crypto.randomUUID() },
+      bytes("\ufeff🐈".padEnd(10000, "A")),
+    );
+    const index = [{ locator: "text", text: "auto" }];
+    store.finishExtraction(session, id, index);
+    const preview = await store.readIndex(session, id, { encoding: "utf-8", limit: 2 });
+    expect(preview[0]?.text).toStartWith("🐈AA");
+    expect(preview[0]?.text.length).toBeLessThan(20);
+    expect(await store.readIndex(session, id)).toEqual(index);
+    const key = crypto.randomUUID();
+    store.reserveSubmission(session, key, "fingerprint", [id], "turn");
+    expect(() =>
+      log.transaction(() => {
+        store.acceptSubmission(session, key, "turn", {
+          [id]: { encoding: "utf-8", separator: ",", header: true },
+        });
+        throw new Error("rollback");
+      }),
+    ).toThrow("rollback");
+    store.interruptSubmission(session, key, "turn");
+    expect(await store.readIndex(session, id)).toEqual(index);
+    expect(store.resolveAttachments(session, [id])).toHaveLength(1);
+  } finally {
+    log.close();
+  }
+});
+
+test("выбор UTF-16LE учитывает BOM и границу пары суррогатов", async () => {
+  const log = new EventLog(":memory:");
+  try {
+    const store = log.materialStore();
+    const session = log.create(toAbsPath(process.cwd()));
+    const text = "🐈".repeat(100);
+    const { id } = await store.upload(
+      session,
+      {
+        displayName: "data.tsv",
+        mediaType: "text/tab-separated-values",
+        requestId: crypto.randomUUID(),
+      },
+      (async function* () {
+        yield Buffer.from(`\ufeff${text}`, "utf16le");
+      })(),
+    );
+    store.finishExtraction(session, id, [{ locator: "text", text: "auto" }]);
+    const [preview] = await store.readIndex(session, id, { encoding: "utf-16le", limit: 3 });
+    expect(preview?.text).toStartWith("🐈".repeat(4));
+    const key = crypto.randomUUID();
+    store.reserveSubmission(session, key, "fingerprint", [id], "turn");
+    store.acceptSubmission(session, key, "turn", {
+      [id]: { encoding: "utf-16le", separator: "\t", header: false },
+    });
+    expect(await store.readIndex(session, id)).toEqual([{ locator: "text", text }]);
+  } finally {
+    log.close();
+  }
+});
+
+test("старая БД сохраняет материалы без настройки кодировки", () => {
+  const db = new Database(":memory:");
+  try {
+    db.run("CREATE TABLE sessions(id TEXT PRIMARY KEY)");
+    initMaterialSchema(db);
+    db.run("ALTER TABLE materials DROP COLUMN readEncoding");
+    db.run(`INSERT INTO materials(id, sessionId, kind, displayName, mediaType, byteSize, createdAt,
+      updatedAt, status) VALUES ('old','s','input','old.csv','text/csv',4,1,1,'ready')`);
+    initMaterialSchema(db);
+    initMaterialSchema(db);
+    expect(db.query("SELECT id, readEncoding FROM materials").all()).toEqual([
+      { id: "old", readEncoding: null },
+    ]);
+  } finally {
+    db.close();
   }
 });

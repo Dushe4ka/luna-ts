@@ -2,7 +2,9 @@
 // Полоса проектов: «Личное», проекты двумя буквами, «+». На значке — сколько задач ждут
 // решения и идёт ли работа; то же текстом в подписи кнопки.
 import { initials, type RailItem } from "../state/projects.ts";
+import { useTheme } from "../state/theme.ts";
 import { Icon } from "./Icon.tsx";
+import "../styles/project-rail.css";
 
 interface ProjectRailProps {
   onCollapse?: () => void;
@@ -34,6 +36,10 @@ export function ProjectRail({
   onSettings,
   onCollapse,
 }: ProjectRailProps) {
+  const { resolved, setMode } = useTheme();
+  const dark = resolved === "dark";
+  const themeLabel = dark ? "Включить светлую тему" : "Включить тёмную тему";
+
   return (
     <nav className="rail" aria-label="Проекты">
       {items.map((item) => {
@@ -75,32 +81,32 @@ export function ProjectRail({
       >
         <Icon name="plus" size={18} />
       </button>
+      <button
+        type="button"
+        className="rail-item rail-item--settings"
+        role="switch"
+        aria-checked={dark}
+        aria-label="Тёмная тема"
+        title={themeLabel}
+        onClick={() => setMode(dark ? "light" : "dark")}
+      >
+        <Icon name={dark ? "sun" : "moon"} size={18} />
+      </button>
       {onCollapse && (
         <button
-          className="rail-item rail-item--settings"
           type="button"
-          title="Свернуть в Луну"
-          aria-label="Свернуть в Луну"
+          className="rail-item rail-item--settings"
+          title="Свернуть в мини-Луну"
+          aria-label="Свернуть в мини-Луну"
           onClick={onCollapse}
         >
-          <svg
-            width="19"
-            height="19"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.7"
-            aria-hidden="true"
-          >
-            <path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z" />
-          </svg>
+          <Icon name="miniWindow" size={20} />
         </button>
       )}
       {onSettings !== undefined && (
         <button
           type="button"
           className="rail-item rail-item--settings"
-          style={onCollapse ? { marginTop: 0 } : undefined}
           aria-label="Настройки"
           title="Настройки"
           onClick={onSettings}

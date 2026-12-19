@@ -1,0 +1,244 @@
+/* Размеры зависят от ширины холста, а не всего окна. */
+.live-chrome,
+.live-start {
+  container: local-preview / inline-size;
+  min-width: 0;
+  color: var(--text);
+  font: var(--fs-13) / 1.5 var(--font);
+  -webkit-app-region: no-drag;
+}
+.live-chrome {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+}
+.live-controls,
+.live-actions,
+.live-location,
+.live-assets {
+  display: flex;
+  align-items: center;
+}
+.live-controls {
+  padding: var(--space-1) var(--space-2);
+}
+.live-actions {
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.live-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: var(--space-3) var(--space-2);
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.live-notice span {
+  max-height: 4.5em;
+  overflow: auto;
+}
+.live-tool[aria-pressed="true"] .live-pin {
+  fill: currentColor;
+}
+.live-tool,
+.live-go,
+.live-launch {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.live-controls .live-excerpt {
+  padding-inline: var(--space-3);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.live-kind {
+  margin-inline: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.live-location {
+  flex: 1;
+  min-width: 0;
+  gap: var(--space-2);
+  padding-left: var(--space-3);
+  color: var(--text-2);
+  border-radius: var(--radius-s);
+  background: var(--bg-2);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.live-controls .live-location {
+  margin-inline: var(--space-1);
+  font-size: var(--fs-12);
+}
+.live-location:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.live-location input {
+  width: 0;
+  min-width: 0;
+  flex: 1;
+  height: 44px;
+  border: 0;
+  outline: none;
+  padding: 0;
+  color: var(--text);
+  background: transparent;
+  caret-color: var(--accent);
+  text-overflow: ellipsis;
+  user-select: text;
+}
+.live-location input::placeholder {
+  color: var(--text-2);
+}
+.live-location input[readonly] {
+  padding-right: var(--space-2);
+}
+.live-location input:focus {
+  text-overflow: clip;
+}
+.live-location button:focus-visible {
+  outline-offset: -4px;
+}
+.live-start {
+  display: flex;
+  align-items: flex-start;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.live-options {
+  width: min(100%, 480px);
+  margin: auto;
+  padding: clamp(var(--space-4), 5cqi, var(--space-8));
+}
+.live-options h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-20);
+  line-height: 1.3;
+  font-weight: 620;
+}
+.live-options p {
+  margin: var(--space-2) 0 0;
+  color: var(--text-2);
+  text-wrap: pretty;
+}
+.live-options .live-location {
+  margin: var(--space-4) 0 var(--space-1);
+}
+.live-options .live-go,
+.live-launch {
+  padding: 0 var(--space-3);
+  color: var(--accent-ink);
+  background: var(--accent);
+  font-weight: 550;
+}
+.live-assets {
+  width: fit-content;
+  min-height: 44px;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+.live-options .live-assets input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+.live-options .live-note {
+  font-size: var(--fs-12);
+}
+.live-assets + .live-note {
+  margin-top: 0;
+  padding-left: var(--space-6);
+}
+.live-project {
+  margin-top: var(--space-6);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--border);
+}
+.live-project .live-launch {
+  background: var(--bg-2);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.live-feedback {
+  max-width: 52ch;
+  max-height: 100%;
+  padding: var(--space-5);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  text-align: center;
+  user-select: text;
+}
+.live-feedback p {
+  margin: 0;
+}
+.live-feedback .live-launch {
+  margin-top: var(--space-4);
+}
+.live-options [role="alert"],
+.live-chrome [role="alert"] {
+  color: var(--danger);
+}
+.live-chrome [role="alert"] {
+  margin: var(--space-1) var(--space-3) var(--space-2);
+}
+.live-tool:enabled:hover,
+.live-go:enabled:hover {
+  background: var(--border);
+  color: var(--text);
+}
+.live-tool[aria-pressed="true"],
+.live-tool[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.live-tool:enabled:active,
+.live-launch:enabled:active,
+.live-go:enabled:active {
+  opacity: 0.72;
+}
+.live-options .live-go:enabled:hover,
+.live-launch:enabled:hover {
+  background: color-mix(in srgb, var(--accent) 87%, var(--text));
+  color: var(--accent-ink);
+}
+.live-project .live-launch:enabled:hover {
+  color: var(--accent);
+  background: var(--surface);
+}
+@container local-preview (width < 568px) {
+  .live-controls {
+    flex-wrap: wrap;
+  }
+  .live-controls .live-location {
+    flex: 1 1 128px;
+  }
+  .live-controls:has(.live-location) .live-actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
+@container local-preview (width < 380px) {
+  .live-options .live-go {
+    padding-inline: var(--space-2);
+  }
+  .live-options .live-location > svg {
+    display: none;
+  }
+}

@@ -52,13 +52,16 @@ export function links(
   h: number,
 ): { a: number; b: number; alpha: number }[] {
   const max = Math.min(w, h) * LINK_RATIO;
+  const maxSquared = max * max;
   const out: { a: number; b: number; alpha: number }[] = [];
   for (let a = 0; a < stars.length; a++) {
+    const sa = stars[a] as Star;
     for (let b = a + 1; b < stars.length; b++) {
-      const sa = stars[a] as Star;
       const sb = stars[b] as Star;
-      const d = Math.hypot(sa.x - sb.x, sa.y - sb.y);
-      if (d < max) out.push({ a, b, alpha: 1 - d / max });
+      const dx = sa.x - sb.x;
+      const dy = sa.y - sb.y;
+      const squared = dx * dx + dy * dy;
+      if (squared < maxSquared) out.push({ a, b, alpha: 1 - Math.sqrt(squared) / max });
     }
   }
   return out;
@@ -73,10 +76,13 @@ export function cursorLinks(
   cy: number,
 ): { i: number; alpha: number }[] {
   const max = Math.min(w, h) * LINK_RATIO * CURSOR_RATIO;
+  const maxSquared = max * max;
   const out: { i: number; alpha: number }[] = [];
   stars.forEach((s, i) => {
-    const d = Math.hypot(s.x - cx, s.y - cy);
-    if (d < max) out.push({ i, alpha: 1 - d / max });
+    const dx = s.x - cx;
+    const dy = s.y - cy;
+    const squared = dx * dx + dy * dy;
+    if (squared < maxSquared) out.push({ i, alpha: 1 - Math.sqrt(squared) / max });
   });
   return out;
 }

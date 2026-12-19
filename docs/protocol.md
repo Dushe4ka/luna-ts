@@ -111,6 +111,11 @@ an absolute, trusted project path.
 | POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
+| GET | `/sessions/{id}/canvases` | — | `{canvases: CanvasDoc[]}` |
+| POST | `/sessions/{id}/canvases` | `CanvasAction` | `CanvasDoc` |
+| GET | `/sessions/{id}/canvases/{canvasId}/versions` | — | `{versions: {version, createdAt}[]}` |
+| GET | `/sessions/{id}/canvases/{canvasId}/versions/{version}` | — | `CanvasVersion` |
+| GET | `/sessions/{id}/canvases/{canvasId}/history` | — | `{versions: CanvasVersion[]}` |
 | POST | `/sessions/{id}/materials` | binary body, `?name=&requestId=` | `202 Material` |
 | DELETE | `/sessions/{id}/materials` | `?requestId=` | `204 No Content` |
 | GET | `/sessions/{id}/materials` | — | `MaterialList` |
@@ -323,6 +328,13 @@ network is not contacted. The chat request is made only when a model is known (f
 the request, the provider's default, or the first `/models` entry); otherwise
 `tools` is `"unknown"`. A malformed body is `400 invalid_request`.
 
+### `GET /sessions/{id}/preview-root`
+
+Returns `{"workdir":"…"}` for a trusted project conversation, including an empty
+chat that does not yet appear in the session list. Missing, personal, deleting
+and subagent sessions return 404. Revoked trust returns 403. The desktop host
+checks the path before and after local consent. This endpoint never runs code.
+
 ### `GET /sessions/{id}/messages`
 
 The rendered transcript, oldest first — not the raw event log. A `"tool"`
@@ -482,6 +494,27 @@ and reconfirm before retrying. Revisions expire on server restart.
 Changes apply to subsequent turns. Refresh the list after a lost response
 before retrying an installation.
 
+### Canvas documents (Desktop D6)
+
+A trusted conversation can hold up to 16 documents. Creating one makes the task
+visible in the Desktop overview even before the first chat message. Deleting
+the session removes its documents and their history.
+
+- To refresh a list, pass a URL-encoded JSON array of cached `{id,version}` pairs
+  as `known`. The server may return matching pairs in place of unchanged documents.
+  Clients retain the original documents and use the order of the returned list.
+  Without this parameter every document includes its content.
+- `create` takes a title, format (`markdown`, `text`, `html`, or `code`) and content.
+- `save` takes the document id, version and replacement content. Restoring a
+  snapshot uses this same action and creates a new version.
+- The agent uses the `canvas` tool to suggest changes. The editor submits
+  `review` with id, version, change ids and an accept flag. When accepting
+  one suggestion the editor may also send replacement text.
+- All ranges are half-open UTF-16 offsets. A stale write returns HTTP 409.
+  Fetch the current document before retrying. Documents hold up to 262144
+  UTF-16 units each. History returns up to 64 snapshots, newest first, with
+  timestamps in milliseconds. Version numbers can have gaps.
+
 ### Session materials and submissions (Desktop D2)
 
 All routes require the same bearer authentication. The server scopes each
@@ -494,6 +527,9 @@ material outside that scope. A `Material` contains `id` (server-generated UUID),
 `corrupt`, `password_required`, `no_text`, `limit`, `timeout`, and
 `interrupted`.
 
+- Supported input extensions are `.txt`, `.log`, `.md`, `.markdown`, `.csv`,
+  `.tsv`, `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.html`, `.htm`, `.png`, `.jpg`, and
+  `.jpeg`. The per-file limit is 25 MiB for documents and 5 MiB for images.
 - Upload sends the original bytes as the request body. Encode `name`
   (1–255 UTF-16 code units) and the operation UUID `requestId` with
   `URLSearchParams`. Use the file's media type in `Content-Type` when known,
@@ -513,6 +549,8 @@ material outside that scope. A `Material` contains `id` (server-generated UUID),
   while a material is `processing`.
 - The content route returns the original bytes with
   `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+  A single `Range: bytes=start-end` can request up to 1 MiB of the original.
+  A successful partial response uses status 206 and `Content-Range`.
   Delete succeeds only for an unattached input. Deleting an attached input
   or a result returns `409`.
 - The user row in the transcript can contain `materials`, an ordered array
@@ -522,6 +560,15 @@ material outside that scope. A `Material` contains `id` (server-generated UUID),
 `POST /messages` and `POST /background` both accept optional
 `material_ids` (up to ten unique material UUIDs in submission order) and
 `client_message_id` (a UUID, required whenever `material_ids` is present).
+For CSV/TSV inputs, optional `material_readings` maps a subset of those
+UUIDs to objects such as `{"encoding":"windows-1251","separator":";","header":true}`.
+All three fields are required. Encoding is `utf-8`, `utf-16le`, `utf-16be` or
+`windows-1251`. Separator is comma, semicolon, tab or vertical bar. Header
+indicates whether the first row contains column names. The agent receives
+these settings and the decoded text. Original bytes remain unchanged.
+Omitting the map preserves automatic decoding. Changing the settings on
+replay counts as a different submission.
+
 A message can have empty text when it has an attachment. A submission
 key is scoped to its session. An exact replay of a reserved or accepted
 request returns `409 submission_exists`. Use the submission lookup for

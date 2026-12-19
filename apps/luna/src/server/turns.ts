@@ -32,6 +32,7 @@ import {
 import {
   ImageBlock,
   type Material,
+  type MaterialReading,
   MaterialSendFields,
   Message,
   messageText,
@@ -129,6 +130,7 @@ function bodyImages(raw: unknown): ImageBlock[] | null {
 interface MaterialRequest {
   key: string;
   ids: string[];
+  readings: Readonly<Record<string, MaterialReading>>;
   fingerprint: string;
 }
 
@@ -136,7 +138,8 @@ function materialRequest(
   body: Record<string, unknown>,
   images: ImageBlock[],
 ): MaterialRequest | Response | null {
-  if (!("material_ids" in body || "client_message_id" in body)) return null;
+  if (!("material_ids" in body || "client_message_id" in body || "material_readings" in body))
+    return null;
   const parsed = MaterialSendFields.safeParse(body);
   if (!parsed.success || typeof body.content !== "string" || !parsed.data.client_message_id) {
     return Response.json({ error: "bad_request" }, { status: 400 });
@@ -145,10 +148,24 @@ function materialRequest(
   if (!body.content.trim() && ids.length === 0 && images.length === 0) {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
-  const fingerprint = createHash("sha256")
-    .update(JSON.stringify([body.content, ids, images]))
-    .digest("hex");
-  return { key: parsed.data.client_message_id.toLowerCase(), ids, fingerprint };
+  const readings = Object.fromEntries(
+    Object.entries(parsed.data.material_readings ?? {}).map(([id, value]) => [
+      id.toLowerCase(),
+      value,
+    ]),
+  );
+  // Порядок полей JSON не влияет на повтор. Без настроек байты отпечатка остаются прежними.
+  const fields: unknown[] = [body.content, ids, images];
+  if (Object.keys(readings).length) {
+    fields.push(
+      ids.map((id) => {
+        const reading = readings[id];
+        return reading ? [reading.encoding, reading.separator, reading.header] : null;
+      }),
+    );
+  }
+  const fingerprint = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+  return { key: parsed.data.client_message_id.toLowerCase(), ids, readings, fingerprint };
 }
 
 function materialError(err: unknown): Response | null {
@@ -269,6 +286,15 @@ async function launch(
       const replay = submissionReplay(state, sessionId, submission);
       if (replay !== null) return replay;
       materials = store.resolveAttachments(sessionId, submission.ids);
+      for (const { id, mediaType } of materials) {
+        if (
+          submission.readings[id] &&
+          mediaType !== "text/csv" &&
+          mediaType !== "text/tab-separated-values"
+        ) {
+          throw new MaterialStoreError(400, "bad_request");
+        }
+      }
     }
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
@@ -302,7 +328,13 @@ async function launch(
         );
       }
       reserved = true;
-      const attachments = await attachmentContext(store, sessionId, materials).catch(() => {
+      const attachments = await attachmentContext(
+        store,
+        sessionId,
+        materials,
+        submission.readings,
+      ).catch((err: unknown) => {
+        if (err instanceof MaterialStoreError && err.status === 413) throw err;
         throw new MaterialStoreError(500, "material_read_failed");
       });
       prepared.text += attachments.text;
@@ -342,7 +374,13 @@ async function launch(
                     turnId,
                     originalText: body.content as string,
                     materials,
-                    accept: () => store.acceptSubmission(sessionId, submission.key, turnId),
+                    accept: () =>
+                      store.acceptSubmission(
+                        sessionId,
+                        submission.key,
+                        turnId,
+                        submission.readings,
+                      ),
                   },
                 },
                 signal,

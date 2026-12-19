@@ -19,6 +19,8 @@ export interface ConstellationBackgroundProps {
   still?: boolean;
 }
 
+const FRAME_MS = 1000 / 30;
+const IDLE_MS = 5000;
 const MAX_DT = 0.05; // секунд: после паузы звёзды не «прыгают»
 const LINK_ALPHA = 0.5;
 
@@ -38,6 +40,13 @@ export function ConstellationBackground({
 }: ConstellationBackgroundProps): ReactElement {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  // Переключение «Меньше движения» не создаёт новое случайное небо.
+  const motion = useRef<{ still: boolean; sync?: () => void }>({ still });
+  useEffect(() => {
+    motion.current.still = still;
+    motion.current.sync?.();
+  }, [still]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = canvas?.parentElement;
@@ -55,8 +64,12 @@ export function ConstellationBackground({
     let starColor = "";
     let lineColor = "";
     let cursor: { x: number; y: number } | null = null;
-    let frame = 0;
-    let last = 0;
+    let pointer: { clientX: number; clientY: number } | null = null;
+    let sized = false;
+    let animated = false;
+    let frame: number | null = null;
+    let last: number | null = null;
+    let idleAt = 0;
 
     const readColors = (): void => {
       const style = getComputedStyle(root);
@@ -65,6 +78,11 @@ export function ConstellationBackground({
     };
 
     const draw = (): void => {
+      if (pointer) {
+        const rect = container.getBoundingClientRect();
+        cursor = { x: pointer.clientX - rect.left, y: pointer.clientY - rect.top };
+        pointer = null;
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
       ctx.strokeStyle = lineColor;
@@ -97,70 +115,89 @@ export function ConstellationBackground({
       }
     };
 
-    const shouldAnimate = (): boolean => !document.hidden && !reducedQuery.matches && !still;
-
     const tick = (now: number): void => {
-      const dt = Math.min(MAX_DT, (now - last) / 1000);
-      last = now;
-      stepStars(stars, width, height, dt);
-      draw();
+      frame = null;
+      if (now >= idleAt) return;
+      // Первый кадр после паузы показываем без шага. Допуск на округление меток rAF.
+      if (last === null || now - last >= FRAME_MS - 0.5) {
+        if (last !== null) stepStars(stars, width, height, Math.min(MAX_DT, (now - last) / 1000));
+        last = now;
+        draw();
+      }
       frame = requestAnimationFrame(tick);
     };
 
     const stop = (): void => {
-      if (frame) cancelAnimationFrame(frame);
-      frame = 0;
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
     };
 
-    /** Запускает цикл или рисует один неподвижный кадр, если движение не нужно. */
-    const sync = (): void => {
-      stop();
-      if (width === 0 || height === 0) return;
-      if (shouldAnimate()) {
-        last = performance.now();
+    const wake = (): void => {
+      if (!animated) return;
+      idleAt = performance.now() + IDLE_MS;
+      if (frame === null) {
+        last = null;
         frame = requestAnimationFrame(tick);
-      } else if (!document.hidden) {
-        draw();
       }
     };
 
-    /** Звёзды создаются, когда размер впервые известен; дальше растягиваются вслед за областью. */
+    const sync = (): void => {
+      stop();
+      pointer = cursor = null;
+      animated = sized && !document.hidden && !reducedQuery.matches && !motion.current.still;
+      if (animated) wake();
+      else if (sized && !document.hidden) draw();
+    };
+
+    /** При сворачивании сохраняем последнюю ненулевую геометрию. */
     const resize = (): void => {
       const rect = container.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      if (rect.width <= 0 || rect.height <= 0) {
+        sized = false;
+        sync();
+        return;
+      }
+      if (sized && rect.width === width && rect.height === height && ratio === dpr) return;
+      sized = true;
       if (stars.length === 0) {
-        if (rect.width > 0 && rect.height > 0)
-          stars = makeStars(STAR_COUNT[density], rect.width, rect.height, Math.random);
+        stars = makeStars(STAR_COUNT[density], rect.width, rect.height, Math.random);
       } else {
         rescaleStars(stars, width, height, rect.width, rect.height);
       }
       width = rect.width;
       height = rect.height;
-      dpr = window.devicePixelRatio || 1;
+      dpr = ratio;
       canvas.width = Math.max(1, Math.round(width * dpr));
       canvas.height = Math.max(1, Math.round(height * dpr));
       sync();
     };
 
     const onPointerMove = (e: PointerEvent): void => {
-      const own = container.getBoundingClientRect();
-      cursor = { x: e.clientX - own.left, y: e.clientY - own.top };
-      if (!frame && width > 0 && !document.hidden) draw();
+      if (!animated) return;
+      pointer = { clientX: e.clientX, clientY: e.clientY };
+      wake();
     };
     const onPointerLeave = (): void => {
-      cursor = null;
-      if (!frame && width > 0 && !document.hidden) draw();
+      if (!pointer && !cursor) return;
+      pointer = cursor = null;
+      wake();
     };
 
+    motion.current.sync = sync;
     readColors();
     const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
     resizeObserver?.observe(container);
     const themeObserver = new MutationObserver(() => {
       readColors();
-      if (!frame && width > 0) draw();
+      if (frame === null && sized && !document.hidden) draw();
     });
     themeObserver.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
     // Курсор ловим на контейнере: canvas сам pointer-events не получает.
-    container.addEventListener("pointermove", onPointerMove);
+    container.addEventListener("pointermove", onPointerMove, true);
+    container.addEventListener("pointerdown", wake, true);
+    container.addEventListener("wheel", wake, { capture: true, passive: true });
+    container.addEventListener("keydown", wake, true);
     container.addEventListener("pointerleave", onPointerLeave);
     document.addEventListener("visibilitychange", sync);
     reducedQuery.addEventListener("change", sync);
@@ -172,12 +209,16 @@ export function ConstellationBackground({
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       resizeObserver?.disconnect();
       themeObserver.disconnect();
-      container.removeEventListener("pointermove", onPointerMove);
+      delete motion.current.sync;
+      container.removeEventListener("pointermove", onPointerMove, true);
+      container.removeEventListener("pointerdown", wake, true);
+      container.removeEventListener("wheel", wake, true);
+      container.removeEventListener("keydown", wake, true);
       container.removeEventListener("pointerleave", onPointerLeave);
       document.removeEventListener("visibilitychange", sync);
       reducedQuery.removeEventListener("change", sync);
     };
-  }, [density, enabled, still]);
+  }, [density, enabled]);
 
   // biome-ignore lint/a11y/noAriaHiddenOnFocusable: canvas не фокусируется, правило срабатывает ложно
   return <canvas ref={canvasRef} style={canvasStyle} aria-hidden="true" />;

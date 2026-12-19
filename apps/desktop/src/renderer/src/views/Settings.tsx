@@ -14,6 +14,7 @@ import { Extensions } from "./settings/Extensions.tsx";
 import { Guide } from "./settings/Guide.tsx";
 import { ModelServer } from "./settings/ModelServer.tsx";
 import { Offline } from "./settings/Offline.tsx";
+import { Preview } from "./settings/Preview.tsx";
 import { Projects } from "./settings/Projects.tsx";
 
 export type SettingsSection =
@@ -23,6 +24,7 @@ export type SettingsSection =
   | "offline"
   | "access"
   | "projects"
+  | "preview"
   | "appearance";
 
 export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
@@ -31,6 +33,7 @@ export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
   { id: "access", label: "Доступ" },
   { id: "extensions", label: "Скилы и MCP" },
   { id: "projects", label: "Проекты" },
+  { id: "preview", label: "Предпросмотр" },
   { id: "appearance", label: "Внешний вид" },
   { id: "guide", label: "Быстрый старт" },
 ];
@@ -97,11 +100,15 @@ export function Settings({
     case "projects":
       panel = <Projects client={client} />;
       break;
+    case "preview":
+      panel = <Preview />;
+      break;
     case "appearance":
       panel = <Appearance theme={theme} {...appearance} />;
       break;
   }
 
+  const showAgentStatus = section !== "guide" && section !== "preview";
   return (
     <section className="settings" aria-label="Настройки">
       <div className="settings__inner">
@@ -112,12 +119,12 @@ export function Settings({
           </button>
           <h1 className="settings__title">Настройки</h1>
         </header>
-        {client === null && section !== "appearance" && section !== "guide" && (
+        {showAgentStatus && client === null && section !== "appearance" && (
           <p className="st-outcome st-outcome--error" role="status">
             Нет связи с Luna — настройки агента изменить нельзя.
           </p>
         )}
-        {section !== "guide" && error !== null && client !== null && (
+        {showAgentStatus && error !== null && client !== null && (
           <p className="st-outcome st-outcome--error" role="alert">
             Не удалось прочитать настройки: {error}
           </p>

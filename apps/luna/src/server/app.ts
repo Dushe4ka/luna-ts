@@ -22,6 +22,7 @@ import { closeJournals, startBackground, stopBackground } from "../extensions/au
 import { bypassProxyFor } from "../noproxy.ts";
 import * as reviewGit from "../review/git.ts";
 import { dbPath } from "../store.ts";
+import { canvasRoutes } from "./canvas.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
 import { extensionRoutes } from "./extensions.ts";
@@ -191,6 +192,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   });
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
+  canvasRoutes(app, state);
   reviewRoutes(app, state);
   extensionRoutes(app, state);
   materialRoutes(app, state);

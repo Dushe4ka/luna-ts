@@ -102,6 +102,7 @@ export function useSidebars(rightAvailable: boolean, compact: boolean) {
     };
   }
   return {
+    viewport,
     left: controls("left"),
     right: controls("right"),
     preview,

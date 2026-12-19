@@ -187,7 +187,7 @@ for (const { id: theme, label } of THEMES) {
       await railItem("Личное").click();
       await newTask();
       await page()
-        .locator('input[type="file"]')
+        .locator('input[type="file"][multiple]')
         .setInputFiles({
           name: "Продажи — квартальный отчёт.csv",
           mimeType: "text/csv",
@@ -235,7 +235,7 @@ for (const { id: theme, label } of THEMES) {
       // Повторяющиеся имена не должны приводить к потере отдельных вложений.
       const image = readFileSync(new URL("../build/icon.png", import.meta.url));
       await page()
-        .locator('input[type="file"]')
+        .locator('input[type="file"][multiple]')
         .setInputFiles(
           Array.from({ length: 4 }, () => ({
             name: "image.png",

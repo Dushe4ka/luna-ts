@@ -969,5 +969,8 @@ if (import.meta.main) {
     err: (t) => process.stderr.write(t),
     cwd: process.cwd(),
   });
-  process.exit(code);
+  // Парсер отдаёт JSON до 32 МиБ через pipe. Принудительный exit обрывает
+  // асинхронную запись stdout и имитирует повреждение корректного документа.
+  if (process.argv[2] === "__material-parse") process.exitCode = code;
+  else process.exit(code);
 }
