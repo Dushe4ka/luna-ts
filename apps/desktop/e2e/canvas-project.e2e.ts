@@ -1,8 +1,28 @@
-import { cpSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { type ElectronApplication, expect, test } from "@playwright/test";
 import { cleanup, launchApp, makeEnv, stubFolderDialog } from "./fixtures.ts";
+
+// В Windows зависимости Bun могут быть на другом диске и находиться за junction.
+// Переносим сами файлы в проект, чтобы сборщик не выходил за границы его папки.
+function copyPackage(source: string, target: string) {
+  mkdirSync(target);
+  for (const item of readdirSync(source, { withFileTypes: true })) {
+    const from = join(source, item.name);
+    const to = join(target, item.name);
+    if (item.isDirectory()) copyPackage(from, to);
+    else if (item.isFile()) copyFileSync(from, to);
+  }
+}
 
 function titles(app: ElectronApplication) {
   return app.evaluate(({ webContents }) =>
@@ -29,14 +49,18 @@ test("Локальная сборка Vite после согласия и осв
   try {
     const modules = join(env.site, "node_modules");
     mkdirSync(modules);
-    const dep = (name: string) => realpathSync(join(import.meta.dirname, "../node_modules", name));
+    const dep = (name: string) =>
+      realpathSync.native(join(import.meta.dirname, "../node_modules", name));
+    for (const name of ["react", "react-dom", "scheduler"]) {
+      const source =
+        name === "scheduler"
+          ? realpathSync.native(join(dep("react-dom"), "../scheduler"))
+          : dep(name);
+      const target = join(modules, name);
+      copyPackage(source, target);
+      expect(JSON.parse(readFileSync(join(target, "package.json"), "utf8")).name).toBe(name);
+    }
     symlinkSync(dep("vite"), join(modules, "vite"), "junction");
-    for (const name of ["react", "react-dom", "scheduler"])
-      cpSync(
-        name === "scheduler" ? realpathSync(join(dep("react-dom"), "../scheduler")) : dep(name),
-        join(modules, name),
-        { recursive: true },
-      );
     writeFileSync(join(env.site, "package.json"), '{"type":"module"}');
     writeFileSync(
       join(env.site, "index.html"),
