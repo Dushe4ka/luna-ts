@@ -1,6 +1,12 @@
 // Лента открытой задачи: хранилище из кэша (SessionCache), его снимок и действия.
 import type { WireDecision } from "@luna/client";
-import type { SendTurnOptions, SessionStore, SessionView, SubmissionResult } from "@luna/react";
+import type {
+  Item,
+  SendTurnOptions,
+  SessionStore,
+  SessionView,
+  SubmissionResult,
+} from "@luna/react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type TaskStatus, WORKING_STATUSES } from "./projects.ts";
 import { type SessionCache, sessionKey } from "./session-cache.ts";
@@ -10,6 +16,8 @@ export type DecisionKind = "approve" | "reject" | "always";
 
 export interface SessionApi {
   view: SessionView;
+  /** Только текст той отправки, которая закончилась последней ошибкой ленты. */
+  retryText?: string | undefined;
   /**
    * Действия доступны: есть живое хранилище, и его история загружена. Пока `false`, лента
    * может показывать снимок прежнего клиента — его карточки не кликаются.
@@ -139,13 +147,30 @@ export function useSession(
     void store.loadHistory();
   }, [active]);
 
+  const [failed, setFailed] = useState<{ notice: Item; text: string } | null>(null);
   const send = useCallback(
     async (text: string, opts?: SendTurnOptions) => {
       const d2 = opts?.clientMessageId !== undefined || opts?.materialIds !== undefined;
       if (own === null || sendable.current !== own || (d2 && readOnly)) {
         return d2 ? { status: "rejected" as const } : undefined;
       }
-      return own.send(text, opts);
+      // При отклонении вложений хранилище убирает эхо. Искать текст по ленте опасно:
+      // последней репликой пользователя снова станет предыдущая команда.
+      setFailed(null);
+      const result = await own.send(text, opts);
+      const { items, error } = own.getSnapshot();
+      const notice = items.at(-1);
+      if (
+        !d2 &&
+        opts?.echo !== false &&
+        !opts?.images?.length &&
+        notice?.kind === "notice" &&
+        notice.level === "error" &&
+        notice.text === error
+      ) {
+        setFailed({ notice, text });
+      }
+      return result;
     },
     [own, readOnly],
   );
@@ -171,5 +196,6 @@ export function useSession(
     [approvals],
   );
 
-  return { view, live: ready, send, reloadHistory, cancel, decide };
+  const retryText = failed && failed.notice === view.items.at(-1) ? failed.text : undefined;
+  return { view, live: ready, send, retryText, reloadHistory, cancel, decide };
 }

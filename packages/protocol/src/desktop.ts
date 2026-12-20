@@ -18,6 +18,8 @@ export const SessionStatusRow = z.looseObject({
   status: z.enum(TASK_STATUSES),
   updated: z.number(),
   error: z.string().optional(),
+  /** Просмотренная задача осталась прерванной до следующего запуска. */
+  interrupted: z.boolean().optional(),
   access: z.string().optional(),
 });
 export type SessionStatusRow = z.output<typeof SessionStatusRow>;

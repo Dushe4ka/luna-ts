@@ -8,7 +8,7 @@
 import type { FetchLike } from "@luna/core";
 import type { Env } from "../commands/base.ts";
 import packaged from "./known-models.toml";
-import type { ProviderSpec } from "./providers.ts";
+import { ollamaEndpoint, type ProviderSpec } from "./providers.ts";
 
 /** Ответ больше этого — не список моделей (чтение ограничено). */
 export const MAX_ANSWER = 4 * 1024 * 1024;
@@ -26,7 +26,6 @@ export function knownModels(provider: string): string[] {
 const ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models";
 const ANTHROPIC_VERSION = "2023-06-01";
 const GOOGLE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
-const DEFAULT_OLLAMA_HOST = "http://localhost:11434";
 
 /**
  * Адреса OpenAI-совместимых провайдеров, у пресета которых нет `baseUrl` (как в Python).
@@ -149,8 +148,9 @@ export async function listModels(
   }
 
   if (provider === "ollama") {
-    const host = (opts.env.OLLAMA_HOST ?? DEFAULT_OLLAMA_HOST).replace(/\/+$/, "");
-    const items = listField(await safeGetJson(`${host}/api/tags`, {}, fetchFn, timeout), "models");
+    const endpoint = ollamaEndpoint(opts.env);
+    if (!endpoint) return null;
+    const items = listField(await safeGetJson(endpoint.tags, {}, fetchFn, timeout), "models");
     return items === null ? null : idsFrom(items, "name");
   }
 

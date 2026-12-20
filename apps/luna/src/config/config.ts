@@ -42,6 +42,8 @@ export interface LunaConfig {
   offline: boolean;
   /** Одновременных запросов к модели; `null` — по умолчанию (см. `defaultConcurrency`). */
   maxConcurrent: number | null;
+  /** Заданный предел проекта, даже если общий размер SlotGate сейчас меньше. */
+  projectMaxConcurrent: number | null;
   /** Личная папка пользователя (`[personal] dir`). */
   personalDir: string | null;
   verifyCommand: string;
@@ -510,7 +512,8 @@ function resolveMerged(merged: Table): LunaConfig {
       `[model] max_concurrent must be an integer >= 1, got ${pyRepr(userConcurrent)}.`,
     );
   }
-  let maxConcurrent = userConcurrent as number | null;
+  let maxConcurrent = userConcurrent;
+  let projectMaxConcurrent: number | null = null;
   const projectConcurrent = get("project_max_concurrent", null);
   if (projectConcurrent !== null) {
     if (!isInt(projectConcurrent) || projectConcurrent < 1) {
@@ -519,7 +522,8 @@ function resolveMerged(merged: Table): LunaConfig {
       );
     } else {
       const own = customProviders[provider] !== undefined || provider === "ollama";
-      const cap = maxConcurrent ?? (own ? 2 : 4);
+      const cap = userConcurrent ?? (own ? 2 : 4);
+      projectMaxConcurrent = projectConcurrent;
       if (projectConcurrent > cap) {
         warnings.push(
           `.luna.toml: [model] max_concurrent = ${projectConcurrent} ignored: a project may only lower the limit (limit: ${cap}).`,
@@ -556,6 +560,7 @@ function resolveMerged(merged: Table): LunaConfig {
     yolo: access === "auto" || access === "full",
     offline: truthy(get("offline", false)),
     maxConcurrent,
+    projectMaxConcurrent,
     personalDir: personalDir === null ? null : pyStr(personalDir),
     verifyCommand: pyStr(get("verify_command", "")),
     formatCommand: pyStr(get("format_command", "auto")),

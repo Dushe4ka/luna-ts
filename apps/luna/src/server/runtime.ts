@@ -8,7 +8,7 @@
  * здесь — только состояние сессии вокруг них.
  */
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   type AbsPath,
   type AccessLevel,
@@ -16,11 +16,14 @@ import {
   BackgroundTasks,
   type EventLog,
   gcUndo,
+  isFile,
   LunaError,
   type MaterialStore,
   type Provider,
   RateGate,
+  realpathLoose,
   Session,
+  type SessionInfo,
   type SlotGate,
   toAbsPath,
   UndoDisabled,
@@ -35,6 +38,7 @@ import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
 import { ActivityTracker } from "./activity.ts";
 import { materialsName, personalKey } from "./personal.ts";
+import { taskTree, treeForPath } from "./review.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -130,7 +134,26 @@ export async function attachmentContext(
   return { text, images };
 }
 
+/** У fork нет taskTree. Родителей в той же папке читаем по первичному ключу. */
+function slotProjectRoot(log: EventLog, info: SessionInfo): string | undefined {
+  let current: SessionInfo | null = info;
+  while (current && current.workdir === info.workdir) {
+    const tree = taskTree(current);
+    if (tree) return tree.projectRoot;
+    if (current.meta.kind !== "fork") break;
+    if (typeof current.meta.slotProjectRoot === "string") return current.meta.slotProjectRoot;
+    if (!current.parentId) break;
+    current = log.info(current.parentId);
+  }
+  // Старая сессия без метаданных в рабочей копии. Поиск по папке только при загрузке.
+  if (basename(dirname(info.workdir)) === "worktrees" || isFile(join(info.workdir, ".git"))) {
+    return treeForPath(log, toAbsPath(realpathLoose(info.workdir)))?.projectRoot;
+  }
+  return undefined;
+}
+
 export interface SessionRuntimeOptions {
+  slotProjectRoot?: string | undefined;
   store: SessionStateStore;
   materialStore?: MaterialStore;
   build: SessionBuild;
@@ -151,6 +174,7 @@ export interface SessionRuntimeOptions {
  */
 export class SessionRuntime {
   readonly state: SessionState;
+  readonly slotProjectRoot: string | undefined;
   readonly session: Session;
   readonly activity: ActivityTracker;
   readonly env: Env;
@@ -212,6 +236,7 @@ export class SessionRuntime {
   constructor(state: SessionState, session: Session, opts: SessionRuntimeOptions) {
     this.state = state;
     this.session = session;
+    this.slotProjectRoot = opts.slotProjectRoot;
     this.activity = new ActivityTracker(session.id, session.log);
     this.store = opts.store;
     this.build = async (runtime) => {
@@ -505,7 +530,15 @@ export class SessionRuntime {
    * ветка без журнала, ошибка кроме `UndoDisabled` пишется в лог).
    */
   async fork(): Promise<Session> {
-    return this.session.fork();
+    const { slotProjectRoot } = this;
+    if (!slotProjectRoot) return this.session.fork();
+    // Удаление родителя обнуляет parentId. Сохраняем только связь для лимита,
+    // без taskTree, который участвует в проверке доверия и управлении веткой.
+    return this.session.log.transaction(() => {
+      const child = this.session.fork();
+      this.session.log.setMeta(child.id, { slotProjectRoot });
+      return child;
+    });
   }
 
   /** Включить или выключить режим плана (политика читает его на каждом вызове). */
@@ -793,11 +826,13 @@ export class RuntimeRegistry {
       if (!(err instanceof UndoDisabled)) console.warn(`undo journal for ${sessionId}: ${undoOff}`);
     }
     // пока открывался журнал, сессию могли удалить
-    if (this.deleting.has(sessionId) || this.log.info(sessionId) === null) {
+    const info = this.log.info(sessionId);
+    if (this.deleting.has(sessionId) || info === null) {
       throw new SessionDeleting(sessionId);
     }
     const runtime = new SessionRuntime(state, Session.open(this.log, sessionId, { undo }), {
       store: this.store,
+      slotProjectRoot: slotProjectRoot(this.log, info),
       ...(this.materialStore ? { materialStore: this.materialStore } : {}),
       build: this.build,
       env: this.env,
@@ -884,7 +919,15 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
-      ...(opts.slots ? { slots: { gate: opts.slots, onWait: runtime.noteModelWait } } : {}),
+      ...(opts.slots
+        ? {
+            slots: {
+              gate: opts.slots,
+              onWait: runtime.noteModelWait,
+              projectRoot: runtime.slotProjectRoot,
+            },
+          }
+        : {}),
       // общие для пересборок сессии: фоновая задача переживает /reload и смену модели
       background: runtime.background,
       onActivity: runtime.activity.observe,

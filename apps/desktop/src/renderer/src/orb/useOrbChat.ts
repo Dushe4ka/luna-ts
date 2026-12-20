@@ -1,7 +1,9 @@
 import { type LunaClient, ServerError } from "@luna/client";
-import type { SessionStore, SessionView } from "@luna/react";
+import type { SessionStore } from "@luna/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { OrbStatus } from "../../../shared/orb.ts";
+import { taskErrorText } from "../../../shared/server-errors.ts";
+import { cancellationText } from "../lib/model-error.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import {
   type OpenTask,
@@ -24,11 +26,6 @@ interface OrbTask extends OpenTask {
 
 const empty = () => null;
 const noop = () => () => {};
-
-function lastAnswer(view: SessionView | null): string {
-  const last = view?.items.findLast((item) => item.kind === "assistant" || item.kind === "user");
-  return last?.kind === "assistant" ? last.text : "";
-}
 
 /** Одна лента для сферы и Chat. Не оставляем фоновую задачу текущей в кэше. */
 function backgroundStore(cache: SessionCache, task: OrbTask, projects: ProjectsApi) {
@@ -68,18 +65,25 @@ export function useOrbChat({ client, sessions, projects }: Options) {
   const view = useSyncExternalStore(shown?.subscribe ?? noop, shown?.getSnapshot ?? empty);
   const row = task && projects.sessions[task.workdir]?.find((item) => item.id === task.id);
   const active = !!row && WORKING_STATUSES.has(row.status);
-  const answer = lastAnswer(view);
+  // Фоновые уведомления не меняют исход последнего хода.
+  const last = view?.items.findLast(
+    (item) => item.kind === "assistant" || item.kind === "user" || cancellationText(item) !== null,
+  );
+  const answer = last?.kind === "assistant" ? last.text : "";
+  const cancelled = cancellationText(last);
   const waiting = !!view?.approvals.length || row?.status === "waiting";
   const busy = working || !!view?.busy || active;
   const failure =
-    error || view?.error || (row?.status === "error" ? "Задача завершилась с ошибкой." : "");
+    error ||
+    (view?.error ? taskErrorText(view.error) : "") ||
+    (row?.status === "error" ? taskErrorText(row.error ?? "") : "");
   const status: OrbStatus = waiting
     ? "waiting"
     : busy
       ? "working"
       : failure
         ? "error"
-        : answer || row?.status === "done"
+        : !cancelled && (answer || row?.status === "done")
           ? "done"
           : "idle";
 
@@ -261,7 +265,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
 
   return {
     status,
-    answer: busy || waiting ? answer : failure || answer,
+    answer: busy || waiting ? answer : failure || cancelled || answer,
     taskId: task?.id ?? null,
     send,
     stop,

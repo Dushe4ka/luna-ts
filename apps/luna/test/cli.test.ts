@@ -24,6 +24,7 @@ import {
   ProjectIndex,
   type Provider,
   runArgv,
+  SlotGate,
   toAbsPath,
   undoStateDir,
 } from "@luna/core";
@@ -145,6 +146,19 @@ afterEach(async () => {
 });
 
 describe("luna CLI", () => {
+  test("--no-server ограничивает оба запроса хода своим пределом проекта", async () => {
+    writeFileSync(join(dir, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    const acquire = spyOn(SlotGate.prototype, "acquire");
+    try {
+      expect(await main(["run", "--no-server", "о чём проект?"], deps)).toBe(0);
+      expect(connects).toBe(0);
+      expect(acquire).toHaveBeenCalledTimes(2);
+      for (const [, , scope] of acquire.mock.calls) expect(scope?.limit).toBe(1);
+    } finally {
+      acquire.mockRestore();
+    }
+  });
+
   test("--version", async () => {
     expect(await main(["--version"], deps)).toBe(0);
     expect(stdout.join("")).toBe(`luna ${VERSION}\n`);

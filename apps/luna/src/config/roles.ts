@@ -57,6 +57,40 @@ function closeMatch(word: string, candidates: string[], cutoff: number): string 
   return best;
 }
 
+/** Разбор адресатов для сборки адаптеров и предупреждений без чтения ключей. */
+export function roleAssignments(
+  config: Pick<LunaConfig, "roles" | "fastModel">,
+  registry: Readonly<Record<string, ProviderSpec>>,
+) {
+  const targets: Record<string, string> = { ...config.roles };
+  if (config.fastModel) targets.fast = config.fastModel;
+  return Object.entries(targets).map(([role, target]) => {
+    const sep = target.indexOf(":");
+    const prefix = sep < 0 ? null : target.slice(0, sep);
+    const provider = prefix !== null && Object.hasOwn(registry, prefix) ? prefix : null;
+    return { role, target, prefix, provider, model: target.slice(sep + 1) };
+  });
+}
+
+/** Для своей модели сохраняем теги вроде qwen:7b, но не опечатку в имени провайдера. */
+export function roleModel(
+  assignment: ReturnType<typeof roleAssignments>[number],
+  registry: Readonly<Record<string, ProviderSpec>>,
+): string {
+  const { provider, role, target, prefix, model } = assignment;
+  if (provider !== null) return model;
+  const close =
+    prefix !== null && !MODEL_FAMILIES.has(prefix)
+      ? closeMatch(prefix, Object.keys(registry), 0.9)
+      : null;
+  if (close) {
+    throw new LunaConfigError(
+      `model role '${role}': '${prefix}' is not a known provider; did you mean '${close}'? (write ${close}:${model} or drop the prefix)`,
+    );
+  }
+  return target;
+}
+
 /**
  * Роли моделей из конфига: "model" (тот же провайдер) или "provider:model". Неизвестная
  * роль или префикс, похожий на известного провайдера (`opnai:gpt-5`), — LunaConfigError,
@@ -68,31 +102,21 @@ export function rolesFromConfig(
   env: Record<string, string | undefined>,
   wrap: (provider: Provider) => Provider = (provider) => provider,
 ): ModelRoles {
-  const targets: Record<string, string> = { ...config.roles };
-  if (config.fastModel) targets.fast = config.fastModel; // fastModel — псевдоним roles.fast
   const values: Partial<Record<Role, RoleTarget>> = {};
-  for (const [role, target] of Object.entries(targets)) {
+  for (const assignment of roleAssignments(config, registry)) {
+    const { role, provider } = assignment;
     if (!(ROLES as readonly string[]).includes(role)) {
       throw new LunaConfigError(
         `unknown model role '${role}' in the config; valid roles: ${ROLES.join(", ")}`,
       );
     }
-    const sep = target.indexOf(":");
-    const name = sep < 0 ? target : target.slice(0, sep);
-    const rest = sep < 0 ? "" : target.slice(sep + 1);
-    if (sep >= 0 && Object.hasOwn(registry, name)) {
-      const built = buildProvider(name, rest || null, { env, registry });
+    const model = roleModel(assignment, registry);
+    if (provider !== null) {
+      const built = buildProvider(provider, model || null, { env, registry });
       values[role as Role] = { provider: wrap(built.provider), model: built.model };
-      continue;
+    } else {
+      values[role as Role] = model;
     }
-    const close =
-      sep >= 0 && !MODEL_FAMILIES.has(name) ? closeMatch(name, Object.keys(registry), 0.9) : null;
-    if (close) {
-      throw new LunaConfigError(
-        `model role '${role}': '${name}' is not a known provider; did you mean '${close}'? (write ${close}:${rest} or drop the prefix)`,
-      );
-    }
-    values[role as Role] = target;
   }
   return new ModelRoles(values);
 }

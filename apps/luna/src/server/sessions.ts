@@ -21,7 +21,7 @@ import type { ServerState } from "./app.ts";
 import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
 import { gitError, taskTree, treeForPath } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
-import { sessionTitle } from "./status.ts";
+import { INTERRUPTED, sessionTitle } from "./status.ts";
 import { trustError } from "./trust.ts";
 
 const MONTHS = [
@@ -174,6 +174,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         running,
         background: running && !state.manager.hasListeners(info.id),
         status,
+        ...(all && status === "idle" && fields?.error === INTERRUPTED ? { interrupted: true } : {}),
         ...(all && status === "error"
           ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
           : {}),

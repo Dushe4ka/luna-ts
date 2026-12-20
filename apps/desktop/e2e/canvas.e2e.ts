@@ -38,14 +38,15 @@ test("D6 · документ из чата, фокус, рецензия, ист
       if (win.isMaximized()) win.unmaximize();
       win.setContentSize(1360, 840);
     });
-    await page.waitForLoadState("domcontentloaded");
+    // firstWindow может вернуть окно до перехода с about:blank на страницу Luna.
+    const rail = page.getByRole("navigation", { name: "Проекты" });
+    await expect(rail).toBeVisible({ timeout: 30_000 });
     await page.evaluate(() => {
       localStorage.setItem("luna.theme", "light");
       localStorage.setItem("luna.orb", JSON.stringify({ enabled: true }));
       localStorage.setItem("luna.appearance", JSON.stringify({ reduceMotion: true }));
     });
     await page.reload();
-    const rail = page.getByRole("navigation", { name: "Проекты" });
     await expect(rail).toBeVisible({ timeout: 30_000 });
     await expect(rail.getByRole("switch", { name: "Тёмная тема" })).not.toBeChecked();
     await expect(rail.getByRole("button", { name: "Свернуть в мини-Луну" })).toBeVisible();

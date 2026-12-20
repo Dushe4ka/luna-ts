@@ -18,9 +18,15 @@ import {
   parseProviderCheckRequest,
 } from "@luna/protocol";
 import type { Hono } from "hono";
-import { loadConfig } from "../config/config.ts";
+import { type LunaConfig, loadConfig } from "../config/config.ts";
 import { listModels, OPENAI_COMPATIBLE_BASE_URLS, readBounded } from "../config/model-discovery.ts";
-import { mergeProviders, resolveApiKey } from "../config/providers.ts";
+import {
+  mergeProviders,
+  normalizeBaseUrl,
+  ollamaEndpoint,
+  PROVIDERS,
+  resolveApiKey,
+} from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
 import { bypassProxyFor } from "../noproxy.ts";
 import type { ServerState } from "./app.ts";
@@ -116,7 +122,21 @@ function toolsVerdict(data: unknown): ProviderCheck["tools"] {
   return text ? "no" : "unknown";
 }
 
+/** Внутренний DNS не обязан оканчиваться на .local. Доверяем только явно сохранённому
+ * пользователем серверу, включая порт и путь. Проект и облачные пресеты исключены. */
+function savedServer(cfg: LunaConfig, req: { provider: string } | { base_url: string }): boolean {
+  return Object.entries(cfg.customProviders).some(
+    ([name, spec]) =>
+      !spec.project &&
+      !Object.hasOwn(PROVIDERS, name) &&
+      ("provider" in req
+        ? name === req.provider
+        : normalizeBaseUrl(spec.baseUrl) === normalizeBaseUrl(req.base_url)),
+  );
+}
+
 interface Target {
+  saved?: boolean;
   base: string;
   key: string | null;
   model: string | null;
@@ -130,9 +150,14 @@ export async function checkServer(
   deps: { fetch: FetchLike; offline: boolean; env: Record<string, string | undefined> },
 ): Promise<ProviderCheck> {
   const { key } = target;
+  if (!validUrl(target.base)) return failure("invalid base_url");
   const base = withoutUserinfo(target.base);
-  if (deps.offline && !isLocalUrl(base)) {
-    // ни одного запроса: в режиме «Без интернета» облако не трогаем
+  if (deps.offline && !target.saved && !isLocalUrl(base)) {
+    if (target.label === "server") {
+      return failure(
+        "В режиме «Без интернета» сначала сохраните адрес внутреннего сервера в настройках.",
+      );
+    }
     return failure(`offline mode: ${target.label} is not on the local network`);
   }
   bypassProxyFor(base, deps.env);
@@ -214,8 +239,13 @@ function resolveTarget(
   const cfg = loadConfig({ env, cwd: userConfigDir(env) });
   if ("base_url" in req) {
     const base = req.base_url.trim();
-    if (!validUrl(base)) return { error: "invalid base_url" };
-    const target = { base, key: req.key || null, model: req.model ?? null, label: "server" };
+    const target = {
+      base,
+      key: req.key || null,
+      model: req.model ?? null,
+      label: "server",
+      saved: savedServer(cfg, req),
+    };
     return { target, offline: cfg.offline };
   }
   const registry = mergeProviders(cfg.customProviders);
@@ -223,16 +253,24 @@ function resolveTarget(
   if (!spec) return { error: `unknown provider: ${req.provider}` };
   const provider = req.provider === "openai_chat" ? "openai" : req.provider;
   const base =
-    spec.baseUrl ||
-    (Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, provider)
-      ? OPENAI_COMPATIBLE_BASE_URLS[provider]
-      : undefined);
+    provider === "ollama"
+      ? ollamaEndpoint(env)?.baseUrl
+      : spec.baseUrl ||
+        (Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, provider)
+          ? OPENAI_COMPATIBLE_BASE_URLS[provider]
+          : undefined);
+  if (provider === "ollama" && (!base || (cfg.offline && !isLocalUrl(base)))) {
+    return {
+      error: "Проверьте OLLAMA_HOST. Для внутреннего DNS в офлайне настройте «Свой сервер».",
+    };
+  }
   if (!base) return { error: `${req.provider} has no OpenAI-compatible address to check` };
   const target = {
     base,
     key: req.key?.trim() || resolveApiKey(req.provider, spec, env),
     model: req.model ?? spec.defaultModel ?? null,
     label: req.provider,
+    saved: savedServer(cfg, req),
   };
   return { target, offline: cfg.offline };
 }

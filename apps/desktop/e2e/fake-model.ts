@@ -34,6 +34,7 @@ export interface FakeModel {
   /** Сколько запросов к `/chat/completions` идёт сейчас и сколько шло одновременно максимум. */
   inFlight(): number;
   maxInFlight(): number;
+  calls(): number;
   lastUser(): string;
   /** Запросы с текстом пользователя, содержащим `marker`, ждут `open()` ворот. */
   hold(marker: string): Gate;
@@ -381,6 +382,7 @@ function jsonReply(res: ServerResponse, reply: Reply): void {
 
 export async function startFakeModel(): Promise<FakeModel> {
   let inFlight = 0;
+  let calls = 0;
   let maxInFlight = 0;
   let lastUser = "";
   const holds = new Map<string, Gate>();
@@ -405,6 +407,7 @@ export async function startFakeModel(): Promise<FakeModel> {
         res.end(JSON.stringify({ error: { message: "not found" } }));
         return;
       }
+      calls += 1;
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
@@ -439,6 +442,7 @@ export async function startFakeModel(): Promise<FakeModel> {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     inFlight: () => inFlight,
     maxInFlight: () => maxInFlight,
+    calls: () => calls,
     lastUser: () => lastUser,
     hold(marker) {
       const gate = new Gate();

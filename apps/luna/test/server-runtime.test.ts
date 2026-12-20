@@ -6,13 +6,17 @@ import {
   EventLog,
   FakeProvider,
   GatedProvider,
+  McpManager,
   type ModelEvent,
   type Provider,
   type Session,
+  SlotGate,
+  toAbsPath,
   UndoJournal,
 } from "@luna/core";
 import type { TurnEvent } from "@luna/protocol";
 import type { AgentBundle } from "../src/agent.ts";
+import { configPath, defaultConcurrency, loadConfig } from "../src/config/config.ts";
 import { LunaConfigError } from "../src/config/credentials.ts";
 import {
   makeSessionBuild,
@@ -95,6 +99,42 @@ function gateProvider() {
     },
   };
   return { provider, entered: entered.promise, release: () => gate.resolve() };
+}
+
+/** Открываем потоки до первого события. Последний должен ждать и отмениться до провайдера. */
+async function expectProjectWait(
+  slots: SlotGate,
+  running: SessionRuntime[],
+  waiting: SessionRuntime,
+) {
+  const ctl = new AbortController();
+  const stream = async (rt: SessionRuntime) => {
+    const { provider } = (await rt.bundle()).agent;
+    return provider
+      .stream({
+        model: "fake",
+        system: "",
+        messages: [],
+        tools: [],
+        cache: false,
+        signal: ctl.signal,
+      })
+      [Symbol.asyncIterator]();
+  };
+  const active = await Promise.all(running.map(stream));
+  const last = await stream(waiting);
+  try {
+    for (const iterator of active) expect((await iterator.next()).done).toBeFalsy();
+    const pending = last.next();
+    const counts = [slots.active, slots.waiting];
+    ctl.abort();
+    await expect(pending).rejects.toBeDefined();
+    expect(counts).toEqual([running.length, 1]);
+  } finally {
+    ctl.abort();
+    for (const iterator of active) await iterator.return?.();
+  }
+  expect([slots.active, slots.waiting]).toEqual([0, 0]);
 }
 
 const stored = (id: string) => {
@@ -233,6 +273,272 @@ describe("RuntimeRegistry / SessionRuntime", () => {
       gate.release();
       await reg.manager.wait("t1");
     }
+  });
+
+  test("два чата проекта делят одно место, пока другой проект использует второе", async () => {
+    mkdirSync(join(configPath(env), ".."), { recursive: true });
+    writeFileSync(configPath(env), "[model]\nmax_concurrent = 2\n");
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    const other = join(tmp, "другой");
+    mkdirSync(other);
+    const slots = new SlotGate(defaultConcurrency(loadConfig({ env, cwd: tmp })));
+    const events: string[] = [];
+    const first = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    let active = 0;
+    let peak = 0;
+    const reg = registry({
+      build: makeSessionBuild({
+        env,
+        slots,
+        providerFactory: ({ id }) => ({
+          name: "controlled",
+          async *stream(request) {
+            events.push(id);
+            if (id !== "B") peak = Math.max(peak, ++active);
+            if (id === "A1") {
+              first.resolve();
+              await release.promise;
+            }
+            if (id === "A2") second.resolve();
+            yield* new FakeProvider([FakeProvider.text("ok")]).stream(request);
+            if (id !== "B") active--;
+          },
+        }),
+      }),
+    });
+    const start = async (rt: SessionRuntime) => {
+      reg.manager.start((await rt.bundle()).agent, rt.session, "go");
+    };
+    const a2 = await reg.get("A2", wd);
+    a2.onModelWait((waiting) => {
+      events.push(waiting ? "queued" : "ready");
+      if (waiting) second.resolve();
+    });
+    await start(await reg.get("A1", wd));
+    await first.promise;
+    try {
+      await start(a2);
+      await second.promise;
+      expect(peak).toBe(1);
+      expect([slots.active, slots.waiting]).toEqual([1, 1]);
+      await start(await reg.get("B", other));
+      await reg.manager.wait("B");
+      expect(events).toEqual(["A1", "queued", "B"]);
+    } finally {
+      release.resolve();
+      await Promise.all(["A1", "A2"].map((id) => reg.manager.wait(id)));
+    }
+    expect(events).toEqual(["A1", "queued", "B", "ready", "A2"]);
+    expect(peak).toBe(1);
+    expect([slots.active, slots.waiting]).toEqual([0, 0]);
+  });
+
+  test("сборка и reload не читают список сессий для чата, изолированной задачи и её fork", async () => {
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    const copy = join(tmp, "рабочая копия");
+    mkdirSync(copy);
+    const path = toAbsPath(realpathSync.native(copy));
+    log.create(path, {
+      id: "isolated",
+      meta: { taskTree: { projectRoot: wd, workdir: path } },
+    });
+    const slots = new SlotGate(2);
+    const reg = registry({
+      build: makeSessionBuild({ env, slots, providerFactory: () => new FakeProvider([]) }),
+    });
+    const list = spyOn(log, "list");
+    const hold = await slots.acquire(undefined, undefined, { project: wd, limit: 1 });
+    try {
+      const chat = await reg.get("chat", wd);
+      const isolated = await reg.get("isolated", path);
+      const fork = await reg.get((await isolated.fork()).id, path);
+      for (const rt of [chat, isolated, fork]) {
+        await rt.bundle();
+        await rt.rebuild();
+        const controller = new AbortController();
+        const stream = (await rt.bundle()).agent.provider.stream({
+          model: "fake",
+          system: "",
+          messages: [],
+          tools: [],
+          cache: false,
+          signal: controller.signal,
+        });
+        const request = stream[Symbol.asyncIterator]().next();
+        const waiting = rt.modelWaiting;
+        controller.abort();
+        await expect(request).rejects.toBeDefined();
+        expect(waiting).toBe(true);
+      }
+      expect(list).not.toHaveBeenCalled();
+
+      // Старый чат в связанной рабочей копии не имеет собственных метаданных.
+      writeFileSync(join(path, ".git"), "gitdir: unused\n");
+      const old = await reg.get("old", path);
+      expect(old.slotProjectRoot).toBe(wd);
+      await old.bundle();
+      await old.rebuild();
+      expect(list).toHaveBeenCalledTimes(1);
+    } finally {
+      hold();
+      list.mockRestore();
+    }
+    expect([slots.active, slots.waiting]).toEqual([0, 0]);
+  });
+
+  test("запоздалый запуск MCP не отменяет более свежий reload другого чата", async () => {
+    const slots = new SlotGate(2);
+    const reg = registry({
+      build: makeSessionBuild({
+        env,
+        slots,
+        providerFactory: () => new FakeProvider([FakeProvider.text("ok")]),
+      }),
+    });
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 2\n");
+    const older = await reg.get("older", wd);
+    const newer = await reg.get("newer", wd);
+    await newer.bundle();
+    mkdirSync(join(wd, ".luna"), { recursive: true });
+    writeFileSync(
+      join(wd, ".luna", "mcp.json"),
+      JSON.stringify({ mcpServers: { slow: { command: "fake" } } }),
+    );
+    const starting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const start = spyOn(McpManager.prototype, "start")
+      .mockResolvedValue([])
+      .mockImplementationOnce(async () => {
+        starting.resolve();
+        await resume.promise;
+        return [];
+      });
+    const pending = older.bundle();
+    try {
+      await starting.promise;
+      writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+      await newer.rebuild();
+    } finally {
+      resume.resolve();
+      start.mockRestore();
+    }
+    await pending;
+    await expectProjectWait(slots, [older], newer);
+    await expectProjectWait(slots, [newer], older);
+  });
+
+  test("после общего снижения, reload и повышения сохраняется предел проекта", async () => {
+    const slots = new SlotGate(4);
+    const reg = registry({
+      build: makeSessionBuild({
+        env,
+        slots,
+        providerFactory: () => new FakeProvider([FakeProvider.text("ok"), FakeProvider.text("ok")]),
+      }),
+    });
+    mkdirSync(join(configPath(env), ".."), { recursive: true });
+    const resize = (size: number) => {
+      writeFileSync(configPath(env), `[model]\nmax_concurrent = ${size}\n`);
+      slots.setSize(defaultConcurrency(loadConfig({ env, cwd: tmp })));
+    };
+    resize(4);
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 2\n");
+    const a = await reg.get("a", wd);
+    const b = await reg.get("b", wd);
+    const c = await reg.get("c", wd);
+    await Promise.all([a.bundle(), b.bundle(), c.bundle()]);
+    resize(1);
+    await a.rebuild();
+    await expectProjectWait(slots, [a], b);
+    resize(4);
+    await expectProjectWait(slots, [a, b], c);
+  });
+
+  test("fork рабочей копии после удаления родителя сохраняет только связь для лимита", async () => {
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    const copy = join(wd, "копия");
+    mkdirSync(copy);
+    log.create(toAbsPath(copy), {
+      id: "parent",
+      meta: { taskTree: { projectRoot: wd, workdir: copy, branch: "task" } },
+    });
+    const slots = new SlotGate(2);
+    const reg = registry({
+      build: makeSessionBuild({
+        env,
+        slots,
+        providerFactory: () => new FakeProvider([FakeProvider.text("ok")]),
+      }),
+    });
+    const parent = await reg.get("parent", copy);
+    const child = await parent.fork();
+    await reg.get(child.id, copy);
+    await reg.drop(child.id);
+    await reg.drop(parent.id);
+    expect(log.delete(parent.id)).toBe(true);
+    expect(log.info(child.id)?.parentId).toBeNull();
+    expect(log.info(child.id)?.meta.taskTree).toBeUndefined();
+    const fork = await reg.get(child.id, copy);
+    await expectProjectWait(slots, [await reg.get("root", wd)], fork);
+  });
+
+  test("reload исходного проекта меняет предел и для очереди рабочей копии", async () => {
+    const copy = join(wd, "копия");
+    mkdirSync(copy);
+    log.create(toAbsPath(copy), {
+      id: "copy",
+      meta: { taskTree: { projectRoot: wd, workdir: copy } },
+    });
+    const slots = new SlotGate(1);
+    const first = gateProvider();
+    const fake = new FakeProvider([FakeProvider.text("ok")]);
+    const reg = registry({
+      build: makeSessionBuild({
+        env,
+        slots,
+        providerFactory: (rt) => (rt.id === "first" ? first.provider : fake),
+      }),
+    });
+    const root = await reg.get("first", wd);
+    const reload = await reg.get("reload", wd);
+    await reload.bundle();
+    const other = await reg.get("copy", copy);
+    const wait = async () => {
+      const queued = Promise.withResolvers<void>();
+      const off = other.onModelWait((w) => {
+        if (w) queued.resolve();
+      });
+      reg.manager.start((await other.bundle()).agent, other.session, "go");
+      await queued.promise;
+      off();
+    };
+    reg.manager.start((await root.bundle()).agent, root.session, "go");
+    await first.entered;
+    try {
+      await wait();
+      writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+      await reload.rebuild();
+      slots.setSize(2);
+      expect([slots.active, slots.waiting]).toEqual([1, 1]);
+      expect(reg.manager.cancel("copy")).toBe(true);
+      await reg.manager.wait("copy");
+      expect(other.modelWaiting).toBe(false);
+      expect(fake.requests).toHaveLength(0);
+      expect([slots.active, slots.waiting]).toEqual([1, 0]);
+      await other.rebuild();
+      await wait();
+      writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 2\n");
+      await reload.rebuild();
+      await reg.manager.wait("copy");
+      expect(fake.requests).toHaveLength(1);
+      expect([slots.active, slots.waiting]).toEqual([1, 0]);
+    } finally {
+      first.release();
+      await Promise.all(["first", "copy"].map((id) => reg.manager.wait(id)));
+    }
+    expect([slots.active, slots.waiting]).toEqual([0, 0]);
   });
 
   test("sessions of one server share one rate gate", async () => {

@@ -22,6 +22,7 @@ import {
   rejectAll,
   Session,
   type SkillRunner,
+  SlotGate,
   toAbsPath,
   UndoDisabled,
   UndoJournal,
@@ -40,7 +41,7 @@ import {
 } from "@luna/protocol";
 import { ACCESS_FLAG_ERROR, FULL_ACCESS_QUESTION, flagAccess, sessionAccess } from "./access.ts";
 import { type AgentBundle, buildAgent } from "./agent.ts";
-import { type LunaConfig, loadConfig } from "./config/config.ts";
+import { defaultConcurrency, type LunaConfig, loadConfig } from "./config/config.ts";
 import { getApiKey, LunaConfigError } from "./config/credentials.ts";
 import {
   buildProvider,
@@ -715,6 +716,8 @@ async function runInProcess(
       // одиночный ход — один процесс: свой gate без бакета (R7: темп ограничивает только
       // команда, как в Python), общая пауза по Retry-After после 429
       gate: new RateGate(null),
+      // У --no-server свой процесс и одна задача без серверных уведомлений очереди.
+      slots: { gate: new SlotGate(defaultConcurrency(config)), onWait: () => {} },
       onWarn: (text) => deps.err(`warning: ${text}\n`),
       hooks: makeHooks(
         () => state,

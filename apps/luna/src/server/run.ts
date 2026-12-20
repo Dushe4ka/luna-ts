@@ -580,7 +580,12 @@ function userConcurrency(env: ServeDeps["env"]): number {
  * пользовательские: сервер не привязан к папке, а `.luna.toml` текущего каталога мог бы
  * направить журнал сборок на чужой провайдер. Ошибка конфига — предупреждение, не падение.
  */
-async function weeklyAtStart(env: ServeDeps["env"], gate: RateGate, signal: AbortSignal) {
+async function weeklyAtStart(
+  env: ServeDeps["env"],
+  gate: RateGate,
+  slots: SlotGate,
+  signal: AbortSignal,
+) {
   let config: ReturnType<typeof loadConfig>;
   try {
     config = loadConfig({ env, cwd: userConfigDir(env) });
@@ -588,7 +593,7 @@ async function weeklyAtStart(env: ServeDeps["env"], gate: RateGate, signal: Abor
     console.warn(`weekly distill skipped: ${message(err)}`);
     return;
   }
-  await weeklyDistill(config, env, gate, { signal });
+  await weeklyDistill(config, env, gate, { signal, slots });
 }
 
 const SERVE_USAGE = "usage: luna serve [--port PORT] [--token TOKEN]";
@@ -672,7 +677,7 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     slots,
     build: makeSessionBuild({ env: deps.env, gate, slots }),
     trustCheck: makeTrustCheck(deps.env),
-    weekly: (signal) => weeklyAtStart(deps.env, gate, signal),
+    weekly: (signal) => weeklyAtStart(deps.env, gate, slots, signal),
   });
   let server: Listening;
   try {

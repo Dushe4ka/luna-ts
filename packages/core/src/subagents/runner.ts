@@ -24,6 +24,7 @@ import {
 import { buildSystemPrompt } from "../context.ts";
 import { Agent } from "../loop.ts";
 import { LSP_TOOL_NAMES } from "../lsp/tools.ts";
+import { remember } from "../memory.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { pyFormatG, pyRepr, pySlice } from "../policy/pystr.ts";
 import type { Provider } from "../providers/types.ts";
@@ -31,6 +32,7 @@ import { ROLES, type Role } from "../roles.ts";
 import { Session } from "../session.ts";
 import type { SessionInfo } from "../store/eventlog.ts";
 import type { Tool } from "../tools/base.ts";
+import { builtinTools } from "../tools/builtin.ts";
 import { writeProjectFileAsync } from "../util/projectwrite.ts";
 import { Workspace } from "../workspace.ts";
 import type { AssemblyLog, RunRecord } from "./assemblies.ts";
@@ -52,6 +54,8 @@ import { SubagentRepo, type Worktree, WorktreeCommitError } from "./worktree.ts"
 /** Id сессии, из которого строится имя patch-файла (как id `EventLog`). */
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const WORKTREE_DIR = [".luna", "worktrees"] as const;
+// Обёртка может сохранить spec и заменить invoke, в том числе у remember.
+const WORKTREE_WRITERS = new Set([...builtinTools(), remember].filter((tool) => tool.mutating));
 
 /** Доступ только к публичной ленте и очереди конкретного запуска. */
 export interface RunChat {
@@ -63,6 +67,8 @@ export interface RunChat {
 export interface SubagentRunnerOptions {
   /** Текущие профили; вызывается на каждый запуск (правка `subagents.toml` видна сразу). */
   specs: () => Readonly<Record<string, SubagentSpec>>;
+  /** Точный экземпляр обёртки remember хоста. В копии используем встроенную реализацию. */
+  parentRemember?: Tool;
   /** Сколько субагентов идут одновременно (4). */
   maxParallel?: number;
   /** Провайдер и модель ребёнка (тесты); без него — провайдер родителя и его роли. */
@@ -674,7 +680,15 @@ export class SubagentRunner {
         return cancelledBeforeStart(name, spec, dynamic);
       }
       try {
+        const hooks = useWorktree
+          ? parent.hooks.forWorktree(parent.workspace, workspace, kept, resumedBranch !== null)
+          : parent.hooks;
+        if (typeof hooks === "string") {
+          if (repo && worktree) await finishQuietly(repo, worktree, message);
+          return subagentResult(name, false, "", hooks, { dynamic, spec });
+        }
         out = await this.drive(parent, session, spec, task, workspace, useWorktree, {
+          hooks,
           emit,
           state,
           skillBodies,
@@ -763,6 +777,7 @@ export class SubagentRunner {
     workspace: Workspace,
     useWorktree: boolean,
     opts: {
+      hooks: Agent["hooks"];
       emit: (event: TurnEvent) => void;
       state: RunState;
       skillBodies: Array<[string, string]>;
@@ -780,9 +795,26 @@ export class SubagentRunner {
       emit(notice("warn", `${name}: tools not available here: ${missing.join(", ")}`));
     }
     const { kept: allowed, dropped } = childTools(parent, spec);
-    // LSP-инструменты родителя привязаны к его Workspace: в worktree они отвечали бы по
-    // дереву родителя, а не ребёнка — такой ребёнок их не получает
-    const kept = useWorktree ? allowed.filter((t) => !LSP_TOOL_NAMES.includes(t)) : allowed;
+    const blockedTools = new Map<string, string>();
+    const tools: Tool[] = [];
+    for (const key of allowed) {
+      const inherited = parent.tool(key);
+      const tool =
+        useWorktree && inherited && inherited === this.opts.parentRemember ? remember : inherited;
+      // LSP отвечает по дереву родителя.
+      if (!tool || (useWorktree && LSP_TOOL_NAMES.includes(key))) continue;
+      // Подтверждение не меняет каталог MCP-сервера. Имя может совпасть со встроенным.
+      if (
+        useWorktree &&
+        (tool.requiresApproval || (tool.mutating && !WORKTREE_WRITERS.has(tool)))
+      ) {
+        const reason = `Инструмент ${key} может изменить исходный проект и недоступен в отдельной рабочей копии.`;
+        blockedTools.set(key, reason);
+        emit(notice("warn", `${name}: ${reason}`));
+        continue;
+      }
+      tools.push(tool);
+    }
     for (const tool of dropped) {
       emit(
         notice(
@@ -795,7 +827,8 @@ export class SubagentRunner {
     const child = new Agent({
       provider,
       model,
-      tools: kept.map((n) => parent.tool(n) as Tool),
+      tools,
+      blockedTools,
       system: buildSystemPrompt(childPrompt(spec, opts.skillBodies), {
         root: workspace.root,
         memory: [],
@@ -803,7 +836,7 @@ export class SubagentRunner {
       policy: parent.policy.child(workspace),
       workspace,
       sandbox: parent.sandbox,
-      hooks: parent.hooks,
+      hooks: opts.hooks,
       maxSteps: spec.maxSteps,
       maxCost: spec.maxCost ?? undefined,
       locks: parent.locks,
@@ -875,10 +908,16 @@ export class SubagentRunner {
           case "turn_done":
             hitMaxSteps = event.stop_reason === "max_steps";
             break;
-          case "error":
+          case "error": {
             ok = false;
-            error = event.message;
+            // render() идёт в историю и контекст родителя. Ответ модели может содержать ключи.
+            const http = /\bHTTP [1-5]\d{2}\b/.exec(event.message)?.[0];
+            error =
+              event.kind === "budget" || event.kind === "isolation"
+                ? event.message
+                : (http ?? `model request failed (${event.kind})`);
             break;
+          }
           case "cancelled":
             ok = false;
             error = "cancelled";

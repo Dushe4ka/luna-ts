@@ -23,6 +23,7 @@
  * - Межпроцессная блокировка файла подменяема (`lock`) — шов тестов вместо `monkeypatch`.
  */
 import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { isIP } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { patch, parse as patchParse, stringify } from "@decimalturn/toml-patch";
 import {
@@ -32,9 +33,11 @@ import {
   checkCandidate,
   DistillError,
   type DistillVerdict,
+  type FetchLike,
   gated,
   isWithin,
   LunaError,
+  limited,
   MAX_SUBAGENTS_TOML_BYTES,
   type ProfileVersion,
   type Provider,
@@ -44,6 +47,7 @@ import {
   type RunRecord,
   readTextBounded,
   type Session,
+  type SlotGate,
   shouldDisable,
   tryFileLock,
   userConfigDir,
@@ -54,8 +58,9 @@ import { parse as smolParse } from "smol-toml";
 import type { LunaConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { writeAtomic } from "../config/files.ts";
-import { buildProvider, mergeProviders } from "../config/providers.ts";
-import { rolesFromConfig } from "../config/roles.ts";
+import { buildProvider, mergeProviders, ollamaEndpoint, PROVIDERS } from "../config/providers.ts";
+import { roleAssignments, roleModel, rolesFromConfig } from "../config/roles.ts";
+import { isLocalUrl } from "../config/url.ts";
 import { dbPath } from "../store.ts";
 
 type Env = Record<string, string | undefined>;
@@ -786,25 +791,25 @@ export function makeOnRecorded(
   auto: AutoProfiles,
   opts: {
     /** Роль `fast` для анализа; функция вызывается только когда анализ действительно нужен. */
-    fast: FastTarget | (() => FastTarget);
+    fast: FastTarget | (() => FastTarget | Promise<FastTarget | null>);
     allowWrite: boolean;
   },
 ): (record: RunRecord, session: Session) => void {
   return (record) => {
     if (auto.journal.versions(record.baseProfile, 1).length) auto.checkDisable(record.baseProfile);
     if (TASKS.size > 0 || !auto.dueByCount() || auto.waitLeft() > 0) return;
-    let target: FastTarget;
-    try {
-      target = typeof opts.fast === "function" ? opts.fast() : opts.fast;
-    } catch (err) {
-      if (!(err instanceof LunaConfigError)) throw err;
-      console.warn(`background distill skipped: ${err.message}`);
-      return;
-    }
-    const { provider, model } = target;
-    startBackground("background distill", (signal) =>
-      auto.distill(provider, model, { allowWrite: opts.allowWrite, signal }),
-    );
+    startBackground("background distill", async (signal) => {
+      let target: FastTarget | null;
+      try {
+        target = typeof opts.fast === "function" ? await opts.fast() : opts.fast;
+      } catch (err) {
+        if (!(err instanceof LunaConfigError)) throw err;
+        console.warn(`background distill skipped: ${err.message}`);
+        return;
+      }
+      if (target)
+        await auto.distill(target.provider, target.model, { allowWrite: opts.allowWrite, signal });
+    });
   };
 }
 
@@ -820,7 +825,7 @@ export function fastTarget(
   config: LunaConfig,
   env: Env,
   gate: RateGate,
-  opts: { base?: Provider } = {},
+  opts: { base?: Provider | undefined; slots?: SlotGate | undefined } = {},
 ): { provider: Provider; model: string } {
   const registry = mergeProviders(config.customProviders);
   const wrap = (p: Provider): Provider => gated(p, gate);
@@ -829,7 +834,79 @@ export function fastTarget(
     opts.base !== undefined
       ? { provider: opts.base, model: config.model || "fake-model" }
       : buildProvider(config.provider, config.model, { env, registry });
-  return roles.get("fast", wrap(provider), model);
+  const fast = roles.get("fast", wrap(provider), model);
+  // Один слот на выбранный поток, без проектного предела и уведомлений чата.
+  return opts.slots ? { ...fast, provider: limited(fast.provider, opts.slots) } : fast;
+}
+
+/** Только для фонового анализа общего журнала. Проверяем получателя до чтения ключа. */
+export function backgroundFastTarget(
+  config: LunaConfig,
+  env: Env,
+  gate: RateGate,
+  opts: { base?: Provider | undefined; slots?: SlotGate | undefined },
+): FastTarget | Promise<FastTarget | null> {
+  if (!config.offline) return fastTarget(config, env, gate, opts);
+  return offlineFastTarget(config, env, gate, opts.slots);
+}
+
+async function offlineFastTarget(
+  config: LunaConfig,
+  env: Env,
+  gate: RateGate,
+  slots?: SlotGate,
+): Promise<FastTarget | null> {
+  const registry = mergeProviders(config.customProviders);
+  const fast = roleAssignments(config, registry).find(({ role }) => role === "fast");
+  const name = fast?.provider ?? config.provider;
+  const spec = registry[name];
+  if (!spec?.baseUrl || spec.project || (name !== "ollama" && Object.hasOwn(PROVIDERS, name)))
+    return null;
+  const model = fast ? roleModel(fast, registry) : config.model;
+  const base = name === "ollama" ? ollamaEndpoint(env)?.baseUrl : spec.baseUrl;
+  if (!base || (name === "ollama" && !isLocalUrl(base))) return null;
+  const transport = await localTransport(base);
+  if (!transport) return null;
+  // Адаптер чата может принадлежать проекту. Журнал отправляем только проверенным транспортом.
+  const built = buildProvider(name, model, { env, registry, fetch: transport });
+  const paced = gated(built.provider, gate);
+  return { model: built.model, provider: slots ? limited(paced, slots) : paced };
+}
+
+/** У сохранённого сервера может быть корпоративное DNS-имя. Не допускаем повторного
+ * разрешения имени после проверки, сохраняем Host и имя для TLS. */
+export async function localTransport(base: string): Promise<FetchLike | null> {
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    return null;
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+  const { host, hostname, origin } = url;
+  if (isIP(hostname.replace(/^\[|\]$/g, ""))) {
+    if (!isLocalUrl(url.href)) return null;
+  } else if (hostname !== "localhost") {
+    const ips = await Bun.dns.lookup(hostname, { backend: "system" }).catch(() => []);
+    if (
+      !ips[0] ||
+      !ips.every(({ address }) =>
+        isLocalUrl(`http://${isIP(address) === 6 ? `[${address}]` : address}`),
+      )
+    )
+      return null;
+    url.hostname = ips[0].family === 6 ? `[${ips[0].address}]` : ips[0].address;
+  }
+  return async (raw, init) => {
+    const request = new URL(raw);
+    if (request.origin !== origin) throw new LunaConfigError("Unexpected provider origin");
+    const target = new URL(url.origin);
+    target.pathname = request.pathname;
+    target.search = request.search;
+    const headers = new Headers(init.headers);
+    headers.set("host", host);
+    return fetch(target.href, { ...init, headers, proxy: false, tls: { serverName: hostname } });
+  };
 }
 
 /**
@@ -839,12 +916,14 @@ export async function weeklyDistill(
   config: LunaConfig,
   env: Env,
   gate: RateGate,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; slots?: SlotGate } = {},
 ): Promise<void> {
   try {
     const auto = new AutoProfiles(openJournal(env), { env });
     if (!auto.dueWeekly()) return;
-    const fast = fastTarget(config, env, gate);
+    const target = backgroundFastTarget(config, env, gate, { slots: opts.slots });
+    const fast = target instanceof Promise ? await target : target;
+    if (!fast) return;
     await auto.distill(fast.provider, fast.model, {
       allowWrite: config.subagentsAllowWrite,
       ...(opts.signal ? { signal: opts.signal } : {}),

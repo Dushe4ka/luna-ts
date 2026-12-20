@@ -212,6 +212,35 @@ test("ошибка до запуска и неизвестный runId не да
   expect(chat.getByText("показать шаги")).toBeTruthy();
 });
 
+test("чат агента различает ожидание, ошибку, отмену и успешное завершение", async () => {
+  const client = {
+    agentChat: async () => ({ messages: [], canSend: false }),
+  } as unknown as LunaClient;
+  const chat = (status: AgentRun["status"]) => (
+    <AgentChatPanel
+      id="panel"
+      sessionId="s"
+      client={client}
+      run={{ ...parent, status }}
+      readOnly={false}
+      drawer={false}
+      onClose={() => {}}
+      openExternal={async () => "opened"}
+      drafts={new Map()}
+    />
+  );
+  const view = render(chat("queued"));
+  await view.findByText("Агент готовится к работе…");
+  expect(view.getByText("В очереди")).toBeTruthy();
+  for (const status of ["error", "cancelled"] as const) {
+    view.rerender(chat(status));
+    expect(view.queryByText(/Работа завершена/)).toBeNull();
+    expect(view.container.textContent).toContain("для чтения");
+  }
+  view.rerender(chat("done"));
+  expect(view.getByText(/Работа завершена/)).toBeTruthy();
+});
+
 test("уточнения разделены по запускам, ошибка не стирает текст, завершение переводит чат в чтение", async () => {
   const drafts = new Map<string, string>();
   const calls: string[][] = [];

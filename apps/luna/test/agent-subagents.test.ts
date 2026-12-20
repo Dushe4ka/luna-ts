@@ -95,6 +95,24 @@ const results = (events: TurnEvent[]) =>
   events.flatMap((e) => (e.event === "tool_finished" ? [{ name: e.name, ok: e.ok }] : []));
 
 describe("buildAgent with subagents", () => {
+  test.skipIf(Bun.which("git") === null)(
+    "remember uses the child's worktree through buildAgent",
+    async () => {
+      writeProject(
+        '[subagent.writer]\ndescription = "writer"\nprompt = "write"\nunsafe = true\ntools = ["remember"]\n',
+      );
+      const provider = new FakeProvider([
+        FakeProvider.call("remember", { kind: "project", topic: "task", note: "private note" }),
+        FakeProvider.text("done"),
+      ]);
+      const { agent, runner } = await build(provider, { approver: approveAll });
+      const result = await runner.run(agent, Session.create(log, toAbsPath(wd)), "writer", "work");
+      expect(result.ok).toBe(true);
+      expect(readFileSync(join(wd, result.patch as string), "utf8")).toContain("+private note");
+      expect(existsSync(join(wd, ".luna", "memory"))).toBe(false);
+    },
+  );
+
   test("the agent has task, task_status and task_cancel before MCP tools", async () => {
     const bundle = await build(new FakeProvider([]));
     const names = bundle.agent.toolNames;
@@ -311,6 +329,41 @@ describe("buildAgent with subagents", () => {
 });
 
 describe("предел одновременных запросов к модели", () => {
+  test("отдельный провайдер роли ждёт место проекта и не отправляет отменённый запрос", async () => {
+    writeFileSync(join(wd, ".luna.toml"), '[model]\nmax_concurrent = 1\nfast = "ollama:local"\n');
+    const gate = new SlotGate(2);
+    const waits: boolean[] = [];
+    const { agent } = await build(new FakeProvider([]), {
+      slots: { gate, onWait: (w) => waits.push(w) },
+    });
+    const fast = agent.roles?.get("fast", agent.provider, agent.model);
+    if (!fast || fast.provider === agent.provider) throw new Error("нет провайдера роли");
+    const release = await gate.acquire(undefined, undefined, { project: wd, limit: 1 });
+    const ctl = new AbortController();
+    const transport = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected"));
+    try {
+      const stream = fast.provider.stream({
+        model: fast.model,
+        system: "",
+        messages: [],
+        tools: [],
+        cache: false,
+        signal: ctl.signal,
+      });
+      const pending = stream[Symbol.asyncIterator]().next();
+      const state = [gate.active, gate.waiting];
+      ctl.abort();
+      await expect(pending).rejects.toBeDefined();
+      expect(state).toEqual([1, 1]);
+      expect(waits).toEqual([true, false]);
+      expect(transport).not.toHaveBeenCalled();
+    } finally {
+      release();
+      transport.mockRestore();
+    }
+    expect([gate.active, gate.waiting]).toEqual([0, 0]);
+  });
+
   test("при size 1 ход с субагентом завершается: родитель не держит слот, пока ждёт ребёнка", async () => {
     const slots = new SlotGate(1);
     const provider = new FakeProvider([
@@ -334,7 +387,7 @@ describe("предел одновременных запросов к модел
       { name: "write_profile", ok: true },
       { name: "task", ok: true },
     ]);
-    expect(slots.active).toBe(0);
+    expect([slots.active, slots.waiting]).toEqual([0, 0]);
     expect(waits).toEqual([]);
   });
 });

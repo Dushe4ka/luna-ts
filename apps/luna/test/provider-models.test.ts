@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { LunaClient } from "@luna/client";
 import { ProviderModelsRequest } from "@luna/protocol";
 import { configPath } from "../src/config/config.ts";
+import { buildProvider } from "../src/config/providers.ts";
 import { shutdown } from "../src/server/app.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
@@ -69,11 +70,48 @@ test("нативные списки и пресеты используют вв�
   expect(calls).toHaveLength(4);
 });
 
+test("Ollama: список, проверка и чат используют один OLLAMA_HOST с префиксом", async () => {
+  const { env } = isolated;
+  const path = configPath(env);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "[network]\noffline = true\n");
+  const host = "http://192.168.1.8:11434/team-a";
+  env.OLLAMA_HOST = `${host}/`;
+  await client.providerModels({ provider: "ollama" });
+  await client.checkProvider({ provider: "ollama", model: "local" });
+  const urls = calls.map(({ url }) => url);
+  const { provider, model } = buildProvider("ollama", "local", {
+    env,
+    fetch: async (url) => {
+      urls.push(url);
+      return new Response("data: [DONE]\n\n");
+    },
+  });
+  for await (const _ of provider.stream({
+    model,
+    messages: [],
+    system: "синтетический документ",
+    tools: [],
+    cache: false,
+    signal: new AbortController().signal,
+  })) {
+    // Дочитываем ответ адаптера.
+  }
+  expect(urls).toEqual([
+    `${host}/api/tags`,
+    `${host}/v1/models`,
+    `${host}/v1/chat/completions`,
+    `${host}/v1/chat/completions`,
+  ]);
+});
+
 test("офлайн блокирует облако и внешний OLLAMA_HOST, пропускает LAN", async () => {
   const path = configPath(isolated.env);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, "[network]\noffline = true\n");
   isolated.env.OLLAMA_HOST = "https://external.test";
+  expect((await client.checkProvider({ provider: "ollama" })).ok).toBe(false);
+  expect(() => buildProvider("ollama", null, { env: isolated.env })).toThrow("OLLAMA_HOST");
   for (const provider of ["openai", "google", "anthropic", "ollama"]) {
     expect(await client.providerModels({ provider, key: "secret123" })).toBeNull();
   }

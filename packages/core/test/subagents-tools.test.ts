@@ -15,6 +15,7 @@ import {
   makeSpec,
   newToolState,
   type Provider,
+  ProviderError,
   type RunChat,
   Session,
   SubagentRunner,
@@ -797,6 +798,23 @@ describe("subagent activity", () => {
       gate.resolve();
       await background.wait(blocker);
     }
+  });
+
+  test("ошибка модели не попадает в контекст родителя через фоновую задачу", async () => {
+    const background = new BackgroundTasks(1);
+    const child = new FakeProvider([
+      [new ProviderError("HTTP 400: MARKER https://internal.test/?key=QUERY", "bad_request", 400)],
+    ]);
+    const { agent, runner } = makeParent(fx, [], child, { background });
+    const session = newSession();
+    await taskTool(runner).invoke(ctxFor(agent, session), { description: "bg", background: true });
+    await background.settled(agent);
+    const info = background.list(session.id)[0];
+    expect(info?.status).toBe("failed");
+    const queued = session.drainQueue().join("");
+    expect(queued).toContain("HTTP 400");
+    expect(queued).not.toMatch(/MARKER|QUERY|internal\.test/);
+    expect(info?.summary).not.toMatch(/MARKER|QUERY|internal\.test/);
   });
 
   test("background stop reaches task status; the next provider error is terminal", async () => {

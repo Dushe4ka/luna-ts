@@ -1,13 +1,28 @@
 /** @jsxImportSource react */
 import { expect, test } from "bun:test";
-import type { LunaClient, ProviderModelsRequest, Settings } from "@luna/client";
+import {
+  type LunaClient,
+  type ProviderModelsRequest,
+  ServerError,
+  type Settings,
+} from "@luna/client";
 import { act, fireEvent, render } from "@testing-library/react";
 import { ProviderForm } from "../../src/renderer/src/views/settings/ProviderForm.tsx";
 import { withDom } from "./setup.ts";
 
 withDom();
 
-function mount(offline = false) {
+function mount({
+  offline = false,
+  check,
+  saveError,
+  patchError,
+}: {
+  offline?: boolean;
+  check?: () => Promise<unknown>;
+  saveError?: Error;
+  patchError?: Error;
+} = {}) {
   const settings: Settings = {
     provider: "openai",
     model: "default",
@@ -32,10 +47,21 @@ function mount(offline = false) {
     },
     checkProvider: async () => {
       checks++;
+      return check?.();
+    },
+    setKey: async () => {
+      if (saveError) throw saveError;
     },
   } as unknown as LunaClient;
   const view = render(
-    <ProviderForm client={client} settings={settings} patch={async () => settings} />,
+    <ProviderForm
+      client={client}
+      settings={settings}
+      patch={async () => {
+        if (patchError) throw patchError;
+        return settings;
+      }}
+    />,
   );
   const input = (label: string) => view.getByLabelText(label) as HTMLInputElement;
   const type = (label: string, value: string) =>
@@ -93,8 +119,115 @@ test("смена URL снимает ключ и отменяет старый с
   expect((view.getByText("Сохранить") as HTMLButtonElement).disabled).toBe(true);
 });
 
+test("проверка подключения не показывает текст сбоя сервера или транспорта", async () => {
+  const error = "MARKER https://internal.test/v1?key=QUERY";
+  for (const check of [
+    async () => ({ ok: false, models: [], error }),
+    async () => {
+      throw new Error(error);
+    },
+  ]) {
+    const { view } = mount({ check });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Проверить подключение" }));
+    });
+    expect(view.container.innerHTML).not.toMatch(/MARKER|QUERY|internal\.test/);
+    expect(view.container.textContent).toContain("Проверьте адрес");
+    view.unmount();
+  }
+});
+
+test("отсутствие совместимого адреса проверки не считаем проблемой сети", async () => {
+  const { view } = mount({
+    check: async () => ({
+      ok: false,
+      models: [],
+      error: "anthropic has no OpenAI-compatible address to check",
+    }),
+  });
+  await act(async () => {
+    fireEvent.click(view.getByRole("button", { name: "Проверить подключение" }));
+  });
+  expect(view.container.textContent).not.toContain("доступ к сети");
+  expect(view.container.textContent).toContain("совместимого с OpenAI адреса");
+});
+
+test("перенаправление списка моделей или чата требует проверки конечного адреса", async () => {
+  for (const ok of [false, true]) {
+    const { view } = mount({
+      check: async () => ({
+        ok,
+        models: [],
+        tools: "unknown",
+        context: null,
+        latency_ms: null,
+        error: ok ? "chat: HTTP 307" : "models: HTTP 308",
+      }),
+    });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Проверить подключение" }));
+    });
+    expect(view.container.textContent).toContain("конечный адрес");
+    expect(view.container.textContent).not.toContain("Подключено");
+    view.unmount();
+  }
+});
+
+test("без интернета сохраняется подсказка о сохранении своего адреса", async () => {
+  const error =
+    "В режиме «Без интернета» сначала сохраните адрес внутреннего сервера в настройках.";
+  const { view } = mount({ offline: true, check: async () => ({ ok: false, models: [], error }) });
+  await act(async () => {
+    fireEvent.click(view.getByRole("button", { name: "Проверить подключение" }));
+  });
+  expect(view.container.textContent).toContain("сохраните адрес внутреннего сервера");
+});
+
+test("при неверном адресе подсказываем формат без значения настройки", async () => {
+  const patchError = new ServerError("MARKER", {
+    code: "invalid_setting",
+    detail: "base_url must be an http(s) URL",
+  });
+  const { view } = mount({ patchError });
+  await act(async () => {
+    fireEvent.click(view.getByText("Сохранить"));
+  });
+  expect(view.getByRole("alert").textContent).toContain("https://");
+  expect(view.container.textContent).not.toContain("MARKER");
+});
+
+test("отказ принять ключ отличаем от потери ответа", async () => {
+  const { view, type } = mount({
+    saveError: new ServerError("MARKER", { code: "bad_key", status: 400 }),
+  });
+  type("Ключ API", "private");
+  await act(async () => {
+    fireEvent.click(view.getByText("Сохранить"));
+  });
+  expect(view.getByRole("alert").textContent).toContain("недопустимые символы");
+  expect(view.container.textContent).not.toContain("MARKER");
+});
+
+test("при потере ответа на сохранение ключа исход не подтверждён", async () => {
+  const { view, type } = mount({ saveError: new Error("MARKER") });
+  type("Ключ API", "private");
+  await act(async () => {
+    fireEvent.click(view.getByText("Сохранить"));
+  });
+  expect(view.container.textContent).toContain("подтвердить сохранение ключа");
+  expect(view.container.textContent).not.toContain("MARKER");
+});
+
+test("при сбое записи настроек не показываем ответ с адресом и ключом", async () => {
+  const { view } = mount({ patchError: new Error("MARKER https://internal.test?token=QUERY") });
+  await act(async () => {
+    fireEvent.click(view.getByText("Сохранить"));
+  });
+  expect(view.getByRole("alert").textContent).not.toMatch(/MARKER|QUERY|internal\.test/);
+});
+
 test("без интернета форма не запрашивает облачный пресет", async () => {
-  const { calls, type } = mount(true);
+  const { calls, type } = mount({ offline: true });
   type("Ключ API", "secret");
   await waitForDiscovery();
   expect(calls).toHaveLength(0);

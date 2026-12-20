@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { LunaClient, Submission, WireDecision } from "@luna/client";
 import type { TurnEvent } from "@luna/protocol";
 import type { Item, Scheduler } from "@luna/react";
-import { act, fireEvent, render, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, within } from "@testing-library/react";
 import { ruleInWords } from "../../src/renderer/src/components/ApprovalCard.tsx";
 import { DiffView, diffLines } from "../../src/renderer/src/components/DiffView.tsx";
 import { Markdown } from "../../src/renderer/src/components/Markdown.tsx";
@@ -12,7 +12,8 @@ import {
   stepsSummary,
   ToolSummary,
 } from "../../src/renderer/src/components/ToolSummary.tsx";
-import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
+import { useOrbChat } from "../../src/renderer/src/orb/useOrbChat.ts";
+import type { ProjectsApi, TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
 import {
   SessionCache,
@@ -20,6 +21,7 @@ import {
   useSessionCache,
 } from "../../src/renderer/src/state/session-cache.ts";
 import { Chat, type ChatProps } from "../../src/renderer/src/views/Chat.tsx";
+import { SERVER_INTERRUPTED } from "../../src/shared/server-errors.ts";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -151,6 +153,8 @@ async function settle() {
 }
 
 interface MountOptions extends FakeOptions {
+  interrupted?: boolean;
+  hasChangesTab?: boolean;
   documents?: ChatProps["documents"];
   readOnly?: boolean;
   status?: TaskStatus | null;
@@ -162,6 +166,8 @@ interface MountOptions extends FakeOptions {
 }
 
 interface HarnessProps {
+  interrupted: boolean;
+  hasChangesTab: boolean;
   documents?: ChatProps["documents"];
   client: LunaClient | null;
   sessionId: string;
@@ -177,6 +183,8 @@ interface HarnessProps {
 
 /** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
 function Harness({
+  interrupted,
+  hasChangesTab,
   documents,
   client,
   sessionId,
@@ -200,6 +208,8 @@ function Harness({
       workdir={WORKDIR}
       readOnly={readOnly}
       status={status}
+      interrupted={interrupted}
+      hasChangesTab={hasChangesTab}
       cache={cache}
       openExternal={openExternal}
       composer={(s) => {
@@ -226,6 +236,7 @@ async function mount(opts: MountOptions = {}) {
     client: fake.client as LunaClient | null,
     sessionId: SID,
     status: opts.status ?? null,
+    interrupted: opts.interrupted ?? false,
   };
   const ui = () => (
     <Harness
@@ -233,6 +244,8 @@ async function mount(opts: MountOptions = {}) {
       client={state.client}
       sessionId={state.sessionId}
       status={state.status}
+      interrupted={state.interrupted}
+      hasChangesTab={opts.hasChangesTab ?? false}
       readOnly={opts.readOnly ?? false}
       openExternal={openExternal}
       onSession={(s) => {
@@ -366,20 +379,209 @@ describe("лента", () => {
     expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
   });
 
-  test("ошибка провайдера: коротко, полный текст под «Подробнее», «Повторить» шлёт ещё раз", async () => {
+  test("очередь и отмена не выглядят ошибкой или готовым ответом", async () => {
+    const { view, turn, session, update } = await mount({ status: "queued" });
+    expect(view.getByText(/в очереди к модели/i)).toBeTruthy();
+    expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
+    await update({ status: "idle" });
+    await act(async () => {
+      void session().send("сделай");
+    });
+    turn.push({ event: "cancelled" });
+    turn.close();
+    await settle();
+    expect(view.getByText(/отменён/i)).toBeTruthy();
+    expect(view.container.textContent).not.toMatch(/готово|в очереди|повторить/i);
+    expect(view.container.querySelector(".msg--error")).toBeNull();
+  });
+
+  test("после отметки о просмотре перезапуск виден до нового хода, повтор не предлагается", async () => {
+    const { view, calls, update } = await mount({
+      status: "error",
+      interrupted: true,
+      hasChangesTab: true,
+      history: [{ role: "user", content: "запиши файл" }],
+    });
+    await update({ status: "idle", interrupted: false });
+    await update({ sessionId: "s-neighbor" });
+    expect(view.container.textContent).not.toContain("могла сохраниться");
+    await update({ sessionId: SID });
+    expect(view.container.textContent).toContain("могла сохраниться");
+    expect(view.container.textContent).toContain("проверьте файлы во вкладке «Изменения»");
+    expect(view.queryByText("Повторить")).toBeNull();
+    expect(calls.send).toHaveLength(0);
+    await update({ status: "running" });
+    await update({ sessionId: "s-neighbor", status: "idle" });
+    await update({ sessionId: SID });
+    expect(view.container.textContent).not.toContain("могла сохраниться");
+  });
+
+  test("старый занятый снимок при переподключении не стирает предупреждение", async () => {
+    const { view, session, update } = await mount();
+    await act(async () => {
+      void session().send("запиши файл");
+    });
+    await update({ client: null });
+    const next = fakeClient();
+    const release = next.hold();
+    await update({ client: next.client, status: "error", interrupted: true });
+    await update({ status: "idle", interrupted: false });
+    release();
+    await settle();
+    expect(view.container.textContent).toContain("могла сохраниться");
+    expect(view.container.textContent).not.toContain("Изменения»");
+    expect(next.calls.send).toHaveLength(0);
+  });
+
+  test("в личном чате после обрыва нет ссылки на вкладку или предложения повторить действие", async () => {
+    for (const text of [SERVER_INTERRUPTED, "Связь с сервером Luna прервалась: MARKER"]) {
+      const { view } = await mount({
+        history: [
+          { role: "user", content: "запиши файл" },
+          { role: "notice", level: "error", text },
+        ],
+      });
+      expect(view.container.textContent).toContain("проверьте файлы");
+      expect(view.container.innerHTML).not.toMatch(/MARKER|Изменения»|Повторить|готово/);
+      view.unmount();
+    }
+  });
+
+  test("ошибка в ленте и подробностях не содержит тело ответа", async () => {
+    const message = "work: HTTP 400: MARKER\nhttps://user:pass@internal.test/v1?key=QUERY";
+    const { view } = await mount({
+      history: [{ role: "notice", level: "error", text: message }],
+    });
+    expect(view.container.querySelector("details")?.textContent).toContain("HTTP 400");
+    expect(view.container.innerHTML).not.toMatch(/MARKER|QUERY|internal\.test/);
+  });
+
+  test("история фоновой задачи скрывает ошибку, сохраняя успешный результат", async () => {
+    const { view } = await mount({
+      history: [
+        {
+          role: "user",
+          content:
+            "[background task bg-a1b2c3 · researcher: проверка\nфайла · failed]\nsubagent researcher failed: fake: HTTP 400: MARKER https://internal.test?token=QUERY\n\n(the subagent gave no answer)",
+        },
+        {
+          role: "user",
+          content: "[background task bg-d4e5f6 · researcher: поиск · done]\nНайдено три файла",
+        },
+      ],
+    });
+    expect(view.container.innerHTML).not.toMatch(/MARKER|internal\.test|QUERY/);
+    expect(view.container.textContent).toContain("Фоновая задача");
+    expect(view.container.textContent).toContain("Найдено три файла");
+  });
+
+  test("сбой сжатия скрывает ответ сервера, обычное предупреждение остаётся", async () => {
+    const { view } = await mount({
+      history: [
+        {
+          role: "notice",
+          level: "warn",
+          text: "compaction failed: HTTP 400: MARKER https://internal.test?token=QUERY",
+        },
+        { role: "notice", level: "warn", text: "Дождитесь окончания ответа." },
+      ],
+    });
+    expect(view.container.innerHTML).not.toMatch(/MARKER|internal\.test|QUERY/);
+    expect(view.container.textContent).toContain("сжать историю");
+    expect(view.getByText("Дождитесь окончания ответа.")).toBeTruthy();
+  });
+
+  test("сбой подготовки вложения не предлагает повторить предыдущую команду", async () => {
+    const { view, turn, session, calls } = await mount({
+      history: [
+        { role: "user", content: "создай копию A" },
+        { role: "assistant", content: "Готово" },
+      ],
+      submission: { status: "interrupted" },
+    });
+    turn.push({
+      event: "error",
+      kind: "error",
+      message: "Не удалось подготовить ход: ConfigError",
+    });
+    turn.close();
+    await act(async () => {
+      await session().send("проанализируй B", {
+        clientMessageId: crypto.randomUUID(),
+        materialIds: ["b"],
+      });
+    });
+    expect(view.queryByText("проанализируй B")).toBeNull();
+    expect(view.getByText(/Не удалось подготовить ход/)).toBeTruthy();
+    expect(view.queryByRole("button", { name: "Повторить" })).toBeNull();
+    expect(calls.send).toEqual(["проанализируй B"]);
+  });
+
+  test("если ход не начат, остаются причина и ручной повтор", async () => {
+    const { view, turn, session } = await mount();
+    await act(async () => {
+      void session().send("сделай");
+    });
+    turn.push({
+      event: "error",
+      kind: "error",
+      message: "Не удалось подготовить ход: ConfigError: MARKER",
+    });
+    turn.close();
+    await settle();
+    expect(view.container.textContent).toContain("Не удалось подготовить ход");
+    expect(view.container.textContent).not.toContain("MARKER");
+    expect(view.getByRole("button", { name: "Повторить" })).toBeTruthy();
+  });
+
+  test.each(["error", "cancelled"] as const)(
+    "сфера не выдаёт %s после начала ответа за успех",
+    async (event) => {
+      const { client, turn } = fakeClient({ submission: { status: "accepted" } });
+      client.createSession = async () => SID;
+      const sessions = new SessionCache(client, { scheduler: microScheduler });
+      const projects = {
+        selected: WORKDIR,
+        selectedItem: { key: WORKDIR, kind: "project", workdir: WORKDIR, exists: true },
+        sessions: {},
+        tasks: [],
+      } as unknown as ProjectsApi;
+      const { result, unmount } = renderHook(() => useOrbChat({ client, sessions, projects }));
+      try {
+        turn.push({ event: "text_delta", text: "Начало" });
+        if (event === "error")
+          turn.push({ event, message: "work: HTTP 500: MARKER", kind: "provider" });
+        else turn.push({ event });
+        turn.close();
+        await act(async () => {
+          await result.current.send("запрос", []);
+        });
+        await settle();
+        expect(result.current.status).toBe(event === "error" ? "error" : "idle");
+        if (event === "cancelled") expect(result.current.answer).toContain("отменён");
+        expect(result.current.answer).not.toContain("MARKER");
+      } finally {
+        unmount();
+        sessions.dispose();
+      }
+    },
+  );
+
+  test("HTTP 400: в подробностях только код, «Повторить» шлёт ещё раз", async () => {
     const { view, turn, session, calls } = await mount();
     await act(async () => {
       void session().send("сделай");
     });
-    const message = "fake: HTTP 400: модель не загружена на сервере";
+    const message = "MARKER: HTTP 400: модель не загружена на сервере";
     turn.push({ event: "error", message, kind: "provider" });
     turn.close();
     await settle();
-    const bubble = view.getByText("Модель не загружена на сервере").closest(".msg") as HTMLElement;
+    const bubble = view.getByText(/Сервер модели отклонил запрос/).closest(".msg") as HTMLElement;
     expect(bubble.classList.contains("msg--error")).toBe(true);
     const details = bubble.querySelector("details") as HTMLElement;
     expect(within(details).getByText("Подробнее")).toBeTruthy();
-    expect(within(details).getByText(message)).toBeTruthy();
+    expect(within(details).getByText("HTTP 400")).toBeTruthy();
+    expect(bubble.innerHTML).not.toContain("MARKER");
     await act(async () => {
       fireEvent.click(within(bubble).getByRole("button", { name: "Повторить" }));
     });
@@ -396,11 +598,12 @@ describe("лента", () => {
     await act(async () => {
       void session().send("сделай");
     });
-    const message = "network problem talking to work: network error: Unable to connect";
+    const message = "network problem talking to work: MARKER https://internal.test/?token=QUERY";
     turn.push({ event: "error", message, kind: "network" });
     turn.close();
     await settle();
-    const bubble = view.getByText(message).closest(".msg") as HTMLElement;
+    const bubble = view.getByText("Свой сервер модели недоступен").closest(".msg") as HTMLElement;
+    expect(bubble.innerHTML).not.toMatch(/MARKER|QUERY|internal\.test/);
     expect(within(bubble).getByText("Свой сервер модели недоступен")).toBeTruthy();
     expect(within(bubble).getByText("Проверьте адрес в Настройки → Модель и сервер.")).toBeTruthy();
     await act(async () => {
@@ -452,6 +655,28 @@ describe("шаги инструментов", () => {
     { role: "tool", name: "write_file", args_preview: "d.ts", ok: true, detail: "" },
     { role: "assistant", content: "Готово" },
   ];
+
+  test("история скрывает сбой субагента и сохраняет полезные результаты шагов", async () => {
+    const { view } = await mount({
+      history: [
+        {
+          role: "tool",
+          name: "task",
+          ok: false,
+          detail:
+            "subagent worker failed: work: HTTP 400: MARKER https://internal.test?token=QUERY",
+        },
+        { role: "tool", name: "task", ok: true, detail: "Найдено 3 места" },
+        { role: "tool", name: "read_file", ok: false, detail: "Файл не найден" },
+      ],
+    });
+    fireEvent.click(view.getByRole("button", { name: "показать шаги" }));
+    const list = view.getByRole("list", { name: "Шаги" });
+    expect(list.innerHTML).not.toMatch(/MARKER|internal\.test|QUERY/);
+    expect(list.textContent).toContain("Сервер модели отклонил запрос");
+    expect(list.textContent).toContain("Найдено 3 места");
+    expect(list.textContent).toContain("Файл не найден");
+  });
 
   test("свёрнуты в строку и разворачиваются списком", async () => {
     const { view } = await mount({ history });

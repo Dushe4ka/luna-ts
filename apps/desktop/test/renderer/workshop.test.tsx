@@ -563,14 +563,15 @@ describe("список задач", () => {
     resetPendingTitles();
   });
 
-  test("ошибка провайдера — без имени и HTTP-кода, полный текст в подсказке", async () => {
-    const full = "fake: HTTP 400: модель не загружена на сервере";
+  test("ошибка провайдера — в подсказке только код HTTP", async () => {
+    const full = "MARKER: HTTP 400: https://internal.test/v1?key=QUERY";
     const { view } = await mount(
       [project(SHOP, "shop-api")],
       [task("bad", SHOP, "error", { error: full })],
     );
-    const short = view.getByText("Модель не загружена на сервере");
-    expect(short.getAttribute("title")).toBe(full);
+    const short = view.getByText(/Сервер модели отклонил запрос/);
+    expect(short.getAttribute("title")).toBe("HTTP 400");
+    expect(short.outerHTML).not.toMatch(/MARKER|QUERY|internal\.test/);
     expect(view.queryByText(/HTTP 400/)).toBeNull();
   });
 
