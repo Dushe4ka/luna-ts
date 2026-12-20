@@ -3,6 +3,7 @@
 // разворот — список шагов с деталью и длительностью.
 import type { Item } from "@luna/react";
 import { memo, type ReactNode, useId, useState } from "react";
+import { modelErrorText } from "../lib/model-error.ts";
 import { Icon } from "./Icon.tsx";
 
 export type ToolItem = Extract<Item, { kind: "tool" }>;
@@ -83,7 +84,16 @@ const STATUS_TEXT: Readonly<Record<ToolItem["status"], string>> = {
   failed: "ошибка",
 };
 
+function stepDetail(item: ToolItem): string {
+  if (item.name !== "task" || item.status !== "failed") return item.detail;
+  if (item.detail === "прервано" || item.detail === "task cancelled by the user") return "Прервано";
+  // В истории renderResult включает исходное исключение после имени субагента.
+  const reason = item.detail.replace(/^subagent .+? failed: /, "");
+  return modelErrorText(reason) ?? "Ошибка субагента. Проверьте его чат.";
+}
+
 function Step({ item }: { item: ToolItem }) {
+  const detail = stepDetail(item);
   const duration =
     item.startedAt !== undefined && item.finishedAt !== undefined
       ? formatDuration(item.finishedAt - item.startedAt)
@@ -100,7 +110,7 @@ function Step({ item }: { item: ToolItem }) {
       <span className="visually-hidden">{`${STATUS_TEXT[item.status]}: `}</span>
       <span className="step__name">{item.name}</span>
       {item.preview !== "" && <span className="step__arg">{item.preview}</span>}
-      {item.detail !== "" && <span className="step__detail">{item.detail}</span>}
+      {detail !== "" && <span className="step__detail">{detail}</span>}
       {duration !== "" && <span className="step__time">{duration}</span>}
     </li>
   );

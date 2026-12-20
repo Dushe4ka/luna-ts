@@ -128,6 +128,7 @@ export class StatusHub {
     if (status === "error") {
       row.error = fields?.error || this.deps.manager.get(info.id)?.error || "";
     }
+    if (status === "idle" && fields?.error === INTERRUPTED) row.interrupted = true;
     row.access = fields?.access ?? this.accessOf(info.workdir);
     return row;
   }

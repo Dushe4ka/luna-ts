@@ -176,6 +176,45 @@ test("показывает поток и ожидание решения, ост
   expect(h.result.current.status).not.toBe("working");
 });
 
+test("история прерванной фоновой сессии не выдаёт частичный ответ за успех", async () => {
+  const h = mount({
+    history: async () => [
+      { role: "user", content: "работай" },
+      { role: "assistant", content: "Оборванный ответ" },
+      { role: "notice", level: "dim", text: "фоновая сессия «поиск» прервана" },
+    ],
+  });
+  await act(async () => {
+    await h.result.current.newTask();
+  });
+  const store = h.sessions.peek(sessionKey("orb-1", "/site"));
+  expect(store?.getSnapshot().items).toHaveLength(3);
+  expect(h.result.current.status).toBe("idle");
+  expect(h.result.current.answer).toContain("прервана");
+  expect(h.result.current.answer).not.toContain("Оборванный ответ");
+});
+
+test("отмена остаётся видна после завершения фоновой задачи до нового хода", async () => {
+  const h = mount({
+    async *send() {
+      yield { event: "text_delta", text: "Оборванный ответ" };
+      yield { event: "cancelled" };
+    },
+  });
+  await h.send("работай");
+  const store = h.sessions.peek(sessionKey("orb-1", "/site"));
+  await act(async () => {
+    store?.apply({ event: "background_done", handle: "task", ok: true, summary: "" });
+  });
+  expect(h.result.current.status).toBe("idle");
+  expect(h.result.current.answer).toContain("отменён");
+  expect(h.result.current.answer).not.toContain("Оборванный ответ");
+  await act(async () => {
+    store?.append({ kind: "user", text: "Дальше" });
+  });
+  expect(h.result.current.answer).toBe("");
+});
+
 test("не повторяет запрос, если подтверждение пришло после обрыва", async () => {
   let checked = 0;
   let sends = 0;

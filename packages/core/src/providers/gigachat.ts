@@ -12,7 +12,7 @@ import {
   truncated,
   withRetries,
 } from "./retry.ts";
-import { type FetchLike, postSse } from "./sse.ts";
+import { type FetchLike, postSse, rejectRedirect } from "./sse.ts";
 import type { ModelEvent, ModelRequest, Provider, StopReason } from "./types.ts";
 
 const FINISH: Readonly<Record<string, StopReason>> = {
@@ -73,6 +73,7 @@ export class GigaChatAuth {
         this.opts.authUrl ?? "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
         {
           method: "POST",
+          redirect: "manual",
           headers: {
             Authorization: `Basic ${this.opts.credentials}`,
             RqUID: (this.opts.newId ?? (() => crypto.randomUUID()))(),
@@ -87,6 +88,7 @@ export class GigaChatAuth {
       if (signal?.aborted) throw err;
       throw new ProviderError(`GigaChat OAuth network error: ${(err as Error).message}`, "network");
     }
+    await rejectRedirect(response);
     const text = await response.text();
     if (response.status >= 400) throw errorFromResponse(response.status, text, response.headers);
     let data: Json;

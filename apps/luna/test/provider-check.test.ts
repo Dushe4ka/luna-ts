@@ -84,6 +84,91 @@ function writeConfig(text: string): void {
 }
 
 describe("POST /providers/check", () => {
+  test.each([307, 308])(
+    "HTTP %i не меняет получателя при проверке и загрузке моделей",
+    async (status) => {
+      let secondServerCalls = 0;
+      const second = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          secondServerCalls++;
+          return Response.json({});
+        },
+      });
+      const first = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/v1/models")
+            return Response.json({ data: [{ id: "m" }] });
+          return Response.redirect(second.url.href, status);
+        },
+      });
+      try {
+        writeConfig("[network]\noffline = true\n");
+        const base_url = first.url.href;
+        const models = await s.fetch("/providers/models", { method: "POST", json: { base_url } });
+        expect(await models.json()).toEqual({ models: null });
+        expect(await (await check({ base_url })).json()).toMatchObject({
+          ok: false,
+          error: `models: HTTP ${status}`,
+        });
+        expect(await (await check({ base_url: `${base_url}v1` })).json()).toMatchObject({
+          tools: "unknown",
+          error: `chat: HTTP ${status}`,
+        });
+        expect(secondServerCalls).toBe(0);
+      } finally {
+        first.stop(true);
+        second.stop(true);
+      }
+    },
+  );
+
+  test("офлайн: свой сервер с внутренним DNS-именем проверяется по имени и сохранённому URL", async () => {
+    const base = "https://llm.research.example.org:8443/v1";
+    writeConfig(`[network]
+offline = true
+[provider.custom.lab]
+base_url = "${base}"
+default_model = "m"`);
+    const urls: string[] = [];
+    const server = serve(
+      makeApp(env, {
+        providerFetch: async (url) => {
+          urls.push(url);
+          return Response.json({ data: [{ id: "m" }] });
+        },
+      }),
+    );
+    try {
+      for (const json of [{ provider: "lab" }, { base_url: base, key: "fake" }]) {
+        const models = await server.fetch("/providers/models", { method: "POST", json });
+        // Форма автоматически вызывает /providers/models. Только кнопка «Проверить»
+        // вправе обратиться к сохранённому серверу с неизвестным DNS-именем.
+        expect(await models.json()).toEqual({ models: null });
+        expect(await (await check(json, server)).json()).toMatchObject({ ok: true, models: ["m"] });
+      }
+      for (const base_url of [base.replace("8443", "8444"), `${base}/other`]) {
+        const result = await (await check({ base_url }, server)).json();
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain("сохраните");
+      }
+      writeConfig(
+        '[network]\noffline = true\n[provider.custom.lab]\nbase_url = "ftp://llm.example.org"',
+      );
+      expect(await (await check({ provider: "lab" }, server)).json()).toMatchObject({
+        ok: false,
+        error: "invalid base_url",
+      });
+      const calls = [`${base}/models`, `${base}/chat/completions`];
+      expect(urls).toEqual([...calls, ...calls]);
+    } finally {
+      await server.close();
+    }
+  });
+
   test("модель с инструментами и контекстом vLLM", async () => {
     fake = fakeModelServer({ tools: true, models: [{ id: "qwen3-32b", max_model_len: 32768 }] });
     const resp = await check({ base_url: fake.url, key: "k-123", model: "qwen3-32b" });

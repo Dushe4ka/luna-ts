@@ -48,6 +48,7 @@ import {
   RateGate,
   Rules,
   RulesFileError,
+  realpathLoose,
   remember,
   type Sandbox,
   type SkillDir,
@@ -72,7 +73,7 @@ import { buildProvider, mergeProviders } from "./config/providers.ts";
 import { rolesFromConfig } from "./config/roles.ts";
 import {
   AutoProfiles,
-  fastTarget,
+  backgroundFastTarget,
   makeOnRecorded,
   openJournal,
 } from "./extensions/autoprofiles.ts";
@@ -181,7 +182,7 @@ export interface BuildAgentOptions {
    * (сначала слот, внутри темп); `onWait(true)` — запрос ждёт слот (статус `queued`).
    * Субагенты идут через тех же провайдеров, поэтому делят этот предел с родителем.
    */
-  slots?: { gate: SlotGate; onWait: (waiting: boolean) => void };
+  slots?: { gate: SlotGate; onWait: (waiting: boolean) => void; projectRoot?: string | undefined };
   /**
    * Бандл, который заменяется (пересборка: `/reload`, авто-reload). Если набор MCP-серверов
    * и их описания не изменились, новый бандл забирает его работающий MCP-менеджер (старый
@@ -424,9 +425,10 @@ export async function buildAgent(
     skillsChanged: (change) => live?.skillsChanged(change),
   };
   // новая заметка памяти или скил — в системном промпте со следующего шага
+  const parentRemember = onSuccess(remember, invalidate);
   const tools: Tool[] = [
     ...builtinTools(),
-    onSuccess(remember, invalidate),
+    parentRemember,
     skillTool(dirs),
     onSuccess(
       saveSkillTool((project) => {
@@ -464,9 +466,13 @@ export async function buildAgent(
   /** Подменённый адаптер (тесты) — основа и для анализа автопрофилей. */
   let baseProvider: Provider | undefined;
   const { slots } = opts;
+  // Рабочие копии делят предел исходного проекта, даже если .luna.toml не попал в копию.
+  const project = slots?.projectRoot ? realpathLoose(slots.projectRoot) : workdir;
+  const projectConfig = project === workdir ? config : loadConfig({ env, cwd: project });
+  const scope = { project, limit: projectConfig.projectMaxConcurrent ?? Infinity };
   const wrap = (p: Provider): Provider => {
     const paced = gate ? gated(p, gate) : p;
-    return slots ? limited(paced, slots.gate, { onWait: slots.onWait }) : paced;
+    return slots ? limited(paced, slots.gate, { onWait: slots.onWait, scope }) : paced;
   };
   const roles = rolesFromConfig(config, registry, env, wrap);
   // первая загрузка битого subagents.toml — ошибка конфига (fail closed, как Python)
@@ -476,6 +482,7 @@ export async function buildAgent(
     opts.journal === undefined ? openJournal(env) : opts.journal;
   const runner = new SubagentRunner({
     specs: () => subagents.current(),
+    parentRemember,
     maxParallel: config.maxParallel,
     ...(opts.onActivity ? { onActivity: opts.onActivity } : {}),
     dynamic: {
@@ -490,17 +497,17 @@ export async function buildAgent(
     // автоотключение плохих профилей и фоновый анализ раз в `EVERY` запусков (не чаще раза в
     // час, один на процесс). Отличие от Python: роль `fast` анализа — только из
     // пользовательского конфига (как недельный анализ сервера): журнал сборок всех проектов не
-    // уходит провайдеру, выбранному `.luna.toml` проекта. Провайдер — через rate gate процесса.
+    // уходит провайдеру, выбранному `.luna.toml` проекта. У анализа только общие пределы.
     onRecorded: (record, session) => {
       const log = journal();
       if (log === null) return;
       makeOnRecorded(new AutoProfiles(log, { env }), {
         fast: () =>
-          fastTarget(
+          backgroundFastTarget(
             loadConfig({ env, cwd: userConfigDir(env) }),
             env,
             gate ?? new RateGate(null),
-            baseProvider === undefined ? {} : { base: baseProvider },
+            { base: baseProvider, slots: slots?.gate },
           ),
         allowWrite: config.subagentsAllowWrite,
       })(record, session);
@@ -549,6 +556,8 @@ export async function buildAgent(
   const ownBackground = opts.background === undefined;
   const background = opts.background ?? new BackgroundTasks(config.maxParallel);
   let sandbox: Sandbox | undefined;
+  // Учитываем и строящиеся бандлы: запуск MCP может закончиться уже после чужого /reload.
+  const registration = slots?.gate.trackProject(scope);
   try {
     if (reused !== undefined) {
       slot.manager = reused;
@@ -619,6 +628,7 @@ export async function buildAgent(
       env,
     });
     live = hot;
+    registration?.commit();
     const bundle: AgentBundle = {
       agent,
       get mcp() {
@@ -629,6 +639,7 @@ export async function buildAgent(
       runner,
       maxParallel: config.maxParallel,
       close: async () => {
+        registration?.release();
         // свои фоновые задачи (`luna run --no-server`) — до песочницы и MCP, которыми они
         // пользуются: `shutdown` только отменяет, а `settled` ждёт, пока раннер доведёт уборку
         // (коммит worktree, patch-файл) и брошенные после отмены хода `task` (`linger`)
@@ -647,6 +658,7 @@ export async function buildAgent(
     }
     return bundle;
   } catch (err) {
+    registration?.release();
     // сбой после старта MCP или создания песочницы не должен оставить процессы и контейнер;
     // чужой (переиспользуемый) менеджер остаётся старому бандлу
     if (slot.manager !== undefined && slot.manager !== reused) {

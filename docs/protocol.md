@@ -239,7 +239,10 @@ carries `status`: `running`, `queued` (waits for a model slot, see
 `[model] max_concurrent`), `waiting` (an approval is pending), `done` and `error`
 (the last run finished and the result has not been seen), `idle`. `POST
 /sessions/{id}/seen` marks the result as seen: `done` / `error` become `idle`
-(`404 not_found` for an unknown id). Personal sessions may add `materials` fields.
+(`404 not_found` for an unknown id). After a server restart interrupted a turn,
+`?all=1` and `/stream` include `interrupted: true` on the resulting `idle` row
+until the next run. Clients can still warn about possibly completed writes after
+reconnecting. Personal sessions may add `materials` fields.
 
 ### `GET /stream`
 
@@ -249,7 +252,7 @@ one `data:` line with a JSON object that has an `event` field; the first is alwa
 
 | `event` | Fields | Meaning |
 |---|---|---|
-| `snapshot` | `sessions: [row]` | every visible session; row = `id`, `workdir`, `title`, `status`, `updated`, `error?`, `access` (effective level, as in `?all=1`) |
+| `snapshot` | `sessions: [row]` | every visible session; row = `id`, `workdir`, `title`, `status`, `updated`, `error?`, `interrupted?`, `access` (effective level, as in `?all=1`) |
 | `session_status` | `session: row` | one session changed status |
 | `session_removed` | `id` | the session was deleted |
 | `projects_changed` | — | `/projects` changed: re-read it |

@@ -15,7 +15,9 @@ import {
   ProjectIndex,
   RateGate,
   Session,
+  SlotGate,
   toAbsPath,
+  userConfigDir,
 } from "@luna/core";
 import { type AgentBundle, buildAgent } from "../src/agent.ts";
 import { type CliDeps, main } from "../src/cli.ts";
@@ -26,6 +28,7 @@ import {
   DistillReport,
   deliverNotices,
   EVERY,
+  localTransport,
   makeOnRecorded,
   openJournal,
   startBackground,
@@ -142,13 +145,24 @@ test("the EVERY-th run starts one background analysis on the fast role, through 
   const gate = new RateGate(null);
   const acquire = spyOn(gate, "acquire");
   const config = loadConfig({ cli: { workdir: wd }, env, cwd: wd });
-  const bundle = await buildAgent(config, { provider, env, gate });
+  const slots = new SlotGate(1);
+  const requests = spyOn(slots, "acquire");
+  const bundle = await buildAgent(config, {
+    provider,
+    env,
+    gate,
+    slots: { gate: slots, onWait: () => {} },
+  });
   bundles.push(bundle);
   await runTurn(bundle);
   // анализ идёт в фоне: дождаться его конца, не отменяя
   await until(() => backgroundCount() === 0);
   expect(provider.requests.filter(isDistill)).toHaveLength(1);
   expect(acquire.mock.calls.length).toBe(provider.requests.length); // всё — через gate процесса
+  expect(requests.mock.calls).toHaveLength(provider.requests.length);
+  // Только анализ не относится к сессии, его ожидание не меняет статус чата.
+  expect(requests.mock.calls.filter(([, onWait, scope]) => !onWait && !scope)).toHaveLength(1);
+  expect([slots.active, slots.waiting]).toEqual([0, 0]);
   expect(openJournal(env).getMeta("distill_last_ts")).not.toBeNull();
   // второй ход: снова запуск, но окно в час занято — нового запроса нет (R2)
   await runTurn(bundle);
@@ -178,6 +192,229 @@ test("the counter-triggered analysis takes the fast role from the user config on
   await until(() => backgroundCount() === 0);
   const distill = provider.requests.filter(isDistill);
   expect(distill.map((r) => r.model)).toEqual(["user-fast"]);
+});
+
+// Фоновый анализ получает журнал всех проектов, включая записи вне текущей папки.
+const marker = "other-project-marker";
+
+function offlineProfile(settings: string) {
+  const dir = userConfigDir(env);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "config.toml"), `[network]\noffline = true\n${settings}`);
+  return loadConfig({ env, cwd: dir });
+}
+
+/** Настоящие адаптеры, но вместо сети сохраняем только адреса запросов с маркером. */
+function fakeTransport() {
+  const original = globalThis.fetch;
+  const destinations: string[] = [];
+  const models: string[] = [];
+  let first = true;
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const analysis = String(init.body).includes(marker);
+    if (analysis) {
+      destinations.push(url);
+      models.push(JSON.parse(String(init.body)).model);
+    }
+    if (analysis && !url.endsWith("/chat/completions")) return new Response(null, { status: 400 });
+    const task = {
+      index: 0,
+      id: "call",
+      type: "function",
+      function: {
+        name: "task",
+        arguments: JSON.stringify({
+          subagent_type: "researcher",
+          description: "look",
+          prompt: "x",
+        }),
+      },
+    };
+    const choice =
+      first && !analysis
+        ? { delta: { tool_calls: [task] }, finish_reason: "tool_calls" }
+        : { delta: { content: '{"profiles":[]}' }, finish_reason: "stop" };
+    first = false;
+    return new Response(`data: ${JSON.stringify({ choices: [choice] })}\n\ndata: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  }) as typeof fetch;
+  return {
+    destinations,
+    models,
+    restore: () => {
+      globalThis.fetch = original;
+    },
+  };
+}
+
+test("внутренний транспорт сохраняет путь адаптера и проверяет origin", async () => {
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+    { family: 4, address: "10.1.2.3", ttl: 0 },
+  ]);
+  const transport = spyOn(globalThis, "fetch").mockResolvedValue(new Response());
+  try {
+    const origin = "https://model.corp.example:8443";
+    const send = await localTransport(`${origin}/v1`);
+    if (!send) throw new Error("expected local transport");
+    await send(`${origin}/v1/responses?stream=true`, { method: "POST" });
+    const [url, init] = transport.mock.calls[0] ?? [];
+    expect(url).toBe("https://10.1.2.3:8443/v1/responses?stream=true");
+    expect(new Headers(init?.headers).get("host")).toBe("model.corp.example:8443");
+    expect(init).toMatchObject({ proxy: false, tls: { serverName: "model.corp.example" } });
+    await expect(send("https://another.test/v1/responses", {})).rejects.toThrow();
+    expect(transport).toHaveBeenCalledTimes(1);
+  } finally {
+    transport.mockRestore();
+    dns.mockRestore();
+  }
+});
+
+for (const trigger of ["weeklyDistill", "onRecorded"] as const) {
+  test.each([
+    ["пресет по умолчанию", ""],
+    ["облачная fast", '[model]\nprovider = "ollama"\nfast = "anthropic:cloud"'],
+    ["внешний OLLAMA_HOST", '[model]\nprovider = "ollama"'],
+    [
+      "публичный IP",
+      '[model]\nprovider = "lab"\n[provider.custom.lab]\nbase_url = "https://203.0.113.9/v1"',
+    ],
+  ])(`офлайн ${trigger}: %s — журнал остаётся на месте`, async (scenario, settings) => {
+    env.ANTHROPIC_API_KEY = "fake";
+    if (scenario === "внешний OLLAMA_HOST") env.OLLAMA_HOST = "https://external.test";
+    const cfg = offlineProfile(settings);
+    const journal = openJournal(env);
+    record(journal, { task: marker });
+    const transport = fakeTransport();
+    try {
+      if (trigger === "weeklyDistill") {
+        await weeklyDistill(cfg, env, new RateGate(null));
+      } else {
+        writeFileSync(
+          join(wd, ".luna.toml"),
+          `[model]
+provider = "project"
+fast = "project-small"
+[provider.custom.project]
+base_url = "http://127.0.0.1:1234/v1"`,
+        );
+        for (let i = 1; i < EVERY - 1; i++) record(journal, { childSession: `c${i}` });
+        const bundle = await buildAgent(loadConfig({ cli: { workdir: wd }, env, cwd: wd }), {
+          env,
+        });
+        bundles.push(bundle);
+        await runTurn(bundle);
+        await until(() => backgroundCount() === 0);
+        expect(journal.countAfter(0)).toBe(EVERY);
+      }
+      expect(transport.destinations).toEqual([]);
+      expect(journal.getMeta("distill_last_ts")).toBeNull();
+      expect(journal.getMeta("distill_last_id")).toBeNull();
+    } finally {
+      transport.restore();
+    }
+  });
+}
+
+test.each([
+  ["пресет", ""],
+  ["fast", '[model]\nprovider = "ollama"\nfast = "anthropic:cloud"'],
+  [
+    "смешанный DNS .local",
+    '[model]\nprovider = "lab"\n[provider.custom.lab]\nbase_url = "https://llm.local/v1"\nenv_var = "ANTHROPIC_API_KEY"',
+  ],
+  [
+    "смешанный DNS",
+    '[model]\nprovider = "lab"\n[provider.custom.lab]\nbase_url = "https://llm.corp.example/v1"\nenv_var = "ANTHROPIC_API_KEY"',
+  ],
+])("офлайн: запрещённый адресат (%s) не читает ключ и не занимает слот", async (_, settings) => {
+  const cfg = offlineProfile(settings);
+  const journal = openJournal(env);
+  record(journal, { task: marker });
+  let reads = 0;
+  Object.defineProperty(env, "ANTHROPIC_API_KEY", {
+    get() {
+      reads++;
+      return "fake";
+    },
+  });
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+    { address: "10.1.2.3", family: 4, ttl: 0 },
+    { address: "203.0.113.2", family: 4, ttl: 0 },
+  ]);
+  const slots = new SlotGate(1);
+  const acquire = spyOn(slots, "acquire");
+  const transport = fakeTransport();
+  try {
+    await weeklyDistill(cfg, env, new RateGate(null), { slots });
+    expect(reads).toBe(0);
+    expect(acquire).not.toHaveBeenCalled();
+    expect(transport.destinations).toEqual([]);
+    expect(journal.getMeta("distill_last_ts")).toBeNull();
+  } finally {
+    transport.restore();
+    dns.mockRestore();
+  }
+});
+
+test.each([
+  ["lab:small", "https://10.1.2.3:8443/v1/chat/completions", "small"],
+  ["ollama:qwen:7b", "http://192.168.1.8:11434/team-a/v1/chat/completions", "qwen:7b"],
+])(
+  "офлайн: только выбранная внутренняя fast %s без ключей основной и других ролей",
+  async (fast, url, model) => {
+    env.OLLAMA_HOST = "http://192.168.1.8:11434/team-a/";
+    const cfg = offlineProfile(`[model]
+fast = "${fast}"
+vision = "openai:vision"
+[provider.custom.lab]
+base_url = "https://llm.corp.example:8443/v1"`);
+    record(openJournal(env), { task: marker });
+    const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+      { address: "10.1.2.3", family: 4, ttl: 0 },
+    ]);
+    const transport = fakeTransport();
+    const slots = new SlotGate(1);
+    const acquire = spyOn(slots, "acquire");
+    try {
+      await weeklyDistill(cfg, env, new RateGate(null), { slots });
+      expect(transport.destinations).toEqual([url]);
+      expect(transport.models).toEqual([model]);
+      expect(acquire).toHaveBeenCalledTimes(1);
+      expect([slots.active, slots.waiting]).toEqual([0, 0]);
+    } finally {
+      transport.restore();
+      dns.mockRestore();
+    }
+  },
+);
+
+test("офлайн onRecorded: адаптер чата не подменяет пользовательский адрес анализа", async () => {
+  const cfg = offlineProfile(`[model]
+provider = "lab"
+fast = "qwen:7b"
+[provider.custom.lab]
+base_url = "http://10.1.2.3:8000/v1"`);
+  const journal = openJournal(env);
+  for (let i = 0; i < EVERY - 1; i++) record(journal, { childSession: `c${i}`, task: marker });
+  const provider = new FakeProvider([
+    FakeProvider.call("task", { subagent_type: "researcher", description: "look", prompt: "x" }),
+    FakeProvider.text("child done"),
+    FakeProvider.text("parent done"),
+    FakeProvider.text("extra"),
+  ]);
+  const bundle = await buildAgent({ ...cfg, workdir: wd, provider: "ollama" }, { env, provider });
+  bundles.push(bundle);
+  const transport = fakeTransport();
+  try {
+    await runTurn(bundle);
+    await until(() => backgroundCount() === 0);
+    expect(provider.requests.filter(isDistill)).toHaveLength(0);
+    expect(transport.destinations).toEqual(["http://10.1.2.3:8000/v1/chat/completions"]);
+    expect(transport.models).toEqual(["qwen:7b"]);
+  } finally {
+    transport.restore();
+  }
 });
 
 test("onRecorded starts one background analysis at a time", async () => {
@@ -290,6 +527,32 @@ test("deliverNotices requeues what emit did not take", () => {
     ]);
   } finally {
     journal.close();
+  }
+});
+
+test("недельный анализ ждёт общего места и запрашивает модель один раз", async () => {
+  record(openJournal(env), { workdir: wd });
+  const slots = new SlotGate(1);
+  const release = await slots.acquire();
+  const config = { ...defaultConfig(wd), provider: "ollama", roles: { fast: "ollama:local" } };
+  const transport = spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response(
+      'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { "Content-Type": "text/event-stream" } },
+    ),
+  );
+  const pending = weeklyDistill(config, env, new RateGate(null), { slots });
+  try {
+    expect([slots.active, slots.waiting]).toEqual([1, 1]);
+    expect(transport).not.toHaveBeenCalled();
+    release();
+    await pending;
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect([slots.active, slots.waiting]).toEqual([0, 0]);
+  } finally {
+    release();
+    await pending;
+    transport.mockRestore();
   }
 });
 

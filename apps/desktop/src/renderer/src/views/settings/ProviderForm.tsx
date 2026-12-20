@@ -2,24 +2,55 @@
 // Форма провайдера модели: выбор (пресеты и свои серверы), свой сервер (название, адрес, ключ,
 // «понимает картинки»), модель, «Сохранить», «Проверить подключение». Общая для «Настройки →
 // Модель и сервер» и мастера первого запуска. Ключ после сохранения не показывается.
-import type {
-  LunaClient,
-  ProviderCheck,
-  ProviderCheckRequest,
-  ProviderEntry,
-  ProviderModelsRequest,
-  Settings,
-  SettingsPatch,
+import {
+  type LunaClient,
+  type ProviderCheck,
+  type ProviderCheckRequest,
+  type ProviderEntry,
+  type ProviderModelsRequest,
+  ServerError,
+  type Settings,
+  type SettingsPatch,
 } from "@luna/client";
+import { readable } from "@luna/react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
-import { errorText, settingsChanged } from "../../state/settings.ts";
+import { modelErrorText } from "../../lib/model-error.ts";
+import { settingsChanged } from "../../state/settings.ts";
 import { type Outcome, OutcomeLine } from "./controls.tsx";
 
 import "./provider-form.css";
 
 /** Пункт «новый свой сервер» в списке провайдеров. */
 const NEW = "\u0000new";
+const CHECK_FAILED = "Не удалось подключиться. Проверьте адрес сервера и доступ к сети.";
+const SAVE_FAILED =
+  "Не удалось подтвердить изменение настроек. Откройте настройки заново и проверьте значения.";
+const INVALID_ADDRESS = "Укажите адрес сервера, который начинается с http:// или https://.";
+const SAVE_OFFLINE_ADDRESS =
+  "В режиме «Без интернета» сначала сохраните адрес внутреннего сервера в настройках.";
+
+function saveFailure(error: unknown): string {
+  if (!(error instanceof ServerError) || error.code !== "invalid_setting") return SAVE_FAILED;
+  if (error.detail === "base_url must be an http(s) URL") return INVALID_ADDRESS;
+  if (error.detail?.includes("would use the key variable")) {
+    return "Другой сервер уже использует эту переменную ключа. Выберите другое название.";
+  }
+  return "Настройки отклонены. Проверьте название сервера, адрес и модель.";
+}
+
+function keyFailure(error: unknown): string {
+  // readable сохраняет произвольную деталь ответа, поэтому передаём только известный код.
+  if (
+    error instanceof ServerError &&
+    error.code &&
+    error.status &&
+    ["bad_key", "empty_key", "too_large", "cannot_store", "key_not_needed"].includes(error.code)
+  ) {
+    return readable(`HTTP ${error.status}: ${error.code}`);
+  }
+  return "Не удалось подтвердить сохранение ключа. Проверьте подключение.";
+}
 
 /** Имя своего сервера — как его принимает сервер Luna (`CUSTOM_NAME` в settings.ts сервера). */
 const CUSTOM_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -205,7 +236,7 @@ export function ProviderForm({
     try {
       await patch(body);
     } catch (err) {
-      setOutcome({ kind: "error", text: errorText(err) });
+      setOutcome({ kind: "error", text: saveFailure(err) });
       return;
     }
     if (isNew) setSelected(name);
@@ -214,7 +245,10 @@ export function ProviderForm({
         // без папки: ключ общий, сервер ищет провайдера в пользовательском конфиге
         await client.setKey(name, key);
       } catch (err) {
-        setOutcome({ kind: "error", text: `Настройки сохранены, а ключ — нет: ${errorText(err)}` });
+        setOutcome({
+          kind: "error",
+          text: `Настройки сохранены. ${keyFailure(err)}`,
+        });
         return;
       } finally {
         // ключ не остаётся в окне ни при удаче, ни при ошибке
@@ -263,8 +297,8 @@ export function ProviderForm({
       setCheck(result);
       const first = result.models[0];
       if (model === "" && first !== undefined) setForm((prev) => ({ ...prev, model: first }));
-    } catch (err) {
-      if (version === checkVersion.current) setCheckError(errorText(err));
+    } catch {
+      if (version === checkVersion.current) setCheckError(CHECK_FAILED);
     } finally {
       if (version === checkVersion.current) setChecking(false);
     }
@@ -279,7 +313,7 @@ export function ProviderForm({
       setSelected(null);
       setOutcome({ kind: "ok", text: `Сервер «${entry.name}» удалён` });
     } catch (err) {
-      setOutcome({ kind: "error", text: errorText(err) });
+      setOutcome({ kind: "error", text: saveFailure(err) });
     }
   };
 
@@ -489,6 +523,21 @@ export function ProviderForm({
   );
 }
 
+function checkFailure(check: ProviderCheck): string {
+  const error = check.error ?? "";
+  if (error === "invalid base_url") return INVALID_ADDRESS;
+  if (error === SAVE_OFFLINE_ADDRESS) return SAVE_OFFLINE_ADDRESS;
+  if (error.endsWith(" has no OpenAI-compatible address to check")) {
+    return "У провайдера нет совместимого с OpenAI адреса для проверки подключения.";
+  }
+  if (error.startsWith("offline mode:"))
+    return "В режиме «Без интернета» выберите внутренний сервер.";
+  return (
+    modelErrorText(error) ??
+    (check.ok ? "Список моделей получен. Не удалось проверить ответ модели." : CHECK_FAILED)
+  );
+}
+
 /** Итог «Проверить подключение»: задержка, инструменты, окно контекста. */
 function CheckResult({ check, error }: { check: ProviderCheck | null; error: string | null }) {
   if (error !== null) {
@@ -499,10 +548,10 @@ function CheckResult({ check, error }: { check: ProviderCheck | null; error: str
     );
   }
   if (check === null) return null;
-  if (!check.ok) {
+  if (!check.ok || check.error) {
     return (
       <div className="st-check-result st-check-result--bad" role="status">
-        <p>Не удалось подключиться{check.error ? `: ${check.error}` : "."}</p>
+        <p>{checkFailure(check)}</p>
       </div>
     );
   }

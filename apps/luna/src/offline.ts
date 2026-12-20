@@ -7,6 +7,8 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { LunaConfig } from "./config/config.ts";
+import { mergeProviders, PROVIDERS } from "./config/providers.ts";
+import { roleAssignments } from "./config/roles.ts";
 import { isLocalUrl } from "./config/url.ts";
 
 /** Префикс сообщений об отказе в режиме «Без интернета». */
@@ -46,10 +48,18 @@ export function mcpOfflineWarning(cmd: string): string | null {
 export function offlineWarnings(cfg: LunaConfig, mcpCommands: string[]): string[] {
   if (!cfg.offline) return [];
   const out: string[] = [];
-  const custom = cfg.customProviders[cfg.provider];
-  const local = custom ? isLocalUrl(custom.baseUrl ?? "") : cfg.provider === "ollama";
-  if (!local) {
-    out.push(`provider "${cfg.provider}" is not on the local network — it will not work offline`);
+  const registry = mergeProviders(cfg.customProviders);
+  if (!isLocalUrl(registry[cfg.provider]?.baseUrl ?? "")) {
+    out.push(
+      Object.hasOwn(PROVIDERS, cfg.provider)
+        ? `provider "${cfg.provider}" is not on the local network — it will not work offline`
+        : `Проверьте, что сервер «${cfg.provider}» доступен внутри вашей сети.`,
+    );
+  }
+  for (const { role, provider } of roleAssignments(cfg, registry)) {
+    if (provider !== null && provider !== cfg.provider) {
+      out.push(`Роль «${role}» может передать данные отдельному провайдеру «${provider}».`);
+    }
   }
   for (const cmd of mcpCommands) {
     const warning = mcpOfflineWarning(cmd);

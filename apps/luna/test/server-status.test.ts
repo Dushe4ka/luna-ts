@@ -204,6 +204,12 @@ test("падение посреди хода: после перезапуска 
   const row = (await listAll()).find((r) => r.id === id);
   expect(row?.status).toBe("error");
   expect(row?.error).toBe("interrupted by a restart");
+  // После /seen восстановление клиента должно отличать прерывание от пустого чата.
+  await seen(id);
+  const [snapshot] = await readStream(s, 1);
+  for (const rows of [snapshot?.sessions, await listAll()]) {
+    expect(rows?.find((r) => r.id === id)).toMatchObject({ status: "idle", interrupted: true });
+  }
   // разбор однократный: строка больше не «идёт»
   const db = new Database(dbPath(env));
   try {
@@ -216,6 +222,10 @@ test("падение посреди хода: после перезапуска 
   } finally {
     db.close();
   }
+  await send(s, id, wd, "новый ход");
+  await until(() => app.state.finishing.size === 0);
+  await seen(id);
+  expect((await listAll()).find((r) => r.id === id)?.interrupted).toBeUndefined();
 });
 
 test("пока открыт /stream, ждущее подтверждение без клиента хода не отменяется", async () => {

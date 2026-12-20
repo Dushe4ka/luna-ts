@@ -7,7 +7,13 @@
 import type { RetryPolicy } from "./retry.ts";
 import type { ModelEvent, ModelRequest, Provider } from "./types.ts";
 
+export interface SlotScope {
+  readonly project: string;
+  readonly limit: number;
+}
+
 interface Waiter {
+  scope: SlotScope | undefined;
   grant: () => void;
 }
 
@@ -15,6 +21,12 @@ export class SlotGate {
   private limit: number;
   private used = 0;
   private readonly queue: Waiter[] = [];
+  private readonly counts = new Map<string, number>();
+  private readonly projects = new Map<
+    string,
+    { users: number; applied: number; limit: number | null }
+  >();
+  private generation = 0;
 
   constructor(size: number) {
     this.limit = Math.max(1, Math.floor(size));
@@ -38,43 +50,92 @@ export class SlotGate {
     this.pump();
   }
 
+  /** Порядок задаёт начало сборки. Предел меняет только успешно собранный агент. */
+  trackProject({ project, limit }: SlotScope) {
+    const generation = ++this.generation;
+    let state = this.projects.get(project);
+    if (!state) {
+      state = { users: 0, applied: 0, limit: null };
+      this.projects.set(project, state);
+    }
+    state.users++;
+    let released = false;
+    return {
+      commit: () => {
+        if (released || generation <= state.applied) return;
+        state.applied = generation;
+        const previous = state.limit;
+        state.limit = limit;
+        if (previous === null || limit > previous) this.pump();
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        if (--state.users === 0) this.projects.delete(project);
+      },
+    };
+  }
+
   /** Занимает слот; вернувшаяся функция его отпускает (повторный вызов безопасен). */
-  acquire(signal?: AbortSignal, onWait?: () => void): Promise<() => void> {
+  acquire(signal?: AbortSignal, onWait?: () => void, scope?: SlotScope): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
       const grant = () => {
         signal?.removeEventListener("abort", onAbort);
         this.used += 1;
+        if (scope) this.counts.set(scope.project, (this.counts.get(scope.project) ?? 0) + 1);
         let released = false;
         resolve(() => {
           if (released) return;
           released = true;
           this.used -= 1;
+          if (scope) {
+            const left = (this.counts.get(scope.project) ?? 0) - 1;
+            if (left > 0) this.counts.set(scope.project, left);
+            else this.counts.delete(scope.project);
+          }
           this.pump();
         });
       };
-      const waiter: Waiter = { grant };
-      const onAbort = () => {
+      const waiter: Waiter = { grant, scope };
+      const cancel = (reason: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
         const i = this.queue.indexOf(waiter);
         if (i >= 0) this.queue.splice(i, 1);
-        reject(signal?.reason ?? new Error("aborted"));
+        reject(reason);
       };
-      if (this.used < this.limit && this.queue.length === 0) {
+      const onAbort = () => cancel(signal?.reason ?? new Error("aborted"));
+      if (this.used < this.limit && this.available(scope)) {
         grant();
         return;
       }
       signal?.addEventListener("abort", onAbort, { once: true });
       this.queue.push(waiter);
-      onWait?.();
+      try {
+        onWait?.();
+      } catch (err) {
+        cancel(err);
+      }
     });
   }
 
+  private available(scope: SlotScope | undefined): boolean {
+    if (!scope) return true;
+    const limit = this.projects.get(scope.project)?.limit ?? scope.limit;
+    return (this.counts.get(scope.project) ?? 0) < limit;
+  }
+
   private pump(): void {
-    while (this.used < this.limit && this.queue.length > 0) this.queue.shift()?.grant();
+    while (this.used < this.limit && this.queue.length > 0) {
+      const i = this.queue.findIndex(({ scope }) => this.available(scope));
+      if (i < 0) return;
+      this.queue.splice(i, 1)[0]?.grant();
+    }
   }
 }
 
 export interface LimitedHooks {
+  scope?: SlotScope;
   /** `true` — запрос встал в очередь за слотом; `false` — слот получен. */
   onWait?: (waiting: boolean) => void;
 }
@@ -104,20 +165,27 @@ class LimitedProvider implements Provider {
 
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
     let waited = false;
-    let release: () => void;
+    let release: (() => void) | undefined;
+    const { onWait, scope } = this.hooks;
     try {
-      release = await this.gate.acquire(request.signal, () => {
-        waited = true;
-        this.hooks.onWait?.(true);
-      });
-    } finally {
-      // onWait(false) парой к onWait(true): и при получении слота, и при отмене в очереди
-      if (waited) this.hooks.onWait?.(false);
-    }
-    try {
+      try {
+        release = await this.gate.acquire(
+          request.signal,
+          onWait &&
+            (() => {
+              waited = true;
+              onWait(true);
+            }),
+          scope,
+        );
+      } finally {
+        // Парой к onWait(true) и при получении места, и при отмене в очереди.
+        if (waited) onWait?.(false);
+      }
+      request.signal.throwIfAborted();
       yield* this.inner.stream(request);
     } finally {
-      release();
+      release?.();
     }
   }
 }

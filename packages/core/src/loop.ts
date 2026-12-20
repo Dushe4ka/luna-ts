@@ -82,6 +82,8 @@ export interface AgentOptions {
    */
   system: string | ((session: Session) => string);
   tools: Tool[];
+  /** Несовместимые с окружением инструменты. Даже вызов из старой истории останавливает ход. */
+  blockedTools?: ReadonlyMap<string, string>;
   workspace: Workspace;
   policy: Policy;
   /**
@@ -179,6 +181,7 @@ interface TurnState {
 type Outcome =
   | { kind: "run"; args: Record<string, unknown> }
   | { kind: "refuse"; text: string }
+  | { kind: "fatal"; text: string }
   | { kind: "stop" };
 
 /** Ответ на запрос подтверждения; `null` — ход отменён во время ожидания. */
@@ -721,12 +724,18 @@ export class Agent implements CompactionHost {
         break;
       }
       const pending = st.pending as Pending;
-      yield* this.runTools(session, turnId, pending, signal);
+      const blocked = yield* this.runTools(session, turnId, pending, signal);
       const results = collect(pending);
       session.append("tool_results", { message: toolResultsMessage(results) });
       st.pending = null;
       if (signal.aborted) {
         yield this.cancelled(session, turnId, st);
+        return;
+      }
+      if (blocked) {
+        session.append("turn_error", { turn_id: turnId, message: blocked, kind: "isolation" });
+        st.terminated = true;
+        yield { event: "error", message: blocked, kind: "isolation" };
         return;
       }
       // Считаем неудачные шаги, а не число вызовов в параллельной пачке.
@@ -800,7 +809,7 @@ export class Agent implements CompactionHost {
     turnId: string,
     pending: Pending,
     signal: AbortSignal,
-  ): AsyncGenerator<TurnEvent> {
+  ): AsyncGenerator<TurnEvent, string | null> {
     const { calls, results } = pending;
     const refuse = (call: ToolCallBlock, text: string): TurnEvent => {
       results.set(call.id, {
@@ -820,6 +829,15 @@ export class Agent implements CompactionHost {
       };
     };
 
+    // До любых подтверждений и хуков: не выполнять часть несовместимой пачки.
+    if (this.opts.blockedTools?.size && !signal.aborted) {
+      for (const call of calls) {
+        const reason = this.opts.blockedTools.get(call.name);
+        if (!reason) continue;
+        for (const item of calls) yield refuse(item, reason);
+        return reason;
+      }
+    }
     // решения по всей пачке собираются до запуска любого вызова
     const approved: Array<{ call: ToolCallBlock; tool: Tool; args: Record<string, unknown> }> = [];
     for (const call of calls) {
@@ -844,6 +862,12 @@ export class Agent implements CompactionHost {
         outcome = { kind: "refuse", text: `${call.name} failed: ${kind}: ${errorText(err)}` };
       }
       if (outcome.kind === "stop") break;
+      if (outcome.kind === "fatal") {
+        for (const item of calls) {
+          if (!results.has(item.id)) yield refuse(item, outcome.text);
+        }
+        return outcome.text;
+      }
       if (outcome.kind === "refuse") {
         yield refuse(call, outcome.text);
         continue;
@@ -918,6 +942,7 @@ export class Agent implements CompactionHost {
     );
     pending.done = Promise.allSettled(tasks).then(() => channel.close());
     yield* channel;
+    return null;
   }
 
   /**
@@ -946,6 +971,7 @@ export class Agent implements CompactionHost {
       { tool: call.name, signal },
     );
     for (const note of pre.notices) yield info(note);
+    if (pre.fatal) return { kind: "fatal", text: pre.message };
     if (pre.block)
       return { kind: "refuse", text: pre.message || `blocked by a hook (${call.name})` };
     // Метаданные не заменяют одобренный вызов. В частности, read нельзя превратить в create.

@@ -1,6 +1,7 @@
 import { type FetchLike, PRESETS, type Preset, type Provider, resolveProvider } from "@luna/core";
+import { userOffline } from "./config.ts";
 import { apiKeyOf, LunaConfigError, loadCredentials } from "./credentials.ts";
-import { normalizeBaseUrl } from "./url.ts";
+import { isLocalUrl, normalizeBaseUrl } from "./url.ts";
 
 export { normalizeBaseUrl };
 
@@ -25,6 +26,27 @@ export const PROVIDERS: Readonly<Record<string, ProviderSpec>> = Object.freeze(
   ),
 );
 export const DEFAULT_PROVIDER = "anthropic";
+
+/** Один адрес Ollama для нативного списка и OpenAI-совместимого API, включая путь прокси. */
+export function ollamaEndpoint(env: Env): { baseUrl: string; tags: string } | null {
+  const host = env.OLLAMA_HOST ?? PRESETS.ollama?.baseUrl?.replace(/\/v1$/, "");
+  if (!host) return null;
+  try {
+    const url = new URL(host);
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      return null;
+    const root = url.origin + url.pathname.replace(/\/+$/, "");
+    return { baseUrl: `${root}/v1`, tags: `${root}/api/tags` };
+  } catch {
+    return null;
+  }
+}
 
 export const KEY_URLS: Readonly<Record<string, string>> = {
   anthropic: "https://console.anthropic.com/settings/keys",
@@ -90,6 +112,16 @@ export function buildProvider(
       `Unknown provider '${provider}'. Choose one of: ${Object.keys(registry).sort().join(", ")}.`,
     );
   }
+  // Без своего адреса адаптер по умолчанию отправил бы запрос в публичный API.
+  if (!Object.hasOwn(PRESETS, provider) && !spec.baseUrl?.trim()) {
+    throw new LunaConfigError(`Custom provider '${provider}' needs base_url.`);
+  }
+  const ollama = provider === "ollama" ? ollamaEndpoint(opts.env) : undefined;
+  if (ollama === null || (ollama && !isLocalUrl(ollama.baseUrl) && userOffline(opts.env))) {
+    throw new LunaConfigError(
+      "Проверьте OLLAMA_HOST. Для внутреннего DNS в офлайне настройте «Свой сервер».",
+    );
+  }
   const apiKey = resolveApiKey(provider, spec, opts.env);
   if (spec.envVar && !apiKey) {
     throw new LunaConfigError(
@@ -101,6 +133,7 @@ export function buildProvider(
     return resolveProvider(provider, {
       apiKey,
       env: opts.env,
+      ...(ollama ? { baseUrl: ollama.baseUrl } : {}),
       ...(model ? { model } : {}),
       ...(custom ? { custom } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

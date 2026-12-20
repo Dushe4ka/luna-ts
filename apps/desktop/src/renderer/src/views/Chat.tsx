@@ -2,6 +2,11 @@
 // Открытая задача: лента и место под поле ввода (поле — отдельная задача).
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import {
+  describeTaskError,
+  restartText,
+  SERVER_INTERRUPTED,
+} from "../../../shared/server-errors.ts";
 import { useCanvas } from "../canvas/context.ts";
 import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
@@ -9,7 +14,7 @@ import { isCustomServerDown } from "../lib/model-error.ts";
 import { format as previewFormat } from "../preview/sources.ts";
 import { WORKING_STATUSES } from "../state/projects.ts";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
-import type { SessionCache } from "../state/session-cache.ts";
+import { type SessionCache, sessionKey } from "../state/session-cache.ts";
 import type { TaskSlot } from "./Workshop.tsx";
 
 /** Сколько висит строка «ссылка скопирована», мс. */
@@ -75,6 +80,8 @@ export function Chat({
   workdir,
   readOnly,
   status,
+  interrupted = false,
+  hasChangesTab = false,
   openExternal,
   documents,
   cache,
@@ -163,11 +170,26 @@ export function Chat({
     (last?.kind === "assistant" && !last.done && last.text.trim() !== "") ||
     (last?.kind === "tool" && last.status === "running");
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
-  const thinking = working && !writing && view.approvals.length === 0;
+  const queued = status === "queued";
+  const thinking = working && !queued && !writing && view.approvals.length === 0;
 
-  // «Повторить» под последней ошибкой: отправить последнюю реплику пользователя ещё раз
-  const lastUser = view.items.findLast((item) => item.kind === "user");
-  const lastAsk = lastUser?.materials?.length ? null : (lastUser?.text ?? null);
+  // markSeen сразу переводит error в idle. Сохраняем предупреждение до нового хода.
+  const key = sessionKey(sessionId, workdir);
+  const restart =
+    interrupted || ((status === "idle" || status === null) && cache?.interrupted.has(key));
+  useEffect(() => {
+    if (interrupted) cache?.interrupted.add(key);
+    else if (working || status === "done" || status === "error") cache?.interrupted.delete(key);
+  }, [cache, key, working, status, interrupted]);
+  const showRestart =
+    restart && !working && !(last?.kind === "notice" && last.text === SERVER_INTERRUPTED);
+  const progress = queued
+    ? "В очереди к модели"
+    : showRestart
+      ? restartText(hasChangesTab && !readOnly && client !== null)
+      : null;
+
+  const lastAsk = session.retryText ?? null;
   const canRetry = lastAsk !== null && !working && !readOnly && client !== null && session.live;
   const { send } = session;
   const retry = useCallback(() => {
@@ -177,7 +199,7 @@ export function Chat({
   const errorHint = useCallback(
     (text: string, isLast: boolean): ReactNode => {
       const serverDown = customProviders !== undefined && isCustomServerDown(text, customProviders);
-      const offerRetry = isLast && canRetry;
+      const offerRetry = isLast && canRetry && !restart && describeTaskError(text).retry;
       if (!serverDown && !offerRetry) return null;
       return (
         <div className="msg__hint">
@@ -202,7 +224,7 @@ export function Chat({
         </div>
       );
     },
-    [customProviders, onCheckConnection, canRetry, retry],
+    [customProviders, onCheckConnection, canRetry, retry, restart],
   );
 
   const checkFile = useCallback(
@@ -225,7 +247,7 @@ export function Chat({
         pending={pending}
         onDecide={onDecide}
         onLink={onLink}
-        status={note}
+        status={note ?? progress}
         errorHint={errorHint}
         fileExists={checkFile}
       />

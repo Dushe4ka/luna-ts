@@ -4,6 +4,14 @@ import { errorFromResponse } from "./retry.ts";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
+/** Не раскрываем Location и тело 3xx, не повторяем запрос с документом или ключом. */
+export async function rejectRedirect(response: Response): Promise<void> {
+  const { status } = response;
+  if (status < 300 || status >= 400) return;
+  await response.body?.cancel().catch(() => {});
+  throw new ProviderError(`HTTP ${status}: redirect blocked`, "bad_request", status);
+}
+
 export async function* postSse(
   fetchFn: FetchLike,
   url: string,
@@ -13,6 +21,7 @@ export async function* postSse(
   try {
     response = await fetchFn(url, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...init.headers },
       body: JSON.stringify(init.body),
       signal: init.signal,
@@ -21,6 +30,7 @@ export async function* postSse(
     if (init.signal.aborted) throw err;
     throw new ProviderError(`network error: ${(err as Error).message}`, "network");
   }
+  await rejectRedirect(response);
   if (response.status >= 400) {
     throw errorFromResponse(response.status, await response.text(), response.headers);
   }

@@ -2,6 +2,7 @@
  * Точки хуков вокруг цикла: функции и пользовательские командные хуки из конфига.
  * Перенос `PY/packages/luna-core/src/luna_core/hooks.py`.
  */
+import { statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { LunaError } from "./errors.ts";
 import { scrubEnv } from "./platform/env.ts";
@@ -9,6 +10,9 @@ import type { AbsPath } from "./platform/paths.ts";
 import { type RunResult, runCommand, ShellNotFound } from "./platform/process.ts";
 import { fnmatch } from "./policy/fnmatch.ts";
 import { pyFormatG, pyJsonDumps, pyRepr, pyStr, splitWords, strip } from "./policy/pystr.ts";
+import { shlexSplit } from "./policy/shlex.ts";
+import { readTextBounded } from "./util/fsx.ts";
+import type { Workspace } from "./workspace.ts";
 
 export const HOOK_POINTS = [
   "session_start",
@@ -42,6 +46,8 @@ export interface HookResult {
 /** Сводный результат всех хуков точки. */
 export interface MergedHookResult {
   block: boolean;
+  /** Обязательная проверка не состоялась, продолжать ход нельзя. */
+  fatal?: boolean;
   message: string;
   context: string;
   args?: Record<string, unknown>;
@@ -58,6 +64,8 @@ interface Entry {
   fn: HookFn;
   match: string;
   timeoutMs: number;
+  required?: boolean;
+  verifyScript?: () => boolean;
 }
 
 const TIMED_OUT: unique symbol = Symbol("timed out");
@@ -108,6 +116,46 @@ export class Hooks {
     for (const point of HOOK_POINTS) this.#entries(point).push(...other.#entries(point));
   }
 
+  /** Проверить команды до запуска ребёнка. Функции хоста и порядок проверок сохраняются. */
+  forWorktree(
+    project: Workspace,
+    copy: Workspace,
+    tools: readonly string[],
+    resumed: boolean,
+  ): Hooks | string {
+    const hooks = new Hooks();
+    for (const point of HOOK_POINTS) {
+      for (const entry of this.#entries(point)) {
+        const { fn } = entry;
+        if (fn instanceof CommandHook) {
+          if (point === "pre_compact" || (resumed && point === "session_start")) continue;
+          if (
+            (point === "pre_tool" || point === "post_tool") &&
+            !tools.some((name) => fnmatch(name, entry.match))
+          )
+            continue;
+          const verifyScript = checkWorktreeCommand(point, fn.command, project, copy, resumed);
+          if (typeof verifyScript === "string") return verifyScript;
+          hooks.#entries(point).push({
+            ...entry,
+            ...(verifyScript ? { verifyScript } : {}),
+            fn: new CommandHook(fn.command, {
+              cwd: copy.root,
+              timeoutMs: fn.timeoutMs,
+              envPassthrough: fn.envPassthrough,
+              ...(fn.shell ? { shell: fn.shell } : {}),
+            }),
+            // Например, скрипт проверки мог не попасть в снимок из-за .gitignore.
+            required: point === "pre_tool",
+          });
+        } else {
+          hooks.#entries(point).push(entry);
+        }
+      }
+    }
+    return hooks;
+  }
+
   /** Число хуков во всех точках. */
   get size(): number {
     let n = 0;
@@ -118,8 +166,8 @@ export class Hooks {
   /**
    * Запустить хуки `point` по порядку и слить их результаты. Хуки видят `payload.args`,
    * изменённые предыдущими; первый блокирующий хук останавливает цепочку. Исключение или
-   * таймаут хука становится уведомлением и цепочку не блокирует. Отмена `signal` (ход
-   * отменён) обрывает цепочку сразу: хуки, которые ещё не ответили, не ждутся.
+   * таймаут хука становится уведомлением. В рабочей копии сбой команды pre_tool
+   * блокирует действие. Отмена `signal` обрывает цепочку сразу.
    */
   async run(
     point: HookPoint,
@@ -140,22 +188,36 @@ export class Hooks {
       const name = entry.fn.hookName || entry.fn.name || "<hook>";
       let result: HookResult | null | undefined;
       try {
-        const work = Promise.resolve().then(() => entry.fn(current, signal));
+        const work = Promise.resolve().then(() => {
+          // Предыдущий вызов инструмента мог изменить скрипт уже после создания копии.
+          if (entry.verifyScript && !entry.verifyScript()) {
+            throw new LunaError(`Скрипт хука ${point} изменился в рабочей копии.`);
+          }
+          return entry.fn(current, signal);
+        });
         work.catch(() => {}); // ответ после отмены никому не нужен
         const outcome = await withTimeout(work, entry.timeoutMs, signal);
         if (outcome === ABORTED) break;
         if (outcome === TIMED_OUT) {
-          notices.push(`hook ${name} timed out after ${pyFormatG(entry.timeoutMs / 1000)}s`);
-          continue;
-        }
-        result = outcome;
+          result = {
+            notices: [`hook ${name} timed out after ${pyFormatG(entry.timeoutMs / 1000)}s`],
+          };
+        } else result = outcome;
       } catch (err) {
-        // хук никогда не ломает ход
         const what = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-        notices.push(`hook ${name} failed: ${what}`);
-        continue;
+        result = { notices: [`hook ${name} failed: ${what}`] };
       }
       if (result == null) continue;
+      if (entry.required && result.notices?.length) {
+        return {
+          block: true,
+          fatal: true,
+          message:
+            "Не удалось выполнить проверку pre_tool в рабочей копии. Действие заблокировано.",
+          context: "",
+          notices,
+        };
+      }
       notices.push(...(result.notices ?? []));
       if (result.context) contexts.push(result.context);
       if (result.args !== undefined) {
@@ -175,6 +237,44 @@ export class Hooks {
 
   #entries(point: HookPoint): Entry[] {
     return this.#hooks.get(point) as Entry[];
+  }
+}
+
+/** Проверка явных путей. На старой ветке доверяем только совпадающему прямому скрипту. */
+function checkWorktreeCommand(
+  point: HookPoint,
+  command: string,
+  project: Workspace,
+  copy: Workspace,
+  resumed: boolean,
+): string | (() => boolean) | null {
+  const refusal = `Не удалось проверить хук ${point} в рабочей копии. Проверьте скрипт и начните новую задачу.`;
+  try {
+    const words = shlexSplit(command);
+    // Исходная строка и слова после снятия кавычек и экранирования пробелов.
+    const normalize = (s: string) => s.replaceAll("\\", "/").normalize().toLowerCase();
+    const root = normalize(project.root);
+    if ([command, ...words].some((word) => normalize(word).includes(root))) {
+      return `Хук ${point} ссылается на абсолютный путь исходного проекта. Используйте относительный путь.`;
+    }
+    if (!resumed && point !== "pre_tool") return null;
+    const [program, arg] = words;
+    let script: string | undefined;
+    if (words.length === 1 && program?.startsWith("./")) script = program;
+    if (words.length === 2 && ["sh", "bash", ".", "source"].includes(program ?? "")) script = arg;
+    if (!script || /^[-/~]|[$`;&|<>*?]/.test(script)) return resumed ? refusal : null;
+    // Некоторые оболочки возвращают 2 и при отсутствии скрипта, и при явном запрете.
+    const verify = () => {
+      const path = copy.resolve(script);
+      const original = project.resolve(script);
+      if (!project.contains(original)) return false;
+      const size = statSync(original).size;
+      if (size > 1024 * 1024 || statSync(path).size !== size) return false;
+      return readTextBounded(original, size) === readTextBounded(path, size);
+    };
+    return verify() ? verify : refusal;
+  } catch {
+    return refusal;
   }
 }
 

@@ -152,6 +152,43 @@ describe("guardStream", () => {
 });
 
 describe("postSse", () => {
+  test.each([307, 308])("HTTP %i не пересылает документ другому серверу", async (status) => {
+    let firstServerCalls = 0;
+    let secondServerCalls = 0;
+    const second = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        secondServerCalls++;
+        return new Response(null, { status: 400 });
+      },
+    });
+    const first = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        firstServerCalls++;
+        return new Response("private-marker", {
+          status,
+          headers: { Location: `${second.url}other?secret=private-marker` },
+        });
+      },
+    });
+    try {
+      const provider = new OpenAIChat({ apiKey: "fake", baseUrl: first.url.href });
+      const error = await collect(provider.stream(req({ system: "синтетический документ" }))).catch(
+        (err: unknown) => err,
+      );
+      expect(secondServerCalls).toBe(0);
+      expect(firstServerCalls).toBe(1);
+      expect(error).toMatchObject({ status, retryable: false });
+      expect(String(error)).not.toContain("private-marker");
+    } finally {
+      first.stop(true);
+      second.stop(true);
+    }
+  });
+
   test("a read error mid-stream is a network ProviderError", async () => {
     const enc = new TextEncoder();
     let sent = false;

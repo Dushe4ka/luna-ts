@@ -139,6 +139,18 @@ describe("isLocalUrl", () => {
 });
 
 describe("max_concurrent в проекте", () => {
+  test("общий предел не закрепляется за проектом при смене настроек", () => {
+    user("[model]\nmax_concurrent = 2\n");
+    expect(load().projectMaxConcurrent).toBeNull();
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 2\n");
+    expect(load().projectMaxConcurrent).toBe(2);
+    user("[model]\nmax_concurrent = 1\n");
+    expect(load().maxConcurrent).toBe(1);
+    expect(load().projectMaxConcurrent).toBe(2);
+    writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 0\n");
+    expect(load().projectMaxConcurrent).toBeNull();
+  });
+
   test("проект может понизить предел", () => {
     user('[model]\nprovider = "anthropic"\nmax_concurrent = 3\n');
     writeFileSync(join(wd, ".luna.toml"), "[model]\nmax_concurrent = 1\n");

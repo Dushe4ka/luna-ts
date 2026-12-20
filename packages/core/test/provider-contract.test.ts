@@ -190,8 +190,32 @@ const CASES: Case[] = [
   },
 ];
 
+test("OAuth GigaChat не принимает токен из ответа 307", async () => {
+  let calls = 0;
+  const provider = new GigaChat({
+    credentials: "fake",
+    fetch: async () => {
+      calls++;
+      return Response.json({ access_token: "private-marker" }, { status: 307 });
+    },
+  });
+  await expect(provider.auth.token()).rejects.toMatchObject({ status: 307, retryable: false });
+  expect(calls).toBe(1);
+});
+
 for (const c of CASES) {
   describe(`contract: ${c.name}`, () => {
+    test("запросы модели и авторизации не следуют перенаправлениям", async () => {
+      const redirects: Array<RequestInit["redirect"]> = [];
+      const { fetch } = scriptedFetch([...c.preamble, c.textScript("ok")]);
+      const provider = c.make(async (url, init) => {
+        redirects.push(init.redirect);
+        return fetch(url, init);
+      }, ONE_TRY);
+      await collect(provider.stream(req()));
+      expect(redirects).toEqual(Array(c.preamble.length + 1).fill("manual"));
+    });
+
     test("a tool call normalises identically and its history converts back", async () => {
       const { fetch } = scriptedFetch([...c.preamble, c.toolScript()]);
       const p = c.make(fetch, ONE_TRY);

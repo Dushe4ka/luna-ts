@@ -7,16 +7,21 @@ import {
   FakeProvider,
   LocalSandbox,
   newToolState,
+  type Provider,
+  type Role,
   runArgv,
   type Tool,
   type ToolContext,
   toAbsPath,
   Workspace,
 } from "@luna/core";
+import { userMessage } from "@luna/protocol";
 import { type AgentBundle, buildAgent, type LiveExtensions } from "../src/agent.ts";
 import { main } from "../src/cli.ts";
 import { discovery, modelGroups } from "../src/commands/model.ts";
 import { defaultConfig, type LunaConfig, loadConfig } from "../src/config/config.ts";
+import { buildProvider, mergeProviders } from "../src/config/providers.ts";
+import { rolesFromConfig } from "../src/config/roles.ts";
 import { collect } from "../src/doctor.ts";
 import { makeExtensionTools } from "../src/extensions/tools.ts";
 import {
@@ -223,7 +228,107 @@ describe("offline: CLI", () => {
   });
 });
 
+test("офлайн: фактические адреса основной модели, ролей и запроса при сбое", async () => {
+  const main = "https://llm.research.example.org/v1";
+  const other = "https://vision.research.example.org/v1";
+  writeFileSync(
+    join(tmp, ".config", "luna", "config.toml"),
+    `[network]
+offline = true
+[model]
+provider = "lab"
+name = "main"
+fast = "qwen:7b"
+plan = "lab:planner"
+vision = "images:viewer"
+summarize = "summary"
+[provider.custom.lab]
+base_url = "${main}"
+[provider.custom.images]
+base_url = "${other}"`,
+  );
+  const cfg = config();
+  expect(offlineWarnings(cfg, []).join(" ")).not.toContain("will not work offline");
+  const registry = mergeProviders(cfg.customProviders);
+  const base = buildProvider(cfg.provider, cfg.model, { env, registry });
+  const roles = rolesFromConfig(cfg, registry, env);
+  const urls: string[] = [];
+  const original = globalThis.fetch;
+  let unavailable = false;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    urls.push(input instanceof Request ? input.url : String(input));
+    if (unavailable) throw new Error("unavailable");
+    return new Response("data: [DONE]\n\n");
+  }) as typeof fetch;
+  const send = async ({ provider, model }: { provider: Provider; model: string }) => {
+    const events = [];
+    for await (const event of provider.stream({
+      model,
+      messages: [userMessage("синтетический документ")],
+      system: "",
+      tools: [],
+      signal: new AbortController().signal,
+      cache: false,
+    }))
+      events.push(event.type);
+    expect(events).toContain("stop");
+  };
+  try {
+    await send(base);
+    expect(urls.splice(0)).toEqual([`${main}/chat/completions`]);
+    const cases: [Role, string, string][] = [
+      ["fast", "qwen:7b", main],
+      ["plan", "planner", main],
+      ["vision", "viewer", other],
+      ["summarize", "summary", main],
+      ["strong", "planner", main],
+    ];
+    for (const [role, model, url] of cases) {
+      const target = roles.get(role, base.provider, base.model);
+      expect(target.model).toBe(model);
+      await send(target);
+      expect(urls.splice(0)).toEqual([`${url}/chat/completions`]);
+    }
+    const empty = rolesFromConfig({ roles: {}, fastModel: null }, registry, env);
+    await send(empty.get("fast", base.provider, base.model));
+    expect(urls.splice(0)).toEqual([`${main}/chat/completions`]);
+    unavailable = true;
+    if (!base.provider.withRetry) throw new Error("expected an HTTP provider");
+    const provider = base.provider.withRetry({
+      attempts: 2,
+      baseDelayMs: 0,
+      maxDelayMs: 0,
+      rateLimit: true,
+    });
+    await expect(send({ provider, model: base.model })).rejects.toThrow("unavailable");
+    expect(urls).toEqual([`${main}/chat/completions`, `${main}/chat/completions`]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 describe("offlineWarnings", () => {
+  test("предупреждения совпадают с явными провайдерами ролей без ключей и id моделей", () => {
+    const cfg = config({
+      offline: true,
+      provider: "ollama",
+      fastModel: "deepseek:private-marker",
+      roles: {
+        fast: "google:old",
+        plan: "ollama:m",
+        vision: "qwen:7b",
+        summarize: "org:model",
+        strong: "openai:gpt",
+      },
+    });
+    const warnings = offlineWarnings(cfg, []);
+    expect(warnings).toHaveLength(2);
+    expect(warnings.join(" ")).toMatch(/fast.*deepseek/);
+    expect(warnings.join(" ")).toMatch(/strong.*openai/);
+    expect(warnings.join(" ")).not.toContain("private-marker");
+    expect(offlineWarnings({ ...cfg, offline: false }, [])).toEqual([]);
+  });
+
   test("облачный провайдер и npx", () => {
     const cfg = { offline: true, provider: "anthropic", customProviders: {} } as never;
     expect(offlineWarnings(cfg, ["npx -y @modelcontextprotocol/server-github"])).toEqual([
@@ -263,6 +368,25 @@ describe("offline: /model", () => {
     expect(groups.openai).toEqual(["openai-known"]);
   });
 
+  test("офлайн: /model не опрашивает внешний OLLAMA_HOST", async () => {
+    setOffline();
+    const urls: string[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (url: string) => {
+      urls.push(url);
+      return Response.json({ models: [] });
+    }) as typeof fetch;
+    try {
+      await modelGroups(config({ provider: "ollama" }), {
+        ...env,
+        OLLAMA_HOST: "https://external.test",
+      });
+      expect(urls).toEqual([]);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   test("локальный свой провайдер опрашивается", async () => {
     const asked: string[] = [];
     discovery.listModels = async (key) => {
@@ -291,7 +415,8 @@ describe("offline: /state", () => {
     mkdirSync(join(e.XDG_CONFIG_HOME as string, "luna"), { recursive: true });
     writeFileSync(
       join(e.XDG_CONFIG_HOME as string, "luna", "config.toml"),
-      '[network]\noffline = true\n\n[model]\nprovider = "anthropic"\n',
+      '[network]\noffline = true\n\n[model]\nprovider = "anthropic"\nvision = "images:private-id"\n' +
+        '[provider.custom.images]\nbase_url = "https://user:secret@images.company.org/v1?key=hidden"\n',
     );
     writeFileSync(
       join(e.XDG_CONFIG_HOME as string, "luna", "mcp.json"),
@@ -309,6 +434,8 @@ describe("offline: /state", () => {
       const resp = await s.fetch(`/sessions/${id}/state?workdir=${encodeURIComponent(wd)}`);
       const body = (await resp.json()) as { offline: boolean; warnings: string[] };
       expect(body.warnings.join(" ")).toContain("npx");
+      expect(body.warnings.join(" ")).toMatch(/vision.*images/);
+      expect(body.warnings.join(" ")).not.toMatch(/private-id|secret|hidden/);
       expect(JSON.stringify(body)).not.toContain("private-demo-value");
       expect(body.offline).toBe(true);
       expect(body.warnings).toContain(

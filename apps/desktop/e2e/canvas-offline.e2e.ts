@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type ElectronApplication, expect, test } from "@playwright/test";
 import { cleanup, launchApp, makeEnv, stubFolderDialog } from "./fixtures.ts";
@@ -202,6 +202,84 @@ test("D6.6 · локальные PDF и восстановление интер�
     expect(env.fake.maxInFlight()).toBe(0);
     await checkNetwork(log, port);
   } finally {
+    await electron?.close().catch(() => {});
+    await env.fake.close();
+    cleanup(env);
+  }
+});
+
+test("D6.1 · без интернета отмена второго чата не прерывает первый и не отправляет запрос", async () => {
+  const env = await makeEnv();
+  const gate = env.fake.hold("Первый отчёт");
+  let electron: ElectronApplication | undefined;
+  try {
+    await appendFile(join(env.config, "luna", "config.toml"), "\n[network]\noffline = true\n");
+    await writeFile(join(env.site, ".luna.toml"), "[model]\nmax_concurrent = 1\n");
+    const { app, page } = await launchApp(env, [
+      "--disable-background-networking",
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+      "--proxy-server=socks5://127.0.0.1:0",
+    ]);
+    electron = app;
+    await stubFolderDialog(app, env.site);
+    await page
+      .getByRole("navigation", { name: "Проекты" })
+      .getByRole("button", { name: "Открыть папку" })
+      .click();
+    const create = page.getByRole("button", { name: "Новая задача", exact: true });
+    const box = page.getByRole("combobox", { name: "Сообщение для Luna" });
+    const send = async (text: string) => {
+      // Черновик доступен уже во время создания задачи. Дождаться готовности сервера.
+      await box.fill(text);
+      await expect(page.getByRole("button", { name: "Отправить", exact: true })).toBeEnabled();
+      await expect(box).toHaveValue(text);
+      await box.press("Enter");
+    };
+    await create.click();
+    const csv = {
+      name: "Продажи.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("Отдел,Итого\nСевер-D61,42\n"),
+    };
+    await page.getByLabel("Файл для просмотра", { exact: true }).setInputFiles(csv);
+    await expect(page.locator(".canvas-panel")).toContainText("Север");
+    await page.getByRole("button", { name: "Закрыть вкладку «Продажи.csv»" }).click();
+    await page.locator('input[type="file"][multiple]').setInputFiles(csv);
+    await expect(
+      page.getByRole("button", { name: /^Вложения черновика, Продажи\.csv/ }),
+    ).toBeVisible();
+    await send("Первый отчёт");
+    await expect.poll(() => env.fake.inFlight()).toBe(1);
+    const tasks = page.getByRole("list", { name: "Задачи" });
+    await expect(tasks).toBeVisible();
+    const firstId = await tasks.locator("button[data-task]").getAttribute("data-task");
+    const first = tasks.locator(`button[data-task="${firstId}"]`);
+    await expect(first).toHaveClass(/task--running/);
+    await create.click();
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "Запустить", exact: true })
+      .click();
+    await send("Отменить до отправки");
+    await expect(tasks.getByText("в очереди к модели", { exact: true })).toBeVisible();
+    const stop = page.getByRole("button", { name: "Стоп", exact: true });
+    await stop.click();
+    await expect(stop).toBeHidden();
+    await expect(first).toHaveClass(/task--running/);
+    gate.open();
+    await first.click();
+    const feed = page.getByRole("log", { name: "Лента задачи" });
+    await expect(feed).toContainText("Ответ Luna: Первый отчёт");
+    expect(env.fake.maxInFlight()).toBe(1);
+    expect(env.fake.lastUser()).toContain("Первый отчёт");
+    expect(env.fake.lastUser()).toContain("Север-D61");
+    expect(env.fake.calls()).toBe(1);
+    await send("Продолжить работу");
+    await expect(feed).toContainText("Ответ Luna: Продолжить работу");
+    expect(env.fake.calls()).toBe(2);
+    expect(env.fake.lastUser()).toContain("Продолжить работу");
+  } finally {
+    gate.open();
     await electron?.close().catch(() => {});
     await env.fake.close();
     cleanup(env);

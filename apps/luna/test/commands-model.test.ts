@@ -436,6 +436,35 @@ describe("ported from test_model_picker.py", () => {
     });
   });
 
+  test("офлайн: /model сохраняет ручной выбор и адрес без опроса корпоративного DNS и облака", async () => {
+    const base = "https://llm.research.example.org:8443/v1";
+    writeUserConfig(`[network]
+offline = true
+[model]
+provider = "lab"
+[provider.custom.lab]
+base_url = "${base}"
+[provider.custom.other]
+base_url = "https://external.test/v1"`);
+    env.OPENAI_API_KEY = "fake";
+    env.OLLAMA_HOST = "https://ollama.external.test";
+    const asked: string[] = [];
+    discovery.listModels = async (key) => {
+      asked.push(key);
+      return ["unexpected"];
+    };
+    await run(new FakeEnv(loaded()), "/model org/qwen:7b");
+    const session = new FakeEnv(loaded());
+    const result = await run(session, "/model");
+    expect(result.choice?.options).toContainEqual(["lab org/qwen:7b", "org/qwen:7b  ✓ текущая"]);
+    expect(asked).toEqual([]);
+    expect(loaded()).toMatchObject({
+      provider: "lab",
+      model: "org/qwen:7b",
+      customProviders: { lab: { baseUrl: base } },
+    });
+  });
+
   test("test_groups_list_connected_providers_current_first", async () => {
     const live: Record<string, string[]> = { openai: ["gpt-4o"], deepseek: ["deepseek-chat"] };
     env.OPENAI_API_KEY = "k";

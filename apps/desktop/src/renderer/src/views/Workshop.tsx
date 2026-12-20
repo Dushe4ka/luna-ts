@@ -6,6 +6,7 @@ import type { AgentRun } from "@luna/protocol";
 import { type Scheduler, useAgentActivity } from "@luna/react";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
+import { SERVER_INTERRUPTED } from "../../../shared/server-errors.ts";
 import { NewCanvas } from "../canvas/CanvasPanel.tsx";
 import { CanvasContext } from "../canvas/context.ts";
 import { useCanvasSize, useCanvasWorkspace } from "../canvas/useWorkspace.ts";
@@ -44,6 +45,8 @@ export interface TaskSlot {
   readOnly: boolean;
   /** Статус задачи из списка; `null` — строки ещё нет. */
   status: TaskStatus | null;
+  interrupted?: boolean;
+  hasChangesTab?: boolean;
   creating?: boolean;
   textDraft?: TextDraft | undefined;
 }
@@ -390,6 +393,10 @@ export function Workshop({
       workdir: opened.workdir,
       readOnly,
       status: openedRow?.status ?? null,
+      interrupted:
+        openedRow?.interrupted === true ||
+        (openedRow?.status === "error" && openedRow.error === SERVER_INTERRUPTED),
+      hasChangesTab: item.kind === "project",
       creating: projects.creating,
       textDraft: projects.textDraft,
     }) ?? (

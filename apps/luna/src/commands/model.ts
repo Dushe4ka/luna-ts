@@ -12,7 +12,13 @@ import type { LunaConfig } from "../config/config.ts";
 import { rememberModel } from "../config/config.ts";
 import { credentialsPath, LunaConfigError } from "../config/credentials.ts";
 import { knownModels, listModels } from "../config/model-discovery.ts";
-import { keyHint, mergeProviders, type ProviderSpec, resolveApiKey } from "../config/providers.ts";
+import {
+  keyHint,
+  mergeProviders,
+  ollamaEndpoint,
+  type ProviderSpec,
+  resolveApiKey,
+} from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
 import type { Notice, NoticeLevel } from "../turn/engine.ts";
 import {
@@ -59,9 +65,9 @@ export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[str
   const fetchOne = async (key: string): Promise<string[]> => {
     const spec = Object.hasOwn(registry, key) ? registry[key] : undefined;
     if (spec === undefined) return [];
-    // офлайн: облачные API не опрашиваем (ключ не уходит в сеть), только свои локальные
-    if (cfg.offline && key !== "ollama" && !isLocalUrl(spec.baseUrl ?? ""))
-      return discovery.knownModels(key);
+    // Автоматический опрос в офлайне — только для локальных адресов, включая OLLAMA_HOST.
+    const base = key === "ollama" ? ollamaEndpoint(env)?.baseUrl : spec.baseUrl;
+    if (cfg.offline && !isLocalUrl(base ?? "")) return discovery.knownModels(key);
     const live = await discovery.listModels(key, spec, { apiKey: apiKey(key, spec, env), env });
     if (live === null && (key === current || spec.envVar)) return discovery.knownModels(key);
     return live ?? [];
@@ -76,6 +82,11 @@ export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[str
     }
   };
   await Promise.all(Array.from({ length: Math.min(MAX_DISCOVERY, keys.length) }, worker));
+  // У своего сервера с корпоративным DNS нет встроенного списка. Сохраняем ручной
+  // выбор первым в группе текущего провайдера даже без ответа /models.
+  if (cfg.offline && cfg.model && !lists[0]?.includes(cfg.model)) {
+    lists[0] = [cfg.model, ...(lists[0] ?? [])];
+  }
   return keys
     .map((key, i) => [key, lists[i] ?? []] as [string, string[]])
     .filter(([, models]) => models.length > 0);

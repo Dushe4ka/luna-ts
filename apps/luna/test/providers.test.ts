@@ -95,6 +95,20 @@ describe("providers", () => {
     expect(merged.mine?.baseUrl).toBe("https://llm.example/v1");
   });
 
+  test("свой сервер без адреса не подменяется публичным API адаптера", () => {
+    const registry = mergeProviders({ mine: custom({ baseUrl: null, envVar: null }) });
+    expect(() => buildProvider("mine", null, { env, registry })).toThrow("base_url");
+  });
+
+  test.each(["", "not a URL", "http://user:pass@localhost/?token=hidden"])(
+    "некорректный OLLAMA_HOST не переключает чат на localhost",
+    (OLLAMA_HOST) => {
+      expect(() => buildProvider("ollama", null, { env: { ...env, OLLAMA_HOST } })).toThrow(
+        "OLLAMA_HOST",
+      );
+    },
+  );
+
   test("custom provider is openai-compatible", () => {
     const registry = mergeProviders({ mine: custom() });
     const { provider, model } = buildProvider("mine", null, {

@@ -3,8 +3,7 @@
 // В узком окне колонка уже, но названия задач остаются.
 import type { SessionStatusRow } from "@luna/client";
 import { useLayoutEffect, useRef } from "react";
-import { SERVER_INTERRUPTED, taskErrorText } from "../../../shared/server-errors.ts";
-import { modelErrorText } from "../lib/model-error.ts";
+import { describeTaskError, SERVER_INTERRUPTED } from "../../../shared/server-errors.ts";
 import { displayTitle, usePendingTitles } from "../state/pending-titles.ts";
 import { formatWhen, STATUS_TEXT, type TaskFilter } from "../state/projects.ts";
 import { Icon } from "./Icon.tsx";
@@ -44,18 +43,6 @@ function matches(filter: TaskFilter, task: SessionStatusRow): boolean {
 /** Задача оборвалась перезапуском сервера: о таких — одна строка над списком. */
 const interrupted = (task: SessionStatusRow): boolean =>
   task.status === "error" && task.error === SERVER_INTERRUPTED;
-
-/** Текст ошибки задачи для строки: без имени провайдера и HTTP-кода. */
-function errorText(error: string): string {
-  return modelErrorText(error) ?? taskErrorText(error);
-}
-
-/** Статус словами; у ошибки — её текст. */
-function statusText(task: SessionStatusRow): string {
-  if (interrupted(task)) return "прервана перезапуском";
-  if (task.status === "error" && task.error) return `ошибка: ${errorText(task.error)}`;
-  return STATUS_TEXT[task.status];
-}
 
 /** «N задач прервано перезапуском Luna». */
 export function interruptedText(count: number): string {
@@ -182,7 +169,11 @@ export function TaskList({
         <ul className="task-list" aria-label="Задачи">
           {shown.map((task) => {
             const name = displayTitle(task);
-            const status = statusText(task);
+            const status = interrupted(task) ? "прервана" : STATUS_TEXT[task.status];
+            const failure =
+              task.status === "error" && !interrupted(task) && task.error
+                ? describeTaskError(task.error)
+                : null;
             return (
               <li key={task.id} className="task-row">
                 <button
@@ -214,18 +205,14 @@ export function TaskList({
                       )}
                       {status && (
                         <span className={`task__status task__status--${task.status}`}>
-                          {interrupted(task)
-                            ? "прервана"
-                            : task.status === "error"
-                              ? STATUS_TEXT.error
-                              : status}
+                          {status}
                         </span>
                       )}
                       <span className="task__time">{formatWhen(task.updated, now)}</span>
                     </span>
-                    {task.status === "error" && task.error && !interrupted(task) && (
-                      <span className="task__error" title={task.error}>
-                        {errorText(task.error)}
+                    {failure && (
+                      <span className="task__error" title={failure.details ?? failure.message}>
+                        {failure.message}
                       </span>
                     )}
                   </span>

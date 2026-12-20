@@ -34,6 +34,8 @@ export interface SessionCacheOptions {
 
 export class SessionCache {
   readonly client: LunaClient;
+  /** Перезапуск уже отмечен просмотренным на сервере, но нового хода ещё не было. */
+  readonly interrupted = new Set<string>();
   private readonly scheduler: Scheduler | undefined;
   private readonly maxLive: number;
   private readonly maxStores: number;
@@ -172,6 +174,7 @@ export class SessionCache {
     // поток хода закрывается, сам ход на сервере продолжается
     entry.store.dispose();
     this.entries.delete(key);
+    this.interrupted.delete(key);
   }
 
   /** Старейшие по открытию, кроме текущей. */
