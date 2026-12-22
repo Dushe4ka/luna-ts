@@ -1,7 +1,8 @@
 /** @jsxImportSource react */
-// Поле ввода задачи: Enter — отправить, Shift+Enter — перенос; «/» — команды, «@» — файлы;
+// Поле ввода задачи: Enter — отправить, Shift+Enter — перенос; «/» — команды, «@» — файлы и исполнители;
 // над полем — бейджи доступа и модели, под ним — «Офлайн», если он включён. Во время хода —
 // «Стоп».
+
 import { type CommandResultWire, type LunaClient, ServerError } from "@luna/client";
 import { MAX_MESSAGE_FILES, type Material } from "@luna/protocol";
 import { readable } from "@luna/react";
@@ -38,11 +39,22 @@ import { type TaskStatus, type TextDraft, WORKING_STATUSES } from "../state/proj
 import { listenForReviewComment } from "../state/review-comment.ts";
 import type { SessionApi } from "../state/session.ts";
 import { AccessBadge } from "./AccessBadge.tsx";
+import {
+  type Assignment,
+  addressOf,
+  type Specialist,
+  useAssignable,
+  useAssignmentDraft,
+} from "./assignment-draft.ts";
+import "./assignment-suggestions.css";
+import { useAssignmentActions } from "./AssignmentActions.tsx";
 import { AttachmentCards } from "./AttachmentCards.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { FullAccessDialog } from "./FullAccessDialog.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { type ProfileActions, ProfilePicker } from "./ProfilePicker.tsx";
+import { ProfileRecipients } from "./ProfileTransfer.tsx";
 import { StatusLine } from "./StatusLine.tsx";
 import { type DraftCard, FILE_ACCEPT, useAttachmentDraft } from "./useAttachmentDraft.ts";
 
@@ -54,7 +66,7 @@ export const RAISE_LATER = "Повысить доступ можно после 
 export const WAIT_ANSWER = "Дождитесь окончания ответа.";
 export const WINDOW_ONLY = "Эта команда работает только в терминале.";
 /** Подсказка в пустом поле; в узком чате — короче, чтобы не переносилась. */
-export const PLACEHOLDER = "Напишите задачу… / — команды, @ — файл";
+export const PLACEHOLDER = "Напишите задачу… / — команды, @ — файл или специалист";
 export const PLACEHOLDER_SHORT = "Напишите задачу…";
 
 /** Лента ещё загружается: текст остаётся в поле, отправить можно следующим Enter. */
@@ -66,7 +78,7 @@ interface FullAsk {
   cancelled: string | null;
 }
 
-export interface ComposerProps {
+export interface ComposerProps extends ProfileActions {
   /** `null` — связь потеряна: поле недоступно. */
   client: LunaClient | null;
   session: SessionApi;
@@ -86,11 +98,30 @@ interface Option {
   value: string;
   label: string;
   hint?: string;
+  agent?: Specialist;
+}
+
+function optionKey(option: Option) {
+  return option.agent ? `agent:${option.value}` : `item:${option.value}`;
+}
+
+const rightLabels = new Map([
+  ["read", "чтение"],
+  ["write", "запись"],
+  ["shell", "команды"],
+  ["canvas", "холст"],
+]);
+function specialistHint(agent: Specialist) {
+  const scopes = { builtin: "Встроенный", user: "Личный", project: "Проектный" };
+  return [
+    scopes[agent.ref.scope],
+    ...agent.rights.map((right) => rightLabels.get(right) ?? right),
+  ].join(" · ");
 }
 
 /** Открытый список подсказок: что заменить в тексте при выборе. */
 interface Popup {
-  kind: "commands" | "files";
+  kind: "commands" | "files" | "assignments";
   options: Option[];
   /** Заменяемый кусок текста `[from, to)`. */
   from: number;
@@ -265,6 +296,10 @@ function SessionComposer({
   status,
   listFiles,
   debounceMs = FILES_DEBOUNCE_MS,
+  onProfiles,
+  startProfileChat,
+  profileRequest,
+  onRequestHandled,
 }: ComposerProps) {
   const { view, send, cancel } = session;
   const context = useCanvas();
@@ -273,28 +308,42 @@ function SessionComposer({
   const [addOpen, setAddOpen] = useState(false);
   const [detached, setDetached] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
-  const target = canvas?.active && canvas.active.id !== detached ? canvas : null;
+  const [switching, setSwitching] = useState(false);
+  const [summary, setSummary] = useState(!!textDraft?.literalSummary);
+  const finishSummary = () => {
+    if (textDraft) delete textDraft.literalSummary;
+    setSummary(false);
+  };
+  const pending = pendingSubmissions.get(sessionId);
+  const assignment = useAssignmentDraft(textDraft, pending?.text);
+  const { text, prefix, repeating, write } = assignment;
+  const [reassign, setReassign] = useState<Assignment | null>(null);
+  const target =
+    !summary && !repeating && canvas?.active && canvas.active.id !== detached ? canvas : null;
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   // конец хода и смена статуса — повод перечитать модель, доступ и расход
-  const { state, reload } = useTaskState(
+  const { state, reload, profileReady } = useTaskState(
     client,
     sessionId,
     workdir,
     readOnly,
     `${status}:${view.busy}`,
   );
+  const profile = state?.leadProfile;
+  const expectedProfile = profileReady ? (profile?.reviewId ?? null) : undefined;
   const commands = useCommands(client, workdir);
   const [compact, setCompact] = useState(true);
 
-  const draft = useAttachmentDraft(readOnly ? null : client, sessionId);
-  const readings = canvas?.readings;
+  const attachments = useAttachmentDraft(readOnly ? null : client, sessionId);
+  const draft = repeating
+    ? { ...attachments, cards: [], loading: false, failed: false, notice: null }
+    : attachments;
+  const readings = repeating ? undefined : canvas?.readings;
   useLayoutEffect(() => {
     if (!readings) return;
     for (const { file, material } of draft.cards)
       if (file && material && /\.(?:csv|tsv)$/i.test(file.name)) readings.bind(file, material.id);
   }, [readings, draft.cards]);
-  const pending = pendingSubmissions.get(sessionId);
-  const [text, setText] = useState(() => pending?.text ?? textDraft?.text ?? "");
   const [sendingFiles, setSendingFiles] = useState(false);
   const [unknown, setUnknown] = useState(() => pending ?? null);
   const [retryKey, setRetryKey] = useState<SubmissionDraft | null>(null);
@@ -304,7 +353,7 @@ function SessionComposer({
   const submissionBusy = useRef(false);
   const attachButton = useRef<HTMLButtonElement>(null);
   const [caret, setCaret] = useState(() => textDraft?.selection?.[0] ?? text.length);
-  const [active, setActive] = useState(0);
+  const [active, setActive] = useState<string | null>(null);
   /** Текст, для которого список закрыли Esc: до следующей правки не открывается. */
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [files, setFiles] = useState<{ from: number; query: string; list: string[] } | null>(null);
@@ -320,7 +369,7 @@ function SessionComposer({
     const input = field.current;
     if (!input || typeof ResizeObserver !== "function") return;
     const observer = new ResizeObserver(([entry]) => {
-      if (entry) setCompact(entry.contentRect.width < 320);
+      if (entry) setCompact(entry.contentRect.width < 410);
     });
     observer.observe(input);
     return () => observer.disconnect();
@@ -340,7 +389,7 @@ function SessionComposer({
   const disabled = reason !== null;
   const overLimit = draft.cards.length > MAX_MESSAGE_FILES;
   const attachmentsReady = !overLimit && draft.cards.every((card) => card.phase === "ready");
-  const draftLocked = preparing || sendingFiles || unknown !== null;
+  const draftLocked = switching || preparing || sendingFiles || unknown !== null;
   // За время сохранения можно сменить документ или потерять соединение с задачей.
   const recipient = useRef<string | undefined>(undefined);
   const recipientId = session.live && !disabled && !working ? target?.active?.id : undefined;
@@ -359,12 +408,11 @@ function SessionComposer({
     if (restoreFocus) attachButton.current?.focus();
   };
   const edit = useCallback(
-    (value: string, at: number) => {
-      if (textDraft) textDraft.text = value;
-      setText(value);
+    (value: string, at: number, address = prefix) => {
+      write(address + value);
       setCaret(at);
     },
-    [textDraft],
+    [write, prefix],
   );
   const pendingComment = useRef<{ text: string; key: string; id: string } | null>(null);
   useEffect(() => {
@@ -383,7 +431,11 @@ function SessionComposer({
             if (pendingComment.current === current) pendingComment.current = null;
             resolve(true);
           };
-          void send(comment, { clientMessageId: current.key, onAccepted: accepted }).then(
+          void send(comment, {
+            clientMessageId: current.key,
+            onAccepted: accepted,
+            ...(expectedProfile === undefined ? {} : { expectedProfile }),
+          }).then(
             (result) => {
               if (result?.status === "accepted") accepted();
               else resolve(false);
@@ -392,7 +444,7 @@ function SessionComposer({
           );
         }),
     );
-  }, [disabled, draftLocked, working, session.live, sessionId, send]);
+  }, [disabled, draftLocked, working, session.live, sessionId, send, expectedProfile]);
   useEffect(() => {
     if (disabled || draftLocked) return;
     return listenForExtensionDraft(sessionId, (prompt) => {
@@ -403,9 +455,65 @@ function SessionComposer({
     });
   }, [disabled, draftLocked, sessionId, text, edit, field]);
 
+  const actions = useAssignmentActions();
+  const handled = useRef<NonNullable<typeof actions>["pending"]>(null);
+  const [leadRequest, setLeadRequest] = useState(false);
+  useEffect(() => {
+    const request = actions?.pending;
+    if (!actions || !request || handled.current === request) return;
+    handled.current = request;
+    const { run, kind } = request;
+    if (run.sessionId === sessionId && !summary && !disabled && run.assignment) {
+      if (draftLocked || (kind === "lead" && working)) {
+        setHint("Дождитесь окончания работы и повторите выбор.");
+      } else if (kind === "lead") {
+        setReassign(null);
+        setDismissed(text);
+        setLeadRequest(true);
+      } else if (repeating) {
+        setHint("Сначала отправьте текущее поручение или вернитесь к исходному черновику.");
+      } else {
+        setAddOpen(false);
+        setActive(null);
+        setHint(null);
+        setReassign(run.assignment);
+      }
+    }
+    actions.clear();
+  }, [actions, sessionId, summary, disabled, draftLocked, working, repeating, text]);
+
+  // После того как мастерская вернула фокус кнопке закрытой панели.
+  useEffect(() => {
+    if (reassign) field.current?.focus();
+  }, [reassign, field]);
+
   // ---------- подсказки ----------
 
-  const mention = mentionAt(text, caret);
+  const canSuggest = !summary && !disabled && !draftLocked && !addOpen && dismissed !== text;
+  const mention = !canSuggest || reassign ? null : mentionAt(text, caret);
+  const showAgents =
+    !disabled &&
+    !draftLocked &&
+    !summary &&
+    (reassign !== null || (!prefix && mention?.start === 0));
+  const catalog = useAssignable(showAgents ? client : null, sessionId, profile?.reviewId);
+  const query = mention?.query.toLowerCase() ?? "";
+  const specialists =
+    showAgents && catalog
+      ? catalog.list.filter(
+          (item) =>
+            item.name.toLowerCase().includes(query) || item.key.toLowerCase().includes(query),
+        )
+      : [];
+  const assignmentStatus = !showAgents
+    ? null
+    : !catalog
+      ? "Загружаю исполнителей…"
+      : catalog.failed
+        ? "Не удалось загрузить исполнителей. Откройте список ещё раз."
+        : reassign && !specialists.length
+          ? "У ведущего нет доступных исполнителей."
+          : null;
   const mentionFrom = mention?.start ?? null;
   const mentionQuery = mention?.query ?? null;
 
@@ -429,35 +537,49 @@ function SessionComposer({
   }, [mentionFrom, mentionQuery, workdir, listFiles, debounceMs, disabled]);
 
   let popup: Popup | null = null;
-  const matched = matchCommands(text, commands);
-  if (matched.length > 0 && !(matched.length === 1 && matched[0]?.name === text)) {
+  const matched = canSuggest && !prefix && !reassign ? matchCommands(text, commands) : [];
+  if (
+    !draft.cards.length &&
+    matched.length > 0 &&
+    !(matched.length === 1 && matched[0]?.name === text)
+  ) {
     popup = {
       kind: "commands",
       options: matched.map((c) => ({ value: c.name, label: c.name, hint: c.help })),
       from: 0,
       to: text.length,
     };
-  } else if (
-    mention !== null &&
-    files !== null &&
-    files.from === mention.start &&
-    files.query === mention.query &&
-    files.list.length > 0
-  ) {
-    popup = {
-      kind: "files",
-      options: files.list.map((path) => ({ value: path, label: path })),
-      from: mention.start,
-      to: caret,
-    };
+  } else if (mention || (reassign && showAgents)) {
+    const options: Option[] = specialists.map((agent) => ({
+      agent,
+      value: agent.key,
+      label: agent.name,
+      hint: agent.issue || specialistHint(agent),
+    }));
+    if (
+      mention &&
+      !draft.cards.length &&
+      files?.from === mention.start &&
+      files.query === mention.query
+    ) {
+      options.push(...files.list.map((path) => ({ value: path, label: path })));
+    }
+    if (options.length) {
+      popup = {
+        kind: specialists.length ? "assignments" : "files",
+        options,
+        from: mention?.start ?? 0,
+        to: caret,
+      };
+    }
   }
-  if (dismissed === text || disabled || draftLocked || addOpen || draft.cards.length > 0)
-    popup = null;
-  const shownActive = popup === null ? 0 : Math.min(active, popup.options.length - 1);
-  const popupKey =
-    popup === null ? "" : `${popup.kind}:${popup.options.map((o) => o.value).join("|")}`;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: новый список — выделение снова на первом
-  useEffect(() => setActive(0), [popupKey]);
+  const enabled = popup?.options.filter((o) => !o.agent?.issue) ?? [];
+  const selected = enabled.find((o) => optionKey(o) === active) ?? enabled[0];
+  const shownActive = selected && popup ? popup.options.indexOf(selected) : -1;
+  const selectedId = shownActive < 0 ? undefined : `${listId}-${shownActive}`;
+  useEffect(() => {
+    if (selectedId) document.getElementById(selectedId)?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedId]);
 
   // каретка после вставки подсказки
   useLayoutEffect(() => {
@@ -469,7 +591,21 @@ function SessionComposer({
 
   const accept = (current: Popup, index: number) => {
     const option = current.options[index];
-    if (option === undefined) return;
+    if (!option || option.agent?.issue) return;
+    if (option.agent) {
+      if (reassign) {
+        assignment.startRepeat(option.agent, reassign);
+        setReassign(null);
+        setCaret(0);
+      } else {
+        edit(text.slice(current.to), 0, addressOf(option.agent));
+      }
+      nextCaret.current = 0;
+      setFiles(null);
+      setActive(null);
+      field.current?.focus();
+      return;
+    }
     const insert = current.kind === "commands" ? `${option.value} ` : `@${option.value} `;
     const before = current.kind === "commands" ? "" : text.slice(0, current.from);
     const value = before + insert + text.slice(current.to);
@@ -494,7 +630,7 @@ function SessionComposer({
       if (modelCommand) setModelChoice(null);
       let result: CommandResultWire;
       try {
-        result = await client.runCommand(sessionId, line, workdir);
+        result = await client.runCommand(sessionId, line, workdir, expectedProfile);
       } catch (err) {
         setNote({
           level: "error",
@@ -534,13 +670,14 @@ function SessionComposer({
       }
       if (result.prompt) {
         await send(result.prompt, {
+          ...(expectedProfile === undefined ? {} : { expectedProfile }),
           echo: false,
           reloadAfter: result.effects.reload_after_turn === true,
         });
       }
       reload();
     },
-    [client, sessionId, workdir, send, reload],
+    [client, sessionId, workdir, expectedProfile, send, reload],
   );
 
   const pickLevel = (level: AccessLevel) => {
@@ -587,11 +724,13 @@ function SessionComposer({
 
   const acceptSubmission = (ids: readonly string[]) => {
     pendingSubmissions.delete(sessionId);
-    draft.accepted(ids);
+    if (!repeating) draft.accepted(ids);
+    if (summary) finishSummary();
     setUnknown(null);
     setRetryKey(null);
     setHint(null);
-    edit("", 0);
+    if (repeating) assignment.restore();
+    else edit("", 0, "");
   };
 
   const checkSubmission = async () => {
@@ -641,7 +780,7 @@ function SessionComposer({
       previous.readingKey === readingKey;
     const submission = {
       key: same ? previous.key : crypto.randomUUID(),
-      text,
+      text: assignment.raw,
       ids,
       message,
       readingKey,
@@ -653,6 +792,8 @@ function SessionComposer({
     rememberTitle(sessionId, text.trim() ? text : (draft.cards[0]?.name ?? ""));
     try {
       const result = await send(message, {
+        ...(expectedProfile === undefined ? {} : { expectedProfile }),
+        ...(summary ? { literalSummary: true } : {}),
         materialIds: ids,
         ...(materialReadings ? { materialReadings } : {}),
         clientMessageId: submission.key,
@@ -660,12 +801,17 @@ function SessionComposer({
       });
       if (result?.status === "accepted") acceptSubmission(result.materialIds);
       else if (result?.status === "rejected") {
+        if (prefix) reload();
         pendingSubmissions.delete(sessionId);
         setRetryKey(null);
         setHint(
-          result.error?.status === 422
-            ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
-            : "Не удалось отправить вложения. Черновик сохранён.",
+          summary
+            ? "Не удалось отправить сводку. Проверьте профиль. Черновик сохранён."
+            : prefix && !materials.length
+              ? "Не удалось отправить поручение. Проверьте исполнителя. Черновик сохранён."
+              : result.error?.status === 422
+                ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
+                : "Не удалось отправить вложения. Черновик сохранён.",
         );
       } else {
         setUnknown(submission);
@@ -681,12 +827,26 @@ function SessionComposer({
   };
 
   const submit = async () => {
-    if (disabled || draftLocked || submissionBusy.current) return;
+    if (disabled || draftLocked || submissionBusy.current || reassign) return;
     const line = text.trim();
-    if (line === "" && draft.cards.length === 0) return;
+    if (line === "" && (prefix || !draft.cards.length)) return;
     setModelChoice(null);
     setHint(null);
-    if (draft.cards.length === 0 && line.startsWith("/")) {
+    if (onProfiles && !profileReady) {
+      reload();
+      setHint("Уточняю профиль чата. Текст сохранён, отправьте ещё раз.");
+      return;
+    }
+    if (summary && (!profileReady || !profile || text.length > 8000 || draft.cards.length)) {
+      setHint("Для сводки нужен активный профиль и до 8 000 символов без вложений.");
+      return;
+    }
+    if (profile?.status === "blocked") {
+      setHint("Проверьте модель и подключения профиля перед отправкой.");
+      reload();
+      return;
+    }
+    if (!summary && !prefix && draft.cards.length === 0 && line.startsWith("/")) {
       const name = commandName(line);
       if (commands.some((c) => c.name === name && c.kind === "ui")) {
         setNote({ level: "info", lines: [WINDOW_ONLY], choice: null });
@@ -743,7 +903,8 @@ function SessionComposer({
         setPreparing(false);
       }
     }
-    if (draft.cards.length > 0) {
+    if (prefix) message = prefix + message;
+    if (summary || prefix || draft.cards.length > 0) {
       const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
       void submitFiles(materials, message);
       return;
@@ -751,9 +912,17 @@ function SessionComposer({
     setNote(null);
     rememberTitle(sessionId, text);
     try {
-      const sent = send(message);
+      const sent =
+        expectedProfile === undefined || !onProfiles
+          ? send(message)
+          : send(message, { expectedProfile });
       edit("", 0);
-      await sent;
+      const result = await sent;
+      if (result?.status === "rejected") {
+        if (field.current && !field.current.value) edit(text, text.length);
+        reload();
+        setHint("Профиль изменился. Проверьте получателя и повторите отправку.");
+      }
     } catch {
       // Не затираем следующий черновик, если пользователь уже начал печатать.
       if (field.current && !field.current.value) edit(text, text.length);
@@ -769,12 +938,20 @@ function SessionComposer({
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // набор через IME: Enter подтверждает слово, а не отправляет
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (popup !== null) {
-      const count = popup.options.length;
+    if ((popup || reassign || showAgents) && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setReassign(null);
+      setDismissed(text);
+      return;
+    }
+    if (popup && selected) {
+      const count = enabled.length;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        setActive((shownActive + step + count) % count);
+        const next = enabled[(enabled.indexOf(selected) + step + count) % count];
+        if (next) setActive(optionKey(next));
         return;
       }
       if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
@@ -782,11 +959,10 @@ function SessionComposer({
         accept(popup, shownActive);
         return;
       }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setDismissed(text);
-        return;
-      }
+    }
+    if (reassign || (showAgents && (!catalog || popup))) {
+      if (event.key === "Enter" && !event.shiftKey) event.preventDefault();
+      return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -796,6 +972,8 @@ function SessionComposer({
 
   const onChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     const el = event.currentTarget;
+    setReassign(null);
+    setActive(null);
     edit(el.value, el.selectionStart ?? el.value.length);
     setDismissed(null);
   };
@@ -805,6 +983,9 @@ function SessionComposer({
     if (el !== null) setCaret(el.selectionStart ?? el.value.length);
   };
 
+  const removeLabel = repeating
+    ? "Вернуть исходный черновик"
+    : `Убрать исполнителя «${assignment.name}»`;
   const full = state?.access === "full";
   const closeModel = useCallback(() => setModelChoice(null), []);
   const optionId = (index: number) => `${listId}-${index}`;
@@ -818,7 +999,7 @@ function SessionComposer({
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
         event.stopPropagation();
-        const accepts = !disabled && !draftLocked;
+        const accepts = !summary && !repeating && !disabled && !draftLocked;
         event.dataTransfer.dropEffect = accepts ? "copy" : "none";
         setDraggingFiles(accepts);
       }}
@@ -833,10 +1014,48 @@ function SessionComposer({
       onDrop={(event) => {
         event.preventDefault();
         setDraggingFiles(false);
-        if (!disabled && !draftLocked) draft.add(Array.from(event.dataTransfer.files));
+        if (!summary && !repeating && !disabled && !draftLocked)
+          draft.add(Array.from(event.dataTransfer.files));
       }}
     >
       <div className="composer__meta">
+        {client && onProfiles && !readOnly && (
+          <ProfilePicker
+            client={client}
+            sessionId={sessionId}
+            disabled={disabled || working || (draftLocked && !switching)}
+            ready={profileReady}
+            current={profile}
+            currentModel={state?.model}
+            reload={reload}
+            onBusy={setSwitching}
+            onSettings={onProfiles}
+            startProfileChat={startProfileChat}
+            openRequest={leadRequest ? () => setLeadRequest(false) : undefined}
+            profileRequest={profileRequest}
+            onRequestHandled={onRequestHandled}
+          />
+        )}
+        {summary && (
+          <button
+            type="button"
+            className="badge"
+            title="Убрать сводку и очистить поле"
+            disabled={draftLocked}
+            onClick={() => {
+              finishSummary();
+              edit("", 0);
+            }}
+          >
+            Сводка · только текст <Icon name="close" size={14} />
+          </button>
+        )}
+        {summary && profile?.recipients?.length ? (
+          <details className="profile-summary">
+            <summary className="disclosure">Получатели сводки</summary>
+            <ProfileRecipients recipients={profile.recipients} />
+          </details>
+        ) : null}
         <AccessBadge
           level={state === null ? null : state.access || null}
           disabled={disabled}
@@ -848,11 +1067,17 @@ function SessionComposer({
             ref={modelButton}
             type="button"
             className="badge badge--model"
-            aria-label={`Сменить модель: ${state.model}`}
+            aria-label={
+              profile ? `Модель профиля: ${state.model}` : `Сменить модель: ${state.model}`
+            }
             aria-expanded={modelChoice !== null}
-            title="Сменить модель"
+            title={profile ? "Модель задаётся в профиле" : "Сменить модель"}
             disabled={disabled || working}
             onClick={() => {
+              if (profile) {
+                onProfiles?.();
+                return;
+              }
               if (modelChoice !== null) setModelChoice(null);
               else void run("/model");
             }}
@@ -860,7 +1085,35 @@ function SessionComposer({
             {state.model}
           </button>
         )}
-        {canvas?.active && (
+        {assignment.name && (
+          <button
+            type="button"
+            className="canvas-target"
+            aria-label={removeLabel}
+            title={repeating ? `${assignment.name} · ${removeLabel}` : removeLabel}
+            disabled={disabled || draftLocked}
+            onClick={() => {
+              setHint(null);
+              if (repeating) assignment.restore();
+              else edit(text, caret, "");
+              field.current?.focus();
+            }}
+          >
+            <Icon name="personal" size={16} />
+            <span>@{assignment.name}</span>
+            <Icon name="close" size={14} />
+          </button>
+        )}
+        {repeating && (
+          <span role="status">Исходный черновик сохранён. Поручение без вложений и холста.</span>
+        )}
+        {assignmentStatus && (
+          <span role="status">
+            {assignmentStatus}
+            {reassign && catalog && " Esc — вернуться к черновику."}
+          </span>
+        )}
+        {!summary && !repeating && canvas?.active && (
           <button
             type="button"
             className="canvas-target"
@@ -935,24 +1188,39 @@ function SessionComposer({
         {popup !== null && (
           <div
             id={listId}
-            className="suggest"
+            className={popup.kind === "assignments" ? "suggest suggest--assignments" : "suggest"}
             role="listbox"
-            aria-label={popup.kind === "commands" ? "Команды" : "Файлы"}
+            aria-label={
+              popup.kind === "commands"
+                ? "Команды"
+                : popup.kind === "files"
+                  ? "Файлы"
+                  : reassign
+                    ? "Выберите исполнителя"
+                    : "Исполнители и файлы"
+            }
           >
             {popup.options.map((option, index) => (
+              // biome-ignore lint/a11y/useKeyWithClickEvents: у combobox фокус и клавиши остаются на поле, Enter и Tab вызывают accept
               <div
-                key={option.value}
+                key={optionKey(option)}
                 id={optionId(index)}
                 role="option"
                 aria-selected={index === shownActive}
                 tabIndex={-1}
-                className="suggest__item"
+                aria-disabled={option.agent?.issue ? true : undefined}
+                className={option.agent ? "suggest__item suggest__specialist" : "suggest__item"}
                 onMouseDown={(event) => {
                   // фокус остаётся в поле
                   event.preventDefault();
-                  if (popup !== null) accept(popup, index);
+                  if (event.button === 0 && popup !== null) accept(popup, index);
+                }}
+                onClick={(event) => {
+                  // Активация без mousedown, например экранным диктором.
+                  if (event.detail === 0 && popup) accept(popup, index);
                 }}
               >
+                {option.agent && <Icon name="personal" size={16} />}
                 <span className="suggest__label">{option.label}</span>
                 {option.hint !== undefined && <span className="suggest__hint">{option.hint}</span>}
               </div>
@@ -969,7 +1237,7 @@ function SessionComposer({
             const files = Array.from(event.currentTarget.files ?? []);
             const card = replacement.current;
             replacement.current = null;
-            if (!disabled && !draftLocked) {
+            if (!disabled && !draftLocked && !repeating) {
               if (card) {
                 draft.retry(card, files[0]);
                 draft.add(files.slice(1));
@@ -990,7 +1258,7 @@ function SessionComposer({
             // При повторном клике меню закрывает onClick, без гонки с onBlur.
             if (addOpen) event.preventDefault();
           }}
-          disabled={disabled || draftLocked}
+          disabled={disabled || draftLocked || summary || repeating}
           onClick={() => {
             if (canvas) setAddOpen(!addOpen);
             else pickFiles();
@@ -1042,6 +1310,10 @@ function SessionComposer({
           }}
           onBlur={(event) => {
             delete event.currentTarget.dataset.pointerFocus;
+            if (reassign || showAgents) {
+              setReassign(null);
+              setDismissed(text);
+            }
           }}
           rows={1}
           value={sendingFiles ? "" : text}
@@ -1049,9 +1321,10 @@ function SessionComposer({
           aria-label="Сообщение для Luna"
           role="combobox"
           aria-autocomplete="list"
+          aria-description={assignment.name ? `Исполнитель — ${assignment.name}` : undefined}
           aria-expanded={popup !== null}
           aria-controls={popup === null ? undefined : listId}
-          aria-activedescendant={popup === null ? undefined : optionId(shownActive)}
+          aria-activedescendant={selectedId}
           aria-describedby={reason === null ? undefined : reasonId}
           disabled={reason !== null}
           onChange={onChange}
@@ -1069,7 +1342,7 @@ function SessionComposer({
             }
             if (files.length === 0) return;
             event.preventDefault();
-            if (!disabled && !draftLocked) draft.add(files);
+            if (!summary && !repeating && !disabled && !draftLocked) draft.add(files);
           }}
         />
         {working ? (
@@ -1092,9 +1365,10 @@ function SessionComposer({
             disabled={
               disabled ||
               draftLocked ||
+              !!reassign ||
               !attachmentsReady ||
               ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
-              (text.trim() === "" && draft.cards.length === 0)
+              (text.trim() === "" && (!!prefix || !draft.cards.length))
             }
             onClick={submit}
           >

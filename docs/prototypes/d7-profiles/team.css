@@ -1,0 +1,536 @@
+@media (min-width: 941px) and (max-width: 1060px) {
+  .brand span {
+    font-size: 14px;
+  }
+  .modes button {
+    min-width: 104px;
+  }
+  .actions .how {
+    display: none;
+  }
+}
+@media (max-width: 699px) {
+  .modes button {
+    padding: 4px 7px;
+  }
+  .actions button[data-do="reset"] {
+    width: 28px;
+  }
+  .modes {
+    gap: 0;
+  }
+  #demo {
+    padding: 0 3px;
+    gap: 1px;
+  }
+}
+@media (max-width: 370px) {
+  .modes button {
+    font-size: 11px;
+    padding: 4px;
+  }
+  .actions button[data-do="reset"] {
+    width: 22px;
+  }
+}
+.teamMain .feed .inner {
+  padding-top: 22px;
+  gap: 19px;
+}
+.teamMain .user {
+  padding: 12px 16px;
+}
+.teamMain .files {
+  margin: 6px 0 0;
+}
+.teamMain .file {
+  min-height: 29px;
+  padding: 4px 8px;
+}
+.teamMain .by {
+  margin-left: 0;
+}
+.teamMain .by b {
+  font-size: 16px;
+}
+.teamMain .by button {
+  opacity: 1;
+  margin: 0;
+}
+.teamMain section.plan,
+#crew-notes {
+  width: 100%;
+}
+.teamMain section.plan {
+  container-type: inline-size;
+}
+.teamCopy {
+  font-size: 14px;
+  max-width: 580px;
+  margin: 8px 0 14px;
+  line-height: 1.55;
+}
+.crewCards {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.crewCard,
+.personRow {
+  display: flex;
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 11px;
+}
+.crewCard {
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  min-height: 62px;
+  box-shadow: 0 2px 6px #20204506;
+}
+.crewCard[aria-pressed="true"],
+.crewCard:hover {
+  border-color: var(--rim);
+  background: var(--surface-strong);
+}
+.crewCard .i {
+  color: var(--text-3);
+  width: 15px;
+}
+.crewTitle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.crewTitle b {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.crewTitle small,
+.crewPanel small {
+  font-weight: 435;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.jobStatus {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  gap: 6px;
+  white-space: nowrap;
+}
+.jobStatus:before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.66;
+}
+.jobStatus.running {
+  color: var(--accent);
+}
+.jobStatus.running:before {
+  animation: breath 1.65s ease-in-out infinite;
+  opacity: 1;
+}
+@keyframes breath {
+  50% {
+    box-shadow: 0 0 0 5px var(--wash);
+  }
+}
+.jobStatus.done {
+  color: var(--success);
+}
+.jobStatus.stopped {
+  color: var(--danger);
+}
+#crew-notes:empty {
+  display: none;
+}
+#crew-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.resultLink {
+  margin-top: 12px;
+}
+.teamButtons {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 6px 0 10px;
+  min-height: 54px;
+}
+.teamButtons small {
+  font-size: 12px;
+  font-weight: 530;
+}
+.teamButtons .primary {
+  padding: 9px 16px;
+  border-radius: 12px;
+}
+#crew-input {
+  background: none;
+  outline: none;
+  resize: none;
+  padding: 7px 10px;
+  min-height: 36px;
+  max-height: 90px;
+  width: 100%;
+  border: 0;
+  display: block;
+  margin: 0;
+}
+.teamMain .box .tools {
+  gap: 9px;
+}
+.teamMain .send {
+  width: 36px;
+  height: 36px;
+}
+.teamMain .tools button:first-child {
+  color: var(--accent);
+}
+#crew-menu .popover {
+  bottom: calc(100% - 50px);
+}
+#right.crewPanel {
+  width: 355px;
+}
+.crewPanel .tabs {
+  gap: 2px;
+  padding: 0 11px;
+}
+.crewPanel .tabs button {
+  padding: 0 5px;
+  font-size: 13px;
+}
+.crewPanel .tabs .i {
+  width: 16px;
+}
+.crewPanel .topbar {
+  background: var(--bg-2);
+  gap: 7px;
+  padding: 0 11px;
+}
+.crewPanel .topbar b {
+  font-size: 15px;
+}
+.crewPanel .scroll {
+  padding: 16px 19px;
+}
+.crewPanel fieldset {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.crewPanel fieldset[disabled] {
+  opacity: 0.73;
+}
+.crewPanel .chief {
+  margin: 0 0 7px;
+}
+.crewPanel .chief select {
+  font-weight: 565;
+  font-size: 14px;
+}
+.crewPanel .crewAuto {
+  min-height: 58px;
+  margin: 7px 0 9px;
+}
+.crewPanel .crewAuto span {
+  font-size: 14px;
+}
+.crewPanel .crewHeading {
+  border-top: 1px solid var(--border);
+  padding: 9px 0 1px;
+}
+.crewPanel .crewAllowed {
+  gap: 10px;
+  padding: 5px 0;
+  min-height: 50px;
+}
+.crewPanel .crewAllowed span {
+  overflow-wrap: anywhere;
+}
+.crewPanel .crewAllowed small {
+  font-size: 11.5px;
+}
+.crewPanel .crewAllowed input {
+  flex: none;
+}
+.crewPanel .limits {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 13px 0 0;
+  border-top: 1px solid var(--border);
+}
+.crewPanel .limits label {
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.crewPanel .limits select {
+  padding: 8px;
+}
+.limitHint {
+  display: block;
+  margin-top: 5px;
+}
+.crewPanel .foot {
+  gap: 20px;
+}
+.leadInfo small,
+.personRow small {
+  display: block;
+  line-height: 1.5;
+}
+.leadInfo b,
+.personRow b {
+  overflow-wrap: anywhere;
+}
+.tree {
+  margin-left: 20px;
+  padding-left: 15px;
+  position: relative;
+}
+.tree:before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 29px;
+  border-left: 1px solid var(--rim);
+}
+.personRow {
+  gap: 7px;
+  min-height: 58px;
+  position: relative;
+  padding: 6px 0;
+}
+.personRow:before {
+  position: absolute;
+  content: "";
+  left: -16px;
+  width: 15px;
+  top: 50%;
+  border-top: 1px solid var(--rim);
+}
+.personRow .jobStatus {
+  font-size: 11px;
+}
+.personRow small {
+  font-size: 11px;
+}
+.timeline {
+  margin: 14px 0 10px;
+}
+.timeline > div {
+  display: grid;
+  grid-template-columns: 104px 1fr;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 0;
+}
+.timeline > div > div {
+  height: 9px;
+  background: var(--wash);
+  border-radius: 6px;
+  position: relative;
+  overflow: hidden;
+}
+.timeline i {
+  border-radius: 5px;
+  position: absolute;
+  height: 100%;
+  background: var(--accent);
+  transition:
+    width 0.28s,
+    left 0.28s;
+}
+.timeline .done {
+  background: var(--success);
+}
+.timeline .stopped {
+  background: var(--text-3);
+}
+.crewPanel progress {
+  margin-top: 10px;
+  width: 100%;
+  accent-color: var(--accent);
+  height: 10px;
+}
+.crewPanel p {
+  font-size: 13px;
+}
+.assignment {
+  border-left: 2px solid var(--ai);
+  padding-left: 13px;
+  margin-bottom: 16px;
+}
+.assignment p {
+  margin: 6px 0;
+}
+.memo,
+#memberThread .user {
+  background: var(--surface);
+  padding: 10px 13px;
+  margin-bottom: 11px;
+  border-radius: 14px 14px 14px 4px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+#memberThread .user {
+  margin-left: auto;
+  background: var(--bubble-user);
+  border-radius: 14px 14px 4px 14px;
+}
+.memberBottom {
+  padding: 10px 16px 16px;
+  border-top: 1px solid var(--border);
+}
+#team-chat {
+  display: flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: 14px;
+}
+#team-chat:focus-within {
+  border-color: var(--rim);
+}
+#team-chat input {
+  height: 34px;
+  background: transparent;
+  outline: none;
+  border: none;
+  flex: 1;
+  padding-left: 7px;
+}
+.memberBottom .wide {
+  margin-top: 10px;
+}
+#crew-chart [hidden] {
+  display: none;
+}
+#crew-period {
+  min-height: 38px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 10px;
+  padding: 5px;
+}
+@container (max-width: 430px) {
+  .crewCard {
+    padding: 9px 10px;
+    gap: 7px;
+  }
+  .crewCard .orb {
+    width: 30px;
+    height: 30px;
+  }
+  .crewCard .i {
+    display: none;
+  }
+  .crewCard .jobStatus {
+    font-size: 11px;
+    gap: 4px;
+  }
+  .crewTitle small {
+    font-size: 11.5px;
+  }
+}
+@media (max-width: 699px) {
+  .phone #right.crewPanel {
+    width: min(100%, 370px);
+  }
+  .phone .teamMain .topbar .thin {
+    font-size: 12px;
+    gap: 4px;
+  }
+  .phone .teamMain .topbar .truncate {
+    font-size: 13px;
+  }
+  .phone .teamMain .topbar .square {
+    width: 30px;
+  }
+  .phone .teamMain .user {
+    max-width: 98%;
+    font-size: 13px;
+  }
+  .phone .teamButtons {
+    flex-wrap: wrap;
+  }
+  .phone .teamButtons .primary {
+    padding: 7px 10px;
+    font-size: 13px;
+  }
+  .phone .teamButtons small {
+    font-size: 11px;
+  }
+  .phone .teamMain .feed .inner {
+    padding-top: 12px;
+    gap: 12px;
+  }
+  .phone .teamMain .teamCopy {
+    font-size: 13px;
+  }
+  .phone .teamMain .topbar {
+    gap: 1px;
+  }
+  .phone .crewPanel .tabs {
+    padding: 0 12px;
+  }
+  .phone .teamMain .tools .thin {
+    font-size: 12px;
+  }
+}
+@media (max-width: 410px) {
+  .phone .teamMain .topbar [data-do="theme"] {
+    display: none;
+  }
+  .phone .teamButtons .square {
+    width: 28px;
+  }
+  .phone .teamButtons small {
+    max-width: 34%;
+  }
+  .phone .crewPanel .tabs button {
+    font-size: 12px;
+    gap: 5px;
+  }
+}
+@media (pointer: coarse) {
+  .crewPanel .toggle,
+  .teamMain button,
+  .crewPanel button {
+    min-height: 44px;
+  }
+}
+
+.promptHint {
+  margin: 4px 0;
+}
+@media (min-width: 420px) and (max-width: 699px) {
+  #demo.crewDemo .actions [data-do="zoom"] {
+    display: inline-flex;
+  }
+}
+@media (max-width: 699px) {
+  #app:not(.phone) .crewPanel .tabs {
+    padding: 0 9px;
+  }
+  #app:not(.phone) .teamMain .feed .inner {
+    padding-top: 26px;
+  }
+}

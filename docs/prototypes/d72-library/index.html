@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luna · Библиотека плагинов</title>
+<link rel="icon" href="../../../apps/desktop/build/icon.svg">
+<link rel="stylesheet" href="../../../apps/desktop/src/renderer/src/styles/tokens.css">
+<link rel="stylesheet" href="library.css">
+</head>
+<body>
+<aside id="side"></aside>
+<main>
+<header><button class="icon menu" data-act="menu" aria-label="Разделы библиотеки"></button><h1>Библиотека</h1><div class="spacer"></div>
+<button data-act="theme" class="icon" aria-label="Сменить тему" title="Сменить тему"></button>
+<button data-act="import" id="import" class="secondary" aria-label="Установить из файла"></button></header>
+<div id="bar">
+<label id="search"><span></span><input id="query" type="search" placeholder="Поиск по названию или задаче" aria-label="Поиск по названию или задаче"><kbd>⌘ K</kbd></label>
+<div id="tabs"></div>
+</div>
+<div id="shelf"></div>
+</main>
+<dialog id="sheet" aria-labelledby="title"></dialog>
+<output id="notice" role="status"></output>
+<script src="../d7-profiles/icons.js"></script>
+<script src="library.js"></script>
+</body>
+</html>

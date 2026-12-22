@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
+  assertTarget,
   LocalSandbox,
   McpManager,
   newToolState,
+  type PluginPolicy,
   readTextBounded,
   toAbsPath,
   userConfigDir,
@@ -18,6 +20,7 @@ import {
 } from "@luna/protocol";
 
 import { withFileLock, writePrivate } from "../config/files.ts";
+import { resolvePluginPolicy } from "../plugins/policy.ts";
 import { piSpec, type Service } from "./pi-pack.ts";
 import { protect, unprotect } from "./secret-win32.ts";
 import { setEnabled } from "./switches.ts";
@@ -56,11 +59,18 @@ function serverSpec(pack: Pack, data: Profile) {
   );
 }
 
-async function probe(pack: Pack, env: Env, data: Profile, signal: AbortSignal) {
+async function probe(
+  pack: Pack,
+  env: Env,
+  data: Profile,
+  signal: AbortSignal,
+  policy: PluginPolicy,
+) {
   const { name, ping } = pack.service;
   const manager = new McpManager(
     { [name]: serverSpec(pack, data) },
     {
+      policy,
       cwd: toAbsPath(pack.root),
       env,
       onWarn: () => {},
@@ -154,11 +164,15 @@ export function serviceProfile(
         throw new ServiceError("service_unavailable");
       return serverSpec(pack, current.data);
     },
-    async run(op: ServiceRequest, workdir: string, signal: AbortSignal) {
+    async run(op: ServiceRequest, workdir: string, signal: AbortSignal, effective?: PluginPolicy) {
       if (op.action === "read") return read().state;
       if (op.action === "test") {
         const current = read();
-        await check(pack, env, prepare(op, current), signal);
+        const data = prepare(op, current);
+        const policy = effective ?? resolvePluginPolicy({ env, offline: false });
+        assertTarget(policy, "mcp", data.url);
+        signal.throwIfAborted();
+        await check(pack, env, data, signal, policy);
         return current.state;
       }
       return withFileLock(`${path}.lock`, () => {

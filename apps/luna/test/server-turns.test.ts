@@ -91,7 +91,28 @@ describe("turns (PY tests/test_server_turns.py)", () => {
       true,
     ]);
     expect(String(tool.detail)).toContain("# Luna");
-    expect(messages[2]).toEqual({ role: "assistant", content: "it parses the config file" });
+    expect(messages[2]).toEqual({
+      role: "assistant",
+      content: "it parses the config file",
+      author: { ref: { scope: "builtin", id: "main" }, name: "Основной" },
+    });
+  });
+
+  test("history preserves the author at the time of each reply", () => {
+    const s = session();
+    const author = {
+      ref: { scope: "user" as const, id: "research" },
+      name: "Исследователь",
+      avatar: 3,
+    };
+    s.append("turn_started", { turn_id: "a", author });
+    add(s, assistantMessage([{ type: "text", text: "Один" }]));
+    s.append("turn_started", { turn_id: "b" });
+    add(s, assistantMessage([{ type: "text", text: "Два" }]));
+    expect(historyEntries(s.records())).toEqual([
+      { role: "assistant", content: "Один", author },
+      { role: "assistant", content: "Два" },
+    ]);
   });
 
   test("history shows only text from block content", () => {

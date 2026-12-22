@@ -447,3 +447,56 @@ describe("offline: /state", () => {
     }
   });
 });
+
+test("offline: CLI test старой записи не запускает неразрешённую программу", async () => {
+  setOffline();
+  const stdout: string[] = [];
+  const spec = {
+    command: process.execPath,
+    args: [join(import.meta.dir, "../../../packages/core/test/fixtures/mcp-echo-server.ts")],
+  };
+  writeFileSync(
+    join(tmp, ".config", "luna", "mcp.json"),
+    JSON.stringify({ mcpServers: { old: spec } }),
+  );
+  expect(
+    await main(["mcp", "test", "old"], {
+      env,
+      cwd: tmp,
+      out: (t) => stdout.push(t),
+      err: () => {},
+    }),
+  ).toBe(1);
+  expect(stdout.join("")).toContain("администратор");
+});
+
+test("offline: предупреждение не повторяет аргументы с секретом", () => {
+  expect(mcpOfflineWarning("npx --token=private-demo-value")).not.toContain("private-demo-value");
+});
+
+test("offline: manage_mcp повторно проверяет запуск после добавления", async () => {
+  const work = join(tmp, "work");
+  mkdirSync(work);
+  setOffline();
+  const bundle = await buildAgent(config({ workdir: work }), {
+    provider: new FakeProvider([]),
+    env,
+    onWarn: () => {},
+  });
+  bundles.push(bundle);
+  const tools = new Map(
+    makeExtensionTools(bundle.live, { env, offline: true }).map((t) => [t.name, t]),
+  );
+  for (let i = 0; i < 2; i++) {
+    const result = await call(tools, "manage_mcp", {
+      action: "add",
+      name: "demo",
+      command: process.execPath,
+      command_args: [
+        join(import.meta.dir, "../../../packages/core/test/fixtures/mcp-echo-server.ts"),
+      ],
+    });
+    expect(result.text).toContain("администратор");
+    expect(bundle.agent.tool("demo_echo")).toBeUndefined();
+  }
+});

@@ -40,6 +40,7 @@ export interface ToolState {
 export const newToolState = (): ToolState => ({ seen: new Set() });
 
 export interface ToolContext {
+  operationRevision?: string | undefined;
   workspace: Workspace;
   signal: AbortSignal;
   sessionId: string;
@@ -80,6 +81,11 @@ export type ToolDef<S extends z.ZodObject> = CommonDef<S> &
   );
 
 export interface Tool {
+  /** Внешнее действие требует разового подтверждения конкретной ревизии. */
+  reviewOperation?(
+    session: Session,
+    args: Record<string, unknown>,
+  ): { description: string; revision: string };
   readonly name: string;
   readonly description: string;
   readonly mutating: boolean;

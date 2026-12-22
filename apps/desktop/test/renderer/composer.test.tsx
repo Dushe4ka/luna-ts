@@ -119,6 +119,7 @@ async function settle(ms = 0) {
 }
 
 interface MountOptions extends FakeOptions {
+  textDraft?: { text: string; literalSummary?: boolean };
   /** Тот же клиент, что у прошлого монтирования. */
   reuse?: ReturnType<typeof fake>;
   busy?: boolean;
@@ -152,6 +153,8 @@ async function mount(opts: MountOptions = {}) {
     view = render(
       <Composer
         client={opts.noClient ? null : f.client}
+        textDraft={opts.textDraft}
+        {...(opts.textDraft ? { onProfiles: () => {} } : {})}
         session={session}
         sessionId={SID}
         workdir={WORKDIR}
@@ -309,6 +312,82 @@ describe("поле ввода: автодополнение", () => {
     m.ui.unmount();
     await mount({ reuse: m });
     expect(m.calls.commands).toEqual([WORKDIR]);
+  });
+
+  test("Черновик сводки показывает адрес только в подробностях получателя", async () => {
+    const m = await mount({
+      textDraft: { text: "Проверить", literalSummary: true },
+      state: {
+        lead_profile: {
+          ref: { scope: "builtin", id: "analyst" },
+          name: "Аналитик",
+          revision: "r2",
+          status: "ready",
+          reviewId: "review-2",
+          recipients: [
+            { role: "main", model: "test", provider: "local", address: "https://local.test" },
+          ],
+        },
+      },
+    });
+    const details = m.ui.getByText("https://local.test").closest("details");
+    expect(details?.open).toBe(false);
+    expect(m.calls.send).toHaveLength(0);
+  });
+
+  test("отказ профиля до SSE сохраняет и обычный текст, и буквальную сводку", async () => {
+    for (const literalSummary of [false, true]) {
+      const textDraft = { text: "Сохранить черновик", literalSummary };
+      const m = await mount({
+        textDraft,
+        state: {
+          lead_profile: {
+            ref: { scope: "builtin", id: "analyst" },
+            name: "Аналитик",
+            revision: "r2",
+            status: "ready",
+            reviewId: "review-2",
+          },
+        },
+        onSend: () => ({ status: "rejected" }),
+      });
+      await m.type("Сохранить черновик");
+      await m.key("Enter");
+      expect(m.calls.send).toHaveLength(1);
+      expect(m.calls.send[0]?.[1]?.expectedProfile).toBe("review-2");
+      expect(!!m.calls.send[0]?.[1]?.literalSummary).toBe(literalSummary);
+      expect(m.input().value).toBe("Сохранить черновик");
+      expect(textDraft.text).toBe("Сохранить черновик");
+      m.ui.unmount();
+    }
+  });
+
+  test("/btw передаёт привязку из состояния сессии, включая явный null", async () => {
+    for (const reviewId of ["review-2", null]) {
+      const f = fake({
+        state: reviewId
+          ? {
+              lead_profile: {
+                ref: { scope: "builtin", id: "analyst" },
+                name: "Аналитик",
+                revision: "r2",
+                status: "ready",
+                reviewId,
+              },
+            }
+          : {},
+      });
+      const calls: unknown[][] = [];
+      f.client.runCommand = async (...args) => {
+        calls.push(args);
+        return result();
+      };
+      const m = await mount({ reuse: f });
+      await m.type("/btw вопрос");
+      await m.key("Enter");
+      expect(calls).toEqual([[SID, "/btw вопрос", WORKDIR, reviewId]]);
+      m.ui.unmount();
+    }
   });
 
   test("slash-команда уходит на сервер, её ответ виден под полем", async () => {

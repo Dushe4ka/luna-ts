@@ -1,6 +1,11 @@
 /** @jsxImportSource react */
 import { useRef, useState } from "react";
-import type { OrbAction, OrbStatus, QuickProps } from "../../../shared/orb.ts";
+import {
+  MAIN_AUTHOR,
+  type OrbAction,
+  type OrbStatus,
+  type QuickProps,
+} from "../../../shared/orb.ts";
 import { MaterialDetails } from "../components/AttachmentCards.tsx";
 import {
   AttachmentGroup,
@@ -9,6 +14,7 @@ import {
 } from "../components/AttachmentGroup.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
+import { OrbName, OrbProfilePicker } from "./OrbProfilePicker.tsx";
 import "./QuickPanel.css";
 
 export const orbStatusLabel: Record<OrbStatus, string> = {
@@ -104,8 +110,27 @@ export function QuickPanel(props: QuickProps) {
   const menu = view === "menu";
   const paused = status === "paused";
   const busy = status === "working" || status === "waiting";
+  const lead = props.speakers?.lead ?? MAIN_AUTHOR;
+  const author = answer && status !== "error" ? props.speakers?.author : undefined;
+  const different =
+    author &&
+    (author.ref.id !== lead.ref.id ||
+      author.ref.scope !== lead.ref.scope ||
+      author.name !== lead.name ||
+      author.avatar !== lead.avatar);
+  const picker = (
+    <OrbProfilePicker
+      key={String(props.panelVisible)}
+      lead={lead}
+      disabled={busy || paused || !!preview}
+      load={props.onProfiles}
+      openChat={() => onAction("history")}
+      focusInput={() => field.current?.focus()}
+    />
+  );
   const mic = prefs.mic && micAvailable;
   const listening = mic && props.listening;
+  const previous = different && !busy && !paused && !listening;
   const attachments = files.map((file) => ({
     key: fileId(file),
     name: file.name,
@@ -138,6 +163,7 @@ export function QuickPanel(props: QuickProps) {
     "data-status": status,
     "data-animate": prefs.motion && prefs.intensity > 0,
     style: {
+      "--quick-height": `${prefs.height}px`,
       width: menu ? 264 : prefs.width,
       maxHeight: preview ? `min(${prefs.height}px, 100dvh)` : prefs.height,
     },
@@ -165,8 +191,17 @@ export function QuickPanel(props: QuickProps) {
   return (
     <section {...shell} aria-label="Быстрая панель" data-view="input">
       <div className="oq-head">
-        <strong>Luna</strong>
-        <span aria-live="polite">{listening ? "Слушаю" : orbStatusLabel[status]}</span>
+        {!different && <strong>Luna</strong>}
+        {different && (
+          <div className="oq-author" title={author.name}>
+            {previous && <small>Прошлый ответ</small>}
+            <OrbName person={author} />
+          </div>
+        )}
+        {!previous && (
+          <span aria-live="polite">{listening ? "Слушаю" : orbStatusLabel[status]}</span>
+        )}
+        {!different && picker}
         {answer && !paused && (
           <button
             type="button"
@@ -264,6 +299,12 @@ export function QuickPanel(props: QuickProps) {
             </button>
           ))}
           {!hasFiles && button("paste", "Из буфера")}
+        </div>
+      )}
+      {different && (
+        <div className="oq-next">
+          <span>Ответит</span>
+          {picker}
         </div>
       )}
       <div className="oq-prompt">

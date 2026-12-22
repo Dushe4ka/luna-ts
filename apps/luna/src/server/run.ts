@@ -31,6 +31,7 @@ import {
   keyFingerprints,
   presetKeyVars,
   readTokenFile,
+  startSourceAuth,
   type TokenFile,
   tokenPath,
   writeTokenFile,
@@ -687,7 +688,9 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     deps.err(`luna serve: cannot listen on 127.0.0.1:${port}: ${message(err)}\n`);
     return 1;
   }
+  let stopSourceAuth: (() => void) | undefined;
   try {
+    stopSourceAuth = startSourceAuth(app.state, server.port ?? port);
     writeTokenFile(
       {
         port: server.port ?? port,
@@ -704,6 +707,7 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     );
     await (deps.wait ?? untilSignal)();
   } finally {
+    stopSourceAuth?.();
     // сначала — ни одного нового соединения (и хода), затем отмена запусков и закрытие
     // runtime'ов, затем закрыть оставшиеся соединения (потоки SSE)
     server.stop(false).catch(() => {});

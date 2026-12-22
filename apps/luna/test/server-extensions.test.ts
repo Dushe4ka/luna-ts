@@ -380,3 +380,72 @@ test("редактор требует доверия и блокирует пу�
   expect(response.status).toBe(400);
   expect(await response.text()).not.toContain("private");
 });
+
+test("service test: local и intranet запрещают адрес ещё до старта менеджера", async () => {
+  const { Hono } = await import("hono");
+  const { McpManager } = await import("@luna/core");
+  const { extensionRoutes } = await import("../src/server/extensions.ts");
+  const routes = new Hono();
+  const service = {
+    name: "demo",
+    prefix: "DEMO_",
+    ping: "demo_ping",
+    title: "Demo",
+    description: "Demo",
+    url: "https://inside.test",
+  };
+  const python = join(tmp, "python", "python.exe");
+  const script = join(tmp, "demo-mcp", "server.py");
+  mkdirSync(join(tmp, "python"));
+  mkdirSync(join(tmp, "demo-mcp"));
+  writeFileSync(join(tmp, "edition.txt"), "closed");
+  writeFileSync(python, "stub");
+  writeFileSync(script, "");
+  const launcher = {
+    command: python,
+    cwd: tmp,
+    args: ["-E", "-s", "-X", "utf8", script],
+    sha256: new Bun.CryptoHasher("sha256").update("stub").digest("hex"),
+    env: ["DEMO_BASE_URL", "DEMO_VERIFY_SSL", "DEMO_TIMEOUT", "DEMO_SESSION_FILE"],
+  };
+  extensionRoutes(routes, app.state, { root: tmp, service, servers: [], skills: [] });
+  const requestService = (op: unknown) =>
+    routes.request("/sessions/a/extensions/service", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(op),
+    });
+  const read = await requestService({ action: "read" });
+  expect(read.status).toBe(200);
+  const { revision } = (await read.json()) as { revision: string };
+  const start = spyOn(McpManager.prototype, "start").mockResolvedValue([]);
+  try {
+    app.state.env.LUNA_PLUGIN_POLICY_FILE = join(tmp, "policy.json");
+    for (const mode of ["local", "intranet"]) {
+      writeFileSync(
+        join(tmp, "policy.json"),
+        JSON.stringify({
+          mode,
+          targets: { mcp: [service.url] },
+          launchers: mode === "local" ? [] : [launcher],
+        }),
+      );
+      const response = await requestService({
+        action: "test",
+        revision,
+        auth: "none",
+        url: "https://outside.test",
+        verify: true,
+        ca: "",
+        user: "",
+        timeout: 60,
+        secret: "",
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "service_unavailable" });
+    }
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    start.mockRestore();
+  }
+});

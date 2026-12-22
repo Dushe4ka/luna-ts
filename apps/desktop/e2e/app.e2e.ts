@@ -572,7 +572,7 @@ test("6. «Проверить подключение» — модель вызы
 
 test("6б. «Доступ»: правило сохраняется (PUT /permissions проходит CORS окна)", async () => {
   const settings = page.getByRole("region", { name: "Настройки" });
-  await settings.getByRole("button", { name: "Доступ" }).click();
+  await settings.getByRole("button", { name: "Доступ", exact: true }).click();
   await settings.getByRole("textbox", { name: "Новое правило: разрешено" }).fill("fs:docs/**");
   await settings.getByRole("button", { name: "Добавить" }).first().click();
   await expect(settings.getByRole("list", { name: "Разрешено" })).toContainText("fs:docs/**");
@@ -587,12 +587,14 @@ test("D3.1. Установка локального скила после под
     "---\nname: demo-skill\ndescription: Local example\n---\nExample",
   );
   const settings = page.getByRole("region", { name: "Настройки" });
-  const open = settings.getByRole("button", { name: "Скилы и MCP" });
+  const open = settings.getByRole("button", { name: "Плагины" });
   await open.click();
   const shot = async (name: string) => {
     if (process.env.LUNA_SCREENSHOTS_DIR)
       await page.screenshot({ path: join(process.env.LUNA_SCREENSHOTS_DIR, `${name}.png`) });
   };
+  const manual = () => settings.getByRole("button", { name: "Добавить вручную" }).click();
+  await manual();
   await expect(settings.getByRole("button", { name: "Подключить сервис" })).toBeEnabled();
   await shot("extensions");
   await expect(settings.getByRole("heading", { name: "Встроенные" })).toHaveCount(0);
@@ -606,6 +608,7 @@ test("D3.1. Установка локального скила после под
   await settings.getByRole("button", { name: "Проверить настройки" }).click();
   await expect(settings.locator("pre")).toContainText("server-filesystem");
   await settings.getByRole("button", { name: "Отмена", exact: true }).click();
+  await manual();
   await settings.getByRole("button", { name: "Научить Luna новому" }).click();
   await settings.getByRole("button", { name: "С компьютера" }).click();
   await settings.getByLabel("Путь к папке").fill(source);
@@ -631,8 +634,10 @@ test("D3.1. Установка локального скила после под
   await expect(dialog).toHaveCount(0);
   await settings.getByText("demo-skill", { exact: true }).click();
   await expect(toggle).not.toBeChecked();
-  await settings.getByRole("button", { name: "Доступ" }).click();
+  await settings.getByRole("button", { name: "К настройкам" }).click();
+  await settings.getByRole("button", { name: "Доступ", exact: true }).click();
   await open.click();
+  await settings.getByRole("button", { name: "Установленные", exact: true }).click();
   await expect(toggle).toBeAttached();
   await expect(toggle).not.toBeChecked();
 });
@@ -641,11 +646,13 @@ test("MCP · сохранение и замена конфигурации бе�
   const settings = page.getByRole("region", { name: "Настройки" });
   const click = async (name: string) => settings.getByRole("button", { name, exact: true }).click();
   const review = async () => click("Проверить настройки");
+  await click("Добавить вручную");
   await click("Подключить сервис");
   await click("GitHub");
   await review();
   await expect(settings.locator("pre")).toContainText("GITHUB_MCP_AUTHORIZATION");
   await click("Отмена");
+  await click("Добавить вручную");
   await click("Подключить сервис");
   await click("У меня есть команда");
   await settings.getByLabel("Имя сервера").fill("demo-local");
@@ -668,6 +675,7 @@ test("MCP · сохранение и замена конфигурации бе�
   await click("Сохранить");
   await expect(toggle).not.toBeChecked();
   await expect(settings.getByText(/Сохранено. Изменения/)).toBeVisible();
+  await click("К настройкам");
 });
 
 test("5. «Без интернета» — под полем ввода «Офлайн»", async () => {
@@ -687,7 +695,7 @@ test("D3.1. Просьба к Luna дополняет черновик без о
   await composer().fill("Мой текст");
   await rail().getByRole("button", { name: "Настройки" }).click();
   const settings = page.getByRole("region", { name: "Настройки" });
-  await settings.getByRole("button", { name: "Скилы и MCP" }).click();
+  await settings.getByRole("button", { name: "Плагины" }).click();
   await settings.getByRole("button", { name: "Попросить Luna" }).click();
   const dialog = page.getByRole("alertdialog");
   await dialog.getByRole("textbox").fill("Нужен календарь");

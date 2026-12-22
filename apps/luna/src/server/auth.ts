@@ -2,8 +2,8 @@
  * Авторизация локального сервера: файл токена, который читают TUI и CLI (порт
  * `PY/luna/server/auth.py`).
  */
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { lstatSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { userConfigDir } from "@luna/core";
 import { writePrivate } from "../config/files.ts";
@@ -103,4 +103,43 @@ export function readTokenFile(env: Env): TokenFile | null {
   } catch {
     return null;
   }
+}
+
+// Отдельно от server.json и окружения, которые доступны обычным клиентам.
+const sourceKeys = new WeakMap<object, Buffer>();
+
+/** Публикуем ключ только после успешного listen, до объявления готовности сервера. */
+export function startSourceAuth(state: { env: Env }, port: number): () => void {
+  const path = join(userConfigDir(state.env), "server-source.key");
+  const key = randomBytes(32);
+  const data = JSON.stringify({ port, secret: key.toString("hex") });
+  const previous = lstatSync(path, { throwIfNoEntry: false });
+  if (previous && !previous.isFile()) throw new Error("Недоступен файл подтверждения выбора");
+  writePrivate(path, data);
+  sourceKeys.set(state, key);
+  return () => {
+    if (sourceKeys.get(state) !== key) return;
+    sourceKeys.delete(state);
+    try {
+      if (readFileSync(path, "utf8") === data) unlinkSync(path);
+    } catch {
+      // При аварийном выходе старый файл всё равно не даёт прав в новом процессе.
+    }
+  };
+}
+
+/** Проверяет подтверждение main и возвращает проверку срока жизни этого запуска. */
+export function authorizeSource(
+  state: object,
+  value: string | undefined,
+): (() => boolean) | undefined {
+  const key = sourceKeys.get(state);
+  if (
+    !key ||
+    !value ||
+    !/^[a-f0-9]{64}$/.test(value) ||
+    !timingSafeEqual(key, Buffer.from(value, "hex"))
+  )
+    return;
+  return () => sourceKeys.get(state) === key;
 }

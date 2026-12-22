@@ -19,6 +19,7 @@ import { captureReviewBase, type TaskTree } from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
+import { forNewSession } from "./profiles.ts";
 import { gitError, taskTree, treeForPath } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
 import { INTERRUPTED, sessionTitle } from "./status.ts";
@@ -249,6 +250,21 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       workdir = toAbsPath(resolve(raw));
     }
     let tree: TaskTree | undefined = personal ? undefined : treeForPath(state.log, workdir);
+    if (
+      body.profile !== undefined &&
+      (provider !== null || model !== null || access !== null || yolo)
+    )
+      return c.json({ error: "profile_invalid" }, 400);
+    const leadProfile =
+      body.profile === undefined
+        ? undefined
+        : forNewSession(
+            state.env,
+            workdir,
+            personal || workdir === personalKey(state.env) ? null : (tree?.projectRoot ?? workdir),
+            body.profile,
+          );
+    if (leadProfile instanceof Response) return leadProfile;
     if (isolated) {
       if (tree) return gitError(new Error("unsafe_branch"));
       try {
@@ -273,7 +289,11 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       if (denied) return denied;
     }
     const id = state.log.create(workdir, {
-      meta: { ...(tree ? { taskTree: tree } : {}), ...(reviewBase ? { reviewBase } : {}) },
+      meta: {
+        ...(leadProfile ? { leadProfile } : {}),
+        ...(tree ? { taskTree: tree } : {}),
+        ...(reviewBase ? { reviewBase } : {}),
+      },
     });
     state.runtimes.configure(id, workdir, {
       provider,

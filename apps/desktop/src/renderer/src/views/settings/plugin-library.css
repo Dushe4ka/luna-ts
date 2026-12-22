@@ -1,0 +1,127 @@
+.pl-library {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.pl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+.pl-actions .st-field {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.pl-library :is(.btn, summary, .st-input, .pl-check) {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+}
+.pl-library .btn {
+  height: auto;
+  min-width: 0;
+}
+.pl-list {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  overflow: hidden;
+}
+.pl-pane {
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+}
+.pl-pane > button {
+  justify-self: start;
+}
+.pl-part {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+.pl-part + .pl-part {
+  border-top: 1px solid var(--border);
+}
+.pl-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  cursor: pointer;
+}
+.pl-check input {
+  accent-color: var(--accent);
+  flex: none;
+}
+.pl-check:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -3px;
+}
+.pl-library summary {
+  cursor: pointer;
+  line-height: 1.5;
+  padding-block: var(--space-3);
+  font-weight: 600;
+}
+.pl-library :is(pre, code, p, .pl-part span) {
+  user-select: text;
+  white-space: pre-wrap;
+  margin: 0;
+}
+.pl-library pre {
+  font-family: var(--font-mono);
+  background: var(--surface);
+  padding: var(--space-3);
+}
+@container (max-width: 26rem) {
+  .pl-actions,
+  .pl-actions .btn {
+    flex: 1 1 auto;
+  }
+  .pl-actions .st-field {
+    flex-basis: 100%;
+  }
+  .pl-part {
+    padding: var(--space-3);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-library :is(button, input, select, summary) {
+    animation: none;
+    transition: none;
+  }
+}
+
+.pl-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--control-h);
+  height: var(--control-h);
+  border-radius: var(--radius);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+.pl-icon[data-tone="ai"] {
+  color: var(--ai);
+}
+.pl-icon[data-tone="success"] {
+  color: var(--success);
+}
+.pl-icon[data-tone="warning"] {
+  color: var(--warning);
+}
+.pl-icon[data-tone="full-access"] {
+  color: var(--full-access);
+}
+.pl-icon[data-tone="text"] {
+  color: var(--text);
+}

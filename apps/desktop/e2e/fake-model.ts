@@ -28,6 +28,13 @@ export class Gate {
   }
 }
 
+export interface ModelTurn {
+  users: string[];
+  system: string;
+  tools: string[];
+  contains(marker: string): boolean;
+}
+
 export interface FakeModel {
   /** Адрес для `[provider.custom.fake] base_url`. */
   baseUrl: string;
@@ -35,6 +42,10 @@ export interface FakeModel {
   inFlight(): number;
   maxInFlight(): number;
   calls(): number;
+  /** Все обращения, в том числе список моделей и нераспознанные маршруты. */
+  requests(): number;
+  /** Только для проверок маршрутизации. Журнал остаётся в памяти теста. */
+  observe(listener: (turn: ModelTurn) => void): void;
   lastUser(): string;
   /** Запросы с текстом пользователя, содержащим `marker`, ждут `open()` ворот. */
   hold(marker: string): Gate;
@@ -256,7 +267,47 @@ function callId(reply: Extract<Reply, { tool: string }>): string {
   return reply.tool === "canvas" ? `call_canvas_${reply.args.action}` : "call_e2e_1";
 }
 
-/** Что ответить: проверка — вызов `ping`; «напиши файл X» — `write_file`; иначе — текст. */
+const assignments = [
+  {
+    request: "проверь продажи за март",
+    args: {
+      key: "builtin-analyst",
+      goal: "Сложи продажи двух отделов",
+      done: "Укажи сумму в рублях",
+      materials: ["Север 17, Юг 25"],
+    },
+    result: "Сумма по отделам — 42 рубля.",
+    summary: "По проверке аналитика продажи за март составили 42 рубля.",
+  },
+  {
+    request: "Попроси разового специалиста подобрать название отчёта за март",
+    args: {
+      key: "temporary",
+      name: "Специалист",
+      instructions: "Придумывай короткие заголовки",
+      goal: "Назови отчёт за март",
+      done: "Предложи один вариант",
+      materials: [],
+    },
+    result: "Мой вариант — «Итоги марта».",
+    summary: "Специалист предложил название «Итоги марта».",
+  },
+];
+
+/** D7.1. Итог координатора доступен только после возврата ответа исполнителя через delegate. */
+function assignmentReply(said: string, last: Json | undefined, tools: string[]): Reply | undefined {
+  for (const { request, args, result, summary } of assignments) {
+    if (said.includes(args.goal)) return { text: result };
+    if (!said.includes(request)) continue;
+    if (last?.role === "tool") {
+      return {
+        text: textOf(last.content).includes(result) ? summary : "Нет результата поручения.",
+      };
+    }
+    if (tools.includes("delegate")) return { tool: "delegate", args };
+  }
+}
+
 function decide(body: Json): Reply {
   const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
   const last = messages.at(-1);
@@ -264,6 +315,8 @@ function decide(body: Json): Reply {
   if (tools.includes("ping")) return { tool: "ping", args: {} };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  const assignment = assignmentReply(said, last, tools);
+  if (assignment) return assignment;
   if (tools.includes("canvas")) {
     const reply = canvasReply(said, last);
     if (reply) return reply;
@@ -383,6 +436,8 @@ function jsonReply(res: ServerResponse, reply: Reply): void {
 export async function startFakeModel(): Promise<FakeModel> {
   let inFlight = 0;
   let calls = 0;
+  let requests = 0;
+  let observe: ((turn: ModelTurn) => void) | undefined;
   let maxInFlight = 0;
   let lastUser = "";
   const holds = new Map<string, Gate>();
@@ -391,6 +446,7 @@ export async function startFakeModel(): Promise<FakeModel> {
 
   const server = createServer((req, res) => {
     void (async () => {
+      requests++;
       const url = req.url ?? "";
       if (req.method === "GET" && url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
@@ -411,8 +467,18 @@ export async function startFakeModel(): Promise<FakeModel> {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       try {
-        const body = JSON.parse(await readBody(req)) as Json;
+        const raw = await readBody(req);
+        const body = JSON.parse(raw) as Json;
         const messages = Array.isArray(body.messages) ? (body.messages as Json[]) : [];
+        observe?.({
+          users: messages.filter((m) => m.role === "user").map((m) => textOf(m.content)),
+          system: messages
+            .filter((m) => m.role === "system")
+            .map((m) => textOf(m.content))
+            .join("\n"),
+          tools: toolNames(body),
+          contains: (marker) => raw.includes(marker),
+        });
         const said = messages.map((m) => (m.role === "user" ? textOf(m.content) : "")).join("\n");
         lastUser = textOf(messages.findLast((m) => m.role === "user")?.content).slice(0, 16384);
         for (const [marker, gate] of holds) {
@@ -443,6 +509,10 @@ export async function startFakeModel(): Promise<FakeModel> {
     inFlight: () => inFlight,
     maxInFlight: () => maxInFlight,
     calls: () => calls,
+    requests: () => requests,
+    observe(listener) {
+      observe = listener;
+    },
     lastUser: () => lastUser,
     hold(marker) {
       const gate = new Gate();

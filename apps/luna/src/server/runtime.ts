@@ -7,6 +7,7 @@
  * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
  * здесь — только состояние сессии вокруг них.
  */
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -21,6 +22,7 @@ import {
   type MaterialStore,
   type Provider,
   RateGate,
+  type RunnableAgent,
   realpathLoose,
   Session,
   type SessionInfo,
@@ -30,10 +32,21 @@ import {
   UndoJournal,
   userStateDir,
 } from "@luna/core";
-import type { ImageBlock, Material, MaterialReading, TurnEvent } from "@luna/protocol";
+import type {
+  ImageBlock,
+  LeadProfile,
+  Material,
+  MaterialReading,
+  ProfileBinding,
+  TurnEvent,
+} from "@luna/protocol";
 import { type AgentBundle, ATTACHMENT_TEXT_LIMIT, attachmentWindow, buildAgent } from "../agent.ts";
 import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
+import { mainPlugins } from "../plugins/bindings.ts";
+import { displayBinding, readBinding } from "../profiles/binding.ts";
+import { type ProfileContext, type ReviewedProfile, resolveProfile } from "../profiles/resolve.ts";
+import { ProfileStore } from "../profiles/store.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
 import { ActivityTracker } from "./activity.ts";
@@ -135,7 +148,7 @@ export async function attachmentContext(
 }
 
 /** У fork нет taskTree. Родителей в той же папке читаем по первичному ключу. */
-function slotProjectRoot(log: EventLog, info: SessionInfo): string | undefined {
+export function slotProjectRoot(log: EventLog, info: SessionInfo): string | undefined {
   let current: SessionInfo | null = info;
   while (current && current.workdir === info.workdir) {
     const tree = taskTree(current);
@@ -204,6 +217,24 @@ export class SessionRuntime {
   /** Текущий ход и его фоновые задачи продолжают работать со старым агентом. */
   invalidateExtensions(): void {
     this.extensionVersion++;
+    void this.releaseInvalidated().catch(() => console.warn("Could not close invalidated profile"));
+  }
+
+  private async releaseInvalidated(): Promise<void> {
+    if (
+      (!this.bundleProfile && !this.bundleValue?.pluginRevision) ||
+      !this.extensionsPending ||
+      this.lock.locked ||
+      this.session.busy
+    )
+      return;
+    await this.bundleLock.run(async () => {
+      const old = this.bundleValue;
+      if (!old || !this.extensionsPending || this.lock.locked || this.session.busy) return;
+      this.bundleValue = null;
+      this.bundleProfile = null;
+      await this.retireBundle(old);
+    });
   }
 
   get extensionsPending(): boolean {
@@ -322,12 +353,154 @@ export class SessionRuntime {
     return this.bundleValue;
   }
 
+  /** Повторная проверка нужна и в другом процессе, например при возобновлении через ACP. */
+  binding(): ProfileBinding | null {
+    const info = this.session.log.info(this.id);
+    if (!info) throw new SessionDeleting(this.id);
+    try {
+      return readBinding(info.meta);
+    } catch {
+      throw new LunaConfigError("Профиль чата повреждён. Выберите профиль заново.");
+    }
+  }
+
+  profileContext(config = this.baseConfig()): ProfileContext {
+    return {
+      config,
+      env: this.env,
+      root: this.workdir === personalKey(this.env) ? null : (this.slotProjectRoot ?? this.workdir),
+    };
+  }
+
+  /** Для /state достаточно одного чтения конфигурации и доступных компонентов. */
+  displayState(): { cfg: LunaConfig; profile?: LeadProfile } {
+    let bound: ProfileBinding | null = null;
+    try {
+      bound = this.binding();
+      if (!bound) {
+        const cfg = this.baseConfig();
+        this.lastGood = cfg;
+        return { cfg };
+      }
+      const context = this.profileContext();
+      const current = displayBinding(bound, new ProfileStore(this.env).list(context.root));
+      const { card, config } = resolveProfile(bound.record, context);
+      const blocked =
+        card.reviewId !== bound.reviewId || !!card.missing.length || !!card.blocked.length;
+      if (!blocked) this.lastGood = config;
+      return {
+        cfg: config,
+        profile: blocked
+          ? { ...current, status: "blocked" }
+          : { ...current, recipients: card.recipients },
+      };
+    } catch {
+      const cfg = this.withSession(defaultConfig(this.workdir));
+      if (!bound && !Object.hasOwn(this.session.log.info(this.id)?.meta ?? {}, "leadProfile"))
+        return { cfg };
+      return {
+        cfg,
+        profile: {
+          ref: bound?.record.ref ?? { scope: "user", id: "invalid" },
+          revision: bound?.record.revision ?? "invalid",
+          reviewId: bound?.reviewId ?? "invalid",
+          name: bound?.record.spec.name ?? "Недоступный профиль",
+          status: "blocked",
+        },
+      };
+    }
+  }
+
+  /** Никаких сетевых запросов. Для старых чатов нет загрузки каталога. */
+  resolvedProfile(): ReviewedProfile | undefined {
+    const binding = this.binding();
+    if (!binding) return undefined;
+    const resolved = resolveProfile(binding.record, this.profileContext());
+    const { card } = resolved;
+    if (card.reviewId !== binding.reviewId || card.blocked.length || card.missing.length)
+      throw new LunaConfigError(
+        "Настройки профиля изменились. Проверьте модель и подключения перед отправкой.",
+      );
+    return resolved;
+  }
+
+  acceptsPluginRecipients(connections: readonly string[]): boolean {
+    const prior = this.session.log.info(this.id)?.meta.pluginRecipients;
+    return (
+      !connections.length ||
+      (Array.isArray(prior) && connections.every((key) => prior.includes(key)))
+    );
+  }
+
+  /** Исторический диалог нельзя передать новому получателю через неявный Main. */
+  private mainSnapshot() {
+    const current = mainPlugins(this.profileContext(this.lastGood ?? defaultConfig(this.workdir)));
+    const { log } = this.session;
+    if (
+      (log.hasEvents(this.id) || this.hasPendingContext) &&
+      !this.acceptsPluginRecipients(current.connections)
+    )
+      throw new LunaConfigError(
+        "Получатели MCP изменились. Начните новый чат или отключите подключение.",
+      );
+    return current;
+  }
+
+  private bundleProfile: string | null = null;
+
+  async bindProfile(binding: ProfileBinding, recipientIds?: string[]): Promise<void> {
+    await this.bundleLock.run(async () => {
+      this.session.log.setMeta(this.id, {
+        leadProfile: binding,
+        profileRecipients: recipientIds && { route: binding.reviewId, ids: recipientIds },
+      });
+      const old = this.bundleValue;
+      this.bundleValue = null;
+      this.bundleProfile = null;
+      if (old) await old.close().catch(() => console.warn("Could not close previous profile"));
+    });
+  }
+
+  // Только следующий bundle после beginTurn готовит схемы. Просмотр и /reload не запускают MCP.
+  private preparation: AbortController | null = null;
+
+  cancelPreparation(): boolean {
+    if (!this.preparation || this.preparation.signal.aborted) return false;
+    this.preparation.abort(new LunaConfigError("Подготовка хода отменена."));
+    return true;
+  }
+
   /** Бандл агента сессии; собирается при первом обращении. */
   bundle(): Promise<AgentBundle> {
-    return this.bundleLock.run(async () => {
-      if (this.bundleValue === null) this.bundleValue = await this.build(this);
-      return this.bundleValue;
-    });
+    const turn = this.preparation;
+    return this.bundleLock
+      .run(async () => {
+        turn?.signal.throwIfAborted();
+        const active = this.binding()?.reviewId ?? null;
+        // Изменения из другого процесса не вызывают invalidateExtensions().
+        const previous = this.bundleValue?.pluginRevision;
+        const changed =
+          !active && previous !== undefined && this.mainSnapshot().revision !== previous;
+        if (this.bundleValue && (active !== this.bundleProfile || changed)) {
+          if (this.hasLiveTasks) throw new LunaConfigError("Дождитесь завершения поручений.");
+          const old = this.bundleValue;
+          this.bundleValue = null;
+          await old.close();
+        }
+        if (this.bundleValue === null) {
+          this.bundleValue = await this.build(this);
+          this.bundleProfile = active;
+        } else if (active) this.resolvedProfile();
+        if (turn && this.preparation === turn) {
+          turn.signal.throwIfAborted();
+          await this.bundleValue.preparePlugins?.(this.id, turn.signal);
+          turn.signal.throwIfAborted();
+        }
+        return this.bundleValue;
+      })
+      .finally(() => {
+        if (this.preparation === turn) this.preparation = null;
+      });
   }
 
   /**
@@ -337,11 +510,15 @@ export class SessionRuntime {
    * без песочницы, хуков и pipeline проекта). Отличие от Python: там неверный конфиг молча
    * заменяется конфигом по умолчанию.
    */
-  config(): LunaConfig {
+  baseConfig(): LunaConfig {
     const base = loadConfig({ cli: { workdir: this.workdir }, env: this.env, cwd: this.workdir });
-    const cfg = this.withSession(base);
-    this.lastGood = cfg;
     this.lastConfigAccess = base.access;
+    return this.withSession(base);
+  }
+
+  config(): LunaConfig {
+    const cfg = this.resolvedProfile()?.config ?? this.baseConfig();
+    this.lastGood = cfg;
     return cfg;
   }
 
@@ -351,10 +528,57 @@ export class SessionRuntime {
    * `.luna.toml` посреди хода уровень не меняет, а политика не перечитывает конфиг на каждом
    * вызове инструмента.
    */
-  beginTurn(): LunaConfig {
-    const cfg = this.config();
+  beginTurn({ deferRecipients = false } = {}): LunaConfig {
+    const profile = this.resolvedProfile();
+    const cfg = profile?.config ?? this.baseConfig();
+    this.lastGood = cfg;
     this.turnConfigAccess = this.lastConfigAccess;
+    // Старую историю без подтверждённого маршрута никогда не приписываем текущим настройкам.
+    const log = this.session.log;
+    const meta = log.info(this.id)?.meta;
+    const implicit = profile ? undefined : this.mainSnapshot();
+    if (meta && !log.hasEvents(this.id)) {
+      if (profile) {
+        if (!meta.profileRecipients)
+          log.setMeta(this.id, {
+            profileRecipients: { route: profile.card.reviewId, ids: profile.recipientIds },
+          });
+      } else if (implicit && !deferRecipients && !Object.hasOwn(meta, "initialRoute")) {
+        // Прямые вызовы сохраняют исходный маршрут для fork. До ответа он
+        // не подтверждает доступ и не должен включать legacy-проверку.
+        log.setMeta(this.id, {
+          initialRoute: this.routeKey(cfg),
+          profileRecipients: null,
+          ...(implicit.connections.length ? { pluginRecipients: implicit.connections } : {}),
+        });
+      }
+    }
+    this.preparation = new AbortController();
     return cfg;
+  }
+
+  /** Хеш настроек доступен без обращения к каталогу, ключам и инструментам. */
+  routeKey(cfg: LunaConfig): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          cfg.provider,
+          cfg.model,
+          cfg.roles,
+          cfg.customProviders,
+          cfg.subagentsModels,
+          this.env.OLLAMA_HOST,
+          this.env.YANDEX_FOLDER_ID,
+        ]),
+      )
+      .digest("hex");
+  }
+  get hasPendingContext(): boolean {
+    return !!(
+      this.state.pinned.paths.length ||
+      this.state.pendingDiagnostics ||
+      this.session.hasQueuedInput
+    );
   }
 
   /**
@@ -458,12 +682,20 @@ export class SessionRuntime {
    */
   async rebuild(): Promise<void> {
     const old = await this.bundleLock.run(async () => {
-      const fresh = await this.build(this);
+      const active = this.binding()?.reviewId ?? null;
+      const fresh = await this.build(this).catch((error) => {
+        this.preparation = null;
+        throw error;
+      });
+      this.bundleProfile = active;
       const previous = this.bundleValue;
       this.bundleValue = fresh;
       return previous;
     });
-    if (old === null) return;
+    if (old !== null) await this.retireBundle(old);
+  }
+
+  private async retireBundle(old: AgentBundle): Promise<void> {
     const owners = this.liveOwners(old);
     if (owners.length === 0) {
       await old.close();
@@ -496,6 +728,10 @@ export class SessionRuntime {
   }
 
   private async switchTo(provider: string | null, model: string | null): Promise<void> {
+    if (this.binding())
+      throw new LunaConfigError(
+        "Выберите модель в настройках профиля. Для другого сервера начните новый чат.",
+      );
     const previous = [this.state.provider, this.state.model] as const;
     this.state.provider = provider;
     this.state.model = model;
@@ -531,14 +767,49 @@ export class SessionRuntime {
    */
   async fork(): Promise<Session> {
     const { slotProjectRoot } = this;
-    if (!slotProjectRoot) return this.session.fork();
-    // Удаление родителя обнуляет parentId. Сохраняем только связь для лимита,
-    // без taskTree, который участвует в проверке доверия и управлении веткой.
-    return this.session.log.transaction(() => {
-      const child = this.session.fork();
-      this.session.log.setMeta(child.id, { slotProjectRoot });
-      return child;
+    const { provider, model, access, plan } = this.state;
+    // Копируем только явные настройки сессии. Уровень из папки остаётся динамическим.
+    const inherit = provider !== null || model !== null || access !== null || plan;
+    const { log } = this.session;
+    const child = log.transaction(() => {
+      const leadProfile = this.binding();
+      const { initialRoute, pluginRecipients, profileRecipients } = log.info(this.id)?.meta ?? {};
+      const branch = this.session.fork();
+      // После удаления родителя останется связь для лимита, без полномочий taskTree.
+      if (slotProjectRoot || leadProfile || initialRoute || inherit || pluginRecipients) {
+        log.setMeta(branch.id, {
+          ...(slotProjectRoot ? { slotProjectRoot } : {}),
+          ...(profileRecipients !== undefined ? { profileRecipients } : {}),
+          ...(Array.isArray(pluginRecipients) ? { pluginRecipients } : {}),
+          ...(leadProfile ? { leadProfile } : {}),
+          ...(typeof initialRoute === "string" ? { initialRoute } : {}),
+          ...(inherit ? { forkStatePending: true } : {}),
+        });
+      }
+      return branch;
     });
+    if (!inherit) return child;
+
+    // SessionStateStore пишет через другое соединение с luna.db и может подавить ошибку.
+    // До проверки записи ветку нельзя запускать с настройками папки вместо родительских.
+    try {
+      const state = this.store.load(child.id, this.workdir);
+      this.store.save({ ...state, provider, model, access, plan });
+      const saved = this.store.load(child.id, this.workdir);
+      if (
+        saved.provider !== provider ||
+        saved.model !== model ||
+        saved.access !== access ||
+        saved.plan !== plan
+      ) {
+        throw new LunaConfigError("Не удалось сохранить настройки ветки чата.");
+      }
+      log.setMeta(child.id, { forkStatePending: undefined });
+      return child;
+    } catch (error) {
+      log.delete(child.id);
+      throw error;
+    }
   }
 
   /** Включить или выключить режим плана (политика читает его на каждом вызове). */
@@ -633,6 +904,7 @@ export class SessionRuntime {
    * старых бандлов дожидаются (отменённые задачи их отпускают).
    */
   async aclose(): Promise<void> {
+    this.cancelPreparation();
     this.unsubscribe();
     await this.background.shutdown();
     // под блокировкой: идущая сборка не оставит незакрытую песочницу
@@ -797,6 +1069,7 @@ export class RuntimeRegistry {
     const info = this.log.info(sessionId);
     if (info === null) this.log.create(resolved, { id: sessionId });
     else if (info.workdir !== resolved) throw new WorkdirMismatch(sessionId);
+    else if (info.meta.forkStatePending === true) throw new SessionDeleting(sessionId);
     const ready = this.load(sessionId, resolved);
     this.loading.set(sessionId, { workdir: resolved, ready });
     try {
@@ -827,7 +1100,7 @@ export class RuntimeRegistry {
     }
     // пока открывался журнал, сессию могли удалить
     const info = this.log.info(sessionId);
-    if (this.deleting.has(sessionId) || info === null) {
+    if (this.deleting.has(sessionId) || info === null || info.meta.forkStatePending === true) {
       throw new SessionDeleting(sessionId);
     }
     const runtime = new SessionRuntime(state, Session.open(this.log, sessionId, { undo }), {
@@ -877,13 +1150,20 @@ export class RuntimeRegistry {
   }
 }
 
-/** Runtime запроса или ответ-ошибка (`400 workdir_mismatch`, `409 session_busy`). */
+/** Внешний клиент может открыть самостоятельный разговор или /fork, но не сессию исполнителя. */
+export function isChatSession(info: SessionInfo): boolean {
+  return info.meta.kind !== "subagent" && (info.parentId === null || info.meta.kind === "fork");
+}
+
+/** Runtime запроса или ответ-ошибка. Неизвестный id по-прежнему может создать новый чат. */
 export async function runtimeFor(
   registry: RuntimeRegistry,
   sessionId: string,
   workdir: string,
 ): Promise<SessionRuntime | Response> {
   try {
+    const info = registry.log.info(sessionId);
+    if (info && !isChatSession(info)) return Response.json({ error: "not_found" }, { status: 404 });
     return await registry.get(sessionId, workdir);
   } catch (err) {
     if (err instanceof WorkdirMismatch) {
@@ -909,13 +1189,50 @@ export interface SessionBuildOptions {
   slots?: SlotGate;
 }
 
+// Конфиг, ключи и MCP могут измениться до следующего /reload. Храним только
+// отпечатки, вычисленные при сборке именно этого агента.
+const mainRecipients = new WeakMap<
+  RunnableAgent,
+  { route: string; ids: string[]; connections: string[] }
+>();
+
+/** Незавершённый ход мог оставить в журнале текст, которого нет у прежней модели. */
+export function trackRecipients(agent: RunnableAgent, session: Session): (() => void) | undefined {
+  const snapshot = mainRecipients.get(agent);
+  if (!snapshot) return;
+  const { route, ids, connections } = snapshot;
+  session.log.setMeta(session.id, {
+    initialRoute: route,
+    pluginRecipients: connections,
+    profileRecipients: null,
+  });
+  return () => session.log.setMeta(session.id, { profileRecipients: { route, ids } });
+}
+
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
 export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
   const { env, providerFactory } = opts;
   // один gate на процесс сервера: все сессии делят темп запросов к моделям
   const gate = opts.gate ?? new RateGate(null);
-  return (runtime) =>
-    buildAgent(runtime.config(), {
+  return async (runtime) => {
+    const profile = runtime.resolvedProfile();
+    const config = profile?.config ?? runtime.config();
+    const route = runtime.routeKey(config);
+    const context = runtime.profileContext(config);
+    const main = profile ? undefined : mainPlugins(context);
+    const ids = main && resolveProfile(main.record, context, main.items).recipientIds;
+    const bundle = await buildAgent(config, {
+      defaultAuthor: { ref: { scope: "builtin", id: "main" }, name: "Основной" },
+      pluginRoot: context.root,
+      assignmentContext: () => {
+        const ctx = runtime.profileContext();
+        const current = runtime.resolvedProfile();
+        const active = current?.config ?? ctx.config;
+        if (current?.card.reviewId !== profile?.card.reviewId || runtime.routeKey(active) !== route)
+          throw new LunaConfigError("Профиль изменился.");
+        return { ...ctx, config: active };
+      },
+      ...(profile ? { profile } : {}),
       ...(providerFactory ? { provider: () => providerFactory(runtime) } : {}),
       env,
       gate,
@@ -959,4 +1276,8 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
         () => runtime.pipelineConfig() as LunaConfig,
       ),
     });
+    if (main && ids)
+      mainRecipients.set(bundle.agent, { route, ids, connections: main.connections });
+    return bundle;
+  };
 }

@@ -13,6 +13,7 @@ import {
 } from "../state/projects.ts";
 import { type SessionCache, sessionKey } from "../state/session-cache.ts";
 import { deleteDrafts, invalidFile, prepareMaterials, sameFiles } from "./orbMaterial.ts";
+import { useOrbProfiles } from "./useOrbProfiles.ts";
 
 interface Options {
   client: LunaClient | null;
@@ -77,6 +78,15 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     error ||
     (view?.error ? taskErrorText(view.error) : "") ||
     (row?.status === "error" ? taskErrorText(row.error ?? "") : "");
+  const project = projects.selectedItem ?? projects.rail.find((item) => item.kind === "personal");
+  const profile = useOrbProfiles(
+    cache ? client : null,
+    project,
+    task?.project === project?.key ? task : null,
+    projects.openedTask,
+    !failure && last?.kind === "assistant" && answer ? last.author : undefined,
+    busy || waiting,
+  );
   const status: OrbStatus = waiting
     ? "waiting"
     : busy
@@ -129,8 +139,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     message: { text: string; files: File[] } | null,
     accepted: () => void,
   ): Promise<boolean> {
-    if (operation.current || busy || waiting) return false;
-    const project = projects.selectedItem ?? projects.rail.find((item) => item.kind === "personal");
+    if (operation.current || profile.applying.current || busy || waiting) return false;
     if (!client || !cache || !project?.exists || (project.kind === "project" && !project.workdir)) {
       setError("Для отправки нужен доступный проект и подключение к Luna.");
       return false;
@@ -154,13 +163,18 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     try {
       let target = task;
       if (!message || !target || target.project !== project.key) {
+        const options = profile.choice ? { profile: profile.choice } : {};
         let made: OpenTask;
-        if (project.kind === "personal") made = await client.createPersonalSession();
+        if (project.kind === "personal") made = await client.createPersonalSession(options);
         else if (project.workdir)
-          made = { id: await client.createSession(project.workdir), workdir: project.workdir };
+          made = {
+            id: await client.createSession(project.workdir, options),
+            workdir: project.workdir,
+          };
         else return false;
         if (cache.disposed || signal.aborted) return false;
         target = { ...made, project: project.key };
+        profile.created(project.key, target.id);
         setTask(target);
         setOpening(null);
         pending.current = null;
@@ -210,6 +224,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
       };
       const result = await feed.send(text, {
         clientMessageId,
+        expectedProfile: profile.expected,
         onAccepted: confirm,
         ...(materials.length ? { materialIds, materials } : {}),
       });
@@ -221,10 +236,16 @@ export function useOrbChat({ client, sessions, projects }: Options) {
       if (result.status === "rejected") {
         pending.current = null;
         await deleteDrafts(client, id, materialIds);
-        problem =
-          result.error?.status === 422
-            ? "Эта модель не принимает изображения."
-            : "Не удалось отправить сообщение.";
+        if (result.error?.code === "profile_conflict") {
+          await profile.refreshProfile();
+          problem = "Профиль изменился. Проверьте, кто ответит, и отправьте ещё раз.";
+        } else if (result.error?.code?.startsWith("profile_")) {
+          problem = "Профиль недоступен. Выберите другой профиль.";
+        } else
+          problem =
+            result.error?.status === 422
+              ? "Эта модель не принимает изображения."
+              : "Не удалось отправить сообщение.";
       }
       setError(problem);
       return false;
@@ -265,6 +286,9 @@ export function useOrbChat({ client, sessions, projects }: Options) {
 
   return {
     status,
+    speakers: profile.speakers,
+    profiles: profile.profiles,
+    refreshProfile: profile.refreshProfile,
     answer: busy || waiting ? answer : failure || cancelled || answer,
     taskId: task?.id ?? null,
     send,

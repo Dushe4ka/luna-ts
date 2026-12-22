@@ -779,6 +779,81 @@ export class UndoJournal {
     });
   }
 
+  /**
+   * Групповая правка. До начала записи отказ снимает только новые регистрации:
+   * иначе /undo мог бы отменить чужую правку, ставшую причиной конфликта.
+   * check и write выполняются под блокировкой журнала и не должны брать её снова.
+   */
+  async withRecordedWrites(
+    turnId: string,
+    paths: readonly string[],
+    batch: {
+      record: () => Promise<void>;
+      check: () => Promise<void>;
+      write: () => Promise<void>;
+    },
+  ): Promise<void> {
+    const unavailable = new UndoDisabled("undo is missing the active turn or its snapshot");
+    const active = (data: JournalData) => {
+      const turn = data.turns.at(-1);
+      return turn?.turn_id === turnId && turn.end_tree === undefined && turn.end === undefined
+        ? turn
+        : undefined;
+    };
+    const initial = active(this.load());
+    if (!initial || (this.isGit && !initial.pre_tree)) throw unavailable;
+    const prior = new Set(this.isGit ? initial.paths : Object.keys(initial.files ?? {}));
+    const added = new Set(paths.filter((path) => !prior.has(path)));
+    let writing = false;
+    try {
+      // beforeWrite сам берёт блокировку журнала для каждого пути.
+      await batch.record();
+      await this.locked(async () => {
+        const turn = active(this.load());
+        if (!turn || turn.ts !== initial.ts) throw unavailable;
+        if (this.isGit) {
+          const pre = turn.pre_tree;
+          if (
+            !pre ||
+            pre !== initial.pre_tree ||
+            !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(pre) ||
+            !paths.every((path) => turn.paths?.includes(path)) ||
+            (await git(this.shadow, ["cat-file", "-t", pre], {
+              env: { GIT_NO_REPLACE_OBJECTS: "1" },
+            })) !== "tree"
+          )
+            throw unavailable;
+        } else {
+          for (const path of paths) {
+            const image = own(turn.files ?? {}, path);
+            if (
+              !image ||
+              !(
+                image.kind === "absent" ||
+                (image.kind === "bytes" && typeof image.data === "string")
+              )
+            )
+              throw unavailable;
+          }
+        }
+        await batch.check();
+        writing = true;
+        await batch.write();
+      });
+    } finally {
+      if (!writing && added.size) {
+        await this.locked(async () => {
+          const data = this.load();
+          const turn = active(data);
+          if (!turn || turn.ts !== initial.ts) return;
+          if (this.isGit && turn.paths) turn.paths = turn.paths.filter((p) => !added.has(p));
+          if (!this.isGit && turn.files) for (const path of added) delete turn.files[path];
+          this.save(data);
+        });
+      }
+    }
+  }
+
   /** В этом ходе шла shell-команда (она может тронуть любой файл). */
   async noteCommand(turnId: string): Promise<void> {
     if (!this.exists()) return;

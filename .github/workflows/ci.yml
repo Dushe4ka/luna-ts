@@ -62,7 +62,7 @@ jobs:
       # e2e: собранное окно (app://) + сервер `bun apps/luna/src/cli.ts` + поддельная модель
       # на 127.0.0.1; временные HOME/XDG/APPDATA — настоящие настройки раннера не трогаются
       - run: bun run desktop:e2e
-      - name: D6 on packaged macOS
+      - name: D6 and D7 on packaged macOS
         if: runner.os == 'macOS'
         shell: bash
         working-directory: apps/desktop
@@ -72,8 +72,8 @@ jobs:
           test "${#binary[@]}" -eq 1 && test -x "${binary[0]}" || exit 1
           export LUNA_TEST_DESKTOP="${binary[0]}"
           export LUNA_PREVIEW_STRESS=1
-          bunx playwright test --project=e2e e2e/canvas-offline.e2e.ts e2e/canvas-reading.e2e.ts e2e/canvas-lifecycle.e2e.ts
-      - name: D6 on portable and installed Windows
+          bunx playwright test --project=e2e e2e/canvas-offline.e2e.ts e2e/profiles.e2e.ts e2e/canvas-reading.e2e.ts e2e/canvas-lifecycle.e2e.ts
+      - name: D6 and D7 on portable and installed Windows
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: apps/desktop
@@ -88,8 +88,8 @@ jobs:
           function Test-LunaPackage([string] $folder) {
             $env:LUNA_TEST_DESKTOP = Join-Path $folder 'Luna.exe'
             if (!(Test-Path -LiteralPath $env:LUNA_TEST_DESKTOP)) { throw 'Luna.exe not found' }
-            bunx playwright test --project=e2e e2e/canvas-offline.e2e.ts e2e/canvas-reading.e2e.ts e2e/canvas-lifecycle.e2e.ts
-            if ($LASTEXITCODE -ne 0) { throw "D6 failed in $folder" }
+            bunx playwright test --project=e2e e2e/canvas-offline.e2e.ts e2e/profiles.e2e.ts e2e/canvas-reading.e2e.ts e2e/canvas-lifecycle.e2e.ts
+            if ($LASTEXITCODE -ne 0) { throw "D6/D7 failed in $folder" }
           }
           $env:LUNA_PREVIEW_STRESS = '1'
           Test-LunaPackage $portable

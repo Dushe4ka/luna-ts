@@ -42,10 +42,12 @@ export function stateRoutes(app: Hono, state: ServerState): void {
     if (error !== null) return error;
     const runtime = await runtimeFor(state.runtimes, sessionId, workdir || ".");
     if (runtime instanceof Response) return runtime;
-    const cfg = runtime.displayConfig();
+    const { cfg, profile } = runtime.displayState();
     if (runtime.state.access === null)
       state.status.rememberFolderAccess(runtime.workdir, cfg.access);
+
     return c.json({
+      ...(profile ? { lead_profile: profile } : {}),
       provider: cfg.provider,
       model: cfg.model,
       plan: runtime.state.plan,

@@ -25,6 +25,8 @@ export interface ConfirmDialogProps {
   onConfirm: () => void;
   onCancel: () => void;
   /** Дополнительное содержимое между текстом и кнопками (поля, галочки). */
+  /** Для вложенного окна внутри нативного модального диалога. */
+  host?: HTMLElement | null | undefined;
   children?: ReactNode;
 }
 
@@ -39,6 +41,7 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
   children,
+  host,
 }: ConfirmDialogProps) {
   const titleId = useId();
   const messageId = useId();
@@ -128,6 +131,6 @@ export function ConfirmDialog({
         </div>
       </div>
     </div>,
-    document.body,
+    host ?? document.body,
   );
 }

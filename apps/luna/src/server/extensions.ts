@@ -9,6 +9,7 @@ import { piPack } from "../extensions/pi-pack.ts";
 import { ServiceError, serviceProfile } from "../extensions/service.ts";
 import { editSkill, SkillConflict } from "../extensions/skill-editor.ts";
 import { isRemoteSource } from "../offline.ts";
+import { resolvePluginPolicy } from "../plugins/policy.ts";
 import type { ServerState } from "./app.ts";
 import { trustError } from "./trust.ts";
 
@@ -21,12 +22,12 @@ function sameProject(a: string, b: string): boolean {
   }
 }
 
-export function extensionRoutes(app: Hono, state: ServerState): void {
+export function extensionRoutes(app: Hono, state: ServerState, pack = piPack): void {
   const { env, runtimes } = state;
   app.post("/sessions/:id/extensions/service", async (c) => {
     const id = c.req.param("id");
     const session = state.log.info(id);
-    if (!piPack?.service || !session || runtimes.deleting.has(id))
+    if (!pack?.service || !session || runtimes.deleting.has(id))
       return c.json({ error: "not_found" }, 404);
     const denied = trustError(state.trustCheck, session.workdir);
     if (denied) return denied;
@@ -34,10 +35,18 @@ export function extensionRoutes(app: Hono, state: ServerState): void {
     if (!op.success) return c.json({ error: "invalid_service" }, 400);
     c.header("Cache-Control", "no-store");
     try {
-      const result = await serviceProfile({ root: piPack.root, service: piPack.service }, env).run(
+      const result = await serviceProfile({ root: pack.root, service: pack.service }, env).run(
         op.data,
         session.workdir,
         c.req.raw.signal,
+        op.data.action === "test"
+          ? resolvePluginPolicy({
+              env,
+              pack,
+              offline: loadConfig({ cli: { workdir: session.workdir }, cwd: session.workdir, env })
+                .offline,
+            })
+          : undefined,
       );
       if (op.data.action === "save" || op.data.action === "clear")
         for (const runtime of runtimes.all()) runtime.invalidateExtensions();

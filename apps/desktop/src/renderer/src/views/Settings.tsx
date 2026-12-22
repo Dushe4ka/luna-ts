@@ -3,9 +3,12 @@
 // Настройки агента идут через сервер (`/settings`, `/permissions`, `/credentials`); внешний
 // вид — настройки окна. Esc и «Назад» возвращают в «Мастерскую».
 import type { LunaClient } from "@luna/client";
-import { type ReactNode, useEffect } from "react";
+import type { ProfileCard } from "@luna/protocol";
+import { type ReactNode, useEffect, useRef } from "react";
+import type { LunaBridge } from "../../../shared/bridge.ts";
 import { Icon } from "../components/Icon.tsx";
 import type { AppearanceApi } from "../state/appearance.ts";
+import { useTaskState } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
 import { useSettings } from "../state/settings.ts";
 import { Access } from "./settings/Access.tsx";
@@ -15,10 +18,12 @@ import { Guide } from "./settings/Guide.tsx";
 import { ModelServer } from "./settings/ModelServer.tsx";
 import { Offline } from "./settings/Offline.tsx";
 import { Preview } from "./settings/Preview.tsx";
+import { Profiles } from "./settings/Profiles.tsx";
 import { Projects } from "./settings/Projects.tsx";
 
 export type SettingsSection =
   | "guide"
+  | "profiles"
   | "extensions"
   | "model"
   | "offline"
@@ -31,7 +36,8 @@ export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
   { id: "model", label: "Модель и сервер" },
   { id: "offline", label: "Без интернета" },
   { id: "access", label: "Доступ" },
-  { id: "extensions", label: "Скилы и MCP" },
+  { id: "profiles", label: "Профили агентов" },
+  { id: "extensions", label: "Плагины" },
   { id: "projects", label: "Проекты" },
   { id: "preview", label: "Предпросмотр" },
   { id: "appearance", label: "Внешний вид" },
@@ -41,6 +47,8 @@ export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
 export interface SettingsProps {
   /** `null` — связь потеряна: настройки агента недоступны, внешний вид — работает. */
   client: LunaClient | null;
+  bridge?: LunaBridge;
+  onApply?: ((card: ProfileCard) => void) | undefined;
   section: SettingsSection | "welcome";
   onSection: (section: SettingsSection) => void;
   onClose: () => void;
@@ -50,8 +58,45 @@ export interface SettingsProps {
   task: OpenTask | null;
 }
 
+function ProfileSettings({
+  client,
+  task,
+  bridge,
+  active,
+  onExtensions,
+  onApply,
+}: {
+  client: LunaClient;
+  task: OpenTask | null;
+  bridge: LunaBridge;
+  active: boolean;
+  onExtensions: () => void;
+  onApply: SettingsProps["onApply"];
+}) {
+  const { state } = useTaskState(
+    active && task ? client : null,
+    task?.id ?? "",
+    task?.workdir ?? "",
+    !task,
+    null,
+  );
+  return (
+    <Profiles
+      client={client}
+      sessionId={task?.id ?? null}
+      bridge={bridge}
+      active={active}
+      onExtensions={onExtensions}
+      onApply={task ? onApply : undefined}
+      current={state?.leadProfile}
+    />
+  );
+}
+
 export function Settings({
   client,
+  bridge = window.luna,
+  onApply,
   section,
   onSection,
   onClose,
@@ -59,7 +104,16 @@ export function Settings({
   appearance,
   task,
 }: SettingsProps) {
-  const { settings, error, patch } = useSettings(client);
+  const profilesOpen = section === "profiles";
+  const showProfilePanel = profilesOpen || section === "extensions";
+  const previousSection = useRef<SettingsSection>("model");
+  function changeSection(next: SettingsSection) {
+    if (next === "extensions" && section !== "extensions" && section !== "welcome")
+      previousSection.current = section;
+    onSection(next);
+  }
+  const extensionsButton = useRef<HTMLButtonElement>(null);
+  const { settings, error, patch } = useSettings(showProfilePanel ? null : client);
 
   // Esc закрывает настройки, если поверх нет диалога (у диалога свой Esc)
   useEffect(() => {
@@ -94,8 +148,24 @@ export function Settings({
     case "access":
       panel = <Access client={client} settings={settings} patch={patch} />;
       break;
+    case "profiles":
+      panel = null;
+      break;
     case "extensions":
-      panel = <Extensions key={task?.id} client={client} task={task} onClose={onClose} />;
+      panel = (
+        <Extensions
+          key={task?.id}
+          client={client}
+          bridge={bridge}
+          onExit={() => {
+            onSection(previousSection.current);
+            extensionsButton.current?.focus();
+          }}
+          onProfiles={() => onSection("profiles")}
+          task={task}
+          onClose={onClose}
+        />
+      );
       break;
     case "projects":
       panel = <Projects client={client} />;
@@ -124,7 +194,7 @@ export function Settings({
             Нет связи с Luna — настройки агента изменить нельзя.
           </p>
         )}
-        {showAgentStatus && error !== null && client !== null && (
+        {showAgentStatus && !showProfilePanel && error !== null && client !== null && (
           <p className="st-outcome st-outcome--error" role="alert">
             Не удалось прочитать настройки: {error}
           </p>
@@ -134,15 +204,30 @@ export function Settings({
             {SECTIONS.map((item) => (
               <button
                 key={item.id}
+                ref={item.id === "extensions" ? extensionsButton : undefined}
                 type="button"
                 className="settings__nav-item"
                 aria-current={item.id === section ? "page" : undefined}
-                onClick={() => onSection(item.id)}
+                onClick={() => changeSection(item.id)}
               >
                 {item.label}
               </button>
             ))}
           </nav>
+          {/* Один экземпляр редактора для перехода к расширениям и обратно. */}
+          {client && showProfilePanel && (
+            <ProfileSettings
+              client={client}
+              task={task}
+              bridge={bridge}
+              active={profilesOpen}
+              onExtensions={() => {
+                changeSection("extensions");
+                extensionsButton.current?.focus();
+              }}
+              onApply={onApply}
+            />
+          )}
           {panel}
         </div>
       </div>

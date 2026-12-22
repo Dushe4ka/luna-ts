@@ -130,6 +130,31 @@ function toolOf(items: readonly Item[], callId: string) {
   return item;
 }
 
+test("автор ответа сохраняется в потоке и истории без переноса на следующий ход", async () => {
+  const author = {
+    ref: { scope: "user" as const, id: "research" },
+    name: "Исследователь",
+    avatar: 3,
+  };
+  const { store } = timedStore({
+    history: [
+      { role: "assistant", content: "Один", author },
+      { role: "assistant", content: "Два" },
+    ],
+  });
+  store.apply({ event: "turn_started", turn_id: "a", author });
+  store.apply({ event: "text_delta", text: "Один" });
+  expect(store.getSnapshot().items[0]).toMatchObject({ author });
+  store.apply({ event: "turn_started", turn_id: "b" });
+  store.apply({ event: "text_delta", text: "Два" });
+  expect(store.getSnapshot().items[1]).toMatchObject({ text: "Два" });
+  expect(store.getSnapshot().items[1]).not.toHaveProperty("author");
+  await store.loadHistory();
+  expect(store.getSnapshot().items[0]).toMatchObject({ author });
+  expect(store.getSnapshot().items[1]).not.toHaveProperty("author");
+  store.dispose();
+});
+
 test("точный путь документа доступен в ленте и после чтения истории", async () => {
   const path = "Готовые отчёты/План  ремонта с уточнениями заказчика.xlsx";
   const item = { name: "write_file", args_preview: "обрезано…", call_id: "doc" };
@@ -1071,6 +1096,33 @@ describe("SessionStore: команды TUI (задача 5b-5)", () => {
     expect(calls.send[0]?.options).toMatchObject({ workdir: "/w", reloadAfter: true });
   });
 
+  test("сводка сохраняет текст, профиль и ключ сверки при передаче клиенту", async () => {
+    const { store, calls } = makeStore({ submission: { status: "accepted" } });
+    const text = "/reload и @private.md — это текст\n";
+    const clientMessageId = crypto.randomUUID();
+    const result = await store.send(text, {
+      clientMessageId,
+      literalSummary: true,
+      expectedProfile: "review-2",
+    });
+    expect(calls.send[0]).toMatchObject({
+      text,
+      options: { clientMessageId, literalSummary: true, expectedProfile: "review-2" },
+    });
+    expect(result).toEqual({ status: "accepted", materialIds: [] });
+    store.dispose();
+  });
+
+  test("явное отсутствие профиля передаётся клиенту и не меняет следующий обычный ход", async () => {
+    const { store, calls } = makeStore();
+    await store.send("первый", { expectedProfile: null, literalSummary: false });
+    await store.send("обычный");
+    expect(calls.send[0]?.options).toMatchObject({ expectedProfile: null, literalSummary: false });
+    expect(calls.send[1]?.options).not.toHaveProperty("expectedProfile");
+    expect(calls.send[1]?.options).not.toHaveProperty("literalSummary");
+    store.dispose();
+  });
+
   test("send без reloadAfter не передаёт флаг", async () => {
     const { store, calls } = makeStore();
     await store.send("привет");
@@ -1147,6 +1199,16 @@ describe("SessionStore: приём вложений D2", () => {
   const materialIds = [material.id];
   const options = { clientMessageId, materialIds, materials: [material] };
 
+  test("изменение профиля в другом окне отклоняет обычный текст до отправки", async () => {
+    const error = new ServerError("changed", { status: 409, code: "profile_conflict" });
+    const { store } = makeStore({ throwAfter: error });
+    expect(await store.send("не пересылать", { expectedProfile: null })).toEqual({
+      status: "rejected",
+      error,
+    });
+    expect(store.getSnapshot().items.some((item) => item.kind === "user")).toBe(false);
+    store.dispose();
+  });
   test("HTTP 409 отклоняет отправку, даже если такой ключ уже был принят", async () => {
     const error = new ServerError("busy", { status: 409, code: "session_busy" });
     const { store, calls } = makeStore({ throwAfter: error, submission: { status: "accepted" } });

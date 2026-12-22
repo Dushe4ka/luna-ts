@@ -301,6 +301,9 @@ export class Session {
     this.pendingQueue.push(text);
   }
 
+  get hasQueuedInput(): boolean {
+    return this.pendingQueue.length > 0;
+  }
   /** Забрать все тексты из очереди. */
   drainQueue(): string[] {
     const items = this.pendingQueue;

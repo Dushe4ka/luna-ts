@@ -1,0 +1,6 @@
+.profile-avatar {
+  flex: none;
+  vertical-align: middle;
+  user-select: none;
+  pointer-events: none;
+}

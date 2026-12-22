@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 110">
+<title>Золотая планета</title>
+<defs>
+<radialGradient id="s" cx="30%" cy="20%" r="83%"><stop stop-color="#ffed98"/><stop offset=".49" stop-color="#edb334"/><stop offset="1" stop-color="#9c6220"/></radialGradient>
+<linearGradient id="shine" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#fff" stop-opacity=".7"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset=".82" stop-color="#9c6220" stop-opacity=".25"/><stop offset="1" stop-color="#ffd276"/></linearGradient>
+<clipPath id="p"><circle cx="55" cy="55" r="42"/></clipPath>
+<filter id="h"><feGaussianBlur stdDeviation="1.8"/></filter></defs>
+<g transform="rotate(15 55 55)">
+
+<circle cx="55" cy="55" r="42" fill="url(#s)"/>
+<g clip-path="url(#p)">
+<path d="M-5 30Q30 54 59 40T110 43V56Q69 45 38 66T0 53Z" fill="#fff6cb" opacity=".93" filter="url(#h)"/>
+<path d="M-5 30Q30 54 59 40T110 43V56Q69 45 38 66T0 53Z" transform="translate(0 17)" fill="#fff6cb" opacity=".36" filter="url(#h)"/>
+<path d="M-5 30Q30 54 59 40T110 43V56Q69 45 38 66T0 53Z" transform="translate(0 27)" fill="#fff6cb" opacity=".23"/>
+<circle cx="55" cy="55" r="42" fill="url(#shine)" stroke="white" stroke-opacity=".45" stroke-width="3"/>
+</g>
+
+</g>
+<circle cx="90" cy="17" r="5.5" fill="url(#s)"/>
+</svg>

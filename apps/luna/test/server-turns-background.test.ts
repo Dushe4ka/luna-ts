@@ -118,7 +118,11 @@ describe("background (PY tests/test_server_background.py)", () => {
     await settle(app);
     const rows = await history(s, sid);
     // законченный транскрипт, затем уведомление о конце, которого вживую никто не видел
-    expect(rows.at(-2)).toEqual({ role: "assistant", content: "finished" });
+    expect(rows.at(-2)).toEqual({
+      role: "assistant",
+      content: "finished",
+      author: { ref: { scope: "builtin", id: "main" }, name: "Основной" },
+    });
     expect(rows.at(-1)).toEqual({
       role: "notice",
       level: "ok",

@@ -5,10 +5,10 @@
  * (`known-models.toml`). Ни одна не бросает: закрытая сеть или неизвестный провайдер не
  * должны ни вешать, ни ронять вызывающего — только вернуть запасной вариант.
  */
-import type { FetchLike } from "@luna/core";
+import { directFetch, type FetchLike } from "@luna/core";
 import type { Env } from "../commands/base.ts";
 import packaged from "./known-models.toml";
-import { ollamaEndpoint, type ProviderSpec } from "./providers.ts";
+import { checkedModelBase, modelPolicy, ollamaEndpoint, type ProviderSpec } from "./providers.ts";
 
 /** Ответ больше этого — не список моделей (чтение ограничено). */
 export const MAX_ANSWER = 4 * 1024 * 1024;
@@ -118,7 +118,23 @@ export async function listModels(
   spec: ProviderSpec,
   opts: ListModelsOptions,
 ): Promise<string[] | null> {
-  const fetchFn = opts.fetch ?? nativeFetch;
+  const transport = opts.fetch ?? nativeFetch;
+  const policy = modelPolicy(opts.env);
+  // Проверяем базу фактического URL списка, включая нативный путь Ollama.
+  const fetchFn: FetchLike = policy
+    ? async (url, init) => {
+        const base =
+          provider === "ollama"
+            ? ollamaEndpoint(opts.env)?.baseUrl
+            : provider === "anthropic"
+              ? "https://api.anthropic.com"
+              : url.slice(0, -"/models".length);
+        const allowed = checkedModelBase(policy, base);
+        if (new URL(url).origin !== new URL(allowed).origin)
+          throw new Error("Недопустимый адрес модели");
+        return directFetch(transport, url, init);
+      }
+    : transport;
   const timeout = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const { apiKey } = opts;
 

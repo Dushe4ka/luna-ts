@@ -23,6 +23,7 @@ import {
   NOTICE_LEVELS,
   type NoticeLevel,
   outputDocumentPath,
+  TurnAuthor,
   type TurnEvent,
   type Usage,
   UserHistoryMessage,
@@ -33,7 +34,7 @@ import { frameScheduler, type Scheduler } from "./scheduler.ts";
 /** Элемент ленты. */
 export type Item =
   | { kind: "user"; id: string; text: string; materials?: readonly Material[] }
-  | { kind: "assistant"; id: string; text: string; done: boolean }
+  | { kind: "assistant"; id: string; text: string; done: boolean; author?: TurnAuthor }
   | {
       kind: "tool";
       id: string;
@@ -109,6 +110,10 @@ export interface SendTurnOptions extends MaterialSendOptions {
   images?: WireImage[];
   /** Перечитать конфигурацию агента после хода (эффект `reload_after_turn`, `/init`). */
   reloadAfter?: boolean;
+  /** Отправить сводку дословно, без раскрытия упоминаний. */
+  literalSummary?: boolean;
+  /** Ожидаемый reviewId или null для сессии без привязки. */
+  expectedProfile?: string | null;
   /**
    * Показать текст сообщением пользователя (по умолчанию да). `false` — промпт команды: строка
    * команды уже показана (Python `_send(..., echo=None)`).
@@ -218,6 +223,7 @@ export class SessionStore {
   /** Индексы в `items` идущих инструментов по `call_id`. */
   private readonly running = new Map<string, number>();
   /** Usage текущего хода, собранный из `usage_delta`. */
+  private turnAuthor: TurnAuthor | undefined;
   private turnUsage: Usage = emptyUsage();
   /** Последний увиденный `index` события запуска (`attach({ after })`). */
   private lastIndex = -1;
@@ -325,6 +331,7 @@ export class SessionStore {
   send(
     text: string,
     opts?: SendTurnOptions & {
+      expectedProfile?: undefined;
       clientMessageId?: undefined;
       materialIds?: undefined;
       materialReadings?: undefined;
@@ -365,6 +372,7 @@ export class SessionStore {
 
     this.busy = true;
     this.error = null;
+    this.turnAuthor = undefined;
     this.turnUsage = emptyUsage();
     const abort = new AbortController();
     this.turnAbort = abort;
@@ -386,6 +394,8 @@ export class SessionStore {
         signal: abort.signal,
         ...(opts.images ? { images: opts.images } : {}),
         ...(opts.reloadAfter ? { reloadAfter: true } : {}),
+        ...(opts.literalSummary === undefined ? {} : { literalSummary: opts.literalSummary }),
+        ...(opts.expectedProfile === undefined ? {} : { expectedProfile: opts.expectedProfile }),
         ...(opts.materialIds === undefined ? {} : { materialIds }),
         ...(opts.materialReadings === undefined ? {} : { materialReadings: opts.materialReadings }),
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
@@ -417,7 +427,9 @@ export class SessionStore {
       if (!replay) {
         this.fail(errorText(err));
         if (
-          d2 &&
+          (d2 ||
+            (err instanceof ServerError &&
+              (err.code === "profile_conflict" || err.code === "profile_blocked"))) &&
           err instanceof ServerError &&
           err.status !== undefined &&
           err.status >= 400 &&
@@ -565,6 +577,8 @@ export class SessionStore {
   apply(event: TurnEvent): void {
     switch (event.event) {
       case "turn_started":
+        this.closeAssistant();
+        this.turnAuthor = event.author;
         this.turnUsage = emptyUsage();
         return;
       case "reload_requested":
@@ -776,8 +790,16 @@ export class SessionStore {
           level: isNoticeLevel(m.level) ? m.level : "info",
           text: str(m.text),
         };
-      default:
-        return { kind: "assistant", id, text: str(m.content), done: true };
+      default: {
+        const author = m.author ? TurnAuthor.safeParse(m.author).data : undefined;
+        return {
+          kind: "assistant",
+          id,
+          text: str(m.content),
+          done: true,
+          ...(author ? { author } : {}),
+        };
+      }
     }
   }
 
@@ -789,7 +811,13 @@ export class SessionStore {
       return;
     }
     this.openAssistant = this.items.length;
-    this.items.push({ kind: "assistant", id: this.id(), text, done: false });
+    this.items.push({
+      kind: "assistant",
+      id: this.id(),
+      text,
+      done: false,
+      ...(this.turnAuthor ? { author: this.turnAuthor } : {}),
+    });
   }
 
   private closeAssistant(): void {

@@ -47,7 +47,16 @@ describe("constants", () => {
   test("dynamic settings defaults and the forbidden set", () => {
     expect(DEFAULT_DYNAMIC).toEqual({ enabled: true, allowWrite: false, models: [], maxSteps: 30 });
     expect([...CHILD_FORBIDDEN].sort()).toEqual(
-      ["manage_mcp", "manage_skills", "save_skill", "task", "task_cancel", "task_status"].sort(),
+      [
+        "apply_assignment",
+        "delegate",
+        "manage_mcp",
+        "manage_skills",
+        "save_skill",
+        "task",
+        "task_cancel",
+        "task_status",
+      ].sort(),
     );
   });
 
@@ -287,6 +296,8 @@ describe("loadSubagents", () => {
     expect(() => loadSubagents([f])).toThrow(
       "subagent 'x' cannot use ['task']: subagents do not delegate or change extensions",
     );
+    writeFileSync(f, '[subagent.x]\ntools = ["delegate"]\n');
+    expect(() => loadSubagents([f])).toThrow(SubagentConfigError);
     writeFileSync(f, '[subagent.off]\nprompt = "p"\ndisabled = true\n');
     expect(loadSubagents([f]).off).toBeUndefined();
     writeFileSync(f, "[subagent.reviewer]\ndisabled = true\n");

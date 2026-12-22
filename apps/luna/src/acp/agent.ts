@@ -32,7 +32,8 @@ import {
 } from "@luna/core";
 import { type ApprovalRequest, messageText, type TurnEvent } from "@luna/protocol";
 import type { AgentBundle } from "../agent.ts";
-import type { RuntimeRegistry, SessionRuntime } from "../server/runtime.ts";
+import { readBinding } from "../profiles/binding.ts";
+import { isChatSession, type RuntimeRegistry, type SessionRuntime } from "../server/runtime.ts";
 import { defaultTurnDeps, type TurnDeps, WithNotices } from "../server/turns.ts";
 import { isTrusted, NOT_TRUSTED_MESSAGE } from "../trust.ts";
 import type { prepareTurn } from "../turn/engine.ts";
@@ -176,8 +177,9 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   const { log, registry, env } = opts;
   const trusted = opts.trusted ?? defaultTrusted(env);
   const deps = opts.turnDeps ?? defaultTurnDeps(env);
-  /** Сессии, созданные или загруженные в этом соединении (Python `_sessions`). */
-  const known = new Set<string>();
+  // Привязка при открытии: null — обычный чат, undefined — только история повреждённого чата.
+  const known = new Map<string, string | null | undefined>();
+  const changed = "Профиль чата изменился или недоступен. Откройте чат заново.";
   /** Идущие ходы: сигнал хода и висящих запросов разрешения сессии. */
   const turns = new Map<string, AbortController>();
   /** Соединение (для событий вне хода, у которых нет контекста запроса). */
@@ -197,6 +199,7 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
 
   /** Отменить ход сессии и её висящие запросы разрешения (R11). */
   const cancel = (sessionId: string): void => {
+    registry.peek(sessionId)?.cancelPreparation();
     registry.peek(sessionId)?.session.cancelTurn();
     turns.get(sessionId)?.abort();
   };
@@ -250,11 +253,13 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
   const prepare = (
     runtime: SessionRuntime,
     text: string,
+    expected: string | null | undefined,
   ): Promise<{ prepared: ReturnType<typeof prepareTurn>; bundle: AgentBundle } | string> =>
     runtime.lock.run(async () => {
       try {
         // неверный проектный конфиг — отказ хода (fail closed, как `luna run`); уровень
         // доступа из конфига закрепляется на ход
+        if ((runtime.binding()?.reviewId ?? null) !== expected) return changed;
         runtime.beginTurn();
         const bundle = await runtime.bundle();
         const prepared = deps.prepareTurn(runtime.state, text, {
@@ -264,9 +269,6 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
         await deps.beforeTurn(runtime.state);
         runtime.reloadAfterTurn = false;
         runtime.reloadRequested = false;
-        if (!runtime.session.title) {
-          log.setTitle(runtime.id, makeTitle(prepared.titleLine));
-        }
         return { prepared, bundle };
       } catch (err) {
         console.error(`could not prepare a turn for ${runtime.id}: ${errorName(err)}`);
@@ -280,12 +282,14 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
     runtime: SessionRuntime,
     prompt: Parameters<typeof promptToInput>[0],
     controller: AbortController,
+    expected: string | null | undefined,
   ): Promise<StopReason> => {
     const sessionId = runtime.id;
     const seen: TurnEvent[] = [];
+    let started = false;
     try {
       const { text, images } = promptToInput(prompt);
-      const ready = await prepare(runtime, text);
+      const ready = await prepare(runtime, text, expected);
       if (typeof ready === "string") {
         await send(client, sessionId, textChunk("agent_message_chunk", ready));
         return "end_turn";
@@ -293,6 +297,21 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
       // отмена пришла, пока ход готовился: модель не вызывается
       if (controller.signal.aborted) return "cancelled";
       const { prepared, bundle } = ready;
+      // Другой процесс может сменить профиль во время сборки или beforeTurn.
+      // Проверяем и снимок при открытии, и актуальные адреса до записи заголовка.
+      let current: string | null;
+      try {
+        current = runtime.resolvedProfile()?.card.reviewId ?? null;
+      } catch {
+        await send(client, sessionId, textChunk("agent_message_chunk", changed));
+        return "end_turn";
+      }
+      if (current !== expected || runtime.currentBundle !== bundle) {
+        await send(client, sessionId, textChunk("agent_message_chunk", changed));
+        return "end_turn";
+      }
+      if (!runtime.session.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
+      started = true;
       const window = windowOf(bundle);
       // уведомления автопрофилей — перед последним событием хода, как поток сервера
       const run = new WithNotices(bundle.agent, deps).run(
@@ -314,15 +333,17 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
     } finally {
       // ход кончился (в том числе ошибкой): висящие запросы разрешения снимаются
       controller.abort();
-      if (seen.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
-      // занята, пока идёт `afterTurn`: реестр её не выгрузит
-      registry.finishing.add(sessionId);
-      try {
-        await runtime.afterTurn();
-      } catch (err) {
-        console.error(`after_turn failed for ${sessionId}: ${errorName(err)}`);
-      } finally {
-        registry.finishing.delete(sessionId);
+      // При отказе до старта не перезаписываем состояние, сохранённое другим клиентом.
+      if (started) {
+        if (seen.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
+        registry.finishing.add(sessionId);
+        try {
+          await runtime.afterTurn();
+        } catch (err) {
+          console.error(`after_turn failed for ${sessionId}: ${errorName(err)}`);
+        } finally {
+          registry.finishing.delete(sessionId);
+        }
       }
     }
   };
@@ -355,19 +376,23 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
         const sessionId = log.create(toAbsPath(cwd), { meta: { kind: "acp" } });
         // бандл собирается лениво при первом ходе, как на сервере
         watch(await registry.get(sessionId, cwd));
-        known.add(sessionId);
+        known.set(sessionId, null);
         return { sessionId };
       })
       .onRequest("session/load", async ({ params, client }) => {
         const { sessionId } = params;
         const info = log.info(sessionId);
-        if (info === null) throw unknownSession(sessionId);
+        if (!info || !isChatSession(info)) throw unknownSession(sessionId);
         // папка — из журнала сессии, а не `cwd` клиента (Python `test_load_session_uses_session_workdir`)
         if (canonical(info.workdir) === null) throw noDirectory(info.workdir);
         if (!trusted(info.workdir)) throw notTrusted(info.workdir);
         const runtime = await registry.get(sessionId, info.workdir);
         watch(runtime);
-        known.add(sessionId);
+        try {
+          known.set(sessionId, readBinding(info.meta)?.reviewId ?? null);
+        } catch {
+          known.set(sessionId, undefined);
+        }
         for (const message of runtime.session.messages()) {
           if (message.role !== "user" && message.role !== "assistant") continue;
           const text = messageText(message);
@@ -385,6 +410,7 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
       .onRequest("session/prompt", async ({ params, client, signal }) => {
         const { sessionId } = params;
         if (!known.has(sessionId)) throw unknownSession(sessionId);
+        const expected = known.get(sessionId);
         const busy = () => RequestError.invalidRequest({ sessionId, reason: "session is busy" });
         if (turns.has(sessionId)) throw busy();
         // ход регистрируется до первого `await`: второй prompt и `session/cancel`, пришедшие
@@ -394,12 +420,14 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
         const onAbort = () => cancel(sessionId);
         signal.addEventListener("abort", onAbort);
         try {
-          const workdir = log.info(sessionId)?.workdir;
-          if (workdir === undefined) throw unknownSession(sessionId);
-          const runtime = await registry.get(sessionId, workdir);
+          const info = log.info(sessionId);
+          if (!info || !isChatSession(info)) throw unknownSession(sessionId);
+          const runtime = await registry.get(sessionId, info.workdir);
           watch(runtime);
           if (runtime.lock.locked || registry.running(sessionId)) throw busy();
-          return { stopReason: await runTurn(client, runtime, params.prompt, controller) };
+          return {
+            stopReason: await runTurn(client, runtime, params.prompt, controller, expected),
+          };
         } finally {
           signal.removeEventListener("abort", onAbort);
           if (turns.get(sessionId) === controller) turns.delete(sessionId);

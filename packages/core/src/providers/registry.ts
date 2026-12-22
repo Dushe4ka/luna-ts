@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { assertNever } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
+import { directFetch } from "../platform/direct-fetch.ts";
 import { AnthropicMessages } from "./anthropic.ts";
-import { GigaChat } from "./gigachat.ts";
+import { caFetch, GigaChat } from "./gigachat.ts";
 import { GoogleGenAI } from "./google.ts";
 import { OpenAIChat } from "./openai-chat.ts";
 import { OpenAIResponses } from "./openai-responses.ts";
@@ -101,16 +102,28 @@ export interface AdapterArgs {
   baseUrl?: string;
   options?: PresetOptions;
   fetch?: FetchLike;
+  checkUrl?: (url: string) => void;
   env?: Record<string, string | undefined>;
 }
 
 /** Адаптер нужного wire-API. */
 export function buildAdapter(api: Api, args: AdapterArgs): Provider {
+  // Проверяем каждую фактическую отправку, сохраняя TLS и подменный транспорт.
+  const guarded = (transport: FetchLike | undefined): FetchLike | undefined => {
+    const check = args.checkUrl;
+    if (!check) return transport;
+    return async (url, init) => {
+      check(url);
+      // Прокси окружения не входит в список разрешённых получателей.
+      return directFetch(transport ?? fetch, url, init);
+    };
+  };
+  const fetchFn = guarded(args.fetch);
   const common = {
     name: args.name,
     apiKey: args.apiKey,
     ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
-    ...(args.fetch ? { fetch: args.fetch } : {}),
+    ...(fetchFn ? { fetch: fetchFn } : {}),
   };
   const o = args.options ?? {};
   switch (api) {
@@ -141,13 +154,13 @@ export function buildAdapter(api: Api, args: AdapterArgs): Provider {
           );
         }
       }
+      const gigaFetch = guarded(args.fetch ?? (caBundle ? caFetch(caBundle) : undefined));
       return new GigaChat({
         credentials: args.apiKey,
         name: args.name,
         ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
-        ...(args.fetch ? { fetch: args.fetch } : {}),
+        ...(gigaFetch ? { fetch: gigaFetch } : {}),
         ...(env.GIGACHAT_SCOPE ? { scope: env.GIGACHAT_SCOPE } : {}),
-        ...(caBundle ? { caBundle } : {}),
       });
     }
     default:
@@ -166,6 +179,7 @@ export function resolveProvider(
     custom?: Record<string, Preset>;
     env?: Record<string, string | undefined>;
     fetch?: FetchLike;
+    checkUrl?: (url: string) => void;
   },
 ): { provider: Provider; model: string } {
   const registry: Record<string, Preset> = { ...(args.custom ?? {}), ...PRESETS };
@@ -197,6 +211,7 @@ export function resolveProvider(
     env,
     ...(baseUrl ? { baseUrl } : {}),
     ...(args.fetch ? { fetch: args.fetch } : {}),
+    ...(args.checkUrl ? { checkUrl: args.checkUrl } : {}),
   });
   return { provider, model };
 }

@@ -22,11 +22,28 @@ import {
   type CommandResultWire,
   ExtensionChange,
   ExtensionList,
+  ImportReview,
   IsolatedSession,
+  LeadProfile,
   Material,
   MaterialList,
   type MaterialReading,
   type Permissions,
+  PluginAction,
+  PluginChange,
+  PluginInspect,
+  PluginPage,
+  PluginRefresh,
+  ProbeRequest,
+  ProbeResult,
+  ProfileCard,
+  ProfileCatalog,
+  ProfileChoice,
+  ProfileEdit,
+  ProfilePreview,
+  ProfileRecord,
+  type ProfileRef,
+  type ProfileSpec,
   ProjectRow,
   ProtocolError,
   ProviderCheck,
@@ -74,12 +91,24 @@ export type {
   CanvasVersion,
   CommandInfo,
   CommandResultWire,
+  ComponentRef,
   ExtensionChange,
   ExtensionList,
+  LeadProfile,
   Material,
   MaterialErrorCode,
   MaterialList,
   Permissions,
+  PortableProfile,
+  ProfileBinding,
+  ProfileCard,
+  ProfileCatalog,
+  ProfileChoice,
+  ProfileEdit,
+  ProfileRecord,
+  ProfileRef,
+  ProfileScope,
+  ProfileSpec,
   ProjectRow,
   ProviderCheck,
   ProviderCheckRequest,
@@ -127,6 +156,10 @@ export interface SendOptions extends MaterialSendOptions {
   images?: readonly WireImage[];
   /** Перечитать конфигурацию агента после хода (`reload_after`). */
   reloadAfter?: boolean;
+  /** Первое сообщение со сводкой, без подстановок команд и упоминаний. */
+  literalSummary?: boolean;
+  /** Ожидаемый reviewId при отправке. null требует чата без привязки к профилю. */
+  expectedProfile?: string | null;
   /** Отмена чтения: поток тихо заканчивается, ответ закрывается. Ход на сервере не отменяет. */
   signal?: AbortSignal;
 }
@@ -135,6 +168,8 @@ export type SendTurnOptions = SendOptions;
 
 /** Настройки новой сессии (`POST /sessions`). */
 export interface SessionOptions {
+  /** Выбор из проверенной карточки профиля. */
+  profile?: ProfileChoice;
   provider?: string;
   model?: string;
   /** Старое: `true` — уровень `auto`; `access` главнее. */
@@ -201,6 +236,9 @@ function materialFields(options: MaterialSendOptions): JsonObject {
 /** Тело `POST /sessions`: общие поля новой сессии. */
 function sessionBody(base: JsonObject, options: SessionOptions): JsonObject {
   const body = base;
+  if (options.profile !== undefined) {
+    body.profile = validated(ProfileChoice, options.profile, "profile choice");
+  }
   if (options.provider) body.provider = options.provider;
   if (options.model) body.model = options.model;
   if (options.yolo) body.yolo = true;
@@ -239,6 +277,10 @@ const canvasDelta = canvasRef.or(CanvasDoc).array().max(CANVAS_DOC_LIMIT);
 
 /** Сегмент пути: id сессии не может уйти в соседний маршрут. */
 const seg = (value: string): string => encodeURIComponent(value);
+
+function profilesPath(id: string | null): string {
+  return id === null ? "/settings/profiles" : `/sessions/${seg(id)}/profiles`;
+}
 
 const MIB = 1024 * 1024;
 const previewTypes = new Set([
@@ -369,10 +411,14 @@ export class LunaClient {
     return field(await this.json("POST", "/sessions", { body }), "id") as string;
   }
 
-  async createIsolatedSession(workdir: string): Promise<IsolatedSession> {
+  async createIsolatedSession(
+    workdir: string,
+    options: SessionOptions = {},
+  ): Promise<IsolatedSession> {
+    const body = sessionBody({ workdir, isolated: true }, options);
     return validated(
       IsolatedSession,
-      await this.json("POST", "/sessions", { body: { workdir, isolated: true } }, 120_000),
+      await this.json("POST", "/sessions", { body }, 120_000),
       "isolated session",
     );
   }
@@ -631,6 +677,131 @@ export class LunaClient {
     return validated(AgentActivity, await this.json("POST", path, { body: {} }), "agent activity");
   }
 
+  /** Без сессии доступны встроенные и личные профили. */
+  async profiles(id: string | null): Promise<ProfileCatalog> {
+    return validated(ProfileCatalog, await this.json("GET", profilesPath(id)), "profile catalog");
+  }
+
+  async previewProfile(
+    id: string | null,
+    spec: ProfileSpec,
+    previous?: ProfileRef & { revision: string },
+  ): Promise<ProfileCard> {
+    const body = validated(
+      ProfilePreview,
+      { spec, ...(previous ? { previous } : {}) },
+      "profile spec",
+    );
+    const data = await this.json("POST", `${profilesPath(id)}/preview`, { body });
+    return validated(ProfileCard, data, "profile card");
+  }
+
+  async saveProfile(id: string | null, edit: ProfileEdit): Promise<ProfileRecord> {
+    const body = validated(ProfileEdit, edit, "profile edit");
+    const data = await this.json("POST", `${profilesPath(id)}/save`, { body });
+    return validated(ProfileRecord, data, "profile record");
+  }
+
+  async removeProfile(id: string | null, ref: ProfileRef, revision: string): Promise<void> {
+    const body = {
+      ref: validated(ProfileRecord.shape.ref, ref, "profile ref"),
+      revision: validated(ProfileRecord.shape.revision, revision, "profile revision"),
+    };
+    const data = await this.json("POST", `${profilesPath(id)}/remove`, { body });
+    if (data.ok !== true) throw new ServerError("malformed profile removal from the Luna server");
+  }
+
+  /** expected — текущий reviewId или null для чата без привязки. */
+  async applyProfile(
+    id: string,
+    choice: ProfileChoice,
+    expected: string | null,
+    confirmHistory = false,
+  ): Promise<ProfileCard> {
+    const body = {
+      choice: validated(ProfileChoice, choice, "profile choice"),
+      expected:
+        expected === null ? null : validated(ProfileChoice.shape.reviewId, expected, "review id"),
+      confirmHistory,
+    };
+    const data = await this.json("POST", `${profilesPath(id)}/apply`, { body });
+    return validated(ProfileCard, data, "profile card");
+  }
+
+  async listPlugins(
+    id: string,
+    params: { query?: string; cursor?: number; limit?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<PluginPage> {
+    const query = Object.fromEntries(
+      Object.entries(params)
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => [k, String(v)]),
+    );
+    return validated(
+      PluginPage,
+      await this.json("GET", `/sessions/${seg(id)}/plugins`, { query }, REQUEST_TIMEOUT_MS, signal),
+      "plugins",
+    );
+  }
+  async inspectPlugin(
+    id: string,
+    input: PluginInspect,
+    signal?: AbortSignal,
+  ): Promise<ImportReview> {
+    const body = validated(PluginInspect, input, "inspectPlugin");
+    return validated(
+      ImportReview,
+      await this.json("POST", `/sessions/${seg(id)}/plugins/inspect`, { body }, 120000, signal),
+      "inspectPlugin",
+    );
+  }
+  async applyPlugin(id: string, input: PluginAction, signal?: AbortSignal): Promise<PluginChange> {
+    const body = validated(PluginAction, input, "applyPlugin");
+    return validated(
+      PluginChange,
+      await this.json("POST", `/sessions/${seg(id)}/plugins/apply`, { body }, 120000, signal),
+      "applyPlugin",
+    );
+  }
+  async previewPluginChange(
+    id: string,
+    input: PluginAction,
+    signal?: AbortSignal,
+  ): Promise<PluginChange> {
+    const body = validated(PluginAction, input, "previewPluginChange");
+    return validated(
+      PluginChange,
+      await this.json(
+        "POST",
+        `/sessions/${seg(id)}/plugins/preview-change`,
+        { body },
+        120000,
+        signal,
+      ),
+      "previewPluginChange",
+    );
+  }
+  async refreshPluginSource(
+    id: string,
+    input: PluginRefresh,
+    signal?: AbortSignal,
+  ): Promise<PluginChange> {
+    const body = validated(PluginRefresh, input, "refreshPluginSource");
+    return validated(
+      PluginChange,
+      await this.json("POST", `/sessions/${seg(id)}/plugins/refresh`, { body }, 120000, signal),
+      "refreshPluginSource",
+    );
+  }
+  async probeMcp(id: string, input: ProbeRequest, signal?: AbortSignal): Promise<ProbeResult> {
+    const body = validated(ProbeRequest, input, "probeMcp");
+    return validated(
+      ProbeResult,
+      await this.json("POST", `/sessions/${seg(id)}/extensions/probe`, { body }, 120000, signal),
+      "probeMcp",
+    );
+  }
   async extensions(sessionId: string): Promise<ExtensionList> {
     const path = `/sessions/${seg(sessionId)}/extensions`;
     return validated(ExtensionList, await this.json("GET", path), "extensions");
@@ -784,8 +955,15 @@ export class LunaClient {
   }
 
   /** Состояние строки статуса сессии. */
-  state(sessionId: string, workdir: string): Promise<JsonObject> {
-    return this.json("GET", `/sessions/${seg(sessionId)}/state`, { query: { workdir } });
+  async state(
+    sessionId: string,
+    workdir: string,
+  ): Promise<JsonObject & { lead_profile?: LeadProfile }> {
+    const data = await this.json("GET", `/sessions/${seg(sessionId)}/state`, {
+      query: { workdir },
+    });
+    if (data.lead_profile === undefined) return data;
+    return { ...data, lead_profile: validated(LeadProfile, data.lead_profile, "lead profile") };
   }
 
   /** Запустить ход; отдаёт события провода, пока ход не закончится. */
@@ -797,6 +975,8 @@ export class LunaClient {
     };
     if (options.images?.length) body.images = [...options.images];
     if (options.reloadAfter) body.reload_after = true;
+    if (options.literalSummary) body.literal_summary = true;
+    if (options.expectedProfile !== undefined) body.expected_profile = options.expectedProfile;
     return this.openStream(
       "POST",
       `/sessions/${seg(sessionId)}/messages`,
@@ -828,9 +1008,16 @@ export class LunaClient {
    * Выполнить slash-команду (без таймаута чтения: команда может идти долго). Ответ
    * проверяется схемой `@luna/protocol`, как события хода.
    */
-  async runCommand(sessionId: string, line: string, workdir: string): Promise<CommandResultWire> {
+  async runCommand(
+    sessionId: string,
+    line: string,
+    workdir: string,
+    expectedProfile?: string | null,
+  ): Promise<CommandResultWire> {
     const path = `/sessions/${seg(sessionId)}/command`;
-    const data = await this.json("POST", path, { body: { line, workdir } }, null);
+    const body: JsonObject = { line, workdir };
+    if (expectedProfile !== undefined) body.expected_profile = expectedProfile;
+    const data = await this.json("POST", path, { body }, null);
     return checked(() => parseCommandResult(data), "command result");
   }
 

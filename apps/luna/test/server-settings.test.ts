@@ -389,3 +389,20 @@ describe("SlotGate", () => {
     }
   });
 });
+
+test("result проверяет адрес по политике даже при offline=false", async () => {
+  const url = "https://inside.test/output";
+  env.LUNA_PLUGIN_POLICY_FILE = join(tmp, "policy.json");
+  writeFileSync(
+    env.LUNA_PLUGIN_POLICY_FILE,
+    JSON.stringify({ mode: "intranet", targets: { result: [url] } }),
+  );
+  const check = async (url: string) =>
+    (await s.fetch("/settings/result", { method: "POST", json: { url } })).json();
+  expect((await get()).offline).toBe(false);
+  expect(await check(url)).toEqual({ allowed: true });
+  expect(await check(`${url}2`)).toEqual({ allowed: false });
+  expect(await check("https://outside.test")).toEqual({ allowed: false });
+  env.LUNA_PLUGIN_MODE = "local";
+  expect(await check(url)).toEqual({ allowed: false });
+});

@@ -1,8 +1,8 @@
 // Поле ввода: список slash-команд (кэш по папке), состояние задачи для бейджей и строки
 // статуса (`GET /sessions/{id}/state`), строки команды `/access` и разбор `/` и `@`.
-import type { CommandInfo, LunaClient } from "@luna/client";
+import type { CommandInfo, LeadProfile, LunaClient } from "@luna/client";
 import { FALLBACK_COMMANDS } from "@luna/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { onSettingsChanged } from "./settings.ts";
 
 /** Уровни доступа по возрастанию (как на сервере: `ask < edits < auto < full`). */
@@ -132,6 +132,7 @@ export function mentionAt(text: string, caret: number): { start: number; query: 
 
 /** Сведения строки статуса и бейджей (`GET /sessions/{id}/state`). */
 export interface TaskState {
+  leadProfile?: LeadProfile;
   model: string;
   provider: string;
   /** Уровень доступа сессии; пусто — сервер не сказал. */
@@ -143,8 +144,9 @@ export interface TaskState {
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
-export function parseTaskState(data: Record<string, unknown>): TaskState {
+export function parseTaskState(data: Awaited<ReturnType<LunaClient["state"]>>): TaskState {
   return {
+    ...(data.lead_profile === undefined ? {} : { leadProfile: data.lead_profile }),
     model: str(data.model),
     provider: str(data.provider),
     access: str(data.access),
@@ -183,6 +185,8 @@ export function useTaskStateVersion(sessionId: string | null): number {
 export interface TaskStateApi {
   /** `null` — ещё не получено (или задача только для чтения). */
   state: TaskState | null;
+  /** Состояние текущей сессии прочитано, в том числе для чата без привязки. */
+  profileReady: boolean;
   /** Перечитать и сообщить остальным (правой панели). */
   reload(): void;
 }
@@ -198,22 +202,20 @@ export function useTaskState(
   readOnly: boolean,
   refresh: unknown,
 ): TaskStateApi {
-  const [loaded, setLoaded] = useState<{ key: string; state: TaskState } | null>(null);
+  const key = useMemo(
+    () => ({ client, sessionId, workdir, readOnly }),
+    [client, sessionId, workdir, readOnly],
+  );
+  const [loaded, setLoaded] = useState<{ key: typeof key; state: TaskState } | null>(null);
   const version = useTaskStateVersion(sessionId);
-  const key = `${sessionId}\n${workdir}`;
-  const latest = useRef(key);
-  latest.current = key;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `refresh` и `version` — поводы перечитать
   useEffect(() => {
-    if (client === null || readOnly) return;
+    if (key.client === null || key.readOnly) return;
     let alive = true;
-    const asked = key;
-    client.state(sessionId, workdir).then(
+    key.client.state(key.sessionId, key.workdir).then(
       (data) => {
-        if (alive && latest.current === asked) {
-          setLoaded({ key: asked, state: parseTaskState(data) });
-        }
+        if (alive) setLoaded({ key, state: parseTaskState(data) });
       },
       () => {
         // сведения не обновились — остаются прежние
@@ -222,8 +224,9 @@ export function useTaskState(
     return () => {
       alive = false;
     };
-  }, [client, sessionId, workdir, readOnly, refresh, version]);
+  }, [key, refresh, version]);
 
   const reload = useCallback(() => taskStateChanged(sessionId), [sessionId]);
-  return { state: loaded?.key === key ? loaded.state : null, reload };
+  const state = loaded?.key === key ? loaded.state : null;
+  return { state, profileReady: state !== null, reload };
 }

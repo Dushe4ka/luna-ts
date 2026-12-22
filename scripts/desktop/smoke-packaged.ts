@@ -3,12 +3,14 @@
 // (`luna server ensure --json`), отвечает на `/health`, обрабатывает материалы через API,
 // переиспользуется и останавливается
 // (`luna server stop`). Временные HOME/XDG/APPDATA — настоящие настройки не трогаются.
-// Использование: bun scripts/desktop/smoke-packaged.ts [путь к бинарнику luna]
+// Использование: bun scripts/desktop/smoke-packaged.ts [--public|--closed] [путь к бинарнику luna]
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { bypassProxyForLocal } from "../../apps/luna/src/noproxy.ts";
 import { LunaClient } from "../../packages/client/src/client.ts";
+
+import { checkDelivery, smokePlugins } from "./smoke-plugins.ts";
 
 const root = join(import.meta.dirname, "../..");
 const dist = join(root, "apps/desktop/dist");
@@ -61,7 +63,15 @@ function findBinary(): string {
   return found.find((p) => p.includes(process.arch)) ?? (found[0] as string);
 }
 
-const bin = process.argv[2] ?? findBinary();
+const args = process.argv.slice(2);
+const edition = args[0] === "--closed" ? "closed" : "public";
+if (args[0] === "--closed" || args[0] === "--public") args.shift();
+if (args.length > 1 || args[0]?.startsWith("--"))
+  fail("Ожидается [--public|--closed] [путь к luna]");
+const bin = resolve(args[0] ?? findBinary());
+if (basename(bin) !== exe || basename(dirname(bin)) !== "luna")
+  fail("Неверный путь к бинарнику Luna");
+const folder = checkDelivery(dirname(bin), edition);
 const tmp = mkdtempSync(join(tmpdir(), "luna-smoke-packaged-"));
 const dirs = {
   home: join(tmp, "home"),
@@ -75,6 +85,7 @@ for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
 
 const env: Record<string, string> = {
   HOME: dirs.home,
+  LUNA_DB: join(tmp, "luna.db"),
   USERPROFILE: dirs.home,
   XDG_CONFIG_HOME: dirs.config,
   XDG_STATE_HOME: dirs.state,
@@ -190,7 +201,22 @@ try {
   const body = (await health.json()) as { ok?: unknown };
   if (!health.ok || body.ok !== true) fail(`/health: HTTP ${health.status}`);
 
-  await checkMaterials(new LunaClient({ baseUrl: json.url, token: json.token }));
+  const client = new LunaClient({ baseUrl: json.url, token: json.token });
+  await checkMaterials(client);
+  const session = await client.createPersonalSession();
+  await smokePlugins(
+    client,
+    session.id,
+    {
+      url: json.url,
+      token: json.token,
+      version: typeof json.version === "string" ? json.version : "",
+    },
+    join(dirname(serverJson), "server-source.key"),
+    folder,
+    edition,
+  );
+  console.log("smoke-packaged: meeting-notes OK", edition);
 
   const again = lastJson(luna(["server", "ensure", "--json"]).out);
   if (again.ok !== true || again.started !== false || again.token !== json.token) {
@@ -205,7 +231,7 @@ try {
   while (alive(pid) && Date.now() < deadline) await Bun.sleep(100);
   if (alive(pid)) fail(`сервер (pid ${pid}) не завершился после stop`);
   pid = null;
-  console.log("smoke-packaged: OK (ensure → /health → materials → reuse → stop)");
+  console.log("smoke-packaged: OK (ensure → /health → materials → plugins → reuse → stop)");
 } catch (err) {
   console.error(`smoke-packaged: FAIL: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;

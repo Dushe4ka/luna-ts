@@ -16,11 +16,14 @@ import {
   userConfigDir,
 } from "@luna/core";
 import { LunaConfigError } from "../config/credentials.ts";
+import type { RuntimeParts } from "../plugins/runtime.ts";
+import { allowsComponent } from "../profiles/capabilities.ts";
+import type { ResolvedProfile } from "../profiles/resolve.ts";
 import { builtinSkills } from "./builtin-skills.ts";
 import { piPack, piSkillContext } from "./pi-pack.ts";
 import { resolveSkill } from "./registry.ts";
 import { effectiveBuiltin } from "./skill-editor.ts";
-import type { switches } from "./switches.ts";
+import { switches } from "./switches.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -114,22 +117,52 @@ export interface SkillChange {
 }
 
 /** Новые каталоги Desktop видны после пересборки, установки инструментами — сразу. */
-export function skillSnapshot(workdir: string, env: Env, enabled: ReturnType<typeof switches>) {
-  const sources = skillDirs(workdir, env);
+export function skillSnapshot(
+  workdir: string,
+  env: Env,
+  enabled: ReturnType<typeof switches>,
+  profile?: ResolvedProfile,
+  plugins?: RuntimeParts,
+) {
+  const sources = skillDirs(workdir, env).filter(
+    (dir) => dir.scope === "user" || profile?.sources?.root !== null,
+  );
+  const selected = (scope: SkillDir["scope"] | "builtin", name: string) =>
+    !profile || allowsComponent({ kind: "skill", scope, name }, profile);
   const names = { user: new Set<string>(), project: new Set<string>() };
-  const refresh = (change?: SkillChange) => {
+  let active = enabled;
+  const updateNames = (change?: SkillChange) => {
     if (change) {
       const scope = names[change.scope];
-      if (change.removed) scope.delete(change.name);
+      if (change.removed || !selected(change.scope, change.name)) scope.delete(change.name);
       else scope.add(change.name);
       return;
     }
-    for (const dir of sources)
-      names[dir.scope] = new Set(discover([dir]).map((skill) => skill.name));
+    for (const dir of sources) {
+      // Отсечь чужие каталоги до чтения SKILL.md и перекрытия имён в discover.
+      if (profile) {
+        names[dir.scope] = new Set(
+          profile.card.available
+            .filter(
+              (ref) =>
+                ref.kind === "skill" && ref.scope === dir.scope && selected(dir.scope, ref.name),
+            )
+            .map((ref) => ref.name),
+        );
+      } else {
+        names[dir.scope] = new Set(discover([dir]).map((skill) => skill.name));
+      }
+    }
   };
-  refresh();
+  updateNames();
+  const refresh = (change?: SkillChange) => {
+    if (profile) active = switches(workdir, env);
+    updateNames(change);
+  };
   const embedded = builtinSkills
-    .filter(({ name }) => enabled({ kind: "skill", scope: "builtin", name }))
+    .filter(
+      ({ name }) => selected("builtin", name) && enabled({ kind: "skill", scope: "builtin", name }),
+    )
     .map((skill) => {
       const effective = effectiveBuiltin(skill, env);
       if (!piPack || !skill.path) return effective;
@@ -139,11 +172,26 @@ export function skillSnapshot(workdir: string, env: Env, enabled: ReturnType<typ
       };
     });
   const dirs = () =>
-    sources.map((dir) => ({
-      ...dir,
-      embedded: dir.scope === "user" ? embedded : [],
-      included: names[dir.scope],
-      enabled: (name: string) => enabled({ kind: "skill", scope: dir.scope, name }),
-    }));
-  return { dirs, refresh };
+    sources
+      .map((dir) => ({
+        ...dir,
+        embedded:
+          dir.scope === "user"
+            ? profile
+              ? embedded.filter(({ name }) => active({ kind: "skill", scope: "builtin", name }))
+              : embedded
+            : [],
+        included: names[dir.scope],
+        enabled: (name: string) => active({ kind: "skill", scope: dir.scope, name }),
+      }))
+      .filter((dir) => !profile || dir.embedded.length || dir.included.size);
+  // Каталоги субагентов не содержат плагины. В промпт ведущего идёт только описание.
+  const pluginSkills = plugins?.skills.map((skill) => skill.info) ?? [];
+  const promptSkills = () => {
+    const regular = discover(dirs());
+    if (pluginSkills.some((s) => regular.some((r) => s.name === r.name)))
+      throw new LunaConfigError("Конфликт имён навыков. Выберите источник.");
+    return [...regular, ...pluginSkills];
+  };
+  return { dirs, refresh, promptSkills, pluginSkills };
 }

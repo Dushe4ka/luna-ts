@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 110">
+<title>Коралловая планета</title>
+<defs>
+<radialGradient id="s" cx="30%" cy="20%" r="83%"><stop stop-color="#ffeac4"/><stop offset=".49" stop-color="#f59663"/><stop offset="1" stop-color="#b44664"/></radialGradient>
+<linearGradient id="shine" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#fff" stop-opacity=".7"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset=".82" stop-color="#b44664" stop-opacity=".25"/><stop offset="1" stop-color="#ed9e80"/></linearGradient>
+<clipPath id="p"><circle cx="55" cy="55" r="42"/></clipPath>
+<filter id="h"><feGaussianBlur stdDeviation="1.8"/></filter></defs>
+<g transform="rotate(18 55 55)">
+
+<circle cx="55" cy="55" r="42" fill="url(#s)"/>
+<g clip-path="url(#p)">
+<path d="M0 50 Q38 39 60 50 T110 45 V62 Q85 78 51 62 T0 62Z" fill="#fff3cb" opacity=".93" filter="url(#h)"/>
+<path d="M0 50 Q38 39 60 50 T110 45 V62 Q85 78 51 62 T0 62Z" transform="translate(0 17)" fill="#fff3cb" opacity=".36" filter="url(#h)"/>
+<path d="M0 50 Q38 39 60 50 T110 45 V62 Q85 78 51 62 T0 62Z" transform="translate(0 27)" fill="#fff3cb" opacity=".23"/>
+<circle cx="55" cy="55" r="42" fill="url(#shine)" stroke="white" stroke-opacity=".45" stroke-width="3"/>
+</g>
+
+</g>
+<circle cx="90" cy="17" r="5.5" fill="url(#s)"/>
+</svg>

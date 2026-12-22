@@ -28,6 +28,7 @@ import { addMcpServer, mcpFiles, mcpSnapshot, removeMcpServer } from "../extensi
 import { knownMcp, resolveMcp } from "../extensions/registry.ts";
 import { switches } from "../extensions/switches.ts";
 import { mcpOfflineWarning } from "../offline.ts";
+import { resolvePluginPolicy } from "../plugins/policy.ts";
 import { isTrusted } from "../trust.ts";
 import { VERSION } from "../version.ts";
 import { type GroupSpec, parseGroup, splitDdash, usageExit } from "./args.ts";
@@ -84,6 +85,10 @@ async function probe(
       redactions: opts.redactions,
       cwd: toAbsPath(opts.workdir),
       env: opts.env,
+      policy: resolvePluginPolicy({
+        env: opts.env,
+        offline: loadConfig({ env: opts.env, cwd: opts.workdir }).offline,
+      }),
       clientVersion: VERSION,
     },
   );

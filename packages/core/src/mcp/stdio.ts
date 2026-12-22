@@ -13,6 +13,8 @@ import {
 import type { AbsPath } from "../platform/paths.ts";
 import { type PipedProcess, spawnPiped } from "../platform/process.ts";
 
+import { assertLaunch, type PluginPolicy } from "./policy.ts";
+
 const IS_WIN = process.platform === "win32";
 
 /**
@@ -88,6 +90,8 @@ export interface StdioServerSpec {
 }
 
 export interface StdioTransportOptions {
+  policy?: PluginPolicy | undefined;
+  source?: object;
   /** Рабочий каталог по умолчанию (и база для относительного `spec.cwd`). */
   cwd: AbsPath;
   /** Окружение родителя: из него берутся только {@link SAFE_ENV_VARS}. */
@@ -116,6 +120,12 @@ export class ProcessStdioTransport implements Transport {
   async start(): Promise<void> {
     if (this.proc || this.closed) throw new Error("ProcessStdioTransport already started");
     const cwd = (this.spec.cwd ? resolve(this.opts.cwd, this.spec.cwd) : this.opts.cwd) as AbsPath;
+    if (this.opts.policy)
+      assertLaunch(
+        this.opts.policy,
+        { ...this.spec, cwd, args: this.spec.args ?? [] },
+        this.opts.source,
+      );
     const proc = spawnPiped([this.spec.command, ...(this.spec.args ?? [])], {
       cwd,
       env: stdioEnv(this.spec.env, this.opts.parentEnv),

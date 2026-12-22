@@ -243,6 +243,11 @@ describe("registerIpc", () => {
       retryServer: async () => {},
       replaceServer: async () => {},
       pickFolder: async () => "/x",
+      pluginSession: () => null,
+      pluginSourceKeyPath: () => null,
+      showPluginDialog: async () => null,
+      chooseProfileImport: async () => null,
+      chooseProfileExport: async () => null,
       prepareResultExport: async () => ({ handle: "handle", expiresAt: 3_600_000 }),
       saveResultAs: async () => "saved",
       startResultDrag: () => false,
@@ -284,6 +289,81 @@ describe("registerIpc", () => {
     const notRequests: string[] = [IPC.serverState, IPC.openTask, IPC.setOpenTask];
     const expected = Object.values(IPC).filter((c) => !notRequests.includes(c));
     expect([...handlers.keys()].sort()).toEqual([...expected].sort());
+  });
+
+  test("источник плагина принимает только сессию и тип от своего окна", async () => {
+    const { call, callAs, used } = setup();
+    const channel = IPC.choosePluginSource;
+    expect(() => callAs({ trusted: false }, channel, "s", "zip")).toThrow("недоверенный");
+    for (const args of [
+      ["s", "zip", "/file.zip"],
+      ["../s", "zip"],
+      ["s", "direct"],
+      ["s", { path: "x" }],
+      ["s"],
+    ]) {
+      expect(() => call(channel, ...args)).toThrow();
+    }
+    expect(used).toEqual([]);
+    expect(await call(channel, "s", "zip")).toBeNull();
+    expect(used).not.toContain("showPluginDialog");
+  });
+
+  test("смена окна во время выбора не позволяет получить секрет и выдать билет", async () => {
+    const event = { trusted: true };
+    const session = { id: "s" };
+    const server = { url: "http://127.0.0.1:1", token: "T", version: "1" };
+    const { callAs, used } = setup({
+      server: () => server,
+      pluginSession: () => session,
+      showPluginDialog: async () => {
+        event.trusted = false;
+        return root;
+      },
+    });
+    expect(await callAs(event, IPC.choosePluginSource, "s", "folder")).toBeNull();
+    expect(used).toContain("showPluginDialog");
+    expect(used).not.toContain("pluginSourceKeyPath");
+  });
+
+  test("файлы профиля доступны только доверенному окну, пути из renderer запрещены", async () => {
+    const { callAs, call, used } = setup();
+    for (const channel of [IPC.importProfileFile, IPC.exportProfileFile]) {
+      expect(() => callAs({ trusted: false }, channel)).toThrow("недоверенный");
+    }
+    expect(() => call(IPC.importProfileFile, "/private/input.json")).toThrow();
+    expect(() => call(IPC.exportProfileFile, {}, "/private/output.json")).toThrow();
+    expect(used).toEqual([]);
+    await expect(Promise.resolve(call(IPC.exportProfileFile, { path: "/x" }))).rejects.toThrow();
+    expect(used).toEqual([]);
+    expect(await call(IPC.importProfileFile)).toBeNull();
+    expect(used).toEqual(["chooseProfileImport"]);
+  });
+
+  test("экспорт профиля повторно проверяет отправителя после системного диалога", async () => {
+    const event = { trusted: true };
+    const path = join(root, "profile.json");
+    const { callAs } = setup({
+      chooseProfileExport: async () => {
+        event.trusted = false;
+        return path;
+      },
+    });
+    const copy = {
+      format: "luna-profile",
+      version: 1,
+      spec: {
+        name: "Обзор",
+        instructions: "Проверяй",
+        target: "inherit",
+        capabilities: ["read"],
+        components: [],
+        plugins: [],
+        delegates: [],
+      },
+    };
+    expect(await callAs(event, IPC.exportProfileFile, copy)).toBe("cancelled");
+    expect(readdirSync(root)).toEqual([]);
   });
 
   test("аргументы проверяются: не-строка отклоняется", async () => {
@@ -845,4 +925,30 @@ describe("Документы чата", () => {
     expect(await openDocument("task", "Чат 2/Секрет.txt", "open")).toBe(false);
     expect(opened).toHaveLength(2);
   });
+});
+
+test("result перед открытием проверяет точный адрес и отказывает при старом сервере", async () => {
+  const opened: string[] = [];
+  const allowed = "https://inside.test/output";
+  const deps = {
+    offline: (url: string) =>
+      serverOffline(
+        { url: "http://127.0.0.1:1", token: "T", version: "1" },
+        async (path, init) => {
+          if (!path.endsWith("/settings/result")) return Response.json({ offline: false });
+          const target = JSON.parse(String(init.body)).url;
+          return Response.json(
+            target === "https://old.test/" ? { offline: false } : { allowed: target === allowed },
+          );
+        },
+        url,
+      ),
+    openExternal: async (url: string) => {
+      opened.push(url);
+    },
+    writeClipboard: () => {},
+  };
+  for (const url of [allowed, `${allowed}2`, "https://outside.test/", "https://old.test/"])
+    await openExternal(url, deps);
+  expect(opened).toEqual([allowed]);
 });

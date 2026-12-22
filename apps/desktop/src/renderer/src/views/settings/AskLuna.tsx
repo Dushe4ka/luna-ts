@@ -6,10 +6,12 @@ import "./ask-luna.css";
 
 export function AskLuna({
   taskId,
+  host,
   onCancel,
   onClose,
 }: {
   taskId: string;
+  host?: HTMLElement | null;
   onCancel: () => void;
   onClose: () => void;
 }) {
@@ -61,6 +63,7 @@ export function AskLuna({
 
   return (
     <ConfirmDialog
+      host={host}
       title={preview ? "Черновик для чата" : "Попросить Luna"}
       message={
         preview

@@ -736,3 +736,18 @@ describe("rebuilds reuse running MCP servers", () => {
     }
   });
 });
+
+test("политика T1 доходит до менеджера прежнего MCP, смена режима исключает reuse", async () => {
+  projectMcp({ one: echoSpec("policy") });
+  const modes: string[] = [];
+  const options: BuildAgentOptions = {
+    mcpManager: (servers, opts) => {
+      modes.push(opts.policy?.mode ?? "missing");
+      return new McpManager(servers, opts);
+    },
+  };
+  const first = await build(undefined, options);
+  env.LUNA_PLUGIN_MODE = "local";
+  await build(undefined, { ...options, previous: first, onWarn: () => {} });
+  expect(modes).toEqual(["online", "local"]);
+});

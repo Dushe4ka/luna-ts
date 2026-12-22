@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 110">
+<title>Розовая планета</title>
+<defs>
+<radialGradient id="s" cx="30%" cy="20%" r="83%"><stop stop-color="#fec6dc"/><stop offset=".49" stop-color="#eb7da5"/><stop offset="1" stop-color="#92348a"/></radialGradient>
+<linearGradient id="shine" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#fff" stop-opacity=".7"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset=".82" stop-color="#92348a" stop-opacity=".25"/><stop offset="1" stop-color="#dd96ef"/></linearGradient>
+<clipPath id="p"><circle cx="55" cy="55" r="42"/></clipPath>
+<filter id="h"><feGaussianBlur stdDeviation="1.8"/></filter></defs>
+<g transform="rotate(5 55 55)">
+
+<circle cx="55" cy="55" r="42" fill="url(#s)"/>
+<g clip-path="url(#p)">
+<path d="M13 88 Q31 43 107 16 L100 37 Q80 36 13 95Z" fill="#ffeeec" opacity=".93" filter="url(#h)"/>
+<path d="M13 88 Q31 43 107 16 L100 37 Q80 36 13 95Z" transform="translate(0 17)" fill="#ffeeec" opacity=".36" filter="url(#h)"/>
+<path d="M13 88 Q31 43 107 16 L100 37 Q80 36 13 95Z" transform="translate(0 27)" fill="#ffeeec" opacity=".23"/>
+<circle cx="55" cy="55" r="42" fill="url(#shine)" stroke="white" stroke-opacity=".45" stroke-width="3"/>
+</g>
+
+</g>
+<circle cx="90" cy="17" r="5.5" fill="url(#s)"/>
+</svg>

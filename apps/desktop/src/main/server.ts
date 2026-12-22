@@ -2,7 +2,7 @@
 // Правило R1: рантайм-импорта `electron` здесь нет — всё подставляется снаружи (index.ts).
 import { spawn as nodeSpawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { ServerConnection, ServerState } from "../shared/bridge.ts";
 
 /** Читаемый поток дочернего процесса (минимум, нужный надзору). */
@@ -107,6 +107,13 @@ export class ServerSupervisor {
     }
     const result = await this.run(["path", "add"]);
     if (result.code !== 0) throw new Error("Не удалось добавить luna в PATH");
+  }
+
+  /** CLI возвращает путь к server.log рядом с server.json и файлом подтверждения main. */
+  pluginSourceKeyPath(): string | null {
+    return this.connection && this.serverLog && isAbsolute(this.serverLog)
+      ? join(dirname(this.serverLog), "server-source.key")
+      : null;
   }
 
   /** Текущее подключение (уже выставлено к моменту `onState(ready)`); `null` — сервера нет. */

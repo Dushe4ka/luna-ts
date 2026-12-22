@@ -116,3 +116,28 @@ test("настройки сервиса отклоняют секреты в а�
     expect(ServiceRequest.safeParse({ ...request, ...patch }).success).toBe(false);
   }
 });
+
+test("service test проверяет политику до запуска и ping", async () => {
+  const { env, tmp } = makeEnv();
+  try {
+    let calls = 0;
+    const profile = serviceProfile({ root: tmp, service }, env, codec, async () => {
+      calls++;
+    });
+    const run = (op: ServiceRequest) => profile.run(op, tmp, new AbortController().signal);
+    const { revision } = await run({ action: "read" });
+    const op = { ...fields, revision, auth: "none", action: "test", secret: "" } as const;
+    env.LUNA_PLUGIN_MODE = "local";
+    await expect(run(op)).rejects.toThrow();
+    env.LUNA_PLUGIN_MODE = "intranet";
+    env.LUNA_PLUGIN_POLICY_FILE = join(tmp, "policy.json");
+    writeFileSync(
+      env.LUNA_PLUGIN_POLICY_FILE,
+      JSON.stringify({ mode: "intranet", targets: { mcp: [`${service.url}/other`] } }),
+    );
+    await expect(run(op)).rejects.toThrow();
+    expect(calls).toBe(0);
+  } finally {
+    cleanup(tmp);
+  }
+});

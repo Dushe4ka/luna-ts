@@ -58,17 +58,28 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
         bridge.orbCommand?.({
           type: "report",
           status: chat.status,
+          speakers: chat.speakers,
           answer: chat.answer.slice(-32000),
         }),
       chat.status === "working" ? 40 : 0,
     );
     return () => clearTimeout(timer);
-  }, [bridge, chat.answer, chat.status]);
+  }, [bridge, chat.answer, chat.status, chat.speakers]);
   useEffect(
     () =>
       bridge.onOrb?.((event) => {
         const current = last.current;
         switch (event.type) {
+          case "refreshProfile":
+            void current.refreshProfile();
+            break;
+          case "profiles":
+            void current
+              .profiles(event.key)
+              .then((result) =>
+                bridge.orbCommand?.({ type: "profileResult", request: event.request, result }),
+              );
+            break;
           case "send": {
             const files = event.attachments.map((f) => new File([f.bytes], f.name));
             void current

@@ -106,11 +106,16 @@ an absolute, trusted project path.
 | DELETE | `/projects` | `?workdir=` | `{"removed": true}` |
 | GET | `/settings` | — | `Settings` |
 | PATCH | `/settings` | any subset of the settings fields | `Settings` |
+| GET | `/settings/profiles` or `/sessions/{id}/profiles` | — | `ProfileCatalog` |
+| POST | `/settings/profiles/preview` or `/sessions/{id}/profiles/preview` | `{spec}` | `ProfileCard` |
+| POST | `/settings/profiles/save` or `/sessions/{id}/profiles/save` | `ProfileEdit` | `ProfileRecord` |
+| POST | `/settings/profiles/remove` or `/sessions/{id}/profiles/remove` | `{ref, revision}` | `{"ok": true}` |
+| POST | `/sessions/{id}/profiles/apply` | `{choice, expected, confirmHistory}` | `ProfileCard` |
 | GET | `/permissions` | — | `Permissions` |
 | PUT | `/permissions` | `{"allow", "ask", "deny"}` (all three lists) | `Permissions` |
 | POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
 | GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
-| POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
+| POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?, "expected_profile"?, "literal_summary"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
 | GET | `/sessions/{id}/canvases` | — | `{canvases: CanvasDoc[]}` |
 | POST | `/sessions/{id}/canvases` | `CanvasAction` | `CanvasDoc` |
 | GET | `/sessions/{id}/canvases/{canvasId}/versions` | — | `{versions: {version, createdAt}[]}` |
@@ -127,7 +132,7 @@ an absolute, trusted project path.
 | POST | `/sessions/{id}/cancel` | — | `{"cancelled": bool}` |
 | GET | `/sessions/{id}/state` | `?workdir=` | status-bar state |
 | GET | `/commands` | `?workdir=` | `{"commands": [...]}` |
-| POST | `/sessions/{id}/command` | `{"workdir", "line"}` | command result JSON |
+| POST | `/sessions/{id}/command` | `{"workdir", "line", "expected_profile"?}` | command result JSON |
 | POST | `/sessions/{id}/background` | `{"workdir", "content", "images"?, "reload_after"?}` | run info |
 | GET | `/agents` | — | `{"runs": [...], "tasks": [...]}` |
 | POST | `/credentials` | `{"workdir"?, "provider", "key"}` | `{"ok": true, "provider"}` |
@@ -193,6 +198,11 @@ memory only, per loaded session runtime: a restarted server forgets it, and
 so does a runtime evicted from the server's LRU or dropped (e.g. on
 `DELETE`) — the session then asks for approvals again. Any other type is
 `400 bad_request`. A Python server ignores these fields.
+
+Project, personal and isolated sessions all accept an optional `profile`
+(`ProfileChoice`, see [Lead profiles](#lead-profiles-desktop-d7)). The server
+checks the choice before binding it to the new chat. Creating the chat sends
+no message. Omit `profile` for the ordinary unbound session.
 
 ```json
 → POST /sessions {"workdir": "/repo"}
@@ -301,6 +311,83 @@ patch is validated before the first write; an invalid one is `400
 invalid_setting` with `detail`, `access: "full"` without `confirm_full: true` is
 `400 confirm_full_required`, a failed write `500 write_failed`. A successful
 patch answers with the new `Settings` and emits `settings_changed` on `/stream`.
+
+### Lead profiles (Desktop D7)
+
+Use `/settings/profiles` without a session (`id = null` in `LunaClient`).
+This exposes built-in and user settings without opening a chat. Project
+writes require `/sessions/{id}/profiles`, which uses the trusted workspace
+from the session. Neither route takes a client-supplied working directory.
+Listing and previewing profiles start no model or MCP process. If an older
+server lacks the catalog route, keep ordinary chat available and require a
+server update for profile selection. A connection failure does not establish
+that the route is missing.
+
+- `ProfileRef` is `{scope, id}`. Scopes are `builtin`, `user` and `project`.
+  Built-in IDs are `main`, `analyst`, `developer` and `reviewer`.
+- `ProfileSpec` contains `name`, `instructions`, `target` (either `"inherit"`
+  or `{provider, model}`), `capabilities` (a list drawn from `read`, `write`,
+  `shell` and `canvas`), `components`, `plugins` and `delegates`. Each component
+  references a skill or MCP server by `{scope, kind: "skill" | "mcp", name}`.
+  Plugins and delegates are lists of names. Profiles carry no keys or launch
+  commands, install nothing and cannot grant global permissions.
+- `ProfileRecord` is `{ref, revision, spec}`. A `ProfileCard` contains the
+  `record`, `recipients` (each has `role`, `provider`, `model` and `address`),
+  `available` component references, `missing` and `blocked` lists of reasons,
+  and a `reviewId`. Treat both `revision` and `reviewId` as opaque strings.
+- `ProfileCatalog` contains `cards`, `components` (references with an optional
+  `issue`, including disabled items), `delegates` (names) and `providers`
+  (pairs of `provider` and `model`).
+
+Preview a draft with `{spec}`. Save a new profile or copy a built-in with
+`ProfileEdit` of the form `{scope: "user" | "project", spec}`. To edit an
+existing profile, include `previous: {id, revision}`. Removal requires the
+current `{ref, revision}` and leaves chats, files, skills and MCP servers intact.
+
+To select a reviewed card, send a `ProfileChoice` containing `ref` and
+`revision` from its record and `reviewId` from the card. Only session routes
+support `/apply`. Send `expected` as the **current** chat's `lead_profile.reviewId`
+or `null` if unbound. `confirmHistory` defaults to `false`. A non-empty chat
+requires explicit confirmation to retain history with the same recipients.
+
+```json
+{
+  "choice": {"ref": {"scope": "builtin", "id": "analyst"}, "revision": "r2", "reviewId": "review-2"},
+  "expected": null,
+  "confirmHistory": false
+}
+```
+
+On `profile_conflict`, refresh the state and catalog before another choice.
+A busy session returns `profile_busy`. For `profile_new_chat_required`, create
+an independent session for the new recipients. Never forward the original
+history or attachments automatically.
+
+### Specialist assignments (Desktop D7.1)
+
+`ProfileSpec.assignments` optionally lists up to 64 allowed profile references
+(`{scope, id}`). This is separate from legacy `delegates`. For custom leads
+an absent list grants no profile assignments. The built-in main lead may also
+use temporary read-only roles when dynamic agents are enabled.
+
+`GET /sessions/{id}/profiles` can return `assignable` entries with `ref`, `key`,
+`name`, `rights` and an optional blocking `issue`. The picker sends a leading
+`@[name](luna-agent:key)` followed by the request. Treat the rest as literal
+text, not implicit file references. Revalidate the choice on the server.
+An unavailable selection must not silently route to a different specialist.
+
+The lead calls `delegate` with a goal, completion criterion and materials.
+The specialist inherits the lead's model and endpoint. Optional
+`AgentRun.assignment` records `key`, `name`, `goal`, `done`, `materials`, `rights`,
+`provider`, `model`, `address` and, for temporary roles, `temporary` instructions.
+Use existing run events, follow-up and cancellation routes. Reassignment
+creates a draft. Changing the lead still requires the normal profile checks.
+
+A writer works on a separate snapshot. `apply_assignment` consumes a one-use
+ticket held by the current agent for that session (at most 16 outstanding).
+The server checks permissions, the branch, the complete patch and the current
+files before applying it with undo tracking. Tickets do not survive agent
+reconstruction. Clients must not supply Git refs or paths for this operation.
 
 ### `GET /permissions` and `PUT /permissions`
 
@@ -457,6 +544,22 @@ projects. POST returns 400 for missing, non-string or blank text and 409
 (`agent_read_only`) when the child cannot take another step, including queued,
 stopping and finished runs. Reading never starts or resumes an agent.
 
+### Plugin library (Desktop D7.2)
+
+All routes require a bearer token, a live session and a trusted workspace. The root comes from the session. Paths below are relative to `/sessions/{id}`. Requests and replies use the strict codecs in [plugins.ts](../packages/protocol/src/plugins.ts). A client without these routes must not emulate activation through the profile editor.
+
+| Route | Effect |
+| --- | --- |
+| GET `/plugins?query=&cursor=0&limit=40` | Local metadata and catalog entries. Up to 100 cards and an optional next cursor. |
+| POST `/plugins/local-source` | Desktop main process only. Requires the additional server source secret. Exchange a system picker result for a short-lived single-use ticket. |
+| POST `/extensions/probe` | List MCP tools without invoking them. Login and local logout are explicit. A successful draft check returns a scoped probe ID. |
+| POST `/plugins/inspect` | Read a source or apply a matching probe to a pending review. Returns a temporary review with parts and issues. Rechecking replaces the previous ID. |
+| POST `/plugins/refresh` | Explicitly refresh a catalog by ticket, HTTPS address or source ID. |
+| POST `/plugins/preview-change` | Submit the selected part IDs with the review ID, or a management action with the package ID and expected revision. Returns impact and one-use confirmation bound to session, action and review state. |
+| POST `/plugins/apply` | Resubmit the same action including `confirmation` within five minutes. Only favorite toggling omits confirmation. Install and enable are separate actions. |
+
+Expired, reused or changed selections require a new review (409). Invalid packages return 400, forbidden actions 403, unavailable sessions 404 and over-limit requests 413. No background catalog refresh. See [offline package format](plugins.md).
+
 ### Session extensions (Desktop D3.1)
 
 `GET /sessions/:id/extensions` reads the trusted session's extension list without
@@ -603,6 +706,20 @@ decision (see "Approval flow"). `images` is a list of
 `reload_after` asks the agent to be rebuilt once the turn finishes (used
 after a config or MCP-server change).
 
+Send `expected_profile` with the reviewed chat's `lead_profile.reviewId`,
+or explicit `null` for a chat without a binding. This lets the server reject
+a send if another window changed the profile. Omitting the field preserves
+legacy behavior. `LunaClient.send` maps `expectedProfile` to this field and
+omits it only for `undefined`.
+
+For an explicitly approved summary in a new chat, send `literal_summary: true`
+(`literalSummary: true` in the client) alongside `content` and the usual
+`client_message_id` for duplicate detection. Only the first message may use
+this mode, with up to 8,000 characters and no attachments. Send the exact
+reviewed text to `/messages` without dispatching slash commands. The server
+skips substitutions, so `/reload` and `@private.md` stay literal. Ordinary
+messages omit the flag.
+
 The turn runs in the server, not in the request: the stream only
 *follows* it. A client that disconnects merely unsubscribes — the turn
 finishes, is logged, and can be replayed with `GET /sessions/{id}/events`.
@@ -691,6 +808,11 @@ pre-rendered usage summary line (thousands of tokens, then the cost when one
 is known; `""` before the first model call), how many turns `/undo` can
 revert, and whether a turn is running.
 
+A bound chat also returns `lead_profile` (`LeadProfile`) with `name`, `ref`,
+`revision`, `reviewId` and `status` (`ready`, `changed`, `removed` or `blocked`).
+When verified, `recipients` lists sanitized model destinations for the current binding. If a conversation has no verifiable original route, `/apply` requires a fresh chat even with history confirmation.
+Unbound chats and older servers omit it.
+
 ```json
 → GET /sessions/s1/state?workdir=/repo
 ← 200 {"provider": "anthropic", "model": "claude-opus-4", "plan": false,
@@ -723,6 +845,15 @@ directly. The shape mirrors `luna.commands.base.CommandResult.to_json()`:
 `text`, `notices`, an optional `choice` (pick one of several options) or
 `confirm` (yes/no), an optional `prompt` (re-submit as a message) and
 `effects` (side effects the client should reflect, e.g. a plan-mode flip).
+
+`LunaClient.runCommand(sessionId, line, workdir, expectedProfile?)` sends
+`expected_profile` as the current `lead_profile.reviewId` or explicit `null`
+for an unbound chat. Older clients can omit this field. When supplied,
+the server checks the binding before preparing the command and again
+before dispatch, including for read commands such as `/btw`. A mismatch
+returns `409 profile_conflict` and an unreadable binding returns
+`409 profile_blocked`. Refresh the session state and review the recipient
+before retrying.
 
 #### Command kinds mid-turn
 
