@@ -277,6 +277,8 @@ function AddMenu({
 }
 
 interface SubmissionDraft {
+  // При возврате в чат результат принимает уже новое поле ввода.
+  resumed?: (accepted: readonly string[] | null) => void;
   readingKey: string | undefined;
   key: string;
   text: string;
@@ -733,12 +735,27 @@ function SessionComposer({
     else edit("", 0, "");
   };
 
+  useLayoutEffect(() => {
+    if (!unknown || pendingSubmissions.get(sessionId) !== unknown) return;
+    unknown.resumed = (ids) => {
+      if (ids) acceptSubmission(ids);
+      else {
+        setUnknown(null);
+        setHint("Сообщение не отправлено. Черновик сохранён.");
+      }
+    };
+    return () => {
+      delete unknown.resumed;
+    };
+  });
+
   const checkSubmission = async () => {
     if (client === null || unknown === null || submissionBusy.current) return;
     submissionBusy.current = true;
     setSendingFiles(true);
     try {
       const result = await client.getSubmission(sessionId, unknown.key);
+      if (pendingSubmissions.get(sessionId) !== unknown) return;
       if (result.status === "accepted") {
         acceptSubmission(unknown.ids);
         await session.reloadHistory?.();
@@ -751,6 +768,7 @@ function SessionComposer({
         setHint("Luna ещё принимает сообщение. Проверьте отправку чуть позже.");
       }
     } catch (error) {
+      if (pendingSubmissions.get(sessionId) !== unknown) return;
       if (error instanceof ServerError && error.status === 404) {
         pendingSubmissions.delete(sessionId);
         setRetryKey(unknown);
@@ -778,7 +796,7 @@ function SessionComposer({
       previous?.message === message &&
       previous.ids.join() === ids.join() &&
       previous.readingKey === readingKey;
-    const submission = {
+    const submission: SubmissionDraft = {
       key: same ? previous.key : crypto.randomUUID(),
       text: assignment.raw,
       ids,
@@ -799,10 +817,13 @@ function SessionComposer({
         clientMessageId: submission.key,
         materials,
       });
-      if (result?.status === "accepted") acceptSubmission(result.materialIds);
-      else if (result?.status === "rejected") {
+      if (pendingSubmissions.get(sessionId) !== submission) return;
+      if (result?.status === "accepted") {
+        (submission.resumed ?? acceptSubmission)(result.materialIds);
+      } else if (result?.status === "rejected") {
         if (prefix) reload();
         pendingSubmissions.delete(sessionId);
+        submission.resumed?.(null);
         setRetryKey(null);
         setHint(
           summary
@@ -1366,6 +1387,7 @@ function SessionComposer({
               disabled ||
               draftLocked ||
               !!reassign ||
+              (!!onProfiles && !profileReady) ||
               !attachmentsReady ||
               ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
               (text.trim() === "" && (!!prefix || !draft.cards.length))

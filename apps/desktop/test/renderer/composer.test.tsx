@@ -1199,3 +1199,48 @@ test("Попросить Luna: другой чат не принимает те�
   fireEvent.keyDown(document, { key: "Escape" });
   expect(actions).toEqual(["cancel"]);
 });
+
+test("Новый чат сохраняет быстрый ввод и включает отправку после загрузки профиля", async () => {
+  const f = fake();
+  const state = Promise.withResolvers<Record<string, unknown>>();
+  Object.assign(f.client, { state: () => state.promise });
+  const form = await mount({ reuse: f, textDraft: { text: "" } });
+  await form.type("Первый вопрос");
+  const send = form.ui.getByRole("button", { name: "Отправить" });
+  expect(send).toHaveProperty("disabled", true);
+  state.resolve({ model: "local", provider: "fake", access: "ask" });
+  await settle();
+  expect(send).toHaveProperty("disabled", false);
+  expect(form.input().value).toBe("Первый вопрос");
+  await form.key("Enter");
+  expect(f.calls.send).toHaveLength(1);
+});
+
+test("Возврат в чат с вложением до конца отправки не блокирует следующий ввод", async () => {
+  const f = fake();
+  const file = new File(["данные"], "Отчёт.csv");
+  const material = readyFile(SID, file);
+  const pending = Promise.withResolvers<SubmissionResult>();
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async () => material,
+  });
+  const textDraft = { text: "" };
+  const form = await mount({ reuse: f, textDraft, onSend: () => pending.promise });
+  selectFiles(form.ui, file);
+  await settle();
+  await form.type("Первый отчёт");
+  await form.key("Enter");
+  expect(f.calls.send).toHaveLength(1);
+  form.ui.unmount();
+  const reopened = await mount({ reuse: f, textDraft });
+  expect(reopened.input().readOnly).toBe(true);
+  pending.resolve({ status: "accepted", materialIds: [material.id] });
+  await settle();
+  expect(reopened.input().readOnly).toBe(false);
+  expect(reopened.input().value).toBe("");
+  expect(reopened.ui.queryByText("Проверить отправку")).toBeNull();
+  await reopened.type("Продолжить работу");
+  await reopened.key("Enter");
+  expect(f.calls.send.map(([line]) => line)).toEqual(["Первый отчёт", "Продолжить работу"]);
+});
