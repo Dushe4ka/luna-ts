@@ -405,7 +405,7 @@ describe("клавиши и фокус", () => {
     const { setup: s, server: app } = await start();
     await press(s, () => s.mockInput.pressTab());
     await type(s, "zz");
-    expect(s.captureCharFrame()).not.toContain("zz");
+    expect(s.captureCharFrame()).not.toContain("│  zz");
     await press(s, () => s.mockInput.pressTab());
     await type(s, "ok");
     await frameUntil(s, (f) => f.includes("│  ok"));

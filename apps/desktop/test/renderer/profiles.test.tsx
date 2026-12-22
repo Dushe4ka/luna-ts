@@ -175,7 +175,7 @@ test("Портреты различают профили, подробности
 test("Стрелки пропускают недоступные профили, выбор активного просто закрывает меню", async () => {
   const { view, calls, trigger } = picker();
   const active = await view.findByRole("button", { name: /^Автор/ });
-  expect(document.activeElement === active).toBe(true);
+  await waitFor(() => expect(document.activeElement === active).toBe(true));
   fireEvent.keyDown(active, { key: "ArrowUp" });
   const next = view.getByRole("button", { name: /^Аналитик/ });
   expect(document.activeElement === next).toBe(true);

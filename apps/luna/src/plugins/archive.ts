@@ -352,8 +352,14 @@ async function directory(bytes: Uint8Array, snapshot: Snapshot, signal: AbortSig
   const members: Member[] = [];
   const ranges: { start: number; end: number }[] = [];
   let pos = central;
+  // Как при распаковке, отдаём управление по времени. На Windows каждое
+  // ожидание в большой серии мелких записей может занимать целый такт таймера.
+  let deadline = 0;
   for (let i = 0; i < count; i++) {
-    if (i % 64 === 0) await yieldLoop();
+    if (performance.now() >= deadline) {
+      await yieldLoop();
+      deadline = performance.now() + 5;
+    }
     signal.throwIfAborted();
     check(pos + 46 <= end && u32(pos) === 0x02014b50 && u16(pos + 34) === 0);
     const flags = u16(pos + 8),
@@ -423,14 +429,16 @@ async function unpack(bytes: Uint8Array, signal: AbortSignal): Promise<ReadonlyP
   let deadline = performance.now() + 5;
   for (const { path, start, end, size, method, crc } of members) {
     signal.throwIfAborted();
-    // Увеличиваем буфер только при фактической выдаче данных.
-    const backing = new ArrayBuffer(0, { maxByteLength: size });
+    // У несжатой записи размер уже проверен по фактическому диапазону байтов.
+    // Для deflate наращиваем буфер только по мере выдачи данных.
+    const backing =
+      method === 0 ? new ArrayBuffer(size) : new ArrayBuffer(0, { maxByteLength: size });
     const data = new Uint8Array(backing);
     let written = 0,
       sum = 0;
     function consume(chunk: Uint8Array) {
       check(written + chunk.length <= size);
-      backing.resize(written + chunk.length);
+      if (method !== 0) backing.resize(written + chunk.length);
       data.set(chunk, written);
       written += chunk.length;
       sum = crc32(chunk, sum);
@@ -466,7 +474,11 @@ async function unpack(bytes: Uint8Array, signal: AbortSignal): Promise<ReadonlyP
       check(state.s?.f === 1 && !state.s.l && state.p?.length === Math.ceil(state.s.p / 8));
     }
     check(written === size && sum === crc);
-    await snapshot.add(path, new Uint8Array(backing.transferToFixedLength()), signal);
+    await snapshot.add(
+      path,
+      method === 0 ? data : new Uint8Array(backing.transferToFixedLength()),
+      signal,
+    );
   }
   signal.throwIfAborted();
   return snapshot.finish(true);

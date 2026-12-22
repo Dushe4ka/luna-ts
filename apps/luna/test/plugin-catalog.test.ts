@@ -6,7 +6,7 @@ import { listLibrary, refreshSource } from "../src/plugins/catalog.ts";
 import { download } from "../src/plugins/sources.ts";
 
 test("1000 local entries require no archives; invalid replacement leaves old snapshot", async () => {
-  const tmp = realpathSync(mkdtempSync(join(tmpdir(), "catalog-")));
+  const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "catalog-")));
   const ctx = { sessionId: "a", env: { XDG_CONFIG_HOME: tmp }, root: null };
   const file = join(tmp, "catalog.json");
   const signal = new AbortController().signal;
@@ -67,7 +67,7 @@ test("blocked hosts, cross-site redirects, maximum size and cancellation", async
 });
 
 test("обновление индекса не меняет адрес уже выбранной записи, закреплённая сумма проверяется и в кеше", async () => {
-  const tmp = realpathSync(mkdtempSync(join(tmpdir(), "catalog-pin-")));
+  const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "catalog-pin-")));
   const ctx = { sessionId: "a", env: { XDG_CONFIG_HOME: tmp }, root: null };
   const file = join(tmp, "catalog.json");
   const signal = new AbortController().signal;

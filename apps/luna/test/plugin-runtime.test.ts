@@ -27,7 +27,7 @@ function context() {
   return { root, env, config: defaultConfig(root), sessionId: "" };
 }
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "plugin-runtime-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "plugin-runtime-")));
   env = { HOME: root, XDG_CONFIG_HOME: root, LUNA_DB: join(root, "luna.db") };
   log = new EventLog(":memory:");
   starts.length = closes = calls = 0;

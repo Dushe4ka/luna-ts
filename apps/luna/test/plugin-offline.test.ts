@@ -18,7 +18,7 @@ import { installed } from "../src/plugins/store.ts";
 import { mainRef } from "./support/plugin-runtime.ts";
 
 test("закрытый режим: каталог на носителе, обновление, откат и новый агент без носителя", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "offline-pack-")));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "offline-pack-")));
   const env = {
     HOME: root,
     XDG_CONFIG_HOME: root,
