@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import type { LunaClient } from "@luna/client";
+import { type LunaClient, ServerError } from "@luna/client";
 import type { TurnEvent } from "@luna/protocol";
 import { act, renderHook } from "@testing-library/react";
 import { useOrbChat } from "../../src/renderer/src/orb/useOrbChat.ts";
@@ -427,4 +427,93 @@ test("не удаляет неподтверждённые вложения, п�
   expect(await h.send("", files())).toBe(false);
   expect(h.removed).toEqual(["1", "2", "3", "4"]);
   expect(count).toBe(4);
+});
+
+const leadCard = (id: string, name: string) => ({
+  record: { ref: { scope: "builtin", id }, revision: "rev", spec: { name } },
+  reviewId: `${id}-review`,
+  blocked: [],
+  missing: [],
+});
+const reviewer = leadCard("reviewer", "Ревьюер"),
+  analyst = leadCard("analyst", "Аналитик");
+test("выбор профиля не создаёт пустой чат, следующий ответ не меняет предыдущего автора", async () => {
+  const created: unknown[] = [];
+  const applied: unknown[] = [];
+  const h = mount({
+    profiles: async () => ({ cards: [reviewer, analyst] }),
+    createSession: async (_dir: string, opts: unknown) => {
+      created.push(opts);
+      return "orb-1";
+    },
+    applyProfile: async (...args: unknown[]) => {
+      applied.push(args);
+      return analyst;
+    },
+    async *send() {
+      yield {
+        event: "turn_started",
+        turn_id: "t",
+        author: { ref: reviewer.record.ref, name: "Ревьюер" },
+      };
+      yield { event: "text_delta", text: "Проверено" };
+    },
+  });
+  async function select(index: number) {
+    const menu = await h.result.current.profiles();
+    if (!("options" in menu)) throw Error("Не удалось открыть список");
+    const key = menu.options[index]?.key;
+    expect(key).toBeTruthy();
+    await act(async () => {
+      expect(await h.result.current.profiles(key)).toEqual({ applied: true });
+    });
+  }
+  await select(0);
+  expect(created).toHaveLength(0);
+  expect(await h.send("ревью")).toBe(true);
+  expect(created).toEqual([
+    { profile: { ref: reviewer.record.ref, revision: "rev", reviewId: reviewer.reviewId } },
+  ]);
+  await select(1);
+  expect(applied).toEqual([
+    [
+      "orb-1",
+      { ref: analyst.record.ref, revision: "rev", reviewId: analyst.reviewId },
+      reviewer.reviewId,
+    ],
+  ]);
+  expect(h.result.current.speakers).toMatchObject({
+    lead: { name: "Аналитик" },
+    author: { name: "Ревьюер" },
+  });
+  expect(h.result.current.answer).toBe("Проверено");
+});
+test("панель не переносит выбор в другой проект и отправляет ожидаемую привязку", async () => {
+  const h = mount({ profiles: async () => ({ cards: [reviewer] }) });
+  const list = await h.result.current.profiles();
+  if (!("options" in list)) throw Error("Нет списка");
+  const key = list.options[0]?.key;
+  if (!h.projects.selectedItem) throw Error("Нет проекта");
+  h.projects.selectedItem = { ...h.projects.selectedItem, key: "/docs", workdir: "/docs" };
+  h.rerender();
+  expect(await h.result.current.profiles(key)).toHaveProperty("error");
+  expect(await h.send("вопрос")).toBe(true);
+  expect(h.sent[0]?.options).toMatchObject({ expectedProfile: null });
+});
+
+test("мини не передаёт историю другому профилю без подтверждения в полном чате", async () => {
+  const h = mount({
+    profiles: async () => ({ cards: [analyst] }),
+    applyProfile: async () => {
+      throw new ServerError("confirm", { status: 409, code: "profile_confirm_history" });
+    },
+  });
+  expect(await h.send("вопрос")).toBe(true);
+  const menu = await h.result.current.profiles();
+  if (!("options" in menu) || !menu.options[0]) throw Error("Нет профиля");
+  const result = await h.result.current.profiles(menu.options[0].key);
+  expect(result).toMatchObject({ openChat: true });
+  expect(h.result.current.speakers.lead.name).toBe("Основной");
+  expect(h.sent).toHaveLength(1);
+  expect(h.created).toHaveLength(1);
 });

@@ -36,8 +36,15 @@ import { withFileLockAsync } from "../platform/filelock.ts";
 import { runGit } from "../platform/git.ts";
 import { type AbsPath, realpathLoose, userStateDir } from "../platform/paths.ts";
 import type { RunResult } from "../platform/process.ts";
+import { isControlFile } from "../policy/policy.ts";
 import { strip } from "../policy/pystr.ts";
-import { SHADOW_ATTRIBUTES, SHADOW_EXCLUDE, SNAPSHOT_EXCLUDES, secureStatePath } from "../undo.ts";
+import {
+  SHADOW_ATTRIBUTES,
+  SHADOW_EXCLUDE,
+  SNAPSHOT_EXCLUDES,
+  secureStatePath,
+  type UndoJournal,
+} from "../undo.ts";
 import { isFile, isWithinReal } from "../util/fsx.ts";
 
 /** Ветки и patch-файлы субагентов старше этого убираются. */
@@ -234,6 +241,84 @@ function detail(r: RunResult): string {
   return strip(r.stderrText ?? "") || strip(r.output);
 }
 
+export interface ApplyAssignmentInput {
+  branch: string;
+  base: string;
+  tip: string;
+  undo: UndoJournal;
+  turnId: string;
+  signal: AbortSignal;
+  allowPath: (path: string, op: "write_file" | "delete") => boolean;
+}
+
+const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+interface AssignmentChange {
+  path: string;
+  status: "A" | "D" | "M";
+}
+
+function unsafePart(part: string): boolean {
+  return (
+    !part ||
+    part.trim() !== part ||
+    part.endsWith(".") ||
+    /[\\:\p{Cc}\p{Cf}\uFFFD]/u.test(part) ||
+    isControlFile(part) ||
+    /^(?:\.git|git~\d+|\.gitignore|\.gitattributes|\.gitmodules|agents\.md)$/i.test(part)
+  );
+}
+
+/** diff --raw -z, без переименований: удаление и создание требуют разных прав. */
+function assignmentChanges(raw: string): AssignmentChange[] {
+  const fields = raw.split("\0");
+  const changes: AssignmentChange[] = [];
+  const seen = new Set<string>();
+  const unsupported = new LunaError("unsupported assignment path or file type");
+  if (fields.pop() !== "" || !fields.length || fields.length % 2) throw unsupported;
+  for (let i = 0; i < fields.length; i += 2) {
+    const [before, after, , , status] = (fields[i] ?? "").split(" ");
+    const path = fields[i + 1] ?? "";
+    const key = path.normalize("NFC").toLowerCase();
+    if (
+      (status !== "A" && status !== "M" && status !== "D") ||
+      before !== (status === "A" ? ":000000" : ":100644") ||
+      after !== (status === "D" ? "000000" : "100644") ||
+      path.split("/").some(unsafePart) ||
+      seen.has(key)
+    )
+      throw unsupported;
+    seen.add(key);
+    changes.push({ path, status });
+  }
+  return changes;
+}
+
+/** Не разыменовываем даже ссылку на другой файл внутри проекта. */
+function checkAssignmentPaths(root: AbsPath, changes: AssignmentChange[]): void {
+  const conflict = new LunaError("assignment conflict: project paths changed or are unsafe");
+  if (!isRealDir(root) || realpathLoose(root) !== root) throw conflict;
+  for (const { path, status } of changes) {
+    let current: string = root;
+    const parts = path.split("/");
+    for (const [i, part] of parts.entries()) {
+      current = join(current, part);
+      let stat: Stats;
+      try {
+        stat = lstatSync(current);
+      } catch (err) {
+        if (status === "A" && isEnoent(err)) break;
+        throw conflict;
+      }
+      if (i < parts.length - 1) {
+        if (!stat.isDirectory() || lstatOrNull(join(current, ".git"))) throw conflict;
+      } else if (status === "A" || !stat.isFile() || stat.nlink !== 1) {
+        throw conflict;
+      }
+    }
+  }
+}
+
 /** Репозиторий Luna для worktree пишущих субагентов одного проекта. */
 export class SubagentRepo {
   readonly root: AbsPath;
@@ -286,6 +371,8 @@ export class SubagentRepo {
       gitDir?: string;
       workTree?: string;
       env?: Record<string, string>;
+      input?: string;
+      signal?: AbortSignal;
       maxOutput?: number;
       timeoutMs?: number;
     } = {},
@@ -293,6 +380,8 @@ export class SubagentRepo {
     resetRepo(this.gitDir);
     const r = await this.run(args, {
       cwd: this.root,
+      ...(opts.input !== undefined && { input: opts.input }),
+      ...(opts.signal && { signal: opts.signal }),
       gitDir: opts.gitDir ?? this.gitDir,
       ...(opts.workTree === undefined ? {} : { workTree: opts.workTree }),
       ...(opts.env === undefined ? {} : { env: opts.env }),
@@ -475,6 +564,121 @@ export class SubagentRepo {
       if (r.exitCode !== 0) throw new LunaError(`git diff failed: ${detail(r)}`);
       if (r.truncated) throw new LunaError("the subagent's diff is larger than 64 MiB");
       return r.output;
+    });
+  }
+
+  /**
+   * Применяет одноразовую правку из репозитория Luna. Публичный patch не читается.
+   * Как и у файловых инструментов, beginTurn/endTurn остаются обязанностью хоста.
+   */
+  async applyAssignment(input: ApplyAssignmentInput): Promise<void> {
+    const { branch, base, tip, undo, turnId, signal, allowPath } = input;
+    signal.throwIfAborted();
+    if (!BRANCH_RE.test(branch) || !FULL_OID.test(base) || !FULL_OID.test(tip) || base === tip) {
+      throw new LunaError("invalid assignment revisions");
+    }
+    if (!undo || undo.root !== this.root || !turnId) throw new LunaError("missing project undo");
+    await this.locked(async () => {
+      signal.throwIfAborted();
+      if ((await undo.topTurn()) !== turnId) throw new LunaError("missing active undo turn");
+      const tmp = mkdtempSync(join(this.base, "apply-"));
+      try {
+        const opts = {
+          workTree: this.root,
+          env: { GIT_INDEX_FILE: join(tmp, "index"), GIT_NO_REPLACE_OBJECTS: "1" },
+        };
+        const git = async (args: string[], input?: string, expected = 0) => {
+          signal.throwIfAborted();
+          const result = await this.git(args, {
+            ...opts,
+            signal,
+            ...(input !== undefined && { input }),
+            maxOutput: DIFF_MAX_OUTPUT,
+          });
+          signal.throwIfAborted();
+          if (
+            result.exitCode !== expected ||
+            result.truncated ||
+            result.output.includes("\uFFFD")
+          ) {
+            throw new LunaError("assignment conflict or unsupported Git change");
+          }
+          return result.output;
+        };
+        const checkBranch = async () => {
+          const ref = `refs/heads/${branch}`;
+          const head = await git([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(objecttype) %(symref)",
+            ref,
+          ]);
+          if (head.trim() !== `${ref} ${tip} commit`)
+            throw new LunaError("assignment branch has changed");
+        };
+        await checkBranch();
+        // У разового исполнителя ровно один коммит от исходного снимка.
+        if ((await git(["rev-list", "--parents", "-1", tip, "--"])).trim() !== `${tip} ${base}`) {
+          throw new LunaError("assignment base does not match the branch");
+        }
+        const revisions = ["--no-renames", base, tip, "--"];
+        const changes = assignmentChanges(
+          await git(["diff", "--raw", "--no-abbrev", "-z", ...revisions]),
+        );
+        const paths = changes.map(({ path }) => path);
+        const authorize = async () => {
+          checkAssignmentPaths(this.root, changes);
+          // Игнорируемый путь не попадёт в снимок /undo.
+          await git(["check-ignore", "--no-index", "--stdin", "-z"], `${paths.join("\0")}\0`, 1);
+          for (const { path, status } of changes) {
+            if (allowPath(path, status === "D" ? "delete" : "write_file") !== true) {
+              throw new LunaError("assignment path not allowed");
+            }
+          }
+          checkAssignmentPaths(this.root, changes);
+        };
+        await authorize();
+        const patch = await git(["diff", "--binary", "--full-index", ...revisions]);
+        const apply = ["apply", "--index", "--whitespace=nowarn"];
+        await git(["read-tree", base]);
+        // Доказываем полноту diff до обращения к рабочим файлам: применяем его
+        // только к индексу и требуем совпадения всего дерева с ожидаемым tip.
+        await git(["apply", "--cached", "--whitespace=nowarn"], patch);
+        await git(["diff", "--cached", "--quiet", tip, "--"]);
+        await git(["read-tree", base]);
+        checkAssignmentPaths(this.root, changes);
+        const existing = changes.filter((c) => c.status !== "A").map((c) => c.path);
+        if (existing.length) {
+          // Сверяем файл целиком, а не только контекст изменённого фрагмента.
+          await git(
+            ["--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            `${existing.join("\0")}\0`,
+          );
+          await git(["diff", "--cached", "--quiet", base, "--"]);
+        }
+        await git([...apply, "--check"], patch);
+        await undo.withRecordedWrites(turnId, paths, {
+          record: async () => {
+            for (const change of changes) {
+              signal.throwIfAborted();
+              checkAssignmentPaths(this.root, [change]);
+              await undo.beforeWrite(turnId, change.path);
+            }
+          },
+          check: async () => {
+            await checkBranch();
+            await authorize();
+            await git([...apply, "--check"], patch);
+          },
+          write: async () => {
+            signal.throwIfAborted();
+            // После начала записи не прерываем Git на половине набора файлов.
+            const result = await this.git(apply, { ...opts, input: patch });
+            if (result.exitCode !== 0) throw new LunaError("assignment conflict: git apply failed");
+          },
+        });
+      } finally {
+        rmSync(tmp, { recursive: true, force: true, maxRetries: 3 });
+      }
     });
   }
 

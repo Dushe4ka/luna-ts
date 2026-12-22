@@ -93,7 +93,10 @@ export function createOrbHost(
     if (target && !target.isDestroyed()) target.webContents.send(ORB_IPC.event, event);
   }
   function publish() {
-    send(windows.get("orb"), { type: "snapshot", data: { ...state, paste: "", answer: "" } });
+    send(windows.get("orb"), {
+      type: "snapshot",
+      data: { ...state, speakers: undefined, paste: "", answer: "" },
+    });
     send(windows.get("panel"), { type: "snapshot", data: state });
   }
   function create(role: "orb" | "panel") {
@@ -220,7 +223,11 @@ export function createOrbHost(
         case "collapse":
           if (state.prefs.enabled) controller.collapse();
           break;
+        case "profileResult":
+          send(windows.get("panel"), c);
+          break;
         case "report":
+          state.speakers = c.speakers;
           state.status = c.status;
           state.answer = typeof c.answer === "string" ? c.answer.slice(-32000) : "";
           publish();
@@ -290,6 +297,24 @@ export function createOrbHost(
     }
     if (!state.visible) return;
     switch (c.type) {
+      case "refreshProfile":
+        if (chatReady) send(main, { type: "refreshProfile" });
+        break;
+      case "profiles":
+        if (
+          typeof c.request !== "string" ||
+          c.request.length > 64 ||
+          (c.key !== undefined && (typeof c.key !== "string" || c.key.length > 64))
+        )
+          return;
+        if (chatReady && !receipt && !state.paused) send(main, c);
+        else
+          send(windows.get("panel"), {
+            type: "profileResult",
+            request: c.request,
+            result: { error: "Дождитесь подключения к Luna." },
+          });
+        break;
       case "close":
         controller.dismiss();
         break;

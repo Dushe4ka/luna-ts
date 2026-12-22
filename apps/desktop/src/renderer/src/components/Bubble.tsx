@@ -58,11 +58,14 @@ type BubbleItem = Exclude<Item, { kind: "tool" }>;
 
 export const Bubble = memo(function Bubble({
   item,
+  children,
   onLink,
   errorHint,
   last = false,
 }: {
   item: BubbleItem;
+  /** Подготовленный ответ со ссылками на документы. */
+  children?: ReactNode;
   onLink: (url: string) => void;
   errorHint?: ErrorHint | undefined;
   /** Реплика — последняя в ленте. */
@@ -77,10 +80,21 @@ export const Bubble = memo(function Bubble({
       const raw = suffix ? content.slice(0, suffix.index) : content;
       const selection = selectionInMessage(raw);
       const text = selection?.question ?? raw;
+      const specialist = /^@\[([^\]\r\n]{1,80})\]\(luna-agent:[a-zA-Z0-9_-]+\) /.exec(text);
       return (
         <div className="msg msg--user">
           <AttachedMaterials materials={item.materials ?? []} />
-          {text !== "" && <p className="msg__text">{text}</p>}
+          {text !== "" && (
+            <p className="msg__text">
+              {specialist ? (
+                <>
+                  <strong>@{specialist[1]}</strong> {text.slice(specialist[0].length)}
+                </>
+              ) : (
+                text
+              )}
+            </p>
+          )}
           {selection && (
             <details className="canvas-prompt">
               <summary>
@@ -108,7 +122,7 @@ export const Bubble = memo(function Bubble({
       if (item.text.trim() === "") return null;
       return (
         <div className="msg msg--luna">
-          <Markdown text={item.text} streaming={!item.done} onLink={onLink} />
+          {children ?? <Markdown text={item.text} streaming={!item.done} onLink={onLink} />}
         </div>
       );
     case "notice":

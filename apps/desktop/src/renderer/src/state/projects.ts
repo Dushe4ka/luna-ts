@@ -1,5 +1,6 @@
 // Проекты и задачи «Мастерской»: поток статусов ProjectsStore, выбор проекта и задачи.
 import { type LunaClient, type ProjectRow, ServerError, type SessionStatusRow } from "@luna/client";
+import type { ProfileChoice } from "@luna/protocol";
 import { ProjectsStore, type ProjectsView, readable, type Scheduler } from "@luna/react";
 import {
   useCallback,
@@ -56,6 +57,8 @@ export interface OpenTask {
 /** Живёт в окне, переживает смену ленты. До ответа сервера у черновика ещё нет id. */
 export interface TextDraft {
   text: string;
+  /** Сводка для явной отправки без команд и подстановок упоминаний. */
+  literalSummary?: boolean;
   focus?: boolean;
   selection?: [number, number];
 }
@@ -75,7 +78,7 @@ export interface ProjectsApi extends ProjectsView {
   busy: boolean;
   /** Ошибка последнего действия (добавить проект, новая задача) — по-русски. */
   actionError: string | null;
-  /** Новая задача создаётся: кнопка показывает ожидание до ответа сервера. */
+  /** Быстрый ввод в обычной задаче до получения её id. */
   creating: boolean;
   textDraft: TextDraft | undefined;
   /** Папки добавляются (выбор или перетаскивание). */
@@ -85,6 +88,7 @@ export interface ProjectsApi extends ProjectsView {
   openTask(id: string): void;
   newTask(): Promise<void>;
   newIsolatedTask(): Promise<void>;
+  startProfileChat(choice: ProfileChoice, summary?: string): Promise<void>;
   /** Открыть уже созданную задачу «Личного» (после мастера первого запуска). */
   openPersonal(task: OpenTask): void;
   addProject(workdir: string): Promise<void>;
@@ -198,7 +202,7 @@ export function useProjects(
   const drafts = useRef(new Map<string, TextDraft>());
   const retries = useRef(new Map<string, TextDraft>());
   // Один объект на запрос: даже при возврате в тот же проект старый ответ не меняет выбор.
-  const creating = useRef<{ project: string } | null>(null);
+  const creating = useRef<{ project: string; source?: typeof profileSource } | null>(null);
   const [creatingTask, setCreatingTask] = useState<TextDraft | null>(null);
 
   const leaveCreation = useCallback(() => {
@@ -338,45 +342,77 @@ export function useProjects(
     [tasks, open],
   );
 
-  // В том числе при исчезновении проекта из живого списка.
+  // Выбор профиля относится к конкретному чату. Обновления статусов его не меняют.
+  const profileSource = useMemo(
+    () => ({ client, selected, opened, exists: selectedItem?.exists }),
+    [client, selected, opened, selectedItem?.exists],
+  );
+  const activeSource = useRef<typeof profileSource | null>(null);
   useLayoutEffect(() => {
+    activeSource.current = profileSource;
     const request = creating.current;
-    if (request && (!selectedItem?.exists || request.project !== selectedItem.key)) leaveCreation();
-  }, [selectedItem, leaveCreation]);
+    if (
+      request &&
+      (!profileSource.exists ||
+        request.project !== profileSource.selected ||
+        (request.source && request.source !== profileSource))
+    ) {
+      leaveCreation();
+    }
+    return () => {
+      activeSource.current = null;
+    };
+  }, [profileSource, leaveCreation]);
 
   const createTask = useCallback(
-    async (isolated: boolean) => {
-      if (isolated && selectedItem?.kind !== "project") return;
-      if (client === null || selectedItem === null || !selectedItem.exists) return;
-      if (creating.current) return;
-      const key = JSON.stringify([selectedItem.key, isolated]);
-      const draft: TextDraft = retries.current.get(key) ?? { text: "" };
-      retries.current.delete(key);
+    async (isolated: boolean, profile?: ProfileChoice, summary?: string) => {
+      if (profile && activeSource.current !== profileSource) throw new Error("unavailable");
+      if (!client || !selectedItem?.exists || (isolated && selectedItem.kind !== "project")) {
+        if (profile) throw new Error("unavailable");
+        return;
+      }
+      if (creating.current) {
+        if (profile) throw new Error("profile_busy");
+        return;
+      }
+      // Повтор обычной задачи не должен ни читать, ни сохранять сводку для другого получателя.
+      const key = profile ? null : JSON.stringify([selectedItem.key, isolated]);
+      const draft: TextDraft =
+        key !== null
+          ? (retries.current.get(key) ?? { text: "" })
+          : summary
+            ? { text: summary, literalSummary: true }
+            : { text: "" };
+      if (key !== null) retries.current.delete(key);
       draft.focus = true;
-      const request = { project: selectedItem.key };
+      const options = profile ? { profile } : undefined;
+      const request = { project: selectedItem.key, ...(profile && { source: profileSource }) };
       creating.current = request;
-      setCreatingTask(draft);
+      // Для профиля оставляем диалог сводки в прежнем чате до успешного ответа.
+      if (key !== null) setCreatingTask(draft);
       setActionError(null);
       try {
         let made: OpenTask;
         if (selectedItem.kind === "personal") {
-          made = await client.createPersonalSession();
-          setPersonalDir(made.workdir);
+          made = await client.createPersonalSession(options);
         } else {
           const { workdir } = selectedItem;
-          if (workdir === null) return;
+          if (workdir === null) throw new Error("unavailable");
           made = isolated
-            ? await client.createIsolatedSession(workdir)
-            : { id: await client.createSession(workdir), workdir };
+            ? await client.createIsolatedSession(workdir, options)
+            : { id: await client.createSession(workdir, options), workdir };
         }
         // Даже после ухода текст принадлежит созданной задаче, но выбор уже другой.
-        drafts.current.set(made.id, draft);
+        // Событие потока могло прийти раньше HTTP, а пользователь уже открыть чат и начать ввод.
+        if (!drafts.current.has(made.id)) drafts.current.set(made.id, draft);
         if (creating.current !== request) {
           draft.focus = false;
           return;
         }
+        if (selectedItem.kind === "personal") setPersonalDir(made.workdir);
         setOpened(made);
       } catch (err) {
+        if (key === null) throw err;
         if (draft.text) retries.current.set(key, draft);
         if (creating.current !== request) return;
         const code = err instanceof ServerError ? err.code : undefined;
@@ -391,11 +427,21 @@ export function useProjects(
         if (creating.current === request) leaveCreation();
       }
     },
-    [client, selectedItem, leaveCreation],
+    [client, selectedItem, leaveCreation, profileSource],
   );
 
   const newTask = useCallback(() => createTask(false), [createTask]);
   const newIsolatedTask = useCallback(() => createTask(true), [createTask]);
+
+  const startProfileChat = useCallback(
+    async (choice: ProfileChoice, summary?: string): Promise<void> => {
+      if (summary && summary.length > 8000) throw new Error("Сводка длиннее 8 000 символов.");
+      const root = opened?.projectRoot;
+      if (root !== undefined && root !== selectedItem?.workdir) throw new Error("unavailable");
+      await createTask(root !== undefined, choice, summary);
+    },
+    [createTask, opened?.projectRoot, selectedItem?.workdir],
+  );
 
   const openPersonal = useCallback(
     (task: OpenTask) => {
@@ -452,6 +498,7 @@ export function useProjects(
     changeTask,
     newTask,
     newIsolatedTask,
+    startProfileChat,
     openPersonal,
     addProject,
     addProjects,

@@ -38,9 +38,11 @@ import { Workspace } from "../workspace.ts";
 import type { AssemblyLog, RunRecord } from "./assemblies.ts";
 import { DEFAULT_DYNAMIC, type DynamicSettings } from "./dynamic.ts";
 import {
+  ASSIGNMENT_PREFIX,
   CHILD_FORBIDDEN,
   childPrompt,
   ISOLATION,
+  makeSpec,
   type SubagentResult,
   type SubagentSpec,
   specFromDict,
@@ -65,6 +67,8 @@ export interface RunChat {
 }
 
 export interface SubagentRunnerOptions {
+  /** При ограничении ведущего доступны только проверенные именованные сборки каталога. */
+  allowDelegate?: (name: string) => boolean;
   /** Текущие профили; вызывается на каждый запуск (правка `subagents.toml` видна сразу). */
   specs: () => Readonly<Record<string, SubagentSpec>>;
   /** Точный экземпляр обёртки remember хоста. В копии используем встроенную реализацию. */
@@ -93,6 +97,10 @@ export interface SubagentRunnerOptions {
 }
 
 export interface SubagentRunOptions {
+  /** Разовое поручение хоста для delegate. Новый объект на каждый запуск. */
+  assignment?: NonNullable<AgentRun["assignment"]>;
+  /** Синхронно сверяет актуальность поручения и разрешений перед запуском. */
+  validateAssignment?: () => boolean;
   runId?: string;
   callId?: string;
   background?: boolean;
@@ -110,6 +118,7 @@ class RunState {
   signal: AbortSignal;
   reserved: string | null = null;
   acquired = false;
+  writerAcquired = false;
   private run?: AgentRun;
   private child?: Session;
   readonly steering = { canSend: false, pending: false };
@@ -145,13 +154,21 @@ class RunState {
 
   queue(sessionId: string, spec: SubagentSpec, dynamic: boolean): void {
     if (!this.observe || this.run) return;
+    const { assignment } = this.options;
     this.run = {
       id: this.options.runId ?? crypto.randomUUID(),
       sessionId,
       parentId: null, // task запрещён дочерним агентам
       childId: this.options.resume ?? null,
       callId: this.options.callId ?? null,
-      name: spec.name,
+      name: assignment?.name ?? spec.name,
+      ...(assignment && {
+        assignment: {
+          ...assignment,
+          materials: [...assignment.materials],
+          rights: [...assignment.rights],
+        },
+      }),
       dynamic,
       background: this.options.background ?? false,
       status: "queued",
@@ -287,6 +304,8 @@ export class SubagentRunner {
   readonly dynamic: DynamicSettings;
   private readonly opts: SubagentRunnerOptions;
   private readonly slots: Slots;
+  private readonly writer = new Slots(1);
+  private readonly usedAssignments = new WeakSet<NonNullable<AgentRun["assignment"]>>();
   /** Идущие дочерние сессии (и зарезервированные для resume). */
   private readonly running = new Set<string>();
   /** `subId` идущих worktree: уборка их не трогает. */
@@ -295,13 +314,42 @@ export class SubagentRunner {
 
   constructor(opts: SubagentRunnerOptions) {
     this.opts = opts;
-    this.dynamic = opts.dynamic ?? DEFAULT_DYNAMIC;
+    const dynamic = opts.dynamic ?? DEFAULT_DYNAMIC;
+    this.dynamic = opts.allowDelegate
+      ? { ...dynamic, enabled: false, allowWrite: false, models: [] }
+      : dynamic;
     this.slots = new Slots(Math.max(1, opts.maxParallel ?? 4));
+  }
+
+  get restricted(): boolean {
+    return this.opts.allowDelegate !== undefined;
   }
 
   /** Текущие профили. */
   specs(): Readonly<Record<string, SubagentSpec>> {
-    return this.opts.specs();
+    const specs = this.opts.specs();
+    const allow = this.opts.allowDelegate;
+    const visible = (name: string) =>
+      !name.startsWith(ASSIGNMENT_PREFIX) && !specs[name]?.name.startsWith(ASSIGNMENT_PREFIX);
+    if (!allow && Object.keys(specs).every(visible)) return specs;
+    return Object.fromEntries(
+      Object.entries(specs).filter(([name]) => visible(name) && (!allow || allow(name))),
+    );
+  }
+
+  /** Проверяем также готовый объект и сохранённую сборку resume. Допустимо снизить max_steps. */
+  private permitted(spec: SubagentSpec, dynamic: boolean): boolean {
+    const allow = this.opts.allowDelegate;
+    if (!allow) return true;
+    if (dynamic || !allow(spec.name)) return false;
+    const specs = this.opts.specs();
+    const base = Object.hasOwn(specs, spec.name) ? specs[spec.name] : undefined;
+    if (!base || base.disabled || spec.maxSteps < 1 || spec.maxSteps > base.maxSteps) return false;
+    return (
+      spec === base ||
+      JSON.stringify(specToDict(spec)) ===
+        JSON.stringify(specToDict({ ...base, maxSteps: spec.maxSteps }))
+    );
   }
 
   /** Установленные скилы, которые может назвать динамический вызов. */
@@ -346,6 +394,9 @@ export class SubagentRunner {
     resumed: SessionInfo,
     label: string,
   ): SubagentSpec | SubagentResult {
+    if (String(resumed.meta.agent ?? "").startsWith(ASSIGNMENT_PREFIX)) {
+      return subagentResult(label, false, "", "a one-time assignment cannot be resumed");
+    }
     const stored = resumed.meta.spec;
     let spec: SubagentSpec;
     if (stored !== undefined && stored !== null && stored !== "" && stored !== false) {
@@ -367,6 +418,9 @@ export class SubagentRunner {
         );
       }
       spec = found;
+    }
+    if (spec.name.startsWith(ASSIGNMENT_PREFIX)) {
+      return subagentResult(label, false, "", "a one-time assignment cannot be resumed");
     }
     if (!resumed.meta.dynamic) return spec;
     // динамическая сборка подчиняется сегодняшним [subagents], а не тем, с которыми собиралась
@@ -415,10 +469,11 @@ export class SubagentRunner {
     task: string,
     opts: SubagentRunOptions,
   ) {
-    const state = new RunState(this.opts.onActivity, opts, task);
+    const options = { ...opts };
+    const state = new RunState(this.opts.onActivity, options, task);
     return {
       signal: state.signal,
-      running: this.execute(parent, session, spec, task, opts, state),
+      running: this.execute(parent, session, spec, task, options, state),
     };
   }
 
@@ -431,6 +486,13 @@ export class SubagentRunner {
     opts: SubagentRunOptions,
     cancel: () => void,
   ) {
+    if (opts.assignment || opts.validateAssignment || spec.name.startsWith(ASSIGNMENT_PREFIX)) {
+      return {
+        start: async (_signal: AbortSignal) =>
+          subagentResult(spec.name, false, "", "assignments require a foreground run"),
+        settled: () => {},
+      };
+    }
     const state = new RunState(this.opts.onActivity, opts, task);
     let pending = true;
     state.signal.addEventListener("abort", cancel, { once: true });
@@ -468,7 +530,7 @@ export class SubagentRunner {
     let result: SubagentResult | undefined;
     try {
       result = await this.runInner(parent, session, spec, task, opts, state);
-      this.journal(parent, session, task, result);
+      if (!opts.assignment) this.journal(parent, session, task, result);
       return result;
     } finally {
       // зарезервированный id освобождает только тот, кто его зарезервировал
@@ -476,6 +538,7 @@ export class SubagentRunner {
       // Сначала публикуем итог, затем передаём слот следующему в очереди.
       state.finish(result);
       if (state.acquired) this.slots.release();
+      if (state.writerAcquired) this.writer.release();
     }
   }
 
@@ -537,14 +600,30 @@ export class SubagentRunner {
     opts: SubagentRunOptions,
     state: RunState,
   ): Promise<SubagentResult> {
-    const { resume } = opts;
+    const { resume, assignment, validateAssignment } = opts;
     const { signal } = state;
+    const label = typeof requested === "string" ? requested : requested.name;
+    if (assignment) {
+      if (
+        typeof requested === "string" ||
+        !label.startsWith(ASSIGNMENT_PREFIX) ||
+        !label.slice(ASSIGNMENT_PREFIX.length).trim() ||
+        requested.disabled ||
+        resume != null ||
+        opts.dynamic ||
+        opts.background ||
+        this.usedAssignments.has(assignment)
+      ) {
+        return subagentResult(label, false, "", "invalid one-time assignment");
+      }
+    } else if (label.startsWith(ASSIGNMENT_PREFIX) || validateAssignment) {
+      return subagentResult(label, false, "", "a host assignment is required");
+    }
     let dynamic = opts.dynamic ?? false;
     let resumed: SessionInfo | null = null;
     let spec: SubagentSpec;
     if (resume) {
       // сборку решает сохранённая сессия; spec вызова — лишь метка
-      const label = typeof requested === "string" ? requested : requested.name;
       resumed = session.log.info(resume);
       if (resumed === null || resumed.parentId !== session.id || resumed.meta.kind !== "subagent") {
         return subagentResult(
@@ -582,9 +661,24 @@ export class SubagentRunner {
       }
       spec = found;
     } else {
-      spec = requested;
+      // Набор инструментов, определяющий изоляцию, не должен меняться в очереди.
+      spec = assignment
+        ? makeSpec(requested.name, requested.description, requested.prompt, requested)
+        : requested;
     }
     const name = spec.name;
+    const denied = () =>
+      subagentResult(name, false, "", "subagent is not allowed by the current profile");
+    const permitted = () => {
+      if (!assignment) return this.permitted(spec, dynamic);
+      try {
+        return validateAssignment?.() === true;
+      } catch {
+        return false;
+      }
+    };
+    if (!permitted()) return denied();
+    if (assignment) this.usedAssignments.add(assignment);
     state.queue(session.id, spec, dynamic);
     if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
     let skillBodies: Array<[string, string]>;
@@ -618,6 +712,12 @@ export class SubagentRunner {
     if (mode === "none" && writes) {
       emit(notice("dim", `${name}: subagents that change files always run in a git worktree`));
     }
+    // Порядок один для task, resume, фона и delegate. Ожидающий автор не занимает
+    // общий слот, поэтому параллельные читатели могут продолжать работу.
+    if (writes) {
+      if (!(await this.writer.acquire(signal))) return cancelledBeforeStart(name, spec, dynamic);
+      state.writerAcquired = true;
+    }
     const root = parent.workspace.root;
     const resumedBranch =
       resumed !== null && typeof resumed.meta.branch === "string" ? resumed.meta.branch : null;
@@ -643,6 +743,7 @@ export class SubagentRunner {
     }
     if (!(await this.slots.acquire(signal))) return cancelledBeforeStart(name, spec, dynamic);
     state.acquired = true;
+    if (!permitted()) return denied();
     if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
     state.publish({ status: "running", startedAt: Date.now() });
     if (signal.aborted) return cancelledBeforeStart(name, spec, dynamic);
@@ -654,7 +755,8 @@ export class SubagentRunner {
     const message = `luna subagent ${name}: ${pySlice(task, 0, 60)}`;
     let worktree: Worktree | null = null;
     let prevTip: string | null = null;
-    let workspace = parent.workspace;
+    // Даже при full у родителя поручение ограничено корнем проекта или своей копией.
+    let workspace = assignment && !useWorktree ? new Workspace(root) : parent.workspace;
     let out: Outcome;
     this.activeSubIds.add(subId);
     try {
@@ -675,6 +777,11 @@ export class SubagentRunner {
           prevTip = await repo.branchTip(worktree.branch);
         }
       }
+      // Создание рабочей копии тоже асинхронно: согласование могло потерять силу.
+      if (assignment && repo && worktree && !permitted()) {
+        await finishQuietly(repo, worktree, message);
+        return denied();
+      }
       if (signal?.aborted) {
         if (repo !== null && worktree !== null) await finishQuietly(repo, worktree, message);
         return cancelledBeforeStart(name, spec, dynamic);
@@ -694,6 +801,7 @@ export class SubagentRunner {
           skillBodies,
           dynamic,
           resume: resume ?? null,
+          assigned: !!assignment,
         });
       } catch (err) {
         // упал: сделанное всё равно коммитится, worktree убирается; ошибка уборки не прячет
@@ -783,12 +891,13 @@ export class SubagentRunner {
       skillBodies: Array<[string, string]>;
       dynamic: boolean;
       resume: string | null;
+      assigned: boolean;
     },
   ): Promise<Outcome> {
     const { emit, state, resume } = opts;
     const { signal } = state;
     const name = spec.name;
-    const { provider, model } = this.model(parent, spec);
+    const { provider, model } = opts.assigned ? parent : this.model(parent, spec);
     const wanted = spec.tools.filter((t) => !CHILD_FORBIDDEN.has(t));
     const missing = wanted.filter((t) => !parent.toolMap.has(t));
     if (missing.length > 0) {
@@ -855,16 +964,18 @@ export class SubagentRunner {
           kind: "subagent",
           agent: name,
           dynamic: opts.dynamic,
-          spec: specToDict(spec),
+          ...(opts.assigned ? {} : { spec: specToDict(spec) }),
           // изоляция, которая реально использовалась; продолжение её сохраняет
           isolation: useWorktree ? "worktree" : "none",
         },
       });
     }
     const childId = childSession.id;
-    // id продолжения зарезервировал `run`; новый отмечается здесь, до любого await
-    const owned = !resume;
-    if (owned) this.running.add(childId);
+    // Как и при resume, держим резерв до записи ветки и патча в execute.
+    if (!resume) {
+      this.running.add(childId);
+      state.reserved = childId;
+    }
     let ok = true;
     let error = "";
     let hitMaxSteps = false;
@@ -942,7 +1053,6 @@ export class SubagentRunner {
         }
       }
     } finally {
-      if (owned) this.running.delete(childId);
       session.release(childSession);
       // При отмене до старта инструмента цикл не выдаёт tool_finished для его запроса.
       if (cancelled || signal.aborted) {

@@ -10,6 +10,7 @@ import type {
   SettingsPatch,
 } from "@luna/client";
 import { ServerError } from "@luna/client";
+import type { ProfileCard } from "@luna/protocol";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { useState } from "react";
 import { FULL_ACCESS_TEXT } from "../../src/renderer/src/components/FullAccessDialog.tsx";
@@ -21,6 +22,7 @@ import { settingsChanged } from "../../src/renderer/src/state/settings.ts";
 import { Settings, type SettingsSection } from "../../src/renderer/src/views/Settings.tsx";
 import { SAFE_DENIES } from "../../src/renderer/src/views/settings/Access.tsx";
 import { KEY_SAVED, TOOLS_NO } from "../../src/renderer/src/views/settings/ModelServer.tsx";
+import type { LunaBridge } from "../../src/shared/bridge.ts";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -203,10 +205,12 @@ function Harness({
   client,
   initial,
   task = null,
+  onApply,
 }: {
   client: LunaClient | null;
   initial: SettingsSection;
   task?: OpenTask | null;
+  onApply?: (card: ProfileCard) => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initial);
   const [mode, setMode] = useState<"system" | "dark" | "light">("system");
@@ -214,6 +218,8 @@ function Harness({
   return (
     <Settings
       client={client}
+      bridge={{ importProfileFile: async () => null } as unknown as LunaBridge}
+      {...(onApply ? { onApply } : {})}
       section={section}
       onSection={setSection}
       onClose={() => {}}
@@ -569,5 +575,119 @@ describe("подсказка «свой сервер недоступен»", ()
     expect(unreachableProvider("openai rejected the API key (x)")).toBeNull();
     expect(isCustomServerDown(text, new Set(["work"]))).toBe(true);
     expect(isCustomServerDown(text, new Set(["other"]))).toBe(false);
+  });
+});
+
+describe("Профили агентов в настройках", () => {
+  const card: ProfileCard = {
+    record: {
+      ref: { scope: "builtin", id: "analyst" },
+      revision: "1",
+      spec: {
+        name: "Аналитик",
+        instructions: "",
+        target: "inherit",
+        components: [],
+        delegates: [],
+        plugins: [],
+        capabilities: ["read"],
+      },
+    },
+    reviewId: "check",
+    available: [],
+    missing: [],
+    blocked: [],
+    recipients: [],
+  };
+  const otherCard: ProfileCard = {
+    ...card,
+    reviewId: "other",
+    record: {
+      ...card.record,
+      ref: { scope: "builtin", id: "reviewer" },
+      spec: { ...card.record.spec, name: "Ревьюер" },
+    },
+  };
+  function setup() {
+    const { client, calls } = fake({
+      state: {
+        lead_profile: {
+          ref: card.record.ref,
+          revision: "1",
+          name: "Аналитик",
+          reviewId: "check",
+          status: "ready",
+        },
+      },
+    });
+    const catalogs: (string | null)[] = [];
+    const extensions: string[] = [];
+    client.profiles = async (id) => {
+      catalogs.push(id);
+      return { cards: [card, otherCard], components: [], providers: [], delegates: [] };
+    };
+    client.extensions = async (id) => {
+      extensions.push(id);
+      return { items: [], offline: true };
+    };
+    return { client, calls, catalogs, extensions };
+  }
+
+  test("загрузка по открытию, возврат из расширений с черновиком и выбор для чата", async () => {
+    const { client, calls, catalogs, extensions } = setup();
+    const applied: ProfileCard[] = [];
+    const ui = render(
+      <Harness
+        client={client}
+        initial="model"
+        task={{ id: "chat", workdir: SHOP }}
+        onApply={(value) => applied.push(value)}
+      />,
+    );
+    await settle();
+    const press = (name: string) => click(ui.getByRole("button", { name }));
+    expect(catalogs).toEqual([]);
+    expect(calls.state).toBe(0);
+    await press("Профили агентов");
+    expect(ui.getByRole("button", { name: /Аналитик.*В чате/ })).toBeTruthy();
+    expect(calls.state).toBe(1);
+    expect(extensions).toEqual([]);
+    await press("Создать копию");
+    type(ui.getByLabelText("Название"), "Моя копия");
+    await press("Настроить расширения");
+    expect(ui.getByRole("heading", { name: "Плагины" })).toBeTruthy();
+    expect(ui.queryByRole("textbox", { name: "Название" })).toBeNull();
+    expect(extensions).toEqual(["chat"]);
+    expect(document.activeElement).toBe(ui.getByRole("button", { name: "Плагины" }));
+    expect(calls.getSettings).toBe(1);
+    act(() => settingsChanged());
+    await settle();
+    expect(catalogs).toEqual(["chat"]);
+    expect(calls.state).toBe(1);
+    await press("Профили агентов");
+    expect((ui.getByLabelText("Название") as HTMLInputElement).value).toBe("Моя копия");
+    expect(calls.state).toBe(2);
+    expect(calls.getSettings).toBe(1);
+    expect(catalogs).toEqual(["chat", "chat"]);
+    await press("Отмена");
+    expect(applied).toEqual([]);
+    expect(ui.getByRole("button", { name: "Применить к чату" })).toHaveProperty("disabled", true);
+    await click(ui.getByRole("button", { name: /^Ревьюер/ }));
+    await press("Применить к чату");
+    expect(applied).toEqual([otherCard]);
+  });
+
+  test("без задачи доступны личные профили и импорт, без связи видно предупреждение", async () => {
+    const { client, calls, catalogs } = setup();
+    const ui = render(<Harness client={client} initial="profiles" onApply={() => {}} />);
+    await settle();
+    expect(catalogs).toEqual([null]);
+    expect(calls.state).toBe(0);
+    expect(calls.getSettings).toBe(0);
+    expect(ui.getByRole("button", { name: "Импортировать" })).toBeTruthy();
+    expect(ui.queryByRole("button", { name: "Применить к чату" })).toBeNull();
+    ui.rerender(<Harness client={null} initial="profiles" />);
+    expect(ui.getByRole("status").textContent).toContain("Нет связи с Luna");
+    expect(ui.queryByRole("button", { name: "Создать профиль" })).toBeNull();
   });
 });

@@ -196,6 +196,17 @@ export function lowersAccess(line: string, current: AccessLevel): boolean {
   return level !== null && ACCESS_LEVELS.indexOf(level) < ACCESS_LEVELS.indexOf(current);
 }
 
+/** Старые клиенты не передают ожидание. Явный null требует чата без привязки. */
+function profileError(runtime: SessionRuntime, expected: unknown): Response | null {
+  if (expected === undefined) return null;
+  try {
+    if (expected === (runtime.binding()?.reviewId ?? null)) return null;
+    return Response.json({ error: "profile_conflict" }, { status: 409 });
+  } catch {
+    return Response.json({ error: "profile_blocked" }, { status: 409 });
+  }
+}
+
 export function commandRoutes(app: Hono, state: ServerState): void {
   /** Выполнить одну slash-команду сессии и вернуть её структурный результат. */
   app.post("/sessions/:id/command", async (c) => {
@@ -208,6 +219,8 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
     if (runtime instanceof Response) return runtime;
     if (typeof body.line !== "string") return c.json({ error: "bad_request" }, 400);
+    const conflict = profileError(runtime, body.expected_profile);
+    if (conflict) return conflict;
     const line = strip(body.line);
     const space = line.indexOf(" ");
     const name = space < 0 ? line : line.slice(0, space);
@@ -227,32 +240,22 @@ export function commandRoutes(app: Hono, state: ServerState): void {
       // фоновый субагент может ещё писать файлы этой сессии
       return c.json({ error: "session_busy" }, 409);
     }
-    if (lowering) {
-      // без блокировки сессии: её держит идущий ход
+    const execute = async () => {
       const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
+      // Пока собирался агент, другое окно могло сменить профиль. Особенно важно для /btw,
+      // который работает и посреди хода, без блокировки сессии.
+      const changed = profileError(runtime, body.expected_profile);
+      if (changed) return changed;
       const done = await dispatch(env, line);
-      runtime.save();
-      state.status.forgetAccess();
+      if (kind !== "read") {
+        runtime.save();
+        if (name === "/access") state.status.forgetAccess();
+      }
       return c.json(toJson(done));
-    }
-    if (kind === "read") {
-      // только чтение: можно посреди хода, состояние не пишется
-      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
-      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
-      return c.json(toJson(await dispatch(env, line)));
-    }
-    // Под блокировкой сессии: /compact, /undo, /verify… никогда не идут вместе с ходом
-    // этой же сессии (они переписывают историю и файлы).
-    const result = await runtime.lock.run(async () => {
-      // отключение клиента отменяет команду (например, /btw в паузе rate gate)
-      const env = await envFor(runtime, state.manager, name, userCommands, c.req.raw.signal);
-      const done = await dispatch(env, line);
-      runtime.save();
-      return done;
-    });
-    // `/access --project|--always` пишет пользовательский конфиг: уровни папок в строках
-    if (name === "/access") state.status.forgetAccess();
-    return c.json(toJson(result));
+    };
+    // Чтение и понижение доступа доступны посреди хода. Остальные команды меняют
+    // историю или файлы только под блокировкой сессии.
+    return kind === "read" || lowering ? execute() : runtime.lock.run(execute);
   });
 
   /** Встроенные и проектные команды — для справки и автодополнения клиента. */

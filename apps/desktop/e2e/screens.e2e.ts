@@ -330,7 +330,7 @@ for (const { id: theme, label } of THEMES) {
         ["model", "Модель и сервер"],
         ["offline", "Без интернета"],
         ["access", "Доступ"],
-        ["extensions", "Скилы и MCP"],
+        ["extensions", "Плагины"],
         ["projects", "Проекты"],
         ["appearance", "Внешний вид"],
       ] as const;
@@ -339,6 +339,13 @@ for (const { id: theme, label } of THEMES) {
           .getByRole("navigation", { name: "Разделы настроек" })
           .getByRole("button", { name })
           .click();
+        if (id === "extensions") {
+          const store = page().getByRole("dialog", { name: "Магазин плагинов" });
+          await expect(store.getByRole("heading", { name: "Магазин плагинов" })).toBeVisible();
+          await shoot(run, "05-settings-extensions", theme);
+          await store.getByRole("button", { name: "Закрыть магазин" }).click();
+          continue;
+        }
         await expect(settings.getByRole("heading", { name, level: 2 })).toBeVisible();
         if (id === "model") {
           await settings.getByRole("button", { name: "Проверить подключение" }).click();

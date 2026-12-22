@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LeadProfile } from "./profiles.ts";
 import { Usage } from "./usage.ts";
 import { JsonObject } from "./util.ts";
 
@@ -20,7 +21,13 @@ export const ApprovalRequest = z.looseObject({
 });
 export type ApprovalRequest = z.output<typeof ApprovalRequest>;
 
-export const TurnStarted = wireEvent("turn_started", { turn_id: z.string() });
+/** Снимок автора для интерфейса, без настроек и адресов модели. */
+export const TurnAuthor = LeadProfile.pick({ ref: true, name: true, avatar: true });
+export type TurnAuthor = z.output<typeof TurnAuthor>;
+export const TurnStarted = wireEvent("turn_started", {
+  turn_id: z.string(),
+  author: TurnAuthor.optional(),
+});
 export const TextDeltaEvent = wireEvent("text_delta", { text: z.string() });
 export const ThinkingDeltaEvent = wireEvent("thinking_delta", { text: z.string() });
 export const ToolStarted = wireEvent("tool_started", {

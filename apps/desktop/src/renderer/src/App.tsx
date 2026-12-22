@@ -1,5 +1,6 @@
 /** @jsxImportSource react */
 
+import type { ProfileCard } from "@luna/protocol";
 import { useCallback, useEffect, useState } from "react";
 import type { LunaBridge, ServerState } from "../../shared/bridge.ts";
 import { Composer } from "./components/Composer.tsx";
@@ -79,6 +80,8 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   );
   // открытый раздел настроек; `null` — настройки закрыты
   const [section, setSection] = useState<SettingsSection | "welcome" | null>(null);
+  const [request, setRequest] = useState<{ id: string; card: ProfileCard } | null>(null);
+  const clearRequest = useCallback(() => setRequest(null), []);
   const [orbPrefs] = useOrbPrefs();
   useEffect(() => {
     bridge.orbCommand?.({
@@ -142,14 +145,33 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
         {...slot}
         cache={sessions}
         openExternal={openExternal}
-        composer={(session) => <Composer {...slot} session={session} listFiles={listFiles} />}
+        composer={(session) => (
+          <Composer
+            {...slot}
+            session={session}
+            listFiles={listFiles}
+            onProfiles={() => setSection("profiles")}
+            profileRequest={request}
+            onRequestHandled={clearRequest}
+          />
+        )}
         customProviders={customProviders}
         onCheckConnection={openSettings}
         documents={bridge}
         fileExists={fileExists}
       />
     ),
-    [sessions, bridge, openExternal, listFiles, fileExists, customProviders, openSettings],
+    [
+      sessions,
+      bridge,
+      openExternal,
+      listFiles,
+      fileExists,
+      customProviders,
+      openSettings,
+      request,
+      clearRequest,
+    ],
   );
   const { mode, setMode } = theme;
   const renderSettings = useCallback(
@@ -157,6 +179,15 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
       section === null ? null : (
         <Settings
           client={client}
+          bridge={bridge}
+          onApply={
+            task
+              ? (card) => {
+                  setRequest({ id: task.id, card });
+                  closeSettings();
+                }
+              : undefined
+          }
           section={section}
           onSection={setSection}
           onClose={closeSettings}
@@ -165,7 +196,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
           task={task}
         />
       ),
-    [client, section, closeSettings, mode, setMode, appearance],
+    [client, bridge, section, closeSettings, mode, setMode, appearance],
   );
   return (
     <div className="app">

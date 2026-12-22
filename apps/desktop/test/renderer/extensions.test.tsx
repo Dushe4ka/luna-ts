@@ -492,3 +492,52 @@ test("для встроенного MCP показываем подключен�
   expect(ui.getByRole("switch", { name: /Wireshark.*TShark не найден.*Подключён/ })).toBeTruthy();
   expect(ui.getByRole("switch", { name: /IDA.*IDALib найдены.*следующем сообщении/ })).toBeTruthy();
 });
+
+test("единый поиск оставляет подходящие скилы и настройки MCP", async () => {
+  const { ui } = await mount(true, false, {
+    items: [
+      { name: "итоги встречи", scope: "user", kind: "skill", enabled: true, shadowed: false },
+      { name: "docs", scope: "project", kind: "mcp", enabled: false, shadowed: false },
+    ],
+  });
+  const search = ui.getByRole("searchbox", { name: "Поиск по названию или задаче" });
+  fireEvent.input(search, { target: { value: "итоги встречи" } });
+  expect(ui.queryByRole("switch", { name: /docs/ })).toBeNull();
+  expect(ui.getByRole("button", { name: /Открыть скил «итоги встречи»/ })).toBeTruthy();
+  fireEvent.input(search, { target: { value: "" } });
+  expect(ui.getByRole("switch", { name: /docs/ })).toBeTruthy();
+});
+
+test("возврат от подключения сервиса сохраняет локальный поиск без повторной загрузки", async () => {
+  const queries: string[] = [];
+  const client = {
+    extensions: async () => ({ offline: true, items: [] }),
+    listPlugins: async (_: string, { query }: { query: string }) => {
+      queries.push(query);
+      return {
+        mode: "local",
+        sources: [],
+        items: query
+          ? []
+          : [{ id: "other", name: "Посторонний", scope: "user", parts: [], profiles: [] }],
+      };
+    },
+  } as unknown as LunaClient;
+  const ui = render(
+    <Extensions client={client} task={{ id: "s", workdir: "/project" }} onClose={() => {}} />,
+  );
+  await act(async () => {});
+  await ui.findByRole("searchbox");
+  await act(async () => {
+    fireEvent.input(ui.getByRole("searchbox"), { target: { value: "итоги встречи" } });
+  });
+  fireEvent.click(ui.getByRole("button", { name: "Добавить вручную" }));
+  fireEvent.click(ui.getByRole("button", { name: "Подключить сервис" }));
+  queries.length = 0;
+  await act(async () => {
+    fireEvent.click(ui.getByRole("button", { name: "К расширениям" }));
+  });
+  expect(queries).toEqual([]);
+  expect(ui.getByRole("searchbox")).toHaveProperty("value", "итоги встречи");
+  expect(ui.queryByRole("button", { name: "Открыть Посторонний" })).toBeNull();
+});

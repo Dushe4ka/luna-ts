@@ -28,6 +28,8 @@ import { credentialRoutes } from "./credentials.ts";
 import { extensionRoutes } from "./extensions.ts";
 import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
 import { permissionRoutes } from "./permissions.ts";
+import { pluginRoutes } from "./plugins.ts";
+import { profileRoutes } from "./profiles.ts";
 import { projectRoutes } from "./projects.ts";
 import { providerCheckRoutes } from "./provider-check.ts";
 import { reviewRoutes, withTaskTrust } from "./review.ts";
@@ -195,6 +197,8 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   canvasRoutes(app, state);
   reviewRoutes(app, state);
   extensionRoutes(app, state);
+  pluginRoutes(app, state);
+  profileRoutes(app, state);
   materialRoutes(app, state);
   credentialRoutes(app, state);
   turnRoutes(app, state);

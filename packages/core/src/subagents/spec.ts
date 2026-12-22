@@ -27,6 +27,8 @@ export const VALID_TOOLS: ReadonlySet<string> = new Set([
 ]);
 /** Никогда не даётся субагенту: без делегирования и правки расширений (глубина 1). */
 export const CHILD_FORBIDDEN: ReadonlySet<string> = new Set([
+  "delegate",
+  "apply_assignment",
   "task",
   "task_status",
   "task_cancel",
@@ -34,6 +36,8 @@ export const CHILD_FORBIDDEN: ReadonlySet<string> = new Set([
   "manage_skills",
   "save_skill",
 ]);
+/** Имена разовых поручений зарезервированы за хостом, вне каталога task. */
+export const ASSIGNMENT_PREFIX = "luna-d7-";
 export const ISOLATION = ["auto", "none", "worktree"] as const;
 export type Isolation = (typeof ISOLATION)[number];
 
@@ -415,7 +419,7 @@ export function renderResult(result: SubagentResult): string {
   let head = strip(result.text) || "(the subagent gave no answer)";
   if (!result.ok) head = `subagent ${result.name} failed: ${result.error}\n\n${head}`;
   if (result.branch && result.patch) head += `\n\n${changesBlock(result, result.patch)}`;
-  if (result.sessionId) {
+  if (result.sessionId && !result.name.startsWith(ASSIGNMENT_PREFIX)) {
     head +=
       `\n\n[subagent session ${result.sessionId}; ` +
       "pass it as resume to continue this subagent]";

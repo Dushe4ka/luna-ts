@@ -3,7 +3,16 @@
 // ~/.config/luna, ~/Documents и данные установленного приложения не трогаются: сервер Luna
 // этого запуска (его server.json и lock) живёт во временном каталоге настроек и с уже
 // запущенным сервером пользователя не встречается.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,6 +109,50 @@ export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
     no_proxy: "127.0.0.1,localhost",
   };
   return { root, home, config, personal, appData, site, second, env, fake };
+}
+
+/** D7. Оба получателя на loopback. Даже кратковременный старт выключенного MCP оставит след. */
+export async function makeProfileEnv() {
+  const env = await makeEnv();
+  const dir = join(env.config, "luna");
+  const starts = join(env.root, "mcp-starts");
+  const probe = join(env.root, "mcp-probe.cjs");
+  const name = "d7-disabled";
+  const peer = await startFakeModel();
+  appendFileSync(
+    join(dir, "config.toml"),
+    [
+      "",
+      "[network]",
+      "offline = true",
+      "",
+      "[provider.custom.peer]",
+      `base_url = "${peer.baseUrl}"`,
+      `default_model = "${FAKE_MODEL}"`,
+      "",
+    ].join("\n"),
+  );
+  // Исполняемый файл и аргументы раздельно, без sh и интерполяции путей Windows в код.
+  writeFileSync(probe, 'require("node:fs").appendFileSync(process.argv[2], "1");');
+  writeFileSync(
+    join(dir, "mcp.json"),
+    JSON.stringify({
+      mcpServers: { [name]: { command: process.execPath, args: [probe, starts] } },
+    }),
+  );
+  writeFileSync(
+    join(dir, "disabled-extensions.json"),
+    JSON.stringify([JSON.stringify([null, "mcp", name])]),
+  );
+  return {
+    ...env,
+    peer,
+    disabledMcpStarts: () => (existsSync(starts) ? readFileSync(starts).length : 0),
+    async dispose() {
+      await Promise.all([peer.close(), env.fake.close()]);
+      cleanup(env);
+    },
+  };
 }
 
 /** По умолчанию — собранный JS и сервер разработки. На этапе приёмки — приложение с его бинарником. */

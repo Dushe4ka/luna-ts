@@ -1,4 +1,16 @@
-import { type FetchLike, PRESETS, type Preset, type Provider, resolveProvider } from "@luna/core";
+import {
+  assertTarget,
+  type FetchLike,
+  GIGACHAT_AUTH_URL,
+  type PluginPolicy,
+  PluginPolicyError,
+  PRESETS,
+  type Preset,
+  type Provider,
+  ProviderError,
+  resolveProvider,
+} from "@luna/core";
+import { hasModelPolicy, resolvePluginPolicy } from "../plugins/policy.ts";
 import { userOffline } from "./config.ts";
 import { apiKeyOf, LunaConfigError, loadCredentials } from "./credentials.ts";
 import { isLocalUrl, normalizeBaseUrl } from "./url.ts";
@@ -96,6 +108,46 @@ export function resolveApiKey(provider: string, spec: ProviderSpec, env: Env): s
   return env[spec.envVar] || apiKeyOf(loadCredentials(env), provider);
 }
 
+/** Те же базовые адреса для карточки профиля и для адаптера. */
+const implicit: Record<ProviderSpec["api"], string> = {
+  openai_chat: "https://api.openai.com/v1",
+  openai_responses: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  google: "https://generativelanguage.googleapis.com/v1beta",
+  gigachat: "https://gigachat.devices.sberbank.ru/api/v1",
+};
+
+export function modelBase(spec: ProviderSpec, env: Env) {
+  if (spec.key === "ollama") return ollamaEndpoint(env)?.baseUrl;
+  return spec.baseUrl ?? (Object.hasOwn(PRESETS, spec.key) ? implicit[spec.api] : undefined);
+}
+
+export function modelPolicy(env: Env, snapshot?: PluginPolicy) {
+  if (!hasModelPolicy(env)) return undefined;
+  return snapshot ?? resolvePluginPolicy({ env, offline: userOffline(env) });
+}
+
+export function checkedModelBase(policy: PluginPolicy, raw: string | undefined, gigachat = false) {
+  try {
+    const url = URL.parse(raw ?? "");
+    if (
+      !url ||
+      url.search ||
+      url.hash ||
+      url.username ||
+      url.password ||
+      !["http:", "https:"].includes(url.protocol)
+    )
+      throw new PluginPolicyError("адресу модели");
+    const base = url.origin + url.pathname.replace(/\/+$/, "");
+    assertTarget(policy, "model", base);
+    if (gigachat) assertTarget(policy, "oauth", GIGACHAT_AUTH_URL);
+    return base;
+  } catch (err) {
+    throw new LunaConfigError((err as Error).message);
+  }
+}
+
 /**
  * Адаптер и модель. Ключ передаётся адаптеру напрямую и никогда не экспортируется в
  * окружение процесса (его унаследовал бы каждый `execute`).
@@ -103,7 +155,12 @@ export function resolveApiKey(provider: string, spec: ProviderSpec, env: Env): s
 export function buildProvider(
   provider: string,
   model: string | null,
-  opts: { env: Env; registry?: Readonly<Record<string, ProviderSpec>>; fetch?: FetchLike },
+  opts: {
+    env: Env;
+    policy?: PluginPolicy;
+    registry?: Readonly<Record<string, ProviderSpec>>;
+    fetch?: FetchLike;
+  },
 ): { provider: Provider; model: string } {
   const registry = opts.registry ?? PROVIDERS;
   const spec = Object.hasOwn(registry, provider) ? registry[provider] : undefined;
@@ -122,6 +179,24 @@ export function buildProvider(
       "Проверьте OLLAMA_HOST. Для внутреннего DNS в офлайне настройте «Свой сервер».",
     );
   }
+  const policy = modelPolicy(opts.env, opts.policy);
+  const actual = Object.hasOwn(PROVIDERS, provider) ? (PROVIDERS[provider] ?? spec) : spec;
+  const baseUrl = policy
+    ? checkedModelBase(policy, modelBase(actual, opts.env), actual.api === "gigachat")
+    : ollama?.baseUrl;
+  const checkUrl = (url: string) => {
+    try {
+      const current = resolvePluginPolicy({ env: opts.env, offline: userOffline(opts.env) });
+      const giga = actual.api === "gigachat";
+      const base = checkedModelBase(current, baseUrl, giga);
+      if (giga && url === GIGACHAT_AUTH_URL) return;
+      const target = new URL(url);
+      if (target.origin !== new URL(base).origin || !target.href.startsWith(`${base}/`))
+        throw new PluginPolicyError("адресу модели");
+    } catch (err) {
+      throw new ProviderError((err as Error).message, "bad_request");
+    }
+  };
   const apiKey = resolveApiKey(provider, spec, opts.env);
   if (spec.envVar && !apiKey) {
     throw new LunaConfigError(
@@ -133,7 +208,8 @@ export function buildProvider(
     return resolveProvider(provider, {
       apiKey,
       env: opts.env,
-      ...(ollama ? { baseUrl: ollama.baseUrl } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(policy ? { checkUrl } : {}),
       ...(model ? { model } : {}),
       ...(custom ? { custom } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

@@ -41,7 +41,7 @@
   --signal: var(--text-2);
 }
 .orb-quick[data-status="working"],
-.orb-quick:has([aria-pressed="true"]) {
+.orb-quick:has(.oq-prompt [aria-pressed="true"]) {
   --signal: var(--ai);
 }
 .orb-quick > :where(*) {
@@ -353,7 +353,9 @@
   :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] {
     animation: oq-reveal 140ms ease-out;
   }
-  :root:not([data-motion="reduce"]) .orb-quick[data-animate="true"] [aria-pressed="true"] {
+  :root:not([data-motion="reduce"])
+    .orb-quick[data-animate="true"]
+    [data-action="mic"][aria-pressed="true"] {
     animation: oq-listening 1s ease-in-out infinite alternate;
   }
 }
@@ -392,5 +394,145 @@
   }
   to {
     transform: scaleY(1);
+  }
+}
+
+/* Профиль текущего ответа и получатель следующего сообщения могут различаться. */
+.orb-quick[data-view="input"] .oq-head,
+.oq-next {
+  flex-wrap: wrap;
+  flex: none;
+}
+.orb-quick[data-view="input"] .oq-head > span {
+  white-space: nowrap;
+}
+.oq-next,
+.orb-quick .oq-profile,
+.oq-author,
+.orb-quick .oq-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.oq-next {
+  padding-left: var(--space-3);
+  color: var(--orb-core-2);
+  font-size: var(--fs-13);
+}
+.orb-quick .oq-profile,
+.oq-author {
+  max-width: calc(100% - 84px);
+  color: var(--text);
+  font-weight: 600;
+  font-size: var(--fs-13);
+}
+.orb-quick .oq-profile {
+  border-radius: var(--radius-pill);
+  padding: 0 var(--space-2) 0 var(--space-1);
+  position: relative;
+  isolation: isolate;
+  background: none;
+}
+.orb-quick .oq-profile::before {
+  content: "";
+  position: absolute;
+  inset: 5px 0;
+  border-radius: inherit;
+  background: var(--wash);
+  z-index: -1;
+}
+.orb-quick .oq-head .oq-profile,
+.oq-author {
+  flex: 0 1 auto;
+  max-width: min(148px, calc(100% - 192px));
+}
+.oq-author:has(small) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: 0;
+  margin-right: auto;
+}
+.oq-author .profile-avatar {
+  grid-column: 1;
+  grid-row: 1 / 3;
+}
+.oq-author small {
+  grid-column: 2;
+  font-size: var(--fs-12);
+  color: var(--orb-core-2);
+  font-weight: 400;
+}
+.oq-profile bdi,
+.oq-author bdi {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oq-profile svg {
+  flex: none;
+}
+.orb-quick .oq-profile:disabled {
+  opacity: 1;
+}
+.oq-profiles {
+  margin: 0;
+  border: 0;
+  order: 10;
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: min(210px, calc(var(--quick-height) - 90px));
+  overflow: auto;
+  scrollbar-width: thin;
+  border-top: 1px solid var(--border);
+  padding: var(--space-1) 0;
+}
+.orb-quick .oq-option {
+  width: 100%;
+  border-radius: var(--radius);
+  padding-inline: var(--space-2);
+  justify-content: flex-start;
+  gap: var(--space-2);
+  text-align: left;
+  color: var(--text);
+  font-size: var(--fs-14);
+}
+.oq-profiles bdi {
+  overflow-wrap: anywhere;
+}
+.orb-quick .oq-option[aria-pressed="true"] {
+  background: var(--wash);
+  color: var(--ice);
+}
+.oq-profiles small,
+.oq-profiles svg {
+  margin-left: auto;
+  flex: none;
+}
+:where(.oq-profiles) > :where(span) {
+  display: block;
+  padding: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.orb-quick:has(.oq-profiles) > :not(.oq-head, .oq-next) {
+  display: none;
+}
+@container (max-width: 455px) {
+  .orb-quick[data-view="input"] .oq-head {
+    padding-left: 0;
+  }
+  .orb-quick[data-view="input"] .oq-head > strong {
+    display: none;
+  }
+  .orb-quick[data-view="input"] .oq-head > span {
+    margin-left: var(--space-1);
+    font-size: 0;
+  }
+  .orb-quick[data-view="input"] .oq-head > span::before {
+    margin: 0 var(--space-1) 0 0;
+  }
+  .orb-quick .oq-head .oq-profile,
+  .oq-author {
+    max-width: calc(100% - 192px);
   }
 }

@@ -107,6 +107,10 @@ export function Offline({ client, settings, patch, task }: OfflineProps) {
               ))}
             </ul>
           </div>
+          <p className="st-hint">
+            Готовые навыки в разделе «Плагины» → «Каталог» доступны без интернета. Свои пакеты можно
+            добавить из папки, ZIP или локального каталога.
+          </p>
           {offline && (
             <div className="st-field">
               <p className="st-label">Предупреждения</p>

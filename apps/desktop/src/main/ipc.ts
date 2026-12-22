@@ -18,6 +18,7 @@ import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { LunaClient } from "@luna/client";
 import {
   IPC,
+  isPluginSourceKind,
   type ResultDragHandle,
   type ServerConnection,
   type ServerState,
@@ -27,6 +28,8 @@ import { createCanvasExporter } from "./canvas-export.ts";
 import { type projectDocuments, validProjectRange } from "./documents.ts";
 import { IGNORED_DIRS } from "./ignored.ts";
 import { isWithin } from "./paths.ts";
+import { createPluginSourcePicker, type PluginSourceDeps } from "./plugin-source.ts";
+import { createProfileFiles, type ProfileDialogs } from "./profile-file.ts";
 
 /** Не больше стольких совпадений в подсказке `@`. */
 export const LIST_LIMIT = 50;
@@ -138,8 +141,8 @@ export async function fileExists(workdir: string, path: string): Promise<boolean
 }
 
 export interface ExternalDeps {
-  /** Включён ли офлайн-режим (сервер, `GET /settings`). */
-  offline(): Promise<boolean>;
+  /** Запрещено ли открытие этого адреса сервером. */
+  offline(url: string): Promise<boolean>;
   openExternal(url: string): Promise<void>;
   writeClipboard(text: string): void;
 }
@@ -155,11 +158,11 @@ export async function openExternal(url: string, deps: ExternalDeps): Promise<"op
     throw new Error("Некорректная ссылка");
   }
   if (!EXTERNAL_PROTOCOLS.has(parsed.protocol)) throw new Error("Ссылка этого вида не открывается");
-  if (await deps.offline()) {
+  if (await deps.offline(parsed.href)) {
     deps.writeClipboard(url);
     return "copied";
   }
-  await deps.openExternal(url);
+  await deps.openExternal(parsed.href);
   return "opened";
 }
 
@@ -172,16 +175,23 @@ type FetchFn = (url: string, init: RequestInit) => Promise<Response>;
 export async function serverOffline(
   conn: ServerConnection | null,
   fetchFn: FetchFn = (url, init) => fetch(url, init),
+  target?: string,
 ): Promise<boolean> {
   if (conn === null) return true;
   try {
-    const resp = await fetchFn(`${conn.url}/settings`, {
-      headers: { Authorization: `Bearer ${conn.token}` },
+    const check = target !== undefined;
+    const resp = await fetchFn(`${conn.url}/settings${check ? "/result" : ""}`, {
+      ...(check ? { method: "POST", body: JSON.stringify({ url: target }) } : {}),
+      redirect: "error",
+      headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
       signal: AbortSignal.timeout(SETTINGS_TIMEOUT_MS),
     });
     if (!resp.ok) return true;
     const data: unknown = await resp.json();
-    return !(typeof data === "object" && data !== null && "offline" in data && !data.offline);
+    if (typeof data !== "object" || data === null) return true;
+    return check
+      ? !("allowed" in data && data.allowed === true)
+      : !("offline" in data && data.offline === false);
   } catch {
     return true;
   }
@@ -193,7 +203,10 @@ export interface IpcMainLike<E = unknown> {
 }
 
 /** Реализация моста в главном процессе (собирает index.ts). */
-export interface MainBridge<E = unknown> extends ReturnType<typeof projectDocuments> {
+export interface MainBridge<E = unknown>
+  extends ReturnType<typeof projectDocuments>,
+    PluginSourceDeps,
+    ProfileDialogs {
   /** Текущее подключение; `null` — сервер не готов. */
   server(): ServerConnection | null;
   serverState(): ServerState;
@@ -248,6 +261,20 @@ export function registerIpc<E>(
   handleEvent(IPC.saveResultAs, (event, sessionId, id) =>
     bridge.saveResultAs(event, resultId(sessionId), resultId(id)),
   );
+  const pickSource = createPluginSourcePicker(bridge);
+  handleEvent(IPC.choosePluginSource, (event, ...args) => {
+    if (args.length !== 2 || !isPluginSourceKind(args[1])) throw new TypeError("Неверный источник");
+    return pickSource(resultId(args[0]), args[1], () => isTrusted(event));
+  });
+  const profiles = createProfileFiles(bridge);
+  handleEvent(IPC.exportProfileFile, (event, ...args) => {
+    if (args.length !== 1) throw new TypeError("Ожидается только профиль");
+    return profiles.exportProfileFile(args[0], () => isTrusted(event));
+  });
+  handleEvent(IPC.importProfileFile, (event, ...args) => {
+    if (args.length) throw new TypeError("Импорт не принимает аргументы");
+    return profiles.importProfileFile(() => isTrusted(event));
+  });
   const exportCanvas = createCanvasExporter();
   handleEvent(IPC.exportCanvas, (event, request) =>
     exportCanvas(event, request, () => isTrusted(event)),

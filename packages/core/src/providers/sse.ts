@@ -27,7 +27,7 @@ export async function* postSse(
       signal: init.signal,
     });
   } catch (err) {
-    if (init.signal.aborted) throw err;
+    if (init.signal.aborted || err instanceof ProviderError) throw err;
     throw new ProviderError(`network error: ${(err as Error).message}`, "network");
   }
   await rejectRedirect(response);

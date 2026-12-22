@@ -1524,3 +1524,30 @@ describe("fix round 1", () => {
     },
   );
 });
+
+test("allowDelegate защищает прямую сборку, подмену разрешённого профиля и resume", async () => {
+  const child = new FakeProvider(Array.from({ length: 5 }, () => FakeProvider.text("done")));
+  let allowed = true;
+  const { runner, agent } = makeParent(fx, [], child, {
+    runner: { allowDelegate: (name) => allowed && name === "reviewer" },
+  });
+  const session = newSession();
+  const first = await runner.run(agent, session, "reviewer", "go");
+  expect(first.ok).toBe(true);
+  expect((await runner.run(agent, session, makeSpec("researcher", "x", "y"), "no")).ok).toBe(false);
+  expect(
+    (
+      await runner.run(agent, session, makeSpec("reviewer", "x", "y", { model: "other" }), "no", {
+        dynamic: true,
+      })
+    ).ok,
+  ).toBe(false);
+  expect(
+    (await runner.run(agent, session, makeSpec("reviewer", "x", "y", { model: "other" }), "no")).ok,
+  ).toBe(false);
+  allowed = false;
+  expect((await runner.run(agent, session, "reviewer", "no", { resume: first.sessionId })).ok).toBe(
+    false,
+  );
+  expect(child.requests).toHaveLength(1);
+});

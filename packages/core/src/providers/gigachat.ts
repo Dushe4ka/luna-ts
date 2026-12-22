@@ -22,6 +22,7 @@ const FINISH: Readonly<Record<string, StopReason>> = {
   blacklist: "refusal",
 };
 const REFRESH_MARGIN_S = 60;
+export const GIGACHAT_AUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth";
 const nativeFetch: FetchLike = (url, init) => fetch(url, init);
 const randomId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 
@@ -69,23 +70,20 @@ export class GigaChatAuth {
     if (!this.opts.credentials) throw new ProviderError("GigaChat credentials are not set", "auth");
     let response: Response;
     try {
-      response = await this.opts.fetch(
-        this.opts.authUrl ?? "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
-        {
-          method: "POST",
-          redirect: "manual",
-          headers: {
-            Authorization: `Basic ${this.opts.credentials}`,
-            RqUID: (this.opts.newId ?? (() => crypto.randomUUID()))(),
-            "Content-Type": "application/x-www-form-urlencoded",
-            Accept: "application/json",
-          },
-          body: `scope=${this.opts.scope ?? "GIGACHAT_API_PERS"}`,
-          ...(signal ? { signal } : {}),
+      response = await this.opts.fetch(this.opts.authUrl ?? GIGACHAT_AUTH_URL, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          Authorization: `Basic ${this.opts.credentials}`,
+          RqUID: (this.opts.newId ?? (() => crypto.randomUUID()))(),
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
         },
-      );
+        body: `scope=${this.opts.scope ?? "GIGACHAT_API_PERS"}`,
+        ...(signal ? { signal } : {}),
+      });
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal?.aborted || err instanceof ProviderError) throw err;
       throw new ProviderError(`GigaChat OAuth network error: ${(err as Error).message}`, "network");
     }
     await rejectRedirect(response);

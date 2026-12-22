@@ -1,0 +1,511 @@
+/* Профили в панели настроек Luna. Ширина зависит от панели, а не от окна. */
+.pf-panel {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.pf-body,
+.pf-group {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.pf-body {
+  margin-top: var(--space-4);
+}
+
+.pf-panel .btn,
+.pf-panel .st-input {
+  min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pf-panel textarea {
+  resize: vertical;
+}
+
+.pf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--space-4);
+}
+
+.pf-list {
+  gap: var(--space-1);
+  max-height: 20rem;
+  overflow-y: auto;
+  margin-block: var(--space-4);
+  padding: var(--space-1);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+}
+
+.pf-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 44px;
+  cursor: pointer;
+  border-radius: var(--radius);
+  transition: background-color var(--dur) var(--ease);
+}
+
+.pf-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  align-content: start;
+  gap: var(--space-3);
+  max-height: clamp(19rem, 52vh, 34rem);
+  overflow-y: auto;
+  margin: var(--space-3) calc(-1 * var(--space-1));
+  padding: var(--space-1);
+}
+
+.pf-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+.pf-card:where(:enabled):hover {
+  background: var(--surface-strong);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.pf-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-strong));
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.pf-card:where(:enabled):active {
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-strong));
+}
+
+.pf-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pf-card-head,
+.pf-source,
+.pf-problem,
+.pf-selected {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pf-card-head {
+  width: 100%;
+}
+
+.pf-orbit {
+  flex: none;
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 66px;
+  height: 60px;
+  margin-inline-start: calc(-1 * var(--space-2));
+  isolation: isolate;
+  background: radial-gradient(
+    ellipse,
+    color-mix(in srgb, var(--accent) 25%, transparent),
+    transparent 72%
+  );
+}
+
+.pf-orbit::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 62px;
+  height: 23px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  transform: rotate(-22deg);
+}
+
+.pf-orbit img {
+  filter: drop-shadow(0 4px 6px color-mix(in srgb, var(--ai) 20%, transparent));
+  transition: transform var(--dur) var(--ease);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .pf-card:where(:enabled):hover .pf-orbit img {
+    transform: translateY(-2px) rotate(5deg);
+  }
+}
+
+.pf-identity {
+  flex: 1;
+  min-width: 0;
+}
+
+.pf-identity strong,
+.pf-purpose,
+.pf-selected h3 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.pf-identity strong {
+  font-weight: 600;
+  font-size: var(--fs-16);
+  line-height: 1.3;
+}
+
+.pf-source {
+  margin-top: var(--space-1);
+  flex-wrap: wrap;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+
+.pf-source > span {
+  color: color-mix(in srgb, var(--success) 88%, var(--text));
+  font-weight: 600;
+}
+
+.pf-card-head > svg,
+.pf-card[aria-pressed="true"] strong {
+  color: var(--accent);
+}
+
+.pf-purpose {
+  font-size: var(--fs-13);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.pf-specs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  width: 100%;
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+
+.pf-spec {
+  display: grid;
+  grid-template-columns: 6.5em minmax(0, 1fr) auto;
+  gap: var(--space-2);
+}
+
+.pf-spec > :first-child {
+  color: var(--text-2);
+}
+
+.pf-spec > :first-child {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.pf-spec:where(:first-child) svg {
+  color: var(--ai);
+}
+
+.pf-spec:where(:nth-child(2)) svg {
+  color: var(--success);
+}
+
+.pf-spec:where(:last-child) svg {
+  color: var(--accent);
+}
+
+.pf-spec > :nth-child(2) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-problem {
+  color: var(--warning);
+  font-size: var(--fs-13);
+}
+
+.pf-portraits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+}
+
+.pf-portraits label {
+  position: relative;
+  display: grid;
+  padding: var(--space-1);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.pf-portraits input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: inherit;
+  opacity: 0;
+}
+
+.pf-portraits label:has(:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pf-portraits label:where(:has(:enabled)):hover {
+  background: var(--surface-strong);
+}
+
+.pf-portraits label:has(:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.pf-portraits label:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pf-portraits label:has(:enabled):active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+}
+
+.pf-portraits svg {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.pf-details {
+  margin-right: auto;
+}
+
+.pf-details[open] {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.pf-secondary .btn {
+  font-size: var(--fs-13);
+  padding-inline: var(--space-3);
+}
+
+.pf-selected {
+  flex: 1 1 9rem;
+  min-width: 0;
+}
+
+.pf-selected h3 {
+  margin: 0;
+  font-size: var(--fs-16);
+  line-height: 1.3;
+}
+
+@container (max-width: 600px) {
+  .pf-selected {
+    flex-basis: 100%;
+  }
+}
+
+@container (max-width: 480px) {
+  .pf-body .pf-actions:has(.pf-selected) {
+    position: static;
+  }
+}
+
+@media (max-height: 480px) {
+  .pf-panel .pf-body .pf-actions {
+    position: static;
+  }
+}
+
+.pf-panel svg,
+.pf-check input {
+  flex: none;
+}
+
+.pf-check > span {
+  min-width: 0;
+}
+
+.pf-list .st-hint,
+.pf-check .st-hint {
+  display: block;
+}
+
+.pf-check {
+  padding: var(--space-1);
+}
+
+.pf-check:has(input:disabled) {
+  color: var(--text-2);
+  cursor: not-allowed;
+}
+
+.pf-check:has(input:enabled):hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.pf-review {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.pf-details summary {
+  width: fit-content;
+  min-height: 44px;
+  padding-block: var(--space-3);
+  color: var(--accent);
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+
+.pf-details summary:hover {
+  text-decoration: underline;
+  text-underline-offset: var(--space-1);
+}
+
+/* В macOS прокручивается сам раздел. Без зазора под панелью поля не видны вторым слоем. */
+.settings-layer[data-platform="darwin"] .settings:has(.pf-panel:not([hidden])) {
+  padding-bottom: 0;
+}
+
+.pf-body .pf-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  min-width: 0;
+  margin: var(--space-4) 0 0;
+  padding: var(--space-2) 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+/* При переходе по Tab оставляем место под панель с двухстрочными кнопками. */
+.pf-body :is(button, input, textarea, select, summary, [tabindex]):not(.pf-actions *) {
+  scroll-margin-block-end: 8rem;
+}
+
+.pf-warning {
+  color: var(--danger);
+  margin: var(--space-2) 0 0;
+}
+
+.pf-summary {
+  margin: var(--space-4) 0;
+}
+
+.pf-summary > div {
+  display: grid;
+  grid-template-columns: 9em minmax(0, 1fr);
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.pf-summary dt {
+  color: var(--text-2);
+}
+
+.pf-summary dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.pf-group legend {
+  padding: 0;
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+
+.pf-check input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.pf-check:has(input:enabled):active {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.pf-panel pre {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font: var(--fs-13) / 1.5 var(--font-mono);
+  white-space: pre-wrap;
+}
+
+@container (max-width: 440px) {
+  .pf-grid,
+  .pf-summary > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pf-summary > div {
+    gap: var(--space-1);
+  }
+
+  .pf-grid:has(.st-field) {
+    row-gap: var(--space-4);
+  }
+
+  .pf-actions .btn {
+    padding-inline: var(--space-2);
+  }
+
+  .pf-actions svg {
+    display: none;
+  }
+
+  .pf-panel .st-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+
+.pf-assignments {
+  max-height: 15rem;
+  margin-block: var(--space-2);
+}
+
+.pf-assignments:empty {
+  display: none;
+}

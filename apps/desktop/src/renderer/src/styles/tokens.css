@@ -123,3 +123,51 @@
 :root[data-motion="reduce"] {
   --dur: 0ms;
 }
+
+/* Оформление витрины и оригинальные цвета логотипов сервисов. */
+.shop {
+  --store-panel: #141722;
+  --store-purple: #c6b5ff;
+  --store-ink: #21163d;
+  --store-light-purple: #5b41a1;
+  --store-mark-ink: #141914;
+  --store-night: #0b112a;
+  --store-shade: #06081ce3;
+  --store-fade: #06081c6e;
+  --store-orbit: #eee3ff22;
+  --store-violet-start: #151827;
+  --store-violet-mid: #2c2448;
+  --store-violet-end: #a491d6;
+  --store-arc: #b0ffeb33;
+  --store-sea-start: #081528;
+  --store-sea-mid: #093853;
+  --store-sea-end: #467e91;
+  --store-icon-shadow: #07193350;
+  --store-echo: #ffffff69;
+  --store-echo-far: #ffffff26;
+  --store-title-hover: #e1ddff;
+  --store-subtitle: #eeecff;
+  --store-cta-text: #181625;
+  --store-cta-hover: #e8defe;
+  --store-border: #ffffff42;
+  --store-button: #0709196e;
+  --store-button-hover: #070919c9;
+  --store-dot: #ffffff80;
+  --store-text-shadow: #10111e;
+  --store-mobile-shade: #06081c99;
+  --store-mobile-shadow: #090b22a8;
+  --store-backdrop: rgb(5 7 16 / 0.52);
+  --store-shade-rail: rgb(5 7 16 / 0.46);
+  --store-yandex: #f43f28;
+  --store-logo: #5655bd;
+  --store-brand-context7: #1f2939;
+  --store-brand-todoist: #e84636;
+  --store-brand-higgsfield: #ddff40;
+  --store-brand-miro: #ffd02f;
+  --store-brand-exa: #295aff;
+  --store-brand-firecrawl: #e45c21;
+  --store-brand-runway: #090909;
+  --store-brand-bitrix: #128db0;
+  --store-brand-gitlab: #ed6127;
+  --store-brand-ms: #176aca;
+}

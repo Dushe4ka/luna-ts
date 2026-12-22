@@ -38,17 +38,27 @@ import {
   messageText,
   outputDocumentPath,
   resultText,
+  TurnAuthor,
   type TurnEvent,
   toolCalls,
   UserHistoryMessage,
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import { LunaConfigError } from "../config/credentials.ts";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
 import { restorePersonal } from "./personal.ts";
-import { attachmentContext, LIVE, relevel, runtimeFor, type SessionRuntime } from "./runtime.ts";
+import { hasHistory } from "./profiles.ts";
+import {
+  attachmentContext,
+  LIVE,
+  relevel,
+  runtimeFor,
+  type SessionRuntime,
+  trackRecipients,
+} from "./runtime.ts";
 import { jsonObject } from "./sessions.ts";
 import { trustError } from "./trust.ts";
 
@@ -164,6 +174,7 @@ function materialRequest(
       }),
     );
   }
+  if (body.literal_summary === true) fields.push("literal_summary");
   const fingerprint = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   return { key: parsed.data.client_message_id.toLowerCase(), ids, readings, fingerprint };
 }
@@ -223,6 +234,27 @@ async function start(
   }
   const runtime = await runtimeFor(state.runtimes, sessionId, workdir);
   if (runtime instanceof Response) return runtime;
+  if ("expected_profile" in body) {
+    try {
+      if (body.expected_profile !== (runtime.binding()?.reviewId ?? null))
+        return Response.json({ error: "profile_conflict" }, { status: 409 });
+    } catch {
+      return Response.json({ error: "profile_blocked" }, { status: 409 });
+    }
+  }
+  if (
+    "literal_summary" in body &&
+    (body.literal_summary !== true ||
+      typeof body.content !== "string" ||
+      body.content.length > 8000 ||
+      !body.content.trim() ||
+      images.length ||
+      submission?.ids.length ||
+      origin !== "message" ||
+      !submission)
+  ) {
+    return Response.json({ error: "bad_request" }, { status: 400 });
+  }
   follower?.attach(runtime);
   if (
     state.reviewing.has(runtime.workdir) ||
@@ -245,8 +277,12 @@ async function start(
   const launched = runtime.lock.run(() =>
     launch(state, runtime, body, images, sessionId, follower, origin, submission),
   );
-  if (submission !== null) {
-    // Для новых клиентов проверки вложений возвращают HTTP-ошибку до открытия SSE.
+  if (
+    submission !== null ||
+    typeof body.expected_profile === "string" ||
+    (typeof body.content === "string" && body.content.startsWith("@"))
+  ) {
+    // Отказ при проверке профиля или вложений должен дойти до клиента до открытия SSE.
     const result = await launched;
     if (result instanceof Response) return result;
   }
@@ -285,6 +321,11 @@ async function launch(
     if (submission !== null) {
       const replay = submissionReplay(state, sessionId, submission);
       if (replay !== null) return replay;
+      if (
+        body.literal_summary === true &&
+        (runtime.hasPendingContext || hasHistory(state, sessionId))
+      )
+        return Response.json({ error: "profile_conflict" }, { status: 409 });
       materials = store.resolveAttachments(sessionId, submission.ids);
       for (const { id, mediaType } of materials) {
         if (
@@ -298,14 +339,33 @@ async function launch(
     }
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
-    runtime.beginTurn();
+    runtime.beginTurn({ deferRecipients: true });
     if (runtime.extensionsPending && runtime.currentBundle) await runtime.rebuild();
     // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
     bundle = await runtime.bundle();
-    prepared = deps.prepareTurn(runtime.state, body.content, {
-      workdir: runtime.workdir,
-      subagentNames: bundle.subagents.names(),
-    });
+    let content = body.content;
+    if (bundle.assignments) {
+      try {
+        const delegated = bundle.assignments.prepare(
+          body.literal_summary === true ? "" : content,
+          bundle.subagents.names(),
+        );
+        if (body.literal_summary !== true) content = delegated;
+      } catch {
+        return Response.json({ error: "profile_blocked" }, { status: 409 });
+      }
+    } else if (body.literal_summary !== true && /^@\[[^\n]*\]\(luna-agent:/.test(content)) {
+      return Response.json({ error: "profile_blocked" }, { status: 409 });
+    }
+    prepared =
+      body.literal_summary === true
+        ? { text: body.content, images: [], titleLine: body.content }
+        : bundle.assignments?.addressed()
+          ? { text: content, images: [], titleLine: content.slice(content.indexOf("\n") + 1) }
+          : deps.prepareTurn(runtime.state, content, {
+              workdir: runtime.workdir,
+              subagentNames: bundle.subagents.names(),
+            });
     if (submission !== null) {
       if (
         (materials.some((item) => item.mediaType.startsWith("image/")) ||
@@ -345,6 +405,8 @@ async function launch(
     interrupt();
     const response = materialError(err);
     if (response !== null) return response;
+    if (typeof body.expected_profile === "string" && err instanceof LunaConfigError)
+      return Response.json({ error: "profile_blocked" }, { status: 409 });
     // сообщается пользователю, ход не начат
     console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
     return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
@@ -359,8 +421,7 @@ async function launch(
     const label = makeTitle(titleLine);
     if (!runtime.session.title) state.log.setTitle(sessionId, label);
     // Уведомления стримящего запуска; фон оставляет их следующему видимому ходу.
-    const agent: RunnableAgent =
-      origin === "message" ? new WithNotices(bundle.agent, deps) : bundle.agent;
+    const agent = new WithNotices(bundle.agent, origin === "message" ? deps : null);
     const submitted =
       submission === null
         ? agent
@@ -441,7 +502,7 @@ async function takeNotices(
 export class WithNotices implements RunnableAgent {
   constructor(
     private readonly agent: RunnableAgent,
-    private readonly deps: Pick<TurnDeps, "deliverNotices">,
+    private readonly deps: Pick<TurnDeps, "deliverNotices"> | null,
   ) {}
 
   async *run(
@@ -449,8 +510,10 @@ export class WithNotices implements RunnableAgent {
     input: Parameters<RunnableAgent["run"]>[1],
     signal?: AbortSignal,
   ): AsyncGenerator<TurnEvent> {
+    const confirm = trackRecipients(this.agent, session);
     for await (const event of this.agent.run(session, input, signal)) {
-      if (event.event === "turn_done" || event.event === "error") {
+      if (event.event === "turn_done") confirm?.();
+      if (this.deps && (event.event === "turn_done" || event.event === "error")) {
         for (const notice of await takeNotices(session, this.deps)) yield notice;
       }
       yield event;
@@ -709,7 +772,7 @@ function hiddenTurns(records: readonly EventRecord[]): Set<string> {
 
 export type HistoryEntry =
   | UserHistoryMessage
-  | { role: "assistant"; content: string }
+  | { role: "assistant"; content: string; author?: TurnAuthor }
   | {
       role: "tool";
       name: string;
@@ -735,9 +798,13 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
   const hidden = hiddenTurns(records);
   const calls = new Map<string, { name?: string; args?: Record<string, unknown> }>();
   const entries: HistoryEntry[] = [];
+  let author: TurnAuthor | undefined;
   let turn: string | null = null;
   for (const rec of records) {
-    if (rec.type === "turn_started") turn = rec.payload.turn_id as string;
+    if (rec.type === "turn_started") {
+      turn = rec.payload.turn_id as string;
+      author = rec.payload.author ? TurnAuthor.safeParse(rec.payload.author).data : undefined;
+    }
     if (rec.type === LUNA_NOTICE) {
       // показывается, даже если его ход отменён
       entries.push({
@@ -788,7 +855,7 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
         if (parsed.success && (text || parsed.data.materials?.length)) entries.push(parsed.data);
         else if (text) entries.push({ role: "user", content: text });
       } else if (text) {
-        entries.push({ role: "assistant", content: text });
+        entries.push({ role: "assistant", content: text, ...(author ? { author } : {}) });
       }
       for (const call of toolCalls(message))
         calls.set(call.id, { name: call.name, args: call.args });
@@ -806,7 +873,7 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
       entries.push({
         role: "tool",
         name,
-        ...(name === "task"
+        ...(name === "task" || name === "delegate"
           ? {
               call_id: result.call_id,
               ...(result.run_id !== undefined ? { run_id: result.run_id } : {}),
@@ -994,7 +1061,13 @@ export function turnRoutes(app: Hono, state: ServerState): void {
   });
 
   /** Отменить идущий ход. */
-  app.post("/sessions/:id/cancel", (c) => c.json({ cancelled: manager.cancel(c.req.param("id")) }));
+  app.post("/sessions/:id/cancel", (c) =>
+    c.json({
+      cancelled:
+        state.runtimes.peek(c.req.param("id"))?.cancelPreparation() ||
+        manager.cancel(c.req.param("id")),
+    }),
+  );
 
   /** Транскрипт сессии, старые первыми. */
   app.get("/sessions/:id/messages", async (c) => {

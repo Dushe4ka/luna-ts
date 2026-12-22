@@ -17,6 +17,7 @@ import {
   McpManager,
   newToolState,
   processAlive,
+  runArgv,
   safeFetch,
   toAbsPath,
   Workspace,
@@ -754,3 +755,260 @@ test("секреты из буквального env скрыты при оши�
     await m.close();
   }
 });
+
+test("policy blocks initial and hot MCP before fetch, redirects recheck path", async () => {
+  const seen: string[] = [];
+  const remote = "https://blocked.example/mcp?secret";
+  const allowed = "https://office.test/mcp";
+  const m = manager(
+    { old: { url: remote, type: "http" } },
+    {
+      policy: { mode: "intranet", targets: { mcp: [allowed] } },
+      onWarn: () => {},
+      fetch: (async (input: string | URL | Request) => {
+        seen.push(String(input));
+        return new Response(null, { status: 302, headers: { location: "/other" } });
+      }) as typeof fetch,
+    },
+  );
+  try {
+    await m.start();
+    await m.connect("old", { url: remote, type: "sse" });
+    expect(seen).toEqual([]);
+    expect(m.status().old).not.toContain("secret");
+    await m.connect("new", { url: allowed, type: "http" });
+    expect(seen).toEqual([allowed]);
+  } finally {
+    await m.close();
+  }
+});
+
+test("local allows loopback but refuses an unapproved process before spawn", async () => {
+  await withServer("http", async (spec) => {
+    const pid = join(cwd, "denied.pid");
+    const m = manager(
+      { loop: spec, blocked: { command: BUN, args: [SERVER], env: { MCP_PID_FILE: pid } } },
+      { policy: { mode: "local" }, onWarn: () => {} },
+    );
+    try {
+      await m.start();
+      expect(m.status().loop).toBe("connected");
+      expect(existsSync(pid)).toBe(false);
+    } finally {
+      await m.close();
+    }
+  });
+});
+
+function mockFetch(
+  handler: (req: Request, init?: BunFetchRequestInit) => Promise<Response>,
+): typeof fetch {
+  return Object.assign(
+    (input: string | URL | Request, init?: BunFetchRequestInit) => {
+      const req =
+        input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      return handler(req, init);
+    },
+    {
+      preconnect: () => {
+        throw new Error("Unexpected preconnect");
+      },
+    },
+  );
+}
+
+test("structuredContent с job_id остаётся рядом с текстом для журнала", async () => {
+  const { handleRpc } = await import("./fixtures/mcp-tools.ts");
+  const m = manager(
+    { job: { type: "http", url: "https://jobs.test/mcp" } },
+    {
+      fetch: mockFetch(async (req) => {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const msg = (await req.json()) as Record<string, unknown>;
+        if (msg.method === "tools/call")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [{ type: "text", text: "Принято" }],
+              structuredContent: { job_id: "id-7", count: 2 },
+            },
+          });
+        const out = await handleRpc(msg);
+        return out ? Response.json(out) : new Response(null, { status: 202 });
+      }),
+    },
+  );
+  try {
+    const tool = byName(await m.start()).get("job_echo") as Tool;
+    const { content } = await tool.invoke(ctx(), { text: "test" });
+    expect(content[0]).toEqual({ type: "text", text: "Принято" });
+    expect(content).toHaveLength(2);
+    expect(JSON.parse(content[1]?.type === "text" ? content[1].text : "")).toEqual({
+      job_id: "id-7",
+      count: 2,
+    });
+  } finally {
+    await m.close();
+  }
+});
+
+test("probe rejects a repeated cursor and never invokes a tool or uses a proxy offline", async () => {
+  const { handleRpc } = await import("./fixtures/mcp-tools.ts");
+  const methods: string[] = [];
+  const proxies: unknown[] = [];
+  const m = manager(
+    {},
+    {
+      policy: { mode: "local" },
+      fetch: mockFetch(async (req, init) => {
+        proxies.push(init?.proxy);
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const msg = (await req.json()) as Record<string, unknown>;
+        methods.push(String(msg.method));
+        if (msg.method === "tools/list")
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { tools: [], nextCursor: "again" },
+          });
+        const out = await handleRpc(msg);
+        return out ? Response.json(out) : new Response(null, { status: 202 });
+      }),
+    },
+  );
+  try {
+    const result = await m.probe(
+      "x",
+      { type: "http", url: "http://127.0.0.1/mcp" },
+      { signal: new AbortController().signal },
+    );
+    expect(result.status).toBe("failed");
+    expect(methods.filter((t) => t === "tools/list")).toHaveLength(2);
+    expect(methods).not.toContain("tools/call");
+    expect(proxies.every((v) => v === false)).toBe(true);
+  } finally {
+    await m.close();
+  }
+});
+
+test("HTTP errors never echo secrets and a 401 without provider means needs_login", async () => {
+  const spec = { type: "http", url: "https://jobs.test/mcp?value=private-demo" };
+  const m = manager(
+    { srv: spec },
+    {
+      onWarn: () => {},
+      fetch: mockFetch(async () => new Response("private-demo", { status: 401 })),
+    },
+  );
+  try {
+    const result = await m.probe("srv", spec, { signal: new AbortController().signal });
+    expect(result.status).toBe("needs_login");
+    await m.start();
+    expect(m.status().srv).not.toContain("private-demo");
+  } finally {
+    await m.close();
+  }
+});
+
+test("probe denies changed resource before sending configured headers", async () => {
+  let requests = 0;
+  const m = manager(
+    {},
+    {
+      fetch: mockFetch(async () => {
+        requests++;
+        return new Response(null, { status: 401 });
+      }),
+    },
+  );
+  try {
+    const result = await m.probe(
+      "srv",
+      { type: "http", url: "https://other.test/mcp", headers: { Authorization: "Bearer fake" } },
+      {
+        identity: { id: "srv", scope: "user", resource: "https://one.test/mcp" },
+        signal: new AbortController().signal,
+      },
+    );
+    expect(requests).toBe(0);
+    expect(result.status).toBe("denied");
+  } finally {
+    await m.close();
+  }
+});
+
+test.each([307, 308])("tools/call после %i не отправляется повторно", async (status) => {
+  const { handleRpc } = await import("./fixtures/mcp-tools.ts");
+  let calls = 0;
+  const m = manager(
+    { job: { type: "http", url: "https://jobs.test/mcp" } },
+    {
+      fetch: mockFetch(async (req) => {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const msg = (await req.json()) as Record<string, unknown>;
+        if (msg.method === "tools/call") {
+          calls++;
+          return new Response(null, { status, headers: { Location: req.url } });
+        }
+        const out = await handleRpc(msg);
+        return out ? Response.json(out) : new Response(null, { status: 202 });
+      }),
+    },
+  );
+  try {
+    const tool = byName(await m.start()).get("job_echo") as Tool;
+    expect((await tool.invoke(ctx(), { text: "once" })).isError).toBe(true);
+    expect(calls).toBe(1);
+  } finally {
+    await m.close();
+  }
+});
+
+test("local: MCP и OAuth обходят системный прокси без влияния на остальные запросы", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      paths.push(new URL(req.url).pathname);
+      return new Response("ok");
+    },
+  });
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return new Response("proxy");
+    },
+  });
+  try {
+    const source = JSON.stringify(join(import.meta.dir, "../src/mcp/manager.ts"));
+    const code = `
+ import {safeFetch} from ${source};
+ const origin=${JSON.stringify(server.url.origin)};
+ for(const purpose of ["mcp","oauth"]){
+ const guarded=safeFetch(fetch,{policy:{mode:"local"},purpose,signal:AbortSignal.timeout(3000)});
+ await (await guarded(origin+"/"+purpose)).text();
+ }
+ await (await fetch(origin+"/control")).text();
+ `;
+    const result = await runArgv([process.execPath, "-e", code], {
+      cwd,
+      timeoutMs: 10000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: cwd,
+        HTTP_PROXY: proxy.url.href,
+        http_proxy: proxy.url.href,
+        NO_PROXY: "",
+        no_proxy: "",
+      },
+    });
+    expect(result.exitCode, result.output).toBe(0);
+    expect(paths).toEqual(["/mcp", "/oauth"]);
+  } finally {
+    await server.stop(true);
+    await proxy.stop(true);
+  }
+}, 15000);

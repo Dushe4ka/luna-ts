@@ -14,6 +14,7 @@ import {
   resultText,
   type ToolCallBlock,
   type ToolResultBlock,
+  type TurnAuthor,
   type TurnEvent,
   text as textBlock,
   toolCalls,
@@ -73,6 +74,7 @@ export const rejectAll: Approver = async (request) => ({
 export const approveAll: Approver = async () => ({ type: "approve" });
 
 export interface AgentOptions {
+  author?: TurnAuthor;
   provider: Provider;
   model: string;
   /**
@@ -179,7 +181,7 @@ interface TurnState {
 
 /** Итог подготовки одного вызова (Python `_Outcome`). */
 type Outcome =
-  | { kind: "run"; args: Record<string, unknown> }
+  | { kind: "run"; args: Record<string, unknown>; operationRevision?: string | undefined }
   | { kind: "refuse"; text: string }
   | { kind: "fatal"; text: string }
   | { kind: "stop" };
@@ -534,8 +536,9 @@ export class Agent implements CompactionHost {
     const { submission } = input;
     const turnId = submission?.turnId ?? newId();
     st.turnId = turnId;
-    session.append("turn_started", { turn_id: turnId });
-    yield { event: "turn_started", turn_id: turnId };
+    const started = { turn_id: turnId, ...(this.opts.author ? { author: this.opts.author } : {}) };
+    session.append("turn_started", started);
+    yield { event: "turn_started", ...started };
     if (undo !== null) {
       try {
         await undo.beginTurn(turnId);
@@ -839,7 +842,12 @@ export class Agent implements CompactionHost {
       }
     }
     // решения по всей пачке собираются до запуска любого вызова
-    const approved: Array<{ call: ToolCallBlock; tool: Tool; args: Record<string, unknown> }> = [];
+    const approved: Array<{
+      operationRevision?: string | undefined;
+      call: ToolCallBlock;
+      tool: Tool;
+      args: Record<string, unknown>;
+    }> = [];
     for (const call of calls) {
       if (signal.aborted) break;
       const tool = this.tools.get(call.name);
@@ -872,17 +880,23 @@ export class Agent implements CompactionHost {
         yield refuse(call, outcome.text);
         continue;
       }
-      approved.push({ call, tool, args: outcome.args });
+      approved.push({
+        call,
+        tool,
+        args: outcome.args,
+        operationRevision: outcome.operationRevision,
+      });
     }
     // отмена во время подтверждения: из этой пачки не запускается ничего
     if (signal.aborted) approved.length = 0;
 
     const state = this.stateFor(session);
     const channel = new Channel<TurnEvent>();
-    const tasks = approved.map(({ call, tool, args }) =>
+    const tasks = approved.map(({ call, tool, args, operationRevision }) =>
       this.pathLocks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
-        const runId = call.name === "task" ? crypto.randomUUID() : undefined;
+        const runId =
+          call.name === "task" || call.name === "delegate" ? crypto.randomUUID() : undefined;
         channel.push({
           event: "tool_started",
           ...(runId ? { run_id: runId } : {}),
@@ -904,6 +918,7 @@ export class Agent implements CompactionHost {
                 signal,
                 sessionId: session.id,
                 callId: call.id,
+                operationRevision,
                 ...(runId ? { runId } : {}),
                 state,
                 sandbox: this.sandbox,
@@ -960,8 +975,12 @@ export class Agent implements CompactionHost {
     let args: Record<string, unknown> = { ...call.args };
     const verdict = policy.check(tool, args);
     if (verdict.action === "deny") return { kind: "refuse", text: verdict.message };
+    const review = tool.reviewOperation?.(session, args);
+    if (review && (verdict.action !== "ask" || this.opts.approver === approveAll))
+      return { kind: "refuse", text: "Требуется разовое подтверждение действия плагина." };
     if (verdict.action === "ask") {
-      const asked = yield* this.ask(session, call, args, verdict.request, signal);
+      if (review) verdict.request.description = review.description;
+      const asked = yield* this.ask(session, call, args, verdict.request, signal, !!review);
       if (asked.kind !== "run") return asked;
       args = asked.args;
     }
@@ -975,7 +994,8 @@ export class Agent implements CompactionHost {
     if (pre.block)
       return { kind: "refuse", text: pre.message || `blocked by a hook (${call.name})` };
     // Метаданные не заменяют одобренный вызов. В частности, read нельзя превратить в create.
-    if (call.name === "canvas") return { kind: "run", args };
+    if (review) return { kind: "run", args, operationRevision: review.revision };
+    if (call.name === "canvas" || call.name === "apply_assignment") return { kind: "run", args };
     return { kind: "run", args: pre.args !== undefined ? { ...pre.args } : args };
   }
 
@@ -986,6 +1006,7 @@ export class Agent implements CompactionHost {
     callArgs: Record<string, unknown>,
     verdictRequest: ApprovalRequest,
     signal: AbortSignal,
+    once = false,
   ): AsyncGenerator<TurnEvent, Outcome> {
     const { policy, approver } = this.opts;
     let args = callArgs;
@@ -1015,7 +1036,9 @@ export class Agent implements CompactionHost {
     session.append("approval", { call_id: call.id, decision: decisionToWire(decision) });
 
     // отказ никогда не сохраняет правило (в Python reject+always молча сохранял allow-правило)
-    if (decision.type !== "reject" && decision.always) {
+    if (once && decision.type === "edit")
+      return { kind: "refuse", text: "Изменённые параметры нужно подтвердить заново." };
+    if (!once && decision.type !== "reject" && decision.always) {
       // эхо `suggested_rule` значит «всегда разрешать этот вызов»: сохранить каждое его
       // правило (по одному на программу составной команды)
       const toSave =

@@ -2,7 +2,7 @@
  * Режим «Без интернета» (`[network] offline = true`, только пользовательский конфиг).
  * Настройка ядра, одинаковая на macOS, Windows и Linux: запреты — только на то, что точно
  * ходит в сеть (веб-поиск, установка скилов по сети, обновление цен); остальное —
- * предупреждения, а не запреты.
+ * предупреждения. Для MCP отдельная проверка выполняется перед запуском.
  */
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
@@ -40,8 +40,11 @@ export function offlineLauncher(cmd: string): string | undefined {
 
 /** Предупреждение про команду MCP-сервера, которая качает пакет (`npx`/`uvx`), или `null`. */
 export function mcpOfflineWarning(cmd: string): string | null {
-  if (!offlineLauncher(cmd)) return null;
-  return `MCP server command "${cmd}" needs the internet unless the package is already downloaded`;
+  const launcher = offlineLauncher(cmd);
+  if (!launcher) return null;
+  // Печатаем пакет только для простой команды установки, без произвольных аргументов.
+  const display = /^(?:npx|bunx|uvx) (?:-y )?(?:@[\w.-]+\/)?[\w.-]+$/.test(cmd) ? cmd : launcher;
+  return `MCP server command "${display}" needs the internet unless the package is already downloaded`;
 }
 
 /** Предупреждения режима «Без интернета» (не запреты); без режима — пусто. */

@@ -39,6 +39,7 @@ import {
   LunaError,
   limited,
   MAX_SUBAGENTS_TOML_BYTES,
+  type PluginPolicy,
   type ProfileVersion,
   type Provider,
   propose,
@@ -58,7 +59,14 @@ import { parse as smolParse } from "smol-toml";
 import type { LunaConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { writeAtomic } from "../config/files.ts";
-import { buildProvider, mergeProviders, ollamaEndpoint, PROVIDERS } from "../config/providers.ts";
+import {
+  buildProvider,
+  checkedModelBase,
+  mergeProviders,
+  modelPolicy,
+  ollamaEndpoint,
+  PROVIDERS,
+} from "../config/providers.ts";
 import { roleAssignments, roleModel, rolesFromConfig } from "../config/roles.ts";
 import { isLocalUrl } from "../config/url.ts";
 import { dbPath } from "../store.ts";
@@ -865,7 +873,10 @@ async function offlineFastTarget(
   const model = fast ? roleModel(fast, registry) : config.model;
   const base = name === "ollama" ? ollamaEndpoint(env)?.baseUrl : spec.baseUrl;
   if (!base || (name === "ollama" && !isLocalUrl(base))) return null;
-  const transport = await localTransport(base);
+  // Здесь config.offline всегда true. В управляемой поставке это только loopback,
+  // в обычной сохраняем проверку внутреннего DNS для своего сервера.
+  const policy = modelPolicy(env, { mode: "local" });
+  const transport = await localTransport(base, policy);
   if (!transport) return null;
   // Адаптер чата может принадлежать проекту. Журнал отправляем только проверенным транспортом.
   const built = buildProvider(name, model, { env, registry, fetch: transport });
@@ -875,10 +886,13 @@ async function offlineFastTarget(
 
 /** У сохранённого сервера может быть корпоративное DNS-имя. Не допускаем повторного
  * разрешения имени после проверки, сохраняем Host и имя для TLS. */
-export async function localTransport(base: string): Promise<FetchLike | null> {
+export async function localTransport(
+  base: string,
+  policy?: PluginPolicy,
+): Promise<FetchLike | null> {
   let url: URL;
   try {
-    url = new URL(base);
+    url = new URL(policy ? checkedModelBase(policy, base) : base);
   } catch {
     return null;
   }

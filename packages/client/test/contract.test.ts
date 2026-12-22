@@ -27,6 +27,7 @@ import {
   until,
 } from "./support/contract.ts";
 
+const mainAuthor = { ref: { scope: "builtin", id: "main" }, name: "Основной" };
 // `fetch` Bun отправил бы запросы на 127.0.0.1 через `HTTP_PROXY` (вместе с токеном).
 const savedNoProxy = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
 beforeAll(() => bypassProxyForLocal(process.env));
@@ -233,7 +234,7 @@ describe("1. a whole turn", () => {
     expect(indexes(events)).toEqual(range(events.length));
     expect(await client.history(sid, project)).toEqual([
       { role: "user", content: "hi" },
-      { role: "assistant", content: "привет" },
+      { role: "assistant", content: "привет", author: mainAuthor },
     ]);
   });
 });
@@ -410,7 +411,7 @@ describe("4. reconnect to a live turn", () => {
     // ход закончился при подписанном клиенте: уведомления о фоне нет
     expect(await client.history(sid, project)).toEqual([
       { role: "user", content: "go" },
-      { role: "assistant", content: "раздва" },
+      { role: "assistant", content: "раздва", author: mainAuthor },
     ]);
   });
 
@@ -572,7 +573,7 @@ describe("6. background runs", () => {
     await settle(app);
     expect(await client.history(sid, project)).toEqual([
       { role: "user", content: "фоновая" },
-      { role: "assistant", content: "готово" },
+      { role: "assistant", content: "готово", author: mainAuthor },
     ]);
   });
 
@@ -592,7 +593,7 @@ describe("6. background runs", () => {
     expect((await app.state.manager.wait(sid)).status).toBe("done");
     await settle(app);
     const history = await client.history(sid, project);
-    expect(history.at(-2)).toEqual({ role: "assistant", content: "готово" });
+    expect(history.at(-2)).toEqual({ role: "assistant", content: "готово", author: mainAuthor });
     expect(history.at(-1)).toEqual({
       role: "notice",
       level: "ok",

@@ -1,3 +1,11 @@
+import type { TurnAuthor } from "@luna/protocol";
+
+export const MAIN_AUTHOR: TurnAuthor = { ref: { scope: "builtin", id: "main" }, name: "Основной" };
+export type OrbSpeakers = { lead: TurnAuthor; author?: TurnAuthor };
+export type OrbProfileResult =
+  | { options: (TurnAuthor & { key: string; disabled: boolean; active: boolean })[] }
+  | { error: string; openChat?: boolean }
+  | { applied: true };
 export interface OrbPrefs {
   enabled: boolean;
   autoCollapse: boolean;
@@ -74,11 +82,15 @@ export interface QuickProps {
   files: readonly File[];
   answer: string;
   micAvailable: boolean;
+  speakers?: OrbSpeakers | undefined;
+  panelVisible?: boolean;
+  onProfiles?: (key?: string) => Promise<OrbProfileResult>;
   preview?: boolean;
   listening?: boolean;
   onAction: (action: OrbAction, index?: number) => void;
 }
 export type OrbSnapshot = {
+  speakers?: OrbSpeakers | undefined;
   prefs: OrbPrefs;
   status: OrbStatus;
   answer: string;
@@ -111,7 +123,10 @@ export type OrbCommand =
   | { type: "move"; dx: number; dy: number }
   | { type: "chatReady"; ready: boolean }
   | { type: "fileError"; message: string }
-  | { type: "report"; answer: string; status: OrbStatus }
+  | { type: "report"; answer: string; status: OrbStatus; speakers?: OrbSpeakers }
+  | { type: "refreshProfile" }
+  | { type: "profiles"; request: string; key?: string }
+  | { type: "profileResult"; request: string; result: OrbProfileResult }
   | { type: "pasteMain"; text: string }
   | { type: "send"; id: string; text: string; attachments: OrbFile[] }
   | { type: "drop"; attachments: OrbFile[] }

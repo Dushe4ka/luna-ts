@@ -1,9 +1,16 @@
 /** @jsxImportSource react */
 // Лента задачи: реплики, свёрнутые шаги инструментов, карточки подтверждения и «думает».
 // Прокрутка вниз за новым текстом — только если пользователь и так был внизу.
-import type { ApprovalRequest } from "@luna/protocol";
+import type { ApprovalRequest, TurnAuthor } from "@luna/protocol";
 import type { Item } from "@luna/react";
-import { type ReactNode, useCallback, useContext, useLayoutEffect, useRef } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { CanvasLinks, linkedCanvases } from "../canvas/CanvasLinks.tsx";
 import { useCanvas } from "../canvas/context.ts";
 import type { DecisionKind } from "../state/session.ts";
@@ -12,6 +19,7 @@ import { ApprovalCard } from "./ApprovalCard.tsx";
 import { Bubble, type ErrorHint } from "./Bubble.tsx";
 import { type DocumentActions, useDocuments } from "./Documents.tsx";
 import { prepareReply } from "./Markdown.tsx";
+import { ProfileAvatar, profileTone } from "./ProfileAvatar.tsx";
 import { type ToolItem, ToolSummary } from "./ToolSummary.tsx";
 
 /** Насколько близко к низу (px) считается «внизу». */
@@ -34,6 +42,31 @@ export function groupItems(items: readonly Item[]): Row[] {
     }
   }
   return rows;
+}
+
+/** Шаги принадлежат той же реплике. События, смена автора и запрос пользователя прерывают группу. */
+function authorGroups(rows: Row[]) {
+  const groups: { author: TurnAuthor | undefined; rows: [Row, ...Row[]] }[] = [];
+  for (const row of rows) {
+    const previous = groups.at(-1);
+    const item = row.kind === "item" ? row.item : null;
+    if (item?.kind === "assistant" && !item.text.trim()) continue;
+    const author = item?.kind === "assistant" ? item.author : undefined;
+    const last = previous?.author;
+    if (
+      previous &&
+      last &&
+      (!item ||
+        (author &&
+          author.ref.id === last.ref.id &&
+          author.ref.scope === last.ref.scope &&
+          author.avatar === last.avatar &&
+          author.name === last.name))
+    ) {
+      previous.rows.push(row);
+    } else groups.push({ author, rows: [row] });
+  }
+  return groups;
 }
 
 /** Пользователь у нижнего края прокрутки. */
@@ -136,6 +169,32 @@ export function Feed({
     if (el !== null && stick.current) el.scrollTop = el.scrollHeight;
   }, [items, approvals, thinking, runs]);
 
+  function renderRow(row: Row) {
+    return row.kind === "tools" ? (
+      <div key={row.key} className="feed__row feed__row--luna">
+        {row.items.map((item) => {
+          // callId повторяется между ходами, а task может завершиться ещё до запуска.
+          if ((item.name !== "task" && item.name !== "delegate") || item.runId === undefined)
+            return null;
+          const run = cards.get(item.runId);
+          return run && <AgentCard key={run.id} run={run} locked={offline || readOnly || locked} />;
+        })}
+        <ToolSummary items={row.items} />
+        {canvas && <CanvasLinks canvas={canvas} docs={linkedCanvases(row.items, canvas.docs)} />}
+        {replies.get(row.items.at(-1)?.id ?? "")}
+      </div>
+    ) : (
+      <div
+        key={row.key}
+        className={`feed__row feed__row--${row.item.kind === "user" ? "user" : "luna"}`}
+      >
+        <Bubble item={row.item} onLink={onLink} errorHint={errorHint} last={row === rows.at(-1)}>
+          {replies.get(row.key)}
+        </Bubble>
+      </div>
+    );
+  }
+
   return (
     <div
       ref={scroller}
@@ -145,39 +204,27 @@ export function Feed({
       }}
     >
       <div className="feed__thread" role="log" aria-label="Лента задачи" aria-busy={thinking}>
-        {rows.map((row, index) =>
-          row.kind === "tools" ? (
-            <div key={row.key} className="feed__row feed__row--luna">
-              {row.items.map((item) => {
-                // callId повторяется между ходами, а task может завершиться ещё до запуска.
-                if (item.name !== "task" || item.runId === undefined) return null;
-                const run = cards.get(item.runId);
-                return (
-                  run && <AgentCard key={run.id} run={run} locked={offline || readOnly || locked} />
-                );
-              })}
-              <ToolSummary items={row.items} />
-              {canvas && (
-                <CanvasLinks canvas={canvas} docs={linkedCanvases(row.items, canvas.docs)} />
-              )}
-              {replies.get(row.items.at(-1)?.id ?? "")}
-            </div>
-          ) : (
+        {authorGroups(rows).map((group) => {
+          if (!group.author) return renderRow(group.rows[0]);
+          const { ref, name, avatar } = group.author;
+          return (
             <div
-              key={row.key}
-              className={`feed__row feed__row--${row.item.kind === "user" ? "user" : "luna"}`}
+              className="feed__reply"
+              key={group.rows[0].key}
+              style={{ "--author-tone": profileTone(ref, avatar) } as CSSProperties}
             >
-              {replies.get(row.key) ?? (
-                <Bubble
-                  item={row.item}
-                  onLink={onLink}
-                  errorHint={errorHint}
-                  last={index === rows.length - 1}
-                />
-              )}
+              <div className="feed__margin">
+                <ProfileAvatar profile={ref} avatar={avatar} size={40} />
+              </div>
+              <div className="feed__messages">
+                <div className="msg__author">
+                  <bdi>{name}</bdi>
+                </div>
+                {group.rows.map(renderRow)}
+              </div>
             </div>
-          ),
-        )}
+          );
+        })}
         {approvals.map((request, index) => (
           <div key={request.call_id} className="feed__row feed__row--wide">
             <ApprovalCard

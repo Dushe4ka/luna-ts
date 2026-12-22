@@ -342,6 +342,18 @@ export class Policy {
           "process, or a formatter) — read it again before retrying",
       };
     }
+    if (tool.reviewOperation) {
+      return {
+        action: "ask",
+        request: {
+          call_id: "",
+          name,
+          args: { ...args } as ApprovalRequest["args"],
+          description: tool.describe(args),
+          suggested_rule: "",
+        },
+      };
+    }
     const level = this.level;
     // ниже `full` правка файлов управления Luna — всегда вопрос, даже при allow-правиле:
     // иначе `edits` / `auto` повышают себе доступ, переписав `.luna.toml` или `.luna/**`

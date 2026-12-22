@@ -23,7 +23,14 @@ import { McpConfigError } from "./config.ts";
 
 const IS_WIN = process.platform === "win32";
 
-type TokenData = { tokens?: StoredOAuthTokens; client_info?: StoredOAuthClientInformation };
+export type TokenData = {
+  tokens?: StoredOAuthTokens;
+  client_info?: StoredOAuthClientInformation;
+  /** Получатель OAuth может отличаться от адреса транспорта. */
+  oauthResource?: string;
+  expiresAt?: number;
+  session?: string;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -34,7 +41,7 @@ export class FileTokenStorage {
   constructor(readonly path: string) {}
 
   /** Содержимое файла; нет файла или он битый — пусто. */
-  private load(): TokenData {
+  load(): TokenData {
     try {
       const data: unknown = JSON.parse(readFileSync(this.path, "utf8"));
       return isRecord(data) ? (data as TokenData) : {};
@@ -47,7 +54,7 @@ export class FileTokenStorage {
    * Файл создаётся (или усекается) сразу с правами 0600 и затем `fchmod` — режим `open`
    * не действует на существующий файл; токены ни на миг не лежат в файле шире 0600.
    */
-  private save(data: TokenData): void {
+  save(data: TokenData): void {
     mkdirSync(dirname(this.path), { recursive: true });
     const payload = Buffer.from(JSON.stringify(data), "utf8");
     const fd = openSync(this.path, "w", 0o600);
@@ -123,12 +130,12 @@ export async function callbackListener(): Promise<CallbackListener> {
   result.catch(() => {});
   let done = false;
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    if (url.pathname !== "/callback") {
+    const url = URL.parse(req.url ?? "/", "http://127.0.0.1");
+    if (url?.pathname !== "/callback") {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("not found");
       return;
     }
-    const query = url.searchParams;
+    const query = new URLSearchParams(url.search);
     const body = query.has("code") ? DONE : FAILED;
     res
       .writeHead(200, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" })
@@ -162,14 +169,47 @@ export async function callbackListener(): Promise<CallbackListener> {
 
 export interface OpenBrowserDeps {
   platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
   /** Запуск argv без shell; по умолчанию — отсоединённый процесс. */
-  spawn?: (argv: readonly string[]) => void;
+  spawn?: (argv: readonly string[], env: Record<string, string>) => void;
 }
 
-function spawnOpener(argv: readonly string[]): void {
+// Только поиск программы, профиль ОС и графический сеанс. В том числе исключаем
+// BROWSER, переменные загрузчика и произвольно названные секреты сервера.
+const openerVariables = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LC_ALL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "DISPLAY",
+  "WAYLAND_DISPLAY",
+  "XAUTHORITY",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_RUNTIME_DIR",
+  "XDG_CURRENT_DESKTOP",
+  "XDG_SESSION_TYPE",
+  "XDG_DATA_DIRS",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "SYSTEMROOT",
+  "WINDIR",
+  "USERPROFILE",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMDATA",
+]);
+
+function spawnOpener(argv: readonly string[], env: Record<string, string>): void {
   spawnDetached(argv, {
     cwd: tmpdir(),
-    env: process.env,
+    env,
     logPath: join(userStateDir(process.env), "browser.log"),
   });
 }
@@ -196,7 +236,15 @@ export function openBrowser(url: string, deps: OpenBrowserDeps = {}): void {
       : platform === "win32"
         ? ["rundll32", "url.dll,FileProtocolHandler", url]
         : ["xdg-open", url];
-  (deps.spawn ?? spawnOpener)(argv);
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(deps.env ?? process.env)) {
+    if (
+      value !== undefined &&
+      openerVariables.has(platform === "win32" ? name.toUpperCase() : name)
+    )
+      env[name] = value;
+  }
+  (deps.spawn ?? spawnOpener)(argv, env);
 }
 
 export interface LunaOAuthOptions {
@@ -204,7 +252,11 @@ export interface LunaOAuthOptions {
   serverUrl: string;
   redirectUri: string;
   scope?: string | undefined;
-  storage: FileTokenStorage;
+  storage: Pick<
+    FileTokenStorage,
+    "tokens" | "saveTokens" | "clientInformation" | "saveClientInformation" | "clear"
+  >;
+  validateDiscovery?: (state: OAuthDiscoveryState) => void;
   /** Отправить пользователя по ссылке авторизации (предупреждение + браузер). */
   redirect: (url: URL) => void;
 }
@@ -246,7 +298,17 @@ export class LunaOAuthProvider implements OAuthClientProvider {
 
   /** SDK не сверяет `state`: callback с чужим `state` — `McpConfigError`. */
   checkCallback(params: URLSearchParams): void {
-    if (this.lastState === undefined || params.get("state") !== this.lastState) {
+    const state = this.lastState;
+    this.lastState = undefined;
+    if (
+      state === undefined ||
+      params.getAll("state").length !== 1 ||
+      params.get("state") !== state ||
+      params.getAll("code").length !== 1 ||
+      !params.get("code") ||
+      params.has("error") ||
+      params.getAll("iss").length > 1
+    ) {
       throw new McpConfigError("authorisation failed: state mismatch");
     }
   }
@@ -281,6 +343,7 @@ export class LunaOAuthProvider implements OAuthClientProvider {
   }
 
   saveDiscoveryState(state: OAuthDiscoveryState): void {
+    this.opts.validateDiscovery?.(state);
     this.discovery = state;
   }
 

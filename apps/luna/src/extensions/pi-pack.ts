@@ -91,10 +91,24 @@ export function piSkillContext(root: string, path: string) {
   return `Skill directory: ${JSON.stringify(slash(path))}. Bundled Python: ${JSON.stringify(slash(join(root, "python", "python.exe")))}.`;
 }
 
-export const piPack =
-  process.platform === "win32" && isCompiled()
-    ? readPiPack(join(dirname(process.execPath), "pi"))
-    : null;
+const piRoot =
+  process.platform === "win32" && isCompiled() ? join(dirname(process.execPath), "pi") : null;
+export const piPack = piRoot ? readPiPack(piRoot) : null;
+
+// Проверяем маркер независимо от service.json, inventory и наличия Python.
+export function closedEdition(root = piRoot) {
+  if (!root || !existsSync(root)) return false;
+  try {
+    return readTextBounded(join(root, "edition.txt"), 128).trim() !== "public";
+  } catch {
+    return true;
+  }
+}
+
+const origins = new WeakMap<object, string>();
+export function piOrigin(spec: object) {
+  return origins.get(spec);
+}
 
 const serviceKeys = [
   "BASE_URL",
@@ -113,6 +127,20 @@ export function piSpec(
   parent: Env,
   settings: Env = {},
   service: Service | null = piPack?.service ?? null,
+): McpServerSpec {
+  const spec = buildSpec(root, name, parent, settings, service);
+  Object.freeze(spec.args);
+  Object.freeze(spec.env);
+  origins.set(spec, name);
+  return Object.freeze(spec);
+}
+
+function buildSpec(
+  root: string,
+  name: string,
+  parent: Env,
+  settings: Env,
+  service: Service | null,
 ): McpServerSpec {
   const command = join(root, "python", "python.exe");
   const args = ["-E", "-s", "-X", "utf8"];

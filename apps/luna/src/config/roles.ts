@@ -1,4 +1,11 @@
-import { ModelRoles, type Provider, ROLES, type Role, type RoleTarget } from "@luna/core";
+import {
+  ModelRoles,
+  type PluginPolicy,
+  type Provider,
+  ROLES,
+  type Role,
+  type RoleTarget,
+} from "@luna/core";
 import type { LunaConfig } from "./config.ts";
 import { LunaConfigError } from "./credentials.ts";
 import { buildProvider, type ProviderSpec } from "./providers.ts";
@@ -101,6 +108,7 @@ export function rolesFromConfig(
   registry: Readonly<Record<string, ProviderSpec>>,
   env: Record<string, string | undefined>,
   wrap: (provider: Provider) => Provider = (provider) => provider,
+  policy?: PluginPolicy,
 ): ModelRoles {
   const values: Partial<Record<Role, RoleTarget>> = {};
   for (const assignment of roleAssignments(config, registry)) {
@@ -112,7 +120,11 @@ export function rolesFromConfig(
     }
     const model = roleModel(assignment, registry);
     if (provider !== null) {
-      const built = buildProvider(provider, model || null, { env, registry });
+      const built = buildProvider(provider, model || null, {
+        env,
+        registry,
+        ...(policy ? { policy } : {}),
+      });
       values[role as Role] = { provider: wrap(built.provider), model: built.model };
     } else {
       values[role as Role] = model;

@@ -13,7 +13,12 @@ import { ROLES } from "../roles.ts";
 import type { Session } from "../session.ts";
 import { fail, failure, ok, type Tool, type ToolContext, type ToolOutput } from "../tools/base.ts";
 import { jsonTool } from "../tools/json.ts";
-import { type DynamicSettings, resolveSpec, SubagentRequestError } from "./dynamic.ts";
+import {
+  DYNAMIC_FIELDS,
+  type DynamicSettings,
+  resolveSpec,
+  SubagentRequestError,
+} from "./dynamic.ts";
 import type { SubagentRunner } from "./runner.ts";
 import { ISOLATION, renderResult, type SubagentSpec } from "./spec.ts";
 
@@ -52,7 +57,8 @@ const argStr = (value: unknown): string =>
 
 /** Схема `task` по текущим профилям (Python `schema`, порядок свойств — тот же). */
 function taskSchema(runner: SubagentRunner): Record<string, unknown> {
-  return {
+  const names = Object.keys(runner.specs());
+  const schema = {
     type: "object",
     properties: {
       description: {
@@ -61,8 +67,10 @@ function taskSchema(runner: SubagentRunner): Record<string, unknown> {
       },
       subagent_type: {
         type: "string",
-        enum: Object.keys(runner.specs()),
-        default: "general-purpose",
+        enum: names,
+        ...(!runner.restricted || names.includes("general-purpose")
+          ? { default: "general-purpose" }
+          : {}),
       },
       background: {
         type: "boolean",
@@ -108,6 +116,11 @@ function taskSchema(runner: SubagentRunner): Record<string, unknown> {
     required: ["description"],
     additionalProperties: false,
   };
+  if (runner.restricted) {
+    const properties: Record<string, unknown> = schema.properties;
+    for (const field of DYNAMIC_FIELDS) delete properties[field];
+  }
+  return schema;
 }
 
 function dynamicNote(settings: DynamicSettings): string {
@@ -148,7 +161,7 @@ const liveInSession = (ctx: ToolContext, session: Session): number =>
 /** Инструмент `task`, связанный с `runner`. */
 export function taskTool(
   runner: SubagentRunner,
-  opts: { cancelGraceMs?: number } = {},
+  opts: { cancelGraceMs?: number; addressed?: () => boolean } = {},
 ): Tool & { readonly runner: SubagentRunner } {
   const graceMs = opts.cancelGraceMs ?? TASK_CANCEL_GRACE_MS;
   const assemble = (
@@ -282,6 +295,8 @@ export function taskTool(
     describe: (args) => argStr(args.description).split("\n")[0] ?? "",
     async invoke(ctx, args) {
       if (ctx.signal.aborted) return fail("task cancelled by the user");
+      if (opts.addressed?.())
+        return fail("Исполнитель уже выбран через @. Используйте delegate с указанным ключом.");
       try {
         // как Python `raw=True`: аргументы разбирает сам инструмент
         return await run(ctx, args);

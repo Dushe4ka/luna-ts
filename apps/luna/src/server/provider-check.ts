@@ -10,7 +10,7 @@
  */
 
 import type { FetchLike } from "@luna/core";
-import { userConfigDir } from "@luna/core";
+import { directFetch, userConfigDir } from "@luna/core";
 import {
   ProtocolError,
   type ProviderCheck,
@@ -21,7 +21,9 @@ import type { Hono } from "hono";
 import { type LunaConfig, loadConfig } from "../config/config.ts";
 import { listModels, OPENAI_COMPATIBLE_BASE_URLS, readBounded } from "../config/model-discovery.ts";
 import {
+  checkedModelBase,
   mergeProviders,
+  modelPolicy,
   normalizeBaseUrl,
   ollamaEndpoint,
   PROVIDERS,
@@ -139,6 +141,7 @@ interface Target {
   saved?: boolean;
   base: string;
   key: string | null;
+  savedKey?: () => string | null;
   model: string | null;
   /** Имя сохранённого провайдера (для текста про офлайн). */
   label: string;
@@ -149,9 +152,18 @@ export async function checkServer(
   target: Target,
   deps: { fetch: FetchLike; offline: boolean; env: Record<string, string | undefined> },
 ): Promise<ProviderCheck> {
-  const { key } = target;
   if (!validUrl(target.base)) return failure("invalid base_url");
-  const base = withoutUserinfo(target.base);
+  // В общей поставке сохраняем прежнюю обработку адресов с userinfo.
+  const currentPolicy = () => modelPolicy(deps.env, deps.offline ? { mode: "local" } : undefined);
+  const policy = currentPolicy();
+  let base: string;
+  try {
+    base = policy
+      ? checkedModelBase(policy, target.base)
+      : withoutUserinfo(target.base).replace(/\/+$/, "");
+  } catch (err) {
+    return failure(scrub((err as Error).message, target.key));
+  }
   if (deps.offline && !target.saved && !isLocalUrl(base)) {
     if (target.label === "server") {
       return failure(
@@ -160,24 +172,31 @@ export async function checkServer(
     }
     return failure(`offline mode: ${target.label} is not on the local network`);
   }
+  let key: string | null;
+  try {
+    key = target.key ?? target.savedKey?.() ?? null;
+  } catch (err) {
+    return failure(scrub((err as Error).message, null));
+  }
   bypassProxyFor(base, deps.env);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (key) headers.authorization = `Bearer ${key}`;
-  const root = base.replace(/\/+$/, "");
-  const call = (url: string, init: RequestInit) =>
-    deps.fetch(url, {
+  const call = (url: string, init: RequestInit) => {
+    const options: RequestInit = {
       ...init,
       headers,
       // переадресация не нужна: с ней ключ мог бы уйти на чужой хост
       redirect: "manual",
       signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
-    });
+    };
+    return policy ? directFetch(deps.fetch, url, options) : deps.fetch(url, options);
+  };
 
   // запрос 1: список моделей (и контекст из их записей)
   const started = performance.now();
   let entries: unknown[];
   try {
-    const data = await readJson(await call(`${root}/models`, { method: "GET" }), "models");
+    const data = await readJson(await call(`${base}/models`, { method: "GET" }), "models");
     entries = isObject(data) && Array.isArray(data.data) ? data.data : [];
   } catch (err) {
     return failure(scrub((err as Error).message, key));
@@ -201,6 +220,13 @@ export async function checkServer(
 
   // запрос 2: вызывает ли модель инструмент
   try {
+    // За время GET администратор мог отозвать разрешение. Не меняем адрес POST.
+    const current = currentPolicy();
+    if (current) checkedModelBase(current, base);
+  } catch (err) {
+    return failure(scrub((err as Error).message, key));
+  }
+  try {
     const body = JSON.stringify({
       model,
       messages: [{ role: "user", content: "Call the ping tool." }],
@@ -208,7 +234,7 @@ export async function checkServer(
       max_tokens: 16,
     });
     const data = await readJson(
-      await call(`${root}/chat/completions`, { method: "POST", body }),
+      await call(`${base}/chat/completions`, { method: "POST", body }),
       "chat",
     );
     result.tools = toolsVerdict(data);
@@ -267,7 +293,8 @@ function resolveTarget(
   if (!base) return { error: `${req.provider} has no OpenAI-compatible address to check` };
   const target = {
     base,
-    key: req.key?.trim() || resolveApiKey(req.provider, spec, env),
+    key: req.key?.trim() || null,
+    savedKey: () => resolveApiKey(req.provider, spec, env),
     model: req.model ?? spec.defaultModel ?? null,
     label: req.provider,
     saved: savedServer(cfg, req),

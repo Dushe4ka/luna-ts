@@ -1,5 +1,6 @@
 // Контракт моста main <-> renderer (общий для preload и renderer).
 
+import type { PortableProfile } from "@luna/protocol";
 import type { DocumentAction, ProjectDocument } from "./documents.ts";
 import type { PreviewAdmin, PreviewEvent, PreviewRequest, PreviewStatus } from "./preview.ts";
 
@@ -29,7 +30,16 @@ export type ServerState =
 
 export type Platform = "darwin" | "win32" | "linux";
 
+export type PluginSourceKind = "folder" | "zip" | "catalog" | "mcp";
+export type PickedSource = { ticket: string; name: string };
+
+export function isPluginSourceKind(kind: unknown): kind is PluginSourceKind {
+  return kind === "folder" || kind === "zip" || kind === "catalog" || kind === "mcp";
+}
+
 export type ResultDragHandle = { handle: string; expiresAt: number };
+
+export const PROFILE_FILE_BYTES = 64 * 1024;
 
 export const CANVAS_EXPORT_EXTENSIONS = {
   markdown: "md",
@@ -90,6 +100,8 @@ export interface LunaBridge {
    */
   replaceServer(): Promise<void>;
   pickFolder(): Promise<string | null>;
+  /** Системный выбор в Electron. Путь и подтверждение остаются в main. */
+  choosePluginSource?(sessionId: string, kind: PluginSourceKind): Promise<PickedSource | null>;
   /**
    * Методы экспорта присутствуют в Electron. Моки моста могут их опустить.
    * Подготовить снимок до dragstart. Handle действует час и привязан к окну и серверу.
@@ -99,6 +111,10 @@ export interface LunaBridge {
   saveResultAs?(sessionId: string, id: string): Promise<"saved" | "cancelled">;
   /** Из обработчика кнопки. true — сохранено, false — отмена или отказ. PDF печатает окно. */
   exportCanvas?(request: CanvasExportRequest): Promise<boolean>;
+  /** Копия, проверенная пользователем. Путь выбирается только в main. */
+  exportProfileFile?(value: PortableProfile): Promise<"saved" | "cancelled">;
+  /** Черновик без записи в каталог и без активации. */
+  importProfileFile?(): Promise<PortableProfile | null>;
   /** Вызвать сразу из dragstart. false — main отклонил запуск перетаскивания. */
   startResultDrag?(handle: string): Promise<boolean>;
   readProjectPreview?(sessionId: string, path: string): Promise<Uint8Array | null>;
@@ -153,9 +169,12 @@ export const IPC = {
   retryServer: "luna:retry-server",
   replaceServer: "luna:replace-server",
   pickFolder: "luna:pick-folder",
+  choosePluginSource: "luna:choose-plugin-source",
   prepareResultExport: "luna:prepare-result-export",
   saveResultAs: "luna:save-result-as",
   exportCanvas: "luna:export-canvas",
+  exportProfileFile: "luna:export-profile-file",
+  importProfileFile: "luna:import-profile-file",
   startResultDrag: "luna:start-result-drag",
   readProjectPreview: "luna:read-project-preview",
   projectPreviewInfo: "luna:project-preview-info",

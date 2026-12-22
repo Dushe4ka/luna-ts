@@ -48,6 +48,9 @@ export interface EventRecord {
 }
 
 const DDL = [
+  `CREATE TABLE IF NOT EXISTS plugin_operations(
+    session_id TEXT NOT NULL, fingerprint TEXT NOT NULL, revision TEXT NOT NULL,
+    outcome TEXT NOT NULL, job TEXT, PRIMARY KEY(session_id,fingerprint))`,
   `CREATE TABLE IF NOT EXISTS agent_chats(
     session_id TEXT NOT NULL, run_id TEXT NOT NULL, messages TEXT NOT NULL,
     PRIMARY KEY (session_id,run_id))`,
@@ -135,6 +138,38 @@ export class EventLog {
       after: migrate,
     });
     this.canvases = new CanvasStore(this.db);
+  }
+
+  pluginOperation(sessionId: string, fingerprint: string) {
+    return this.db
+      .query<{ revision: string; outcome: string; job: string | null }, [string, string]>(
+        "SELECT revision,outcome,job FROM plugin_operations WHERE session_id=? AND fingerprint=?",
+      )
+      .get(sessionId, fingerprint);
+  }
+
+  /** Записываем только отпечаток и состояние. Конкурирующее согласие устаревает. */
+  recordOutcome(
+    sessionId: string,
+    fingerprint: string,
+    expected: string,
+    outcome: "submitted" | "finished" | "unknown" | "cancelled",
+    job?: string,
+  ): string | null {
+    const revision = crypto.randomUUID();
+    const result =
+      expected === "new"
+        ? this.db
+            .query(
+              "INSERT OR IGNORE INTO plugin_operations(session_id,fingerprint,revision,outcome) SELECT id,?,?,? FROM sessions WHERE id=?",
+            )
+            .run(fingerprint, revision, outcome, sessionId)
+        : this.db
+            .query(
+              "UPDATE plugin_operations SET revision=?,outcome=?,job=? WHERE session_id=? AND fingerprint=? AND revision=?",
+            )
+            .run(revision, outcome, job ?? null, sessionId, fingerprint, expected);
+    return result.changes === 1 ? revision : null;
   }
 
   canvasStore(): CanvasStore {
@@ -379,6 +414,7 @@ export class EventLog {
       );
       for (const sid of doomed.reverse()) {
         for (const material of materialsBySession.all(sid)) materialIds.push(material.id);
+        this.db.query("DELETE FROM plugin_operations WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM agent_chats WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM agent_activity WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM events WHERE session_id = ?").run(sid);
@@ -427,6 +463,13 @@ export class EventLog {
       return seq;
     });
     return write.immediate();
+  }
+
+  /** Не десериализуем историю, когда нужно проверить только наличие записей. */
+  hasEvents(sessionId: string): boolean {
+    return (
+      this.db.query("SELECT 1 FROM events WHERE session_id = ? LIMIT 1").get(sessionId) !== null
+    );
   }
 
   records(sessionId: string, afterSeq = 0): EventRecord[] {

@@ -1215,6 +1215,71 @@ describe("Документы основного чата", () => {
     return { documents, calls, opened };
   }
 
+  test("Автор на полях объединяет шаги, но не соседние ходы или разных агентов", async () => {
+    const reviewer = { ref: { scope: "builtin", id: "reviewer" }, name: "Ревьюер" };
+    const analyst = { ref: { scope: "builtin", id: "analyst" }, name: "Аналитик" };
+    const { view } = await mount({
+      history: [
+        { role: "assistant", content: "Проверю", author: reviewer },
+        { role: "tool", name: "read_file", ok: true, detail: "Готово" },
+        { role: "assistant", content: "Готовый ответ", author: reviewer },
+        { role: "assistant", content: "Другой профиль", author: analyst },
+        { role: "user", content: "А теперь?" },
+        { role: "assistant", content: "Ещё ответ", author: analyst },
+      ],
+    });
+    const first = view.getByText("Проверю").closest(".feed__reply");
+    expect(first?.querySelectorAll(".msg__author")).toHaveLength(1);
+    expect(first?.querySelector(".steps")).toBeTruthy();
+    expect(first?.textContent).toContain("Готовый ответ");
+    expect(first?.textContent).not.toContain("Другой профиль");
+    expect(view.getByText("Другой профиль").closest(".feed__reply")).not.toBe(
+      view.getByText("Ещё ответ").closest(".feed__reply"),
+    );
+  });
+
+  test("Смена ведущего сохраняет автора текста, документа и ответа в потоке", async () => {
+    const writer = { ref: { scope: "builtin", id: "author" }, name: "Автор", avatar: 0 } as const;
+    const analyst = {
+      ref: { scope: "builtin", id: "analyst" },
+      name: "Аналитик",
+      avatar: 5,
+    } as const;
+    const { documents } = bridge();
+    const { view, turn, session } = await mount({
+      documents,
+      history: [
+        { role: "assistant", content: "Старый ответ" },
+        { role: "assistant", content: "Письмо", author: writer },
+      ],
+    });
+    const bubble = (text: string) => view.getByText(text).closest(".feed__reply");
+    const avatar = (text: string) => bubble(text)?.querySelector("img")?.getAttribute("src");
+    const original = avatar("Письмо");
+    expect(original).toBeTruthy();
+    expect(view.getByText("Старый ответ").closest(".msg--luna")?.textContent).toBe("Старый ответ");
+    await act(async () => {
+      void session().send("Составь отчёт");
+    });
+    turn.push({ event: "turn_started", turn_id: "t", author: analyst });
+    turn.push({ event: "text_delta", text: "Отчёт" });
+    await settle();
+    expect(bubble("Отчёт")?.textContent).toContain("Аналитик");
+    const current = avatar("Отчёт");
+    expect(current).toBeTruthy();
+    expect(current).not.toBe(original);
+    turn.push({ event: "text_delta", text: " [скачать](итог.pdf)" });
+    turn.close();
+    await settle();
+    const document = view.getByRole("button", { name: "Открыть итог.pdf" });
+    const answer = document.closest(".feed__reply");
+    expect(answer?.textContent).toContain("Аналитик");
+    expect(answer?.querySelector("img")?.getAttribute("src")).toBe(current);
+    expect(bubble("Письмо")?.textContent).toContain("Автор");
+    expect(avatar("Письмо")).toBe(original);
+    expect(view.getByText("Старый ответ").closest(".feed__reply")).toBeNull();
+  });
+
   test("стриминг до конца, карточка один раз и повторные ссылки внутри ответа и в истории", async () => {
     const { documents, opened, calls } = bridge();
     const { view, turn, session, links } = await mount({

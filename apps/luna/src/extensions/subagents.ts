@@ -104,6 +104,10 @@ export function subagentSummaries(
 }
 
 export interface SubagentCatalogOptions {
+  delegates?: readonly string[];
+  project?: boolean;
+  approved?: Readonly<Record<string, SubagentSpec>>;
+  onEmpty?: () => void;
   workdir: string;
   env: Env;
   onWarn: (text: string) => void;
@@ -112,40 +116,67 @@ export interface SubagentCatalogOptions {
 /**
  * Живые профили субагентов (R1). {@link current} на каждое обращение читает оба файла
  * (`readTextBounded`, 1 MiB) и, если отпечаток содержимого изменился, перечитывает профили.
- * Битый файл посреди сессии оставляет последние удачные профили и предупреждает один раз на
- * версию содержимого; первая загрузка с битым файлом — {@link LunaConfigError} (fail closed).
+ * Без привязки сохраняем последние рабочие профили при ошибке чтения во время сессии.
+ * С привязкой до пересборки можно только потерять доступ к исполнителям.
  */
 export class SubagentCatalog {
-  private readonly workdir: string;
-  private readonly env: Env;
+  private readonly paths: string[];
   private readonly onWarn: (text: string) => void;
+  private readonly delegates: ReadonlySet<string> | undefined;
+  private readonly onEmpty: SubagentCatalogOptions["onEmpty"];
   private stamp: string;
   private specs: Readonly<Record<string, SubagentSpec>>;
   private error: string | null = null;
 
   constructor(opts: SubagentCatalogOptions) {
-    this.workdir = opts.workdir;
-    this.env = opts.env;
+    this.delegates = opts.delegates && new Set(opts.delegates);
+    this.onEmpty = opts.onEmpty;
+    this.paths = subagentFiles(opts.workdir, opts.env).slice(0, opts.project === false ? 1 : 2);
     this.onWarn = opts.onWarn;
-    const files = readAll(this.workdir, this.env);
-    this.specs = Object.freeze(specsOf(files, this.onWarn));
+    const files = this.delegates?.size === 0 ? [] : this.paths.map(readFile);
+    this.specs = this.select(files, opts.approved);
+    if (opts.approved && Object.keys(this.specs).length !== Object.keys(opts.approved).length)
+      throw new LunaConfigError("Состав или настройки исполнителей изменились. Проверьте профиль.");
     this.stamp = stampOf(files);
+  }
+
+  private select(files: readonly Read[], previous?: Readonly<Record<string, SubagentSpec>>) {
+    const specs = specsOf(files, this.onWarn);
+    if (this.delegates) {
+      for (const [name, spec] of Object.entries(specs)) {
+        // Новый получатель или новая сборка требуют повторной проверки профиля ведущего.
+        if (
+          !this.delegates.has(name) ||
+          (previous && JSON.stringify(previous[name]) !== JSON.stringify(spec))
+        ) {
+          delete specs[name];
+        }
+      }
+    }
+    return Object.freeze(specs);
   }
 
   /** Текущие профили (файлы проверяются на каждое обращение). */
   current(): Readonly<Record<string, SubagentSpec>> {
-    const files = readAll(this.workdir, this.env);
+    if (this.delegates?.size === 0) return this.specs;
+    const files = this.paths.map(readFile);
     const stamp = stampOf(files);
     if (stamp === this.stamp) return this.specs;
     this.stamp = stamp;
     try {
-      this.specs = Object.freeze(specsOf(files, this.onWarn));
+      this.specs = this.select(files, this.specs);
       this.error = null;
     } catch (err) {
       if (!(err instanceof LunaConfigError)) throw err;
       this.error = errorText(err);
-      this.onWarn(`subagents.toml: ${this.error}; the previous subagents stay in use`);
+      if (this.delegates) {
+        this.specs = Object.freeze({});
+        this.onWarn(`subagents.toml: ${this.error}`);
+      } else {
+        this.onWarn(`subagents.toml: ${this.error}; the previous subagents stay in use`);
+      }
     }
+    if (this.delegates && !Object.keys(this.specs).length) this.onEmpty?.();
     return this.specs;
   }
 

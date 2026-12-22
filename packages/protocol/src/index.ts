@@ -6,6 +6,8 @@ export * from "./desktop.ts";
 export * from "./events.ts";
 export * from "./extensions.ts";
 export * from "./messages.ts";
+export * from "./plugins.ts";
+export * from "./profiles.ts";
 export * from "./review.ts";
 export * from "./schema.ts";
 export * from "./sse.ts";

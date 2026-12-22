@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 240" fill="none">
+<defs>
+<linearGradient id="glass" x1="0" y1=".15" x2="1" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#bccaff"/></linearGradient>
+<linearGradient id="floor" x2="1" y2=".25"><stop stop-color="#7da9f9"/><stop offset=".5" stop-color="#e5edff"/><stop offset="1" stop-color="#9f8bfc"/></linearGradient>
+<linearGradient id="a" x2=".3" y2="1"><stop stop-color="#8bdbff"/><stop offset="1" stop-color="#4394f7"/></linearGradient>
+<linearGradient id="b" x2=".3" y2="1"><stop stop-color="#ae99ff"/><stop offset="1" stop-color="#7452f9"/></linearGradient>
+<linearGradient id="c" x2=".7" y2="1"><stop stop-color="#7fa8ff"/><stop offset="1" stop-color="#2951ec"/></linearGradient>
+<radialGradient id="sphere" cx=".28" cy=".25" r=".8"><stop stop-color="#defdff"/><stop offset=".48" stop-color="#7ac2fc"/><stop offset="1" stop-color="#4c58dd"/></radialGradient>
+<radialGradient id="gold" cx=".3" cy=".22" r=".8"><stop stop-color="#fffadb"/><stop offset=".5" stop-color="#ffda76"/><stop offset="1" stop-color="#ff9141"/></radialGradient>
+<filter id="blur" x="-40%" y="-40%" width="180%" height="200%"><feGaussianBlur stdDeviation="9"/></filter>
+<path id="plate" d="M-133 0Q-145 -6 -130 -12L-18 -53Q0 -60 18 -53L130 -12Q145 -6 133 0L18 47Q0 54 -18 47Z"/>
+<g id="spark" fill="#fff"><path d="M0 -12Q1 -1 10 0Q1 1 0 12Q-1 1 -10 0Q-1 -1 0 -12"/></g>
+</defs>
+<g stroke="#fff" stroke-width="1.1" opacity=".8" transform="rotate(-17 268 120)"><ellipse cx="268" cy="120" rx="234" ry="73"/><ellipse cx="268" cy="120" rx="276" ry="94" opacity=".6"/></g>
+<circle cx="80" cy="105" r="11" fill="url(#sphere)"/><circle cx="420" cy="154" r="16" fill="url(#sphere)"/>
+<circle cx="393" cy="44" r="7" fill="url(#gold)"/>
+<use href="#spark" x="130" y="50"/><use href="#spark" x="394" y="111"/><use href="#spark" x="64" y="186"/>
+<g transform="translate(251 170)"><use href="#plate" fill="#6068df" opacity=".45" filter="url(#blur)" y="9"/>
+<use href="#plate" fill="url(#floor)"/><use href="#plate" fill="url(#glass)" stroke="#fff" stroke-width="1.6" y="-6"/>
+<use href="#plate" fill="url(#floor)" y="-18"/><use href="#plate" fill="url(#glass)" stroke="#fff" stroke-width="2" y="-25"/>
+<g stroke="#98aef6" opacity=".65" transform="translate(0 -30) scale(1 .39) rotate(45)">
+<path d="M-90-60H90 M-90-30H90 M-90 0H90 M-90 30H90 M-90 60H90 M-60-90V90 M-30-90V90 M0-90V90 M30-90V90 M60-90V90" stroke-width="1.5"/></g>
+</g>
+<g transform="translate(181 109)">
+<path d="M-21 0V36l21 8 21-8V0" fill="url(#a)"/>
+<path d="M0 8v36l21-8V0Z" fill="#3830ae" opacity=".33"/>
+<path d="M-21 0 0-8 21 0 0 8Z" fill="#caf5ff" stroke="white" stroke-opacity=".6"/>
+<path d="M0 8v36" stroke="white" opacity=".65"/></g><g transform="translate(232 95)">
+<path d="M-21 0V69l21 8 21-8V0" fill="url(#b)"/>
+<path d="M0 8v69l21-8V0Z" fill="#3830ae" opacity=".33"/>
+<path d="M-21 0 0-8 21 0 0 8Z" fill="#e9d8ff" stroke="white" stroke-opacity=".6"/>
+<path d="M0 8v69" stroke="white" opacity=".65"/></g><g transform="translate(283 61)">
+<path d="M-21 0V83l21 8 21-8V0" fill="url(#c)"/>
+<path d="M0 8v83l21-8V0Z" fill="#3830ae" opacity=".33"/>
+<path d="M-21 0 0-8 21 0 0 8Z" fill="#c1dcff" stroke="white" stroke-opacity=".6"/>
+<path d="M0 8v83" stroke="white" opacity=".65"/></g><g transform="translate(334 30)">
+<path d="M-21 0V95l21 8 21-8V0" fill="url(#b)"/>
+<path d="M0 8v95l21-8V0Z" fill="#3830ae" opacity=".33"/>
+<path d="M-21 0 0-8 21 0 0 8Z" fill="#efe1ff" stroke="white" stroke-opacity=".6"/>
+<path d="M0 8v95" stroke="white" opacity=".65"/></g>
+<path d="M54 190Q80 215 171 208M410 47Q454 45 481 61" stroke="white" opacity=".8"/>
+<circle cx="123" cy="211" r="7" fill="url(#gold)"/>
+<use href="#spark" x="267" y="32"/><use href="#spark" x="380" y="196"/>
+</svg>

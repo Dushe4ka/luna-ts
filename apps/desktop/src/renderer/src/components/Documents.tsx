@@ -241,17 +241,18 @@ export function useDocuments(
         const doc = files.get(path);
         return doc && first.get(doc.path) === index;
       });
-    content.set(
-      id,
-      <div className="msg msg--luna">
+    const body = (
+      <>
         {reply && !cardsOnly && (
           <Reply.Provider value={{ files, first, open: actions.open }}>
             <div className="md doc-body">{reply.body}</div>
           </Reply.Provider>
         )}
         {docs.length > 0 && <DocumentList docs={docs} open={actions.open} />}
-      </div>,
+      </>
     );
+    // Ответы с автором и без него оформляет Bubble. Отдельный вывод инструмента стоит сам по себе.
+    content.set(id, reply ? body : <div className="msg msg--luna">{body}</div>);
   }
   return content;
 }

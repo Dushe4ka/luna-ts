@@ -12,6 +12,51 @@
         },
         "turn_id": {
           "type": "string"
+        },
+        "author": {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "type": "object",
+              "properties": {
+                "scope": {
+                  "type": "string",
+                  "enum": [
+                    "builtin",
+                    "user",
+                    "project"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\p{Cc}]+$"
+                }
+              },
+              "required": [
+                "scope",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "^[^\\p{Cc}]+$"
+            },
+            "avatar": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            }
+          },
+          "required": [
+            "ref",
+            "name"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

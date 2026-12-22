@@ -3,6 +3,8 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
+import { copyPluginKit } from "./smoke-plugins.ts";
+
 const root = join(import.meta.dirname, "../..");
 const outDir = join(root, "apps/desktop/resources/luna");
 const outfile = join(outDir, process.platform === "win32" ? "luna.exe" : "luna");
@@ -41,4 +43,5 @@ mkdirSync(licenses);
 for (const name of ["pdfjs-dist", "fflate", "fast-xml-parser"]) {
   copyFileSync(join(dependencies, name, "LICENSE"), join(licenses, `${name}.txt`));
 }
+copyPluginKit(outDir);
 console.log(`prepare-luna: ${outfile} + ресурсы парсеров`);

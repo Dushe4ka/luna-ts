@@ -6,6 +6,7 @@ import { type Item, SessionStore } from "@luna/react";
 import { fireEvent, render, within } from "@testing-library/react";
 import { AgentChatPanel } from "../../src/renderer/src/components/AgentChatPanel.tsx";
 import { Agents } from "../../src/renderer/src/components/Agents.tsx";
+import { AssignmentActions } from "../../src/renderer/src/components/AssignmentActions.tsx";
 import { Feed } from "../../src/renderer/src/components/Feed.tsx";
 import { InfoPanel } from "../../src/renderer/src/components/InfoPanel.tsx";
 import { withDom } from "./setup.ts";
@@ -291,4 +292,195 @@ test("уточнения разделены по запускам, ошибка 
   expect(finished.readOnly).toBe(true);
   fireEvent.keyDown(finished, { key: "Enter" });
   expect(calls).toHaveLength(1);
+});
+
+const assignment = {
+  name: "Проверяющий",
+  key: "project-review",
+  temporary: "Проверяй суммы по строкам.",
+  goal: "Сверить продажи",
+  done: "Все расхождения перечислены",
+  materials: ["[таблица](file:///private)", "<img src=x>"],
+  rights: ["read", "shell"],
+  provider: "Внутренний",
+  model: "test-model",
+  address: "local.invalid",
+};
+const assigned = { ...parent, assignment, status: "done", endedAt: 2100 } as const;
+
+function assignmentFixture(withActions = false) {
+  const saved: unknown[] = [];
+  const events: unknown[] = [];
+  const client = {
+    agentChat: async () => ({
+      canSend: true,
+      messages: [
+        { role: "task", text: "Исходная задача" },
+        { role: "assistant", text: "Итог сверки" },
+      ],
+    }),
+    saveProfile: async (...args: unknown[]) => {
+      saved.push(args);
+    },
+    sendAgentMessage: async (...args: unknown[]) => events.push(args),
+  };
+  function panel(run: AgentRun = assigned, readOnly = false) {
+    return (
+      <AssignmentActions.Provider
+        value={
+          withActions
+            ? {
+                pending: null,
+                clear: () => {},
+                request: (kind, target) => {
+                  events.push([kind, target]);
+                },
+              }
+            : null
+        }
+      >
+        <AgentChatPanel
+          id="panel"
+          sessionId="s"
+          client={client as unknown as LunaClient}
+          run={run}
+          readOnly={readOnly}
+          drawer
+          onClose={() => events.push("close")}
+          openExternal={async () => "opened"}
+          drafts={new Map()}
+        />
+      </AssignmentActions.Provider>
+    );
+  }
+  return { panel, client, saved, events };
+}
+
+test("поручение показывает роль, условия, адресата и материалы как текст рядом с перепиской", async () => {
+  const { panel } = assignmentFixture();
+  const view = render(panel());
+  const log = within(view.getByRole("log"));
+  await log.findByText("Итог сверки");
+  const original = log.getByText("Исходная задача").closest("details");
+  expect(original?.open).toBe(false);
+  fireEvent.click(log.getByText("Исходное задание"));
+  expect(original?.open).toBe(true);
+  for (const value of [
+    assignment.goal,
+    assignment.done,
+    assignment.name,
+    assignment.temporary,
+    ...assignment.materials,
+    assignment.address,
+    assignment.model,
+    assignment.provider,
+    "чтение",
+    "терминал",
+  ])
+    expect(view.container.textContent).toContain(value);
+  expect(view.container.querySelector("a, img")).toBeNull();
+  expect(view.queryByRole("button", { name: /Переназначить|Передать ведение/ })).toBeNull();
+  view.rerender(panel(assigned, true));
+  expect(view.queryByRole("button", { name: "Сохранить роль" })).toBeNull();
+});
+
+test("карточка временного исполнителя показывает его роль и цель вместо технического имени", async () => {
+  const { ui } = fixture();
+  const view = render(ui([assigned]));
+  await view.findByText("fake");
+  const card = within(view.getByRole("log")).getByRole("button", {
+    name: /Открыть чат агента Проверяющий/,
+  });
+  expect(card.textContent).toContain(assignment.goal);
+  expect(card.textContent).not.toContain("Сохранённый профиль");
+});
+
+for (const scope of ["project", "user"]) {
+  test(`временная роль в ${scope} сохраняет только видимую инструкцию и чтение`, async () => {
+    const { panel, saved, events } = assignmentFixture();
+    const view = render(panel());
+    await view.findByText("Итог сверки");
+    fireEvent.click(view.getByRole("button", { name: "Сохранить роль" }));
+    const name = view.getByRole("textbox", { name: "Название роли" });
+    expect(document.activeElement).toBe(name);
+    fireEvent.change(name, { target: { value: "  " } });
+    fireEvent.keyUp(name, { key: "Unidentified" });
+    const save = view.getByRole("button", { name: "Сохранить" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(name, { target: { value: " Сверка " } });
+    fireEvent.keyUp(name, { key: "Unidentified" });
+    fireEvent.change(view.getByRole("combobox"), { target: { value: scope } });
+    expect(saved).toHaveLength(0);
+    fireEvent.click(save);
+    await view.findByText(/Роль «Сверка» сохранена/);
+    expect(saved).toEqual([
+      [
+        "s",
+        {
+          scope,
+          spec: {
+            name: "Сверка",
+            instructions: "Проверяй суммы по строкам.",
+            capabilities: ["read"],
+            target: "inherit",
+            components: [],
+            plugins: [],
+            delegates: [],
+          },
+        },
+      ],
+    ]);
+    expect(events).toEqual([]);
+  });
+}
+
+test("ошибка сохранения роли оставляет форму и не раскрывает ответ сервера", async () => {
+  const { panel, client } = assignmentFixture();
+  client.saveProfile = async () => {
+    throw new Error("hidden");
+  };
+  const view = render(panel());
+  await view.findByText("Итог сверки");
+  fireEvent.click(view.getByRole("button", { name: "Сохранить роль" }));
+  fireEvent.click(view.getByRole("button", { name: "Сохранить" }));
+  await view.findByRole("alert");
+  expect(view.container.textContent).not.toContain("hidden");
+  expect((view.getByRole("textbox") as HTMLInputElement).value).toBe("Проверяющий");
+  fireEvent.click(view.getByRole("button", { name: "Отмена" }));
+  expect(document.activeElement).toBe(view.getByRole("button", { name: "Сохранить роль" }));
+});
+
+for (const [label, action, status] of [
+  ["Переназначить", "reassign", "cancelled"],
+  ["Передать ведение", "lead", "done"],
+  ["Переназначить", "reassign", "error"],
+] as const) {
+  test(`${status} · «${label}» передаёт запуск и закрывает панель без отправки`, async () => {
+    const { panel, events, saved } = assignmentFixture(true);
+    const { temporary: _, ...profile } = assignment;
+    const run = { ...assigned, assignment: profile, status };
+    const view = render(panel(run));
+    await view.findByText("Итог сверки");
+    expect(view.queryByRole("button", { name: "Сохранить роль" })).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: label }));
+    expect(events).toEqual([[action, run], "close"]);
+    expect(saved).toHaveLength(0);
+  });
+}
+
+test("активное поручение, чтение и запуск без поручения не допускают передачи", async () => {
+  const { panel, events } = assignmentFixture(true);
+  const view = render(panel({ ...assigned, status: "running" }));
+  const field = await view.findByRole("textbox", { name: "Уточнение агенту Проверяющий" });
+  expect((field as HTMLTextAreaElement).readOnly).toBe(false);
+  const actions = () =>
+    view.queryAllByRole("button", {
+      name: /Переназначить|Передать ведение|Сохранить роль/,
+    });
+  expect(actions()).toHaveLength(0);
+  view.rerender(panel(assigned, true));
+  expect(actions()).toHaveLength(0);
+  view.rerender(panel({ ...parent, status: "done" }));
+  expect(actions()).toHaveLength(0);
+  expect(events).toHaveLength(0);
 });

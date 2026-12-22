@@ -338,9 +338,9 @@ function makeSupervisor(): ServerSupervisor {
   });
 }
 
-/** Внешние ссылки: офлайн-флаг спрашиваем у сервера, в офлайне — только буфер обмена. */
+/** Внешние ссылки: проверяем адрес на сервере, при отказе — только буфер обмена. */
 const externalDeps: ExternalDeps = {
-  offline: () => serverOffline(supervisor?.current() ?? null),
+  offline: (url) => serverOffline(supervisor?.current() ?? null, undefined, url),
   openExternal: (url) => shell.openExternal(url),
   writeClipboard: (text) => clipboard.writeText(text),
 };
@@ -564,6 +564,7 @@ async function onReady(): Promise<void> {
     }
   });
 
+  let pluginTask: { id: string; frame: Electron.WebFrameMain } | null = null;
   registerIpc(
     ipcMain,
     {
@@ -580,6 +581,35 @@ async function onReady(): Promise<void> {
           ? dialog.showOpenDialog(win, options)
           : dialog.showOpenDialog(options));
         return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      pluginSession: () =>
+        pluginTask?.frame === mainWindow?.webContents.mainFrame ? pluginTask : null,
+      pluginSourceKeyPath: () => sup.pluginSourceKeyPath(),
+      showPluginDialog: async (options) => {
+        if (!mainWindow) return null;
+        const result = await dialog.showOpenDialog(mainWindow, options);
+        return result.canceled || result.filePaths.length !== 1
+          ? null
+          : (result.filePaths[0] ?? null);
+      },
+      chooseProfileImport: async () => {
+        if (!mainWindow) return null;
+        const result = await dialog.showOpenDialog(mainWindow, {
+          title: "Открыть профиль Luna",
+          properties: ["openFile"],
+          filters: [{ name: "Профиль Luna", extensions: ["json"] }],
+        });
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+      chooseProfileExport: async () => {
+        if (!mainWindow) return null;
+        const result = await dialog.showSaveDialog(mainWindow, {
+          title: "Сохранить копию профиля",
+          defaultPath: "luna-profile.json",
+          filters: [{ name: "Профиль Luna", extensions: ["json"] }],
+          properties: ["createDirectory", "showOverwriteConfirmation"],
+        });
+        return result.canceled ? null : result.filePath;
       },
       prepareResultExport: async (event: IpcMainInvokeEvent, sessionId, id) => {
         const frame = event.senderFrame;
@@ -690,7 +720,14 @@ async function onReady(): Promise<void> {
     startProject,
     devOrigin,
   });
-  registerOpenTask(ipcMain, (id) => notifier.setOpenTask(id), trustedEvent);
+  registerOpenTask(
+    ipcMain,
+    (id) => {
+      pluginTask = id && mainWindow ? { id, frame: mainWindow.webContents.mainFrame } : null;
+      notifier.setOpenTask(id);
+    },
+    trustedEvent,
+  );
 
   // Сначала сервер: если он уже работает, окно сразу грузится с нужным CSP.
   const started = startServer();

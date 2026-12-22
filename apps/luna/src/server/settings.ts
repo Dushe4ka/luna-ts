@@ -9,7 +9,7 @@
  * учитываются так же, как в `luna serve` (размер `SlotGate` считается тем же способом).
  * Ключи никогда не отдаются — только `has_key`.
  */
-import { userConfigDir } from "@luna/core";
+import { assertTarget, userConfigDir } from "@luna/core";
 import {
   ProtocolError,
   type ProviderEntry,
@@ -29,6 +29,7 @@ import {
 import { LunaConfigError, unsetApiKey } from "../config/credentials.ts";
 import { mergeProviders, PROVIDERS, resolveApiKey } from "../config/providers.ts";
 import { bypassProxyFor } from "../noproxy.ts";
+import { resolvePluginPolicy } from "../plugins/policy.ts";
 import type { ServerState } from "./app.ts";
 import { personalDirWithSource } from "./personal.ts";
 import { absolute } from "./trust.ts";
@@ -104,6 +105,32 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
       };
     }
   };
+
+  app.post("/settings/result", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const got = current();
+    if ("response" in got) return got.response;
+    const { offline } = got.cfg;
+    const body: unknown = await c.req.json().catch(() => null);
+    if (
+      offline ||
+      !body ||
+      typeof body !== "object" ||
+      !("url" in body) ||
+      typeof body.url !== "string"
+    )
+      return c.json({ allowed: false });
+    const policy = resolvePluginPolicy({ env, offline });
+    try {
+      const url = new URL(body.url);
+      if (url.protocol === "mailto:")
+        return c.json({ allowed: policy.mode === "online" && !policy.targets });
+      assertTarget(policy, "result", url);
+      return c.json({ allowed: true });
+    } catch {
+      return c.json({ allowed: false });
+    }
+  });
 
   app.get("/settings", (c) => {
     const got = current();

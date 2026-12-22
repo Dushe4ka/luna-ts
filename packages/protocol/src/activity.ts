@@ -8,6 +8,20 @@ export const AgentRun = z.object({
   childId: z.string().nullable(),
   callId: z.string().nullable(),
   name: z.string(),
+  assignment: z
+    .object({
+      key: z.string(),
+      name: z.string(),
+      temporary: z.string().optional(),
+      goal: z.string(),
+      done: z.string(),
+      materials: z.array(z.string()),
+      rights: z.array(z.string()),
+      provider: z.string(),
+      model: z.string(),
+      address: z.string(),
+    })
+    .optional(),
   dynamic: z.boolean(),
   background: z.boolean(),
   status: z.enum(["queued", "running", "done", "error", "cancelled"]),

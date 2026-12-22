@@ -7,6 +7,7 @@ import {
   type OrbAction,
   type OrbCommand,
   type OrbFile,
+  type OrbProfileResult,
   type OrbSnapshot,
 } from "../../../shared/orb.ts";
 import { FILE_ACCEPT } from "../components/useAttachmentDraft.ts";
@@ -21,6 +22,22 @@ const gutter = 16;
 
 function command(c: OrbCommand) {
   window.luna.orbCommand?.(c);
+}
+function requestProfiles(key?: string): Promise<OrbProfileResult> {
+  return new Promise((resolve) => {
+    const request = crypto.randomUUID();
+    const off = window.luna.onOrb?.((event) => {
+      if (event.type !== "profileResult" || event.request !== request) return;
+      off?.();
+      clearTimeout(timer);
+      resolve(event.result);
+    });
+    const timer = setTimeout(() => {
+      off?.();
+      resolve({ error: "Нет ответа. Проверьте подключение к Luna." });
+    }, 10000);
+    command({ type: "profiles", request, ...(key ? { key } : {}) });
+  });
 }
 function encodeFiles(files: File[]): Promise<OrbFile[]> {
   return Promise.all(
@@ -100,6 +117,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         const next = event.data;
         if (ticket.current !== next.ticket) {
           ticket.current = next.ticket;
+          if (isPanel && next.visible && next.view === "input") command({ type: "refreshProfile" });
           if (next.paste) setText((s) => s + next.paste);
         }
         setData(next);
@@ -133,7 +151,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
     });
     command({ type: "ready" });
     const onEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") command({ type: "close" });
+      if (e.key === "Escape" && !e.defaultPrevented) command({ type: "close" });
     };
     window.addEventListener("keydown", onEscape);
     return () => {
@@ -141,7 +159,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       window.removeEventListener("keydown", onEscape);
       speech.current?.abort();
     };
-  }, [appendFiles, replaceFiles]);
+  }, [appendFiles, replaceFiles, isPanel]);
   useEffect(() => {
     if (!visible || !mic || view === "menu" || !prefs.mic) speech.current?.abort();
   }, [visible, mic, view, prefs.mic]);
@@ -346,6 +364,9 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       />
       <QuickPanel
         prefs={prefs}
+        speakers={data.speakers}
+        onProfiles={requestProfiles}
+        panelVisible={visible}
         status={status}
         view={view}
         text={text}

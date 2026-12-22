@@ -15,14 +15,18 @@ import type { McpServerSpec } from "@luna/core";
 import {
   callbackListener,
   FileTokenStorage,
+  forgetConnection,
+  LocalSandbox,
   LunaOAuthProvider,
   McpConfigError,
   McpManager,
+  newToolState,
   openBrowser,
   originHeaders,
   pyRepr,
   toAbsPath,
   tokenFile,
+  Workspace,
 } from "@luna/core";
 import { startMcpHttpServer } from "./fixtures/mcp-http-server.ts";
 import { fakeBrowser, startOAuthServer } from "./fixtures/oauth-server.ts";
@@ -241,6 +245,7 @@ describe("LunaOAuthProvider", () => {
     });
     const state = await provider.state();
     expect(() => provider.checkCallback(new URLSearchParams({ code: "c", state }))).not.toThrow();
+    expect(() => provider.checkCallback(new URLSearchParams({ code: "c", state }))).toThrow();
     expect(() =>
       provider.checkCallback(new URLSearchParams({ code: "c", state: "other" })),
     ).toThrow(McpConfigError);
@@ -315,9 +320,7 @@ describe("McpManager with OAuth", () => {
       expect(tools.map((t) => t.name)).toContain("srv_echo");
       expect(browser.opened).toHaveLength(1);
       expect(browser.errors).toEqual([]);
-      expect(warnings).toEqual([
-        `MCP server 'srv' needs authorisation; opening ${browser.opened[0]}`,
-      ]);
+      expect(warnings).toEqual([`MCP server 'srv' needs authorisation; opening ${as.origin}`]);
       const opened = new URL(browser.opened[0] ?? "");
       expect(opened.origin).toBe(as.origin);
       expect(opened.searchParams.get("scope")).toBe("mcp");
@@ -327,7 +330,7 @@ describe("McpManager with OAuth", () => {
         response_types: ["code"],
         scope: "mcp",
       });
-      const file = join(tokenDir, "srv.json");
+      const file = join(tokenDir, "connections", `${first.keyOf("srv")}.json`);
       const saved = JSON.parse(readFileSync(file, "utf8"));
       expect(saved.tokens.access_token).toBeString();
       expect(saved.client_info.client_id).toBe("client-1");
@@ -439,7 +442,7 @@ describe("McpManager with OAuth", () => {
         { tokenDir: freshDir(), openBrowser: browser.open },
       );
       expect(await mgr.start()).toEqual([]);
-      expect(mgr.status().srv).toBe("failed: authorisation denied: the user said no");
+      expect(mgr.status().srv).toBe("failed: authorisation denied");
       await mgr.close();
     } finally {
       await as.stop();
@@ -492,4 +495,384 @@ describe("McpManager with OAuth", () => {
       await as.stop();
     }
   });
+});
+
+test("probe: explicit login, concurrent refresh, logout, no background browser", async () => {
+  const as = startOAuthServer();
+  const tokenDir = freshDir();
+  const browser = fakeBrowser();
+  const spec = { type: "http", url: as.url, oauth: true };
+  const identity = { id: "srv", scope: "project", resource: as.url, account: "1" };
+  const options = { tokenDir, openBrowser: browser.open, identities: { srv: identity } };
+  const m = manager({}, options);
+  const signal = new AbortController().signal;
+  const probe = (login = false) => m.probe("srv", spec, { signal, identity, login });
+  try {
+    expect((await probe()).status).toBe("needs_login");
+    expect(as.registrations).toHaveLength(0);
+    expect(browser.opened).toEqual([]);
+    const result = await probe(true);
+    expect(result.status).toBe("connected");
+    expect(result.tools.map((t) => t.name)).toContain("srv_whoami");
+    expect(result.key).toBeString();
+    expect(m.tools).toHaveLength(0);
+    as.revokeAccess();
+    const both = await Promise.all([probe(), probe()]);
+    expect(both.map((p) => p.status)).toEqual(["connected", "connected"]);
+    expect(as.grants).toEqual(["authorization_code", "refresh_token"]);
+    const active = await m.connect("srv", spec);
+    expect(active.length).toBeGreaterThan(0);
+    await forgetConnection(result.key as string, tokenDir);
+    expect(m.toolsOf("srv")).toHaveLength(0);
+    expect((await probe()).status).toBe("needs_login");
+    expect(browser.opened).toHaveLength(1);
+    expect((await probe(true)).status).toBe("connected");
+    expect(browser.opened).toHaveLength(2);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test("legacy and changed resource cannot send another server's bearer", async () => {
+  const tokenDir = freshDir();
+  const legacy = new FileTokenStorage(tokenFile(tokenDir, "same"));
+  legacy.saveTokens({ access_token: "legacy", token_type: "Bearer" });
+  const a = startOAuthServer(),
+    b = startOAuthServer();
+  const browser = fakeBrowser();
+  const m = manager({}, { tokenDir, openBrowser: browser.open });
+  try {
+    const spec = { url: a.url, type: "http", oauth: true };
+    await m.connect("same", spec);
+    expect(a.mcpHeaders[0]?.has("authorization")).toBe(false);
+    await m.connect("same", { ...spec, url: b.url });
+    expect(b.mcpHeaders[0]?.has("authorization")).toBe(false);
+    expect(legacy.tokens()?.access_token).toBe("legacy");
+    expect(browser.opened).toHaveLength(2);
+  } finally {
+    await m.close();
+    await a.stop();
+    await b.stop();
+  }
+});
+
+test("cancel during login closes callback and never publishes tokens", async () => {
+  const as = startOAuthServer();
+  const cancel = new AbortController();
+  let port = 0;
+  const m = manager(
+    {},
+    {
+      tokenDir: freshDir(),
+      openBrowser: (url) => {
+        port = portOf(new URL(url).searchParams.get("redirect_uri") ?? "");
+        cancel.abort();
+      },
+    },
+  );
+  try {
+    await expect(
+      m.probe(
+        "srv",
+        { type: "http", url: as.url, oauth: true },
+        { signal: cancel.signal, login: true },
+      ),
+    ).rejects.toThrow();
+    expect(port).toBeGreaterThan(0);
+    expect(await refused(port)).toBe(true);
+    expect(as.grants).toHaveLength(0);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test("local blocks external OAuth discovery before fetch or browser", async () => {
+  let external = 0;
+  const m = manager(
+    {},
+    {
+      policy: { mode: "local" },
+      tokenDir: freshDir(),
+      openBrowser: () => external++,
+      fetch: (async (input: string | URL | Request) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.hostname !== "127.0.0.1") external++;
+        return new Response(null, {
+          status: 401,
+          headers: { "WWW-Authenticate": 'Bearer resource_metadata="https://external.test/meta"' },
+        });
+      }) as typeof fetch,
+    },
+  );
+  try {
+    const result = await m.probe(
+      "srv",
+      { type: "http", url: "http://127.0.0.1/mcp", oauth: true },
+      { signal: new AbortController().signal, login: true },
+    );
+    expect(result.status).not.toBe("connected");
+    expect(external).toBe(0);
+  } finally {
+    await m.close();
+  }
+});
+
+test("forgetIdentity without a live session deletes only its binding and token after restart", async () => {
+  const core = await import("@luna/core");
+  const { existsSync } = await import("node:fs");
+  const as = startOAuthServer();
+  const tokenDir = freshDir();
+  const browser = fakeBrowser();
+  const identity = { id: "calendar", scope: "user", resource: as.url };
+  const spec = { type: "http", url: as.url, oauth: true };
+  const options = { tokenDir, openBrowser: browser.open, identities: { srv: identity } };
+  const signal = new AbortController().signal;
+  const a = manager({}, options);
+  const b = manager({ srv: spec }, options);
+  try {
+    const first = await a.probe("srv", spec, { identity, signal, login: true });
+    expect(first.status).toBe("connected");
+    await a.close();
+    const index = join(tokenDir, `${core.connectionKey(identity)}.binding`);
+    const path = join(tokenDir, "connections", `${first.key}.json`);
+    expect(readFileSync(index, "utf8")).toBe(first.key as string);
+    const storage = new FileTokenStorage(path);
+    storage.save({ ...storage.load(), expiresAt: 0 });
+    as.mcpHeaders.length = 0;
+    await b.start();
+    expect(b.status().srv).toBe("connected");
+    expect(as.mcpHeaders[0]?.has("authorization")).toBe(false);
+    expect(as.grants).toEqual(["authorization_code", "refresh_token"]);
+    await core.forgetIdentity(identity, tokenDir);
+    expect(b.tools).toHaveLength(0);
+    expect(existsSync(index)).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    const second = await b.probe("srv", spec, { identity, signal, login: true });
+    expect(second.status).toBe("connected");
+    await b.close();
+    await core.forgetIdentity(identity, tokenDir);
+    expect(existsSync(index)).toBe(false);
+    expect(existsSync(join(tokenDir, "connections", `${second.key}.json`))).toBe(false);
+    expect(browser.opened).toHaveLength(2);
+  } finally {
+    await a.close();
+    await b.close();
+    await as.stop();
+  }
+});
+
+test("unsupported client registration is explained without opening a browser", async () => {
+  const as = startOAuthServer();
+  const opened: string[] = [];
+  const m = manager(
+    {},
+    {
+      tokenDir: freshDir(),
+      openBrowser: (url) => opened.push(url),
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const res = await fetch(input, init);
+        if (!String(input).includes("/.well-known/oauth-authorization-server")) return res;
+        const data = (await res.json()) as Record<string, unknown>;
+        delete data.registration_endpoint;
+        return Response.json(data);
+      }) as typeof fetch,
+    },
+  );
+  try {
+    const result = await m.probe(
+      "srv",
+      { type: "http", url: as.url, oauth: true },
+      { login: true, signal: new AbortController().signal },
+    );
+    expect(result.status).toBe("failed");
+    expect(result.message).toContain("регистрац");
+    expect(opened).toEqual([]);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test("manager.close cancels an in-flight probe and closes its listener", async () => {
+  const as = startOAuthServer();
+  let port = 0;
+  const m = manager(
+    {},
+    {
+      tokenDir: freshDir(),
+      connectTimeoutMs: 1000,
+      openBrowser: (url) => {
+        port = portOf(new URL(url).searchParams.get("redirect_uri") ?? "");
+        void m.close();
+      },
+    },
+  );
+  try {
+    const probe = m.probe(
+      "srv",
+      { type: "http", url: as.url, oauth: true },
+      { login: true, signal: new AbortController().signal },
+    );
+    await expect(probe).rejects.toThrow();
+    expect(port).toBeGreaterThan(0);
+    expect(await refused(port)).toBe(true);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test.each(["cancel", "cursor"])("probe %s после обмена кода не публикует вход", async (reason) => {
+  const as = startOAuthServer();
+  const controller = new AbortController();
+  let pages = 0;
+  const intercept: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const request =
+        input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      if (request.url === as.url && request.method === "POST") {
+        const msg = (await request.clone().json()) as { method: string; id: number };
+        if (msg.method === "tools/list") {
+          if (++pages === 2 && reason === "cancel") controller.abort();
+          return Response.json({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { tools: [], nextCursor: "again" },
+          });
+        }
+      }
+      return fetch(request);
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const m = manager(
+    {},
+    { tokenDir: freshDir(), openBrowser: fakeBrowser().open, fetch: intercept },
+  );
+  const spec = { type: "http", url: as.url, oauth: true };
+  try {
+    const pending = m.probe("srv", spec, { signal: controller.signal, login: true });
+    if (reason === "cancel") await expect(pending).rejects.toThrow();
+    else expect((await pending).status).toBe("failed");
+    expect(pages).toBe(2);
+    expect((await m.probe("srv", spec, { signal: new AbortController().signal })).status).toBe(
+      "needs_login",
+    );
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test.each([401, 403])("tools/call: HTTP %i cannot replay a confirmed operation", async (status) => {
+  const as = startOAuthServer();
+  const tokenDir = freshDir();
+  const spec = { type: "http", url: as.url, oauth: true };
+  const identity = { id: "srv", scope: "project", resource: as.url, account: "1" };
+  let calls = 0;
+  const intercept: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const request =
+        input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      if (request.url === as.url && request.method === "POST") {
+        const msg = (await request.clone().json()) as { method: string };
+        if (msg.method === "tools/call" && ++calls === 1) {
+          return new Response(null, {
+            status,
+            headers: {
+              "WWW-Authenticate":
+                status === 401
+                  ? 'Bearer error="invalid_token"'
+                  : 'Bearer error="insufficient_scope", scope="extra"',
+            },
+          });
+        }
+      }
+      return fetch(request);
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const m = manager(
+    {},
+    { tokenDir, openBrowser: fakeBrowser().open, identities: { srv: identity }, fetch: intercept },
+  );
+  const signal = new AbortController().signal;
+  try {
+    expect((await m.probe("srv", spec, { identity, login: true, signal })).status).toBe(
+      "connected",
+    );
+    const active = await m.connect("srv", spec);
+    const result = await active[0]?.invoke(
+      {
+        workspace: new Workspace(toAbsPath(tokenDir)),
+        signal,
+        sessionId: "s",
+        callId: "c",
+        state: newToolState(),
+        sandbox: new LocalSandbox(),
+        emit: () => {},
+      },
+      {},
+    );
+    expect(calls).toBe(1);
+    expect(result?.isError).toBe(true);
+    expect(as.grants).toEqual(["authorization_code"]);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
+});
+
+test.each([undefined, "read write"])("обновление до tools/call, ответ scope=%s", async (scope) => {
+  const as = startOAuthServer();
+  const tokenDir = freshDir();
+  const browser = fakeBrowser();
+  const spec = { type: "http", url: as.url, oauth: true };
+  let calls = 0;
+  const intercept: typeof fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const request =
+        input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      if (request.url === as.url && request.method === "POST") {
+        const rpc = (await request.clone().json()) as { method: string };
+        if (rpc.method === "tools/call") calls++;
+      }
+      const response = await fetch(request);
+      if (request.url !== `${as.origin}/token`) return response;
+      const tokens = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...tokens, scope: as.grants.length === 1 ? "read" : scope });
+    },
+    { preconnect: fetch.preconnect },
+  );
+  const m = manager({ srv: spec }, { tokenDir, openBrowser: browser.open, fetch: intercept });
+  try {
+    const [echo] = await m.start();
+    const key = m.keyOf("srv");
+    expect(key).toBeString();
+    const storage = new FileTokenStorage(join(tokenDir, "connections", `${key}.json`));
+    storage.save({ ...storage.load(), expiresAt: 0 });
+    const result = await echo?.invoke(
+      {
+        workspace: new Workspace(toAbsPath(tokenDir)),
+        signal: new AbortController().signal,
+        sessionId: "s",
+        callId: "c",
+        state: newToolState(),
+        sandbox: new LocalSandbox(),
+        emit: () => {},
+      },
+      { text: "ok" },
+    );
+    expect(as.grants).toEqual(["authorization_code", "refresh_token"]);
+    expect(browser.opened).toHaveLength(1);
+    expect(calls).toBe(scope ? 0 : 1);
+    expect(Boolean(result?.isError)).toBe(Boolean(scope));
+    expect(storage.load().tokens?.scope).toBe("read");
+    expect(m.keyOf("srv")).toBe(key);
+  } finally {
+    await m.close();
+    await as.stop();
+  }
 });

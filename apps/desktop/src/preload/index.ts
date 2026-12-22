@@ -3,8 +3,10 @@ import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "ele
 import {
   IPC,
   isCanvasExportRequest,
+  isPluginSourceKind,
   type LunaBridge,
   type Platform,
+  PROFILE_FILE_BYTES,
   type ServerState,
 } from "../shared/bridge.ts";
 import { ORB_IPC, type OrbEvent } from "../shared/orb.ts";
@@ -88,6 +90,27 @@ const bridge: Required<LunaBridge> = {
   prepareResultExport: (sessionId, id) =>
     ipcRenderer.invoke(IPC.prepareResultExport, sessionId, id),
   saveResultAs: (sessionId, id) => ipcRenderer.invoke(IPC.saveResultAs, sessionId, id),
+  async exportProfileFile(value) {
+    if (!window.navigator.userActivation.isActive) return "cancelled";
+    if (Buffer.byteLength(JSON.stringify(value)) > PROFILE_FILE_BYTES) {
+      throw new Error("Размер профиля превышает 64 КиБ");
+    }
+    return ipcRenderer.invoke(IPC.exportProfileFile, value);
+  },
+  async choosePluginSource(sessionId, kind) {
+    if (
+      !window.navigator.userActivation.isActive ||
+      typeof sessionId !== "string" ||
+      !/^[\w-]{1,256}$/.test(sessionId) ||
+      !isPluginSourceKind(kind)
+    )
+      return null;
+    return ipcRenderer.invoke(IPC.choosePluginSource, sessionId, kind);
+  },
+  async importProfileFile() {
+    if (!window.navigator.userActivation.isActive) return null;
+    return ipcRenderer.invoke(IPC.importProfileFile);
+  },
   async exportCanvas(request) {
     if (!window.navigator.userActivation.isActive || !isCanvasExportRequest(request)) return false;
     return ipcRenderer.invoke(IPC.exportCanvas, request);

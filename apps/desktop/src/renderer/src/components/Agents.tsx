@@ -28,13 +28,14 @@ const clock = new Intl.DateTimeFormat("ru-RU", {
 export function AgentCard({ run, locked }: { run: AgentRun; locked: boolean }) {
   const activity = useContext(Agents);
   const stopping = activity?.stopping.has(run.id);
+  const name = run.assignment?.name ?? run.name;
   return (
     <div className="agent" data-status={run.status}>
       <button
         type="button"
         className="agent__open"
         aria-expanded={activity?.selectedRun === run.id}
-        aria-label={`Открыть чат агента ${run.name}`}
+        aria-label={`Открыть чат агента ${name}`}
         disabled={!activity?.openChat}
         title="Открыть чат агента"
         onClick={(e) => activity?.openChat?.(run, e.currentTarget)}
@@ -44,11 +45,17 @@ export function AgentCard({ run, locked }: { run: AgentRun; locked: boolean }) {
         </span>
         <span className="agent__summary">
           <span className="agent__title">
-            <strong>{run.name}</strong>
+            <strong>{name}</strong>
             <span>{agentStatus[run.status]}</span>
           </span>
           <span>
-            {run.dynamic ? "Разовая сборка" : "Сохранённый профиль"}
+            {run.assignment ? (
+              <span className="agent__goal">{run.assignment.goal}</span>
+            ) : run.dynamic ? (
+              "Разовая сборка"
+            ) : (
+              "Сохранённый профиль"
+            )}
             {run.background ? " · в фоне" : ""}
           </span>
         </span>
@@ -62,7 +69,7 @@ export function AgentCard({ run, locked }: { run: AgentRun; locked: boolean }) {
           className="agent__stop"
           title="Остановить агента"
           disabled={locked || stopping}
-          aria-label={`Остановить агента ${run.name}`}
+          aria-label={`Остановить агента ${name}`}
           onClick={() => void activity.stop(run.id)}
         >
           {stopping ? (

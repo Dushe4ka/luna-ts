@@ -42,6 +42,7 @@ import {
   subagentStateDir,
   toAbsPath,
   tryFileLock,
+  UndoJournal,
   WorktreeCommitError,
 } from "@luna/core";
 
@@ -692,5 +693,243 @@ describe("fix round 1", () => {
     await repo.prune();
     expect(readFileSync(join(wt.path, "w.txt"), "utf8")).toBe("w\n");
     expect((await repo.finish(wt, "m")).diffstat).toContain("w.txt");
+  });
+});
+
+describe("SubagentRepo.applyAssignment", () => {
+  async function proposal(root: AbsPath, edit: (dir: string) => void) {
+    const repo = await SubagentRepo.open(root, { stateDir });
+    const wt = await repo.create("author");
+    edit(wt.path);
+    await repo.finish(wt, "assignment");
+    const tip = await repo.branchTip(wt.branch);
+    if (!tip) throw new Error("missing proposal");
+    const undo = await UndoJournal.open(root, "parent", { stateDir });
+    const controller = new AbortController();
+    const input = {
+      branch: wt.branch,
+      base: wt.base,
+      tip,
+      undo,
+      turnId: "turn",
+      signal: controller.signal,
+      allowPath: () => true,
+    };
+    return { repo, controller, input };
+  }
+
+  gitTest(
+    "применяет только base → tip, сохраняет чужие правки и позволяет реальный undo",
+    async () => {
+      const root = await makeGitProject(join(base, "мой проект"));
+      const originalGit = treeState(join(root, ".git"));
+      const { repo, input } = await proposal(root, (dir) => {
+        writeFileSync(join(dir, "b.txt"), "author\n");
+        rmSync(join(dir, "c.txt"));
+        mkdirSync(join(dir, "src"));
+        writeFileSync(join(dir, "src", "отчёт 1.txt"), "готово\n");
+      });
+      writeFileSync(join(root, ".luna", "worktrees", "author.patch"), "invalid");
+      writeFileSync(join(root, "a.txt"), "user\n");
+      const before = treeState(root);
+      await input.undo.beginTurn(input.turnId);
+      const checked = new Set<string>();
+      await repo.applyAssignment({
+        ...input,
+        allowPath: (path, op) => {
+          checked.add(`${op} ${path}`);
+          return true;
+        },
+      });
+      await input.undo.endTurn(input.turnId);
+      expect(checked).toEqual(
+        new Set(["write_file b.txt", "delete c.txt", "write_file src/отчёт 1.txt"]),
+      );
+      expect(readFileSync(join(root, "b.txt"), "utf8")).toBe("author\n");
+      expect(readFileSync(join(root, "a.txt"), "utf8")).toBe("user\n");
+      expect(existsSync(join(root, "c.txt"))).toBe(false);
+      expect(readFileSync(join(root, "src", "отчёт 1.txt"), "utf8")).toBe("готово\n");
+      expect(treeState(join(root, ".git"))).toEqual(originalGit);
+      expect((await input.undo.undo())?.note).toBe("files restored");
+      expect(readFileSync(join(root, "b.txt"), "utf8")).toBe("edited\n");
+      expect(readFileSync(join(root, "c.txt"), "utf8")).toBe("charlie\n");
+      expect(existsSync(join(root, "src", "отчёт 1.txt"))).toBe(false);
+      before.set("src/", "dir");
+      expect(treeState(root)).toEqual(before);
+    },
+  );
+
+  gitTest("конфликт вне изменённого фрагмента исключает весь набор правок", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const lines = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    writeFileSync(join(root, "b.txt"), lines);
+    const { repo, input } = await proposal(root, (dir) => {
+      writeFileSync(join(dir, "b.txt"), lines.replace("one", "new"));
+      writeFileSync(join(dir, "added"), "new");
+    });
+    writeFileSync(join(root, "b.txt"), lines.replace("six", "user"));
+    await input.undo.beginTurn(input.turnId);
+    const before = treeState(root);
+    await expect(repo.applyAssignment(input)).rejects.toThrow(/conflict/i);
+    expect(treeState(root)).toEqual(before);
+  });
+
+  gitTest("проверяет ticket, разрешение удаления, сигнал и наличие pre до записи", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const { repo, input, controller } = await proposal(root, (dir) => {
+      writeFileSync(join(dir, "a.txt"), "new");
+      rmSync(join(dir, "c.txt"));
+    });
+    const before = treeState(root);
+    await expect(repo.applyAssignment(input)).rejects.toThrow(/undo/i);
+    await input.undo.beginTurn(input.turnId);
+    for (const bad of [
+      { branch: "main" },
+      { branch: "luna/sub/unknown" },
+      { tip: input.base },
+      { base: input.tip },
+    ]) {
+      await expect(repo.applyAssignment({ ...input, ...bad })).rejects.toThrow(LunaError);
+    }
+    await expect(
+      repo.applyAssignment({ ...input, allowPath: (_, op) => op !== "delete" }),
+    ).rejects.toThrow(LunaError);
+    const journal = join(input.undo.dir, "journal.json");
+    const data = JSON.parse(readFileSync(journal, "utf8"));
+    delete data.turns[0].pre_tree;
+    writeFileSync(journal, JSON.stringify(data));
+    await expect(repo.applyAssignment(input)).rejects.toThrow(/undo/i);
+    await input.undo.beginTurn("next");
+    controller.abort();
+    await expect(repo.applyAssignment({ ...input, turnId: "next" })).rejects.toThrow();
+    expect(treeState(root)).toEqual(before);
+  });
+
+  gitTest("по файловому журналу можно отменить применение в проекте без Git", async () => {
+    const root = toAbsPath(join(base, "plain"));
+    mkdirSync(root);
+    writeFileSync(join(root, "existing"), "before");
+    const { repo, input } = await proposal(root, (dir) => {
+      writeFileSync(join(dir, "existing"), "after");
+      writeFileSync(join(dir, "new"), "create");
+    });
+    expect(input.undo.isGit).toBe(false);
+    await input.undo.beginTurn(input.turnId);
+    await repo.applyAssignment(input);
+    expect(readFileSync(join(root, "existing"), "utf8")).toBe("after");
+    await input.undo.endTurn(input.turnId);
+    await input.undo.undo();
+    expect(readFileSync(join(root, "existing"), "utf8")).toBe("before");
+    expect(existsSync(join(root, "new"))).toBe(false);
+  });
+
+  for (const name of [".luna.toml", ".LUNA", ".gitmodules"]) {
+    gitTest(`не меняет файл управления ${name}`, async () => {
+      const root = await makeGitProject(join(base, "p"));
+      const { repo, input } = await proposal(root, (dir) =>
+        writeFileSync(join(dir, name), "test\n"),
+      );
+      await input.undo.beginTurn(input.turnId);
+      const before = treeState(root);
+      await expect(repo.applyAssignment(input)).rejects.toThrow(LunaError);
+      expect(treeState(root)).toEqual(before);
+    });
+  }
+
+  test.skipIf(!HAS_GIT || IS_WIN)(
+    "отказывает и для ссылки из ветки, и при подмене каталога в проекте",
+    async () => {
+      const root = await makeGitProject(join(base, "p"));
+      const link = await proposal(root, (dir) => symlinkSync("a.txt", join(dir, "link")));
+      await link.input.undo.beginTurn(link.input.turnId);
+      await expect(link.repo.applyAssignment(link.input)).rejects.toThrow(LunaError);
+      expect(existsSync(join(root, "link"))).toBe(false);
+      const root2 = await makeGitProject(join(base, "other"));
+      const { repo, input } = await proposal(root2, (dir) => {
+        mkdirSync(join(dir, "src"));
+        writeFileSync(join(dir, "src", "new"), "unsafe");
+      });
+      symlinkSync(base, join(root2, "src"));
+      await input.undo.beginTurn(input.turnId);
+      await expect(repo.applyAssignment(input)).rejects.toThrow(LunaError);
+      expect(existsSync(join(base, "new"))).toBe(false);
+    },
+  );
+
+  gitTest("отмена внутри beforeWrite оставляет все файлы без изменений", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const { repo, input, controller } = await proposal(root, (dir) =>
+      writeFileSync(join(dir, "a.txt"), "changed"),
+    );
+    await input.undo.beginTurn(input.turnId);
+    const record = input.undo.beforeWrite.bind(input.undo);
+    input.undo.beforeWrite = async (turn, path) => {
+      await record(turn, path);
+      controller.abort();
+    };
+    await expect(repo.applyAssignment(input)).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    expect(readFileSync(join(root, "a.txt"), "utf8")).toBe("alpha\n");
+  });
+
+  for (const change of ["branch", "ignore", "content", "permission", "missing record"]) {
+    gitTest(`повторная проверка после beforeWrite: ${change}`, async () => {
+      const root = await makeGitProject(join(base, "p"));
+      const { repo, input } = await proposal(root, (dir) => {
+        writeFileSync(join(dir, "b.txt"), "author\n");
+        writeFileSync(join(dir, "new.txt"), "created\n");
+      });
+      await input.undo.beginTurn(input.turnId);
+      const record = input.undo.beforeWrite.bind(input.undo);
+      let allowed = true;
+      input.undo.beforeWrite = async (turn, path) => {
+        if (change === "missing record" && path === "b.txt") return;
+        await record(turn, path);
+        if (path !== "new.txt") return;
+        if (change === "branch") {
+          const moved = await runGit(["update-ref", `refs/heads/${input.branch}`, input.base], {
+            cwd: root,
+            gitDir: repo.gitDir,
+            timeoutMs: 10000,
+          });
+          expect(moved.exitCode).toBe(0);
+        }
+        if (change === "ignore") writeFileSync(join(root, ".gitignore"), "new.txt\n");
+        if (change === "content") writeFileSync(join(root, "b.txt"), "user\n");
+        if (change === "permission") allowed = false;
+      };
+      await expect(repo.applyAssignment({ ...input, allowPath: () => allowed })).rejects.toThrow(
+        LunaError,
+      );
+      expect(existsSync(join(root, "new.txt"))).toBe(false);
+      // Отказавшая правка не должна сделать чужое изменение частью /undo.
+      await input.undo.endTurn(input.turnId);
+      await input.undo.undo();
+      expect(readFileSync(join(root, "b.txt"), "utf8")).toBe(
+        change === "content" ? "user\n" : "edited\n",
+      );
+    });
+  }
+
+  gitTest("не применяет неполный diff, даже если он корректен для git apply", async () => {
+    const root = await makeGitProject(join(base, "p"));
+    const { input } = await proposal(root, (dir) => {
+      writeFileSync(join(dir, "a.txt"), "new a\n");
+      writeFileSync(join(dir, "b.txt"), "new b\n");
+    });
+    await input.undo.beginTurn(input.turnId);
+    const before = treeState(root);
+    const broken = await SubagentRepo.open(root, {
+      stateDir,
+      run: async (args, opts) => {
+        const result = await runGit(args, opts);
+        if (args.includes("diff") && args.includes("--binary")) {
+          result.output = result.output.slice(0, result.output.indexOf("diff --git a/b.txt"));
+        }
+        return result;
+      },
+    });
+    await expect(broken.applyAssignment(input)).rejects.toThrow(LunaError);
+    expect(treeState(root)).toEqual(before);
   });
 });

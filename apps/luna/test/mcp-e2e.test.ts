@@ -6,9 +6,10 @@
  * хода, без `/reload`), `remove` отключает его и закрывает процесс.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { FakeProvider, processAlive } from "@luna/core";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { FakeProvider, processAlive, runArgv, toAbsPath } from "@luna/core";
+import { strToU8, zipSync } from "fflate";
 import {
   cleanup,
   type Env,
@@ -157,3 +158,62 @@ test("project MCP tools go through approvals; manage_mcp add/remove is live in o
   const userFile = join(env.XDG_CONFIG_HOME as string, "luna", "mcp.json");
   expect(JSON.parse(readFileSync(userFile, "utf8")).mcpServers).toEqual({});
 }, 60_000);
+
+function writeMedium(command: string) {
+  const medium = join(tmp, "носитель");
+  mkdirSync(medium);
+  const json = (data: unknown) => strToU8(JSON.stringify(data));
+  writeFileSync(
+    join(medium, "echo.zip"),
+    zipSync({
+      "plugin.json": json({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "offline-echo",
+        version: "1.0.0",
+      }),
+      "mcp.json": json({
+        mcpServers: { local: { type: "stdio", command, args: ["--no-install", "./echo.ts"] } },
+      }),
+      "echo.ts": readFileSync(SERVER),
+      "mcp-tools.ts": readFileSync(join(dirname(SERVER), "mcp-tools.ts")),
+    }),
+  );
+  return medium;
+}
+
+async function offlineTurn(phase: "cold" | "restart" | "missing") {
+  const script = join(import.meta.dir, "fixtures", "offline-mcp.ts");
+  const result = await runArgv([BUN, "--no-install", script, phase], {
+    cwd: toAbsPath(project),
+    timeoutMs: 25_000,
+    env: {
+      ...env,
+      PATH: dirname(BUN),
+      LUNA_PLUGIN_MODE: "local",
+      LUNA_PLUGIN_POLICY_FILE: join(tmp, "policy.json"),
+    },
+  });
+  expect(result.exitCode, result.output).toBe(0);
+  const report = JSON.parse(result.output);
+  expect(report.externalAttempts).toEqual([]);
+  expect(report.done).toBe(true);
+  expect(report.launches, result.output).toBe(phase === "missing" ? 0 : 1);
+  return report;
+}
+
+test("local: stdio из ZIP отвечает после холодной установки и перезапуска без носителя", async () => {
+  const medium = writeMedium(basename(BUN));
+  const first = await offlineTurn("cold");
+  expect(first.echo).toBe("cold");
+  rmSync(medium, { recursive: true });
+  const second = await offlineTurn("restart");
+  expect(second.echo).toBe("restart");
+  expect(second.session).toBe(first.session);
+}, 60_000);
+
+test("local: если нет исполнителя ZIP, диагностика до хода и чат без MCP", async () => {
+  writeMedium("luna-missing-launcher");
+  const report = await offlineTurn("missing");
+  expect(report.issue).toMatch(/не найдена программа MCP/i);
+  expect(report.echo).toBeNull();
+}, 30_000);
