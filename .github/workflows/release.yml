@@ -11,7 +11,7 @@ jobs:
       matrix:
         include:
           # бинарник luna собирается под архитектуру раннера, dmg каждой архитектуры — на своём раннере
-          - os: macos-latest # arm64
+          - os: macos-15 # arm64
             name: mac-arm64
           - os: macos-15-intel # x64
             name: mac-x64
