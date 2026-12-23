@@ -78,7 +78,7 @@ test("PI: отдельные настройки Demo и изоляция доч�
   }
 });
 
-test("Закрытая поставка разрешает встроенный сервис только по явной политике", async () => {
+test("Закрытая поставка отличает настройки встроенного сервиса от обычного MCP", async () => {
   const { resolvePluginPolicy } = await import("../src/plugins/policy.ts");
   const { assertTarget, assertLaunch } = await import("@luna/core");
   const { tmp: dir, env } = makeEnv();
@@ -106,6 +106,42 @@ test("Закрытая поставка разрешает встроенный 
     };
     expectLocal();
     const closed = policy();
+    const { serviceProfile } = await import("../src/extensions/service.ts");
+    const codec = { protect: (s: string) => s, unprotect: (s: string) => s };
+    let checks = 0;
+    const profile = serviceProfile({ root: tmp, service }, env, codec, async () => {
+      checks++;
+    });
+    const signal = new AbortController().signal;
+    const { revision } = await profile.run({ action: "read" }, tmp, signal);
+    const fields = {
+      revision,
+      url: "https://tools.corp/api",
+      auth: "none",
+      user: "",
+      secret: "",
+      timeout: 60,
+      verify: true,
+      ca: "",
+    } as const;
+    await profile.run({ ...fields, action: "test" }, tmp, signal, closed);
+    expect(checks).toBe(1);
+    const saved = await profile.run({ ...fields, action: "save" }, tmp, signal);
+    const stored = profile.spec();
+    const fromSettings = { ...launch, env: stored.env as Record<string, string> };
+    assertLaunch(closed, fromSettings, stored);
+    expect(() => assertTarget(closed, "mcp", fields.url)).toThrow();
+    expect(() => assertLaunch(closed, fromSettings, { ...stored })).toThrow();
+    expect(() =>
+      assertLaunch(closed, fromSettings, piSpec(tmp, "demo", {}, fromSettings.env, service)),
+    ).toThrow();
+    env.LUNA_PLUGIN_MODE = "local";
+    expect(() => assertLaunch(policy(), fromSettings, stored)).toThrow();
+    await expect(
+      profile.run({ ...fields, revision: saved.revision, action: "test" }, tmp, signal, policy()),
+    ).rejects.toThrow();
+    expect(checks).toBe(1);
+    delete env.LUNA_PLUGIN_MODE;
     for (const name of ["ida", "wireshark"]) {
       const local = piSpec(tmp, name, {});
       assertLaunch(

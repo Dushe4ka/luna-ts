@@ -10,7 +10,14 @@ import {
   readTextBounded,
 } from "@luna/core";
 
-import { closedEdition, piOrigin, piPack } from "../extensions/pi-pack.ts";
+import {
+  closedEdition,
+  piEdition,
+  piOrigin,
+  piPack,
+  piSpec,
+  type Service,
+} from "../extensions/pi-pack.ts";
 
 export type { PluginPolicy } from "@luna/core";
 export interface PolicyContext {
@@ -20,6 +27,28 @@ export interface PolicyContext {
   /** Только штатный пакет рядом с бинарником (в тестах — локальная фикстура). */
   pack?: typeof piPack;
 }
+/** Без административных правил доверяем только явно введённым в настройках подключениям. */
+export function allowsConfiguredServers(env: PolicyContext["env"], root = piPack?.root) {
+  return (
+    env.LUNA_PLUGIN_POLICY_FILE === undefined &&
+    env.LUNA_PLUGIN_MODE === undefined &&
+    piEdition(root) === "closed"
+  );
+}
+
+// Исключение для встроенного сервиса связано с объектом из формы или защищённого профиля.
+// Спецификация из mcp.json или окружения его не наследует даже при том же имени и URL.
+const configuredServices = new WeakSet<object>();
+export function configuredServiceSpec(
+  root: string,
+  service: Service,
+  fields: Record<string, string | undefined>,
+) {
+  const spec = piSpec(root, service.name, {}, fields, service);
+  configuredServices.add(spec);
+  return spec;
+}
+
 /** Потолок поставки и абсолютный путь к политике задаёт доверенный запускатель. */
 export function resolvePluginPolicy({ env, offline, pack = piPack }: PolicyContext): PluginPolicy {
   const closed = closedEdition(pack?.root);
@@ -52,11 +81,9 @@ export function resolvePluginPolicy({ env, offline, pack = piPack }: PolicyConte
         const script = join(pack.root, `${name}-mcp`, "server.py");
         if (spec.args.at(-1) !== script) throw denied;
         paths.push(script);
-        assertTarget(
-          policy,
-          "mcp",
-          spec.env?.[`${pack.service.prefix}BASE_URL`] ?? pack.service.url,
-        );
+        const url = spec.env?.[`${pack.service.prefix}BASE_URL`];
+        if (!url || !configuredServices.has(source) || !allowsConfiguredServers(env, pack.root))
+          assertTarget(policy, "mcp", url ?? pack.service.url);
       } else if (name === "ida") {
         const dir = spec.env?.IDADIR;
         if (dir) paths.push(dir, join(dir, "ida.exe"), join(dir, "idalib.dll"));

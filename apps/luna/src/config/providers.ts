@@ -10,7 +10,7 @@ import {
   ProviderError,
   resolveProvider,
 } from "@luna/core";
-import { hasModelPolicy, resolvePluginPolicy } from "../plugins/policy.ts";
+import { allowsConfiguredServers, hasModelPolicy, resolvePluginPolicy } from "../plugins/policy.ts";
 import { userOffline } from "./config.ts";
 import { apiKeyOf, LunaConfigError, loadCredentials } from "./credentials.ts";
 import { isLocalUrl, normalizeBaseUrl } from "./url.ts";
@@ -122,8 +122,21 @@ export function modelBase(spec: ProviderSpec, env: Env) {
   return spec.baseUrl ?? (Object.hasOwn(PRESETS, spec.key) ? implicit[spec.api] : undefined);
 }
 
-export function modelPolicy(env: Env, snapshot?: PluginPolicy) {
+export function modelPolicy(
+  env: Env,
+  snapshot?: PluginPolicy,
+  configured?: ProviderSpec | string,
+): PluginPolicy | undefined {
   if (!hasModelPolicy(env)) return undefined;
+  // Строка поступает только из формы «Свой сервер». У проекта и пресетов нет такого разрешения.
+  const base =
+    typeof configured === "string"
+      ? configured
+      : configured && !configured.project && !Object.hasOwn(PROVIDERS, configured.key)
+        ? configured.baseUrl
+        : undefined;
+  if (base && allowsConfiguredServers(env))
+    return { mode: "intranet", targets: { model: [normalizeBaseUrl(base)] } };
   return snapshot ?? resolvePluginPolicy({ env, offline: userOffline(env) });
 }
 
@@ -179,14 +192,15 @@ export function buildProvider(
       "Проверьте OLLAMA_HOST. Для внутреннего DNS в офлайне настройте «Свой сервер».",
     );
   }
-  const policy = modelPolicy(opts.env, opts.policy);
   const actual = Object.hasOwn(PROVIDERS, provider) ? (PROVIDERS[provider] ?? spec) : spec;
+  const policy = modelPolicy(opts.env, opts.policy, actual);
   const baseUrl = policy
     ? checkedModelBase(policy, modelBase(actual, opts.env), actual.api === "gigachat")
     : ollama?.baseUrl;
   const checkUrl = (url: string) => {
     try {
-      const current = resolvePluginPolicy({ env: opts.env, offline: userOffline(opts.env) });
+      const current = modelPolicy(opts.env, undefined, actual);
+      if (!current) throw new PluginPolicyError("адресу модели");
       const giga = actual.api === "gigachat";
       const base = checkedModelBase(current, baseUrl, giga);
       if (giga && url === GIGACHAT_AUTH_URL) return;
