@@ -95,14 +95,19 @@ const piRoot =
   process.platform === "win32" && isCompiled() ? join(dirname(process.execPath), "pi") : null;
 export const piPack = piRoot ? readPiPack(piRoot) : null;
 
-// Проверяем маркер независимо от service.json, inventory и наличия Python.
-export function closedEdition(root = piRoot) {
-  if (!root || !existsSync(root)) return false;
+// Неизвестный маркер ограничивает доступ, но не даёт исключений закрытой поставки.
+export function piEdition(root = piRoot) {
+  if (!root || !existsSync(root)) return "public";
   try {
-    return readTextBounded(join(root, "edition.txt"), 128).trim() !== "public";
+    const edition = readTextBounded(join(root, "edition.txt"), 128).trim();
+    return edition === "public" || edition === "closed" ? edition : "unknown";
   } catch {
-    return true;
+    return "unknown";
   }
+}
+
+export function closedEdition(root = piRoot) {
+  return piEdition(root) !== "public";
 }
 
 const origins = new WeakMap<object, string>();

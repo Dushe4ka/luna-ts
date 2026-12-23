@@ -20,8 +20,12 @@ import {
 } from "@luna/protocol";
 
 import { withFileLock, writePrivate } from "../config/files.ts";
-import { resolvePluginPolicy } from "../plugins/policy.ts";
-import { piSpec, type Service } from "./pi-pack.ts";
+import {
+  allowsConfiguredServers,
+  configuredServiceSpec,
+  resolvePluginPolicy,
+} from "../plugins/policy.ts";
+import type { Service } from "./pi-pack.ts";
 import { protect, unprotect } from "./secret-win32.ts";
 import { setEnabled } from "./switches.ts";
 
@@ -35,7 +39,7 @@ export function hasProfile(env: Env, service: Service) {
 }
 
 function serverSpec(pack: Pack, data: Profile) {
-  const { prefix, name } = pack.service;
+  const { prefix } = pack.service;
   // Не подмешиваем старую сессию или переменные другого способа входа.
   const fields: Env = {
     BASE_URL: data.url,
@@ -50,12 +54,10 @@ function serverSpec(pack: Pack, data: Profile) {
   }
   if (data.auth === "token") fields.TOKEN = data.secret;
   if (data.auth === "cookie") fields.COOKIE = data.secret;
-  return piSpec(
+  return configuredServiceSpec(
     pack.root,
-    name,
-    {},
-    Object.fromEntries(Object.entries(fields).map(([k, v]) => [prefix + k, v])),
     pack.service,
+    Object.fromEntries(Object.entries(fields).map(([k, v]) => [prefix + k, v])),
   );
 }
 
@@ -170,7 +172,7 @@ export function serviceProfile(
         const current = read();
         const data = prepare(op, current);
         const policy = effective ?? resolvePluginPolicy({ env, offline: false });
-        assertTarget(policy, "mcp", data.url);
+        if (!allowsConfiguredServers(env, pack.root)) assertTarget(policy, "mcp", data.url);
         signal.throwIfAborted();
         await check(pack, env, data, signal, policy);
         return current.state;

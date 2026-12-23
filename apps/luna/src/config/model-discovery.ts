@@ -110,6 +110,8 @@ export interface ListModelsOptions {
   env: Env;
   fetch?: FetchLike;
   timeoutMs?: number;
+  /** Адрес из формы «Свой сервер» до сохранения провайдера. */
+  inputBase?: string;
 }
 
 /** Живые модели провайдера или `null` при любом сбое. Никогда не бросает. */
@@ -119,7 +121,7 @@ export async function listModels(
   opts: ListModelsOptions,
 ): Promise<string[] | null> {
   const transport = opts.fetch ?? nativeFetch;
-  const policy = modelPolicy(opts.env);
+  const policy = modelPolicy(opts.env, undefined, opts.inputBase ?? spec);
   // Проверяем базу фактического URL списка, включая нативный путь Ollama.
   const fetchFn: FetchLike = policy
     ? async (url, init) => {

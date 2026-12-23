@@ -69,7 +69,7 @@ export function recipientKey(card: ProfileCard): string {
 function endpoint(
   spec: ProviderSpec,
   { env, config }: ProfileContext,
-  policy: ReturnType<typeof modelPolicy>,
+  snapshot: ReturnType<typeof modelPolicy>,
 ) {
   const preset = Object.hasOwn(PROVIDERS, spec.key);
   const base = modelBase(spec, env);
@@ -83,6 +83,7 @@ function endpoint(
     const denied = config.offline && !saved && !isLocalUrl(route);
     // Произвольный сегмент пути может быть секретом. Порт и версию API оставляем.
     const address = /^\/(?:v\d+(?:beta)?)?\/?$/.test(url.pathname) ? route : `${url.origin}/…`;
+    const policy = snapshot && modelPolicy(env, snapshot, spec);
     let restricted = false;
     if (policy) {
       try {

@@ -17,6 +17,8 @@ import { listModels } from "../src/config/model-discovery.ts";
 import { buildProvider, mergeProviders, type ProviderSpec } from "../src/config/providers.ts";
 import { rolesFromConfig } from "../src/config/roles.ts";
 import { backgroundFastTarget } from "../src/extensions/autoprofiles.ts";
+import * as pi from "../src/extensions/pi-pack.ts";
+import { resolvePluginPolicy } from "../src/plugins/policy.ts";
 import { builtins } from "../src/profiles/presets.ts";
 import { resolveProfile } from "../src/profiles/resolve.ts";
 import { shutdown } from "../src/server/app.ts";
@@ -59,6 +61,93 @@ async function run(p: Provider) {
     events.push(e);
   return events;
 }
+
+test("закрытая поставка: свой сервер до и после сохранения без правил для плагинов", async () => {
+  const { tmp, env } = makeEnv();
+  const entered = "http://model.corp:8080/v1";
+  mkdirSync(dirname(configPath(env)), { recursive: true });
+  writeFileSync(
+    configPath(env),
+    `[network]
+offline=true
+[provider.custom.office]
+base_url="${base}"`,
+  );
+  const requests: string[] = [];
+  const app = makeApp(env, {
+    providerFetch: async (url, init) => {
+      requests.push(url);
+      expect(init).toMatchObject({ redirect: "manual", proxy: false });
+      return url.endsWith("/models")
+        ? Response.json({ data: [{ id: "demo" }] })
+        : Response.json({ choices: [{ message: { content: "pong" } }] });
+    },
+  });
+  const post = async (path: string, body: Record<string, string>) =>
+    (
+      await app.request(`/providers/${path}`, {
+        method: "POST",
+        headers: { authorization: "Bearer t", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    ).json();
+  const edition = spyOn(pi, "piEdition").mockReturnValue("closed");
+  const closed = spyOn(pi, "closedEdition").mockReturnValue(true);
+  try {
+    const policy = resolvePluginPolicy({ env, offline: true });
+    expect(policy.mode).toBe("local");
+    for (const query of [{ base_url: entered, key: "fixture" }, { provider: "office" }] as const) {
+      expect(await post("models", query)).toEqual({ models: ["demo"] });
+      expect(await post("check", query)).toMatchObject({ ok: true });
+    }
+    expect(requests).toEqual(
+      [entered, base].flatMap((b) => [`${b}/models`, `${b}/models`, `${b}/chat/completions`]),
+    );
+    const config = {
+      ...defaultConfig(tmp),
+      offline: true,
+      provider: "office",
+      model: "demo",
+      customProviders: { office: own },
+    };
+    const profile = builtins()[0];
+    if (!profile) throw Error();
+    expect(resolveProfile(profile, { env, root: tmp, config }).card.blocked).toEqual([]);
+    const calls: string[] = [];
+    const { provider } = buildProvider("office", null, {
+      env,
+      registry,
+      policy,
+      fetch: async (url, init) => {
+        calls.push(url);
+        expect(init).toMatchObject({ redirect: "manual", proxy: false });
+        return new Response("data: [DONE]\n\n");
+      },
+    });
+    await run(provider);
+    expect(calls).toEqual([`${base}/chat/completions`]);
+    expect(() => buildProvider("openai", null, { env, policy })).toThrow(/администратор/);
+    expect(() =>
+      buildProvider("office", null, {
+        env,
+        policy,
+        registry: { office: { ...own, project: true } },
+      }),
+    ).toThrow(/администратор/);
+    env.LUNA_PLUGIN_MODE = "local";
+    await expect(run(provider)).rejects.toThrow(/администратор/);
+    delete env.LUNA_PLUGIN_MODE;
+    env.LUNA_PLUGIN_POLICY_FILE = join(tmp, "missing.json");
+    expect(await post("check", { base_url: entered })).toMatchObject({ ok: false });
+    expect(await post("models", { provider: "office" })).toEqual({ models: null });
+    expect(requests).toHaveLength(6);
+  } finally {
+    edition.mockRestore();
+    closed.mockRestore();
+    await shutdown(app);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test("intranet проверяет базовый URL до ключа и fetch, включая роль и Ollama", () => {
   const opts = { env, registry };

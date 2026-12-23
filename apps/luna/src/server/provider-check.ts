@@ -31,6 +31,7 @@ import {
 } from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
 import { bypassProxyFor } from "../noproxy.ts";
+import { allowsConfiguredServers } from "../plugins/policy.ts";
 import type { ServerState } from "./app.ts";
 
 type Env = Record<string, string | undefined>;
@@ -139,6 +140,7 @@ function savedServer(cfg: LunaConfig, req: { provider: string } | { base_url: st
 
 interface Target {
   saved?: boolean;
+  manual?: boolean;
   base: string;
   key: string | null;
   savedKey?: () => string | null;
@@ -154,7 +156,12 @@ export async function checkServer(
 ): Promise<ProviderCheck> {
   if (!validUrl(target.base)) return failure("invalid base_url");
   // В общей поставке сохраняем прежнюю обработку адресов с userinfo.
-  const currentPolicy = () => modelPolicy(deps.env, deps.offline ? { mode: "local" } : undefined);
+  const currentPolicy = () =>
+    modelPolicy(
+      deps.env,
+      deps.offline ? { mode: "local" } : undefined,
+      target.manual || target.saved ? target.base : undefined,
+    );
   const policy = currentPolicy();
   let base: string;
   try {
@@ -164,7 +171,12 @@ export async function checkServer(
   } catch (err) {
     return failure(scrub((err as Error).message, target.key));
   }
-  if (deps.offline && !target.saved && !isLocalUrl(base)) {
+  if (
+    deps.offline &&
+    !target.saved &&
+    !isLocalUrl(base) &&
+    !(target.manual && allowsConfiguredServers(deps.env))
+  ) {
     if (target.label === "server") {
       return failure(
         "В режиме «Без интернета» сначала сохраните адрес внутреннего сервера в настройках.",
@@ -270,6 +282,7 @@ function resolveTarget(
       key: req.key || null,
       model: req.model ?? null,
       label: "server",
+      manual: true,
       saved: savedServer(cfg, req),
     };
     return { target, offline: cfg.offline };
@@ -327,12 +340,18 @@ async function discoverModels(
   if ("base_url" in req && !validUrl(req.base_url.trim())) return null;
   const spec = "base_url" in req ? { ...preset, baseUrl: req.base_url.trim() } : preset;
   const key = req.key?.trim() || ("provider" in req ? resolveApiKey(name, spec, env) : null);
+  const configured = "base_url" in req || savedServer(cfg, req);
   const ids = await listModels(name === "openai_chat" && !spec.baseUrl ? "openai" : name, spec, {
     apiKey: key,
     env,
+    ...("base_url" in req ? { inputBase: req.base_url.trim() } : {}),
     fetch: async (url, init) => {
       // Проверяем конечный URL, включая OLLAMA_HOST и адреса нативных API.
-      if (!validUrl(url) || (cfg.offline && !isLocalUrl(url))) throw new Error("unavailable");
+      if (
+        !validUrl(url) ||
+        (cfg.offline && !isLocalUrl(url) && !(configured && allowsConfiguredServers(env)))
+      )
+        throw new Error("unavailable");
       bypassProxyFor(url, env);
       return (state.providerFetch ?? fetch)(withoutUserinfo(url), init);
     },
