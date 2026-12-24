@@ -262,7 +262,7 @@ describe("SessionStore: лента хода", () => {
     await store.send("привет");
     const view = store.getSnapshot();
     expect(shape(view.items)).toEqual([
-      { kind: "user", text: "привет" },
+      { kind: "user", text: "привет", turnId: "t1" },
       { kind: "assistant", text: "Смотрю файл.", done: true },
       {
         kind: "tool",
@@ -1294,5 +1294,103 @@ test("SessionStore передаёт настройки таблиц вместе
   const options = { clientMessageId: crypto.randomUUID(), materialIds: [id], materialReadings };
   expect(await store.send("таблица", options)).toMatchObject({ status: "accepted" });
   expect(calls.send[0]?.options).toMatchObject(options);
+  store.dispose();
+});
+
+test("splitMarker и twoRepliesOneTurn — версия, история и поток", async () => {
+  const citations = [
+    {
+      marker: "S1",
+      sourceId: "opaque",
+      start: 4,
+      end: 8,
+      displayName: "a.pdf",
+      locator: { kind: "page" as const, page: 2 },
+    },
+  ];
+  const { store } = timedStore({
+    history: [{ role: "assistant", content: "Два [S1]", citations }],
+  });
+  store.apply({ event: "turn_started", turn_id: "one" });
+  store.apply({ event: "text_delta", text: "Один" });
+  store.apply({
+    event: "tool_started",
+    call_id: "call",
+    name: "read_file",
+    args: {},
+    args_preview: "",
+  });
+  store.apply({
+    event: "tool_finished",
+    call_id: "call",
+    name: "read_file",
+    detail: "",
+    ok: true,
+    duration: 0,
+  });
+  store.apply({ event: "text_delta", text: "Два [S" });
+  store.apply({ event: "text_delta", text: "1]" });
+  store.apply({
+    event: "turn_done",
+    stop_reason: "end_turn",
+    usage: emptyUsage(),
+    cost: null,
+    sources: [{ index: 1, citations }],
+  });
+  expect(store.getSnapshot().items[0]).not.toHaveProperty("citations");
+  expect(store.getSnapshot().items.at(-1)).toMatchObject({ citations });
+  await store.loadHistory();
+  expect(store.getSnapshot().items[0]).toMatchObject({ citations });
+});
+
+test("продолжение turn_end без вызова инструмента не переносит ссылку на первую реплику", () => {
+  const { store } = timedStore({});
+  store.apply({ event: "turn_started", turn_id: "first" });
+  store.apply({ event: "text_delta", text: "Проверю" });
+  store.apply({ event: "usage_delta", usage: usage(2, 1) });
+  store.apply({ event: "text_delta", text: "Да [S1]" });
+  const citations = [
+    {
+      marker: "S1",
+      sourceId: "second",
+      start: 3,
+      end: 7,
+      displayName: "x.pdf",
+      locator: { kind: "page" as const, page: 2 },
+    },
+  ];
+  store.apply({
+    event: "turn_done",
+    stop_reason: "end_turn",
+    usage: emptyUsage(),
+    cost: null,
+    sources: [{ index: 1, citations }],
+  });
+  const { items } = store.getSnapshot();
+  expect(items).toHaveLength(2);
+  expect(items[0]).not.toHaveProperty("citations");
+  expect(items[1]).toMatchObject({ citations });
+});
+
+test("ссылки приходят вместе с закрытием реплики до следующего инструмента и только при совпадении метки", () => {
+  const { store } = timedStore({});
+  const citations = [
+    {
+      sourceId: "opaque",
+      displayName: "Акт.pdf",
+      marker: "S1",
+      start: 3,
+      end: 7,
+      locator: { kind: "page" as const, page: 1 },
+    },
+  ];
+  store.apply({ event: "turn_started", turn_id: "progress" });
+  store.apply({ event: "text_delta", text: "Да [S" });
+  store.apply({ event: "text_delta", text: "1]" });
+  store.apply({ event: "usage_delta", usage: emptyUsage(), citations });
+  expect(store.getSnapshot().items[0]).toMatchObject({ done: true, citations });
+  store.apply({ event: "text_delta", text: "Да [S2]" });
+  store.apply({ event: "usage_delta", usage: emptyUsage(), citations });
+  expect(store.getSnapshot().items[1]).not.toHaveProperty("citations");
   store.dispose();
 });

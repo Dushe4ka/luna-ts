@@ -67,6 +67,7 @@ export function useCanvasWorkspace(
             active: state.docs.find((d) => d.id === state.id) ?? null,
             open: active.open,
             preview: active.preview,
+            dismissSource: active.dismissSource,
             create: active.create,
             refresh: active.refresh,
             prepare: active.prepare,

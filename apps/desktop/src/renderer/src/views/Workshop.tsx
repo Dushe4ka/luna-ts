@@ -4,7 +4,7 @@
 import type { LunaClient } from "@luna/client";
 import type { AgentRun, ProfileChoice } from "@luna/protocol";
 import { type Scheduler, useAgentActivity } from "@luna/react";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { SERVER_INTERRUPTED } from "../../../shared/server-errors.ts";
 import { NewCanvas } from "../canvas/CanvasPanel.tsx";
@@ -22,6 +22,7 @@ import { InfoPanel, type InfoTab } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { Sidebar } from "../components/Sidebar.tsx";
 import { TaskList } from "../components/TaskList.tsx";
+import { ParentLink, type ThreadNav } from "../components/TurnTrail.tsx";
 import type { StartTarget } from "../state/firstRun.ts";
 import { NARROW_QUERY, useMediaQuery } from "../state/media.ts";
 import { displayTitle } from "../state/pending-titles.ts";
@@ -35,9 +36,13 @@ import {
   WORKING_STATUSES,
 } from "../state/projects.ts";
 import { useSidebars } from "../state/sidebars.ts";
+import { branchLinks } from "../state/threads.ts";
 
 /** Что получает лента открытой задачи. */
 export interface TaskSlot {
+  threadNav?: ThreadNav;
+  showAllSteps?: boolean;
+  orbSource?: ReturnType<typeof useOrbBridge>;
   startProfileChat?: ((choice: ProfileChoice, summary?: string) => Promise<void>) | undefined;
   /** `null`, пока связь потеряна: лента остаётся на месте и ждёт нового клиента. */
   client: LunaClient | null;
@@ -89,13 +94,38 @@ export function Workshop({
 }: WorkshopProps) {
   const projects = useProjects(client, { scheduler });
   const [orbPrefs] = useOrbPrefs();
-  useOrbBridge(bridge, { client, sessions: cache, projects });
+  const [showAllSteps, setShowAllSteps] = useState(() => {
+    try {
+      return localStorage.getItem("luna.chat.showAllSteps") === "1";
+    } catch {
+      return false;
+    }
+  });
+  function toggleSteps() {
+    setShowAllSteps(!showAllSteps);
+    try {
+      localStorage.setItem("luna.chat.showAllSteps", showAllSteps ? "0" : "1");
+    } catch {
+      /* выбор действует до закрытия окна */
+    }
+  }
+  const orbSource = useOrbBridge(bridge, { client, sessions: cache, projects });
   const collapse = () => bridge.orbCommand?.({ type: "collapse" });
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
   const openedRow =
     opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
+  const threadNav: ThreadNav = {
+    current: openedRow,
+    rows: projects.versions,
+    branches: useMemo(
+      () => branchLinks(projects.tasks, projects.versions, openedRow),
+      [projects.tasks, projects.versions, openedRow],
+    ),
+    open: projects.openVersion,
+    jump: opened?.jump,
+  };
   const readOnly = opened !== null && projects.isReadOnly(opened.projectRoot ?? opened.workdir);
   const {
     session: canvas,
@@ -393,6 +423,9 @@ export function Workshop({
     );
   } else {
     center = renderTask?.({
+      threadNav,
+      showAllSteps,
+      orbSource,
       client,
       sessionId: opened.id,
       workdir: opened.workdir,
@@ -436,10 +469,11 @@ export function Workshop({
   if (orbPrefs.enabled) commands.push({ label: "Свернуть в Луну", run: collapse });
   if (onOpenSettings) commands.push({ label: "Настройки", run: onOpenSettings });
   for (const task of projects.tasks)
-    commands.push({
-      label: `Открыть задачу · ${displayTitle(task)}`,
-      run: () => projects.openTask(task.id),
-    });
+    if (task.thread?.deletedAt === undefined)
+      commands.push({
+        label: `Открыть задачу · ${displayTitle(task)}`,
+        run: () => projects.openTask(task.id),
+      });
 
   return (
     <AssignmentActions.Provider value={assignments}>
@@ -538,6 +572,7 @@ export function Workshop({
                 <TaskList
                   title={item.name}
                   tasks={projects.tasks}
+                  onTrashBranch={client ? projects.trashBranch : undefined}
                   filter={filter}
                   onFilter={setFilter}
                   selectedTask={projects.selectedTask}
@@ -567,7 +602,7 @@ export function Workshop({
               data-workdir={opened?.workdir}
               data-readonly={opened === null ? undefined : readOnly}
             >
-              {(showTasksButton || showInfoButton) && (
+              {(showTasksButton || showInfoButton || (opened && renderTask)) && (
                 <div className="workshop-main__bar">
                   {showTasksButton && (
                     <button
@@ -581,10 +616,28 @@ export function Workshop({
                       <Icon name="sidebar" size={16} />
                     </button>
                   )}
+                  {openedRow?.thread?.parentId && <ParentLink nav={threadNav} header />}
                   {openedRow && renderTask && (
                     <span className="workshop-main__title" title={displayTitle(openedRow)}>
                       {displayTitle(openedRow)}
                     </span>
+                  )}
+                  {opened && renderTask && (
+                    <button
+                      type="button"
+                      className="info-toggle trail-mode"
+                      aria-label="Все шаги"
+                      aria-pressed={showAllSteps}
+                      title={
+                        showAllSteps
+                          ? "Свернуть ход работы и оставить итог"
+                          : "Показывать все шаги в чате"
+                      }
+                      onClick={toggleSteps}
+                    >
+                      <Icon name="tasks" size={17} />
+                      <span>{showAllSteps ? "Все шаги" : "Итог"}</span>
+                    </button>
                   )}
                   {showInfoButton && (
                     <button

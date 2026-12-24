@@ -1,10 +1,13 @@
 /** @jsxImportSource react */
+import type { SourceLocator } from "@luna/protocol";
 import type { PDFPageProxy, RenderTask, TextLayer } from "pdfjs-dist";
 import { useLayoutEffect, useRef, useState } from "react";
+import { revealHit } from "../source-target.ts";
 import type { LoadedPdf } from "./loadPdf.ts";
 import type { PdfMemory } from "./PdfPreview.tsx";
 
 interface Props {
+  target?: Extract<SourceLocator, { kind: "page" }> | undefined;
   memory: PdfMemory | undefined;
   pdf: LoadedPdf;
   number: number;
@@ -21,12 +24,55 @@ function offset(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-export function PdfPage({ pdf, number, zoom, memory, onSelect }: Props) {
+// Разметка TextLayer может разбить одну цитату на несколько текстовых узлов.
+// Сопоставляем только уникальную последовательность на подтверждённой странице.
+export function highlightQuote(layer: HTMLElement, quote: string) {
+  const needle = quote.replace(/\s/g, "");
+  const text = (layer.textContent ?? "").replace(/\s/g, "");
+  const index = text.indexOf(needle);
+  if (!needle || index < 0 || text.indexOf(needle, index + 1) >= 0) return false;
+  const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+  const parts: { node: Text; start: number; end: number }[] = [];
+  let offset = 0;
+  for (
+    let node = walker.nextNode();
+    node && offset < index + needle.length;
+    node = walker.nextNode()
+  ) {
+    const value = node.textContent ?? "";
+    const length = value.replace(/\s/g, "").length;
+    if (offset + length <= index) {
+      offset += length;
+      continue;
+    }
+    let start = -1;
+    let end = 0;
+    for (let i = 0; i < value.length && offset < index + needle.length; i++) {
+      if (/\s/.test(value.charAt(i))) continue;
+      if (offset++ >= index) {
+        if (start === -1) start = i;
+        end = i + 1;
+      }
+    }
+    if (start !== -1) parts.push({ node: node as Text, start, end });
+  }
+  for (const { node, start, end } of parts) {
+    const mark = document.createElement("mark");
+    mark.dataset.sourceHit = "true";
+    mark.textContent = node.data.slice(start, end);
+    node.replaceWith(node.data.slice(0, start), mark, node.data.slice(end));
+  }
+  return revealHit(layer);
+}
+
+export function PdfPage({ pdf, number, zoom, memory, onSelect, target }: Props) {
   const scroller = useRef<HTMLElement>(null);
   const restored = useRef(false);
   const measure = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const text = useRef<HTMLDivElement>(null);
+  const [miss, setMiss] = useState(false);
+  const [layerReady, setLayerReady] = useState(false);
   const [width, setWidth] = useState(0);
   const [status, setStatus] = useState<"loading" | "ready" | "failed" | "noText">("loading");
 
@@ -73,6 +119,7 @@ export function PdfPage({ pdf, number, zoom, memory, onSelect }: Props) {
     let page: PDFPageProxy | undefined;
     let paint: RenderTask | undefined;
     let selection: TextLayer | undefined;
+    setLayerReady(false);
     setStatus("loading");
     async function draw(target: HTMLCanvasElement, container: HTMLDivElement) {
       const current = await pdf.doc.getPage(number);
@@ -107,7 +154,10 @@ export function PdfPage({ pdf, number, zoom, memory, onSelect }: Props) {
           textContentSource: current.streamTextContent(),
         });
         await selection.render();
-        if (!cancelled && !container.textContent?.trim()) setStatus("noText");
+        if (!cancelled) {
+          if (!container.textContent?.trim()) setStatus("noText");
+          else setLayerReady(true);
+        }
         selection = undefined;
       } catch {
         if (!cancelled) setStatus("noText");
@@ -125,6 +175,22 @@ export function PdfPage({ pdf, number, zoom, memory, onSelect }: Props) {
       sheet.width = sheet.height = 0;
     };
   }, [pdf, number, width, zoom]);
+
+  useLayoutEffect(() => {
+    const layer = text.current;
+    if (!target || !layerReady || !layer) {
+      setMiss(false);
+      return;
+    }
+    const found = target.quote && highlightQuote(layer, target.quote);
+    if (!found && scroller.current) scroller.current.scrollTop = 0;
+    setMiss(!found);
+    return () => {
+      for (const mark of layer.querySelectorAll("mark[data-source-hit]"))
+        mark.replaceWith(mark.textContent ?? "");
+      layer.normalize();
+    };
+  }, [target, layerReady]);
 
   function selected() {
     const range = window.getSelection();
@@ -168,6 +234,11 @@ export function PdfPage({ pdf, number, zoom, memory, onSelect }: Props) {
         {status === "loading" && (
           <div className="pdf-message" role="status">
             Открываю страницу {number}…
+          </div>
+        )}
+        {miss && (
+          <div role="status" className="pdf-message">
+            Открыта страница {number}. Не удалось точно выделить цитату.
           </div>
         )}
         {status === "failed" && (

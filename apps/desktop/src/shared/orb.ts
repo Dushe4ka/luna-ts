@@ -1,4 +1,4 @@
-import type { TurnAuthor } from "@luna/protocol";
+import type { Citation, TurnAuthor, ViewedSource } from "@luna/protocol";
 
 export const MAIN_AUTHOR: TurnAuthor = { ref: { scope: "builtin", id: "main" }, name: "Основной" };
 export type OrbSpeakers = { lead: TurnAuthor; author?: TurnAuthor };
@@ -74,6 +74,9 @@ export type OrbAction =
   | "copy"
   | "stop";
 export interface QuickProps {
+  viewedSources?: readonly ViewedSource[] | undefined;
+  citations?: readonly Citation[] | undefined;
+  onSource?: ((citation: ViewedSource) => void) | undefined;
   prefs: OrbPrefs;
   status: OrbStatus;
   view: "input" | "menu";
@@ -90,6 +93,8 @@ export interface QuickProps {
   onAction: (action: OrbAction, index?: number) => void;
 }
 export type OrbSnapshot = {
+  viewedSources?: readonly ViewedSource[] | undefined;
+  citations?: readonly Citation[] | undefined;
   speakers?: OrbSpeakers | undefined;
   prefs: OrbPrefs;
   status: OrbStatus;
@@ -112,18 +117,25 @@ export type OrbCommand =
         | "input"
         | "settings"
         | "window"
-        | "history"
         | "quit"
         | "new"
         | "stop"
         | "paste"
         | "pause";
     }
+  | { type: "history"; sourceId?: string }
   | { type: "resize"; width: number; height: number }
   | { type: "move"; dx: number; dy: number }
   | { type: "chatReady"; ready: boolean }
   | { type: "fileError"; message: string }
-  | { type: "report"; answer: string; status: OrbStatus; speakers?: OrbSpeakers }
+  | {
+      type: "report";
+      viewedSources?: readonly ViewedSource[] | undefined;
+      citations?: readonly Citation[] | undefined;
+      answer: string;
+      status: OrbStatus;
+      speakers?: OrbSpeakers;
+    }
   | { type: "refreshProfile" }
   | { type: "profiles"; request: string; key?: string }
   | { type: "profileResult"; request: string; result: OrbProfileResult }

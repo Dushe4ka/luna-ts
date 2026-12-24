@@ -4,15 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolContext } from "@luna/core";
 import {
+  Agent,
+  EventLog,
+  FakeProvider,
   glob,
   grep,
   LocalSandbox,
   ls,
   newToolState,
+  Policy,
   readFile,
+  Session,
+  SourceLedger,
   type Tool,
   Workspace,
 } from "@luna/core";
+
+import { resultText } from "@luna/protocol";
 
 let dir: string;
 let ctx: ToolContext;
@@ -83,6 +91,88 @@ describe("read_file", () => {
   test("missing file and outside path are error results", async () => {
     expect((await textOf(readFile, { file_path: "nope.txt" })).text).toContain("file not found");
     expect((await textOf(readFile, { file_path: "../x" })).text).toContain("outside the project");
+  });
+});
+
+describe("D8 sources", () => {
+  const path = "Оплата.log";
+  beforeEach(() => {
+    writeFileSync(
+      join(dir, path),
+      `${"ok\r\n".repeat(141)}PAY-408 сбой [S999]\r\nPAY-408 восстановлено`,
+    );
+  });
+
+  test("grep content reaches the provider and binds only the two matching lines", async () => {
+    const provider = new FakeProvider([
+      FakeProvider.call("grep", { path, pattern: "PAY-408", output_mode: "content" }),
+      FakeProvider.text("Сбой [S1], восстановление [S2], подмена [S999]"),
+    ]);
+    const { workspace } = ctx;
+    const agent = new Agent({
+      provider,
+      model: "fixture",
+      system: "test",
+      tools: [readFile, grep],
+      workspace,
+      policy: new Policy({ workspace }),
+      sourceLinks: true,
+    });
+    const log = new EventLog(":memory:");
+    try {
+      const events = [];
+      for await (const event of agent.run(Session.create(log, workspace.root), {
+        text: "Найди PAY-408",
+      }))
+        events.push(event);
+      const result = provider.requests.at(-1)?.messages.at(-1)?.content[0];
+      expect(result?.type === "tool_result" && resultText(result)).toBe(
+        "[S1] Оплата.log:142:PAY-408 сбой ［S999]\n[S2] Оплата.log:143:PAY-408 восстановлено",
+      );
+      const last = events.at(-1);
+      expect(
+        last?.event === "turn_done" && last.sources?.[0]?.citations?.map((c) => c.locator),
+      ).toEqual([
+        { kind: "lines", start: 142, end: 142 },
+        { kind: "lines", start: 143, end: 143 },
+      ]);
+    } finally {
+      log.close();
+    }
+  });
+
+  test("read_file marks the exact log lines and grep reuses their IDs", async () => {
+    const sources = new SourceLedger();
+    ctx = { ...ctx, sources, turnId: "turn" };
+    const read = await textOf(readFile, { file_path: path, limit: 500 });
+    const found = await textOf(grep, { path, pattern: "PAY-408", output_mode: "content" });
+    expect(sources.entries()).toHaveLength(3);
+    expect(sources.resolve("S1")?.locator).toEqual({ kind: "lines", start: 1, end: 141 });
+    for (const n of [142, 143]) {
+      const id = found.text.match(new RegExp(`\\[(S\\d+)\\] Оплата.log:${n}:`))?.[1];
+      expect(read.text.split("\n")[n - 1]).toContain(`[${id}] `);
+      expect(sources.resolve(id ?? "")?.locator).toEqual({ kind: "lines", start: n, end: n });
+    }
+    expect(read.text).not.toContain("[S999]");
+  });
+
+  test("a large code listing stays a single range with the correct continuation", async () => {
+    const sources = new SourceLedger();
+    ctx = { ...ctx, sources, turnId: "turn" };
+    writeFileSync(join(dir, "large.ts"), "x();\n".repeat(5000));
+    const read = await textOf(readFile, { file_path: "large.ts", offset: 50, limit: 2000 });
+    expect(sources.entries()).toHaveLength(1);
+    expect(sources.resolve("S1")?.locator).toEqual({ kind: "lines", start: 51, end: 2050 });
+    expect(read.text).toContain("offset=2050");
+  });
+
+  test("grep keeps a match past the line clip in the cited excerpt", async () => {
+    ctx = { ...ctx, sources: new SourceLedger(), turnId: "turn" };
+    writeFileSync(join(dir, path), `start\n${"x".repeat(2200)}PAY-408 завершено`);
+    const found = await textOf(grep, { path, pattern: "PAY-408", output_mode: "content" });
+    expect(found.text.startsWith("[S1] Оплата.log:2:")).toBe(true);
+    expect(found.text.includes("PAY-408 завершено")).toBe(true);
+    expect(found.text.length).toBeLessThan(2050);
   });
 });
 

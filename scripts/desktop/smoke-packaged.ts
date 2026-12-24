@@ -11,6 +11,7 @@ import { bypassProxyForLocal } from "../../apps/luna/src/noproxy.ts";
 import { LunaClient } from "../../packages/client/src/client.ts";
 
 import { checkDelivery, smokePlugins } from "./smoke-plugins.ts";
+import { prepareSourceModel, smokeSources, watchOutbound } from "./smoke-sources.ts";
 
 const root = join(import.meta.dirname, "../..");
 const dist = join(root, "apps/desktop/dist");
@@ -180,8 +181,12 @@ async function checkMaterials(client: LunaClient): Promise<void> {
 }
 
 let pid: number | null = null;
+let outbound: Awaited<ReturnType<typeof watchOutbound>> | undefined;
+let model: Awaited<ReturnType<typeof prepareSourceModel>> | undefined;
 try {
   bypassProxyForLocal(process.env);
+  outbound = await watchOutbound(env);
+  model = await prepareSourceModel(dirname(serverJson));
   console.log(`smoke-packaged: ${bin}`);
   const first = luna(["server", "ensure", "--json"]);
   const json = lastJson(first.out);
@@ -203,6 +208,9 @@ try {
 
   const client = new LunaClient({ baseUrl: json.url, token: json.token });
   await checkMaterials(client);
+  await smokeSources(client, tmp, model);
+  model = undefined;
+  console.log("smoke-packaged: sources OK");
   const session = await client.createPersonalSession();
   await smokePlugins(
     client,
@@ -218,6 +226,7 @@ try {
   );
   console.log("smoke-packaged: meeting-notes OK", edition);
 
+  await client.close();
   const again = lastJson(luna(["server", "ensure", "--json"]).out);
   if (again.ok !== true || again.started !== false || again.token !== json.token) {
     fail(`повторный ensure должен переиспользовать сервер: ${JSON.stringify(again.started)}`);
@@ -231,7 +240,10 @@ try {
   while (alive(pid) && Date.now() < deadline) await Bun.sleep(100);
   if (alive(pid)) fail(`сервер (pid ${pid}) не завершился после stop`);
   pid = null;
-  console.log("smoke-packaged: OK (ensure → /health → materials → plugins → reuse → stop)");
+  if (outbound.attempts()) fail("Обнаружено обращение к внешнему прокси");
+  console.log(
+    "smoke-packaged: OK (ensure → /health → materials → sources → plugins → reuse → stop)",
+  );
 } catch (err) {
   console.error(`smoke-packaged: FAIL: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
@@ -245,6 +257,8 @@ try {
       // уже завершился
     }
   }
+  await model?.close();
+  await outbound?.close();
   for (let i = 0; i < 5; i += 1) {
     try {
       rmSync(tmp, { recursive: true, force: true });

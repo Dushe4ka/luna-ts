@@ -55,6 +55,7 @@ interface MaterialRow {
   mediaType: string;
   byteSize: number;
   createdAt: number;
+  updatedAt: number;
   status: "writing" | "processing" | "ready" | "failed";
   errorCode: Material["errorCode"] | null;
   locatorCount: number | null;
@@ -137,6 +138,13 @@ function visible(row: MaterialRow | null): Material | null {
 const missing = () => new MaterialStoreError(404, "not_found");
 const limit = () => new MaterialStoreError(413, "material_limit");
 
+function sourceInput(row: MaterialRow | null): row is MaterialRow {
+  return (
+    row?.kind === "input" &&
+    (row.status === "ready" || (row.mediaType === "application/pdf" && row.errorCode === "no_text"))
+  );
+}
+
 export class MaterialStore {
   private root: string | null;
   private readonly pending = new Map<string, Promise<Material>>();
@@ -178,6 +186,13 @@ export class MaterialStore {
 
   get(sessionId: string, id: string): Material | null {
     return visible(this.row(sessionId, id));
+  }
+
+  /** SHA-256 принятой копии, в том числе по публичному ID вложения в форке. */
+  materialDigest(sessionId: string, id: string): string {
+    const row = this.row(sessionId, id);
+    if (!sourceInput(row) || !row.digest) throw missing();
+    return row.digest;
   }
 
   private requireSession(sessionId: string): void {
@@ -456,11 +471,11 @@ export class MaterialStore {
   content(
     sessionId: string,
     id: string,
-  ): { material: Material; file: ReturnType<typeof Bun.file> } {
+  ): { material: Material; file: ReturnType<typeof Bun.file>; digest: string | null } {
     const row = this.row(sessionId, id);
     const item = visible(row);
     if (!row || !item) throw missing();
-    return { material: item, file: Bun.file(this.path(row.id, "bin")) };
+    return { material: item, file: Bun.file(this.path(row.id, "bin")), digest: row.digest };
   }
 
   async readBytes(sessionId: string, id: string): Promise<Uint8Array> {
@@ -491,34 +506,84 @@ export class MaterialStore {
   copyInputForFork(parentId: string, childId: string, id: string, copiedFiles: string[]): boolean {
     if (this.isAcceptedInput(childId, id)) return true;
     const source = this.row(parentId, id);
-    if (source?.kind !== "input" || source.status !== "ready") return false;
+    if (!sourceInput(source)) return false;
     if (!this.isAcceptedInput(parentId, id)) return false;
 
+    this.copyInput(source, childId, copiedFiles, id);
+    return true;
+  }
+
+  /** Черновики редактирования получают новые ID без привязки к принятой отправке. */
+  copyDraftsForEdit(parentId: string, childId: string, ids: readonly string[]): Material[] {
+    const copied: string[] = [];
+    try {
+      return this.db
+        .transaction(() => {
+          this.requireSession(childId);
+          for (const id of ids) {
+            const source = this.row(parentId, id);
+            if (
+              source?.kind !== "input" ||
+              source.status !== "ready" ||
+              !this.isAcceptedInput(parentId, id)
+            )
+              throw missing();
+            this.checkQuota(childId, source.byteSize + source.indexSize);
+            this.copyInput(source, childId, copied);
+          }
+          return this.resolveAttachments(childId, copied);
+        })
+        .immediate();
+    } catch (error) {
+      this.removeDeletedFiles(copied);
+      throw error;
+    }
+  }
+
+  private copyInput(
+    source: MaterialRow,
+    childId: string,
+    copiedFiles: string[],
+    historyId?: string,
+  ): void {
     const copyId = randomUUID();
+    const draft = historyId === undefined;
+    const timestamp = now();
+    // В истории кодировка закреплена. Для нового сообщения оставляем исходный
+    // индекс, если он есть, чтобы пользователь мог заново выбрать кодировку.
+    const indexSize = !draft && source.readEncoding ? 0 : source.indexSize;
     this.db.run(
       `INSERT INTO materials(id, sessionId, kind, displayName, mediaType, byteSize, createdAt,
         updatedAt, status, digest, turnId, errorCode, locatorCount, indexSize, readEncoding)
-      SELECT ?, ?, kind, displayName, mediaType, byteSize, createdAt,
-        updatedAt, status, digest, turnId, errorCode, locatorCount,
-        CASE WHEN readEncoding IS NULL THEN indexSize ELSE 0 END, readEncoding
-      FROM materials WHERE id = ?`,
-      [copyId, childId, source.id],
+      SELECT ?, ?, kind, displayName, mediaType, byteSize, ?, ?, status, digest, ?, errorCode,
+        locatorCount, ?, ? FROM materials WHERE id = ?`,
+      [
+        copyId,
+        childId,
+        draft ? timestamp : source.createdAt,
+        draft ? timestamp : source.updatedAt,
+        draft ? null : source.turnId,
+        indexSize,
+        draft && indexSize ? null : source.readEncoding,
+        source.id,
+      ],
     );
-    this.db.run("INSERT INTO fork_materials(sessionId, id, materialId) VALUES (?, ?, ?)", [
-      childId,
-      id,
-      copyId,
-    ]);
+    if (!draft) {
+      this.db.run("INSERT INTO fork_materials(sessionId, id, materialId) VALUES (?, ?, ?)", [
+        childId,
+        historyId,
+        copyId,
+      ]);
+    }
     copiedFiles.push(copyId);
     copyFileSync(this.path(source.id, "bin"), this.path(copyId, "bin"), constants.COPYFILE_EXCL);
-    if (source.indexSize > 0 && !source.readEncoding) {
+    if (indexSize > 0) {
       copyFileSync(
         this.path(source.id, "json"),
         this.path(copyId, "json"),
         constants.COPYFILE_EXCL,
       );
     }
-    return true;
   }
 
   private removeDraftRow(item: MaterialRow): void {
@@ -650,6 +715,7 @@ export class MaterialStore {
     key: string,
     turnId: string,
     readings: Readonly<Record<string, MaterialReading>> = {},
+    ocrInputs: readonly string[] = [],
   ): void {
     const change = this.db.run(
       `UPDATE submissions SET status = 'accepted', turnId = ?
@@ -658,6 +724,17 @@ export class MaterialStore {
       [turnId, sessionId, key, turnId],
     );
     if (change.changes !== 1) throw new MaterialStoreError(409, "submission_conflict");
+    // Сохраняем оригиналы сканов для ссылок, не включая их в блоки модели.
+    for (const [index, id] of ocrInputs.entries()) {
+      if (this.isAcceptedInput(sessionId, id)) continue;
+      this.materialDigest(sessionId, id);
+      this.db.run("INSERT INTO submission_materials VALUES (?, ?, ?, ?)", [
+        sessionId,
+        key,
+        id,
+        MAX_MESSAGE_FILES + index,
+      ]);
+    }
     // В транзакции Session.appendSubmission. Только собственные вложения этого сообщения.
     for (const [id, reading] of Object.entries(readings)) {
       const saved = this.db.run(

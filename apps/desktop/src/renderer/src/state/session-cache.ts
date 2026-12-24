@@ -96,11 +96,11 @@ export class SessionCache {
    * Открыть задачу: взять хранилище из кэша или создать. Простаивающее хранилище перечитывает
    * историю (за время отсутствия задача могла измениться), затем наблюдает вне хода.
    */
-  open(sessionId: string, workdir: string, readOnly: boolean): SessionStore {
+  open(sessionId: string, workdir: string, readOnly: boolean, background = false): SessionStore {
     if (this.disposedFlag) throw new Error("SessionCache закрыт");
     const key = sessionKey(sessionId, workdir);
     this.tick += 1;
-    this.current = key;
+    if (!background) this.current = key;
     let entry = this.entries.get(key);
     if (entry === undefined) {
       const store = new SessionStore({

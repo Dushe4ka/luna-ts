@@ -8,6 +8,7 @@ import {
   type Message,
   messageText,
   resultText,
+  text,
   toolCalls,
   Usage,
 } from "@luna/protocol";
@@ -71,6 +72,8 @@ export class Session {
   private pendingQueue: string[] = [];
   private readonly decisions = new Map<string, PendingDecision>();
   private cancel: AbortController | null = null;
+  private turnStart: number | undefined;
+  private turnSubmission: { seq: number; message: Message } | undefined;
   private readonly children: Session[] = [];
   private readonly listeners: Array<(event: unknown) => void> = [];
 
@@ -105,6 +108,11 @@ export class Session {
   /** Добавить событие; первое сообщение пользователя даёт заголовок безымянной сессии. */
   append(type: RecordType, payload: Record<string, unknown>): number {
     const seq = this.log.append(this.id, type, payload);
+    if (type === "turn_started" && this.busy) this.turnStart = seq;
+    if (type === "turn_done" || type === "turn_error" || type === "cancelled") {
+      this.turnStart = undefined;
+      this.turnSubmission = undefined;
+    }
     const info = type === "user" ? this.log.info(this.id) : null;
     if (info !== null && !info.title) {
       const lines = splitlines(strip(messageText(payload.message as Message)));
@@ -113,17 +121,25 @@ export class Session {
     return seq;
   }
 
-  /** Сохранить исходное сообщение и отдельно контекст, подготовленный для модели. */
+  /** Временный контекст модели привязываем к записи только после успешной транзакции. */
   appendSubmission(
     message: Message,
     modelMessage: Message,
     materials: readonly Material[],
     accept: () => void,
+    transientModelMessage = false,
   ): void {
-    this.log.transaction(() => {
-      this.append("user", { message, model_message: modelMessage, materials });
+    const seq = this.log.transaction(() => {
+      const seq = this.append("user", {
+        message,
+        ...(transientModelMessage ? {} : { model_message: modelMessage }),
+        materials,
+      });
       accept();
+      return seq;
     });
+    if (transientModelMessage && this.turnStart !== undefined)
+      this.turnSubmission = { seq, message: modelMessage };
   }
 
   /** Все события. */
@@ -136,22 +152,58 @@ export class Session {
     return this.log.info(this.id)?.title ?? "";
   }
 
-  /** Видимые сообщения модели (после компакции и отмен) с позициями. */
+  /** При восстановлении после переполнения компактор оставляет живой ход для повтора. */
   entries(): ContextEntry[] {
-    return contextEntries(this.modelRecords());
+    // В старых журналах read_file и grep ещё не отмечены флагом sourceLinks.
+    return contextEntries(this.modelRecords(this.turnStart, true));
   }
 
-  /** Контекст модели: сводка (если была компакция) и видимые сообщения, вызовы закрыты. */
-  messages(): Message[] {
-    return buildContext(this.modelRecords());
-  }
-
-  private modelRecords(): EventRecord[] {
-    return this.records().map((record) =>
-      record.type === "user" && record.payload.model_message !== undefined
-        ? { ...record, payload: { ...record.payload, message: record.payload.model_message } }
-        : record,
+  /** По умолчанию даже во время хода побочный запрос получает только историю. */
+  messages(opts: { currentTurn?: boolean; sourceLinks?: boolean } = {}): Message[] {
+    return buildContext(
+      this.modelRecords(opts.currentTurn ? this.turnStart : undefined, opts.sourceLinks),
     );
+  }
+
+  private modelRecords(turnStart?: number, sourceLinks = false): EventRecord[] {
+    const records = this.records();
+    const scoped =
+      sourceLinks ||
+      records.some((r) => r.type === "turn_started" && r.payload.sourceLinks === true);
+    return records.map((record) => {
+      if (turnStart !== undefined && record.seq > turnStart) {
+        if (record.type !== "user") return record;
+        const message =
+          this.turnSubmission?.seq === record.seq
+            ? this.turnSubmission.message
+            : record.payload.model_message;
+        return message === undefined
+          ? record
+          : { ...record, payload: { ...record.payload, message } };
+      }
+      if (record.type !== "user" && record.type !== "tool_results") return record;
+      const message = record.payload.message as Message;
+      // Старые клиенты без client_message_id сохраняли изображения прямо в message.
+      // У результата оставляем call_id, чтобы не разорвать пару с вызовом инструмента.
+      const content = message.content.map((block) => {
+        if (block.type === "image") return text("[Image omitted.]");
+        if (block.type !== "tool_result") return block;
+        if (
+          block.name === "search_documents" ||
+          block.name === "read_attachment" ||
+          (scoped && (block.name === "read_file" || block.name === "grep"))
+        ) {
+          return { ...block, content: [text("[Document excerpt omitted. Read again if needed.]")] };
+        }
+        return {
+          ...block,
+          content: block.content.map((part) =>
+            part.type === "image" ? text("[Image omitted.]") : part,
+          ),
+        };
+      });
+      return { ...record, payload: { ...record.payload, message: { ...message, content } } };
+    });
   }
 
   /** Записано ли хоть одно сообщение пользователя. */
@@ -326,6 +378,8 @@ export class Session {
   /** Конец хода (только `Agent.run`): ожидающие подтверждения снимаются. @internal */
   [END_TURN](): void {
     this.cancel = null;
+    this.turnStart = undefined;
+    this.turnSubmission = undefined;
     const pending = [...this.decisions.values()];
     this.decisions.clear();
     for (const p of pending) p.reject(new LunaError("the turn ended"));

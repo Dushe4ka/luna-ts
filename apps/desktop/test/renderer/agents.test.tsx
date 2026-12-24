@@ -88,7 +88,6 @@ function fixture(items: readonly Item[] = [task], thinking = false) {
           items={items}
           approvals={[]}
           thinking={thinking}
-          thought=""
           offline={false}
           readOnly={readOnly}
           pending={new Set()}
@@ -164,6 +163,21 @@ test("task из истории связан по runId, состояние ос�
     expect(button.hasAttribute("disabled")).toBe(true);
 });
 
+test("в свёрнутом ходе можно остановить фонового агента без раскрытия шагов", async () => {
+  const { ui, stops } = fixture([
+    task,
+    { kind: "assistant", id: "reply", text: "Запустила проверку.", done: true },
+  ]);
+  const view = render(ui([parent]));
+  await view.findByText("fake");
+  const chat = within(view.getByRole("log"));
+  const toggle = chat.getByRole("button", { name: "Ход работы · 1 шаг", expanded: false });
+  fireEvent.click(chat.getByRole("button", { name: "Остановить агента Аналитик" }));
+  expect(stops).toEqual(["p"]);
+  fireEvent.click(toggle);
+  expect(chat.getAllByText("Аналитик")).toHaveLength(1);
+});
+
 test("повторный callId: привязка по runId, во время хода можно остановить новый", async () => {
   const { ui, stops } = fixture(
     [
@@ -185,7 +199,10 @@ test("повторный callId: привязка по runId, во время х
   const view = render(ui([parent]));
   await view.findByText("fake");
   const chat = within(view.getByRole("log", { busy: true }));
-  const rows = chat.getAllByText("показать шаги").map((el) => el.closest(".feed__row"));
+  expect(chat.getByRole("button", { name: "Жду ответ агента" })).toBeTruthy();
+  const rows = Array.from(
+    view.getByRole("log", { busy: true }).querySelectorAll(".feed__row--luna"),
+  );
   expect(rows[0]?.textContent).not.toContain("Аналитик");
   expect(rows[1]?.textContent).toContain("Аналитик");
   view.rerender(ui([parent, previous]));

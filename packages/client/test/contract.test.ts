@@ -703,6 +703,7 @@ describe("9. delete a session during a turn", () => {
       { role: "user", content: "write" },
       {
         role: "tool",
+        author: mainAuthor,
         name: "write_file",
         args_preview: "a.txt",
         ok: false,

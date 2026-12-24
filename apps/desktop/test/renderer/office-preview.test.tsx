@@ -209,3 +209,54 @@ test("XLSX цитирует только заполненные ячейки п�
   fireEvent.click(ui.getByLabelText("Выбрать строку 3 для чата"));
   expect(onSelect.mock.calls[2]?.[0]).toBe("План, строка 3\nBM\u00a0только справа");
 });
+
+test("источник XLSX — последняя цель до загрузки и переход на том же листе", () => {
+  const blob = new Blob();
+  const props = { name: "Продажи.xlsx", blob };
+  const target = { kind: "cell", sheet: "Итог !", cell: "D6" } as const;
+  const ui = render(<OfficePreview {...props} target={target} />);
+  ui.rerender(<OfficePreview {...props} target={{ ...target, cell: "D701", endCell: "D702" }} />);
+  worker.reply({
+    kind: "xlsx",
+    sheets: [
+      { name: "Другое", columns: [], rows: [] },
+      {
+        name: target.sheet,
+        columns: ["A", "D"],
+        rows: Array.from({ length: 702 }, (_, i) => ({
+          number: i + 1,
+          cells: { D: `сумма ${i + 1}` },
+        })),
+      },
+    ],
+  });
+  const hits = () =>
+    [...ui.container.querySelectorAll("[data-source-hit]")].map((n) => n.textContent);
+  expect(hits()).toEqual(["сумма 701", "сумма 702"]);
+  ui.rerender(<OfficePreview {...props} target={target} />);
+  expect(hits()).toEqual(["сумма 6"]);
+  expect(worker.postMessage).toHaveBeenCalledTimes(1);
+});
+
+test("источник DOCX — абзац после пустого и строка таблицы", () => {
+  const props = { name: "a.docx", blob: new Blob() };
+  const ui = render(<OfficePreview {...props} target={{ kind: "paragraph", paragraph: 2 }} />);
+  worker.reply({
+    kind: "docx",
+    blocks: [
+      { ...title("Тема"), number: 2 },
+      { kind: "table", number: 1, rows: [["Итого"], ["42"]] },
+    ],
+  });
+  expect(ui.container.querySelector("[data-source-hit]")?.textContent).toBe("Тема");
+  ui.rerender(<OfficePreview {...props} target={{ kind: "table", table: 1, row: 2 }} />);
+  expect(ui.container.querySelector("[data-source-hit]")?.textContent).toBe("42");
+});
+
+test("источник PPTX — пустой слайд сохраняет номер", () => {
+  const ui = render(
+    <OfficePreview name="a.pptx" blob={new Blob()} target={{ kind: "slide", slide: 2 }} />,
+  );
+  worker.reply({ kind: "pptx", slides: [[], [title("Продажи")]] });
+  expect(ui.container.querySelector("[data-source-hit]")?.textContent).toBe("Продажи");
+});

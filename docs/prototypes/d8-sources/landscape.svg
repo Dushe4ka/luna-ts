@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 190" preserveAspectRatio="xMidYMid slice">
+<defs>
+ <linearGradient id="sky" x2=".18" y2="1"><stop stop-color="#393f97"/><stop offset=".48" stop-color="#9183da"/><stop offset=".85" stop-color="#ffb299"/><stop offset="1" stop-color="#ffe2b4"/></linearGradient>
+ <linearGradient id="lake" x2=".15" y2="1"><stop stop-color="#ffcea9"/><stop offset="1" stop-color="#8881d5"/></linearGradient>
+ <linearGradient id="near"><stop stop-color="#182256"/><stop offset="1" stop-color="#32367b"/></linearGradient>
+ <radialGradient id="sun"><stop stop-color="#fff4d4" stop-opacity=".98"/><stop offset="1" stop-color="#ffb99d" stop-opacity="0"/></radialGradient>
+ <path id="pine" d="M0 0l2-7h-1l1.8-5h-.9L4-20l2 8h-.9L7-7H6L8 0z"/>
+</defs>
+<path fill="url(#sky)" d="M0 0h640v190H0z"/>
+<circle cx="443" cy="91" r="104" fill="url(#sun)"/><circle cx="443" cy="91" r="34" fill="#fff0cd"/>
+<path fill="#fff" opacity=".48" d="M39 22h1v1h-1zm99 26h2v2h-2zm75-20h2v2h-2zm74 23h1v1h-1zm54-37h2v2h-2zm61 12h2v2h-2zm87 9h1v1h-1zm68-22h2v2h-2zm55 30h2v2h-2z"/>
+<path fill="#b585bc" d="M0 147V52l60 35 51-10 74 19 39-14 59-17 23 16 12-2 72 40 34-7 30 6 66-38 35-5 42-32 43 8v96Z"/>
+<path fill="#7a67af" d="M0 145V42l90 36 27-5 61 41 82-21 30 18 45-14 83 36 81-26 28-24 12 2 65-41 36-20v121Z"/>
+<path fill="#564f9e" d="M0 145V56l89 33 49 29 81-8 23 11 24-2 34 14 19-3 47 13 111-9 62-26 36-9 65-38v84Z"/>
+<path fill="url(#lake)" d="M0 143h640v47H0z"/>
+<path stroke="#ffe1b1" stroke-width="2" d="M407 149h60m-30 6h26m-68 6h50m-17 9h39m-94 10h66"/>
+<g fill="url(#near)"><path d="M0 62l120 52 73 22 48 4 69 14-83 2 150 34H0zm640 39-78 37-83 14 104 6-110 32h167Z"/></g>
+<g fill="#202862"><use href="#pine" x="149" y="128"/><use href="#pine" x="129" y="121"/><use href="#pine" x="140" y="125"/><use href="#pine" x="55" y="92"/><use href="#pine" x="119" y="120"/><use href="#pine" x="93" y="110"/><use href="#pine" x="105" y="113"/></g>
+<path fill="#121c4e" d="M0 112l132 49 134 29H0zm640 28-88 50h88Z"/>
+</svg>

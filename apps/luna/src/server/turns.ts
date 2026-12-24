@@ -25,11 +25,13 @@ import {
   type RunInfo,
   type RunnableAgent,
   type Session,
+  SourceLedger,
   splitlines,
   strip,
   type TaskInfo,
 } from "@luna/core";
 import {
+  AnswerSources,
   ImageBlock,
   type Material,
   type MaterialReading,
@@ -42,13 +44,18 @@ import {
   type TurnEvent,
   toolCalls,
   UserHistoryMessage,
+  userMessage,
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
+import { ATTACHMENT_TEXT_LIMIT } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
+import { attachmentBudget } from "../materials/passages.ts";
+import { discardStaleSearchCursor } from "../materials/search.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
+import { ocrContext } from "./ocr-input.ts";
 import { restorePersonal } from "./personal.ts";
 import { hasHistory } from "./profiles.ts";
 import {
@@ -140,6 +147,7 @@ function bodyImages(raw: unknown): ImageBlock[] | null {
 interface MaterialRequest {
   key: string;
   ids: string[];
+  ocrIds: string[];
   readings: Readonly<Record<string, MaterialReading>>;
   fingerprint: string;
 }
@@ -148,14 +156,22 @@ function materialRequest(
   body: Record<string, unknown>,
   images: ImageBlock[],
 ): MaterialRequest | Response | null {
-  if (!("material_ids" in body || "client_message_id" in body || "material_readings" in body))
+  if (
+    !(
+      "material_ids" in body ||
+      "client_message_id" in body ||
+      "material_readings" in body ||
+      "ocr_ids" in body
+    )
+  )
     return null;
   const parsed = MaterialSendFields.safeParse(body);
   if (!parsed.success || typeof body.content !== "string" || !parsed.data.client_message_id) {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
   const ids = (parsed.data.material_ids ?? []).map((id) => id.toLowerCase());
-  if (!body.content.trim() && ids.length === 0 && images.length === 0) {
+  const ocrIds = parsed.data.ocr_ids ?? [];
+  if (!body.content.trim() && ids.length === 0 && images.length === 0 && !ocrIds.length) {
     return Response.json({ error: "bad_request" }, { status: 400 });
   }
   const readings = Object.fromEntries(
@@ -174,9 +190,10 @@ function materialRequest(
       }),
     );
   }
+  if (ocrIds.length) fields.push({ ocrIds });
   if (body.literal_summary === true) fields.push("literal_summary");
   const fingerprint = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-  return { key: parsed.data.client_message_id.toLowerCase(), ids, readings, fingerprint };
+  return { key: parsed.data.client_message_id.toLowerCase(), ids, ocrIds, readings, fingerprint };
 }
 
 function materialError(err: unknown): Response | null {
@@ -221,6 +238,8 @@ async function start(
   if (images === null) return Response.json({ error: "bad_request" }, { status: 400 });
   const submission = materialRequest(body, images);
   if (submission instanceof Response) return submission;
+  if (submission?.ocrIds.length && (images.length || origin !== "message" || body.literal_summary))
+    return Response.json({ error: "bad_request" }, { status: 400 });
   if (submission !== null && state.log.info(sessionId) === null) {
     return Response.json({ error: "not_found" }, { status: 404 });
   }
@@ -303,7 +322,11 @@ async function launch(
   const deps = state.turnDeps;
   const store = state.materials;
   const turnId = randomUUID();
+  const sources = new SourceLedger();
   let materials: Material[] = [];
+  let ocrBudget = 0;
+  let ocrCaption: string | undefined;
+  let ocrInputs: string[] = [];
   let reserved = false;
   const interrupt = () => {
     if (submission !== null && reserved)
@@ -326,6 +349,11 @@ async function launch(
         (runtime.hasPendingContext || hasHistory(state, sessionId))
       )
         return Response.json({ error: "profile_conflict" }, { status: 409 });
+      if (submission.ocrIds.length) {
+        ocrInputs = state.ocr.inputs(sessionId, submission.ocrIds);
+        // Выбор распознавания заменяет отправку скана даже при наличии его в черновике.
+        submission.ids = submission.ids.filter((id) => !ocrInputs.includes(id));
+      }
       materials = store.resolveAttachments(sessionId, submission.ids);
       for (const { id, mediaType } of materials) {
         if (
@@ -368,6 +396,13 @@ async function launch(
             });
     if (submission !== null) {
       if (
+        submission.ocrIds.length &&
+        (bundle.assignments?.addressed() ||
+          prepared.images.length ||
+          materials.some((item) => item.mediaType.startsWith("image/")))
+      )
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      if (
         (materials.some((item) => item.mediaType.startsWith("image/")) ||
           images.length > 0 ||
           prepared.images.length > 0) &&
@@ -388,19 +423,50 @@ async function launch(
         );
       }
       reserved = true;
+      const limit =
+        submission.ocrIds.length || materials.some((item) => !item.mediaType.startsWith("image/"))
+          ? attachmentBudget(
+              bundle.agent,
+              runtime.session,
+              userMessage(prepared.text, [
+                ...prepared.images,
+                ...images,
+                ...materials
+                  .filter((item) => item.mediaType.startsWith("image/"))
+                  .map(
+                    (item): ImageBlock => ({ type: "image", media_type: item.mediaType, data: "" }),
+                  ),
+              ]),
+            )
+          : undefined;
+      const budget = Math.min(limit ?? ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT);
       const attachments = await attachmentContext(
         store,
         sessionId,
         materials,
         submission.readings,
+        {
+          sources,
+          turnId,
+          limit: submission.ocrIds.length ? Math.floor(budget / 2) : limit,
+        },
       ).catch((err: unknown) => {
         if (err instanceof MaterialStoreError && err.status === 413) throw err;
         throw new MaterialStoreError(500, "material_read_failed");
       });
       prepared.text += attachments.text;
+      if (submission.ocrIds.length) ocrBudget = budget - [...attachments.text].length;
       images.push(...attachments.images);
     }
     await deps.beforeTurn(runtime.state);
+    if (submission?.ocrIds.length) {
+      const pages = await state.ocr.evidence(state, sessionId, submission.ocrIds);
+      prepared.text += ocrContext(pages, sessionId, turnId, sources, ocrBudget);
+      if (!body.content.trim()) {
+        const names = new Set(pages.map((page) => page.displayName));
+        ocrCaption = `Распознано · ${[...names].join(", ")}`;
+      }
+    }
   } catch (err) {
     interrupt();
     const response = materialError(err);
@@ -416,7 +482,7 @@ async function launch(
     runtime.reloadRequested = false;
     const titleLine =
       submission !== null && !String(body.content).trim()
-        ? (materials[0]?.displayName ?? prepared.titleLine)
+        ? (materials[0]?.displayName ?? ocrCaption ?? prepared.titleLine)
         : prepared.titleLine;
     const label = makeTitle(titleLine);
     if (!runtime.session.title) state.log.setTitle(sessionId, label);
@@ -433,14 +499,20 @@ async function launch(
                   ...input,
                   submission: {
                     turnId,
-                    originalText: body.content as string,
-                    materials,
+                    sources,
+                    originalText: ocrCaption ?? (body.content as string),
+                    transientModelMessage: submission.ocrIds.length > 0,
+                    materials: materials.map((item) => {
+                      const reading = submission.readings[item.id];
+                      return reading ? { ...item, reading } : item;
+                    }),
                     accept: () =>
                       store.acceptSubmission(
                         sessionId,
                         submission.key,
                         turnId,
                         submission.readings,
+                        ocrInputs,
                       ),
                   },
                 },
@@ -772,9 +844,10 @@ function hiddenTurns(records: readonly EventRecord[]): Set<string> {
 
 export type HistoryEntry =
   | UserHistoryMessage
-  | { role: "assistant"; content: string; author?: TurnAuthor }
+  | ({ role: "assistant"; content: string; author?: TurnAuthor } & AnswerSources)
   | {
       role: "tool";
+      author?: TurnAuthor;
       name: string;
       call_id?: string;
       run_id?: string;
@@ -794,7 +867,10 @@ const isCancelledNotice = (e: HistoryEntry | undefined) =>
  * закончился без клиента. Показывается весь разговор (компакция укорачивает только контекст
  * модели); отменённые ходы — нет.
  */
-export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] {
+export function historyEntries(
+  records: readonly EventRecord[],
+  includeTurnIds = false,
+): HistoryEntry[] {
   const hidden = hiddenTurns(records);
   const calls = new Map<string, { name?: string; args?: Record<string, unknown> }>();
   const entries: HistoryEntry[] = [];
@@ -849,13 +925,21 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
       if (message.role === "user") {
         const parsed = UserHistoryMessage.safeParse({
           role: "user",
+          ...(includeTurnIds && turn ? { turnId: turn } : {}),
           content: text,
           ...(rec.payload.materials === undefined ? {} : { materials: rec.payload.materials }),
         });
         if (parsed.success && (text || parsed.data.materials?.length)) entries.push(parsed.data);
         else if (text) entries.push({ role: "user", content: text });
       } else if (text) {
-        entries.push({ role: "assistant", content: text, ...(author ? { author } : {}) });
+        const sources = AnswerSources.safeParse(rec.payload).data;
+        discardStaleSearchCursor(sources?.coverage);
+        entries.push({
+          role: "assistant",
+          content: text,
+          ...sources,
+          ...(author ? { author } : {}),
+        });
       }
       for (const call of toolCalls(message))
         calls.set(call.id, { name: call.name, args: call.args });
@@ -867,11 +951,22 @@ export function historyEntries(records: readonly EventRecord[]): HistoryEntry[] 
       const name = result.name || call.name || "";
       const path = result.is_error ? undefined : outputDocumentPath(name, call.args ?? {});
       const text =
-        name === "read_attachment" && !result.is_error
-          ? "прочитано вложение"
-          : strip(resultText(result));
+        name === "search_documents"
+          ? "поиск в документах"
+          : name === "read_file"
+            ? "прочитан файл"
+            : name === "grep"
+              ? "поиск в файлах"
+              : name === "read_attachment"
+                ? !result.is_error
+                  ? "прочитано вложение"
+                  : resultText(result) === "attachment not found"
+                    ? "attachment not found"
+                    : "не удалось прочитать вложение"
+                : strip(resultText(result));
       entries.push({
         role: "tool",
+        ...(author ? { author } : {}),
         name,
         ...(name === "task" || name === "delegate"
           ? {
@@ -1077,7 +1172,9 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     if (error !== null) return error;
     const runtime = await runtimeFor(state.runtimes, sessionId, workdir || ".");
     if (runtime instanceof Response) return runtime;
-    return c.json({ messages: historyEntries(runtime.session.records()) });
+    return c.json({
+      messages: historyEntries(runtime.session.records(), c.req.query("turnIds") === "1"),
+    });
   });
 
   // Папку берём только из журнала. Чтение истории не должно запускать MCP и модель.

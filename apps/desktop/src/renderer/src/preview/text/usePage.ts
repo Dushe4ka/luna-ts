@@ -59,8 +59,8 @@ function connect(source: Source, range: RangeSource | undefined, receive: (reply
   return {
     request(query: Query, id: number) {
       if (active && !local) close();
-      const { name, encoding, separator, header, tail } = source;
-      const input: Input = local ? source : { size, name, encoding, separator, header, tail };
+      const { blob: _blob, ...options } = source;
+      const input: Input = local ? source : { size, ...options };
       const request: Request = first ? { source: input, query, id } : { query, id };
       first = false;
       if (local) {
@@ -94,11 +94,11 @@ function connect(source: Source, range: RangeSource | undefined, receive: (reply
 
 export function usePage(view: View) {
   const { range } = view;
-  const { blob, name, encoding, separator, header } = view.source;
+  const { blob, name, encoding, separator, header, plain = false } = view.source;
   // «В конец» меняет только страницу, индекс всего лога уже есть.
   const source = useMemo(
-    () => ({ blob, name, encoding, separator, header, tail: false }),
-    [blob, name, encoding, separator, header],
+    () => ({ blob, name, encoding, separator, header, plain, tail: false }),
+    [blob, name, encoding, separator, header, plain],
   );
   const connection = useRef<ReturnType<typeof connect> | null>(null);
   const pending = useRef({ id: 0, query: view.query });

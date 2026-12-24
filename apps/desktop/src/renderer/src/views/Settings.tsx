@@ -171,7 +171,7 @@ export function Settings({
       panel = <Projects client={client} />;
       break;
     case "preview":
-      panel = <Preview />;
+      panel = <Preview client={client} />;
       break;
     case "appearance":
       panel = <Appearance theme={theme} {...appearance} />;

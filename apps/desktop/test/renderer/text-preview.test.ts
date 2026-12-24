@@ -242,3 +242,50 @@ test("TSV с CRLF на границе и многострочной запись
   expect(page).toMatchObject({ separator: "\t", limited: false, total: 1025 });
   expect(page.rows[0]).toMatchObject({ number: 1026, cells: ["1", "первая\r\nвторая"] });
 });
+
+test("Длинная строка LOG через несколько блоков и разрыв CRLF сохраняют адрес при переходе", async () => {
+  const prefix = `${"a\n".repeat(100)}начало`;
+  const fill = "x".repeat(3 * BLOCK - new Blob([prefix]).size - 1);
+  const text = `${prefix}${fill}\r\nERROR оплата`;
+  const read = await openDocument(source(text, { name: "checkout.log", plain: true }));
+  const page = await read({ ...query, row: 102 });
+  expect(page.total).toBe(102);
+  expect(page.rows.at(-1)).toMatchObject({ number: 102, cells: ["ERROR оплата"] });
+  const line = (await read({ ...query, row: 101 })).rows[0]?.cells[0];
+  expect(line?.startsWith("начало")).toBe(true);
+  expect(line?.endsWith("…")).toBe(true);
+  expect(line?.length).toBeLessThan(8192);
+});
+
+test("Сокращение строки источника на границе эмодзи не разрывает символ и не дублирует многоточие", async () => {
+  const start = "x".repeat(4095);
+  const read = await openDocument(
+    source(`${start}🌙${"y".repeat(BLOCK)}`, { name: "checkout.log", plain: true }),
+  );
+  expect((await read(query)).rows[0]?.cells[0]?.slice(-3)).toBe("xx…");
+});
+
+test("LOG ищет по полной строке на стыке блоков и сохраняет индекс при перелистывании", async () => {
+  const blob = new Blob([
+    "a\n".repeat(100),
+    "x".repeat(BLOCK * 2 - 203),
+    " ERROR Цена 18742",
+    "\r\nконец",
+  ]);
+  const { blob: _blob, ...options } = source("", { name: "a.log", plain: true });
+  const offsets: number[] = [];
+  const read = await openDocument({ ...options, size: blob.size }, async (offset, length) => {
+    offsets.push(offset);
+    return blob.slice(offset, offset + length).arrayBuffer();
+  });
+  const count = offsets.length;
+  const filter = { ...query, search: "error цена", errors: true };
+  const hit = await read(filter);
+  expect(hit.matches).toBe(1);
+  expect(hit.rows[0]?.number).toBe(101);
+  expect(hit.rows[0]?.cells[0]).toContain("ERROR Цена 18742");
+  expect(hit.rows[0]?.cells[0]?.length).toBeLessThan(8192);
+  await read({ ...filter, page: -1 });
+  expect(offsets.length).toBe(count);
+  expect((await read({ ...query, row: 102 })).rows.at(-1)?.number).toBe(102);
+});

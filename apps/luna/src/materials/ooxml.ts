@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import { hiddenXlsxColumns, hiddenXlsxRow, skipOfficeContent, XLSX_COLUMNS } from "@luna/protocol";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { Inflate } from "fflate";
 import { invalidMaterial, MaterialParserError } from "./process.ts";
@@ -228,6 +229,7 @@ function children(node: XmlNode | undefined, name: string): XmlNode[] {
 
 function* descendants(node: XmlNode, name: string): Generator<XmlNode> {
   for (const item of node.children) {
+    if (skipOfficeContent(item.name)) continue;
     if (item.name === name) yield item;
     else yield* descendants(item, name);
   }
@@ -302,6 +304,7 @@ function docx(archive: OfficeArchive, part: string, add: AddSegment): void {
     if (node.name === "t") return text(node);
     if (node.name === "tab") return "\t";
     if (node.name === "br" || node.name === "cr") return "\n";
+    if (skipOfficeContent(node.name)) return "";
     return node.children.map(paragraphText).join("");
   };
   const walk = (node: XmlNode) => {
@@ -316,7 +319,7 @@ function docx(archive: OfficeArchive, part: string, add: AddSegment): void {
         );
         add(`table:${table}:row:${++row}`, cells.join("\t"));
       }
-    } else {
+    } else if (!skipOfficeContent(node.name)) {
       for (const item of node.children) walk(item);
     }
   };
@@ -340,27 +343,42 @@ function xlsx(archive: OfficeArchive, part: string, add: AddSegment): void {
   const shared = strings
     ? children(xml(archive, targetPath(strings, part), "sst"), "si").map(richString)
     : [];
+  const names = new Set<string>();
   for (const sheet of children(child(book, "sheets"), "sheet")) {
+    if ((sheet.attributes.state ?? "visible") !== "visible") continue;
     const name = sheet.attributes.name;
-    if (!name) invalidMaterial();
+    if (!name?.trim() || name.length > 255 || names.has(name)) invalidMaterial();
+    names.add(name);
     const worksheet = xml(archive, relatedPart(rels, sheet, part, "worksheet"), "worksheet");
+    const defaults = child(worksheet, "sheetFormatPr")?.attributes;
+    const excluded = hiddenXlsxColumns(
+      children(worksheet, "cols").flatMap((group) =>
+        children(group, "col").map((col) => col.attributes),
+      ),
+      defaults,
+    );
+    if (!excluded) invalidMaterial();
     let rowNumber = 0;
     for (const row of children(child(worksheet, "sheetData"), "row")) {
-      rowNumber = row.attributes.r === undefined ? rowNumber + 1 : Number(row.attributes.r);
-      if (!Number.isSafeInteger(rowNumber) || rowNumber < 1) invalidMaterial();
+      const next = row.attributes.r === undefined ? rowNumber + 1 : Number(row.attributes.r);
+      if (!Number.isInteger(next) || next <= rowNumber || next > 1_048_576) invalidMaterial();
+      rowNumber = next;
+      if (hiddenXlsxRow(row.attributes, defaults)) continue;
       let column = 0;
       for (const cell of children(row, "c")) {
         let address = cell.attributes.r;
         if (address === undefined) {
           address = `${columnName(++column)}${rowNumber}`;
         } else {
-          const prefix = /^([A-Z]{1,3})[1-9][0-9]*$/.exec(address)?.[1];
-          if (!prefix) invalidMaterial();
-          column = Array.from(prefix).reduce(
+          const match = /^([A-Z]{1,3})([1-9][0-9]*)$/.exec(address);
+          if (!match?.[1] || Number(match[2]) !== rowNumber) invalidMaterial();
+          column = Array.from(match[1]).reduce(
             (sum, letter) => sum * 26 + letter.charCodeAt(0) - 64,
             0,
           );
         }
+        if (column > XLSX_COLUMNS) invalidMaterial();
+        if (excluded[column]) continue;
         let value = text(child(cell, "v"));
         if (cell.attributes.t === "s" && value !== "") {
           const index = Number(value);
@@ -369,7 +387,8 @@ function xlsx(archive: OfficeArchive, part: string, add: AddSegment): void {
         }
         const inline = child(cell, "is");
         if (cell.attributes.t === "inlineStr" && inline) value = richString(inline);
-        add(`sheet:${name}!${address}`, value);
+        // ABI v1 хранит строку. Адрес идёт первым, всё после него — имя листа целиком.
+        add(`cell:${address}:${name}`, value);
       }
     }
   }

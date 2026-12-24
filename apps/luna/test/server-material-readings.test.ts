@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { LunaClient, type SendTurnOptions } from "@luna/client";
 import { FakeProvider, Session, toAbsPath } from "@luna/core";
 import { type MaterialReading, messageText } from "@luna/protocol";
+import { acceptedReading } from "../src/materials/passages.ts";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
 import { cleanup, type MakeAppOptions, makeApp, makeEnv } from "./support/server.ts";
 
@@ -71,12 +72,14 @@ test("CSV и TSV: настройки в контексте, продолжени
     expect(context).toContain(JSON.stringify(csv));
     expect(context).toContain(JSON.stringify(tsv));
     expect(context).toContain("А".repeat(200));
-    expect(context).toContain("Я\t🐈");
+    expect(context).toContain("[S2] Я\t[S3] 🐈");
     expect(context).not.toContain("auto index");
-    const page = /Attachment [\w-]+:\n(А+)\nUse read_attachment with offset (\d+)/u.exec(context);
+    const page = /Attachment [\w-]+:\n\[S1\] (А+)\nUse read_attachment with offset (\d+)/u.exec(
+      context,
+    );
     expect(page?.[1]?.length).toBe(Number(page?.[2]));
     expect(requests?.[1]?.messages.find(({ role }) => role === "tool")?.content[0]).toMatchObject({
-      content: [{ type: "text", text: '{"text":"А;Я","nextOffset":null,"locators":["text"]}' }],
+      content: [{ type: "text", text: '{"text":"[S4] А;[S5] Я","nextOffset":null}' }],
     });
     const repeat = (materialReadings: Record<string, MaterialReading>) =>
       client.background(id, "таблицы", tmp, { ...options, materialReadings });
@@ -96,6 +99,9 @@ test("CSV и TSV: настройки в контексте, продолжени
     await shutdown(app);
     app = makeApp(env);
     expect(app.state.log.delete(id)).toBe(true);
+    const fork = Session.open(app.state.log, child.id);
+    expect(acceptedReading(fork, a)).toEqual(csv);
+    expect(acceptedReading(fork, b)).toEqual(tsv);
     expect(await app.state.materials.readIndex(child.id, b)).toEqual([
       { locator: "text", text: "Я\t🐈" },
     ]);

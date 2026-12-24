@@ -20,6 +20,7 @@ import {
   CanvasVersion,
   type CommandInfo,
   type CommandResultWire,
+  ConversationFork,
   ExtensionChange,
   ExtensionList,
   ImportReview,
@@ -28,6 +29,14 @@ import {
   Material,
   MaterialList,
   type MaterialReading,
+  OcrIds,
+  OcrPages,
+  OcrPreparation,
+  OcrResult,
+  OcrSelection,
+  OcrSettings,
+  OcrSource,
+  OcrStatus,
   type Permissions,
   PluginAction,
   PluginChange,
@@ -67,6 +76,7 @@ import {
   type SettingsPatch,
   SkillDocument,
   SkillOperation,
+  SourceResolution,
   type StreamEvent,
   Submission,
   type TurnEvent,
@@ -152,6 +162,7 @@ export interface MaterialSendOptions {
 }
 
 export interface SendOptions extends MaterialSendOptions {
+  ocrIds?: readonly string[];
   workdir: string;
   images?: readonly WireImage[];
   /** Перечитать конфигурацию агента после хода (`reload_after`). */
@@ -215,7 +226,7 @@ interface Call {
   done(): void;
 }
 
-type RequestSpec = { query?: Record<string, string> } & ({ file: File } | { body?: JsonObject });
+type RequestSpec = { query?: Record<string, string> } & ({ file: Blob } | { body?: JsonObject });
 
 function materialFields(options: MaterialSendOptions): JsonObject {
   return {
@@ -543,6 +554,23 @@ export class LunaClient {
     return { id, workdir };
   }
 
+  async forkConversation(
+    id: string,
+    workdir: string,
+    turnId: string,
+    mode: "edit" | "branch",
+  ): Promise<ConversationFork> {
+    return validated(
+      ConversationFork,
+      await this.json("POST", `/sessions/${seg(id)}/fork`, { body: { workdir, turnId, mode } }),
+      "conversation fork",
+    );
+  }
+
+  async trashBranch(id: string, restore: boolean): Promise<void> {
+    await this.json("POST", `/sessions/${seg(id)}/branch-trash`, { body: { restore } });
+  }
+
   /** Изменить название чата, сохранив историю и время последнего хода. */
   async renameSession(id: string, title: string): Promise<void> {
     await this.json("PATCH", `/sessions/${seg(id)}`, { body: { title } });
@@ -652,9 +680,12 @@ export class LunaClient {
   }
 
   /** Записи транскрипта, старые первыми. */
-  async history(sessionId: string, workdir: string): Promise<JsonObject[]> {
+  async history(sessionId: string, workdir: string, turnIds = false): Promise<JsonObject[]> {
     const path = `/sessions/${seg(sessionId)}/messages`;
-    return field(await this.json("GET", path, { query: { workdir } }), "messages") as JsonObject[];
+    return field(
+      await this.json("GET", path, { query: { workdir, ...(turnIds ? { turnIds: "1" } : {}) } }),
+      "messages",
+    ) as JsonObject[];
   }
 
   async agentActivity(sessionId: string): Promise<AgentActivity> {
@@ -833,6 +864,75 @@ export class LunaClient {
     return validated(ExtensionList, await this.json("POST", path, { body }, 120_000), "extensions");
   }
 
+  async ocrStatus(): Promise<OcrStatus> {
+    return validated(OcrStatus, await this.json("GET", "/ocr"), "OCR status");
+  }
+
+  async installOcrPack(pack: Blob): Promise<OcrStatus> {
+    const data = await this.json("POST", "/ocr/pack", { file: pack }, 120_000);
+    return validated(OcrStatus, data, "OCR status");
+  }
+
+  async removeOcrPack(): Promise<OcrStatus> {
+    return validated(OcrStatus, await this.json("DELETE", "/ocr/pack"), "OCR status");
+  }
+
+  async configureOcr(settings: OcrSettings): Promise<OcrStatus> {
+    const body = validated(OcrSettings, settings, "OCR settings");
+    return validated(OcrStatus, await this.json("POST", "/ocr/settings", { body }), "OCR status");
+  }
+
+  async ocrPages(sessionId: string, source: OcrSource): Promise<OcrResult[]> {
+    const body = validated(OcrSource, source, "OCR source");
+    const path = `/sessions/${seg(sessionId)}/ocr/pages`;
+    return validated(OcrPages, await this.json("POST", path, { body }), "OCR pages").pages;
+  }
+
+  async clearOcr(sessionId: string, source: OcrSource): Promise<void> {
+    const body = validated(OcrSource, source, "OCR source");
+    await this.requestText("POST", `/sessions/${seg(sessionId)}/ocr/clear`, { body });
+  }
+
+  /** Отправляем только PNG. Билет связан с проверенным источником и действует один раз. */
+  async recognizeOcrPage(
+    sessionId: string,
+    source: OcrSource,
+    page: number,
+    png: Blob,
+    signal?: AbortSignal,
+  ): Promise<OcrResult> {
+    if (!png.size || png.size > 16 * 1024 * 1024)
+      throw new ServerError("Недопустимый размер страницы OCR.");
+    signal?.throwIfAborted();
+    const hash = await crypto.subtle.digest("SHA-256", await png.arrayBuffer());
+    const rasterHash = Array.from(new Uint8Array(hash), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+    const body = validated(OcrSelection, { ...source, page, rasterHash }, "OCR selection");
+    const base = `/sessions/${seg(sessionId)}/ocr`;
+    const data = await this.json("POST", `${base}/prepare`, { body }, 60_000, signal);
+    const ready = validated(OcrPreparation, data, "OCR preparation");
+    if ("result" in ready) return ready.result;
+    const path = `${base}/page/${ready.ticket}`;
+    const result = await this.json("POST", path, { file: png }, 120_000, signal);
+    return validated(OcrResult, result, "OCR result");
+  }
+
+  /** Разрешить сохранённую ссылку по ID без пути или адреса фрагмента от клиента. */
+  async resolveSource(sessionId: string, sourceId: string): Promise<SourceResolution> {
+    const path = `/sessions/${seg(sessionId)}/sources/${seg(sourceId)}`;
+    return validated(SourceResolution, await this.json("GET", path), "source resolution");
+  }
+
+  /** Повторная проверка прав Desktop без загрузки содержимого документа. */
+  async projectSourceSession(sessionId: string, key: string) {
+    const data = await this.json("GET", `/sessions/${seg(sessionId)}/source-previews/${seg(key)}`);
+    const { workdir, materials } = data;
+    if (typeof workdir !== "string") return;
+    if (materials === null) return { workdir };
+    if (typeof materials === "string") return { workdir, materials };
+  }
+
   /** Черновики, отправленные входы и опубликованные результаты. */
   async listMaterials(sessionId: string): Promise<MaterialList> {
     const path = `/sessions/${seg(sessionId)}/materials`;
@@ -973,6 +1073,7 @@ export class LunaClient {
       workdir: options.workdir,
       ...materialFields(options),
     };
+    if (options.ocrIds?.length) body.ocr_ids = validated(OcrIds, options.ocrIds, "OCR IDs");
     if (options.images?.length) body.images = [...options.images];
     if (options.reloadAfter) body.reload_after = true;
     if (options.literalSummary) body.literal_summary = true;

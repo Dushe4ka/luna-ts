@@ -26,7 +26,9 @@ import { canvasRoutes } from "./canvas.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
 import { extensionRoutes } from "./extensions.ts";
+import { registerForks } from "./forks.ts";
 import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
+import { type OcrPolicy, OcrService, ocrRoutes } from "./ocr.ts";
 import { permissionRoutes } from "./permissions.ts";
 import { pluginRoutes } from "./plugins.ts";
 import { profileRoutes } from "./profiles.ts";
@@ -36,6 +38,7 @@ import { reviewRoutes, withTaskTrust } from "./review.ts";
 import { RuntimeRegistry, type SessionBuild, type SessionRuntime } from "./runtime.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { settingsRoutes } from "./settings.ts";
+import { sourceRoutes } from "./sources.ts";
 import { stateRoutes } from "./state.ts";
 import { StatusHub, statusRoutes } from "./status.ts";
 import type { TrustCheck } from "./trust.ts";
@@ -59,6 +62,7 @@ export interface ServerState {
   reviewGit: Pick<typeof reviewGit, "readReview" | "performReview" | "createTaskTree">;
   readonly materials: MaterialStore;
   readonly materialJobs: MaterialJobs;
+  readonly ocr: OcrService;
   readonly manager: AgentManager;
   readonly runtimes: RuntimeRegistry;
   /** `null` — проверки доверия нет (тесты, встраивание). */
@@ -125,6 +129,8 @@ export interface CreateAppOptions {
   providerFetch?: FetchLike;
   /** Позволяет тестировать очередь без подпроцесса разбора. */
   materialExtractor?: MaterialExtractor;
+  /** Только доверенная конфигурация хоста. */
+  ocr?: OcrPolicy;
 }
 
 /** SHA-256 строки: сравниваются дайджесты равной длины. */
@@ -165,6 +171,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     log,
     materials,
     materialJobs,
+    ocr: new OcrService(log, opts.env, opts.ocr),
     manager,
     runtimes,
     // создаётся при старте: разбор запусков, прерванных падением, — до первого клиента
@@ -194,12 +201,15 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   });
   app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
   sessionRoutes(app, state);
+  registerForks(app, state);
   canvasRoutes(app, state);
   reviewRoutes(app, state);
   extensionRoutes(app, state);
   pluginRoutes(app, state);
   profileRoutes(app, state);
   materialRoutes(app, state);
+  sourceRoutes(app, state);
+  ocrRoutes(app, state);
   credentialRoutes(app, state);
   turnRoutes(app, state);
   stateRoutes(app, state);
@@ -277,6 +287,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
   state.status.stop();
+  await state.ocr.stop();
   await state.manager.shutdown();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();

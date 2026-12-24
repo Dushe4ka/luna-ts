@@ -30,6 +30,19 @@ export class TableReadings {
     return false;
   }
 
+  private readonly bindings = new Set<() => void>();
+
+  getId(file: File) {
+    return this.ids.get(file);
+  }
+
+  subscribeBindings = (notify: () => void) => {
+    this.bindings.add(notify);
+    return () => {
+      this.bindings.delete(notify);
+    };
+  };
+
   bind(file: File, id: string) {
     if (this.ids.get(file) === id) return;
     this.ids.set(file, id);
@@ -38,6 +51,7 @@ export class TableReadings {
       this.local.delete(file);
       this.store(id, pending);
     }
+    for (const notify of this.bindings) notify();
   }
 
   private store(id: string, reading: MaterialReading | null) {

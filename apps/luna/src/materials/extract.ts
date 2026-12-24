@@ -57,7 +57,11 @@ export async function extractMaterial(
   if (format === undefined) invalidMaterial();
   await acquire(signal);
   try {
-    return await parseMaterial({ abi: MATERIAL_PARSER_ABI, path, format }, { signal });
+    const segments = await parseMaterial({ abi: MATERIAL_PARSER_ABI, path, format }, { signal });
+    if (format === "csv" && mediaType.toLowerCase().startsWith("text/tab-separated-values")) {
+      for (const segment of segments) segment.locator = segment.locator.replace(/^csv:/, "tsv:");
+    }
+    return segments;
   } finally {
     const next = waiting.values().next().value;
     if (next === undefined) active--;
@@ -116,7 +120,7 @@ export async function runMaterialParser(
     let replySize = 64;
     const segments: MaterialSegment[] = [];
     const add = (locator: string, text: string) => {
-      if (!text.trim()) return;
+      if (!text.trim() && !locator.endsWith(":no_text")) return;
       for (const _ of text) {
         if (++count > MAX_TEXT) throw new MaterialParserError("limit");
       }
@@ -129,7 +133,7 @@ export async function runMaterialParser(
       const { parsePdf } = await import("./pdf.ts");
       const [flag, worker] = argv;
       if (flag !== "--worker" || !worker) invalidMaterial();
-      await parsePdf(data, worker, add);
+      await parsePdf(data, worker, add, request.countPdfPages === true);
     } else if (format === "docx" || format === "xlsx" || format === "pptx") {
       const { parseOffice } = await import("./ooxml.ts");
       parseOffice(data, format, add);
@@ -137,7 +141,7 @@ export async function runMaterialParser(
       const { parseTextOrImage } = await import("./text.ts");
       parseTextOrImage(data, format, add);
     }
-    if (!image && segments.length === 0) throw new MaterialParserError("no_text");
+    if (!image && count === 0) throw new MaterialParserError("no_text");
     out(JSON.stringify({ abi: MATERIAL_PARSER_ABI, ok: true, segments }));
   } catch (cause) {
     const error = cause instanceof MaterialParserError ? cause : new MaterialParserError("corrupt");

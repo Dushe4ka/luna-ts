@@ -373,6 +373,9 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         onText={setText}
         files={files}
         answer={error || data.answer}
+        viewedSources={error ? undefined : data.viewedSources}
+        citations={error ? undefined : data.citations}
+        onSource={(citation) => command({ type: "history", sourceId: citation.sourceId })}
         micAvailable={mic}
         listening={listening}
         onAction={(action, index) => void act(action, index)}

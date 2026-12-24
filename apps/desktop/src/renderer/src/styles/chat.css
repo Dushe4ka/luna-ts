@@ -119,13 +119,13 @@
 .feed__margin .profile-avatar {
   display: block;
   position: sticky;
-  top: 0;
+  top: var(--fade);
   z-index: 1;
 }
 .feed__margin::after {
   content: "";
   position: absolute;
-  top: 44px;
+  top: 20px;
   bottom: var(--space-1);
   left: 50%;
   width: 1px;
@@ -790,73 +790,12 @@ details[open] > .disclosure::before {
   color: var(--text-3);
 }
 
-/* ---------- «Думает» ---------- */
-
-.thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  max-width: var(--bubble-max);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-l);
-  border-top-left-radius: var(--radius-s);
-  background: var(--bubble-luna);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
-}
-
-.thinking__dots {
-  display: inline-flex;
-  gap: var(--space-1);
-}
-
-.thinking__dots i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ai);
-  opacity: 0.85;
-  animation: thinking-dot calc(var(--dur) * 5) var(--ease) infinite;
-}
-
-.thinking__dots i:nth-child(2) {
-  animation-delay: calc(var(--dur) * 0.6);
-}
-
-.thinking__dots i:nth-child(3) {
-  animation-delay: calc(var(--dur) * 1.2);
-}
-
-@keyframes thinking-dot {
-  0%,
-  70%,
-  100% {
-    opacity: 0.35;
-  }
-  35% {
-    opacity: 1;
-  }
-}
-
-.thinking__text {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-2);
-  font-size: var(--fs-13);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* «Меньше движения»: точки и пульс неподвижны и хорошо видны. */
 @media (prefers-reduced-motion: reduce) {
-  .thinking__dots i,
   .step__pulse {
     animation: none;
   }
 }
 
-:root[data-motion="reduce"] .thinking__dots i,
 :root[data-motion="reduce"] .step__pulse {
   animation: none;
 }

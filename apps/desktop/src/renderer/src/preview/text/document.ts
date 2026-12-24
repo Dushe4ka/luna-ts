@@ -17,6 +17,8 @@ type Encoding = keyof typeof encodings;
 export interface Source {
   blob: Blob;
   name: string;
+  /** Номера grep и старых вложений относятся к физическим строкам. */
+  plain?: boolean;
   encoding: Encoding | "auto";
   separator: Separator | "auto";
   header: boolean;
@@ -27,9 +29,12 @@ export interface Query {
   errors: boolean;
   sort: { column: number; direction: 1 | -1 } | null;
   page: number;
+  /** Исходная нумерация, включая строку заголовка CSV. */
+  row?: number;
 }
 export interface Page {
   markdown?: string;
+  part?: { number: number; index: number; total: number };
   encoding: Encoding;
   separator: Separator | null;
   columns: { index: number; title: string }[];
@@ -60,15 +65,22 @@ function numeric(value: string) {
 export type Input = Source | (Omit<Source, "blob"> & { size: number });
 export type ReadBlock = (offset: number, length: number) => Promise<ArrayBuffer>;
 
-function* lines(text: string, partial: boolean) {
+const LINE_PREVIEW = 4096;
+
+function boundary(text: string, index: number) {
+  return /[\uDC00-\uDFFF]/.test(text[index] ?? "") ? index - 1 : index;
+}
+
+function* lines(text: string, partial: boolean, prefix: string[]) {
+  const line = (value: string) => (start === 0 && prefix.length ? prefix.join("") + value : value);
   let start = 0;
   for (const match of text.matchAll(/\r\n?|\n/g)) {
     if (partial && match.index + 1 === text.length && match[0] === "\r") break;
-    yield [text.slice(start, match.index)];
+    yield [line(text.slice(start, match.index))];
     start = match.index + match[0].length;
   }
   if (partial) return start;
-  if (start < text.length) yield [text.slice(start)];
+  if (start < text.length || (!start && prefix.length)) yield [line(text.slice(start))];
   return text.length;
 }
 
@@ -93,22 +105,57 @@ function sortRows(data: string[][], order: number[], sort: NonNullable<Query["so
 // Даже для файла из одних LF не храним массив из миллионов строк.
 interface Block {
   offset: number;
-  carry: number;
+  carry: number | string;
+  prefix: string[];
   before: number;
   matches: number;
   count: number;
 }
 
-function pagination(width: number) {
+function pagination(width: number, plain: boolean, search: string, log: boolean) {
+  const parts = new Map<
+    number,
+    {
+      number: number;
+      text: string;
+      error: boolean;
+      index: number;
+      total: number;
+      start: number;
+      end: number;
+    }
+  >();
+
   const size = Math.min(100, Math.floor(3000 / Math.max(1, width)));
   const starts = [0];
   let chars = 0;
   let count = 0;
   return {
     starts,
-    add(cells: string[]) {
+    parts,
+    add(cells: string[], number: number) {
+      const text = cells[0] ?? "";
+      if (plain && text.length > LINE_PREVIEW) {
+        // Несколько страниц одной физической строки. При фильтрации сразу показываем совпадение.
+        const hit = search ? text.toLowerCase().indexOf(search.toLowerCase()) : -1;
+        const total = hit < 0 ? Math.ceil(text.length / LINE_PREVIEW) : 1;
+        const error = log && failure.test(text);
+        for (let index = 0; index < total; index++) {
+          if (count || index) starts.push(count);
+          const pos = hit < 0 ? index * LINE_PREVIEW : Math.max(0, hit - 80);
+          const start = boundary(text, pos);
+          const end = boundary(text, Math.min(text.length, pos + LINE_PREVIEW));
+          parts.set(starts.length - 1, { number, text, error, index, total, start, end });
+        }
+        count++;
+        return;
+      }
       const length = cells.reduce((n, s) => n + s.length, 0);
-      if (count - (starts.at(-1) ?? 0) >= size || chars + length > MAX_RECORD) {
+      if (
+        parts.has(starts.length - 1) ||
+        count - (starts.at(-1) ?? 0) >= size ||
+        chars + length > MAX_RECORD
+      ) {
         starts.push(count);
         chars = 0;
       }
@@ -128,9 +175,9 @@ export async function openDocument(
   const size = "blob" in source ? source.blob.size : source.size;
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES)
     throw Error("Для просмотра выберите файл до 25 МиБ.");
-  const table = /\.(csv|tsv)$/i.test(source.name);
+  const table = !source.plain && /\.(csv|tsv)$/i.test(source.name);
   const log = /\.log$/i.test(source.name);
-  const markdown = isMarkdown(source.name);
+  const markdown = !source.plain && isMarkdown(source.name);
   const hasHeader = table && source.header;
 
   async function bytes(offset: number) {
@@ -170,11 +217,11 @@ export async function openDocument(
     return { number, cells: structuredClone(row), error: isError(row) };
   }
 
-  function parse(text: string, partial: boolean) {
-    return separator ? records(text, separator, partial) : lines(text, partial);
+  function parse(text: string, partial: boolean, prefix: string[]) {
+    return separator ? records(text, separator, partial) : lines(text, partial, prefix);
   }
 
-  // Последняя незаконченная запись вместе с CR занимает меньше одного блока
+  // Для таблиц последняя незаконченная запись с CR занимает меньше одного блока
   // во всех поддерживаемых кодировках. Декодируем предыдущий блок с допуском
   // обрыва слева, чтобы восстановить суффикс и состояние декодера справа.
   let recent: { offset: number; text: string } | undefined;
@@ -186,7 +233,7 @@ export async function openDocument(
     if (offset) {
       const previous = offset === BLOCK ? first : await bytes(offset - BLOCK);
       const text = decoder.decode(previous, { stream: true });
-      prefix = text.slice(text.length - carry);
+      prefix = typeof carry === "string" ? carry : text.slice(text.length - carry);
     }
     const chunk = offset ? await bytes(offset) : first;
     const text = prefix + decoder.decode(chunk, { stream: offset + BLOCK < size });
@@ -202,7 +249,7 @@ export async function openDocument(
       let number = block.before;
       let matched = block.matches;
       const text = await blockText(block);
-      for (const row of parse(text, block.offset + BLOCK < size)) {
+      for (const row of parse(text, block.offset + BLOCK < size, block.prefix)) {
         number++;
         if ((hasHeader && number === 1) || !accepts(row)) continue;
         if (matched >= offset) rows.push(result(number, row));
@@ -216,18 +263,21 @@ export async function openDocument(
     const fatal = !detected && encoding === "utf-8";
     const decoder = new TextDecoder(encoding, { fatal });
     const blocks: Block[] = [];
-    const pages = pagination(table ? MAX_COLUMNS : 1);
+    const pages = pagination(table ? MAX_COLUMNS : 1, !!source.plain, query.search, log);
     const rows: Page["rows"] = [];
     const accepts = filter(query);
     let matches = 0;
     let number = 0;
     let carry = "";
+    let prefix: string[] = [];
     let controls = "";
     let cells = 0;
     if (initial) {
       header = undefined;
       width = 0;
-      data = size <= (table ? SORT_BYTES : BLOCK) ? [] : undefined;
+      // Физические строки источника уже нужны для поиска в продолжениях.
+      // Для частых коротких строк по-прежнему действует MAX_ROWS и индекс блоков.
+      data = source.plain || size <= (table ? SORT_BYTES : BLOCK) ? [] : undefined;
     }
     for (let offset = 0; ; offset += BLOCK) {
       const chunk = offset ? await bytes(offset) : first;
@@ -254,13 +304,21 @@ export async function openDocument(
               : source.separator;
         }
       }
-      const block: Block = { offset, carry: carry.length, before: number, matches, count: 0 };
+      const block: Block = {
+        offset,
+        prefix,
+        carry: source.plain ? carry : carry.length,
+        before: number,
+        matches,
+        count: 0,
+      };
       const text = carry + decoded;
-      const input = parse(text, partial);
+      const input = parse(text, partial, block.prefix);
       let step = input.next();
       while (!step.done) {
         const row = step.value;
-        if ((row[0]?.length ?? 0) > MAX_RECORD) throw Error("Строка длиннее 262 144 символов.");
+        if (!source.plain && (row[0]?.length ?? 0) > MAX_RECORD)
+          throw Error("Строка длиннее 262 144 символов.");
         number++;
         if (initial) {
           width = Math.max(width, row.length);
@@ -270,20 +328,28 @@ export async function openDocument(
           else data?.push(row);
         }
         if ((!hasHeader || number > 1) && accepts(row)) {
-          pages.add(row);
-          if (pages.starts.length === 1) rows.push(result(number, row));
+          pages.add(row, number);
+          if (pages.starts.length === 1 && !pages.parts.size) rows.push(result(number, row));
           matches++;
         }
         step = input.next();
       }
-      carry = structuredClone(text.slice(step.value));
+      // Собираем длинную строку один раз, на её конце. CR ждёт возможного LF.
+      const rest = text.slice(step.value);
+      if (source.plain) {
+        if (step.value) prefix = [];
+        carry = rest.endsWith("\r") ? "\r" : "";
+        const chunk = rest.slice(0, rest.length - carry.length);
+        if (chunk) prefix = [...prefix, structuredClone(chunk)];
+      } else carry = structuredClone(rest);
       if (carry.length > MAX_RECORD + 1) throw Error("Строка длиннее 262 144 символов.");
       block.count = matches - block.matches;
       blocks.push(block);
       if (!partial) break;
     }
     if (initial) total = number - Number(hasHeader && number > 0);
-    return { blocks, starts: pages.starts, matches, rows };
+    if (data) blocks.length = 0;
+    return { blocks, starts: pages.starts, parts: pages.parts, matches, rows };
   }
 
   let index: Awaited<ReturnType<typeof scan>>;
@@ -316,20 +382,42 @@ export async function openDocument(
           if (accepts(row)) order.push(i);
         }
         if (sort) sortRows(data, order, sort);
-        const pages = pagination(width);
-        for (const i of order) pages.add(data[i] ?? []);
-        index = { starts: pages.starts, matches: order.length, rows: [], blocks: [] };
+        const pages = pagination(width, !!source.plain, query.search, log);
+        for (const i of order) pages.add(data[i] ?? [], i + 1);
+        index = {
+          starts: pages.starts,
+          parts: pages.parts,
+          matches: order.length,
+          rows: [],
+          blocks: [],
+        };
       } else {
         index = await scan(query, false);
       }
       lastKey = key;
     }
     const { starts, matches } = index;
-    const page = query.page < 0 ? starts.length - 1 : Math.min(query.page, starts.length - 1);
+    const seek =
+      query.row && !search && !query.errors && !sort ? query.row - (hasHeader ? 2 : 1) : undefined;
+    let page =
+      seek !== undefined
+        ? Math.max(
+            0,
+            starts.findLastIndex((n) => n <= seek),
+          )
+        : query.page < 0
+          ? starts.length - 1
+          : Math.min(query.page, starts.length - 1);
+    if (seek !== undefined) page -= index.parts.get(page)?.index ?? 0;
+    const part = index.parts.get(page);
     const offset = starts[page] ?? 0;
     const end = starts[page + 1] ?? matches;
     let rows: Page["rows"] = [];
-    if (data) {
+    if (part) {
+      const { start, end, text, number } = part;
+      const value = (start ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
+      rows.push({ number, cells: [value], error: part.error });
+    } else if (data) {
       for (const i of order.slice(offset, end)) {
         const cells = data[i] ?? [];
         rows.push({ number: i + (hasHeader ? 2 : 1), cells, error: isError(cells) });
@@ -340,6 +428,9 @@ export async function openDocument(
       rows = await pageRows(index.blocks, query, offset, end);
     }
     return {
+      ...(part && part.total > 1
+        ? { part: { number: part.number, index: part.index, total: part.total } }
+        : {}),
       ...(formatted !== undefined ? { markdown: formatted } : {}),
       encoding,
       separator,

@@ -100,7 +100,12 @@ function trimTranscript(transcript: string, maxTokens: number): string {
 const windowKey = (provider: Provider, model: string) =>
   `context_window:${JSON.stringify([provider.name, model])}`;
 
-function knownWindow(session: Session, provider: Provider, model: string, catalog: number): number {
+export function knownWindow(
+  session: Session,
+  provider: Provider,
+  model: string,
+  catalog: number,
+): number {
   const reported = session.state.get(windowKey(provider, model));
   return typeof reported === "number" ? Math.min(catalog, reported) : catalog;
 }
@@ -122,6 +127,47 @@ export function fitToolResults(request: ModelRequest, budget: number): ModelRequ
       }
     }
   }
+  // Small windows can run out of space even with just the two edges per result.
+  // Keep tool pairing intact and give the newest page precedence over older excerpts.
+  if (removable < excess * 4 && request.messages.some((m) => m.role === "tool")) {
+    const latest = request.messages.findLast((m) => m.role === "tool");
+    let changed = false;
+    const messages = request.messages.map((message) => {
+      if (message.role !== "tool" || message === latest) return message;
+      const content = message.content.map((block) => {
+        if (
+          block.type !== "tool_result" ||
+          !["search_documents", "read_attachment", "grep", "read_file"].includes(block.name ?? "")
+        )
+          return block;
+        const content = block.content.map((part) => {
+          if (part.type !== "text" || part.text.length <= 1) return part;
+          changed = true;
+          return { ...part, text: "…" };
+        });
+        return { ...block, content };
+      });
+      return { ...message, content };
+    });
+    if (changed || (request.maxTokens ?? 0) > 256) {
+      const lean = { ...request, messages };
+      const newest =
+        latest?.content.reduce(
+          (n, b) => (b.type === "tool_result" ? n + pyLen(resultText(b)) : n),
+          0,
+        ) ?? 0;
+      const needed = Math.max(
+        0,
+        estimateTokens(lean) - Math.floor(Math.max(0, newest - 720) / 4) - budget,
+      );
+      const release = Math.min(needed, Math.max(0, (request.maxTokens ?? 0) - 256));
+      if (changed || release > 0)
+        return fitToolResults(
+          release ? { ...lean, maxTokens: (request.maxTokens ?? 0) - release } : lean,
+          budget + release,
+        );
+    }
+  }
   if (!removable) return request;
   const fraction = Math.min(1, (excess * 4) / removable);
   const messages = request.messages.map((message) => ({
@@ -133,7 +179,12 @@ export function fitToolResults(request: ModelRequest, budget: number): ModelRequ
         const available = pyLen(part.text) - minimum;
         if (available <= 0) return part;
         const half = edge + Math.floor((available * (1 - fraction)) / 2);
-        const text = pySlice(part.text, 0, half) + marker + pySlice(part.text, -half);
+        // An abbreviated passage cannot certify a citation, even if its prefix survived.
+        const prefix = pySlice(part.text, 0, half);
+        const last = Array.from(prefix.matchAll(/\[S[1-9]\d*\] /g)).at(-1)?.index ?? -1;
+        const head =
+          last < 0 ? prefix : prefix.slice(0, last) + prefix.slice(last).replace(/^\[S\d+\]/, "…");
+        const text = head + marker + pySlice(part.text, -half);
         return { ...part, text };
       });
       return { ...block, content };

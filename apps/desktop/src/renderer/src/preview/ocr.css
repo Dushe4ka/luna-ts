@@ -1,0 +1,64 @@
+.ocr-panel {
+  flex: none;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  max-height: 42%;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.ocr-panel p {
+  margin: 0;
+}
+.ocr-pages,
+.ocr-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.ocr-pages,
+.ocr-panel summary {
+  color: var(--text);
+  font-weight: 500;
+}
+.ocr-panel summary {
+  cursor: pointer;
+  padding-block: var(--space-2);
+}
+.ocr-panel summary:hover {
+  color: var(--accent);
+}
+.ocr-pages input {
+  min-width: 0;
+  flex: 1 1 16ch;
+  font: inherit;
+  padding: var(--space-2);
+  color: var(--text);
+  background: var(--surface-strong);
+  border: 1px solid var(--text-3);
+  border-radius: var(--radius-s);
+}
+.ocr-panel [role="alert"] {
+  color: var(--danger);
+}
+.ocr-panel .ocr-warning {
+  color: var(--warning);
+}
+.ocr-text {
+  user-select: text;
+  white-space: pre-wrap;
+  color: var(--text);
+  max-width: 70ch;
+}
+@media (pointer: coarse) {
+  .ocr-panel :is(input, button, summary) {
+    min-height: 44px;
+  }
+}

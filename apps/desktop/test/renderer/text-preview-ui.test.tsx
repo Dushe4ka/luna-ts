@@ -258,3 +258,29 @@ test("Локальный LOG читает Blob.slice в worker и не стро�
   await ui.findByText("INFO старт");
   expect(offsets.filter((x) => x === 0)).toHaveLength(1);
 });
+
+test("Ссылка на вторую строку LOG после длинной первой сохраняет подсветку и ограничивает DOM", async () => {
+  const blob = new Blob(["x".repeat(262_145), "\nERROR оплата"]);
+  const ui = render(
+    <TextPreview blob={blob} name="checkout.log" target={{ kind: "lines", start: 2, end: 2 }} />,
+  );
+  await ui.findByText("ERROR оплата");
+  expect(ui.container.querySelector("[data-source-hit]")?.textContent).toBe("2ERROR оплата");
+  expect(ui.container.textContent.length).toBeLessThan(8192);
+});
+
+test("LOG открывает продолжение строки и находит значение после 4096 символов", async () => {
+  const blob = new Blob(["x".repeat(4095), "🌙Цена 18742", "y".repeat(10000), "\nконец"]);
+  const ui = render(
+    <TextPreview name="a.log" blob={blob} target={{ kind: "lines", start: 1, end: 1 }} />,
+  );
+  const hit = () => ui.container.querySelector("[data-source-hit]")?.textContent ?? "";
+  await waitFor(() => expect(hit().startsWith("1xxx")).toBe(true));
+  fireEvent.click(ui.getByLabelText("Следующая страница"));
+  await waitFor(() => expect(hit().includes("🌙Цена 18742")).toBe(true));
+  fireEvent.click(ui.getByLabelText("Предыдущая страница"));
+  await waitFor(() => expect(hit().startsWith("1xxx")).toBe(true));
+  fireEvent.input(ui.getByLabelText("Поиск по строкам"), { target: { value: "🌙цена 18742" } });
+  await waitFor(() => expect(ui.container.querySelector("mark")?.textContent).toBe("🌙Цена 18742"));
+  expect(ui.container.textContent.length).toBeLessThan(8192);
+});

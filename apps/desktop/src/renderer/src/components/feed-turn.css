@@ -1,0 +1,200 @@
+.disclosure.work-steps {
+  position: relative;
+  line-height: 1.5;
+  text-align: start;
+  max-width: 100%;
+  min-height: var(--space-8);
+  padding: 0 var(--space-1);
+  margin-inline-start: calc(-1 * var(--space-1));
+  border: 0;
+  background: none;
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  scroll-margin-block: var(--space-8);
+}
+
+.disclosure.work-steps:is(:hover, :focus-visible) {
+  color: var(--accent);
+}
+
+.disclosure.work-steps:active {
+  background: var(--surface);
+}
+
+@media (any-pointer: coarse) {
+  .disclosure.work-steps {
+    min-height: 44px;
+  }
+}
+
+.feed__row[data-work-step]:not([data-work-step="folded"]) {
+  display: grid;
+  grid-template-columns: minmax(var(--space-5), max-content) minmax(0, 1fr);
+  column-gap: var(--space-2);
+  color: var(--text-2);
+}
+
+.feed__row[data-work-step]:not([data-work-step="folded"]) > * {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.feed__row[data-work-step]:not([data-work-step="folded"])::before {
+  content: attr(data-work-step) ".";
+  text-align: end;
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.75;
+}
+
+/* У промежуточного ответа оставляем документы и сводку источников. */
+[data-work-step="folded"] .doc-body,
+[data-work-step="folded"]:empty,
+[data-work-step="folded"]:has(.doc-body:only-child) {
+  display: none;
+}
+
+[data-work-step="folded"] .doc-body + .doc-list {
+  margin-top: 0;
+}
+
+.work-steps::before {
+  order: 1;
+  transform: rotate(45deg);
+}
+button.work-steps[aria-expanded="true"]::before {
+  transform: rotate(225deg);
+}
+div.disclosure.work-steps {
+  color: var(--text-2);
+  cursor: default;
+  background: none;
+}
+div.work-steps::before {
+  display: none;
+}
+.work-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  color: var(--success);
+}
+[data-live] > .work-mark {
+  color: var(--author-tone, var(--accent));
+}
+.feed__messages > .work-steps[data-live]::after {
+  content: "";
+  position: absolute;
+  left: calc(var(--space-1) - var(--space-2) - 23px);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--author-tone);
+}
+.feed__reply:has(> .feed__messages > .work-steps) > .feed__margin::after {
+  bottom: var(--space-4);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) [data-live] > .work-mark svg {
+    animation: work-orbit 2.2s linear infinite;
+  }
+}
+@keyframes work-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.work-label {
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+}
+.work-label > span {
+  grid-area: 1 / 1;
+}
+.work-label > [aria-hidden] {
+  animation: work-label-out var(--dur) var(--ease) forwards;
+}
+@keyframes work-label-out {
+  to {
+    opacity: 0;
+    transform: translateY(-7px);
+  }
+}
+.work-label > [data-new] {
+  animation: work-label-in var(--dur) var(--ease);
+}
+@keyframes work-label-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.work-details {
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+  /* Включаем отступ между кнопкой и шагами в ту же анимацию высоты. */
+  margin-block-start: calc(-1 * var(--space-2));
+}
+.work-details[data-phase] {
+  transition: grid-template-rows calc(var(--dur) * 1.36) ease-in-out;
+}
+.work-details[data-phase="closing"] {
+  grid-template-rows: 0fr;
+}
+@starting-style {
+  .work-details[data-phase="open"] {
+    grid-template-rows: 0fr;
+  }
+}
+.work-details__clip {
+  min-height: 0;
+  overflow: clip;
+}
+.work-details__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-block-start: var(--space-2);
+}
+.answer-part {
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 1fr;
+}
+.answer-part > div {
+  min-height: 0;
+  min-width: 0;
+}
+.answer-part[data-enter] {
+  overflow: hidden;
+  /* Как в прототипе, 560 мс на раскрытие, текст проявляется с первой пятой. */
+  animation: answer-reveal calc(var(--dur) * 2.24) cubic-bezier(0.333, 0, 0.667, 1);
+}
+.answer-part[data-leave] {
+  overflow: hidden;
+  animation: answer-fold var(--dur) var(--ease) forwards;
+}
+@keyframes answer-reveal {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  20% {
+    opacity: 0;
+  }
+  to {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+}
+@keyframes answer-fold {
+  to {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    margin-bottom: calc(-1 * var(--space-2));
+  }
+}

@@ -9,7 +9,7 @@ export const FAKE_MODEL = "fake-model";
 type Json = Record<string, unknown>;
 
 /** Ход модели: текст или один вызов инструмента. */
-type Reply = { text: string } | { tool: string; args: Json };
+type Reply = { text: string } | { tool: string; args: Json; comment?: string; id?: string };
 
 /** Ворота: запросы ждут, пока тест их не откроет. */
 export class Gate {
@@ -264,6 +264,7 @@ for (const button of buttons) button.onclick = () => {
 }
 
 function callId(reply: Extract<Reply, { tool: string }>): string {
+  if (reply.id) return reply.id;
   return reply.tool === "canvas" ? `call_canvas_${reply.args.action}` : "call_e2e_1";
 }
 
@@ -315,6 +316,84 @@ function decide(body: Json): Reply {
   if (tools.includes("ping")) return { tool: "ping", args: {} };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  // D8. Цитируем только метки из окна вложений или фактической выдачи инструмента.
+  if (said.includes("Сверь план и проверь журнал")) {
+    if (last?.role === "tool") return { text: "В журнале нет отклонений." };
+    return {
+      tool: "read_file",
+      args: { file_path: "Проверка.log" },
+      comment: said.includes("[S4] Орёл;[S5] 100;[S6] 82")
+        ? "В Орле отставание **18 единиц** [S4–S6]."
+        : "Нет данных.",
+    };
+  }
+  if (said.includes("D8-recognized"))
+    return { text: said.includes("8200") ? "Сумма 8200 [S1]" : "Не вижу текст." };
+  if (
+    said.includes("В каком городе самое большое отставание от плана?") &&
+    said.includes("[S4] Орёл;[S5] 100;[S6] 82")
+  )
+    return {
+      text: "Самое большое отставание от плана — в **Орле: 18 единиц** (план — 100, факт — 82).\n\nИсточник: файл «Продажи.csv» — данные по Орлу [S4–S6].",
+    };
+  if (said.includes("D8-image project") && last?.role !== "tool")
+    return {
+      tool: "read_file",
+      args: { file_path: said.includes("pixel.jpeg") ? "pixel.jpeg" : "pixel.png" },
+    };
+  if (said.includes("D8-image")) return { text: "Изображение просмотрено." };
+  if (said.includes("D8-details")) {
+    if (last?.role !== "tool") return { tool: "search_documents", args: { query: "142" } };
+    if (textOf(last.content).includes("PAY-408"))
+      return { tool: "search_documents", args: { path: "Продажи.csv" } };
+    return { text: "Платёж отклонён из-за превышения времени ожидания. Код **PAY-408** [S1]." };
+  }
+  if (said.includes("D8-viewed")) {
+    const result = last?.role === "tool" ? textOf(last.content) : undefined;
+    if (said.includes("заказа 142")) {
+      if (result === undefined)
+        return {
+          tool: "grep",
+          args: { pattern: "PAY-408", path: "Оплата.log", output_mode: "content" },
+        };
+      if (result.includes("Оплата.log:142:") && result.includes("PAY-408"))
+        return {
+          id: "call_order_plan",
+          comment: "Нашла запись об оплате.",
+          tool: "write_todos",
+          args: { todos: [{ content: "Проверить оплату", status: "completed" }] },
+        };
+      return { text: result.includes("plan updated: 1/1") ? "Ошибка PAY-408" : "Нет результата." };
+    }
+    if (said.includes("D8-viewed project")) {
+      // Девять файлов не помещаются в одну порцию поиска.
+      const cursor = /"cursor":"([^"]+)"/.exec(result ?? "")?.[1];
+      if (result === undefined || cursor)
+        return {
+          id: cursor ? "call_samples_more" : "call_samples",
+          tool: "search_documents",
+          args: { query: "LUNA_D2_OFFLINE", path: "samples", cursor },
+        };
+    }
+    return { text: "Проверка завершена." };
+  }
+  const sourceTest = /D8-check (project|attachments|both)(?: (\S+))?/.exec(said);
+  if (sourceTest) {
+    if (sourceTest[1] !== "attachments" && last?.role !== "tool")
+      return {
+        tool: "search_documents",
+        args: { query: "LUNA_D2_OFFLINE", path: sourceTest[2] ?? "." },
+      };
+    const evidence = sourceTest[1] === "project" ? "" : said;
+    const snippets = `${evidence}\n${last?.role === "tool" ? textOf(last.content) : ""}`;
+    const refs = Array.from(
+      snippets.matchAll(/\[S\d+\][^[]*?LUNA_D2_OFFLINE/g),
+      (m) => `${m[0].split("]")[0]}]`,
+    );
+    return {
+      text: `Снижение на 18% ${refs.join(" и ")}. Пример \`[S1]\`. Без подтверждения [S9999].`,
+    };
+  }
   const assignment = assignmentReply(said, last, tools);
   if (assignment) return assignment;
   if (tools.includes("canvas")) {
@@ -381,6 +460,7 @@ function streamReply(res: ServerResponse, reply: Reply): void {
           index: 0,
           delta: {
             role: "assistant",
+            content: reply.comment,
             tool_calls: [
               {
                 index: 0,
@@ -406,7 +486,7 @@ function jsonReply(res: ServerResponse, reply: Reply): void {
       ? { role: "assistant", content: reply.text }
       : {
           role: "assistant",
-          content: null,
+          content: reply.comment ?? null,
           tool_calls: [
             {
               id: callId(reply),

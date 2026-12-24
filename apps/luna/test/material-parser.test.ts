@@ -144,9 +144,9 @@ describe("extractMaterial", () => {
       "xl/sharedStrings.xml": "<sst><si><r><t>общая</t></r><r><t> строка</t></r></si></sst>",
     });
     expect(await extractMaterial(path, xlsxType, signal)).toEqual([
-      { locator: "sheet:Первый!B5", text: "общая строка" },
-      { locator: "sheet:Первый!E5", text: "42" },
-      { locator: "sheet:Второй!A1", text: "LUNA_D2_OFFLINE" },
+      { locator: "cell:B5:Первый", text: "общая строка" },
+      { locator: "cell:E5:Первый", text: "42" },
+      { locator: "cell:A1:Второй", text: "LUNA_D2_OFFLINE" },
     ]);
   });
 
@@ -199,7 +199,7 @@ describe("extractMaterial", () => {
     writeFileSync(valid, "имя,🌙\r\nЛуна,1\r\n");
     writeFileSync(invalid, Buffer.from([0xc3, 0x28]));
     expect(await extractMaterial(valid, "text/csv", signal)).toEqual([
-      { locator: "text", text: "имя,🌙\r\nЛуна,1\r\n" },
+      { locator: "csv:utf-8", text: "имя,🌙\r\nЛуна,1\r\n" },
     ]);
     await expect(extractMaterial(invalid, "text/plain", signal)).rejects.toMatchObject({
       code: "corrupt",
@@ -209,15 +209,15 @@ describe("extractMaterial", () => {
   test("decodes BOMs and Cyrillic Windows-1251 without normalizing tabs or line endings", async () => {
     const path = join(tmp, "table.tsv");
     const value = "Луна\t123\r\n";
-    for (const bytes of [
-      Buffer.from(`\ufeff${value}`),
-      Buffer.from(`\ufeff${value}`, "utf16le"),
-      Buffer.from(`\ufeff${value}`, "utf16le").swap16(),
-      Buffer.from([0xcb, 0xf3, 0xed, 0xe0, 9, 49, 50, 51, 13, 10]),
-    ]) {
+    for (const [encoding, bytes] of [
+      ["utf-8", Buffer.from(`\ufeff${value}`)],
+      ["utf-16le", Buffer.from(`\ufeff${value}`, "utf16le")],
+      ["utf-16be", Buffer.from(`\ufeff${value}`, "utf16le").swap16()],
+      ["windows-1251", Buffer.from([0xcb, 0xf3, 0xed, 0xe0, 9, 49, 50, 51, 13, 10])],
+    ] as const) {
       writeFileSync(path, bytes);
       expect(await extractMaterial(path, "text/tab-separated-values", signal)).toEqual([
-        { locator: "text", text: value },
+        { locator: `tsv:${encoding}`, text: value },
       ]);
     }
   });
@@ -266,4 +266,48 @@ describe("extractMaterial", () => {
       { status: "fulfilled", value: expect.any(Array) },
     ]);
   });
+});
+
+test("DOCX — Fallback и удалённые фрагменты не сдвигают адреса D6", async () => {
+  const path = officeFixture("docx", "visible", {
+    "word/document.xml": `<w:document><w:body>
+      <mc:AlternateContent><mc:Choice><w:p/></mc:Choice>
+        <mc:Fallback><w:p><w:r><w:t>дубль</w:t></w:r></w:p><w:tbl/></mc:Fallback>
+      </mc:AlternateContent>
+      <w:p><w:r><w:t>42</w:t></w:r><w:del><w:r><w:t>удалено</w:t></w:r></w:del></w:p>
+      <w:p><w:r><w:t>99</w:t></w:r></w:p>
+      <w:del><w:tbl/></w:del>
+      <w:tbl><w:tr><w:tc><w:p><w:r><w:t>итог</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    </w:body></w:document>`,
+  });
+  expect(await extractMaterial(path, docxType, signal)).toEqual([
+    { locator: "paragraph:2", text: "42" },
+    { locator: "paragraph:3", text: "99" },
+    { locator: "table:1:row:1", text: "итог" },
+  ]);
+});
+
+test("XLSX — только видимые листы, строки и столбцы с исходными адресами D6", async () => {
+  const path = officeFixture("xlsx", "visible", {
+    "xl/workbook.xml": `<workbook><sheets>
+      <sheet name="Скрыт" state="hidden" r:id="hidden"/>
+      <sheet name="Секрет" state="veryHidden" r:id="hidden"/>
+      <sheet name="Отчёт" r:id="shown"/>
+    </sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<Relationships>${relationship("hidden", "worksheet", "worksheets/sheet1.xml")}${relationship("shown", "worksheet", "worksheets/sheet2.xml")}</Relationships>`,
+    "xl/worksheets/sheet2.xml": `<worksheet>
+      <sheetFormatPr zeroHeight="1" defaultColWidth="0"/>
+      <cols><col min="1" max="4" width="10"/><col min="2" max="2" hidden="1"/>
+        <col min="3" max="3" width="0"/></cols>
+      <sheetData>
+        <row r="2" hidden="1"><c r="A2"><v>42</v></c></row>
+        <row><c><v>43</v></c></row>
+        <row hidden="false" ht="0"><c><v>44</v></c></row>
+        <row hidden="0"><c r="B5"><v>45</v></c><c><v>46</v></c>
+          <c><v>99</v></c><c><v>47</v></c></row>
+      </sheetData></worksheet>`,
+  });
+  expect(await extractMaterial(path, xlsxType, signal)).toEqual([
+    { locator: "cell:D5:Отчёт", text: "99" },
+  ]);
 });

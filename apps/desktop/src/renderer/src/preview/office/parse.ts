@@ -1,3 +1,4 @@
+import { hiddenXlsxColumns, hiddenXlsxRow, skipOfficeContent, XLSX_COLUMNS } from "@luna/protocol";
 import { Archive, check, limit, maxFile, OfficeError } from "./archive.ts";
 import { child, children, descendants, type Node, relationships, text, xml } from "./xml.ts";
 
@@ -7,9 +8,10 @@ interface Run {
   italic: boolean;
   underline: boolean;
 }
-export type Block =
+export type Block = { number?: number } & (
   | { kind: "p" | "h1" | "h2" | "h3" | "quote" | "bullet"; runs: Run[] }
-  | { kind: "table"; rows: string[][] };
+  | { kind: "table"; rows: string[][] }
+);
 export interface Row {
   number: number;
   cells: Record<string, string>;
@@ -40,7 +42,7 @@ function inline(node: Node): string {
   if (node.tag === "t") return text(node);
   if (node.tag === "tab") return "\t";
   if (node.tag === "br" || node.tag === "cr") return "\n";
-  if (node.tag === "instrText" || node.tag === "del") return "";
+  if (skipOfficeContent(node.tag)) return "";
   return node.nodes.map(inline).join("");
 }
 
@@ -64,6 +66,8 @@ function paragraphKind(p: Node, title: boolean) {
 
 function blocks(root: Node, deck?: { elements: number; chars: number }) {
   const result: Block[] = [];
+  let paragraph = 0;
+  let table = 0;
   let elements = 0;
   let chars = 0;
   function account(value: string) {
@@ -77,13 +81,15 @@ function blocks(root: Node, deck?: { elements: number; chars: number }) {
       title = type === "title" || type === "ctrTitle";
     }
     if (node.tag === "tbl") {
+      table++;
       const rows = children(node, "tr").map((row) => {
         const cells = children(row, "tc");
         limit(++elements <= 20_000 && cells.length <= 512);
         return cells.map((cell) => account(Array.from(descendants(cell, "p"), inline).join("\n")));
       });
-      if (rows.length) result.push({ kind: "table", rows });
+      if (rows.length) result.push({ kind: "table", rows, number: table });
     } else if (node.tag === "p") {
+      paragraph++;
       const runs: Run[] = [];
       for (const run of descendants(node, "r", "fld", "br", "tab", "cr", "t")) {
         const value = inline(run);
@@ -97,8 +103,8 @@ function blocks(root: Node, deck?: { elements: number; chars: number }) {
         });
       }
 
-      if (runs.length) result.push({ kind: paragraphKind(node, title), runs });
-    } else if (node.tag !== "del" && node.tag !== "Fallback") {
+      if (runs.length) result.push({ kind: paragraphKind(node, title), runs, number: paragraph });
+    } else if (!skipOfficeContent(node.tag)) {
       for (const item of node.nodes) walk(item, title);
     }
     limit(elements + result.length <= 20_000);
@@ -134,50 +140,6 @@ function columnName(n: number) {
   return name;
 }
 
-const MAX_COLUMNS = 16_384;
-
-function hidden(value: string | undefined, fallback = false) {
-  if (value === undefined) return fallback;
-  return !["0", "false"].includes(value.trim().toLowerCase());
-}
-
-// Суммируем границы интервалов, чтобы перекрывающиеся диапазоны не приводили
-// к повторному обходу всего листа. Нумерация Excel начинается с единицы.
-function hiddenColumns(page: Node) {
-  const mask = new Int32Array(MAX_COLUMNS + 2);
-  const explicitWidths =
-    Number(child(page, "sheetFormatPr")?.attrs.defaultColWidth) === 0
-      ? new Int32Array(MAX_COLUMNS + 2)
-      : undefined;
-  for (const group of children(page, "cols")) {
-    for (const { attrs } of children(group, "col")) {
-      const width = Number(attrs.width);
-      const ranges =
-        hidden(attrs.hidden) || width === 0 ? mask : width > 0 ? explicitWidths : undefined;
-      if (!ranges) continue;
-      const first = Number(attrs.min);
-      const last = Number(attrs.max);
-      check(
-        Number.isInteger(first) &&
-          Number.isInteger(last) &&
-          first >= 1 &&
-          first <= last &&
-          last <= MAX_COLUMNS,
-      );
-      ranges[first] = (ranges[first] ?? 0) + 1;
-      ranges[last + 1] = (ranges[last + 1] ?? 0) - 1;
-    }
-  }
-  let depth = 0;
-  let widths = 0;
-  for (let col = 1; col <= MAX_COLUMNS; col++) {
-    depth += mask[col] ?? 0;
-    widths += explicitWidths?.[col] ?? 0;
-    mask[col] = depth > 0 || (explicitWidths && widths === 0) ? 1 : 0;
-  }
-  return mask;
-}
-
 function workbook(archive: Archive, part: string): Sheet[] {
   const book = xml(archive, part, "workbook");
   const rels = relationships(archive, part);
@@ -195,9 +157,12 @@ function workbook(archive: Archive, part: string): Sheet[] {
     check(name && name.length <= 255 && !names.has(name));
     names.add(name);
     const page = xml(archive, rels.part(sheet, "worksheet"), "worksheet");
-    const excluded = hiddenColumns(page);
     const defaults = child(page, "sheetFormatPr")?.attrs;
-    const defaultHidden = hidden(defaults?.zeroHeight);
+    const excluded = hiddenXlsxColumns(
+      children(page, "cols").flatMap((group) => children(group, "col").map((col) => col.attrs)),
+      defaults,
+    );
+    check(excluded);
     const rows: Row[] = [];
     const columns = new Set<number>();
     let number = 0;
@@ -205,11 +170,7 @@ function workbook(archive: Archive, part: string): Sheet[] {
       const next = row.attrs.r === undefined ? number + 1 : Number(row.attrs.r);
       check(Number.isInteger(next) && next > number && next <= 1_048_576);
       number = next;
-      if (
-        hidden(row.attrs.hidden, defaultHidden) ||
-        Number(row.attrs.ht ?? defaults?.defaultRowHeight) === 0
-      )
-        continue;
+      if (hiddenXlsxRow(row.attrs, defaults)) continue;
       let col = 0;
       const cells: Row["cells"] = {};
       for (const cell of children(row, "c")) {
@@ -219,7 +180,7 @@ function workbook(archive: Archive, part: string): Sheet[] {
           check(match?.[1] && Number(match[2]) === number);
           col = Array.from(match[1]).reduce((sum, c) => sum * 26 + c.charCodeAt(0) - 64, 0);
         } else col++;
-        check(col <= MAX_COLUMNS);
+        check(col <= XLSX_COLUMNS);
         if (excluded[col]) continue;
         let value = text(child(cell, "v"));
         if (cell.attrs.t === "s" && value !== "") {
