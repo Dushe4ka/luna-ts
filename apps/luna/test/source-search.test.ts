@@ -36,7 +36,8 @@ let root: string;
 let log: EventLog;
 const bundles: AgentBundle[] = [];
 beforeEach(() => {
-  tmp = realpathSync(mkdtempSync(join(tmpdir(), "luna-search-")));
+  // Как у Workspace. На Windows короткое имя временной папки иначе ломает сравнение путей.
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "luna-search-")));
   root = join(tmp, "work");
   mkdirSync(root);
   log = new EventLog(join(tmp, "log.db"));
