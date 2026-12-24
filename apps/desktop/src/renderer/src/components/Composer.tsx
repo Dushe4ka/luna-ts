@@ -15,9 +15,11 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useCanvas } from "../canvas/context.ts";
 import { accessLabel } from "../lib/access.ts";
+import { ocrDraft } from "../preview/ocr-draft.ts";
 import { previewAccept } from "../preview/sources.ts";
 import {
   type AccessLevel,
@@ -276,7 +278,11 @@ function AddMenu({
   );
 }
 
+const noSelection = () => null;
+const noSubscribe = () => () => {};
 interface SubmissionDraft {
+  ocrIds?: readonly string[];
+  originalId?: string;
   // При возврате в чат результат принимает уже новое поле ввода.
   resumed?: (accepted: readonly string[] | null) => void;
   readingKey: string | undefined;
@@ -336,15 +342,21 @@ function SessionComposer({
   const commands = useCommands(client, workdir);
   const [compact, setCompact] = useState(true);
 
-  const attachments = useAttachmentDraft(readOnly ? null : client, sessionId);
+  const readings = repeating ? undefined : canvas?.readings;
+  const selection = !summary && readings ? ocrDraft(readings) : null;
+  const ocr = useSyncExternalStore(
+    selection?.subscribe ?? noSubscribe,
+    selection?.snapshot ?? noSelection,
+  );
+  const attachments = useAttachmentDraft(readOnly ? null : client, sessionId, ocr);
   const draft = repeating
     ? { ...attachments, cards: [], loading: false, failed: false, notice: null }
     : attachments;
-  const readings = repeating ? undefined : canvas?.readings;
+  const original = draft.ocr.original;
   useLayoutEffect(() => {
     if (!readings) return;
     for (const { file, material } of draft.cards)
-      if (file && material && /\.(?:csv|tsv)$/i.test(file.name)) readings.bind(file, material.id);
+      if (file && material) readings.bind(file, material.id);
   }, [readings, draft.cards]);
   const [sendingFiles, setSendingFiles] = useState(false);
   const [unknown, setUnknown] = useState(() => pending ?? null);
@@ -390,7 +402,16 @@ function SessionComposer({
         : null;
   const disabled = reason !== null;
   const overLimit = draft.cards.length > MAX_MESSAGE_FILES;
-  const attachmentsReady = !overLimit && draft.cards.every((card) => card.phase === "ready");
+  const imageConflict =
+    !!ocr &&
+    !draft.ocr.pending &&
+    !draft.ocr.failed &&
+    draft.cards.some(
+      (card) => card.phase === "ready" && card.material?.mediaType.startsWith("image/"),
+    );
+  const blocked = overLimit || draft.ocr.pending || draft.ocr.failed || imageConflict;
+  const attachmentsReady = !blocked && draft.cards.every((card) => card.phase === "ready");
+  const needsText = !!prefix || (!ocr && !draft.cards.length);
   const draftLocked = switching || preparing || sendingFiles || unknown !== null;
   // За время сохранения можно сменить документ или потерять соединение с задачей.
   const recipient = useRef<string | undefined>(undefined);
@@ -541,6 +562,7 @@ function SessionComposer({
   let popup: Popup | null = null;
   const matched = canSuggest && !prefix && !reassign ? matchCommands(text, commands) : [];
   if (
+    !ocr &&
     !draft.cards.length &&
     matched.length > 0 &&
     !(matched.length === 1 && matched[0]?.name === text)
@@ -725,8 +747,10 @@ function SessionComposer({
   // ---------- отправка ----------
 
   const acceptSubmission = (ids: readonly string[]) => {
+    const accepted = pendingSubmissions.get(sessionId);
+    if (accepted?.ocrIds) selection?.clear(accepted.ocrIds);
     pendingSubmissions.delete(sessionId);
-    if (!repeating) draft.accepted(ids);
+    if (!repeating) draft.accepted(accepted?.originalId ? [...ids, accepted.originalId] : ids);
     if (summary) finishSummary();
     setUnknown(null);
     setRetryKey(null);
@@ -791,7 +815,7 @@ function SessionComposer({
       return;
     }
     const materialReadings = readings?.forTurn(ids);
-    const readingKey = JSON.stringify(materialReadings);
+    const readingKey = JSON.stringify([materialReadings, ocr?.ids]);
     const same =
       previous?.message === message &&
       previous.ids.join() === ids.join() &&
@@ -802,23 +826,30 @@ function SessionComposer({
       ids,
       message,
       readingKey,
+      ...(original ? { originalId: original.id } : {}),
+      ...(ocr ? { ocrIds: ocr.ids } : {}),
     };
     pendingSubmissions.set(sessionId, submission);
     submissionBusy.current = true;
     setSendingFiles(true);
     setNote(null);
-    rememberTitle(sessionId, text.trim() ? text : (draft.cards[0]?.name ?? ""));
+    rememberTitle(
+      sessionId,
+      text.trim() ? text : (original?.displayName ?? draft.cards[0]?.name ?? ocr?.label ?? ""),
+    );
     try {
       const result = await send(message, {
         ...(expectedProfile === undefined ? {} : { expectedProfile }),
         ...(summary ? { literalSummary: true } : {}),
         materialIds: ids,
+        ...(ocr ? { ocrIds: ocr.ids } : {}),
         ...(materialReadings ? { materialReadings } : {}),
         clientMessageId: submission.key,
         materials,
       });
       if (pendingSubmissions.get(sessionId) !== submission) return;
       if (result?.status === "accepted") {
+        if (submission.resumed && submission.ocrIds) selection?.clear(submission.ocrIds);
         (submission.resumed ?? acceptSubmission)(result.materialIds);
       } else if (result?.status === "rejected") {
         if (prefix) reload();
@@ -830,9 +861,11 @@ function SessionComposer({
             ? "Не удалось отправить сводку. Проверьте профиль. Черновик сохранён."
             : prefix && !materials.length
               ? "Не удалось отправить поручение. Проверьте исполнителя. Черновик сохранён."
-              : result.error?.status === 422
-                ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
-                : "Не удалось отправить вложения. Черновик сохранён.",
+              : ocr
+                ? "Не удалось отправить распознанный текст. Проверьте документ и выберите страницы заново."
+                : result.error?.status === 422
+                  ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
+                  : "Не удалось отправить вложения. Черновик сохранён.",
         );
       } else {
         setUnknown(submission);
@@ -850,7 +883,7 @@ function SessionComposer({
   const submit = async () => {
     if (disabled || draftLocked || submissionBusy.current || reassign) return;
     const line = text.trim();
-    if (line === "" && (prefix || !draft.cards.length)) return;
+    if (line === "" && needsText) return;
     setModelChoice(null);
     setHint(null);
     if (onProfiles && !profileReady) {
@@ -867,7 +900,7 @@ function SessionComposer({
       reload();
       return;
     }
-    if (!summary && !prefix && draft.cards.length === 0 && line.startsWith("/")) {
+    if (!ocr && !summary && !prefix && draft.cards.length === 0 && line.startsWith("/")) {
       const name = commandName(line);
       if (commands.some((c) => c.name === name && c.kind === "ui")) {
         setNote({ level: "info", lines: [WINDOW_ONLY], choice: null });
@@ -896,7 +929,7 @@ function SessionComposer({
       setHint("Загружается черновик вложений. Попробуйте чуть позже.");
       return;
     }
-    if (overLimit) return;
+    if (blocked) return;
     if (!attachmentsReady) {
       setHint("Дождитесь обработки файлов или удалите вложения с ошибками.");
       return;
@@ -924,8 +957,16 @@ function SessionComposer({
         setPreparing(false);
       }
     }
+    if (selection && selection.snapshot() !== ocr) {
+      setHint("Выбор страниц изменился. Проверьте вложения и отправьте ещё раз.");
+      return;
+    }
+    if (ocr && prefix) {
+      setHint("Отправьте распознанные страницы в основной чат или уберите их из запроса.");
+      return;
+    }
     if (prefix) message = prefix + message;
-    if (summary || prefix || draft.cards.length > 0) {
+    if (summary || prefix || ocr || draft.cards.length > 0) {
       const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
       void submitFiles(materials, message);
       return;
@@ -1106,6 +1147,33 @@ function SessionComposer({
             {state.model}
           </button>
         )}
+        {original && canvas?.preview && (
+          <button
+            type="button"
+            className="canvas-target"
+            aria-label={`Открыть оригинал · ${original.displayName}`}
+            onClick={() => canvas.preview?.({ kind: "material", material: original })}
+          >
+            <span>Открыть оригинал</span>
+          </button>
+        )}
+        {ocr && (
+          <button
+            type="button"
+            className="canvas-target"
+            title={`Убрать распознанный текст · ${ocr.label}`}
+            aria-label={`Убрать распознанный текст · ${ocr.label}`}
+            disabled={disabled || draftLocked}
+            onClick={() => {
+              selection?.set(null);
+              field.current?.focus();
+            }}
+          >
+            <Icon name="pin" size={16} />
+            <span>Распознано · {ocr.label}</span>
+            <Icon name="close" size={14} />
+          </button>
+        )}
         {assignment.name && (
           <button
             type="button"
@@ -1163,6 +1231,21 @@ function SessionComposer({
       {overLimit && (
         <p className="material__error" role="alert">
           В одном сообщении можно отправить до {MAX_MESSAGE_FILES} файлов. Уберите лишние вложения.
+        </p>
+      )}
+      {draft.ocr.pending && (
+        <span className="composer__hint" role="status">
+          Проверяю страницы…
+        </span>
+      )}
+      {draft.ocr.failed && (
+        <p className="material__error" role="alert">
+          Не удалось проверить оригинал. Уберите распознанный текст и выберите страницы заново.
+        </p>
+      )}
+      {imageConflict && (
+        <p className="material__error" role="alert">
+          Отправьте изображение отдельно или уберите распознанный текст.
         </p>
       )}
       {draft.notice && (
@@ -1390,7 +1473,7 @@ function SessionComposer({
               (!!onProfiles && !profileReady) ||
               !attachmentsReady ||
               ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
-              (text.trim() === "" && (!!prefix || !draft.cards.length))
+              (text.trim() === "" && needsText)
             }
             onClick={submit}
           >

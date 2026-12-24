@@ -1,19 +1,21 @@
 /** @jsxImportSource react */
 import type { LunaClient } from "@luna/client";
 import { CANVAS_TEXT_LIMIT, type MaterialReading } from "@luna/protocol";
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { documentPath } from "../../../shared/documents.ts";
 import { StaticHtml } from "../canvas/StaticHtml.tsx";
 import { StaticSelection } from "../canvas/StaticSelection.tsx";
 import type { CanvasSession } from "../canvas/session.ts";
+import { type PreviewImage, previewImage } from "./image-preview.ts";
 import { AskSelection, LivePreview } from "./LivePreview.tsx";
 import { Guard, reader } from "./Readers.tsx";
 import { type FileData, materialData, projectData } from "./range.ts";
 import { tableLabel } from "./readings.ts";
 import { type FileTab, format, isMarkdown } from "./sources.ts";
 
-const memories = new WeakMap<FileTab, Map<string, string | number | boolean>>();
+const OcrPanel = lazy(() => import("./OcrPanel.tsx"));
+const memories = new WeakMap<FileTab["source"], Map<string, string | number | boolean>>();
 type Props = {
   client: LunaClient | null;
   session: CanvasSession;
@@ -23,26 +25,40 @@ type Props = {
 };
 
 async function read(
-  { tab, client, session, bridge }: Omit<Props, "busy">,
+  {
+    source,
+    kind,
+    revision,
+    client,
+    session,
+    bridge,
+  }: Omit<Props, "busy" | "tab"> & {
+    source: FileTab["source"];
+    kind: ReturnType<typeof format>;
+    revision: string | undefined;
+  },
   signal: AbortSignal,
 ): Promise<FileData | null> {
-  const source = tab.source;
-  const kind = format(tab.title);
   if (source.kind === "local") return { blob: source.file };
   if (source.kind === "material" && client)
-    return materialData(client, source.material, kind, signal);
+    return materialData(client, source.material, kind, signal, revision);
   if (source.kind === "project")
-    return projectData(bridge, session.sessionId, source.path, kind, signal);
+    return projectData(bridge, session.sessionId, source.path, kind, signal, revision);
   return null;
 }
 function Photo({ blob, name }: { blob: Blob; name: string }) {
-  const [url, set] = useState("");
+  const [image, set] = useState<PreviewImage>({});
   const [zoom, toggle] = useState(false);
   useEffect(() => {
-    const src = URL.createObjectURL(blob);
-    set(src);
-    return () => URL.revokeObjectURL(src);
+    set({});
+    return previewImage(blob, set);
   }, [blob]);
+  if (!image.url)
+    return (
+      <p className="preview-message" role="status">
+        {image.error ?? "Читаю файл…"}
+      </p>
+    );
   return (
     <button
       type="button"
@@ -51,13 +67,14 @@ function Photo({ blob, name }: { blob: Blob; name: string }) {
       data-zoom={zoom}
       onClick={() => toggle(!zoom)}
     >
-      {url && <img src={url} alt={name} />}
+      <img src={image.url} alt={name} onError={() => set({ error: "Изображение недоступно" })} />
     </button>
   );
 }
 export function FilePanel(props: Props) {
   const { tab, session, client, bridge, busy } = props;
-  const { title: name, source } = tab;
+  const { title: name, source, target } = tab;
+  const revision = target?.revision;
   const [data, set] = useState<FileData & { text?: string; digest?: string; running?: boolean }>();
   const [error, fail] = useState("");
   const [markdown, setMarkdown] = useState<string>();
@@ -70,18 +87,37 @@ export function FilePanel(props: Props) {
   const [quote, ask] = useState("");
   const running = data?.running;
   const [attempt, retry] = useState(0);
-  const kind = format(name);
+  const kind = target?.raw ? "text" : format(name);
+  const [pdfReady, setPdfReady] = useState(false);
+  const [ocr, setOcr] = useState<"off" | "closed" | "open">("off");
+  const canCheck = kind === "image" || (kind === "pdf" && pdfReady);
+  useEffect(() => {
+    setOcr("off");
+    if (!client || !data || !canCheck) return;
+    let current = true;
+    void client.ocrStatus().then(
+      (status) => {
+        if (current && status.enabled && status.pack === "ready") setOcr("closed");
+      },
+      () => {
+        // Предпросмотр работает и с сервером без OCR.
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [client, data, canCheck]);
   const memory = useMemo(() => {
-    const map = memories.get(tab) ?? new Map<string, string | number | boolean>();
+    const map = memories.get(source) ?? new Map<string, string | number | boolean>();
     const prev = session.readings.get(source);
     if (prev && !map.has("text.encoding")) {
       map.set("text.encoding", prev.encoding);
       map.set("text.separator", prev.separator);
       map.set("text.header", prev.header);
     }
-    memories.set(tab, map);
+    memories.set(source, map);
     return map;
-  }, [tab, session, source]);
+  }, [session, source]);
   const [reading, setReading] = useState<MaterialReading | null>(null);
   const onReadingPending = useCallback(() => session.readings.begin(source), [session, source]);
   const onReading = useCallback(
@@ -107,7 +143,7 @@ export function FilePanel(props: Props) {
     fail("");
     async function open() {
       if (!kind) throw Error("Этот формат пока не поддерживается.");
-      const file = await read({ tab, client, session, bridge }, signal);
+      const file = await read({ source, kind, revision, client, session, bridge }, signal);
       if (signal.aborted) return;
       if (!file) throw Error("Файл недоступен или превышает лимит просмотра.");
       if (file.range) {
@@ -153,12 +189,12 @@ export function FilePanel(props: Props) {
       fail(e instanceof Error ? e.message : "Файл недоступен.");
     });
     return () => controller.abort();
-  }, [tab, client, session, bridge, kind, name, source, attempt, memory]);
+  }, [revision, client, session, bridge, kind, name, source, attempt, memory]);
   if (source.kind === "site") return <LivePreview session={session} busy={busy} bridge={bridge} />;
-  const project = source.kind === "project" ? source.path : null;
+  const project = !target?.raw && source.kind === "project" ? source.path : null;
   const result =
     source.kind === "material" && source.material.kind === "result" ? source.material : null;
-  const text = isMarkdown(name) ? markdown : data?.text;
+  const text = target?.raw ? undefined : isMarkdown(name) ? markdown : data?.text;
   const copy = text !== undefined && text.length <= CANVAS_TEXT_LIMIT;
   const Viewer = reader(kind);
   const open = async (action: "open" | "reveal") => {
@@ -176,8 +212,18 @@ export function FilePanel(props: Props) {
   const problem = error || session.get().error;
   return (
     <>
-      {(project || result || copy || kind === "html") && (
+      {(project || result || copy || kind === "html" || ocr !== "off") && (
         <div className="canvas-tools preview-bar">
+          {ocr !== "off" && (
+            <button
+              type="button"
+              aria-expanded={ocr === "open"}
+              className="canvas-ask"
+              onClick={() => setOcr(ocr === "open" ? "closed" : "open")}
+            >
+              Распознать текст
+            </button>
+          )}
           {kind === "html" && bridge.preview && !running && (
             <button
               type="button"
@@ -233,6 +279,20 @@ export function FilePanel(props: Props) {
           )}
         </div>
       )}
+      {ocr === "open" && canCheck && data && client && (
+        <Guard>
+          <Suspense fallback={<div role="status">Открываю распознавание…</div>}>
+            <OcrPanel
+              client={client}
+              data={data}
+              name={name}
+              session={session}
+              source={source}
+              isPdf={kind === "pdf"}
+            />
+          </Suspense>
+        </Guard>
+      )}
       {problem && (
         <div role="alert" className="canvas-error">
           {problem}
@@ -286,11 +346,13 @@ export function FilePanel(props: Props) {
                     name={name}
                     blob={data.blob}
                     range={data.range}
+                    onPdfReady={setPdfReady}
                     onReadingPending={onReadingPending}
                     onReading={onReading}
                     onSelect={ask}
                     memory={memory}
-                    onLink={openLink}
+                    {...(!target?.raw ? { onLink: openLink } : {})}
+                    target={target?.locator}
                     onMarkdown={setMarkdown}
                   />
                 )

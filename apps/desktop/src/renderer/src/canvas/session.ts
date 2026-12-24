@@ -5,8 +5,10 @@ import {
   type CanvasAction,
   type CanvasDoc,
   type CanvasFormat,
+  type SourceOrigin,
 } from "@luna/protocol";
 import { TableReadings } from "../preview/readings.ts";
+import type { SourceTarget } from "../preview/source-target.ts";
 import {
   type FileTab,
   fileTab,
@@ -336,9 +338,19 @@ export class CanvasSession {
   open = (id: string) => {
     void this.activate(id);
   };
-  preview = (source: PreviewSource) => {
+  dismissSource = (sourceId: string, origin?: SourceOrigin) => {
+    const key =
+      origin && (origin.kind === "project" ? `project:${origin.path}` : `material:${origin.id}`);
+    const tab = this.snapshot.tabs.find(
+      (t) => "source" in t && t.target && (t.target.sourceId === sourceId || t.key === key),
+    );
+    if (tab) this.closeTab(tab.key);
+  };
+  preview = (source: PreviewSource, target?: SourceTarget) => {
     if (source.kind === "material" && source.material.sessionId !== this.sessionId) return;
-    void this.activate(null, fileTab(source));
+    const tab = fileTab(source);
+    if (target) tab.target = target;
+    void this.activate(null, tab);
   };
   switchTab = (tab: WorkspaceTab) => {
     if (!this.snapshot.tabs.includes(tab)) return;
@@ -373,7 +385,35 @@ export class CanvasSession {
     let tabs = this.snapshot.tabs.filter((t) => t.key !== remove);
     if (preview) {
       const found = tabs.find((t) => t.key === preview?.key);
-      if (found && "source" in found) preview = found;
+      const { source } = preview;
+      if (source.kind === "material" && preview !== found) {
+        // При отправке File получает ID. Имя и содержимое не определяют вкладку.
+        const local = tabs.find(
+          (tab) =>
+            "source" in tab &&
+            tab.source.kind === "local" &&
+            this.readings.getId(tab.source.file) === source.material.id,
+        );
+        if (local) {
+          const materialTab = preview;
+          tabs = found
+            ? tabs.filter((tab) => tab !== local)
+            : tabs.map((tab) => (tab === local ? materialTab : tab));
+        }
+      }
+      if (found && "source" in found) {
+        if (preview !== found && (preview.target || found.target)) {
+          if (
+            preview.target &&
+            found.target?.revision === preview.target.revision &&
+            found.target.raw === preview.target.raw
+          ) {
+            preview = { ...found, target: preview.target };
+          }
+          const updated = preview;
+          tabs = tabs.map((t) => (t === found ? updated : t));
+        } else preview = found;
+      }
     }
     if (preview && !tabs.some((t) => t.key === preview.key)) {
       // Храним лишь ссылки на файлы. Закрытие вкладки не удаляет документ.

@@ -1,3 +1,4 @@
+import { skipOfficeContent } from "@luna/protocol";
 import { XMLParser } from "fast-xml-parser";
 import { type Archive, check, limit } from "./archive.ts";
 
@@ -82,6 +83,7 @@ export function child(node: Node | undefined, tag: string) {
 
 export function* descendants(node: Node, ...tags: string[]): Generator<Node> {
   for (const item of node.nodes) {
+    if (skipOfficeContent(item.tag)) continue;
     if (tags.includes(item.tag)) yield item;
     else yield* descendants(item, ...tags);
   }

@@ -8,10 +8,12 @@ import "../styles/task-actions.css";
 interface Props {
   id: string;
   name: string;
+  branch?: boolean;
+  onDeleteBranch?: (() => Promise<void>) | undefined;
   onChange: ((id: string, title: string | null) => Promise<void>) | null;
 }
 
-export function TaskActions({ id, name, onChange }: Props) {
+export function TaskActions({ id, name, branch = false, onDeleteBranch, onChange }: Props) {
   const [mode, setMode] = useState<"rename" | "delete" | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(false);
@@ -19,25 +21,32 @@ export function TaskActions({ id, name, onChange }: Props) {
   const rename = mode === "rename";
   const title = draft.trim();
   const invalid = rename && (!title || Array.from(title).length > 120);
+  const renameLabel = branch ? "Переименовать ветку" : "Переименовать";
+  const deleteLabel = branch ? "Удалить ветку" : "Удалить чат";
+  const canDelete = branch ? !!onDeleteBranch : !!onChange;
+  const disabled =
+    pending || (rename ? invalid || !onChange || (branch && title === name) : !canDelete);
   function choose(action: "rename" | "delete") {
     setDraft(name);
     setError("");
     setMode(action);
   }
   async function submit() {
-    if (!onChange || pending || invalid) return;
+    if (disabled) return;
     setPending(true);
     try {
-      await onChange(id, rename ? title : null);
+      if (rename) await onChange?.(id, title);
+      else if (branch) await onDeleteBranch?.();
+      else await onChange?.(id, null);
       setMode(null);
     } catch (e) {
-      setError(
-        e instanceof ServerError && e.status === 409
-          ? "Задача занята. Дождитесь завершения работы и повторите попытку."
-          : rename
-            ? "Не удалось сохранить название. Попробуйте ещё раз."
-            : "Не удалось удалить чат. Попробуйте ещё раз.",
-      );
+      if (e instanceof ServerError && e.status === 409) {
+        setError("Задача занята. Дождитесь завершения работы и повторите попытку.");
+      } else if (rename) {
+        setError("Не удалось сохранить название. Попробуйте ещё раз.");
+      } else {
+        setError(`Не удалось удалить ${branch ? "ветку" : "чат"}. Попробуйте ещё раз.`);
+      }
     } finally {
       setPending(false);
     }
@@ -48,8 +57,8 @@ export function TaskActions({ id, name, onChange }: Props) {
         <button
           type="button"
           disabled={!onChange}
-          aria-label="Переименовать"
-          title="Переименовать"
+          aria-label={renameLabel}
+          title={renameLabel}
           aria-describedby={`task-name-${id}`}
           aria-haspopup="dialog"
           onClick={() => choose("rename")}
@@ -58,9 +67,9 @@ export function TaskActions({ id, name, onChange }: Props) {
         </button>
         <button
           type="button"
-          disabled={!onChange}
-          aria-label="Удалить чат"
-          title="Удалить чат"
+          disabled={!canDelete}
+          aria-label={deleteLabel}
+          title={deleteLabel}
           aria-describedby={`task-name-${id}`}
           aria-haspopup="dialog"
           onClick={() => choose("delete")}
@@ -70,19 +79,26 @@ export function TaskActions({ id, name, onChange }: Props) {
       </div>
       {mode && (
         <ConfirmDialog
-          title={rename ? "Переименовать задачу" : "Удалить чат?"}
+          title={rename ? (branch ? renameLabel : "Переименовать задачу") : `${deleteLabel}?`}
           tone={rename ? "default" : "danger"}
           focusInput={rename}
           message={
-            rename ? undefined : (
+            rename ? undefined : branch ? (
               <span className="task-delete-copy">
-                История чата «{name}» будет удалена без возможности восстановления. Файлы останутся
-                на диске.
+                Ветку «{name}» можно восстановить в разделе «Удалённые ветки» в течение 30 дней.
+                Другие чаты, ветки и файлы проекта сохранятся.
+              </span>
+            ) : (
+              <span className="task-delete-copy">
+                Чат «{name}» и все его версии будут удалены без возможности восстановления. Ветки
+                сохранятся отдельно. Файлы останутся на диске.
               </span>
             )
           }
-          confirmLabel={pending ? "Подождите…" : rename ? "Сохранить" : "Удалить"}
-          confirmDisabled={pending || invalid || !onChange}
+          confirmLabel={
+            pending ? "Подождите…" : rename ? "Сохранить" : branch ? deleteLabel : "Удалить"
+          }
+          confirmDisabled={disabled}
           onCancel={() => {
             if (!pending) setMode(null);
           }}
@@ -90,7 +106,7 @@ export function TaskActions({ id, name, onChange }: Props) {
         >
           {rename && (
             <label className="task-edit">
-              Название задачи
+              {branch ? "Название ветки" : "Название задачи"}
               <input
                 value={draft}
                 readOnly={pending}

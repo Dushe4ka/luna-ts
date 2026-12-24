@@ -411,7 +411,7 @@ test("4б. кнопка копирует блок кода в системный
     await railItem("сайт").click();
     await page.getByRole("button", { name: "Новая задача" }).click();
     await send("Расскажи про проект");
-    const copy = feed().getByRole("button", { name: "Копировать" });
+    const copy = feed().getByRole("button", { name: "Копировать", exact: true });
     await expect(copy).toBeVisible();
     expect((await copy.boundingBox())?.width).toBeLessThanOrEqual(44);
     const codePadding = await feed()

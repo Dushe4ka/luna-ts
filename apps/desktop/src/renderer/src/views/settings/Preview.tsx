@@ -4,6 +4,8 @@ import type { PreviewAdmin, PreviewHours, PreviewStatus } from "../../../../shar
 import { Icon } from "../../components/Icon.tsx";
 import { Card, OutcomeLine, SectionHead } from "./controls.tsx";
 import "./preview.css";
+import type { LunaClient } from "@luna/client";
+import { RecognitionSettings } from "./OcrSettings.tsx";
 
 const HOURS: readonly PreviewHours[] = [1, 6, 12, 24, 0];
 const POLL_MS = 60_000;
@@ -16,7 +18,7 @@ const ERRORS = {
   read: "Не удалось обновить список серверов.",
 };
 
-export function Preview() {
+export function Preview({ client }: { client?: LunaClient | null }) {
   const ids = useId();
   const request = window.luna?.previewServers;
   const [status, setStatus] = useState<PreviewStatus | null>(null);
@@ -67,6 +69,7 @@ export function Preview() {
         lead="Luna поддерживает до 3 активных страниц одновременно. Скрытые страницы засыпают через 30 минут."
       />
       <div className="st-fields" aria-busy={busy}>
+        {client?.ocrStatus && <RecognitionSettings client={client} />}
         {!request ? (
           <p className="st-hint" role="status">
             Управление локальными серверами недоступно.

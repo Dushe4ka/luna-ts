@@ -649,12 +649,13 @@ async function onReady(): Promise<void> {
         }
       },
       ...projectDocuments({
-        async session(id) {
-          // Только метаданные доверенных задач. Содержимое файлов остаётся на диске.
+        async session(id, sourceKey) {
           const client = streamClient;
           if (!client) return;
-          const sessions = await client.listAllSessions();
-          if (client === streamClient) return sessions.find((row) => row.id === id);
+          const session = sourceKey
+            ? await client.projectSourceSession(id, sourceKey)
+            : (await client.listAllSessions()).find((row) => row.id === id);
+          if (client === streamClient) return session;
         },
         openPath: (path) => shell.openPath(path),
         showItemInFolder: (path) => shell.showItemInFolder(path),

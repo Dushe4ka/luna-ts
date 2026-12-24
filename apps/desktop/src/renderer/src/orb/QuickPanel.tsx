@@ -14,6 +14,7 @@ import {
 } from "../components/AttachmentGroup.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
+import { ViewedFiles } from "../components/SourceLink.tsx";
 import { OrbName, OrbProfilePicker } from "./OrbProfilePicker.tsx";
 import "./QuickPanel.css";
 
@@ -64,11 +65,29 @@ const fileTools = [
 
 // Мост открытия внешних ссылок доступен только основному окну.
 // Здесь по клику показываем адрес для ручного копирования.
-function Answer({ text, streaming }: { text: string; streaming: boolean }) {
+function Answer({
+  text,
+  streaming,
+  citations,
+  viewedSources,
+  onSource,
+}: { text: string; streaming: boolean } & Pick<
+  QuickProps,
+  "citations" | "viewedSources" | "onSource"
+>) {
   const [url, setUrl] = useState("");
   return (
     <div className="oq-answer" aria-live="polite">
-      <Markdown text={text} streaming={streaming} onLink={setUrl} />
+      <Markdown
+        text={text}
+        citations={citations}
+        onSource={onSource}
+        streaming={streaming}
+        onLink={setUrl}
+      />
+      {!streaming && (
+        <ViewedFiles files={viewedSources} open={onSource} additional={!!citations?.length} />
+      )}
       {url && (
         <div className="oq-link">
           <input
@@ -248,7 +267,15 @@ export function QuickPanel(props: QuickProps) {
           )}
         </div>
       )}
-      {answer && <Answer text={answer} streaming={status === "working"} />}
+      {answer && (
+        <Answer
+          text={answer}
+          viewedSources={props.viewedSources}
+          citations={props.citations}
+          onSource={props.onSource}
+          streaming={status === "working"}
+        />
+      )}
       {(status === "waiting" || paused) && (
         <div className="oq-row">
           {paused && button("pause", "Возобновить быстрые запросы")}

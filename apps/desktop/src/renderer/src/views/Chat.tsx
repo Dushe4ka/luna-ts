@@ -10,8 +10,12 @@ import {
 import { useCanvas } from "../canvas/context.ts";
 import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
+import { MessageActionsContext } from "../components/MessageActions.tsx";
+import { ThreadContext } from "../components/TurnTrail.tsx";
+import { useMessageActions } from "../components/useMessageActions.ts";
 import { isCustomServerDown } from "../lib/model-error.ts";
 import { format as previewFormat } from "../preview/sources.ts";
+import { useSource } from "../preview/useSource.tsx";
 import { WORKING_STATUSES } from "../state/projects.ts";
 import { type DecisionKind, type SessionApi, useSession } from "../state/session.ts";
 import { type SessionCache, sessionKey } from "../state/session-cache.ts";
@@ -75,6 +79,9 @@ function useCanvasRefresh(sessionId: string, { live, view: { items, busy } }: Se
 }
 
 export function Chat({
+  threadNav,
+  showAllSteps,
+  orbSource,
   client,
   sessionId,
   workdir,
@@ -142,10 +149,18 @@ export function Chat({
   );
 
   const preview = useCanvas()?.preview;
+  const { openSource, draft, feedback } = useSource(client, sessionId, readOnly);
+  useEffect(() => {
+    if (!orbSource || !preview) return;
+    orbSource.consume();
+    void openSource(orbSource.citation);
+  }, [orbSource, preview, openSource]);
   const documentActions = useMemo<DocumentActions | undefined>(() => {
     const { describeDocuments, openDocument } = documents ?? {};
     if (!describeDocuments || !openDocument || readOnly || !client) return;
     return {
+      openSource,
+      draft,
       describe: (paths) => describeDocuments(sessionId, paths),
       open(path, action) {
         if (action === "open" && preview && previewFormat(path)) {
@@ -163,7 +178,7 @@ export function Chat({
           });
       },
     };
-  }, [documents, sessionId, readOnly, client, preview]);
+  }, [documents, sessionId, readOnly, client, preview, openSource, draft]);
 
   const last = view.items.at(-1);
   const writing =
@@ -171,6 +186,12 @@ export function Chat({
     (last?.kind === "tool" && last.status === "running");
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
   const queued = status === "queued";
+  const { section, actions } = useMessageActions(
+    threadNav,
+    cache,
+    view.items,
+    working || !client || !session.live || readOnly || view.approvals.length > 0,
+  );
   const thinking = working && !queued && !writing && view.approvals.length === 0;
 
   // markSeen сразу переводит error в idle. Сохраняем предупреждение до нового хода.
@@ -233,25 +254,34 @@ export function Chat({
   );
 
   return (
-    <section className="chat" aria-label="Задача">
-      <Feed
-        sessionId={sessionId}
-        documents={documentActions}
-        items={view.items}
-        approvals={view.approvals}
-        thinking={thinking}
-        thought={view.thought}
-        offline={client === null}
-        locked={!session.live}
-        readOnly={readOnly}
-        pending={pending}
-        onDecide={onDecide}
-        onLink={onLink}
-        status={note ?? progress}
-        errorHint={errorHint}
-        fileExists={checkFile}
-      />
-      <div className="chat__bottom">{composer?.(session)}</div>
+    <section ref={section} className="chat" aria-label="Задача">
+      <ThreadContext.Provider value={threadNav ?? null}>
+        <MessageActionsContext.Provider value={actions}>
+          <Feed
+            busy={working}
+            showAllSteps={showAllSteps ?? false}
+            sessionId={sessionId}
+            documents={documentActions}
+            items={view.items}
+            approvals={view.approvals}
+            thinking={thinking}
+            activeAuthor={view.activeAuthor}
+            offline={client === null}
+            locked={!session.live}
+            readOnly={readOnly}
+            pending={pending}
+            onDecide={onDecide}
+            onLink={onLink}
+            status={note ?? progress}
+            errorHint={errorHint}
+            fileExists={checkFile}
+          />
+        </MessageActionsContext.Provider>
+      </ThreadContext.Provider>
+      <div className="chat__bottom">
+        {feedback}
+        {composer?.(session)}
+      </div>
     </section>
   );
 }

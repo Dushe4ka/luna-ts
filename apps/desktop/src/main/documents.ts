@@ -3,13 +3,20 @@ import { type BigIntStats, constants } from "node:fs";
 import { type FileHandle, lstat, open, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SessionStatusRow } from "@luna/client";
-import { type DocumentAction, documentPath, type ProjectDocument } from "../shared/documents.ts";
+import {
+  DOCUMENT_BATCH,
+  type DocumentAction,
+  documentPath,
+  type ProjectDocument,
+  SOURCE_TEXT,
+  sourcePreview,
+} from "../shared/documents.ts";
 import { isWithin } from "./paths.ts";
 
 type SessionFolder = Pick<SessionStatusRow, "workdir"> & { materials?: unknown };
 
 interface DocumentDeps {
-  session(id: string): Promise<SessionFolder | undefined>;
+  session(id: string, sourceKey?: string): Promise<SessionFolder | undefined>;
   openPath(path: string): Promise<string>;
   showItemInFolder(path: string): void;
 }
@@ -36,7 +43,7 @@ async function scope(session: SessionFolder) {
 async function inspect(
   folder: NonNullable<Awaited<ReturnType<typeof scope>>>,
   input: string,
-  preview = false,
+  preview: boolean | "source" = false,
 ) {
   const path = documentPath(input, preview);
   if (!path) return null;
@@ -60,7 +67,13 @@ async function inspect(
       if (!info.isDirectory()) return null;
       continue;
     }
-    if (!info.isFile() || info.nlink !== 1n || (process.platform !== "win32" && info.mode & 0o111n))
+    if (
+      !info.isFile() ||
+      info.nlink !== 1n ||
+      (process.platform !== "win32" &&
+        info.mode & 0o111n &&
+        !(preview === "source" && SOURCE_TEXT.test(local)))
+    )
       return null;
     const real = await realpath(file);
     if (real !== target || !isWithin(real, root)) return null;
@@ -76,6 +89,7 @@ async function inspect(
 
 const PREVIEW_LIMIT = 25 * 1024 * 1024;
 const RANGE_LIMIT = 1024 * 1024;
+const BLOCK_SIZE = 256 * 1024;
 const PREVIEW_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
@@ -108,20 +122,48 @@ async function readBytes(handle: FileHandle, offset: number, length: number) {
 }
 
 export function projectDocuments(deps: DocumentDeps) {
-  async function folder(id: string) {
-    const session = await deps.session(id);
+  // Для текущих снимков держим только хеши блоков. Даже при восстановленном
+  // времени записи выдаём ровно те байты, которые были сверены при открытии.
+  const snapshots = new Map<string, { revision: string; blocks: string[] }>();
+
+  async function verify(handle: FileHandle, size: number, revision: string) {
+    const hash = createHash("sha256");
+    const blocks: string[] = [];
+    for (let offset = 0; offset < size; offset += BLOCK_SIZE) {
+      const bytes = await readBytes(handle, offset, Math.min(BLOCK_SIZE, size - offset));
+      if (!bytes) return null;
+      hash.update(bytes);
+      blocks.push(createHash("sha256").update(bytes).digest("hex"));
+    }
+    return hash.digest("hex") === revision ? blocks : null;
+  }
+
+  async function folder(id: string, sourceKey?: string) {
+    const session = await deps.session(id, sourceKey);
     return session ? scope(session) : null;
   }
 
   async function withPreview<T>(
     id: string,
     input: string,
-    read: (handle: FileHandle, info: { size: number; version: string }) => Promise<T | null>,
+    read: (
+      handle: FileHandle,
+      info: { size: number; version: string; revision?: string },
+    ) => Promise<T | null>,
   ): Promise<T | null> {
     try {
-      const scopeBefore = await folder(id);
+      const source = sourcePreview(input);
+      // Сервер сопоставляет ключ только с уже разрешённой ссылкой этой сессии.
+      const key = source
+        ? createHash("sha256")
+            .update(JSON.stringify([id, source.path, source.revision]))
+            .digest("hex")
+        : undefined;
+      const scopeBefore = await folder(id, key);
       if (!scopeBefore) return null;
-      const doc = await inspect(scopeBefore, input, true);
+      const path = source?.path ?? input;
+      const preview = source ? "source" : true;
+      const doc = await inspect(scopeBefore, path, preview);
       if (!doc || doc.size > PREVIEW_LIMIT) return null;
       const snapshot = fingerprint(doc.stat);
       // Привязываем версию к задаче и файлу, не раскрывая окну путь и системные атрибуты.
@@ -135,12 +177,16 @@ export function projectDocuments(deps: DocumentDeps) {
           return stat.isFile() && stat.nlink === 1n && fingerprint(stat) === snapshot;
         };
         if (!(await unchanged())) return null;
-        const result = await read(handle, { size: doc.size, version });
+        const result = await read(handle, {
+          size: doc.size,
+          version,
+          ...(source ? { revision: source.revision } : {}),
+        });
         if (result === null) return null;
         // Во время чтения могли отозвать доверие, сменить сессию или заменить файл.
-        const scopeAfter = await folder(id);
+        const scopeAfter = await folder(id, key);
         if (!scopeAfter || scopeAfter.root !== scopeBefore.root) return null;
-        const current = await inspect(scopeAfter, input, true);
+        const current = await inspect(scopeAfter, path, preview);
         if (
           !current ||
           current.file !== doc.file ||
@@ -160,7 +206,19 @@ export function projectDocuments(deps: DocumentDeps) {
 
   return {
     async projectPreviewInfo(id: string, input: string) {
-      return withPreview(id, input, async (_handle, info) => info);
+      const info = await withPreview(id, input, async (handle, { size, version, revision }) => {
+        if (!revision) return { size, version, source: null };
+        const blocks = await verify(handle, size, revision);
+        return blocks ? { size, version, source: { revision, blocks } } : null;
+      });
+      if (!info) return null;
+      const { size, version, source } = info;
+      if (!source) return { size, version };
+      snapshots.delete(version);
+      const oldest = snapshots.keys().next().value;
+      if (oldest !== undefined && snapshots.size >= DOCUMENT_BATCH) snapshots.delete(oldest);
+      snapshots.set(version, source);
+      return { size, version: source.revision };
     },
     async readProjectRange(
       id: string,
@@ -171,11 +229,32 @@ export function projectDocuments(deps: DocumentDeps) {
     ): Promise<Uint8Array | null> {
       if (!validProjectRange(offset, length)) return null;
       return withPreview(id, input, async (handle, info) => {
-        if (version !== info.version || offset + length > info.size) return null;
-        return readBytes(handle, offset, length);
+        if (offset + length > info.size) return null;
+        if (!info.revision)
+          return version === info.version ? readBytes(handle, offset, length) : null;
+        if (info.revision !== version) return null;
+        const snapshot = snapshots.get(info.version);
+        if (!snapshot || snapshot.revision !== version) return null;
+        const result = new Uint8Array(length);
+        for (
+          let index = Math.floor(offset / BLOCK_SIZE);
+          index * BLOCK_SIZE < offset + length;
+          index++
+        ) {
+          const start = index * BLOCK_SIZE;
+          const bytes = await readBytes(handle, start, Math.min(BLOCK_SIZE, info.size - start));
+          if (!bytes || createHash("sha256").update(bytes).digest("hex") !== snapshot.blocks[index])
+            return null;
+          result.set(
+            bytes.subarray(Math.max(0, offset - start), offset + length - start),
+            Math.max(0, start - offset),
+          );
+        }
+        return result;
       });
     },
     async readProjectPreview(id: string, input: string): Promise<Uint8Array | null> {
+      if (sourcePreview(input)) return null;
       return withPreview(id, input, (handle, info) => readBytes(handle, 0, info.size));
     },
     async describeDocuments(

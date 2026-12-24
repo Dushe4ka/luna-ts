@@ -16,6 +16,7 @@ import {
 } from "react";
 import { DocumentMention, localDocument, type PreparedReply } from "./Documents.tsx";
 import { Icon } from "./Icon.tsx";
+import { SourceLink, type SourceLinks } from "./SourceLink.tsx";
 
 /** Какие ссылки можно отдать системе: только веб и почта. */
 const EXTERNAL = /^(?:https?:|mailto:)/i;
@@ -107,14 +108,20 @@ function CodeBlock({ children, ...props }: HTMLAttributes<HTMLPreElement>) {
 export const Markdown = memo(function Markdown({
   text,
   streaming = false,
+  citations,
+  onSource,
   onLink,
-}: {
+}: SourceLinks & {
   text: string;
   /** Ответ ещё пишется: недописанная разметка не мигает сырыми символами. */
   streaming?: boolean;
   onLink: (url: string) => void;
 }): ReactNode {
   const options = useMemo(() => markdownOptions(onLink, streaming), [streaming, onLink]);
+  if (!streaming && citations?.length && onSource)
+    return (
+      <div className="md">{prepareReply(text, onLink, { citations, onSource }, false).body}</div>
+    );
   return (
     <div className="md">
       <MarkdownToJsx options={options}>{text}</MarkdownToJsx>
@@ -136,7 +143,46 @@ function markdownOptions(onLink: (url: string) => void, streaming: boolean): Mar
 }
 
 /** Только законченные ответы основного чата. Примеры в блоках кода не являются ссылками. */
-export function prepareReply(text: string, onLink: (url: string) => void): PreparedReply {
+export function prepareReply(
+  text: string,
+  onLink: (url: string) => void,
+  { citations, onSource }: SourceLinks = {},
+  documents = true,
+): PreparedReply {
+  // Ключи живут только в этом вызове компилятора. Произвольный URL ответа не может
+  // превратиться в источник, даже если он совпадает с sourceId или меткой.
+  const links = new Map<string, ReactNode>();
+  let input = "";
+  let offset = 0;
+  if (onSource && citations?.length) {
+    const prefix = crypto.randomUUID();
+    let lastStart = -1;
+    for (const citation of citations) {
+      const { marker, start, end } = citation;
+      const sameGroup = start === lastStart && end === offset;
+      if (
+        (start < offset && !sameGroup) ||
+        end > text.length ||
+        text.slice(start, end) !== `[${marker}]` ||
+        text[end] === "(" ||
+        text[start - 1] === "!"
+      )
+        continue;
+      const key = `#${prefix}-${links.size}`;
+      links.set(
+        key,
+        <SourceLink
+          key={`source-${start}-${citation.sourceId}`}
+          citation={citation}
+          open={onSource}
+        />,
+      );
+      input += `${sameGroup ? ` [${marker}]` : text.slice(offset, end)}(${key})`;
+      lastStart = start;
+      offset = end;
+    }
+  }
+  input += text.slice(offset);
   const paths: string[] = [];
   const mention = (path: string, label: ReactNode) => {
     const index = paths.push(path) - 1;
@@ -146,10 +192,13 @@ export function prepareReply(text: string, onLink: (url: string) => void): Prepa
       </DocumentMention>
     );
   };
-  const body = compiler(text, {
+  const body = compiler(input, {
     ...markdownOptions(onLink, false),
     renderRule(next, node, render, state) {
       if (node.type === RuleType.link && node.target) {
+        const source = links.get(node.target);
+        if (source) return source;
+        if (!documents) return next();
         const path = localDocument(node.target);
         if (path) {
           const child = node.children[0];
@@ -161,7 +210,7 @@ export function prepareReply(text: string, onLink: (url: string) => void): Prepa
         }
       }
       // Markdown со свободными пробелами в пути парсер оставляет текстом.
-      if (node.type === RuleType.text && node.text.includes("](")) {
+      if (documents && node.type === RuleType.text && node.text.includes("](")) {
         const parts: ReactNode[] = [];
         let start = 0;
         for (const match of node.text.matchAll(

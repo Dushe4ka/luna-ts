@@ -14,6 +14,7 @@ import {
 import { Icon } from "./Icon.tsx";
 import "./file-preview.css";
 import { useCanvas } from "../canvas/context.ts";
+import { type PreviewImage, previewImage } from "../preview/image-preview.ts";
 import { QuickReader } from "../preview/Readers.tsx";
 import { format, isMarkdown } from "../preview/sources.ts";
 
@@ -91,21 +92,15 @@ export function FileThumbnail({
 }: Source & { alt?: string; full?: boolean }) {
   const client = useContext(MaterialImageClient);
   const host = useRef<HTMLSpanElement>(null);
-  const [src, setSrc] = useState("");
-  const [failed, setFailed] = useState(false);
+  const [{ url: src, error }, setImage] = useState<PreviewImage>({});
   const photo = isPhoto({ file, material, name });
   useEffect(() => {
     const node = host.current;
-    setFailed(false);
-    setSrc("");
+    setImage({});
     if (!node || !photo) return;
-    if (file) {
-      const url = URL.createObjectURL(file);
-      setSrc(url);
-      return () => URL.revokeObjectURL(url);
-    }
+    if (file) return previewImage(file, setImage);
     if (!material || !client?.materialImage) {
-      setFailed(true);
+      setImage({ error: "Изображение недоступно" });
       return;
     }
     let stop: (() => void) | undefined;
@@ -113,26 +108,25 @@ export function FileThumbnail({
       if (!show) {
         stop?.();
         stop = undefined;
-        setSrc("");
+        setImage({});
         return;
       }
       if (stop || !client || !material) return;
-      setFailed(false);
+      setImage({});
       const request = acquireImage(client, material);
       let active = true;
-      let url: string | undefined;
+      let releaseUrl: (() => void) | undefined;
       void request.blob
         .then((blob) => {
           if (!active) return;
-          url = URL.createObjectURL(blob);
-          setSrc(url);
+          releaseUrl = previewImage(blob, setImage);
         })
         .catch(() => {
-          if (active) setFailed(true);
+          if (active) setImage({ error: "Изображение недоступно" });
         });
       stop = () => {
         active = false;
-        if (url) URL.revokeObjectURL(url);
+        releaseUrl?.();
         request.release();
       };
     }
@@ -156,14 +150,19 @@ export function FileThumbnail({
   }, [client, file, material, photo, full]);
   return (
     <span ref={host} className="material__preview">
-      {src && !failed ? (
-        <img src={src} alt={alt} draggable={false} onError={() => setFailed(true)} />
+      {src ? (
+        <img
+          src={src}
+          alt={alt}
+          draggable={false}
+          onError={() => setImage({ error: "Изображение недоступно" })}
+        />
       ) : (
         <FileBadge name={name} />
       )}
       {full && photo && (
         <span className="preview-state" role="status">
-          {failed ? "Изображение недоступно" : !src ? "Загрузка…" : ""}
+          {error ?? (!src ? "Загрузка…" : "")}
         </span>
       )}
     </span>

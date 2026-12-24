@@ -95,7 +95,14 @@ export function createOrbHost(
   function publish() {
     send(windows.get("orb"), {
       type: "snapshot",
-      data: { ...state, speakers: undefined, paste: "", answer: "" },
+      data: {
+        ...state,
+        viewedSources: undefined,
+        citations: undefined,
+        speakers: undefined,
+        paste: "",
+        answer: "",
+      },
     });
     send(windows.get("panel"), { type: "snapshot", data: state });
   }
@@ -228,6 +235,8 @@ export function createOrbHost(
           break;
         case "report":
           state.speakers = c.speakers;
+          state.citations = c.citations;
+          state.viewedSources = c.viewedSources;
           state.status = c.status;
           state.answer = typeof c.answer === "string" ? c.answer.slice(-32000) : "";
           publish();
@@ -318,8 +327,17 @@ export function createOrbHost(
       case "close":
         controller.dismiss();
         break;
-      case "settings":
       case "history":
+        if (
+          c.sourceId !== undefined &&
+          !state.citations?.some((x) => x.sourceId === c.sourceId) &&
+          !state.viewedSources?.some((x) => x.sourceId === c.sourceId)
+        )
+          return;
+        controller.expand();
+        send(main, c);
+        break;
+      case "settings":
       case "window":
         controller.expand();
         send(main, c);

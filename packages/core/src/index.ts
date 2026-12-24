@@ -42,6 +42,7 @@ export * from "./roles.ts";
 export * from "./sandbox.ts";
 export * from "./session.ts";
 export * from "./skills.ts";
+export * from "./sources.ts";
 export * from "./store/canvas.ts";
 export * from "./store/context.ts";
 export * from "./store/eventlog.ts";

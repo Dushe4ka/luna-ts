@@ -348,7 +348,7 @@ describe("лента", () => {
     expect(proceeded).toBe(false);
   });
 
-  test("ответ стримится; пока нет текста — «думает» тремя точками", async () => {
+  test("ответ стримится; пока нет текста — одна строка состояния", async () => {
     const { view, turn, session } = await mount();
     await act(async () => {
       void session().send("сделай");
@@ -680,8 +680,10 @@ describe("шаги инструментов", () => {
 
   test("свёрнуты в строку и разворачиваются списком", async () => {
     const { view } = await mount({ history });
+    expect(view.queryByText("прочитала 3 файла, изменила 2")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Ход работы · 5 шагов" }));
     const summary = view.getByText("прочитала 3 файла, изменила 2");
-    expect(summary).toBeTruthy();
+    expect(summary.closest(".feed__row")?.getAttribute("data-work-step")).toBe("1–5");
     const toggle = view.getByRole("button", { name: /показать шаги/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(view.queryByText("b.ts")).toBeNull();
@@ -1228,6 +1230,8 @@ describe("Документы основного чата", () => {
         { role: "assistant", content: "Ещё ответ", author: analyst },
       ],
     });
+    expect(view.queryByText("Проверю")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Ход работы · 2 шага" }));
     const first = view.getByText("Проверю").closest(".feed__reply");
     expect(first?.querySelectorAll(".msg__author")).toHaveLength(1);
     expect(first?.querySelector(".steps")).toBeTruthy();

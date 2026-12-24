@@ -2,6 +2,7 @@ import { type LunaClient, ServerError } from "@luna/client";
 import type { Material } from "@luna/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { matchesOcr, type Selection } from "../preview/ocr-draft.ts";
 import { previewAccept } from "../preview/sources.ts";
 
 export const FILE_ACCEPT = previewAccept;
@@ -42,7 +43,7 @@ function materialError(code?: string) {
     case "password_required":
       return "Снимите пароль с файла и добавьте его снова.";
     case "no_text":
-      return "В PDF нет текстового слоя. Добавьте версию с выделяемым текстом.";
+      return "В PDF нет текстового слоя. Откройте файл для распознавания или добавьте PDF с текстом.";
     case "limit":
       return "В файле слишком много данных для обработки.";
     case "timeout":
@@ -83,8 +84,69 @@ function validationError(file: File) {
   return file.size > max * MIB ? `Размер файла превышает ${max} МиБ.` : undefined;
 }
 
+function ocrCandidate({ material, file, phase }: DraftCard, selection: Selection) {
+  if (!material || (phase !== "ready" && !(phase === "failed" && material.errorCode === "no_text")))
+    return false;
+  if (!["application/pdf", "image/png", "image/jpeg"].includes(material.mediaType)) return false;
+  // Подпись лишь сужает проверку, чтобы не читать посторонние файлы.
+  // Даже у одноимённых копий сверяем ID страниц для конкретной ревизии.
+  return [file?.name, material.displayName].some(
+    (name) => name && (selection.label === name || selection.label.startsWith(`${name} · с. `)),
+  );
+}
+
+/** Сверяем оригинал только при явном выборе страниц в панели распознавания. */
+function useOcrInput(client: LunaClient | null, cards: DraftCard[], selection: Selection | null) {
+  const [checked, setChecked] = useState<{
+    client: LunaClient;
+    cards: DraftCard[];
+    selection: Selection;
+    original?: Material;
+    failed?: boolean;
+  }>();
+  const verified = checked?.client === client && checked.selection === selection ? checked : null;
+  const original = verified?.original;
+  const matched =
+    original && cards.some((card) => card.material === original && card.phase === original.status);
+  useEffect(() => {
+    if (matched) return;
+    if (!client || !selection || !cards.length) {
+      setChecked(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const check = async () => {
+      for (const card of cards) {
+        if (!card.material || !ocrCandidate(card, selection)) continue;
+        signal.throwIfAborted();
+        if (await matchesOcr(client, selection, card.material, card.file, signal))
+          return card.material;
+      }
+    };
+    const current = { client, selection, cards };
+    void check().then(
+      (original) => {
+        if (!signal.aborted) setChecked(original ? { ...current, original } : current);
+      },
+      () => {
+        if (!signal.aborted) setChecked({ ...current, failed: true });
+      },
+    );
+    return () => controller.abort();
+  }, [client, cards, selection, matched]);
+  if (!selection || !cards.length || !client) return {};
+  if (matched) return { original };
+  if (verified?.cards !== cards) return { pending: true };
+  return { failed: verified.failed };
+}
+
 /** Владелец хука перемонтируется при смене sessionId. */
-export function useAttachmentDraft(client: LunaClient | null, sessionId: string) {
+export function useAttachmentDraft(
+  client: LunaClient | null,
+  sessionId: string,
+  selection: Selection | null,
+) {
   const [cards, setCards] = useState<DraftCard[]>([]);
   const [load, setLoad] = useState<"pending" | "ready" | "failed">("pending");
   const [version, setVersion] = useState(0);
@@ -303,8 +365,10 @@ export function useAttachmentDraft(client: LunaClient | null, sessionId: string)
     upload(next, file, requestId);
   };
 
+  const ocr = useOcrInput(client, cards, selection);
   return {
-    cards,
+    cards: ocr.original ? cards.filter((card) => card.material !== ocr.original) : cards,
+    ocr,
     add,
     remove,
     retry,

@@ -20,7 +20,8 @@ export function filterTools(tools: readonly Tool[], profile: ResolvedProfile): T
   const { capabilities, delegates } = profile.card.record.spec;
   const names = new Set<string>();
   if (capabilities.includes("read")) {
-    for (const name of ["ls", "read_file", "glob", "grep", "read_attachment"]) names.add(name);
+    for (const name of ["ls", "read_file", "glob", "grep", "read_attachment", "search_documents"])
+      names.add(name);
   }
   if (capabilities.includes("write")) {
     for (const name of ["write_file", "edit_file", "delete"]) names.add(name);

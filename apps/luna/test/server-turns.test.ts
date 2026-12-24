@@ -90,10 +90,12 @@ describe("turns (PY tests/test_server_turns.py)", () => {
       "README.md",
       true,
     ]);
-    expect(String(tool.detail)).toContain("# Luna");
+    expect(tool.detail).toBe("прочитан файл");
     expect(messages[2]).toEqual({
       role: "assistant",
       content: "it parses the config file",
+      viewed: ["README.md"],
+      viewedSources: [{ displayName: "README.md", sourceId: expect.any(String) }],
       author: { ref: { scope: "builtin", id: "main" }, name: "Основной" },
     });
   });
@@ -522,7 +524,7 @@ test("принимает сообщение с материалами один �
   const stored = app.state.log.records(id).find((record) => record.type === "user");
   expect(stored?.payload.message).toEqual(userMessage("Подпись"));
   const compactable = Session.open(app.state.log, id).entries()[0]?.message;
-  expect(compactable).toEqual(sent);
+  expect(compactable).toEqual(userMessage("Подпись"));
   expect(JSON.stringify(sent)).toMatch(/один 🐈.*два/s);
   await s.close();
   const restarted = start();

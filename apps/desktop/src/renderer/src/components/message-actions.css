@@ -1,0 +1,162 @@
+.user-message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: var(--bubble-max);
+  min-width: 0;
+}
+
+.user-message:has(.attachment-group) {
+  min-width: min(340px, var(--bubble-max));
+}
+
+.user-message > .msg {
+  --bubble-max: 100%;
+}
+
+.message-controls,
+.message-tools,
+.message-versions,
+.message-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.message-controls {
+  max-width: 100%;
+  flex-wrap: wrap;
+  min-height: var(--space-8);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.message-versions {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  gap: 0;
+}
+
+.message-tools {
+  gap: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity calc(var(--dur) / 2) var(--ease);
+}
+
+.message-tools:has([data-copy], [aria-busy="true"]),
+.user-message:is(:hover, :focus-within) .message-tools {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.message-controls button {
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-s);
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  scroll-margin-block: var(--space-8);
+}
+
+.message-controls button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.message-controls button[aria-busy="true"] {
+  cursor: progress;
+}
+
+.message-controls [data-copy="copied"] svg {
+  color: var(--success);
+}
+
+.message-controls [data-copy="failed"] svg,
+.message-error {
+  color: var(--danger);
+}
+
+.message-versions button:last-child svg {
+  transform: rotate(180deg);
+}
+
+.message-controls button:enabled:is(:hover, :focus-visible, :active) {
+  color: var(--accent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.message-error {
+  margin: var(--space-1) 0 0;
+  font-size: var(--fs-13);
+}
+
+.user-message[data-editing] {
+  width: min(100%, 660px);
+  max-width: 100%;
+}
+
+.user-message[data-editing] .msg {
+  container-type: inline-size;
+  width: 100%;
+}
+
+.user-message textarea {
+  display: block;
+  field-sizing: content;
+  resize: vertical;
+  width: 100%;
+  min-height: 3lh;
+  max-height: 40vh;
+  margin-block: var(--space-2);
+  padding: var(--space-1);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  caret-color: var(--accent);
+  scroll-margin-block: var(--space-8);
+}
+
+.message-edit-bar {
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+
+.message-edit-bar small {
+  margin-right: auto;
+  flex: 1 1 300px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-wrap: pretty;
+}
+
+@container (max-width: 490px) {
+  .message-edit-bar small {
+    flex-basis: 100%;
+  }
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .user-message {
+    --bubble-max: min(95%, 620px);
+  }
+
+  .message-tools {
+    opacity: 1;
+    pointer-events: auto;
+    gap: var(--space-2);
+  }
+
+  .message-controls button,
+  .message-edit-bar .btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

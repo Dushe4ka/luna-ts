@@ -11,6 +11,8 @@ import type { Context, Hono } from "hono";
 import { extractMaterial } from "../materials/extract.ts";
 import { MaterialParserError } from "../materials/process.ts";
 import type { ServerState } from "./app.ts";
+import { AttachmentReader } from "./attachment-content.ts";
+import { attachmentReadGuard } from "./sources.ts";
 import { trustError } from "./trust.ts";
 
 const mediaTypes: Readonly<Record<string, string>> = {
@@ -39,6 +41,7 @@ export type MaterialExtractor = (
 
 /** Владеет отменой загрузок и разборов при остановке сервера или удалении сессии. */
 export class MaterialJobs {
+  readonly reader = new AttachmentReader();
   private readonly stopSignal = new AbortController();
   private readonly jobs = new Map<
     string,
@@ -156,7 +159,7 @@ export class MaterialJobs {
   }
 }
 
-async function* uploadBytes(
+export async function* uploadBytes(
   stream: ReadableStream<Uint8Array> | null,
   signal: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
@@ -296,9 +299,14 @@ export function materialRoutes(app: Hono, state: ServerState): void {
   app.get(
     `${path}/:materialId/content`,
     checked(state, async (c, sessionId) => {
-      const { material, file } = store.content(sessionId, materialId(c));
+      const content = store.content(sessionId, materialId(c));
+      const { material, file } = content;
       const size = material.byteSize;
-      if (!(await file.exists()) || file.size !== size) return c.json({ error: "not_found" }, 404);
+      const allowed =
+        material.kind === "input"
+          ? await attachmentReadGuard(state, sessionId).catch(() => null)
+          : null;
+      if (material.kind === "input" && !allowed?.()) return c.json({ error: "denied" }, 403);
       const header = c.req.header("range");
       const range = header === undefined ? null : previewRange(header, size);
       if (header !== undefined && !range) {
@@ -307,8 +315,27 @@ export function materialRoutes(app: Hono, state: ServerState): void {
           headers: { "Content-Range": `bytes */${size}`, "Cache-Control": "no-store" },
         });
       }
-      c.req.raw.signal.throwIfAborted();
-      return new Response(range ? file.slice(range.start, range.end + 1) : file, {
+      const { signal } = c.req.raw;
+      signal.throwIfAborted();
+      let body: Blob;
+      if (allowed) {
+        const parts: Buffer[] = [];
+        const valid = await state.materialJobs.reader
+          .verify(content, signal, parts, range)
+          .catch(() => false);
+        signal.throwIfAborted();
+        if (!allowed()) return c.json({ error: "denied" }, 403);
+        if (!valid || store.get(sessionId, material.id) === null)
+          return c.json({ error: "not_found" }, 404);
+        // Файл могут заменить сразу после проверки. Отдаём ровно прочитанные байты.
+        body = new Blob(parts);
+      } else {
+        if (!(await file.exists()) || file.size !== size)
+          return c.json({ error: "not_found" }, 404);
+        signal.throwIfAborted();
+        body = range ? file.slice(range.start, range.end + 1) : file;
+      }
+      return new Response(body, {
         status: range ? 206 : 200,
         headers: {
           "Content-Type": "application/octet-stream",

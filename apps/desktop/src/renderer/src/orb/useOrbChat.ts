@@ -290,6 +290,10 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     profiles: profile.profiles,
     refreshProfile: profile.refreshProfile,
     answer: busy || waiting ? answer : failure || cancelled || answer,
+    viewedSources:
+      status === "done" && last?.kind === "assistant" && last.done ? last.viewedSources : undefined,
+    citations:
+      status === "done" && last?.kind === "assistant" && last.done ? last.citations : undefined,
     taskId: task?.id ?? null,
     send,
     stop,

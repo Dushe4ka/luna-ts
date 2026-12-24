@@ -1,6 +1,8 @@
 /** @jsxImportSource react */
+import type { SourceLocator } from "@luna/protocol";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon.tsx";
+import { openedPdfs } from "../ocr-page.ts";
 import type { RangeSource } from "../range.ts";
 import { type LoadedPdf, loadPdf } from "./loadPdf.ts";
 import { PdfPage } from "./PdfPage.tsx";
@@ -9,6 +11,8 @@ import "./pdf.css";
 export type PdfMemory = Map<string, string | number | boolean>;
 
 interface Props {
+  onPdfReady?: (ready: boolean) => void;
+  target?: SourceLocator | undefined;
   blob: Blob;
   range?: RangeSource | undefined;
   name: string;
@@ -21,7 +25,15 @@ type Result = { source: Blob | RangeSource; memory: Props["memory"] } & (
   | { error: string }
 );
 
-export default function PdfPreview({ blob, range, name, memory, onSelect }: Props) {
+export default function PdfPreview({
+  blob,
+  range,
+  name,
+  memory,
+  onSelect,
+  target,
+  onPdfReady,
+}: Props) {
   const source = range ?? blob;
   const [result, setResult] = useState<Result>();
   useEffect(() => {
@@ -41,7 +53,18 @@ export default function PdfPreview({ blob, range, name, memory, onSelect }: Prop
       ),
     )
       .then((pdf) => {
-        if (!signal.aborted) setResult({ source, memory, pdf });
+        if (signal.aborted) return;
+        openedPdfs.set(source, pdf);
+        signal.addEventListener(
+          "abort",
+          () => {
+            if (openedPdfs.get(source) === pdf) openedPdfs.delete(source);
+            onPdfReady?.(false);
+          },
+          { once: true },
+        );
+        onPdfReady?.(true);
+        setResult({ source, memory, pdf });
       })
       .catch((error) =>
         fail(
@@ -51,7 +74,7 @@ export default function PdfPreview({ blob, range, name, memory, onSelect }: Prop
         ),
       );
     return () => controller.abort();
-  }, [source, memory]);
+  }, [source, memory, onPdfReady]);
 
   return (
     <section aria-label={name} className="pdf-preview">
@@ -64,28 +87,37 @@ export default function PdfPreview({ blob, range, name, memory, onSelect }: Prop
           {result.error}
         </div>
       ) : (
-        <Reader pdf={result.pdf} memory={memory} onSelect={onSelect} />
+        <Reader target={target} pdf={result.pdf} memory={memory} onSelect={onSelect} />
       )}
     </section>
   );
 }
 
 function Reader({
+  target,
   pdf,
   memory,
   onSelect,
 }: {
+  target: Props["target"];
   pdf: LoadedPdf;
   memory: Props["memory"];
   onSelect: Props["onSelect"];
 }) {
   const total = pdf.doc.numPages;
+  const requested = target?.kind === "page" || target?.kind === "image" ? target.page : undefined;
+  const [previous, setPrevious] = useState(target);
   const [page, setPage] = useState(() => {
+    if (requested && requested <= total) return requested;
     const saved = memory?.get("pdf.page");
     return typeof saved === "number" && Number.isInteger(saved)
       ? Math.max(1, Math.min(total, saved))
       : 1;
   });
+  if (previous !== target) {
+    setPrevious(target);
+    if (requested && requested <= total) setPage(requested);
+  }
   const [zoom, setZoom] = useState(() => {
     const saved = memory?.get("pdf.zoom");
     return typeof saved === "number" && saved >= 50 && saved <= 300 && saved % 25 === 0
@@ -187,7 +219,20 @@ function Reader({
           </button>
         </div>
       </div>
-      <PdfPage key={page} pdf={pdf} memory={memory} number={page} zoom={zoom} onSelect={onSelect} />
+      {requested && requested > total && (
+        <div className="pdf-message" role="status">
+          Указанной страницы нет в документе.
+        </div>
+      )}
+      <PdfPage
+        target={target?.kind === "page" && target.page === page ? target : undefined}
+        key={page}
+        pdf={pdf}
+        memory={memory}
+        number={page}
+        zoom={zoom}
+        onSelect={onSelect}
+      />
     </>
   );
 }

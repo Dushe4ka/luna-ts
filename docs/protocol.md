@@ -114,7 +114,9 @@ an absolute, trusted project path.
 | GET | `/permissions` | — | `Permissions` |
 | PUT | `/permissions` | `{"allow", "ask", "deny"}` (all three lists) | `Permissions` |
 | POST | `/providers/check` | `{"provider"}` or `{"base_url", "key"?}`, `"model"?` | `ProviderCheck` |
-| GET | `/sessions/{id}/messages` | `?workdir=` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
+| POST | `/sessions/{id}/fork` | `{"workdir", "turnId", "mode": "branch" \| "edit", "title"?}` | New session, thread metadata and any draft inputs |
+| POST | `/sessions/{id}/branch-trash` | `{"restore": boolean}` | `{"ok":true}` |
+| GET | `/sessions/{id}/messages` | `?workdir=&turnIds=1` | `{"messages": [{"role": "user" \| "assistant", "content"} \| {"role": "tool", "name", "args_preview", "ok", "detail"} \| {"role": "notice", "level", "text"}]}` |
 | POST | `/sessions/{id}/messages` | `{"workdir", "content", "images"?: [{"media_type", "data"}], "reload_after"?, "expected_profile"?, "literal_summary"?}` | SSE of turn events until `turn_done` / `error` / `cancelled` |
 | GET | `/sessions/{id}/canvases` | — | `{canvases: CanvasDoc[]}` |
 | POST | `/sessions/{id}/canvases` | `CanvasAction` | `CanvasDoc` |
@@ -220,6 +222,32 @@ returns `404 not_found`, an untrusted folder returns `403 workdir_not_trusted`
 and deletion in progress returns `409 session_busy`. The title persists across
 restarts without changing history or the last activity time. A changed visible
 row is published as `session_status` on `/stream`.
+
+### Branches and edits
+
+With the optional `turnIds=1` query, history includes the originating
+`turnId` on user messages. Use the same ID as `turn_started.turn_id` when
+calling `POST /sessions/{id}/fork`. The server checks the workspace, permissions,
+and selected turn. Forking a busy session returns HTTP 409.
+
+- `branch` copies history through the selected completed answer.
+- `edit` copies history up to the selected question and returns its attachments
+  as draft materials. Submit the replacement to the returned session with a fresh
+  client message ID, the returned material IDs and `expected_profile` from
+  `expectedProfile`. The new version becomes visible after acceptance.
+
+Neither operation calls the model, rolls back commands or isolates project files.
+The response includes `id`, `expectedProfile`, `thread` and optionally `title` and
+`materials`. In desktop session rows, `thread.chatId` groups versions,
+`rootId` groups related branches, `parentId` and `forkTurnId` point to the source
+answer. Edits record `editParentId`, `editTurnId` and zero-based `editIndex`.
+A row without thread metadata is its own root and chat.
+
+Rename affects all versions of a chat. Moving a branch to trash or restoring it
+affects only that branch and its versions. Desktop rows in trash have
+`thread.deletedAt` in Unix milliseconds. Restoration is available for 30 days.
+Deleting an original chat permanently removes its versions and preserves
+independent branches. Use the trash endpoint for branches.
 
 ### `DELETE /sessions/{id}`
 

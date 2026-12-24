@@ -6,6 +6,7 @@ export async function parsePdf(
   data: Buffer,
   worker: string,
   add: (locator: string, text: string) => void,
+  countOnly = false,
 ): Promise<void> {
   if (data.subarray(0, 5).toString("ascii") !== "%PDF-" || !isAbsolute(worker)) invalidMaterial();
   const { getDocument, GlobalWorkerOptions } = await import("pdfjs-dist");
@@ -26,6 +27,7 @@ export async function parsePdf(
   });
   try {
     const doc = await task.promise;
+    if (countOnly) return add("pages", String(doc.numPages));
     for (let number = 1; number <= doc.numPages; number++) {
       const page = await doc.getPage(number);
       const reader = page.streamTextContent().getReader();
@@ -39,7 +41,8 @@ export async function parsePdf(
           }
           if (text.length > 4_000_000) throw new MaterialParserError("limit");
         }
-        add(`page:${number}`, text);
+        if (text.trim()) add(`page:${number}`, text);
+        else add(`page:${number}:no_text`, "");
       } finally {
         reader.releaseLock();
         page.cleanup();

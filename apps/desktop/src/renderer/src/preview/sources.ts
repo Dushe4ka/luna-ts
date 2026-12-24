@@ -1,4 +1,5 @@
 import type { Material } from "@luna/protocol";
+import type { SourceTarget } from "./source-target.ts";
 
 export type PreviewSource =
   | { kind: "local"; file: File }
@@ -6,7 +7,7 @@ export type PreviewSource =
   | { kind: "project"; path: string }
   | { kind: "site"; url: string };
 
-export type FileTab = { key: string; title: string; source: PreviewSource };
+export type FileTab = { key: string; title: string; source: PreviewSource; target?: SourceTarget };
 export type WorkspaceTab = FileTab | { key: string; docId: string };
 let next = 0;
 const ids = new WeakMap<File, number>();

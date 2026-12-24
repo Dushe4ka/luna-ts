@@ -84,13 +84,15 @@ import { type SkillChange, skillDirs, skillSnapshot } from "./extensions/skills.
 import { SubagentCatalog } from "./extensions/subagents.ts";
 import { switches } from "./extensions/switches.ts";
 import { makeExtensionTools } from "./extensions/tools.ts";
+import { type AttachmentSource, acceptedReading, markedWindow } from "./materials/passages.ts";
+import { searchDocumentsTool } from "./materials/search.ts";
 import { bindingName, mainPlugins } from "./plugins/bindings.ts";
 import { resolvePluginPolicy } from "./plugins/policy.ts";
 import { PluginRuntime, selectRuntimeParts } from "./plugins/runtime.ts";
 import { assignments } from "./profiles/assignments.ts";
 import { allowsComponent, filterMcpTools, filterTools, isMain } from "./profiles/capabilities.ts";
 import type { ResolvedProfile } from "./profiles/resolve.ts";
-import { LUNA_SYSTEM_PROMPT } from "./prompts.ts";
+import { LUNA_SYSTEM_PROMPT, SOURCE_PROMPT } from "./prompts.ts";
 import { VERSION } from "./version.ts";
 
 type Env = Record<string, string | undefined>;
@@ -300,7 +302,10 @@ export function attachmentWindow(
   segments: readonly MaterialSegment[],
   offset: number,
   limit: number,
+  source?: AttachmentSource,
 ) {
+  if (source && limit > 5) return markedWindow(segments, offset, limit, source);
+  const output = () => (source ? parts.join("").replace(/\[(?=S\d+\])/g, "［") : parts.join(""));
   const parts: string[] = [];
   const locators = new Set<string>();
   let position = 0;
@@ -308,7 +313,7 @@ export function attachmentWindow(
     const text = index + 1 === segments.length ? segment.text : `${segment.text}\n`;
     for (const char of text) {
       if (position === offset + limit) {
-        return { text: parts.join(""), nextOffset: position, locators: [...locators] };
+        return { text: output(), nextOffset: position, locators: [...locators] };
       }
       if (position >= offset) {
         parts.push(char);
@@ -317,13 +322,13 @@ export function attachmentWindow(
       position++;
     }
   }
-  return { text: parts.join(""), nextOffset: null, locators: [...locators] };
+  return { text: output(), nextOffset: null, locators: [...locators] };
 }
 
 function readAttachmentTool(store: MaterialStore): Tool {
   return jsonTool({
     name: "read_attachment",
-    description: "Read an accepted document attachment by ID. Use nextOffset to continue.",
+    description: "Read an accepted attachment by ID. Continue with offset=nextOffset.",
     properties: {
       id: { type: "string" },
       offset: { type: "integer", minimum: 0, default: 0 },
@@ -332,7 +337,10 @@ function readAttachmentTool(store: MaterialStore): Tool {
     required: ["id"],
     mutating: false,
     describe: (args) => `Read attachment ${args.id}`,
-    async run({ id, offset = 0, limit = ATTACHMENT_TEXT_LIMIT }, { sessionId }) {
+    async run(
+      { id, offset = 0, limit = ATTACHMENT_TEXT_LIMIT },
+      { sessionId, turnId, sources, session },
+    ) {
       if (
         typeof id !== "string" ||
         typeof offset !== "number" ||
@@ -344,16 +352,33 @@ function readAttachmentTool(store: MaterialStore): Tool {
       )
         return fail("invalid attachment ID, offset or limit");
       if (!store.isAcceptedInput(sessionId, id)) return fail("attachment not found");
-      if (store.get(sessionId, id)?.mediaType.startsWith("image/")) {
+      const material = store.get(sessionId, id);
+      if (!material) return fail("attachment not found");
+      if (material.mediaType.startsWith("image/")) {
         return fail("image attachments are provided as image blocks");
       }
       try {
+        const segments = await store.readIndex(sessionId, id);
+        const manualTable =
+          segments[0]?.locator === "text" &&
+          (material.mediaType === "text/csv" || material.mediaType === "text/tab-separated-values");
         return ok(
           JSON.stringify(
             attachmentWindow(
-              await store.readIndex(sessionId, id),
+              segments,
               offset,
               Math.min(limit, ATTACHMENT_TEXT_LIMIT),
+              sources && turnId
+                ? {
+                    sessionId,
+                    turnId,
+                    sources,
+                    id,
+                    displayName: material.displayName,
+                    revision: store.materialDigest(sessionId, id),
+                    reading: manualTable ? acceptedReading(session, id) : undefined,
+                  }
+                : undefined,
             ),
           ),
           "прочитано вложение",
@@ -400,9 +425,10 @@ export async function buildAgent(
   }
   const configDir = userConfigDir(env);
   const projectRules = join(workdir, ".luna", "permissions.toml");
+  const loadRules = () => Rules.load([join(configDir, "config.toml"), projectRules]);
   let rules: Rules;
   try {
-    rules = Rules.load([join(configDir, "config.toml"), projectRules]);
+    rules = loadRules();
   } catch (err) {
     // fail closed: без deny-правил не работаем
     if (err instanceof RulesFileError) throw new LunaConfigError(err.message);
@@ -502,6 +528,14 @@ export async function buildAgent(
     const { store, personalRoot } = opts.materials;
     tools.push(
       readAttachmentTool(store),
+      searchDocumentsTool({
+        store,
+        personalRoot,
+        workspace,
+        policy,
+        loadRules,
+        personal: !withProject || opts.pluginRoot === null,
+      }),
       publishFileTool(async (sessionId, metadata, body, signal) => {
         try {
           return await store.publishResult(sessionId, metadata, body, signal);
@@ -639,6 +673,8 @@ export async function buildAgent(
     pluginPolicy,
   ]);
   const hostTools = restricted ? filterTools(tools, restricted) : tools;
+  const documentSearch =
+    opts.materials && hostTools.some((tool) => tool.name === "search_documents");
   const initialSkills = selection && hostTools.includes(skill) ? discover(dirs()) : [];
   if (selection && reviewed) {
     const expected = selection.card.available.filter((ref) => ref.kind === "skill");
@@ -661,6 +697,7 @@ export async function buildAgent(
     "task_status",
     "task_cancel",
     "read_attachment",
+    "search_documents",
     "publish_file",
   ]);
   const mcpMethods = (methods: readonly Tool[]) =>
@@ -781,6 +818,7 @@ export async function buildAgent(
     const pricing = Object.keys(config.pricing).length ? config.pricing : undefined;
     const prompt =
       LUNA_SYSTEM_PROMPT +
+      (documentSearch ? SOURCE_PROMPT : "") +
       (canvas ? CANVAS_PROMPT : "") +
       (spec?.instructions ? `\n\n${spec.instructions}\n` : "");
     // Собираем схемы только при первом ходе, в том числе при возобновлении сессии.
@@ -808,6 +846,7 @@ export async function buildAgent(
     }
     const leader = selection?.card.record;
     const agent = new SessionAgent({
+      sourceLinks: !!opts.materials,
       ...(leader
         ? {
             author: {

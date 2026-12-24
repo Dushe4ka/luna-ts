@@ -1,0 +1,221 @@
+/* В низком окне открытая корзина не должна вытеснить весь список. */
+.tasks:has(.branch-trash, .branch-notice) {
+  overflow-y: auto;
+}
+
+.tasks:has(.branch-trash, .branch-notice) .task-list {
+  min-height: 88px;
+}
+
+.task-list > li {
+  min-width: 0;
+}
+
+.task-branches {
+  --indent: clamp(18px, 11%, 30px);
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.task-branches > li {
+  position: relative;
+  padding: 2px 0 0 var(--indent);
+}
+
+.task-branches > li::before,
+.task-branches > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: calc(var(--indent) / 2);
+  top: 0;
+  bottom: 50%;
+  width: calc(var(--indent) / 2 - 2px);
+  border-left: 1px solid color-mix(in srgb, var(--text-2) 25%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--text-2) 25%, transparent);
+  border-bottom-left-radius: var(--radius-s);
+  pointer-events: none;
+}
+
+.task-branches > li:not(:last-child)::after {
+  top: calc(50% - var(--radius-s));
+  bottom: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+
+.branch-icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.task-row[data-branch] .task[aria-current] :is(.branch-icon, .task__name) {
+  color: color-mix(in srgb, var(--accent) 85%, var(--text));
+}
+
+.branch-fold,
+.branch-trash button,
+.branch-notice button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  min-height: 44px;
+  border: 0;
+  border-radius: var(--radius-s);
+  color: color-mix(in srgb, var(--accent) 85%, var(--text));
+  font-size: var(--fs-13);
+  background: transparent;
+  cursor: pointer;
+  outline-offset: -2px;
+}
+
+.task-row:has(> .branch-fold) .task__meta {
+  padding-right: 50px;
+}
+
+.task-row:has(> .branch-fold) .task-actions {
+  top: 0;
+}
+
+.task-row[data-branch] .task__meta,
+.task-row:has(> .branch-fold) .task__meta {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.task-row:is([data-branch], :has(> .branch-fold)) .task__status {
+  padding-inline: var(--space-1);
+  white-space: normal;
+  border-radius: var(--radius-s);
+}
+
+.branch-fold {
+  position: absolute;
+  top: var(--space-7);
+  right: 0;
+  min-width: 44px;
+  min-height: var(--space-7);
+  justify-content: center;
+  padding: 0 var(--space-1);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.branch-fold span {
+  min-width: 22px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--text);
+}
+
+.branch-fold svg {
+  transform: rotate(180deg);
+  transition: transform var(--dur) var(--ease);
+}
+
+.branch-trash,
+.branch-notice {
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.branch-notice {
+  display: flex;
+  padding-block: var(--space-1);
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-left: var(--space-1);
+  color: var(--text);
+}
+
+.branch-trash {
+  flex: none;
+  max-height: 35%;
+  overflow: auto;
+}
+
+.branch-trash summary {
+  padding: var(--space-3) var(--space-1);
+  cursor: pointer;
+  outline-offset: -2px;
+}
+
+.branch-trash summary:is(:hover, :focus-visible) {
+  color: var(--text);
+}
+
+.branch-trash p {
+  margin: 0 var(--space-1) var(--space-1);
+  font-size: var(--fs-12);
+}
+
+.branch-trash button {
+  width: 100%;
+  text-align: left;
+}
+
+.branch-trash button span {
+  overflow-wrap: anywhere;
+}
+
+.branch-trash button svg {
+  flex: none;
+}
+
+.branch-trash button:disabled,
+.branch-notice button:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
+.branch-notice ~ .branch-trash {
+  margin-top: 0;
+}
+
+.branch-fold[aria-expanded="true"] svg {
+  transform: rotate(270deg);
+}
+
+.branch-fold:is(:hover, :focus-visible),
+.branch-trash button:enabled:is(:hover, :focus-visible),
+.branch-notice button:enabled:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  .tasks:has(.task-branches, .branch-trash) .chip {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .task-row:has(> .branch-fold),
+  .task-row[data-branch] {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .tasks .task-row:is([data-branch], :has(> .branch-fold)) .task__top,
+  .task-row:has(> .branch-fold) .task__meta {
+    padding-right: 0;
+  }
+
+  .task-row:is([data-branch], :has(> .branch-fold)) .task-actions {
+    position: static;
+    margin-left: auto;
+  }
+
+  .branch-icon {
+    margin-top: 14px;
+  }
+
+  .branch-fold {
+    position: static;
+    min-height: 44px;
+  }
+}

@@ -6,9 +6,8 @@ import { existsSync, realpathSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   type AbsPath,
-  conversations,
-  descendants,
   isConversation,
+  isWithinReal,
   ProjectIndex,
   parseAccess,
   type SessionInfo,
@@ -21,8 +20,8 @@ import type { ServerState } from "./app.ts";
 import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
 import { forNewSession } from "./profiles.ts";
 import { gitError, taskTree, treeForPath } from "./review.ts";
-import type { RuntimeRegistry } from "./runtime.ts";
-import { INTERRUPTED, sessionTitle } from "./status.ts";
+import { changeChat, purgeBranches, sessionThread } from "./session-threads.ts";
+import { sessionTitle } from "./status.ts";
 import { trustError } from "./trust.ts";
 
 const MONTHS = [
@@ -90,22 +89,6 @@ export function relativeTime(updated: number, now: number = nowSeconds()): strin
   }
 }
 
-/**
- * Идёт ли `sessionId`, удаляется или создаётся ли его runtime, есть ли у него живые фоновые
- * задачи.
- */
-function busy(registry: RuntimeRegistry, sessionId: string): boolean {
-  if (
-    registry.running(sessionId) ||
-    registry.deleting.has(sessionId) ||
-    registry.isLoading(sessionId)
-  ) {
-    return true;
-  }
-  const runtime = registry.peek(sessionId);
-  return runtime !== null && (runtime.lock.locked || runtime.hasLiveTasks);
-}
-
 /** Тело запроса как JSON-объект или `null`. */
 export async function jsonObject(request: Request): Promise<Record<string, unknown> | null> {
   try {
@@ -137,22 +120,42 @@ function materialsFields(path: string | undefined): {
 
 /** `GET/POST /sessions`, `PATCH/DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
+  const active = new Map<string, number>();
+  app.use("/stream", async (_c, next) => {
+    await purgeBranches(state, active);
+    await next();
+  });
+
   /**
    * Сессии папки, новые первыми, со статусом задачи. Дочерние запуски субагентов и фоновых
    * задач и сессии, в которые ещё ничего не написали, пропускаются (как `-c` и выбор сессии
    * в CLI). `all=1` — задачи всех доверенных папок с `workdir`, включая новые worktree.
    */
-  app.get("/sessions", (c) => {
+  app.get("/sessions", async (c) => {
     const all = c.req.query("all") === "1";
     const workdir = c.req.query("workdir");
     let infos: SessionInfo[];
     if (all) {
+      await purgeBranches(state, active);
       infos = state.status.visible();
     } else {
       const error = trustError(state.trustCheck, workdir);
       if (error !== null) return error;
       const resolved = workdir ? toAbsPath(resolve(workdir)) : undefined;
-      infos = conversations(state.log, resolved);
+      // В корзину можно попасть только из desktop. Фильтр предшествует лимиту.
+      infos = [];
+      for (const info of state.log.list(resolved, -1)) {
+        const thread = sessionThread(info);
+        if (
+          !isConversation(info) ||
+          info.meta.forkStatePending ||
+          thread?.editPending ||
+          thread?.deletedAt !== undefined
+        )
+          continue;
+        if (state.log.records(info.id).some((r) => r.type === "user")) infos.push(info);
+        if (infos.length === 100) break;
+      }
     }
     const saved = state.runtimes.store.statuses();
     const now = nowSeconds();
@@ -162,25 +165,22 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       const tree = taskTree(info);
       const running = state.runtimes.running(info.id);
       const fields = saved.get(info.id) ?? null;
-      const status = state.status.statusOf(info.id, fields);
+      const row = all
+        ? state.status.toRow(info, fields)
+        : {
+            id: info.id,
+            ...(tree ? { projectRoot: tree.projectRoot } : {}),
+            title: sessionTitle(info),
+            status: state.status.statusOf(info.id, fields),
+          };
       return {
-        id: info.id,
-        ...(all ? { workdir: info.workdir } : {}),
-        ...(tree ? { projectRoot: tree.projectRoot } : {}),
-        title: sessionTitle(info),
+        ...row,
         created: info.created,
         updated: info.updated,
         group: sessionGroup(info.updated, now),
         relative_time: relativeTime(info.updated, now),
         running,
         background: running && !state.manager.hasListeners(info.id),
-        status,
-        ...(all && status === "idle" && fields?.error === INTERRUPTED ? { interrupted: true } : {}),
-        ...(all && status === "error"
-          ? { error: fields?.error || state.manager.get(info.id)?.error || "" }
-          : {}),
-        // действующий уровень: сессии, иначе папки из конфига
-        ...(all ? { access: fields?.access ?? state.status.accessOf(info.workdir) } : {}),
         ...(norm(info.workdir) === personal ? materialsFields(materialsBy.get(info.id)) : {}),
       };
     });
@@ -307,6 +307,84 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     return c.json(personal ? { id, workdir } : { id });
   });
 
+  app.post("/sessions/:id/branch-trash", async (c) => {
+    const body = await jsonObject(c.req.raw);
+    if (typeof body?.restore !== "boolean") return c.json({ error: "bad_request" }, 400);
+    const result = await changeChat(
+      state,
+      c.req.param("id"),
+      body.restore ? "restore" : "trash",
+      active,
+    );
+    return result instanceof Response ? result : c.json({ ok: true });
+  });
+
+  app.patch("/sessions/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await jsonObject(c.req.raw);
+    const title = typeof body?.title === "string" ? body.title.trim() : "";
+    if (!title || [...title].length > 120 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) {
+      return c.json({ error: "bad_request" }, 400);
+    }
+    const result = await changeChat(state, id, { title });
+    return result instanceof Response ? result : c.json({ ok: true });
+  });
+
+  /** Удаление исходного чата затрагивает все версии и их запуски. */
+  app.delete("/sessions/:id", async (c) => {
+    const sessionId = c.req.param("id");
+    const files = c.req.query("files") ?? "keep";
+    if (files !== "keep" && files !== "delete") return c.json({ error: "bad_request" }, 400);
+    if (!state.log.info(sessionId)) return c.json({ deleted: false });
+    const materials = state.runtimes.store.materials(sessionId);
+    const result = await changeChat(state, sessionId, "delete", active);
+    if (result instanceof Response) return result;
+    // файлы только после удаления сессии и только внутри папки «Личного»
+    let filesDeleted = false;
+    if (files === "delete" && !result.shared && materials !== null && existsSync(materials)) {
+      const shared = [...state.runtimes.store.allMaterials()].some(
+        ([id, path]) =>
+          id !== sessionId && (isWithinReal(path, materials) || isWithinReal(materials, path)),
+      );
+      if (!shared && insideReal(personalDir(state.env), materials)) {
+        try {
+          rmSync(materials, { recursive: true, force: true });
+          filesDeleted = true;
+        } catch {
+          // папку не удалось убрать: сессия уже удалена, клиент увидит files_deleted: false
+        }
+      }
+    }
+    return c.json({
+      deleted: true,
+      ...(materials !== null ? { files_deleted: filesDeleted } : {}),
+    });
+  });
+
+  // Остальные маршруты сессии, включая историю, материалы и повтор SSE.
+  // Не даём отложенному POST открыть сессию после чтения тела запроса, если
+  // её успели убрать в корзину. Для запущенного хода дальше работает busy().
+  app.use("/sessions/:id/*", async (c, next) => {
+    const id = c.req.param("id");
+    const info = state.log.info(id);
+    // Буфер завершённого хода AgentManager может пережить удаление записей.
+    if (info ? sessionThread(info)?.deletedAt !== undefined : state.manager.get(id) !== null)
+      return c.json({ error: "not_found" }, 404);
+    active.set(id, (active.get(id) ?? 0) + 1);
+    try {
+      await next();
+    } finally {
+      const left = (active.get(id) ?? 1) - 1;
+      if (left) active.set(id, left);
+      else active.delete(id);
+    }
+  });
+
+  app.get("/sessions/:id/events", async (c, next) => {
+    if (state.status.replayBlocked(c.req.param("id"))) return c.json({ error: "not_found" }, 404);
+    await next();
+  });
+
   // Новые пустые чаты ещё не отображаются в /sessions?all=1.
   // Доверие проверяем по журналу даже для задач вне видимой истории.
   app.get("/sessions/:id/preview-root", (c) => {
@@ -321,73 +399,5 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     const denied = trustError(state.trustCheck, info.workdir);
     if (denied) return denied;
     return c.json({ workdir: info.workdir });
-  });
-
-  app.patch("/sessions/:id", async (c) => {
-    const id = c.req.param("id");
-    const body = await jsonObject(c.req.raw);
-    const title = typeof body?.title === "string" ? body.title.trim() : "";
-    if (!title || [...title].length > 120 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) {
-      return c.json({ error: "bad_request" }, 400);
-    }
-    const info = state.log.info(id);
-    if (!info) return c.json({ error: "not_found" }, 404);
-    const denied = trustError(state.trustCheck, info.workdir);
-    if (denied) return denied;
-    if (state.runtimes.deleting.has(id)) return c.json({ error: "session_busy" }, 409);
-    state.log.setTitle(id, title);
-    state.status.refresh(id);
-    return c.json({ ok: true });
-  });
-
-  /**
-   * Удалить сессию с её запусками субагентов и фоновых задач. Отказ, пока сессия или такой
-   * потомок идёт или держит фоновые задачи (удаление каскадное, живой потомок потерял бы
-   * журнал). Пока они удаляются, runtime для них не создаётся, и ход в сессии, чей журнал
-   * сейчас исчезнет, не начнётся.
-   */
-  app.delete("/sessions/:id", async (c) => {
-    const sessionId = c.req.param("id");
-    const session = state.log.info(sessionId);
-    if (session) {
-      const error = trustError(state.trustCheck, session.workdir);
-      if (error !== null) return error;
-    }
-    const files = c.req.query("files") ?? "keep";
-    if (files !== "keep" && files !== "delete") return c.json({ error: "bad_request" }, 400);
-    const materials = state.runtimes.store.materials(sessionId);
-    const registry = state.runtimes;
-    const ids = [sessionId, ...descendants(state.log, sessionId)];
-    if (
-      (session && state.reviewing.has(session.workdir)) ||
-      ids.some((sid) => busy(registry, sid))
-    ) {
-      return c.json({ error: "session_busy" }, 409);
-    }
-    for (const sid of ids) registry.deleting.add(sid);
-    let deleted: boolean;
-    try {
-      for (const sid of ids) await registry.drop(sid);
-      deleted = state.log.delete(sessionId);
-    } finally {
-      for (const sid of ids) registry.deleting.delete(sid);
-    }
-    if (deleted) {
-      state.materialJobs.cancelSessions(ids);
-      state.status.removed(sessionId);
-    }
-    // файлы только после удаления сессии и только внутри папки «Личного»
-    let filesDeleted = false;
-    if (deleted && files === "delete" && materials !== null && existsSync(materials)) {
-      if (insideReal(personalDir(state.env), materials)) {
-        try {
-          rmSync(materials, { recursive: true, force: true });
-          filesDeleted = true;
-        } catch {
-          // папку не удалось убрать: сессия уже удалена, клиент увидит files_deleted: false
-        }
-      }
-    }
-    return c.json({ deleted, ...(materials !== null ? { files_deleted: filesDeleted } : {}) });
   });
 }

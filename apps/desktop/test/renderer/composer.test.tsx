@@ -804,7 +804,12 @@ describe("вложения в поле ввода", () => {
     const document = new File(["данные"], "Отчёт.txt", { type: "text/plain" });
     const table = new File(["1"], "Таблица.csv", { type: "text/csv" });
     const slides = new File(["1"], "Слайды.pptx");
-    const screenshot = new File(["1"], "Снимок.png", { type: "image/png" });
+    const png = atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    );
+    const screenshot = new File([Uint8Array.from(png, (c) => c.charCodeAt(0))], "Снимок.png", {
+      type: "image/png",
+    });
     const dropped = new File(["1"], "Заметки.md");
     fireEvent.change(input as HTMLInputElement, { target: { files: [document, table, slides] } });
     const field = view.getByRole("combobox");
@@ -823,6 +828,7 @@ describe("вложения в поле ввода", () => {
     expect(summary.getAttribute("aria-expanded")).toBe("false");
     expect(view.queryByRole("list", { name: "Вложения черновика" })).toBeNull();
     fireEvent.click(summary);
+    await settle();
     const preview = view.container.querySelector(
       '.material-row--draft img[alt="Предпросмотр Снимок.png"]',
     );

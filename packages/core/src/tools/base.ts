@@ -6,6 +6,7 @@ import type { RelPath } from "../platform/paths.ts";
 import { splitWords } from "../policy/pystr.ts";
 import type { Sandbox } from "../sandbox.ts";
 import type { Session } from "../session.ts";
+import type { SourceLedger } from "../sources.ts";
 import { untilAborted } from "../util/abort.ts";
 import type { Workspace } from "../workspace.ts";
 import type { Todo } from "./todos.ts";
@@ -57,6 +58,7 @@ export interface ToolContext {
   session?: Session;
   /** Id текущего хода. */
   turnId?: string;
+  sources?: SourceLedger | undefined;
 }
 
 export interface ToolSpec {

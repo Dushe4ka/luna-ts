@@ -20,11 +20,12 @@ import type { StatusFields } from "../session-state.ts";
 import type { ServerState } from "./app.ts";
 import { taskTree } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
+import { expired, sessionThread } from "./session-threads.ts";
 import { type TrustCheck, trustError } from "./trust.ts";
 
 /** Текст ошибки запуска, который шёл, когда процесс сервера упал. */
 export const INTERRUPTED = "interrupted by a restart";
-/** Сколько сессий входит в снимок и в `GET /sessions?all=1`. */
+/** Лимит чатов в снимке и в `GET /sessions?all=1` без корзины и живых запусков. */
 export const ALL_LIMIT = 1000;
 /**
  * Сколько событий может ждать в очереди потока, который не читает; больше — поток
@@ -53,6 +54,8 @@ export class StatusHub {
   private readonly deps: StatusHubDeps;
   /** Последняя опубликованная строка каждой сессии. */
   private readonly rows = new Map<string, SessionStatusRow>();
+  /** Буфер AgentManager может пережить удаление и повторное использование того же id. */
+  private readonly removedRuns = new WeakSet<RunInfo>();
   private readonly subscribers = new Set<(event: StreamEvent) => void>();
   /** Сессии, чьё начало запуска уже записано (`running_since`). */
   private readonly started = new Set<string>();
@@ -62,6 +65,7 @@ export class StatusHub {
   private readonly spoken = new Set<string>();
   /** Сервер останавливается: запуски, которые сейчас кончатся, прерваны остановкой. */
   private stopping = false;
+  private readonly unsubscribeFork: () => void;
   /**
    * Уровень доступа папки из конфига (пользовательский `[agent] access`, `[access.projects]`,
    * `.luna.toml`) для строк без уровня сессии; сбрасывается на `settings_changed`,
@@ -73,6 +77,8 @@ export class StatusHub {
     this.deps = deps;
     // один раз при старте сервера, до первого клиента: запуски, прерванные падением
     deps.runtimes.store.recoverInterrupted(INTERRUPTED);
+    // После фиксации user черновик впервые виден, даже если статус ещё running.
+    this.unsubscribeFork = deps.log.onForkAccepted((id) => this.refresh(id));
     deps.manager.onChange((info) => this.onRun(info));
     deps.runtimes.onLoaded((runtime) => {
       runtime.onModelWait(() => this.refresh(runtime.id));
@@ -114,8 +120,9 @@ export class StatusHub {
   }
 
   /** Строка сессии `info` со статусом. */
-  private toRow(info: SessionInfo, fields: StatusFields | null): SessionStatusRow {
-    const status = this.statusOf(info.id, fields);
+  toRow(info: SessionInfo, fields: StatusFields | null): SessionStatusRow {
+    const thread = sessionThread(info);
+    const status = thread?.deletedAt === undefined ? this.statusOf(info.id, fields) : "idle";
     const row: SessionStatusRow = {
       id: info.id,
       workdir: info.workdir,
@@ -123,12 +130,14 @@ export class StatusHub {
       status,
       updated: info.updated,
     };
+    if (thread) row.thread = thread;
     const tree = taskTree(info);
     if (tree) row.projectRoot = tree.projectRoot;
     if (status === "error") {
       row.error = fields?.error || this.deps.manager.get(info.id)?.error || "";
     }
-    if (status === "idle" && fields?.error === INTERRUPTED) row.interrupted = true;
+    if (thread?.deletedAt === undefined && status === "idle" && fields?.error === INTERRUPTED)
+      row.interrupted = true;
     row.access = fields?.access ?? this.accessOf(info.workdir);
     return row;
   }
@@ -173,14 +182,19 @@ export class StatusHub {
 
   /**
    * Видна ли сессия в списке задач — одно правило для снимка, `?all=1` и `session_status`:
-   * разговор (не дочерний запуск) доверенной папки, в котором есть сообщение пользователя
-   * либо идёт запуск, создан worktree или есть холст.
+   * разговор доверенной папки с сообщением, запуском, worktree, холстом или связью
+   * с веткой. Правка до принятия вопроса скрыта даже при наличии старых сообщений.
    */
   private shown(info: SessionInfo, cache?: Map<string, boolean>): boolean {
+    const thread = sessionThread(info);
     return (
       isConversation(info) &&
+      !info.meta.forkStatePending &&
+      !thread?.editPending &&
+      !expired(thread) &&
       this.trusted(info.workdir, cache) &&
-      (taskTree(info) !== undefined ||
+      (thread !== undefined ||
+        taskTree(info) !== undefined ||
         this.live(info.id) ||
         this.hasSpoken(info.id) ||
         this.deps.log.canvasStore().has(info.id))
@@ -194,21 +208,22 @@ export class StatusHub {
     return this.toRow(info, this.deps.runtimes.store.status(sessionId));
   }
 
-  /** Сначала отбор, затем лимит. Пустые изолированные задачи видны и после перезапуска. */
+  /** Лимит не разделяет версии чата и не вытесняет старые ветки из корзины. */
   visible(): SessionInfo[] {
     const cache = new Map<string, boolean>();
     const out: SessionInfo[] = [];
+    const chats = new Set<string>();
+    const live = new Set(this.deps.manager.liveSessions());
     for (const info of this.deps.log.list(undefined, -1)) {
-      if (this.shown(info, cache)) out.push(info);
-      if (out.length >= ALL_LIMIT) break;
+      const thread = sessionThread(info);
+      const chat = thread?.chatId ?? info.id;
+      const trash = thread?.deletedAt !== undefined;
+      if (chats.size >= ALL_LIMIT && !chats.has(chat) && !trash && !live.has(info.id)) continue;
+      if (!this.shown(info, cache)) continue;
+      if (!trash) chats.add(chat);
+      out.push(info);
     }
-    const known = new Set(out.map((info) => info.id));
-    for (const id of this.deps.manager.liveSessions()) {
-      if (known.has(id)) continue;
-      const info = this.deps.log.info(id);
-      if (info !== null && this.shown(info, cache)) out.push(info);
-    }
-    return out.sort((a, b) => b.updated - a.updated);
+    return out;
   }
 
   /** Строки всех сессий доверенных папок (дочерние запуски пропускаются). */
@@ -291,6 +306,7 @@ export class StatusHub {
    */
   stop(): void {
     this.stopping = true;
+    this.unsubscribeFork();
   }
 
   /** Итог сессии просмотрен: `unread = 0`, строка публикуется. */
@@ -299,10 +315,23 @@ export class StatusHub {
     this.refresh(sessionId, true);
   }
 
+  blockReplay(ids: readonly string[]): void {
+    for (const id of ids) {
+      const run = this.deps.manager.get(id);
+      if (run) this.removedRuns.add(run);
+    }
+  }
+
+  replayBlocked(id: string): boolean {
+    const run = this.deps.manager.get(id);
+    return run !== null && this.removedRuns.has(run);
+  }
+
   /** Сессия удалена. */
   removed(sessionId: string): void {
     this.rows.delete(sessionId);
     this.started.delete(sessionId);
+    this.spoken.delete(sessionId);
     this.publish({ event: "session_removed", id: sessionId });
   }
 

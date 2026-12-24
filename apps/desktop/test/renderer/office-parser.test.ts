@@ -261,3 +261,23 @@ test("нулевые размеры по умолчанию оставляют �
     rows: [{ number: 2, cells: { B: "показано" } }],
   });
 });
+
+test("DOCX — Fallback и удалённые фрагменты пропускаются и внутри абзаца и таблицы", async () => {
+  const result = await office("docx", {
+    "word/document.xml": `<w:document><w:body>
+      <mc:Fallback><w:p><w:t>дубль</w:t></w:p></mc:Fallback>
+      <w:p><w:r><w:t>42</w:t></w:r><w:del><w:r><w:t>удалено</w:t></w:r></w:del></w:p>
+      <w:p><w:r><w:t>99</w:t></w:r></w:p>
+      <w:tbl><w:tr><w:tc><mc:Fallback><w:p><w:t>дубль</w:t></w:p></mc:Fallback>
+        <w:p><w:r><w:t>итог</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    </w:body></w:document>`,
+  });
+  expect(result).toMatchObject({
+    kind: "docx",
+    blocks: [
+      { number: 1, runs: [{ value: "42" }] },
+      { number: 2, runs: [{ value: "99" }] },
+      { number: 1, rows: [["итог"]] },
+    ],
+  });
+});

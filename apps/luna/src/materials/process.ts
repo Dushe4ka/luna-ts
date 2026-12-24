@@ -37,6 +37,7 @@ export function isMaterialFormat(value: unknown): value is MaterialFormat {
 export interface ParserRequest {
   abi: typeof MATERIAL_PARSER_ABI;
   format: MaterialFormat;
+  countPdfPages?: boolean;
   path: string;
 }
 

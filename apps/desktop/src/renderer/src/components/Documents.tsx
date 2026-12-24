@@ -9,9 +9,12 @@ import {
 } from "../../../shared/documents.ts";
 import { MaterialDetails } from "./AttachmentCards.tsx";
 import { Icon } from "./Icon.tsx";
+import { type SourceLinks, SourceSummary } from "./SourceLink.tsx";
 import "./documents.css";
 
 export interface DocumentActions {
+  openSource?: SourceLinks["onSource"];
+  draft?: (text: string) => void;
   describe(paths: string[]): Promise<(ProjectDocument | null)[]>;
   open(path: string, action: DocumentAction): void;
 }
@@ -146,6 +149,7 @@ function toolDocument(item: Extract<Item, { kind: "tool" }>) {
 
 interface Entry {
   reply?: PreparedReply;
+  item?: Extract<Item, { kind: "assistant" }>;
   outputs: string[];
 }
 
@@ -153,7 +157,7 @@ interface Entry {
 export function useDocuments(
   items: readonly Item[],
   actions: DocumentActions | undefined,
-  prepare: (text: string) => PreparedReply,
+  prepare: (text: string, links: SourceLinks) => PreparedReply,
   working: boolean,
 ) {
   const prepared = useMemo(() => {
@@ -161,11 +165,14 @@ export function useDocuments(
     return (item: Extract<Item, { kind: "assistant" }>) => {
       const previous = cache.get(item);
       if (previous) return previous;
-      const reply = prepare(item.text);
+      const reply = prepare(item.text, {
+        citations: item.citations,
+        onSource: actions?.openSource,
+      });
       cache.set(item, reply);
       return reply;
     };
-  }, [prepare]);
+  }, [prepare, actions?.openSource]);
   const entries = useMemo(() => {
     const rows = new Map<string, Entry>();
     if (!actions) return rows;
@@ -183,9 +190,15 @@ export function useDocuments(
         lastTool = item.id;
       }
       if (item.kind !== "assistant" || !item.done || !item.text.trim()) continue;
-      if (!outputs.length && !item.text.includes("[")) continue;
+      const sources =
+        item.citations?.length ||
+        item.coverage ||
+        item.viewedSources?.length ||
+        item.viewed?.length;
+      if (!sources && !outputs.length && !item.text.includes("[")) continue;
       const reply = prepared(item);
-      if (reply.paths.length || outputs.length) rows.set(item.id, { reply, outputs });
+      if (sources || reply.paths.length || outputs.length)
+        rows.set(item.id, { item, reply, outputs });
       outputs = [];
     }
     if (!working) flush();
@@ -223,7 +236,7 @@ export function useDocuments(
   const seen = new Set<string>();
   const content = new Map<string, ReactNode>();
   if (!actions) return content;
-  for (const [id, { reply, outputs }] of entries) {
+  for (const [id, { item, reply, outputs }] of entries) {
     const first = new Map<string, number>();
     const docs: ReadyDocument[] = [];
     const paths = [...(reply?.paths ?? []), ...outputs];
@@ -249,6 +262,7 @@ export function useDocuments(
           </Reply.Provider>
         )}
         {docs.length > 0 && <DocumentList docs={docs} open={actions.open} />}
+        {item && <SourceSummary item={item} draft={actions.draft} open={actions.openSource} />}
       </>
     );
     // Ответы с автором и без него оформляет Bubble. Отдельный вывод инструмента стоит сам по себе.

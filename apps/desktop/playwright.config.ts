@@ -11,10 +11,13 @@ export default defineConfig({
       name: "e2e",
       testMatch: [
         "**/app.e2e.ts",
+        "**/branches.e2e.ts",
         "**/plugins.e2e.ts",
         "**/profiles.e2e.ts",
         "**/orb.e2e.ts",
         "**/canvas*.e2e.ts",
+        "**/sources*.e2e.ts",
+        "**/ocr.e2e.ts",
       ],
     },
     { name: "screens", testMatch: "**/screens.e2e.ts", timeout: 300_000 },

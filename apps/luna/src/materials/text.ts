@@ -51,11 +51,12 @@ function validateJpeg(data: Buffer): void {
   invalidMaterial();
 }
 
-function decodeText(data: Buffer): string {
+function decodeText(data: Buffer) {
   // BOM однозначно задаёт кодировку. Повреждённые данные с BOM не пробуем как CP1251.
   const bom = data.length >= 2 ? data.readUInt16BE(0) : 0;
   if (bom === 0xfeff || bom === 0xfffe) {
-    return new TextDecoder(bom === 0xfeff ? "utf-16be" : "utf-16le", { fatal: true }).decode(data);
+    const encoding = bom === 0xfeff ? "utf-16be" : "utf-16le";
+    return { encoding, text: new TextDecoder(encoding, { fatal: true }).decode(data) };
   }
   // Бинарные сигнатуры, которые могут выглядеть как печатный текст в однобайтовой кодировке.
   if (
@@ -66,14 +67,14 @@ function decodeText(data: Buffer): string {
     invalidMaterial();
   }
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return { encoding: "utf-8", text: new TextDecoder("utf-8", { fatal: true }).decode(data) };
   } catch {
     if (bom === 0xefbb && data[2] === 0xbf) invalidMaterial();
     const text = new TextDecoder("windows-1251", { fatal: true }).decode(data);
     // Однобайтовая кодировка принимает почти любые байты. Требуем хотя бы две буквы.
     if (!/\p{Script=Cyrillic}\P{Script=Cyrillic}*\p{Script=Cyrillic}/u.test(text))
       invalidMaterial();
-    return text;
+    return { encoding: "windows-1251", text };
   }
 }
 
@@ -87,8 +88,8 @@ export function parseTextOrImage(
     else validateJpeg(data);
     return;
   }
-  const text = decodeText(data);
+  const { text, encoding } = decodeText(data);
   // Управляющие символы вне обычных пробельных недопустимы и после декодирования UTF-16.
   if (/[^\P{Cc}\t\n\r\f]/u.test(text)) invalidMaterial();
-  add("text", text);
+  add(format === "csv" ? `csv:${encoding}` : "text", text);
 }

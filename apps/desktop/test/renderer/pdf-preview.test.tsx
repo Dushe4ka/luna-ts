@@ -258,3 +258,16 @@ test("PDF: пустая заглушка не перезапускает заг�
   expect(load.mock.calls[1]?.[1].aborted).toBe(true);
   expect(canvas?.width).toBe(0);
 });
+
+test("источник PDF — после готовности слоя, только уникальная цитата", async () => {
+  const { getPage } = fixture();
+  const props = { name: "a.pdf", blob: new Blob() };
+  const ui = render(<PdfPreview {...props} target={{ kind: "page", page: 3, quote: "Лист 3" }} />);
+  await waitFor(() =>
+    expect(ui.container.querySelector("[data-source-hit]")?.textContent).toBe("Лист 3"),
+  );
+  expect(getPage).toHaveBeenCalledTimes(1);
+  ui.rerender(<PdfPreview {...props} target={{ kind: "page", page: 3, quote: "Нет" }} />);
+  expect(ui.container.querySelector("[data-source-hit]")).toBeNull();
+  expect(ui.getByText(/точно выделить/)).toBeTruthy();
+});

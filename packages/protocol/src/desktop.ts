@@ -4,10 +4,25 @@
  */
 import { z } from "zod";
 import { ProtocolError } from "./events.ts";
+import { OcrIds } from "./ocr.ts";
 
 /** Статус задачи (сессии) в боковой панели клиента. */
 export const TASK_STATUSES = ["running", "queued", "waiting", "done", "error", "idle"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+/** Идентификаторы версий и веток. Обычному чату отдельная запись не нужна. */
+export const ChatThread = z.object({
+  rootId: z.string(),
+  chatId: z.string(),
+  parentId: z.string().optional(),
+  forkTurnId: z.string().optional(),
+  editParentId: z.string().optional(),
+  editTurnId: z.string().optional(),
+  editIndex: z.number().int().nonnegative().optional(),
+  editPending: z.boolean().optional(),
+  deletedAt: z.number().optional(),
+});
+export type ChatThread = z.output<typeof ChatThread>;
 
 /** Строка сессии со статусом. `error` — текст ошибки для статуса `error`. */
 export const SessionStatusRow = z.looseObject({
@@ -20,6 +35,7 @@ export const SessionStatusRow = z.looseObject({
   error: z.string().optional(),
   /** Просмотренная задача осталась прерванной до следующего запуска. */
   interrupted: z.boolean().optional(),
+  thread: ChatThread.optional(),
   access: z.string().optional(),
 });
 export type SessionStatusRow = z.output<typeof SessionStatusRow>;
@@ -249,6 +265,15 @@ export const Material = z.looseObject({
 });
 export type Material = z.output<typeof Material>;
 
+export const ConversationFork = z.object({
+  id: z.string(),
+  thread: ChatThread,
+  expectedProfile: z.string().nullable(),
+  title: z.string().optional(),
+  materials: z.array(Material).optional(),
+});
+export type ConversationFork = z.output<typeof ConversationFork>;
+
 export const MaterialList = z.looseObject({
   draft: z.array(Material),
   inputs: z.array(Material),
@@ -302,12 +327,18 @@ export const MaterialSendFields = z
       )
       .optional(),
     material_readings: materialReadings.optional(),
+    ocr_ids: OcrIds.optional(),
     client_message_id: SubmissionKey.optional(),
   })
-  .refine((body) => body.material_ids === undefined || body.client_message_id !== undefined, {
-    path: ["client_message_id"],
-    message: "Required with material_ids",
-  })
+  .refine(
+    (body) =>
+      (body.material_ids === undefined && body.ocr_ids === undefined) ||
+      body.client_message_id !== undefined,
+    {
+      path: ["client_message_id"],
+      message: "Required with material_ids or ocr_ids",
+    },
+  )
   .refine(
     ({ material_ids, material_readings }) => {
       if (material_readings === undefined) return true;
@@ -321,6 +352,7 @@ export type MaterialSendFields = z.output<typeof MaterialSendFields>;
 
 /** Строка истории UI. Блоки Message и события TurnEvent идут по прежней схеме. */
 export const UserHistoryMessage = z.looseObject({
+  turnId: z.string().optional(),
   role: z.literal("user"),
   content: z.string(),
   materials: z.array(Material).max(10).optional(),

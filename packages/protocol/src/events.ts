@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { LeadProfile } from "./profiles.ts";
+import { Citation, ViewedSource } from "./sources.ts";
 import { Usage } from "./usage.ts";
 import { JsonObject } from "./util.ts";
 
@@ -49,7 +50,11 @@ export const ApprovalNeeded = wireEvent("approval_needed", {
 });
 export const Todos = wireEvent("todos", { todos: z.array(JsonObject) });
 export const NoticeEvent = wireEvent("notice", { level: z.enum(NOTICE_LEVELS), text: z.string() });
-export const UsageDelta = wireEvent("usage_delta", { usage: Usage });
+export const UsageDelta = wireEvent("usage_delta", {
+  usage: Usage,
+  /** Привязанные ссылки текущей реплики до запуска следующих инструментов. */
+  citations: z.array(Citation).optional(),
+});
 export const CompactedEvent = wireEvent("compacted", {
   summary: z.string(),
   removed: z.number().int(),
@@ -60,7 +65,26 @@ export const BackgroundDone = wireEvent("background_done", {
   summary: z.string(),
 });
 export const ReloadRequested = wireEvent("reload_requested", {});
+export const AnswerSources = z.object({
+  citations: z.array(Citation).optional(),
+  viewed: z.array(z.string()).optional(),
+  viewedSources: z.array(ViewedSource).optional(),
+  coverage: z
+    .object({
+      checked: z.int().nonnegative(),
+      skipped: z.int().nonnegative(),
+      partial: z.boolean(),
+      reasons: z.array(z.string()),
+      cursor: z.string().optional(),
+      continuation: z
+        .object({ expiresAt: z.int().positive(), reading: z.string().optional() })
+        .optional(),
+    })
+    .optional(),
+});
+export type AnswerSources = z.output<typeof AnswerSources>;
 export const TurnDone = wireEvent("turn_done", {
+  sources: z.array(AnswerSources.extend({ index: z.int().nonnegative() })).optional(),
   usage: Usage,
   cost: z.number().nullable(),
   stop_reason: z.string(),

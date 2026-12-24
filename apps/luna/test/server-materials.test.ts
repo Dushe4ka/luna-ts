@@ -119,7 +119,7 @@ test("LOG, TSV and HTML inputs keep original bytes and are indexed as inert text
       expect(input.mediaType).toBe(mediaType);
       expect(input.status).toBe("ready");
       expect(await app.state.materials.readIndex(id, input.id)).toEqual([
-        { locator: "text", text },
+        { locator: name === "list.tsv" ? "tsv:utf-16le" : "text", text },
       ]);
       const blob = await client.materialPreview(input);
       expect(blob.type.split(";", 1)[0]).toBe(mediaType);

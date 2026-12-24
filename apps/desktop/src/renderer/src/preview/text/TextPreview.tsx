@@ -1,8 +1,10 @@
 /** @jsxImportSource react */
+import type { SourceLocator } from "@luna/protocol";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
 import type { RangeSource } from "../range.ts";
+import { revealHit } from "../source-target.ts";
 import { isMarkdown } from "../sources.ts";
 import { separators } from "./csv.ts";
 import { encodings, type Page, type Query, type Source } from "./document.ts";
@@ -11,6 +13,10 @@ import { useMarkdownSearch } from "./useMarkdownSearch.ts";
 import { usePage } from "./usePage.ts";
 import "./text.css";
 
+function inColumn(target: Extract<SourceLocator, { kind: "record" }>, index: number) {
+  return target.column <= index + 1 && index + 1 <= (target.endColumn ?? target.column);
+}
+
 type Reading = {
   encoding: Exclude<Source["encoding"], "auto">;
   separator: Exclude<Source["separator"], "auto">;
@@ -18,6 +24,7 @@ type Reading = {
 };
 
 export interface TextPreviewProps {
+  target?: SourceLocator | undefined;
   range?: RangeSource | undefined;
   onReadingPending?: (() => () => void) | undefined;
   onReading?: ((reading: Reading | null) => void) | undefined;
@@ -47,6 +54,7 @@ function highlight(value: string, search: string) {
 type Row = Page["rows"][number];
 type Selection = { quote: string; number?: number };
 interface RowsProps {
+  target: SourceLocator | undefined;
   page: Page;
   query: Query;
   sortBy: (column: number) => void;
@@ -54,7 +62,7 @@ interface RowsProps {
   choose: ((row: Row) => void) | undefined;
 }
 
-const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsProps) {
+const Rows = memo(function Rows({ page, query, sortBy, selected, choose, target }: RowsProps) {
   function number(row: Row) {
     if (!choose) return row.number;
     return (
@@ -77,6 +85,12 @@ const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsP
             key={row.number}
             className="tp-line"
             data-error={row.error}
+            data-source-hit={
+              (target?.kind === "lines" &&
+                row.number >= target.start &&
+                row.number <= target.end) ||
+              undefined
+            }
             data-selected={row.number === selected}
           >
             <span className="tp-number">{number(row)}</span>
@@ -94,7 +108,17 @@ const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsP
           {page.columns.map(({ title: column, index }) => {
             if (page.limited)
               return (
-                <th key={index} scope="col">
+                <th
+                  key={index}
+                  scope="col"
+                  data-source-hit={
+                    (target?.kind === "record" &&
+                      target.reading.header &&
+                      target.row === 1 &&
+                      inColumn(target, index)) ||
+                    undefined
+                  }
+                >
                   <span title={column}>{column}</span>
                 </th>
               );
@@ -103,6 +127,13 @@ const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsP
               <th
                 key={index}
                 scope="col"
+                data-source-hit={
+                  (target?.kind === "record" &&
+                    target.reading.header &&
+                    target.row === 1 &&
+                    inColumn(target, index)) ||
+                  undefined
+                }
                 aria-sort={direction === 1 ? "ascending" : direction === -1 ? "descending" : "none"}
               >
                 <button
@@ -134,7 +165,17 @@ const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsP
           <tr key={row.number} data-selected={row.number === selected}>
             <td className="tp-number">{number(row)}</td>
             {page.columns.map(({ index }) => (
-              <td key={index}>{highlight(row.cells[index] ?? "", query.search)}</td>
+              <td
+                key={index}
+                data-source-hit={
+                  (target?.kind === "record" &&
+                    target.row === row.number &&
+                    inColumn(target, index)) ||
+                  undefined
+                }
+              >
+                {highlight(row.cells[index] ?? "", query.search)}
+              </td>
             ))}
           </tr>
         ))}
@@ -143,7 +184,33 @@ const Rows = memo(function Rows({ page, query, sortBy, selected, choose }: RowsP
   );
 });
 
+function initialView(
+  blob: Blob,
+  name: string,
+  memory: TabMemory | undefined,
+  range: RangeSource | undefined,
+  target: SourceLocator | undefined,
+) {
+  const view = initial(blob, name, memory, range);
+  if (target?.kind === "lines" || target?.kind === "record") {
+    view.query = {
+      page: 0,
+      row: target.kind === "lines" ? target.start : target.row,
+      errors: false,
+      sort: null,
+      search: "",
+    };
+    Object.assign(view.source, target.kind === "record" ? target.reading : { encoding: "auto" }, {
+      tail: false,
+    });
+    view.source.plain = target.kind === "lines";
+    delete view.scroll;
+  }
+  return { ...view, target };
+}
+
 export default function TextPreview({
+  target,
   blob,
   name,
   onSelect,
@@ -154,7 +221,7 @@ export default function TextPreview({
   onReading,
   onReadingPending,
 }: TextPreviewProps) {
-  const [view, setView] = useState(() => initial(blob, name, memory, range));
+  const [view, setView] = useState(() => initialView(blob, name, memory, range, target));
   const { source, query } = view;
   const [raw, setRaw] = useState(() => memory?.get("text.raw") === true);
   const [search, setSearch] = useState(query.search);
@@ -164,19 +231,22 @@ export default function TextPreview({
   const reply = result?.reply;
   const busy = result?.query !== query;
   const page = reply && "page" in reply ? reply.page : undefined;
-  const markdown = onLink && isMarkdown(name);
+  const markdown = !target && onLink && isMarkdown(name);
+  const [miss, setMiss] = useState(false);
   const formatted = markdown && !raw ? page?.markdown : undefined;
   const reading = formatted !== undefined;
-  const table = /\.(?:csv|tsv)$/i.test(name);
+  const table = !source.plain && /\.(?:csv|tsv)$/i.test(name);
   const log = /\.log$/i.test(name);
 
   if (
+    target !== view.target ||
     range !== view.range ||
     (!range && source.blob !== blob) ||
     source.name !== name ||
     memory !== view.memory
   ) {
-    const next = initial(blob, name, memory, range);
+    const next = initialView(blob, name, memory, range, target);
+    setMiss(false);
     setView(next);
     setSelection(undefined);
     setSearch(next.query.search);
@@ -185,11 +255,19 @@ export default function TextPreview({
 
   const update = useCallback((changes: Partial<Query>, options?: Partial<Source>) => {
     setSelection(undefined);
+    setMiss(false);
     setView((prev) => ({
+      target: prev.target,
       memory: prev.memory,
       range: prev.range,
       source: options ? { ...prev.source, ...options } : prev.source,
-      query: { ...prev.query, page: 0, ...changes },
+      query: {
+        search: prev.query.search,
+        sort: prev.query.sort,
+        errors: prev.query.errors,
+        page: 0,
+        ...changes,
+      },
     }));
   }, []);
 
@@ -227,9 +305,27 @@ export default function TextPreview({
     }
     node.scrollTop = view.query.page < 0 ? node.scrollHeight : (view.scroll?.top ?? 0);
     if (view.scroll) node.scrollLeft = view.scroll.left;
+    if (view.query.row) setMiss(!revealHit(node));
     memory?.set("text.page", page.page);
     memory?.set("text.top", node.scrollTop);
     memory?.set("text.left", node.scrollLeft);
+    if (!view.query.row || typeof ResizeObserver !== "function") return;
+    const hit = node.querySelector<HTMLElement>("[data-source-hit]");
+    if (!hit) return;
+    // При смене масштаба или переносе панели инструментов меняется высота окна строк.
+    const resize = new ResizeObserver(() => {
+      const frame = node.getBoundingClientRect();
+      const rect = hit.getBoundingClientRect();
+      if (
+        rect.bottom <= frame.top ||
+        rect.top >= frame.bottom ||
+        rect.right <= frame.left ||
+        rect.left >= frame.right
+      )
+        revealHit(node);
+    });
+    resize.observe(node);
+    return () => resize.disconnect();
   }, [page, busy, view, memory, reading]);
 
   const matches = useMarkdownSearch(body, formatted, result?.query.search ?? "");
@@ -372,6 +468,11 @@ export default function TextPreview({
           Документ длиннее 262 144 символов. Открыт исходник.
         </div>
       )}
+      {miss && (
+        <div className="tp-message" role="status">
+          Не удалось точно выделить фрагмент.
+        </div>
+      )}
       {page?.limited && (
         <div className="tp-message" role="status">
           Таблица слишком велика для сортировки. Фильтр работает по всем строкам.
@@ -406,6 +507,16 @@ export default function TextPreview({
         ) : (
           <>
             <Rows
+              target={
+                !busy &&
+                (target?.kind === "lines" ||
+                  (target?.kind === "record" &&
+                    source.header === target.reading.header &&
+                    page?.separator === target.reading.separator &&
+                    page.encoding === target.reading.encoding))
+                  ? target
+                  : undefined
+              }
               page={reply.page}
               query={result.query}
               selected={selection?.number}
@@ -431,9 +542,11 @@ export default function TextPreview({
               ? "Обновляю…"
               : reading
                 ? matches.label
-                : page.pages > 1
-                  ? `${page.offset + 1}–${page.offset + page.rows.length} из ${page.matches}`
-                  : `Строки · ${page.matches} из ${page.total}`}
+                : page.part
+                  ? `Строка ${page.part.number} · часть ${page.part.index + 1} из ${page.part.total}`
+                  : page.pages > 1
+                    ? `${page.offset + 1}–${page.offset + page.rows.length} из ${page.matches}`
+                    : `Строки · ${page.matches} из ${page.total}`}
           </span>
           {(reading ? matches.multiple : page.pages > 1) && (
             <>

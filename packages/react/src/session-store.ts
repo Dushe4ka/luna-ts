@@ -1,3 +1,4 @@
+import { AnswerSources } from "@luna/protocol";
 /**
  * Состояние ленты одной сессии, не зависящее от рендерера: перенос `_LiveReply`,
  * `render_history` и обработки событий `ChatPane` из Python TUI (`luna/tui/chat.py`).
@@ -33,10 +34,17 @@ import { frameScheduler, type Scheduler } from "./scheduler.ts";
 
 /** Элемент ленты. */
 export type Item =
-  | { kind: "user"; id: string; text: string; materials?: readonly Material[] }
-  | { kind: "assistant"; id: string; text: string; done: boolean; author?: TurnAuthor }
+  | { kind: "user"; id: string; text: string; turnId?: string; materials?: readonly Material[] }
+  | ({
+      kind: "assistant";
+      id: string;
+      text: string;
+      done: boolean;
+      author?: TurnAuthor;
+    } & AnswerSources)
   | {
       kind: "tool";
+      author?: TurnAuthor;
       id: string;
       callId: string;
       runId?: string;
@@ -61,6 +69,8 @@ export type Item =
 export interface SessionView {
   items: readonly Item[];
   busy: boolean;
+  /** Автор текущего хода для строки ожидания до первого фрагмента. */
+  activeAuthor?: TurnAuthor;
   /** Последняя непустая строка рассуждений модели. */
   thought: string;
   approvals: readonly ApprovalRequest[];
@@ -103,6 +113,7 @@ export type FeedEntry =
 
 /** Настройки `send`. */
 export interface SendTurnOptions extends MaterialSendOptions {
+  ocrIds?: readonly string[];
   /** Ответ модели подтверждает запись сообщения в журнал. */
   onAccepted?: () => void;
   /** Снимки прикреплённых файлов для живой ленты, в порядке materialIds. */
@@ -223,6 +234,7 @@ export class SessionStore {
   /** Индексы в `items` идущих инструментов по `call_id`. */
   private readonly running = new Map<string, number>();
   /** Usage текущего хода, собранный из `usage_delta`. */
+  private turnStart = 0;
   private turnAuthor: TurnAuthor | undefined;
   private turnUsage: Usage = emptyUsage();
   /** Последний увиденный `index` события запуска (`attach({ after })`). */
@@ -293,7 +305,7 @@ export class SessionStore {
     const stale = () => this.disposed || this.turnActive() || version !== this.historyVersion;
     let messages: Record<string, unknown>[];
     try {
-      messages = await this.client.history(this.sessionId, this.workdir);
+      messages = await this.client.history(this.sessionId, this.workdir, true);
     } catch (err) {
       if (stale()) return;
       this.resetFeed();
@@ -335,6 +347,7 @@ export class SessionStore {
       clientMessageId?: undefined;
       materialIds?: undefined;
       materialReadings?: undefined;
+      ocrIds?: undefined;
     },
   ): Promise<void>;
   send(text: string, opts?: SendTurnOptions): Promise<SubmissionResult | undefined>;
@@ -344,6 +357,7 @@ export class SessionStore {
     const d2 =
       clientMessageId !== undefined ||
       opts.materialIds !== undefined ||
+      opts.ocrIds !== undefined ||
       opts.materialReadings !== undefined;
     const rejected = d2 ? { status: "rejected" as const } : undefined;
     if (this.disposed) return rejected;
@@ -397,6 +411,7 @@ export class SessionStore {
         ...(opts.literalSummary === undefined ? {} : { literalSummary: opts.literalSummary }),
         ...(opts.expectedProfile === undefined ? {} : { expectedProfile: opts.expectedProfile }),
         ...(opts.materialIds === undefined ? {} : { materialIds }),
+        ...(opts.ocrIds === undefined ? {} : { ocrIds: [...opts.ocrIds] }),
         ...(opts.materialReadings === undefined ? {} : { materialReadings: opts.materialReadings }),
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
       });
@@ -416,6 +431,11 @@ export class SessionStore {
         ) {
           onAccepted();
           onAccepted = undefined;
+        }
+        if (echoId && event.event === "turn_started") {
+          const at = this.items.findLastIndex((item) => item.id === echoId);
+          const user = this.items[at];
+          if (user?.kind === "user") this.items[at] = { ...user, turnId: event.turn_id };
         }
         this.track(event);
         this.origin = "turn";
@@ -578,9 +598,10 @@ export class SessionStore {
     switch (event.event) {
       case "turn_started":
         this.closeAssistant();
+        this.turnStart = this.items.length;
         this.turnAuthor = event.author;
         this.turnUsage = emptyUsage();
-        return;
+        break;
       case "reload_requested":
         // Python TUI его не показывает: перечитывает конфигурацию сервер
         return;
@@ -601,6 +622,7 @@ export class SessionStore {
           kind: "tool",
           id: this.id(),
           callId: event.call_id,
+          ...(this.turnAuthor ? { author: this.turnAuthor } : {}),
           ...(event.run_id ? { runId: event.run_id } : {}),
           name: event.name,
           ...(path ? { documentPath: path } : {}),
@@ -626,6 +648,7 @@ export class SessionStore {
         this.notice(event.level, event.text);
         break;
       case "usage_delta":
+        this.closeAssistant(event.citations);
         this.turnUsage = addUsage(this.turnUsage, event.usage);
         this.usage = this.turnUsage;
         break;
@@ -637,6 +660,20 @@ export class SessionStore {
         return;
       case "turn_done":
         this.closeAssistant();
+        if (event.sources?.length) {
+          const groups = new Map(event.sources.map(({ index, ...group }) => [index, group]));
+          let index = 0;
+          for (let i = this.turnStart; i < this.items.length; i++) {
+            const item = this.items[i];
+            if (item?.kind !== "assistant" || !item.text) continue;
+            const group = groups.get(index++);
+            if (
+              group &&
+              !group.citations?.some((c) => item.text.slice(c.start, c.end) !== `[${c.marker}]`)
+            )
+              this.items[i] = { ...item, ...group };
+          }
+        }
         this.clearApprovals("turn");
         this.usage = event.usage;
         this.cost = event.cost;
@@ -768,12 +805,15 @@ export class SessionStore {
           kind: "user",
           id,
           text: str(m.content),
+          ...(parsed.data?.turnId ? { turnId: parsed.data.turnId } : {}),
           ...(materials === undefined ? {} : { materials: Object.freeze(materials) }),
         };
       }
-      case "tool":
+      case "tool": {
+        const author = m.author ? TurnAuthor.safeParse(m.author).data : undefined;
         return {
           kind: "tool",
+          ...(author ? { author } : {}),
           id,
           callId: str(m.call_id),
           ...(typeof m.run_id === "string" ? { runId: m.run_id } : {}),
@@ -783,6 +823,7 @@ export class SessionStore {
           status: m.ok === true ? "ok" : "failed",
           detail: str(m.detail),
         };
+      }
       case "notice":
         return {
           kind: "notice",
@@ -797,6 +838,7 @@ export class SessionStore {
           id,
           text: str(m.content),
           done: true,
+          ...AnswerSources.safeParse(m).data,
           ...(author ? { author } : {}),
         };
       }
@@ -820,12 +862,16 @@ export class SessionStore {
     });
   }
 
-  private closeAssistant(): void {
+  private closeAssistant(citations?: AnswerSources["citations"]): void {
     const at = this.openAssistant;
     if (at === null) return;
     this.openAssistant = null;
     const item = this.items[at];
-    if (item?.kind === "assistant") this.items[at] = { ...item, done: true };
+    if (item?.kind !== "assistant") return;
+    const valid =
+      citations?.length &&
+      citations.every((c) => item.text.slice(c.start, c.end) === `[${c.marker}]`);
+    this.items[at] = { ...item, done: true, ...(valid ? { citations } : {}) };
     this.dirty = true;
   }
 
@@ -926,6 +972,7 @@ export class SessionStore {
     return Object.freeze({
       items: Object.freeze([...this.items]),
       busy: this.busy,
+      ...(this.busy && this.turnAuthor ? { activeAuthor: this.turnAuthor } : {}),
       thought: this.thought,
       approvals: Object.freeze([...this.approvals]),
       usage: this.usage,

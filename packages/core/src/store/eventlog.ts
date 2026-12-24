@@ -1,11 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { AgentChat, AgentRun, Material } from "@luna/protocol";
+import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
+import { OcrStore } from "./ocr.ts";
+import { makeTitle } from "./sessions.ts";
 import { openSqlite } from "./sqlite.ts";
 
 export const EVENT_SCHEMA_VERSION = 1;
@@ -123,6 +125,8 @@ export class EventLog {
   private readonly path: string;
   private readonly canvases: CanvasStore;
   private materials: MaterialStore | null = null;
+  private ocr?: OcrStore;
+  private readonly forkListeners = new Set<(id: string) => void>();
 
   constructor(path: string) {
     this.path = path === ":memory:" ? path : resolve(path);
@@ -170,6 +174,11 @@ export class EventLog {
             )
             .run(revision, outcome, job ?? null, sessionId, fingerprint, expected);
     return result.changes === 1 ? revision : null;
+  }
+
+  ocrStore(): OcrStore {
+    this.ocr ??= new OcrStore(this.db);
+    return this.ocr;
   }
 
   canvasStore(): CanvasStore {
@@ -304,10 +313,12 @@ export class EventLog {
       let seq = 0;
       for (const row of rows) {
         seq += 1;
-        const payload =
-          row.type === "user"
-            ? this.forkUserPayload(row.payload, sessionId, childId, copiedFiles)
-            : row.payload;
+        let payload = row.payload;
+        if (row.type === "user") {
+          payload = this.forkUserPayload(payload, sessionId, childId, copiedFiles);
+        } else if (row.type === "assistant" && (opts.workdir ?? src.workdir) === src.workdir) {
+          payload = this.forkAssistantPayload(payload, sessionId, childId, copiedFiles);
+        }
         insert.run(childId, seq, ts, row.type, payload, EVENT_SCHEMA_VERSION);
       }
       return childId;
@@ -318,6 +329,29 @@ export class EventLog {
       if (copiedFiles.length > 0) this.materialStore().removeDeletedFiles(copiedFiles);
       throw err;
     }
+  }
+
+  private forkAssistantPayload(
+    raw: string,
+    parentId: string,
+    childId: string,
+    copiedFiles: string[],
+  ): string {
+    const payload = JSON.parse(raw) as Record<string, unknown>;
+    if (!Array.isArray(payload.sources)) return raw;
+    for (const entry of payload.sources) {
+      const ref = SourceRef.safeParse(entry?.ref);
+      if (!ref.success || ref.data.sessionId !== parentId) continue;
+      const { origin } = ref.data;
+      // Скан мог быть принят только для OCR, без карточки в событии user.
+      if (
+        origin.kind === "material" &&
+        !this.materialStore().copyInputForFork(parentId, childId, origin.id, copiedFiles)
+      )
+        continue;
+      entry.ref.sessionId = childId;
+    }
+    return JSON.stringify(payload);
   }
 
   private forkUserPayload(
@@ -408,12 +442,16 @@ export class EventLog {
       const journal = this.db
         .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subagent_runs'")
         .get();
+      const hasState = this.db
+        .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'luna_session_state'")
+        .get();
       const materialIds: string[] = [];
       const materialsBySession = this.db.query<{ id: string }, [string]>(
         "SELECT id FROM materials WHERE sessionId = ?",
       );
       for (const sid of doomed.reverse()) {
         for (const material of materialsBySession.all(sid)) materialIds.push(material.id);
+        if (hasState) this.db.query("DELETE FROM luna_session_state WHERE thread_id = ?").run(sid);
         this.db.query("DELETE FROM plugin_operations WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM agent_chats WHERE session_id = ?").run(sid);
         this.db.query("DELETE FROM agent_activity WHERE session_id = ?").run(sid);
@@ -425,10 +463,12 @@ export class EventLog {
             .run(sid, sid);
         }
       }
-      return materialIds;
+      return { materialIds, doomed };
     });
-    const removed = write.immediate();
-    if (removed === null) return false;
+    const deleted = write.immediate();
+    if (deleted === null) return false;
+    this.ocr?.forgetSessions(deleted.doomed);
+    const removed = deleted.materialIds;
     if (removed.length > 0 && !this.db.inTransaction) {
       this.materialStore().removeDeletedFiles(removed);
     }
@@ -441,6 +481,48 @@ export class EventLog {
     const old = this.list(workdir, 1_000_000_000).filter((i) => i.updated < cutoff);
     for (const info of old) this.delete(info.id);
     return old.length;
+  }
+
+  /** Первый принятый вопрос в ветке или исправленной версии меняет её строку статуса. */
+  onForkAccepted(listener: (id: string) => void): () => void {
+    this.forkListeners.add(listener);
+    return () => this.forkListeners.delete(listener);
+  }
+
+  private acceptFork(id: string, payload: Record<string, unknown>): void {
+    const info = this.info(id);
+    if (info?.meta.kind !== "fork") return;
+    const { thread, forkAutoTitle } = info.meta;
+    if (
+      thread &&
+      typeof thread === "object" &&
+      "editPending" in thread &&
+      thread.editPending === true
+    ) {
+      this.setMeta(id, { thread: { ...thread, editPending: undefined } });
+    } else if (typeof forkAutoTitle === "string") {
+      // Не заменяем явно изменённое пользователем название.
+      if (info.title === forkAutoTitle) {
+        const message = Message.safeParse(payload.message).data;
+        const attachment = Array.isArray(payload.materials) ? payload.materials[0] : undefined;
+        const title =
+          (message && messageText(message).trim()) ||
+          Material.safeParse(attachment).data?.displayName;
+        if (title) this.setTitle(id, makeTitle(title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")));
+      }
+      this.setMeta(id, { forkAutoTitle: undefined });
+    } else return;
+    // appendSubmission ещё может откатить запись. Слушатель перечитает
+    // зафиксированную строку только после завершения внешней транзакции.
+    queueMicrotask(() => {
+      for (const listener of this.forkListeners) {
+        try {
+          listener(id);
+        } catch {
+          // Ошибка подписчика не должна прерывать уже принятый ход.
+        }
+      }
+    });
   }
 
   append(sessionId: string, type: RecordType, payload: Record<string, unknown>): number {
@@ -460,6 +542,8 @@ export class EventLog {
         )
         .run(sessionId, seq, ts, type, JSON.stringify(payload), EVENT_SCHEMA_VERSION);
       this.db.query("UPDATE sessions SET updated = ? WHERE id = ?").run(ts, sessionId);
+      // fork вставляет историю напрямую. Только новый user подтверждает правку.
+      if (type === "user") this.acceptFork(sessionId, payload);
       return seq;
     });
     return write.immediate();

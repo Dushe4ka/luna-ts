@@ -36,7 +36,7 @@ test("D6 · настройки таблицы от черновика до мо�
     await submit.click();
     await expect.poll(() => env.fake.lastUser()).toContain("Сводка D6");
     const sent = env.fake.lastUser();
-    expect(sent).toContain("Москва|12");
+    expect(sent).toMatch(/\[S\d+\] Москва\|\[S\d+\] 12/);
     expect(sent).toContain('"separator":"|"');
     expect(sent).toContain('"encoding":"utf-8"');
     expect(sent).toContain('"header":false');

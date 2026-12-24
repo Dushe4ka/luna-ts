@@ -1,3 +1,4 @@
+import type { ViewedSource } from "@luna/protocol";
 import { useEffect, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { requestExtensionDraft } from "../state/extension-draft.ts";
@@ -5,6 +6,12 @@ import { useOrbChat } from "./useOrbChat.ts";
 
 export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useOrbChat>[0]) {
   const chat = useOrbChat(options);
+  const [requested, setRequested] = useState<{ sessionId: string; citation: ViewedSource }>();
+  useEffect(() => {
+    if (!requested) return;
+    const timer = setTimeout(() => setRequested(undefined), 10000);
+    return () => clearTimeout(timer);
+  }, [requested]);
   const [shortcut, setShortcut] = useState<{ text: string; project: string | null } | null>(null);
   const taskId = options.projects.openedTask?.id;
   const project = options.projects.selected;
@@ -60,11 +67,18 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
           status: chat.status,
           speakers: chat.speakers,
           answer: chat.answer.slice(-32000),
+          viewedSources: chat.viewedSources,
+          citations: chat.citations?.flatMap((citation) => {
+            const shift = Math.max(0, chat.answer.length - 32000);
+            return citation.start < shift
+              ? []
+              : [{ ...citation, start: citation.start - shift, end: citation.end - shift }];
+          }),
         }),
       chat.status === "working" ? 40 : 0,
     );
     return () => clearTimeout(timer);
-  }, [bridge, chat.answer, chat.status, chat.speakers]);
+  }, [bridge, chat.answer, chat.citations, chat.viewedSources, chat.status, chat.speakers]);
   useEffect(
     () =>
       bridge.onOrb?.((event) => {
@@ -94,6 +108,13 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
             void current.newTask();
             break;
           case "history":
+            if (event.sourceId) {
+              const citation =
+                current.citations?.find((x) => x.sourceId === event.sourceId) ??
+                current.viewedSources?.find((x) => x.sourceId === event.sourceId);
+              if (!citation || !current.taskId) break;
+              setRequested({ sessionId: current.taskId, citation });
+            }
             current.openTask();
             break;
           case "window":
@@ -117,4 +138,7 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
       }),
     [bridge, options],
   );
+  return requested && requested.sessionId === taskId
+    ? { citation: requested.citation, consume: () => setRequested(undefined) }
+    : undefined;
 }

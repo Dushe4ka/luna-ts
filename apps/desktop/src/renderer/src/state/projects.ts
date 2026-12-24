@@ -12,6 +12,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { settingsChanged } from "./settings.ts";
+import { chatId, chatRows } from "./threads.ts";
 
 /** Ключ «Личного» в полосе проектов: его папку сервер называет только после первой беседы. */
 export const PERSONAL_KEY = "personal";
@@ -49,6 +50,7 @@ export interface RailItem {
 
 /** Открытая задача: папка нужна ленте и правой панели. */
 export interface OpenTask {
+  jump?: { turnId: string } | { index: number };
   id: string;
   workdir: string;
   projectRoot?: string;
@@ -72,6 +74,9 @@ export interface ProjectsApi extends ProjectsView {
   selectedItem: RailItem | null;
   /** Задачи выбранного проекта, новые первыми. */
   tasks: readonly SessionStatusRow[];
+  versions: readonly SessionStatusRow[];
+  openVersion(task: OpenTask): void;
+  trashBranch(id: string, restore: boolean): Promise<void>;
   selectedTask: string | null;
   openedTask: OpenTask | null;
   /** В выбранном проекте идёт задача: вторая правит те же файлы. */
@@ -263,7 +268,7 @@ export function useProjects(
     }
     if (next.size !== changes.size) setChanges(next);
   }, [changes, view.sessions, view.connected]);
-  const tasks = useMemo(() => {
+  const versions = useMemo(() => {
     const rows = selectedItem?.workdir ? (view.sessions[selectedItem.workdir] ?? []) : [];
     return rows.flatMap((row) => {
       const change = changes.get(row.id);
@@ -272,6 +277,30 @@ export function useProjects(
     });
   }, [selectedItem?.workdir, view.sessions, changes]);
 
+  const tasks = useMemo(() => chatRows(versions, opened?.id ?? null), [versions, opened?.id]);
+  const trashBranch = async (id: string, restore: boolean) => {
+    if (!client) throw new Error("unavailable");
+    const row = versions.find((t) => t.id === id);
+    if (!row?.thread?.parentId) throw new Error("unavailable");
+    await client.trashBranch(id, restore);
+    if (restore) return;
+    const parent = versions.find((t) => t.id === row.thread?.parentId);
+    const fallback =
+      parent && parent.thread?.deletedAt === undefined
+        ? parent
+        : tasks.find((t) => t.id === row.thread?.rootId || chatId(t) === row.thread?.rootId);
+    setOpened((current) => {
+      const active = versions.find((t) => t.id === current?.id);
+      if (!active || chatId(active) !== chatId(row)) return current;
+      return fallback
+        ? {
+            id: fallback.id,
+            workdir: fallback.workdir,
+            ...(fallback.projectRoot && { projectRoot: fallback.projectRoot }),
+          }
+        : null;
+    });
+  };
   const changeTask = async (id: string, title: string | null) => {
     const row = tasks.find((t) => t.id === id);
     if (!client || !row) throw new Error("unavailable");
@@ -286,7 +315,7 @@ export function useProjects(
       new Map(prev).set(id, { before: prev.get(id)?.before ?? row.title, title }),
     );
   };
-  const busy = tasks.some((t) => t.projectRoot === undefined && BUSY.has(t.status));
+  const busy = versions.some((t) => t.projectRoot === undefined && BUSY.has(t.status));
 
   const isReadOnly = useCallback(
     (workdir: string) => rail.some((item) => item.workdir === workdir && !item.exists),
@@ -331,7 +360,7 @@ export function useProjects(
 
   const openTask = useCallback(
     (id: string) => {
-      const row = tasks.find((t) => t.id === id);
+      const row = versions.find((t) => t.id === id && t.thread?.deletedAt === undefined);
       if (row !== undefined)
         open(
           row.projectRoot === undefined
@@ -339,7 +368,7 @@ export function useProjects(
             : { id, workdir: row.workdir, projectRoot: row.projectRoot },
         );
     },
-    [tasks, open],
+    [versions, open],
   );
 
   // Выбор профиля относится к конкретному чату. Обновления статусов его не меняют.
@@ -486,6 +515,9 @@ export function useProjects(
     selected,
     selectedItem,
     tasks,
+    versions,
+    openVersion: open,
+    trashBranch,
     selectedTask: opened?.id ?? null,
     openedTask: opened,
     busy,

@@ -293,7 +293,11 @@ export function WorkspacePanel(props: Props) {
           busy={busy}
         />
       ) : preview ? (
-        <FilePanel {...props} tab={preview} key={preview.key} />
+        <FilePanel
+          {...props}
+          tab={preview}
+          key={JSON.stringify([preview.key, preview.target?.revision, preview.target?.raw])}
+        />
       ) : null}
     </section>
   );
