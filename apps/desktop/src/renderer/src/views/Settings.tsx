@@ -174,7 +174,7 @@ export function Settings({
       panel = <Preview client={client} />;
       break;
     case "appearance":
-      panel = <Appearance theme={theme} {...appearance} />;
+      panel = <Appearance bridge={bridge} theme={theme} {...appearance} />;
       break;
   }
 

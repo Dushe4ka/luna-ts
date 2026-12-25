@@ -1,0 +1,264 @@
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
+import { FakeProvider } from "@luna/core";
+import { type ScheduleInput, scheduleLocal } from "@luna/protocol";
+import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { cleanup, makeApp, makeEnv } from "./support/server.ts";
+
+const minute = 60_000;
+const day = 1440 * minute;
+const start = Date.UTC(2030, 0, 1, 8);
+const headers = { authorization: "Bearer t" };
+const input: ScheduleInput = {
+  title: "Сводка",
+  text: "Проверь отчёт",
+  kind: "agent",
+  rule: { type: "cron", cron: "*/5 * * * *" },
+  miss: "once",
+  zone: "UTC",
+  notify: false,
+};
+
+let root: ReturnType<typeof makeEnv>;
+let app: LunaApp;
+let trusted: boolean;
+let hold: Promise<void> | undefined;
+const providers = new Map<string, FakeProvider>();
+
+function open(now: number) {
+  app = makeApp(root.env, {
+    providers,
+    default: [FakeProvider.text("Готово"), FakeProvider.text("Ещё раз")],
+    wrap: (provider) => ({
+      name: provider.name,
+      async *stream(request) {
+        if (hold) await hold;
+        yield* provider.stream(request);
+      },
+    }),
+    trustCheck: () => trusted,
+  });
+  jest.useFakeTimers({ now });
+}
+
+beforeEach(() => {
+  root = makeEnv("planner-timer-");
+  trusted = true;
+  hold = undefined;
+  providers.clear();
+  open(start);
+});
+
+async function close() {
+  app.state.planner.stop();
+  jest.useRealTimers();
+  await shutdown(app);
+}
+
+afterEach(async () => {
+  await close();
+  cleanup(root.tmp);
+});
+
+async function create(patch: Partial<ScheduleInput> = {}, id = "chat") {
+  const runtime = await app.state.runtimes.get(id, root.tmp);
+  return app.state.planner.create(app.state, runtime, { ...input, ...patch }, "manual");
+}
+
+function once(atMs: number): ScheduleInput["rule"] {
+  return { type: "once", ...scheduleLocal(atMs, "UTC"), atMs };
+}
+
+async function wake() {
+  const response = await app.request("/planner/wake", { method: "POST", headers });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ ok: true });
+}
+
+async function health() {
+  expect((await app.request("/health", { headers })).status).toBe(200);
+}
+
+test("один таймер для ближайшего срока, без опроса БД и переполнения на длинной задержке", async () => {
+  const { state } = app;
+  const tick = spyOn(state.planner, "tick");
+  state.planner.start(state);
+  expect(jest.getTimerCount()).toBe(0);
+  const far = await create({ rule: once(start + 90 * day) });
+  expect(jest.getTimerCount()).toBe(1);
+  jest.advanceTimersToNextTimer();
+  expect(Date.now()).toBe(start + 15 * minute);
+  jest.advanceTimersByTime(45 * minute);
+  expect(tick).not.toHaveBeenCalled();
+  expect(jest.getTimerCount()).toBe(1);
+  const near = await create({ rule: once(Date.now() + 120_123) });
+  expect(jest.getTimerCount()).toBe(1);
+  jest.advanceTimersByTime(120_122);
+  expect(tick).not.toHaveBeenCalled();
+  jest.advanceTimersByTime(1);
+  await state.planner.settled();
+  expect(state.log.planner().get(near.id)?.state).toBe("done");
+  expect(state.log.planner().nextDue()).toBe(far.nextAt);
+  await state.planner.change(state, far.id, { revision: far.revision, action: "pause" });
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("wake требует авторизацию и не запускает выключенный или остановленный планировщик", async () => {
+  const { state } = app;
+  await create();
+  jest.setSystemTime(start + day);
+  await wake();
+  expect(jest.getTimerCount()).toBe(0);
+  state.planner.start(state);
+  expect((await app.request("/planner/wake", { method: "POST" })).status).toBe(401);
+  expect(state.log.planner().list().history).toHaveLength(0);
+  state.planner.stop();
+  await wake();
+  await health();
+  jest.advanceTimersByTime(day);
+  expect(state.log.planner().list().history).toHaveLength(0);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("сон и повторный wake сворачивают пропущенную серию, явный skip сохраняется", async () => {
+  const { state } = app;
+  const active = await create();
+  const skipped = await create({ miss: "skip" }, "skip");
+  state.planner.start(state);
+  jest.setSystemTime(start + 3 * day + minute);
+  await Promise.all([wake(), wake()]);
+  await state.planner.settled();
+  await wake();
+  const { history } = state.log.planner().list();
+  expect(history).toHaveLength(2);
+  expect(history.find((run) => run.taskId === active.id)?.status).toBe("ok");
+  expect(history.find((run) => run.taskId === skipped.id)?.status).toBe("skipped");
+  expect(providers.get("chat")?.requests).toHaveLength(1);
+  expect(providers.has("skip")).toBe(false);
+  expect(state.log.planner().nextDue()).toBe(start + 3 * day + 5 * minute);
+});
+
+test("перезапуск догоняет серию один раз, следующий перезапуск её не дублирует", async () => {
+  const task = await create();
+  app.state.planner.start(app.state);
+  await close();
+  open(start + 2 * day);
+  app.state.planner.start(app.state);
+  jest.advanceTimersByTime(1);
+  await app.state.planner.settled();
+  const snapshot = app.state.log.planner().list();
+  expect(snapshot.history).toHaveLength(1);
+  expect(snapshot.history[0]).toMatchObject({ at: task.nextAt, status: "ok" });
+  expect(snapshot.tasks[0]?.nextAt).toBe(start + 2 * day + 5 * minute);
+  await close();
+  open(start + 2 * day + minute);
+  app.state.planner.start(app.state);
+  await wake();
+  expect(app.state.log.planner().list()).toEqual(snapshot);
+});
+
+test("/health замечает скачок часов вперёд без resume и не дублирует запуск после отката", async () => {
+  const { state } = app;
+  const tick = spyOn(state.planner, "tick");
+  const task = await create({ rule: { type: "cron", cron: "0 9 1 2 *" } });
+  state.planner.start(state);
+  await health();
+  expect(tick).not.toHaveBeenCalled();
+  jest.setSystemTime(start + 35 * day);
+  await health();
+  await state.planner.settled();
+  const store = state.log.planner();
+  expect(store.list().history).toHaveLength(1);
+  expect(store.nextDue()).toBe(Date.UTC(2031, 1, 1, 9));
+  jest.setSystemTime(start);
+  await health();
+  jest.setSystemTime(task.nextAt ?? 0);
+  await health();
+  expect(store.list().history).toHaveLength(1);
+  expect(store.nextDue()).toBe(Date.UTC(2031, 1, 1, 9));
+});
+
+test("без клиента скачок вперёд замечается за 15 минут, откат не вызывает раннего запуска", async () => {
+  const { state } = app;
+  const task = await create({ rule: once(start + 2 * minute) });
+  state.planner.start(state);
+  jest.setSystemTime(start - minute);
+  jest.advanceTimersByTime(2 * minute);
+  expect(state.log.planner().list().history).toHaveLength(0);
+  jest.advanceTimersByTime(minute);
+  await state.planner.settled();
+  expect(state.log.planner().get(task.id)?.state).toBe("done");
+  const far = await create({ rule: once(start + 60 * day) });
+  jest.setSystemTime(start + 90 * day);
+  jest.advanceTimersByTime(15 * minute);
+  await state.planner.settled();
+  expect(state.log.planner().get(far.id)?.state).toBe("done");
+  expect(state.log.planner().list().history).toHaveLength(2);
+});
+
+test("active=1 учитывает выполняемые задачи один раз и сохраняет фильтр доступа", async () => {
+  const store = app.state.log.planner();
+  const active = await create();
+  const paused = await create({}, "paused");
+  expect(store.update({ ...paused, state: "paused", nextAt: null })).toBe(true);
+  for (const state of ["draft", "done"] as const) {
+    const task = await create({}, state);
+    expect(store.update({ ...task, state, nextAt: null })).toBe(true);
+  }
+  const count = async (query = "") =>
+    (await app.request(`/planner/count${query}`, { headers })).json();
+  expect((await app.request("/planner/count?active=1")).status).toBe(401);
+  expect(await count()).toEqual({ count: 2 });
+  expect(await count("?active=0")).toEqual({ count: 2 });
+  expect(await count("?active=1")).toEqual({ count: 1 });
+  const running = store.claimNow(active, start);
+  const manual = store.claimNow({ ...paused, state: "paused", nextAt: null, revision: 2 }, start);
+  if (!running || !manual) throw Error("Задача не запустилась");
+  expect(await count("?active=1")).toEqual({ count: 2 });
+  store.finish(manual.id, "ok", "");
+  store.finish(running.id, "ok", "");
+  expect(await count("?active=1")).toEqual({ count: 1 });
+  trusted = false;
+  expect(await count("?active=1")).toEqual({ count: 0 });
+});
+
+test("запись другой задачи до /health не скрывает скачок часов от правила skip", async () => {
+  const { state } = app;
+  const skipped = await create({ miss: "skip" });
+  state.planner.start(state);
+  jest.setSystemTime(start + day);
+  await create({ rule: once(Date.now() + minute) });
+  jest.advanceTimersByTime(1);
+  await state.planner.settled();
+  expect(state.log.planner().list().history).toMatchObject([
+    { taskId: skipped.id, status: "skipped" },
+  ]);
+});
+
+test("очередь при занятых слотах не опрашивается и не считается сном", async () => {
+  const { state } = app;
+  const tick = spyOn(state.planner, "tick");
+  for (const id of ["a", "b", "c", "d"]) {
+    await create({ miss: "skip", rule: once(start + minute) }, id);
+  }
+  const gate = Promise.withResolvers<void>();
+  hold = gate.promise;
+  try {
+    state.planner.start(state);
+    jest.advanceTimersByTime(minute);
+    expect(state.log.planner().list().history).toHaveLength(3);
+    jest.advanceTimersByTime(3 * minute);
+    expect(tick).toHaveBeenCalledTimes(1);
+  } finally {
+    gate.resolve();
+  }
+  await state.planner.settled();
+  jest.advanceTimersByTime(1);
+  await state.planner.settled();
+  expect(
+    state.log
+      .planner()
+      .list()
+      .history.map((run) => run.status),
+  ).toEqual(["ok", "ok", "ok", "ok"]);
+  expect(jest.getTimerCount()).toBe(0);
+});

@@ -22,8 +22,9 @@ import {
   LostBanner,
 } from "./views/Connecting.tsx";
 import { Settings, type SettingsSection } from "./views/Settings.tsx";
+import { Extensions } from "./views/settings/Extensions.tsx";
 import { Wizard } from "./views/Wizard.tsx";
-import { type TaskSlot, Workshop } from "./views/Workshop.tsx";
+import { type StoreTarget, type TaskSlot, Workshop } from "./views/Workshop.tsx";
 
 /** Экран, который держится на время «Повторить» / «Остановить другую версию». */
 type HeldState = Extract<ServerState, { kind: "failed" } | { kind: "busy-other" }>;
@@ -79,7 +80,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
     [firstRun.finish],
   );
   // открытый раздел настроек; `null` — настройки закрыты
-  const [section, setSection] = useState<SettingsSection | "welcome" | null>(null);
+  const [section, setSection] = useState<SettingsSection | "welcome" | StoreTarget | null>(null);
   const [request, setRequest] = useState<{ id: string; card: ProfileCard } | null>(null);
   const clearRequest = useCallback(() => setRequest(null), []);
   const [orbPrefs] = useOrbPrefs();
@@ -176,7 +177,21 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
   const { mode, setMode } = theme;
   const renderSettings = useCallback(
     (task: OpenTask | null) =>
-      section === null ? null : (
+      section === null ? null : typeof section === "object" && client ? (
+        <div className="settings sidebar-store">
+          <Extensions
+            client={client}
+            bridge={bridge}
+            task={section.task}
+            onProfiles={() => setSection("profiles")}
+            onExit={closeSettings}
+            onClose={() => {
+              closeSettings();
+              section.onChat();
+            }}
+          />
+        </div>
+      ) : (
         <Settings
           client={client}
           bridge={bridge}
@@ -188,7 +203,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
                 }
               : undefined
           }
-          section={section}
+          section={typeof section === "object" ? "extensions" : section}
           onSection={setSection}
           onClose={closeSettings}
           theme={{ mode, setMode }}
@@ -222,6 +237,7 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
                 client={client}
                 bridge={bridge}
                 renderTask={renderTask}
+                onOpenPlugins={setSection}
                 onOpenSettings={openSettings}
                 renderSettings={section === null ? null : renderSettings}
                 start={start}

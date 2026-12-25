@@ -705,6 +705,7 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
       },
       deps.env,
     );
+    app.state.planner.start(app.state);
     await (deps.wait ?? untilSignal)();
   } finally {
     stopSourceAuth?.();

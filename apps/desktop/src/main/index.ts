@@ -17,6 +17,7 @@ import {
   nativeImage,
   net,
   type OpenDialogOptions,
+  powerMonitor,
   protocol,
   screen,
   session,
@@ -38,7 +39,8 @@ import {
   serverOffline,
 } from "./ipc.ts";
 import { readJson, writeJson } from "./jsonfile.ts";
-import { handleClose, quitServer, WindowGate } from "./lifecycle.ts";
+import { closeWindow, quitServer, WindowGate } from "./lifecycle.ts";
+import { loginController } from "./login.ts";
 import { balloonFor, noticeChannel, remember, StreamNotifier, type TaskNotice } from "./notify.ts";
 import { createOrbHost } from "./orb-host.ts";
 import { personalEnv, pinPersonalDir } from "./personal.ts";
@@ -116,6 +118,9 @@ let supervisor: ServerSupervisor | null = null;
 
 /** Главное окно (одно); при закрытии в док/трей оно прячется, а не уничтожается. */
 let mainWindow: BrowserWindow | null = null;
+let closeGeneration = 0;
+let pendingNotice: TaskNotice | null = null;
+let rendererReady = false;
 let tray: Tray | null = null;
 /** Выход начат: окно закрывается, а не прячется. */
 let quitting = false;
@@ -126,6 +131,10 @@ let quitReady = false;
 /** Состояние окна и одноразовых подсказок — файлы в userData. */
 const windowStateFile = () => join(app.getPath("userData"), "window-state.json");
 const prefsFile = () => join(app.getPath("userData"), "desktop-state.json");
+const keepServer = () =>
+  (process.platform === "darwin" || process.platform === "win32") &&
+  readJson(prefsFile()).keepServer !== false;
+const backgroundEnabled = () => readJson(prefsFile()).background !== false;
 
 /** Клиент потока уведомлений и ключ его подключения (адрес + токен). */
 let streamClient: LunaClient | null = null;
@@ -180,22 +189,36 @@ function syncNotifier(state: ServerState): void {
 
 /** Окно на задаче из уведомления. */
 function openNoticeTask(notice: TaskNotice): void {
+  pendingNotice = notice;
   showWindow();
-  mainWindow?.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
+  revealNotice();
+}
+
+// Тихий вход не создаёт окно. При первом клике ждём, пока мастерская подпишется на IPC.
+function revealNotice(): void {
+  if (!pendingNotice || !rendererReady || !mainWindow || mainWindow.isDestroyed()) return;
+  const notice = pendingNotice;
+  pendingNotice = null;
+  mainWindow.webContents.send(IPC.openTask, { id: notice.sessionId, workdir: notice.workdir });
 }
 
 /** Задача последней подсказки трея: щелчок по подсказке открывает её. */
 let balloonNotice: TaskNotice | null = null;
 
 /**
- * Портативный `.zip` на Windows: системные уведомления не показываются (нет ярлыка в «Пуске»),
- * поэтому — подсказка у значка в трее, а для «Нужно решение» ещё и мигание кнопки окна.
+ * Пока Desktop работает, ZIP использует подсказку трея с переходом к задаче.
+ * После выхода системные уведомления отправляет LunaNotify.
  */
 function showBalloon(notice: TaskNotice): void {
   ensureTray();
   if (tray === null) return;
   balloonNotice = notice;
-  tray.displayBalloon({ ...balloonFor(notice), iconType: "info" });
+  tray.displayBalloon({
+    ...balloonFor(notice),
+    iconType: "custom",
+    icon: trayIcon(),
+    respectQuietTime: true,
+  });
   const win = mainWindow;
   if (notice.kind === "waiting" && win !== null && !win.isDestroyed() && !win.isFocused()) {
     win.once("focus", () => win.flashFrame(false));
@@ -240,6 +263,7 @@ const hasWindow = (): boolean => mainWindow !== null && !mainWindow.isDestroyed(
  * сервера только запоминается (окно создаст `onReady`); после — нет окна, так создать.
  */
 function showWindow(): void {
+  closeGeneration++;
   const action = windowGate.request(hasWindow());
   if (action === "defer") return;
   if (action === "create") {
@@ -263,11 +287,16 @@ function focusWindow(): void {
   win.focus();
 }
 
+let smallIcon: Electron.NativeImage | undefined;
+function trayIcon() {
+  smallIcon ??= appIcon().resize({ width: 32, height: 32 });
+  return smallIcon;
+}
+
 /** Значок в трее (Windows/Linux): «Открыть Luna», «Выйти»; щелчок — окно. */
 function ensureTray(): void {
-  if (tray !== null || !orbHost || orbHost.blocked()) return;
-  const icon = appIcon().resize({ width: 32, height: 32 });
-  tray = new Tray(icon);
+  if (tray !== null || orbHost?.blocked()) return;
+  tray = new Tray(trayIcon());
   tray.setToolTip("Luna");
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -289,7 +318,13 @@ function ensureTray(): void {
 /** Подсказка трея: на Windows — всплывающая у значка, иначе — уведомление. */
 function showTrayHint(text: string): void {
   if (process.platform === "win32" && tray !== null) {
-    tray.displayBalloon({ title: "Luna", content: text });
+    tray.displayBalloon({
+      title: "Luna",
+      content: text,
+      iconType: "custom",
+      icon: trayIcon(),
+      respectQuietTime: true,
+    });
   } else if (Notification.isSupported()) {
     new Notification({ title: "Luna", body: text }).show();
   }
@@ -402,6 +437,14 @@ function createWindow(showMain: boolean): void {
   });
   if (saved.maximized) win.maximize();
   mainWindow = win;
+  rendererReady = false;
+  win.webContents.on("did-start-loading", () => {
+    rendererReady = false;
+  });
+  win.on("hide", () => supervisor?.setBackground(true));
+  win.on("minimize", () => supervisor?.setBackground(true));
+  win.on("show", () => supervisor?.setBackground(false));
+  win.on("restore", () => supervisor?.setBackground(false));
   orbHost = createOrbHost(
     win,
     devUrl ?? `${APP_ORIGIN}/index.html`,
@@ -439,20 +482,33 @@ function createWindow(showMain: boolean): void {
   // До завершения мастера — системное сворачивание, затем обычные правила дока/трея.
   win.on("close", (event) => {
     saveBounds(win);
-    handleClose({
-      platform: process.platform,
-      running: () => notifier.running(),
-      quitting: () => quitting,
-      firstRun: orbHost?.blocked() === true,
-      minimize: () => win.minimize(),
-      preventDefault: () => event.preventDefault(),
-      hide: () => hideWindow(win),
-      toTray: ensureTray,
-      hintShown: () => readJson(prefsFile()).trayHintShown === true,
-      markHintShown: () =>
-        writeJson(prefsFile(), { ...readJson(prefsFile()), trayHintShown: true }),
-      showHint: showTrayHint,
-    });
+    const generation = ++closeGeneration;
+    const client = streamClient;
+    void closeWindow(
+      {
+        background: backgroundEnabled(),
+        platform: process.platform,
+        running: () => notifier.running(),
+        quitting: () => quitting,
+        firstRun: orbHost?.blocked() === true,
+        minimize: () => win.minimize(),
+        preventDefault: () => event.preventDefault(),
+        hide: () => hideWindow(win),
+        toTray: ensureTray,
+        hintShown: () => readJson(prefsFile()).trayHintShown === true,
+        markHintShown: () =>
+          writeJson(prefsFile(), { ...readJson(prefsFile()), trayHintShown: true }),
+        showHint: showTrayHint,
+      },
+      {
+        active: async () => {
+          if (client) return client.hasActiveSchedules();
+          return serverState.kind === "starting" || serverState.kind === "lost";
+        },
+        current: () => generation === closeGeneration && !win.isDestroyed(),
+        quit: () => app.quit(),
+      },
+    );
   });
 
   // Окна не плодим; переходы — только внутри своего origin. http(s)/mailto — в системный
@@ -527,6 +583,20 @@ async function onReady(): Promise<void> {
   supervisor = makeSupervisor();
   setAppMenu(process.platform, app, Menu);
   const sup = supervisor;
+  const login = loginController(app, process.platform, process.argv);
+  const quiet = login.hidden() || (!app.isPackaged && process.argv.includes("--luna-background"));
+  const backgroundGet = () => ({
+    background: backgroundEnabled(),
+    keepServer: keepServer(),
+    ...login.read(),
+  });
+  powerMonitor.on("resume", () => {
+    if (quitting) return;
+    const client = streamClient;
+    void client?.wakePlanner().catch(() => {
+      if (!quitting && client === streamClient) void sup.healthTick();
+    });
+  });
   // Независимо от мастера и доступности сервера, без задержки показа окна.
   if (process.platform === "win32" && app.isPackaged && devUrl === undefined) {
     void sup.addLunaToPath(process.resourcesPath).catch(() => {
@@ -570,6 +640,18 @@ async function onReady(): Promise<void> {
     {
       server: () => sup.current(),
       serverState: () => serverState,
+      backgroundGet,
+      backgroundSet(patch) {
+        if (patch.autoStart !== undefined) login.set(patch.autoStart);
+        else {
+          const file = prefsFile();
+          const field = patch.keepServer !== undefined ? "keepServer" : "background";
+          writeJson(file, { ...readJson(file), [field]: patch[field] });
+          if (readJson(file)[field] !== patch[field])
+            throw new Error("Не удалось сохранить настройку.");
+        }
+        return backgroundGet();
+      },
       retryServer: () => startServer(),
       replaceServer: async () => {
         await sup.replace();
@@ -726,6 +808,8 @@ async function onReady(): Promise<void> {
     (id) => {
       pluginTask = id && mainWindow ? { id, frame: mainWindow.webContents.mainFrame } : null;
       notifier.setOpenTask(id);
+      rendererReady = true;
+      revealNotice();
     },
     trustedEvent,
   );
@@ -735,7 +819,11 @@ async function onReady(): Promise<void> {
   await Promise.race([started, new Promise((r) => setTimeout(r, FIRST_WINDOW_WAIT_MS))]);
   // первое окно — ровно одно, даже если за время ожидания его просили показать
   const first = windowGate.started(hasWindow());
-  if (first.create) {
+  if (first.create && quiet && !first.show) {
+    // Без загрузки React, чатов и окон сферы до запроса пользователя.
+    sup.setBackground(true);
+    if (process.platform !== "darwin") ensureTray();
+  } else if (first.create) {
     createWindow(first.show);
     // окно покажется само на `ready-to-show`; запрос из второго запуска — ещё и вперёд
     if (first.show && process.platform === "darwin") app.focus({ steal: true });
@@ -751,8 +839,8 @@ app.on("window-all-closed", () => {
 });
 
 /**
- * Выход (меню, ⌘Q, трей): остановить свой сервер, если в нём не идут задачи (`stopIfOurs`),
- * не дольше `QUIT_TIMEOUT_MS`; затем выйти по-настоящему.
+ * При выходе на macOS и Windows по умолчанию оставляем сервер работать.
+ * При отключённой опции останавливаем свой свободный сервер в пределах `QUIT_TIMEOUT_MS`.
  */
 app.on("before-quit", (event) => {
   quitting = true;
@@ -763,11 +851,20 @@ app.on("before-quit", (event) => {
     supervisor?.stopHealthLoop();
     return;
   }
-  event.preventDefault();
-  if (quitStarted) return;
+  if (quitStarted) {
+    event.preventDefault();
+    return;
+  }
   quitStarted = true;
   if (mainWindow !== null) saveBounds(mainWindow);
   notifier.stop();
+  if (keepServer()) {
+    if (!supervisor.detach()) logMain("Не удалось передать серверу системные уведомления.");
+    void streamClient?.close();
+    quitReady = true;
+    return;
+  }
+  event.preventDefault();
   const conn = supervisor.current();
   const client = conn === null ? null : new LunaClient({ baseUrl: conn.url, token: conn.token });
   const list = async () => {

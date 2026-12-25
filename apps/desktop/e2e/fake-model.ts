@@ -316,6 +316,74 @@ function decide(body: Json): Reply {
   if (tools.includes("ping")) return { tool: "ping", args: {} };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (said.includes("Напомни через 2 секунды")) {
+    if (last?.role === "tool") return { text: "Подтвердите напоминание." };
+    return {
+      tool: "schedule_task",
+      args: {
+        kind: "reminder",
+        type: "once",
+        in_seconds: 2,
+        task_title: "Пауза",
+        text: "Пора отдохнуть!",
+      },
+    };
+  }
+  if (said.includes("Напомни выпить кофе через 2 минуты")) {
+    if (last?.role === "tool") return { text: "Кофе через две минуты." };
+    return {
+      tool: "schedule_task",
+      args: {
+        kind: "reminder",
+        type: "once",
+        in_minutes: 2,
+        task_title: "Кофе",
+        text: "Пора выпить кофе!",
+      },
+    };
+  }
+  if (said.includes("Не напоминай про тренировку")) {
+    if (last?.role !== "tool") return { tool: "list_schedules", args: {} };
+    const result = textOf(last.content);
+    if (result.includes('"deleted":true')) return { text: "Тренировка отменена." };
+    if (!result.includes('"tasks":')) return { text: "Изменение не выполнено." };
+    const parsed = JSON.parse(result.slice(result.indexOf("{"), result.lastIndexOf("}") + 1));
+    const task = parsed.tasks.find((item: Json) => item.title === "Тренировка");
+    if (!task) return { text: "Расписание не найдено." };
+    return {
+      tool: "change_schedule",
+      id: "delete-workout",
+      args: { id: task.id, revision: task.revision, action: "delete" },
+    };
+  }
+  if (said.includes("Напоминай про тренировку по понедельникам")) {
+    if (last?.role === "tool") return { text: "Подтвердите тренировку." };
+    return {
+      tool: "schedule_task",
+      args: {
+        kind: "reminder",
+        type: "repeat",
+        days: [1],
+        time: "10:00",
+        task_title: "Тренировка",
+        text: "Пора потренироваться!",
+      },
+    };
+  }
+  if (said.includes("Проверь отчёт по продажам.")) return { text: "Отчёт D9 проверен." };
+  if (said.includes("Каждый понедельник проверяй отчёт D9")) {
+    if (last?.role === "tool") return { text: "Проверьте расписание." };
+    return {
+      tool: "schedule_task",
+      args: {
+        type: "repeat",
+        days: [1],
+        time: "09:00",
+        task_title: "Утренний отчёт",
+        text: "Проверь отчёт по продажам.",
+      },
+    };
+  }
   // D8. Цитируем только метки из окна вложений или фактической выдачи инструмента.
   if (said.includes("Сверь план и проверь журнал")) {
     if (last?.role === "tool") return { text: "В журнале нет отклонений." };

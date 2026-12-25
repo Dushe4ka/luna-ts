@@ -1,10 +1,20 @@
 /** @jsxImportSource react */
 // «Мастерская»: полоса проектов, задачи проекта, лента (слот) и правая панель.
 
-import type { LunaClient } from "@luna/client";
+import type { LunaClient, SessionStatusRow } from "@luna/client";
 import type { AgentRun, ProfileChoice } from "@luna/protocol";
 import { type Scheduler, useAgentActivity } from "@luna/react";
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { SERVER_INTERRUPTED } from "../../../shared/server-errors.ts";
 import { NewCanvas } from "../canvas/CanvasPanel.tsx";
@@ -21,6 +31,7 @@ import { Icon } from "../components/Icon.tsx";
 import { InfoPanel, type InfoTab } from "../components/InfoPanel.tsx";
 import { ProjectRail } from "../components/ProjectRail.tsx";
 import { Sidebar } from "../components/Sidebar.tsx";
+import { SidebarNavigation } from "../components/SidebarNavigation.tsx";
 import { TaskList } from "../components/TaskList.tsx";
 import { ParentLink, type ThreadNav } from "../components/TurnTrail.tsx";
 import type { StartTarget } from "../state/firstRun.ts";
@@ -62,7 +73,19 @@ import { useOrbPrefs } from "../orb/preferences.ts";
 import { useOrbBridge } from "../orb/useOrbBridge.ts";
 import type { SessionCache } from "../state/session-cache.ts";
 
+const Planner = lazy(async () => ({ default: (await import("./Planner.tsx")).Planner }));
+
+function sessionTarget({ id, workdir, projectRoot }: SessionStatusRow | OpenTask): OpenTask {
+  return projectRoot === undefined ? { id, workdir } : { id, workdir, projectRoot };
+}
+
+export interface StoreTarget {
+  task: OpenTask;
+  onChat: () => void;
+}
+
 interface WorkshopProps {
+  onOpenPlugins?: (target: StoreTarget) => void;
   sessions?: SessionCache | null;
 
   /** `null` — связь потеряна: окно остаётся с последним снимком, действия недоступны. */
@@ -88,6 +111,7 @@ export function Workshop({
   bridge,
   scheduler,
   renderTask,
+  onOpenPlugins,
   onOpenSettings,
   renderSettings = null,
   start = null,
@@ -114,6 +138,20 @@ export function Workshop({
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
+  const [planner, setPlanner] = useState<{ initialTaskId?: string; error?: string } | null>(null);
+  const plannerOpen = planner !== null;
+  const chat = useRef<HTMLElement>(null);
+  const focusChat = useRef(false);
+  const settingsOpen = renderSettings !== null;
+  const returnToChat = useCallback(() => {
+    focusChat.current = true;
+    setPlanner(null);
+  }, []);
+  useEffect(() => {
+    if (!focusChat.current || plannerOpen || settingsOpen) return;
+    focusChat.current = false;
+    chat.current?.querySelector<HTMLTextAreaElement>(".composer__input")?.focus();
+  }, [plannerOpen, settingsOpen]);
   const openedRow =
     opened === null ? undefined : projects.tasks.find((task) => task.id === opened.id);
   const threadNav: ThreadNav = {
@@ -135,7 +173,7 @@ export function Workshop({
     forget: forgetCanvas,
   } = useCanvasWorkspace(openedId, client, readOnly, WORKING_STATUSES.has(openedRow?.status ?? ""));
   const doc = canvas.doc ?? canvasState.preview;
-  const focus = !!doc && canvasState.focus;
+  const focus = !plannerOpen && !!doc && canvasState.focus;
   const assignments = useAssignmentController(openedId);
   const activity = useAgentActivity(client, openedId);
   const drafts = useRef(new Map<string, string>());
@@ -168,9 +206,25 @@ export function Workshop({
     viewport,
     dragging: sidebarDragging,
   } = useSidebars(!!opened, compact);
-  const size = useCanvasSize(viewport, left.width, !!doc, focus);
+  const showPlanner = useCallback(
+    (initialTaskId?: string) => {
+      setPreview(null);
+      setInfoOpen(false);
+      setPlanner(initialTaskId ? { initialTaskId } : {});
+    },
+    [setPreview],
+  );
+  useEffect(() => {
+    const open = (event: Event) => {
+      const id = (event as CustomEvent<unknown>).detail;
+      if (typeof id === "string" && id.trim()) showPlanner(id);
+    };
+    window.addEventListener("luna-open-planner", open);
+    return () => window.removeEventListener("luna-open-planner", open);
+  }, [showPlanner]);
+  const size = useCanvasSize(viewport, left.width, !!doc && !plannerOpen, focus);
   const dragging = sidebarDragging || (!!doc && size.dragging);
-  const rightWidth = doc ? size.width : right.width;
+  const rightWidth = plannerOpen ? 0 : doc ? size.width : right.width;
   const visibleCanvas = !!doc;
   const [transition, setTransition] = useState(false);
   useEffect(() => {
@@ -270,7 +324,7 @@ export function Workshop({
   }
   // Esc закрывает выехавшую панель (диалоги и настройки ловят свой Esc раньше)
   useEffect(() => {
-    if (!infoOpen && !(current && showInfo)) return;
+    if (plannerOpen || (!infoOpen && !(current && showInfo))) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector('[aria-modal="true"], .settings-layer') !== null) return;
@@ -311,8 +365,25 @@ export function Workshop({
     }
   };
   const onNew = () => {
+    setPlanner(null);
     if (projects.busy) setConfirming(true);
     else void newTask();
+  };
+
+  // При первом запуске ещё может не быть ни одного выбранного проекта.
+  const [startPersonal, setStartPersonal] = useState(false);
+  useEffect(() => {
+    if (!startPersonal || projects.selected !== PERSONAL_KEY) return;
+    setStartPersonal(false);
+    void newTask();
+  }, [startPersonal, projects.selected, newTask]);
+  const startChat = () => {
+    if (projects.selectedItem?.exists) onNew();
+    else {
+      setPlanner(null);
+      select(PERSONAL_KEY);
+      setStartPersonal(true);
+    }
   };
 
   // папку бросают куда угодно в окно: слушаем весь документ
@@ -348,8 +419,8 @@ export function Workshop({
   // из уведомления — выбрать проект задачи и открыть её, когда она появится в списке
   useEffect(() => {
     setInfoOpen(false);
-    bridge.setOpenTask(openedId);
-  }, [bridge, openedId]);
+    bridge.setOpenTask(plannerOpen ? null : openedId);
+  }, [bridge, openedId, plannerOpen]);
   const [reveal, setReveal] = useState<OpenTask | null>(null);
   const { openTask, tasks, sessions, rail, selected } = projects;
   useEffect(() => bridge.onOpenTask(setReveal), [bridge]);
@@ -368,10 +439,69 @@ export function Workshop({
       return;
     } else if (tasks.some((row) => row.id === reveal.id)) openTask(reveal.id);
     else return;
+    setPlanner(null);
     setReveal(null);
   }, [reveal, sessions, rail, selected, tasks, openTask, select, openPersonal]);
 
+  const openScheduledChat = (id: string) => {
+    if (id === openedId) {
+      returnToChat();
+      return;
+    }
+    // В списке чатов видна только последняя версия. Для расписания важен точный id.
+    for (const owner of rail) {
+      if (!owner.workdir) continue;
+      const row = sessions[owner.workdir]?.find(
+        (entry) => entry.id === id && entry.thread?.deletedAt === undefined,
+      );
+      if (!row) continue;
+      select(owner.key);
+      projects.openVersion(sessionTarget(row));
+      setFilterOf({ key: owner.key, value: "all" });
+      returnToChat();
+      return;
+    }
+    setPlanner((current) => ({ ...current, error: "Чат не найден в списке проектов." }));
+  };
+
   const item = projects.selectedItem;
+  // Магазину нужна сессия. Предлагаем создать чат, только если в проекте ещё нет подходящего.
+  const personalDir = rail.find((entry) => entry.kind === "personal")?.workdir;
+  const storeRows = !item && personalDir ? sessions[personalDir] : tasks;
+  const storeTask =
+    opened ??
+    storeRows?.find((task) => task.thread?.deletedAt === undefined && !task.thread?.editPending);
+  const [storeRequest, setStoreRequest] = useState<"confirm" | "creating" | null>(null);
+  const openStore = useCallback(
+    (task: OpenTask) => {
+      setPreview(null);
+      focusChat.current = !plannerOpen;
+      onOpenPlugins?.({ task, onChat: returnToChat });
+    },
+    [onOpenPlugins, plannerOpen, returnToChat, setPreview],
+  );
+  useEffect(() => {
+    if (storeRequest !== "creating" || startPersonal || projects.creating) return;
+    setStoreRequest(null);
+    if (opened && !settingsOpen && client) openStore(opened);
+  }, [storeRequest, startPersonal, projects.creating, opened, settingsOpen, client, openStore]);
+
+  const navigation = (
+    <SidebarNavigation
+      client={client}
+      hidden={settingsOpen}
+      plannerOpen={plannerOpen}
+      onPlanner={() => showPlanner()}
+      onPlugins={
+        onOpenPlugins && !projects.creating
+          ? () => {
+              if (storeTask) openStore(sessionTarget(storeTask));
+              else setStoreRequest("confirm");
+            }
+          : null
+      }
+    />
+  );
   // поток статусов не работает (а связь с сервером есть) — список может быть устаревшим
   const notice =
     client !== null && !projects.connected && projects.error !== null
@@ -448,8 +578,19 @@ export function Workshop({
   }
 
   const showTasksButton = !size.leftWidth && !left.dragging;
+  const tasksButton = showTasksButton && (
+    <button
+      ref={leftToggle}
+      type="button"
+      className="info-toggle tasks-open"
+      onClick={size.temporary ? () => setPreview("left") : left.open}
+      title="Открыть панель задач"
+      aria-label="Открыть панель задач"
+    >
+      <Icon name="sidebar" size={16} />
+    </button>
+  );
   const showInfoButton = !doc && opened !== null && !right.dragging && (compact || infoCollapsed);
-  const settingsOpen = renderSettings !== null;
   const commands: { label: string; run: () => void }[] = [
     { label: "Открыть папку", run: () => void pick() },
   ];
@@ -483,7 +624,7 @@ export function Workshop({
         >
           <CommandPalette
             commands={commands}
-            disabled={settingsOpen || confirming || isolationRoot !== null}
+            disabled={plannerOpen || settingsOpen || confirming || isolationRoot !== null}
           />
           <div
             className="workshop"
@@ -533,7 +674,10 @@ export function Workshop({
                 {...(orbPrefs.enabled ? { onCollapse: collapse } : {})}
                 items={projects.rail}
                 selected={projects.selected}
-                onSelect={projects.select}
+                onSelect={(key) => {
+                  setPlanner(null);
+                  select(key);
+                }}
                 onAdd={() => void pick()}
                 adding={projects.adding}
                 {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
@@ -557,6 +701,7 @@ export function Workshop({
                     <Icon name="plus" size={16} />
                     <span>Открыть папку</span>
                   </button>
+                  {navigation}
                   {notice !== null && (
                     <p className="tasks__notice" role="status">
                       {notice}
@@ -575,8 +720,13 @@ export function Workshop({
                   onTrashBranch={client ? projects.trashBranch : undefined}
                   filter={filter}
                   onFilter={setFilter}
-                  selectedTask={projects.selectedTask}
-                  onOpen={projects.openTask}
+                  navigation={navigation}
+                  plannerOpen={plannerOpen}
+                  selectedTask={plannerOpen ? null : projects.selectedTask}
+                  onOpen={(id) => {
+                    setPlanner(null);
+                    openTask(id);
+                  }}
                   onChangeTask={
                     client
                       ? async (id, title) => {
@@ -596,26 +746,17 @@ export function Workshop({
             </Sidebar>
             <main
               onPointerDown={() => setPreview(null)}
+              ref={chat}
+              hidden={plannerOpen}
               className="workshop-main"
-              inert={focus}
+              inert={focus || plannerOpen}
               data-session={opened?.id}
               data-workdir={opened?.workdir}
               data-readonly={opened === null ? undefined : readOnly}
             >
               {(showTasksButton || showInfoButton || (opened && renderTask)) && (
                 <div className="workshop-main__bar">
-                  {showTasksButton && (
-                    <button
-                      ref={leftToggle}
-                      type="button"
-                      className="info-toggle tasks-open"
-                      onClick={size.temporary ? () => setPreview("left") : left.open}
-                      title="Открыть панель задач"
-                      aria-label="Открыть панель задач"
-                    >
-                      <Icon name="sidebar" size={16} />
-                    </button>
-                  )}
+                  {!plannerOpen && tasksButton}
                   {openedRow?.thread?.parentId && <ParentLink nav={threadNav} header />}
                   {openedRow && renderTask && (
                     <span className="workshop-main__title" title={displayTitle(openedRow)}>
@@ -663,7 +804,38 @@ export function Workshop({
               )}
               {center}
             </main>
-            {!doc && compact && infoOpen && (
+            {planner && (
+              <main
+                className="workshop-main workshop-planner"
+                onPointerDown={() => setPreview(null)}
+              >
+                {(tasksButton || planner.error) && (
+                  <div className="workshop-main__bar">
+                    {tasksButton}
+                    {planner.error && <span role="alert">{planner.error}</span>}
+                  </div>
+                )}
+                {client ? (
+                  <Suspense fallback={<p role="status">Открываю планировщик…</p>}>
+                    <Planner
+                      client={client}
+                      sessionId={openedId}
+                      initialTaskId={planner.initialTaskId}
+                      onClose={returnToChat}
+                      onOpenChat={openScheduledChat}
+                      onAsk={opened || projects.creating ? returnToChat : startChat}
+                    />
+                  </Suspense>
+                ) : (
+                  <div className="empty">
+                    <button type="button" className="btn" onClick={returnToChat}>
+                      Вернуться в чат
+                    </button>
+                  </div>
+                )}
+              </main>
+            )}
+            {!plannerOpen && !doc && compact && infoOpen && (
               <button
                 type="button"
                 className="info-scrim"
@@ -676,6 +848,7 @@ export function Workshop({
               panel={
                 doc ? { ...right, ...size, close: canvas.close } : { ...right, close: closeInfo }
               }
+              hidden={plannerOpen}
               gripLabel={doc ? "Ширина холста" : "Ширина панели «О задаче»"}
               drawer={!doc && compact && infoOpen}
               preview={previewRight}
@@ -724,6 +897,19 @@ export function Workshop({
                 />
               )}
             </Sidebar>
+            {storeRequest === "confirm" && (
+              <ConfirmDialog
+                title="Создать чат для магазина плагинов?"
+                message={`Luna создаст пустой чат в «${item?.exists ? item.name : "Личное"}» и откроет магазин. Отправлять сообщение не нужно.`}
+                confirmLabel="Создать чат"
+                confirmDisabled={!client || projects.creating}
+                onCancel={() => setStoreRequest(null)}
+                onConfirm={() => {
+                  setStoreRequest("creating");
+                  startChat();
+                }}
+              />
+            )}
             {isolationRoot !== null && isolationRoot === item?.key && (
               <ConfirmDialog
                 title="Создать изолированную задачу?"
@@ -732,6 +918,7 @@ export function Workshop({
                 onCancel={() => setIsolationRoot(null)}
                 onConfirm={() => {
                   setIsolationRoot(null);
+                  setPlanner(null);
                   void projects.newIsolatedTask();
                 }}
               />

@@ -8,6 +8,7 @@ import {
   SERVER_INTERRUPTED,
 } from "../../../shared/server-errors.ts";
 import { useCanvas } from "../canvas/context.ts";
+import { useChatSchedules } from "../components/ChatSchedules.tsx";
 import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
 import { MessageActionsContext } from "../components/MessageActions.tsx";
@@ -100,6 +101,11 @@ export function Chat({
   const session = useSession(cache, sessionId, workdir, { readOnly, status });
   useCanvasRefresh(sessionId, session);
   const { view, decide } = session;
+  const scheduleCards = useChatSchedules(
+    client,
+    sessionId,
+    !readOnly && view.items.some((item) => item.kind === "tool" && item.name === "schedule_task"),
+  );
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   // отправленные решения — и в ref: второй щелчок до перерисовки не шлёт второе решение
   const sending = useRef(new Set<string>());
@@ -258,6 +264,7 @@ export function Chat({
       <ThreadContext.Provider value={threadNav ?? null}>
         <MessageActionsContext.Provider value={actions}>
           <Feed
+            scheduleCards={scheduleCards}
             busy={working}
             showAllSteps={showAllSteps ?? false}
             sessionId={sessionId}

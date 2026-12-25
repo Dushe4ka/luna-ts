@@ -78,6 +78,35 @@ function make(
 }
 
 describe("ServerSupervisor", () => {
+  test("одна проверка здоровья в минуту при скрытом окне, таймер не дублируется", () => {
+    const active = new Set<unknown>();
+    const sup = new ServerSupervisor({
+      binary: ["luna"],
+      env: {},
+      logPath,
+      onState: () => {},
+      timers: {
+        ...noTimers,
+        setInterval: (_, ms) => {
+          active.add(ms);
+          return ms;
+        },
+        clearInterval: (h) => {
+          active.delete(h);
+        },
+      },
+    });
+    sup.healthLoop();
+    expect([...active]).toEqual([5000]);
+    sup.setBackground(true);
+    sup.setBackground(true);
+    expect([...active]).toEqual([60000]);
+    sup.setBackground(false);
+    expect([...active]).toEqual([5000]);
+    sup.stopHealthLoop();
+    sup.setBackground(true);
+    expect(active.size).toBe(0);
+  });
   test("PATH запускает только встроенный Windows CLI и проверяет код выхода", async () => {
     const { spawn, calls } = scripted(READY, "ошибка");
     const resources = join(tmp, "Моя Luna", "resources");
@@ -415,3 +444,21 @@ describe("ServerSupervisor", () => {
     ]);
   });
 });
+
+for (const owned of [true, false]) {
+  test(`Сервер без Desktop сохраняет исходного владельца · свой=${owned}`, async () => {
+    const ready = (started: boolean) =>
+      JSON.stringify({ ...JSON.parse(READY), started, log: logPath });
+    const first = make(scripted(ready(owned)).spawn, []);
+    await first.start();
+    expect(first.detach()).toBe(true);
+    const marker = join(tmp, "desktop-server.json");
+    expect(readFileSync(marker, "utf8")).not.toContain("SECRET");
+    const next = scripted(ready(false), '{"ok":true,"stopped":true}');
+    const second = make(next.spawn, []);
+    await second.start();
+    expect(() => readFileSync(marker)).toThrow();
+    await second.stopIfOurs(async () => false);
+    expect(next.calls.length).toBe(owned ? 2 : 1);
+  });
+}

@@ -58,7 +58,10 @@ function inherited(): Record<string, string> {
  * Временное окружение и поддельная модель. `configured: false` — модель не настроена (пустой
  * конфиг): окно откроет мастер первого запуска.
  */
-export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
+export async function makeEnv({
+  configured = true,
+  useServerDefault = false,
+} = {}): Promise<E2eEnv> {
   // реальный путь: на macOS временный каталог — ссылка (/var → /private/var), на Windows в нём
   // бывают короткие имена (RUNNER~1), а сервер сравнивает реальные пути
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "luna-e2e-")));
@@ -75,6 +78,11 @@ export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
   mkdirSync(join(root, "AppData", "Roaming"), { recursive: true });
   mkdirSync(join(root, "AppData", "Local"), { recursive: true });
 
+  // Обычные тесты завершают временный сервер вместе с окном.
+  // Отдельный сценарий проверяет настройки чистого профиля.
+  if (!useServerDefault) {
+    writeFileSync(join(appData, "desktop-state.json"), JSON.stringify({ keepServer: false }));
+  }
   const fake = await startFakeModel();
   mkdirSync(join(config, "luna"), { recursive: true });
   if (configured) {
@@ -112,8 +120,8 @@ export async function makeEnv({ configured = true } = {}): Promise<E2eEnv> {
 }
 
 /** D7. Оба получателя на loopback. Даже кратковременный старт выключенного MCP оставит след. */
-export async function makeProfileEnv() {
-  const env = await makeEnv();
+export async function makeProfileEnv({ useServerDefault = false } = {}) {
+  const env = await makeEnv({ useServerDefault });
   const dir = join(env.config, "luna");
   const starts = join(env.root, "mcp-starts");
   const probe = join(env.root, "mcp-probe.cjs");

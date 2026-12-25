@@ -1,12 +1,13 @@
 /** @jsxImportSource react */
-// Настройки → «Внешний вид»: тема, фон «Созвездия», густота звёзд, «меньше движения». Это
-// настройки окна (localStorage), не агента.
+// Оформление окна хранится в localStorage, фоновый режим и автозапуск — в main.
 import { useId, useState } from "react";
+import type { LunaBridge } from "../../../../shared/bridge.ts";
 import { ConstellationBackground } from "../../components/ConstellationBackground.tsx";
 import type { Density } from "../../lib/constellation.ts";
 import { OrbSettings, type OrbView } from "../../orb/OrbSettings.tsx";
 import type { AppearanceApi } from "../../state/appearance.ts";
 import type { ThemeMode } from "../../state/theme.ts";
+import { BackgroundControls } from "./BackgroundControls.tsx";
 import { SectionHead, Switch } from "./controls.tsx";
 
 const THEMES: readonly { value: ThemeMode; label: string }[] = [
@@ -27,10 +28,16 @@ export interface ThemeControl {
 }
 
 interface AppearanceProps extends AppearanceApi {
+  bridge?: LunaBridge | undefined;
   theme: ThemeControl;
 }
 
-export function Appearance({ theme, appearance, setAppearance }: AppearanceProps) {
+export function Appearance({
+  bridge = window.luna,
+  theme,
+  appearance,
+  setAppearance,
+}: AppearanceProps) {
   const ids = useId();
   const [view, show] = useState<OrbView | "window">("window");
   const panel = view !== "window" && view !== "icon";
@@ -98,6 +105,13 @@ export function Appearance({ theme, appearance, setAppearance }: AppearanceProps
                 checked={appearance.reduceMotion}
                 onChange={(reduceMotion) => setAppearance({ reduceMotion })}
               />
+              {bridge?.backgroundGet && bridge.backgroundSet && bridge.platform !== "linux" && (
+                <BackgroundControls
+                  platform={bridge.platform}
+                  read={bridge.backgroundGet}
+                  save={bridge.backgroundSet}
+                />
+              )}
             </div>
             <div className="orb-demo">
               <div className="orb-line">

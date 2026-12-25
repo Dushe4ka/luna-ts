@@ -22,6 +22,8 @@ export function decideClose(platform: NodeJS.Platform, runningTasks: number): Cl
 /** Зависимости обработчика `close` окна (в index.ts — окно, трей, файл состояния). */
 export interface CloseDeps {
   platform: NodeJS.Platform;
+  background?: boolean;
+  scheduled?: boolean;
   /** Сколько задач сейчас работает (по потоку статусов). */
   running(): number;
   /** Идёт выход из приложения: окно закрывается без вопросов. */
@@ -45,7 +47,9 @@ export function handleClose(deps: CloseDeps): CloseDecision {
     deps.minimize();
     return "minimize";
   }
-  const decision = decideClose(deps.platform, deps.running());
+  const running = deps.running();
+  if (deps.background === false && !running) return "quit";
+  const decision = decideClose(deps.platform, running || (deps.scheduled ? 1 : 0));
   if (decision === "quit") return decision;
   deps.preventDefault();
   deps.hide();
@@ -57,6 +61,37 @@ export function handleClose(deps: CloseDeps): CloseDecision {
     }
   }
   return decision;
+}
+
+/** Проверяем только при закрытии простаивающего окна Windows. Если соединение
+ * временно пропало, безопаснее оставить значок и возможность явного выхода. */
+export async function closeWindow(
+  deps: CloseDeps,
+  options: {
+    active?: (() => Promise<boolean>) | undefined;
+    current: () => boolean;
+    quit: () => void;
+  },
+): Promise<void> {
+  if (deps.quitting()) return;
+  if (
+    deps.firstRun ||
+    deps.running() ||
+    (deps.platform === "darwin" && deps.background !== false)
+  ) {
+    handleClose(deps);
+    return;
+  }
+  if (deps.platform !== "darwin" && deps.platform !== "win32") {
+    handleClose(deps);
+    return;
+  }
+  deps.preventDefault();
+  const scheduled =
+    deps.background !== false && options.active ? await options.active().catch(() => true) : false;
+  if (!options.current() || deps.quitting()) return;
+  const result = handleClose({ ...deps, scheduled, preventDefault: () => {} });
+  if (result === "quit") options.quit();
 }
 
 // --- Единственное окно ---

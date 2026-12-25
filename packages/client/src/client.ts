@@ -38,6 +38,7 @@ import {
   OcrSource,
   OcrStatus,
   type Permissions,
+  PlannerData,
   PluginAction,
   PluginChange,
   PluginInspect,
@@ -69,6 +70,9 @@ import {
   Review,
   ReviewAction,
   ReviewQuery,
+  ScheduleChange,
+  ScheduledTask,
+  ScheduleInput,
   ServiceRequest,
   ServiceState,
   SessionStatusRow,
@@ -686,6 +690,49 @@ export class LunaClient {
       await this.json("GET", path, { query: { workdir, ...(turnIds ? { turnIds: "1" } : {}) } }),
       "messages",
     ) as JsonObject[];
+  }
+
+  /** Вызывается один раз при закрытии окна, без загрузки самих задач. */
+  async hasActiveSchedules(): Promise<boolean> {
+    const { count } = await this.json("GET", "/planner/count", { query: { active: "1" } }, 1500);
+    if (typeof count !== "number") throw new ServerError("malformed schedule count");
+    return count > 0;
+  }
+
+  async wakePlanner(): Promise<void> {
+    await this.json("POST", "/planner/wake", {}, 5000);
+  }
+
+  async scheduleCount(): Promise<number> {
+    const data = await this.json("GET", "/planner/count");
+    if (typeof data.count !== "number") throw new ServerError("malformed schedule count");
+    return data.count;
+  }
+  async planner(): Promise<PlannerData> {
+    return validated(PlannerData, await this.json("GET", "/planner"), "planner");
+  }
+
+  async sessionSchedules(id: string): Promise<ScheduledTask[]> {
+    const data = await this.json("GET", `/sessions/${seg(id)}/schedules`);
+    return validated(PlannerData.shape.tasks, data.tasks, "session schedules");
+  }
+
+  async createSchedule(id: string, input: ScheduleInput): Promise<ScheduledTask> {
+    const data = await this.json("POST", `/sessions/${seg(id)}/schedules`, {
+      body: validated(ScheduleInput, input, "schedule"),
+    });
+    return validated(ScheduledTask, data, "schedule");
+  }
+
+  async changeSchedule(
+    id: string,
+    revision: number,
+    action: "approve" | "pause" | "resume" | "edit" | "delete" | "run",
+    input?: ScheduleInput,
+  ): Promise<void> {
+    const body = validated(ScheduleChange, { revision, action, input }, "schedule action");
+    const data = await this.json("POST", `/planner/${seg(id)}`, { body });
+    if (data.ok !== true) throw new ServerError("malformed schedule change from the Luna server");
   }
 
   async agentActivity(sessionId: string): Promise<AgentActivity> {

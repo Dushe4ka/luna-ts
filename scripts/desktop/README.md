@@ -25,3 +25,11 @@ Python 3.12.6 и зависимости собираются по закрепл
 В готовой Windows-сборке `resources/luna/pi/edition.txt` содержит `public`.
 Для Wireshark требуется установленный TShark, для IDA Pro — IDA 9.x с idalib
 и действующей лицензией. На macOS встроенного Windows-комплекта нет.
+
+## Уведомления Windows
+
+При сборке Desktop на Windows нужен Rust stable с целевой платформой MSVC и установленными средствами сборки Visual C++. На машине сборки без доступа к сети заранее заполните кеш командой `cargo fetch --locked --manifest-path scripts/desktop/notify-windows/Cargo.toml` на подключённой машине, перенесите кеш и используйте `CARGO_NET_OFFLINE=true`. Пользователю Rust и PowerShell для уведомлений не нужны.
+
+В установщике, ZIP и закрытом комплекте рядом с `resources/icon.png` находится `resources/LunaNotify.exe`. После выхода из Desktop сервер запускает его на одно уведомление и передаёт короткий текст через stdin в UTF-8. Установленная Luna использует `dev.luna.desktop`. Для ZIP при отправке создаётся временная запись `HKCU\Software\Classes\AppUserModelId\dev.luna.desktop.portable` с именем и путём к локальному PNG. Она не содержит команд и путей автозапуска.
+
+Проверка пакета без показа баннера — `bun scripts/desktop/smoke-notify.ts <папка-с-Luna.exe> portable` или `installed`. Для ручной проверки запланируйте напоминание с кириллицей, выйдите через меню трея и проверьте баннер, значок и единственное сообщение в чате после повторного запуска.

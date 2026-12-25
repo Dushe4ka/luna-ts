@@ -69,6 +69,14 @@ export class SessionCache {
     return this.entries.get(key)?.store ?? null;
   }
 
+  // Быстрый фоновый запуск может целиком пройти между двумя кадрами /stream.
+  // Обновляем только уже открывавшийся чат. loadHistory бережёт живой ответ.
+  refreshScheduled(sessionId: string): void {
+    for (const { store } of this.entries.values()) {
+      if (store.sessionId === sessionId) void store.loadHistory();
+    }
+  }
+
   /** Снимок той же задачи у прежнего клиента. */
   fallback(key: string): SessionStore | null {
     return this.previous?.peek(key) ?? null;
@@ -214,7 +222,16 @@ export function useSessionCache(
       next.adopt(prev);
       return next;
     });
-    return () => next.dispose();
+    const refresh = (event: Event) => {
+      if (event instanceof CustomEvent && typeof event.detail === "string") {
+        next.refreshScheduled(event.detail);
+      }
+    };
+    window.addEventListener("luna-planner-change", refresh);
+    return () => {
+      window.removeEventListener("luna-planner-change", refresh);
+      next.dispose();
+    };
   }, [client, scheduler]);
   // кэш другого клиента (ещё не заменён эффектом) не годится для действий, но снимки даёт
   return cache;

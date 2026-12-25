@@ -37,6 +37,7 @@ export type Item =
   | { kind: "user"; id: string; text: string; turnId?: string; materials?: readonly Material[] }
   | ({
       kind: "assistant";
+      scheduledStart?: boolean;
       id: string;
       text: string;
       done: boolean;
@@ -44,6 +45,7 @@ export type Item =
     } & AnswerSources)
   | {
       kind: "tool";
+      scheduledStart?: boolean;
       author?: TurnAuthor;
       id: string;
       callId: string;
@@ -813,6 +815,7 @@ export class SessionStore {
         const author = m.author ? TurnAuthor.safeParse(m.author).data : undefined;
         return {
           kind: "tool",
+          ...(m.scheduledStart === true ? { scheduledStart: true } : {}),
           ...(author ? { author } : {}),
           id,
           callId: str(m.call_id),
@@ -835,6 +838,7 @@ export class SessionStore {
         const author = m.author ? TurnAuthor.safeParse(m.author).data : undefined;
         return {
           kind: "assistant",
+          ...(m.scheduledStart === true ? { scheduledStart: true } : {}),
           id,
           text: str(m.content),
           done: true,

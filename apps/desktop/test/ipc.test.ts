@@ -240,6 +240,19 @@ describe("registerIpc", () => {
     const bridge: MainBridge<Ev> = {
       server: () => ({ url: "http://127.0.0.1:1", token: "T", version: "1" }),
       serverState: () => ({ kind: "starting" }),
+      backgroundGet: () => ({
+        background: true,
+        keepServer: false,
+        autoStart: false,
+        supported: true,
+      }),
+      backgroundSet: (patch) => ({
+        background: true,
+        keepServer: false,
+        autoStart: false,
+        supported: true,
+        ...patch,
+      }),
       retryServer: async () => {},
       replaceServer: async () => {},
       pickFolder: async () => "/x",
@@ -282,6 +295,23 @@ describe("registerIpc", () => {
       callAs({ trusted: true }, channel, ...args);
     return { handlers, call, callAs, used };
   }
+
+  test("фоновый режим — один ключ, только главное окно", () => {
+    const { call, callAs, used } = setup();
+    expect(() => callAs({ trusted: false }, IPC.backgroundSet, { autoStart: true })).toThrow();
+    for (const patch of [
+      null,
+      {},
+      { supported: true },
+      { background: 1 },
+      { autoStart: true, background: false },
+    ])
+      expect(() => call(IPC.backgroundSet, patch)).toThrow();
+    expect(() => call(IPC.backgroundSet, { autoStart: true }, "--args")).toThrow();
+    expect(used).toEqual([]);
+    expect(call(IPC.backgroundSet, { background: false })).toMatchObject({ background: false });
+    expect(call(IPC.backgroundGet)).toMatchObject({ autoStart: false });
+  });
 
   test("регистрирует все каналы-запросы", () => {
     const { handlers } = setup();

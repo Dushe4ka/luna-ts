@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { bypassProxyForLocal } from "../../apps/luna/src/noproxy.ts";
 import { LunaClient } from "../../packages/client/src/client.ts";
 
+import { checkWindowsNotice } from "./smoke-notify.ts";
 import { checkDelivery, smokePlugins } from "./smoke-plugins.ts";
 import { prepareSourceModel, smokeSources, watchOutbound } from "./smoke-sources.ts";
 
@@ -73,6 +74,20 @@ const bin = resolve(args[0] ?? findBinary());
 if (basename(bin) !== exe || basename(dirname(bin)) !== "luna")
   fail("Неверный путь к бинарнику Luna");
 const folder = checkDelivery(dirname(bin), edition);
+if (process.platform === "darwin") {
+  // Другой идентификатор выдаст помощнику отдельную иконку и разрешения.
+  const helper = resolve(dirname(bin), "../../MacOS/LunaNotify");
+  const signature = Bun.spawnSync(["/usr/bin/codesign", "-dv", helper]);
+  if (
+    signature.exitCode !== 0 ||
+    !/^Identifier=dev\.luna\.desktop$/m.test(signature.stderr.toString())
+  )
+    fail("LunaNotify отсутствует или подписан с другим идентификатором");
+}
+if (process.platform === "win32") {
+  const root = resolve(dirname(bin), "../..");
+  checkWindowsNotice(root, existsSync(join(root, "Uninstall Luna.exe")) ? "installed" : "portable");
+}
 const tmp = mkdtempSync(join(tmpdir(), "luna-smoke-packaged-"));
 const dirs = {
   home: join(tmp, "home"),

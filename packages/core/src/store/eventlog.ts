@@ -7,6 +7,7 @@ import type { AbsPath } from "../platform/paths.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
 import { OcrStore } from "./ocr.ts";
+import { initPlannerSchema, PlannerStore } from "./planner.ts";
 import { makeTitle } from "./sessions.ts";
 import { openSqlite } from "./sqlite.ts";
 
@@ -14,6 +15,7 @@ export const EVENT_SCHEMA_VERSION = 1;
 
 export type RecordType =
   | "turn_started"
+  | "scheduled_input"
   | "user"
   | "assistant"
   | "tool_results"
@@ -124,6 +126,7 @@ export class EventLog {
   private readonly db: Database;
   private readonly path: string;
   private readonly canvases: CanvasStore;
+  private readonly schedules: PlannerStore;
   private materials: MaterialStore | null = null;
   private ocr?: OcrStore;
   private readonly forkListeners = new Set<(id: string) => void>();
@@ -138,10 +141,12 @@ export class EventLog {
         for (const statement of DDL) db.run(statement);
         initMaterialSchema(db);
         initCanvasSchema(db);
+        initPlannerSchema(db);
       },
       after: migrate,
     });
     this.canvases = new CanvasStore(this.db);
+    this.schedules = new PlannerStore(this.db);
   }
 
   pluginOperation(sessionId: string, fingerprint: string) {
@@ -183,6 +188,10 @@ export class EventLog {
 
   canvasStore(): CanvasStore {
     return this.canvases;
+  }
+
+  planner(): PlannerStore {
+    return this.schedules;
   }
 
   /** Материалы и журнал используют одно соединение для атомарной записи хода. */

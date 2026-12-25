@@ -9,6 +9,7 @@ import {
 } from "@luna/client";
 import type { Scheduler } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
+import { App } from "../../src/renderer/src/App.tsx";
 import { Composer } from "../../src/renderer/src/components/Composer.tsx";
 import { ConfirmDialog } from "../../src/renderer/src/components/ConfirmDialog.tsx";
 import { interruptedText } from "../../src/renderer/src/components/TaskList.tsx";
@@ -1205,7 +1206,8 @@ describe("Действия в строке чата", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await settle();
     expect(calls).toEqual(["a План"]);
-    expect(view.getByRole("button", { name: /План/ }).getAttribute("aria-current")).toBe("true");
+    const chats = within(view.getByRole("list", { name: "Задачи" }));
+    expect(chats.getByRole("button", { name: /План/ }).getAttribute("aria-current")).toBe("true");
     stream.push({
       event: "session_status",
       session: task("a", SHOP, "idle", { title: "Другое имя" }),
@@ -1346,4 +1348,203 @@ test("быстрый уход от края закрывает просмотр 
   } finally {
     window.localStorage.removeItem(key);
   }
+});
+
+describe("навигация из панели чатов", () => {
+  test("счётчик читает только количество, реагирует на SSE и игнорирует поздний ответ", async () => {
+    const fake = fakeClient([]);
+    const { bridge } = fakeBridge();
+    const first = Promise.withResolvers<number>();
+    let reads = 0;
+    let lists = 0;
+    fake.client.scheduleCount = async () => (++reads === 1 ? first.promise : 3);
+    fake.client.planner = async () => {
+      lists++;
+      return { tasks: [], history: [] };
+    };
+    const view = render(
+      <Workshop client={fake.client} bridge={bridge} scheduler={syncScheduler} />,
+    );
+    await settle();
+    const button = view.getByRole("button", { name: "Планировщик" });
+    expect(button.querySelector("small")).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new Event("luna-planner-change"));
+    });
+    await act(async () => first.resolve(1));
+    expect(button.querySelector("small")?.textContent).toBe("3");
+    expect(lists).toBe(0);
+    view.unmount();
+    window.dispatchEvent(new Event("luna-planner-change"));
+    expect(reads).toBe(2);
+  });
+
+  test("планировщик заменяет чат и правую панель, оба возврата сохраняют черновик и фокус", async () => {
+    const { view, gate, client, type, box, sent } = await mountComposer();
+    await act(async () => gate.resolve("new"));
+    client.planner = async () => ({ tasks: [], history: [] });
+    const field = box();
+    type("Вопрос по отчёту");
+    for (const label of ["К чату", "Создать задачу в чате"]) {
+      const openPlanner = view.getByRole("button", { name: "Планировщик" });
+      await act(async () => {
+        fireEvent.click(openPlanner);
+      });
+      expect(openPlanner.getAttribute("aria-current")).toBe("page");
+      expect(view.queryByRole("combobox", { name: "Сообщение для Luna" })).toBeNull();
+      expect(
+        view.container.querySelector('.sidebar[data-side="right"]')?.hasAttribute("hidden"),
+      ).toBe(true);
+      expect(view.getByRole("button", { name: "Новый чат" })).toBeTruthy();
+      expect(await view.findByRole("button", { name: "Новая задача" })).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: label }));
+      expect(box() === field).toBe(true);
+      expect(box().value).toBe("Вопрос по отчёту");
+      expect(document.activeElement === field).toBe(true);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  test("без выбранного проекта «В чате» начинает личный чат, просмотр расписания его не создаёт", async () => {
+    const { view, client, calls } = await mount([], []);
+    client.planner = async () => ({ tasks: [], history: [] });
+    fireEvent.click(view.getByRole("button", { name: "Планировщик" }));
+    const ask = await view.findByRole("button", { name: "Создать задачу в чате" });
+    expect(calls.personal).toBe(0);
+    await act(async () => {
+      fireEvent.click(ask);
+    });
+    expect(calls.personal).toBe(1);
+    expect(view.getByRole("main").dataset.session).toBe("p-1");
+  });
+
+  test("событие карточки открывает поручение, затем точную сессию другого проекта", async () => {
+    const { view, gate, client, box, open } = await mountComposer();
+    await act(async () => gate.resolve("new"));
+    await open("old");
+    client.planner = async () => ({
+      history: [],
+      tasks: [
+        {
+          id: "weekly",
+          sessionId: "other",
+          project: "blog",
+          profile: "Луна",
+          access: "ask",
+          title: "Сводка",
+          text: "Собери итоги недели",
+          rule: { type: "repeat", days: [1], time: "10:00" },
+          zone: "UTC",
+          miss: "skip",
+          notify: false,
+          state: "paused",
+          nextAt: null,
+          revision: 1,
+          running: false,
+        },
+      ],
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("luna-open-planner", { detail: "weekly" }));
+    });
+    expect(await view.findByText("Собери итоги недели")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Открыть чат" }));
+    expect(view.getByRole("main").dataset.session).toBe("other");
+    expect(view.getByRole("main").dataset.workdir).toBe(BLOG);
+    expect(document.activeElement === box()).toBe(true);
+    expect(box().value).toBe("");
+    fireEvent.click(view.getByRole("button", { name: /shop/ }));
+    await open("old");
+    expect(box().value).toBe("Старый черновик");
+  });
+
+  async function mountStore(projects: ProjectRow[], sessions: SessionStatusRow[]) {
+    const fake = fakeClient(projects);
+    const { bridge } = fakeBridge();
+    const ids: string[] = [];
+    Object.assign(fake.client, {
+      close: async () => {},
+      getSettings: async () => ({
+        provider: "ollama",
+        model: "test",
+        providers: [{ name: "ollama", kind: "preset", has_key: false }],
+        offline: true,
+        access: "ask",
+        max_concurrent: null,
+        max_concurrent_effective: 1,
+        max_cost: null,
+      }),
+      history: async () => [],
+      commands: async () => [],
+      attach: (_id: string, options: { signal: AbortSignal }) => channel().iterate(options.signal),
+      extensions: async () => ({ offline: true, items: [] }),
+      listPlugins: async (id: string) => {
+        ids.push(id);
+        return { items: [], sources: [], mode: "local", total: 0 };
+      },
+    });
+    bridge.server = async () => ({ url: "http://localhost", version: "1", token: "" });
+    bridge.onServerState = (receive) => {
+      receive({ kind: "ready", url: "http://localhost" });
+      return () => {};
+    };
+    const view = render(<App bridge={bridge} makeClient={() => fake.client} />);
+    fake.stream.push({ event: "snapshot", sessions });
+    await view.findByRole("navigation", { name: "Проекты" });
+    return { view, ids, calls: fake.calls };
+  }
+
+  for (const personal of [false, true]) {
+    test(`Магазин в ${personal ? "Личном" : "пустом проекте"} создаёт чат только после подтверждения`, async () => {
+      const { view, ids, calls } = await mountStore(personal ? [] : [project(SHOP, "shop")], []);
+      if (!personal) await view.findByRole("heading", { name: "shop" });
+      const plugins = () => fireEvent.click(view.getByRole("button", { name: "Плагины" }));
+      expect(calls.createSession).toEqual([]);
+      expect(calls.personal).toBe(0);
+      plugins();
+      fireEvent.click(view.getByRole("button", { name: "Отмена" }));
+      expect(calls.createSession).toEqual([]);
+      expect(calls.personal).toBe(0);
+      expect(ids).toEqual([]);
+      plugins();
+      fireEvent.click(view.getByRole("button", { name: "Создать чат" }));
+      await view.findByRole("dialog", { name: "Магазин плагинов" });
+      expect(calls.createSession).toEqual(personal ? [] : [SHOP]);
+      expect(calls.personal).toBe(personal ? 1 : 0);
+      expect(ids).toEqual([personal ? "p-1" : "new-1"]);
+      fireEvent.click(view.getByRole("button", { name: "Закрыть магазин" }));
+      const field = view.getByRole("combobox", { name: "Сообщение для Luna" });
+      expect((field as HTMLTextAreaElement).value).toBe("");
+      expect(document.activeElement === field).toBe(true);
+    });
+  }
+
+  test("прямой вход в магазин, выход в чат и единственная кнопка «Плагины» в настройках", async () => {
+    const { view, ids } = await mountStore([project(SHOP, "shop")], [task("chat", SHOP, "idle")]);
+    fireEvent.click(await view.findByText("Задача chat"));
+    const field = await view.findByRole("combobox", { name: "Сообщение для Luna" });
+    field.focus();
+    fireEvent.change(field, { target: { value: "Черновик" } });
+    fireEvent.keyUp(field, { key: "Unidentified" });
+    const plugins = () => view.getByRole("button", { name: "Плагины" });
+    await act(async () => {
+      fireEvent.click(plugins());
+    });
+    expect(await view.findByRole("dialog", { name: "Магазин плагинов" })).toBeTruthy();
+    expect(ids).toEqual(["chat"]);
+    fireEvent.click(view.getByRole("button", { name: "Закрыть магазин" }));
+    expect(view.container.querySelector(".settings-layer")).toBeNull();
+    expect(view.getByRole("combobox", { name: "Сообщение для Luna" }) === field).toBe(true);
+    expect((field as HTMLTextAreaElement).value).toBe("Черновик");
+    expect(document.activeElement === field).toBe(true);
+    fireEvent.click(plugins());
+    const shop = await view.findByRole("dialog", { name: "Магазин плагинов" });
+    fireEvent.keyDown(shop, { key: "Escape" });
+    expect(view.container.querySelector(".settings-layer")).toBeNull();
+    expect((field as HTMLTextAreaElement).value).toBe("Черновик");
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Настройки" }));
+    });
+    expect(plugins().closest(".settings-layer")).toBeTruthy();
+  });
 });

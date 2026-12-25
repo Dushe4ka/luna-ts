@@ -81,6 +81,12 @@ const row = (
   ...extra,
 });
 
+test("напоминание указывает тему вместо названия старого диалога", () => {
+  expect(
+    noticeFor(row("r", "done", { reminder: true, scheduledTitle: "Выпить кофе" }), new Map()),
+  ).toMatchObject({ title: "Напоминание · site", body: "Выпить кофе", sessionId: "r" });
+});
+
 const status = (session: SessionStatusRow): StreamEvent => ({ event: "session_status", session });
 const snapshot = (...sessions: SessionStatusRow[]): StreamEvent => ({
   event: "snapshot",
@@ -197,6 +203,22 @@ describe("StreamNotifier", () => {
     notifier.stop();
   });
 
+  test("сразу после входа уведомляем только о новых несброшенных результатах расписания", async () => {
+    const { shown, stream, notifier } = setup(false);
+    const due = { scheduledTitle: "Кофе", reminder: true, updated: Date.now() / 1000 };
+    stream.push(
+      snapshot(
+        row("old", "done", { ...due, updated: 1 }),
+        row("now", "done", due),
+        row("silent", "done", { ...due, silent: true }),
+        row("normal", "done", { updated: due.updated }),
+      ),
+    );
+    stream.push(status(row("now", "done", due)));
+    await flush();
+    expect(shown.map((n) => n.sessionId)).toEqual(["now"]);
+    notifier.stop();
+  });
   test("задача, открытая в сфокусированном окне, не уведомляется", async () => {
     const { shown, stream, notifier, state } = setup(true);
     stream.push(snapshot(row("a", "running")));

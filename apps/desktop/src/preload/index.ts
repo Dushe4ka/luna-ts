@@ -16,6 +16,7 @@ import {
   PREVIEW_IPC,
   type PreviewEvent,
 } from "../shared/preview.ts";
+import { backgroundBridge } from "./background.ts";
 
 declare const window: {
   navigator: { userActivation: { isActive: boolean } };
@@ -26,6 +27,7 @@ declare const window: {
 };
 
 const bridge: Required<LunaBridge> = {
+  ...backgroundBridge(ipcRenderer, () => window.navigator.userActivation.isActive),
   async previewServers(action) {
     if (
       action !== undefined &&

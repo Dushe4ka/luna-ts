@@ -36,6 +36,9 @@ export const SessionStatusRow = z.looseObject({
   /** Просмотренная задача осталась прерванной до следующего запуска. */
   interrupted: z.boolean().optional(),
   thread: ChatThread.optional(),
+  silent: z.boolean().optional(),
+  scheduledTitle: z.string().optional(),
+  reminder: z.boolean().optional(),
   access: z.string().optional(),
 });
 export type SessionStatusRow = z.output<typeof SessionStatusRow>;
@@ -67,6 +70,7 @@ export const StreamEvent = z.discriminatedUnion("event", [
   z.looseObject({ event: z.literal("session_removed"), id: z.string() }),
   z.looseObject({ event: z.literal("projects_changed") }),
   z.looseObject({ event: z.literal("settings_changed") }),
+  z.looseObject({ event: z.literal("planner_changed"), finished: z.string().optional() }),
 ]);
 export type StreamEvent = z.output<typeof StreamEvent>;
 
@@ -77,6 +81,7 @@ export const STREAM_EVENT_NAMES = [
   "session_removed",
   "projects_changed",
   "settings_changed",
+  "planner_changed",
 ] as const;
 
 /** Известно ли имя события (`event`) в сыром объекте; форму полей не проверяет. */

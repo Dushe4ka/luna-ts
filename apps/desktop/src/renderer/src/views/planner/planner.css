@@ -1,0 +1,505 @@
+.planner {
+  container: planner / inline-size;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--bg);
+  font-size: var(--fs-14);
+  font-variant-numeric: tabular-nums;
+}
+.planner :is(h1, h2, h3, p, fieldset, ul) {
+  margin: 0;
+}
+.planner :where(button:active:enabled) {
+  opacity: 0.8;
+}
+.planner :is(button, input, select, textarea) {
+  -webkit-app-region: no-drag;
+}
+.planner svg {
+  flex: none;
+}
+.planner-list,
+.planner-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.planner-list {
+  container: agenda / inline-size;
+}
+.planner-scroll,
+.planner-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.planner-scroll {
+  flex: 1;
+}
+.planner-button,
+.planner-open,
+.planner-tabs button {
+  background: none;
+  border: 0;
+  border-radius: var(--radius-s);
+  cursor: pointer;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: var(--space-2);
+  transition:
+    background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.planner-button {
+  min-width: var(--control-h);
+}
+.planner-button:where(:enabled):hover {
+  background: var(--surface);
+  color: var(--accent);
+}
+.planner-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.planner-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  min-height: 54px;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-13);
+}
+.planner-bar > .planner-button {
+  flex: none;
+}
+.planner-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-2);
+  min-width: 0;
+  min-height: 36px;
+  width: clamp(220px, 40cqw, 420px);
+  margin-inline: auto;
+  padding: 0 var(--space-2) 0 var(--space-3);
+}
+.planner-search:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.planner-search input {
+  outline: none;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  flex: 1;
+  background: none;
+  color: var(--text);
+  height: 34px;
+}
+.planner-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.planner ::placeholder {
+  color: var(--text-3);
+}
+.planner-search kbd {
+  font: 500 var(--fs-12) var(--font);
+  white-space: nowrap;
+  padding: 2px var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.planner-search .planner-button {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 0;
+}
+.planner-desk {
+  max-width: 954px;
+  margin: auto;
+  padding: clamp(20px, 4cqw, 42px) clamp(18px, 5cqw, 52px) var(--space-8);
+}
+.planner-head,
+.planner-actions,
+.planner-empty,
+.planner-when {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.planner-head {
+  margin-bottom: var(--space-5);
+}
+.planner-head h1 {
+  flex: 1;
+  font-size: clamp(22px, 3.2cqw, var(--fs-28));
+  letter-spacing: -0.04em;
+  font-weight: 620;
+}
+.planner-head .btn {
+  padding-inline: var(--space-3);
+}
+.planner-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0 clamp(12px, 3cqw, 26px);
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+}
+.planner-tabs button {
+  gap: 6px;
+  padding: var(--space-2) 0 var(--space-3);
+  border-radius: 0;
+  font-size: var(--fs-13);
+  font-weight: 480;
+}
+.planner-tabs button:last-child {
+  margin-left: auto;
+}
+:where(.planner-tabs button:not(:last-child)) span {
+  font-size: var(--fs-12);
+}
+.planner-tabs button:hover {
+  color: var(--text);
+}
+.planner-tabs button[aria-pressed="true"] {
+  font-weight: 600;
+  color: var(--accent);
+  box-shadow: 0 2px var(--accent);
+}
+.planner .planner-day {
+  margin: var(--space-5) 0 var(--space-1);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+.planner-day span {
+  color: var(--text-2);
+  font-weight: 440;
+}
+.planner-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  position: relative;
+  isolation: isolate;
+}
+.planner-row + .planner-row {
+  border-top: 1px solid var(--border);
+}
+.planner-row::before {
+  content: "";
+  position: absolute;
+  inset: 2px -10px;
+  border-radius: var(--radius);
+  z-index: -1;
+  transition: background-color var(--dur) var(--ease);
+}
+.planner-row:is(:hover, :focus-within)::before {
+  background: var(--surface);
+}
+.planner-row[data-selected="true"]::before,
+.planner-week .planner-button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.planner-open {
+  flex: 1;
+  color: var(--text);
+  gap: 14px;
+  padding: var(--space-3) var(--space-3) var(--space-3) 0;
+  text-align: left;
+  line-height: 1.45;
+}
+.planner-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.planner [data-tone] {
+  color: var(--ai);
+}
+.planner [data-tone="paused"] {
+  color: var(--text-2);
+}
+.planner :is([data-tone="once"], [data-tone="running"]),
+.planner-chat {
+  color: var(--accent);
+}
+.planner [data-tone="skipped"] {
+  color: var(--warning);
+}
+.planner [data-tone="ok"] {
+  color: var(--success);
+}
+.planner [data-tone="error"],
+.planner-error,
+.planner-button.planner-error:hover {
+  color: var(--danger);
+}
+.planner-name {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.planner-name strong {
+  font-size: 15px;
+  font-weight: 555;
+}
+.planner-name small,
+.planner-muted,
+.planner-form small {
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+.planner-time {
+  font-weight: 500;
+  font-size: var(--fs-14);
+}
+.planner-empty {
+  margin-top: var(--space-8);
+  color: var(--text-2);
+}
+.planner-panel {
+  flex: 0 0 clamp(336px, 32cqw, 396px);
+  border-left: 1px solid var(--border);
+  background: var(--bg-2);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+.planner-panel .planner-bar {
+  padding-inline: var(--space-2);
+  gap: var(--space-1);
+}
+.planner-panel h2 {
+  flex: 1;
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+.planner-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  user-select: text;
+}
+.planner-body > * {
+  flex: none;
+}
+.planner-body h3 {
+  font-size: var(--fs-16);
+  margin: var(--space-1) 0 var(--space-2);
+}
+.planner-body .planner-text {
+  white-space: pre-wrap;
+  font-size: var(--fs-14);
+}
+.planner-actions .btn {
+  flex: 1;
+}
+.planner-actions {
+  justify-content: flex-end;
+}
+.planner-error {
+  overflow-wrap: anywhere;
+}
+.planner-panel > p[role="alert"] {
+  padding: var(--space-3);
+  max-height: 25%;
+  overflow: auto;
+}
+.planner-preview {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+.planner-preview ul {
+  padding: var(--space-1) 0 0;
+  list-style: none;
+}
+.planner-preview li {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 6px 0;
+}
+.planner-preview :is(strong, b) {
+  font-weight: 580;
+}
+.planner-preview strong {
+  color: var(--text-2);
+}
+.planner-form fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.planner-form > fieldset,
+.planner-form label {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr);
+}
+.planner-form label {
+  gap: var(--space-1);
+  min-width: 0;
+}
+.planner-form :is(input:not([type="checkbox"]), textarea, select) {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h);
+  color: var(--text);
+}
+.planner-form textarea {
+  resize: vertical;
+}
+.planner-form .planner-check {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  min-height: 32px;
+}
+.planner-check input {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+  margin: 0 var(--space-1) 0 0;
+}
+.planner-when label {
+  flex: auto;
+}
+.planner-week {
+  display: flex;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.planner-week .planner-button {
+  flex: 1;
+  border: 1px solid transparent;
+  font-size: var(--fs-12);
+  min-width: 30px;
+  padding: 0;
+}
+.planner-week .planner-button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+@container planner (max-width: 770px) {
+  .planner-list:has(+ .planner-panel) {
+    display: none;
+  }
+  .planner-panel {
+    flex: 1;
+    border: 0;
+  }
+  .planner-body {
+    width: 100%;
+    max-width: 540px;
+    margin-inline: auto;
+  }
+}
+@container agenda (max-width: 600px) {
+  .planner-desk {
+    padding: var(--space-5) var(--space-4);
+  }
+  .planner-head {
+    gap: var(--space-1);
+    margin-bottom: var(--space-3);
+  }
+  .planner-list .planner-bar {
+    padding-inline: var(--space-2);
+  }
+  .planner-search {
+    flex: 1;
+  }
+  .planner-tabs {
+    column-gap: var(--space-3);
+  }
+  .planner-tabs button:last-child span,
+  .planner-next {
+    display: none;
+  }
+  .planner-open {
+    gap: var(--space-2);
+    padding-right: var(--space-1);
+  }
+  .planner-mark {
+    width: 32px;
+    height: 32px;
+  }
+  .planner-name strong,
+  .planner-time {
+    font-size: var(--fs-13);
+  }
+}
+@container agenda (max-width: 490px) {
+  .planner-head .btn span,
+  .planner-search kbd {
+    display: none;
+  }
+  .planner-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr 44px;
+    gap: 2px var(--space-2);
+    border: none;
+  }
+  .planner-tabs button {
+    border-radius: var(--radius-s);
+    font-size: var(--fs-12);
+    padding: var(--space-1) 0;
+  }
+  .planner-tabs button:last-child {
+    grid-area: 1 / 3 / 3 / 4;
+    width: 44px;
+  }
+  .planner-tabs button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    box-shadow: none;
+  }
+}
+@container agenda (max-width: 350px) {
+  .planner-bar > .planner-button span,
+  .planner-mark {
+    display: none;
+  }
+  .planner-desk {
+    padding-inline: var(--space-3);
+  }
+}
+@media (pointer: coarse) {
+  .planner :is(.planner-button, .btn, .planner-tabs button, .link, .planner-check) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .planner-form :is(input:not([type="checkbox"]), textarea, select),
+  .planner-search input {
+    min-height: 44px;
+    font-size: var(--fs-16);
+  }
+  .planner-search kbd {
+    display: none;
+  }
+}

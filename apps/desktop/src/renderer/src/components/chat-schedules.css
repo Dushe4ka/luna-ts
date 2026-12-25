@@ -1,0 +1,70 @@
+.chat-schedule {
+  margin: 0 0 var(--space-2) calc(var(--space-8) + var(--space-4));
+  max-width: 560px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.chat-schedule__description {
+  display: grid;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+  font-size: var(--fs-14);
+}
+.chat-schedule small {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.chat-schedule [role="alert"] {
+  color: var(--danger);
+}
+.chat-schedule__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.chat-schedule__actions .btn {
+  padding-inline: var(--space-2);
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+}
+.chat-schedule__actions > .btn:first-child {
+  color: var(--accent);
+}
+.chat-schedule__actions svg {
+  flex-shrink: 0;
+}
+.chat-schedule__buttons {
+  display: inline-flex;
+  align-items: center;
+}
+.chat-schedule summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.chat-schedule summary:hover {
+  color: var(--accent);
+}
+.chat-schedule__quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.chat-schedule__quick label {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--fs-13);
+}
+.chat-schedule__quick small {
+  flex-basis: 100%;
+}
+.chat-schedule__quick :is(select, input) {
+  font: inherit;
+  color: var(--text);
+  border-radius: var(--radius-s);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  min-height: 44px;
+}

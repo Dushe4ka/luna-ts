@@ -25,11 +25,13 @@ import { dbPath } from "../store.ts";
 import { canvasRoutes } from "./canvas.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
+import { detachedNotices } from "./detached-notice.ts";
 import { extensionRoutes } from "./extensions.ts";
 import { registerForks } from "./forks.ts";
 import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
 import { type OcrPolicy, OcrService, ocrRoutes } from "./ocr.ts";
 import { permissionRoutes } from "./permissions.ts";
+import { Planner, plannerRoutes } from "./planner.ts";
 import { pluginRoutes } from "./plugins.ts";
 import { profileRoutes } from "./profiles.ts";
 import { projectRoutes } from "./projects.ts";
@@ -63,6 +65,7 @@ export interface ServerState {
   readonly materials: MaterialStore;
   readonly materialJobs: MaterialJobs;
   readonly ocr: OcrService;
+  readonly planner: Planner;
   readonly manager: AgentManager;
   readonly runtimes: RuntimeRegistry;
   /** `null` — проверки доверия нет (тесты, встраивание). */
@@ -156,17 +159,32 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     ...(opts.eventBuffer !== undefined ? { buffer: opts.eventBuffer } : {}),
     ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
   });
-  const runtimes = new RuntimeRegistry(opts.build, {
-    log,
-    manager,
-    materialStore: materials,
-    env: opts.env,
-    ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
-  });
+  const planner = new Planner(log);
+  const runtimes = new RuntimeRegistry(
+    async (runtime) => {
+      runtime.scheduleTask = (input, turnId, delayMs) =>
+        planner.create(state, runtime, input, "chat", turnId, delayMs);
+      runtime.scheduleManagement = {
+        session: runtime.session,
+        list: () => planner.chatTasks(state, runtime),
+        change: (id, change, confirmed, delayMs) =>
+          planner.changeFromChat(state, runtime, id, change, confirmed, delayMs),
+      };
+      return opts.build(runtime);
+    },
+    {
+      log,
+      manager,
+      materialStore: materials,
+      env: opts.env,
+      ...(opts.capacity !== undefined ? { capacity: opts.capacity } : {}),
+    },
+  );
   const trustCheck = withTaskTrust(opts.trustCheck, log);
   state = {
     reviewing: new Map(),
     reviewGit,
+    planner,
     env: opts.env,
     log,
     materials,
@@ -185,7 +203,20 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     finishing: new Set(),
     ownsLog: opts.log === undefined,
   };
-  state.onRunDone = (info) => onDone(state, info);
+  const notify = detachedNotices(opts.env, opts.token);
+  state.onRunDone = (info) => {
+    onDone(state, info);
+    if (!info.scheduled || info.silent) return;
+    const notification = notify(info)
+      .then((result) => {
+        if (result && result.exitCode !== 0) console.warn("Luna: OS notification unavailable");
+      })
+      .catch(() => {
+        console.warn("Luna: unable to send OS notification");
+      })
+      .finally(() => state.finishing.delete(notification));
+    state.finishing.add(notification);
+  };
   // анализ никогда не мешает старту сервера: ошибки — предупреждение в фоне
   if (opts.weekly) startBackground("weekly distill", opts.weekly);
 
@@ -199,13 +230,17 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     }
     await next();
   });
-  app.get("/health", (c) => c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION }));
+  app.get("/health", (c) => {
+    state.planner.checkClock(state);
+    return c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION });
+  });
   sessionRoutes(app, state);
   registerForks(app, state);
   canvasRoutes(app, state);
   reviewRoutes(app, state);
   extensionRoutes(app, state);
   pluginRoutes(app, state);
+  plannerRoutes(app, state);
   profileRoutes(app, state);
   materialRoutes(app, state);
   sourceRoutes(app, state);
@@ -239,7 +274,7 @@ async function finished(
   runtime: SessionRuntime | null,
 ): Promise<void> {
   try {
-    if (!watched) {
+    if (!watched && !(info.scheduled && info.status === "done")) {
       // конец никто не видел: уведомление покажется, когда сессию откроют
       const [level, text] = completionNotice(info);
       try {
@@ -251,7 +286,7 @@ async function finished(
     if (runtime === null) return;
     if (events.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
     try {
-      await runtime.afterTurn();
+      await runtime.afterTurn(!!info.scheduled);
     } catch (err) {
       // обработчик конца никогда не роняет сервер
       const name = err instanceof Error ? err.name : typeof err;
@@ -284,11 +319,13 @@ function onDone(state: ServerState, info: RunInfo): void {
  */
 export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
+  state.planner.stop();
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
   state.status.stop();
   await state.ocr.stop();
   await state.manager.shutdown();
+  await state.planner.settled();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();
   // фоновый анализ, который успел запустить последний запуск субагента

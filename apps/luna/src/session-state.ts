@@ -189,6 +189,27 @@ export class SessionStateStore {
     return state;
   }
 
+  /** Фоновый запуск не должен доверять кешу прав при изменении настроек из другого процесса. */
+  matchesSchedule(state: SessionState): boolean {
+    if (!this.db) return false;
+    const row = this.db
+      .query<Pick<Row, "access" | "provider" | "model" | "plan" | "workdir">, [string]>(
+        "SELECT access, provider, model, plan, workdir FROM luna_session_state WHERE thread_id = ?",
+      )
+      .get(state.sessionId);
+    if (!row)
+      return (
+        state.access === null && state.provider === null && state.model === null && !state.plan
+      );
+    return (
+      row.workdir === state.workdir &&
+      row.access === state.access &&
+      row.provider === state.provider &&
+      row.model === state.model &&
+      Boolean(row.plan) === state.plan
+    );
+  }
+
   /** Записать `state` (без базы — ничего). */
   save(state: SessionState): void {
     if (this.db === null) return;
