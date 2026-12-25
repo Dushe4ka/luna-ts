@@ -139,7 +139,9 @@ test("Готовый Markdown из чата открывается для чте
     if ((await theme.getAttribute("aria-checked")) !== "true") await theme.click();
     await expect(theme).toHaveAttribute("aria-checked", "true");
     const box = page.getByRole("combobox", { name: "Сообщение для Luna" });
+    const send = page.getByRole("button", { name: "Отправить", exact: true });
     await box.fill("напиши файл PROJECT_REPORT.md");
+    await expect(send).toBeEnabled();
     await box.press("Enter");
     await page.locator("fieldset.approval").getByRole("button", { name: "Разрешить" }).click();
     const feed = page.getByRole("log", { name: "Лента задачи" });
@@ -160,6 +162,7 @@ test("Готовый Markdown из чата открывается для чте
     for (const name of ["Смета ремонта.xlsx", "Осмотр.docx", "Тарифы.pdf", "Данные.csv"])
       writeFileSync(join(env.site, name), "тест");
     await box.fill("Собери документы по квартирам");
+    await expect(send).toBeEnabled();
     await box.press("Enter");
     const group = feed.locator(".doc-list").filter({ hasText: "Смета ремонта.xlsx" });
     await expect(group.locator(".doc-card")).toHaveCount(3);

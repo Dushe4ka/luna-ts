@@ -47,7 +47,13 @@ async function dashboard(app: ElectronApplication) {
       const png = await app.evaluate(async ({ webContents }, id) => {
         const guest = webContents.fromId(id);
         if (!guest) throw Error("Нет дашборда для снимка");
-        return (await guest.capturePage()).toPNG().toString("base64");
+        // При смене поверхности Chromium на macOS первый кадр иногда недоступен.
+        const frame = await guest.capturePage().catch(async (err: unknown) => {
+          if (!(err instanceof Error) || !err.message.includes("UnknownVizError")) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          return guest.capturePage();
+        });
+        return frame.toPNG().toString("base64");
       }, id);
       expect(png.length).toBeGreaterThan(0);
       await writeFile(path, Buffer.from(png, "base64"));
