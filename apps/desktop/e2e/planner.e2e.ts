@@ -88,12 +88,17 @@ test("D9 · согласование из чата, планировщик и п
       await expect(button("Запланировать")).toBeDisabled();
       await expression.fill("15 9 * * 1-5");
       await button("Запланировать").click();
-      await expect(button("Приостановить · Проверка cron")).toBeVisible();
+      // На узком экране карточка созданного поручения занимает место списка.
+      const details = planner.getByRole("complementary", { name: "Поручение" });
+      await expect(details.getByRole("heading", { name: "Проверка cron" })).toBeVisible();
+      await expect(details.getByText(/Поручение агенту · По расписанию/)).toBeVisible();
+      await expect(details.getByRole("button", { name: "На паузу" })).toBeVisible();
       await shot("dark");
       await button("Удалить расписание").click();
       await expect(page.getByText("Удалить расписание?", { exact: true })).toBeVisible();
       await button("Удалить расписание").click();
-      await expect(button("Приостановить · Проверка cron")).toHaveCount(0);
+      await expect(button("Возобновить · Утренний отчёт")).toBeVisible();
+      await expect(button("Подробнее · Проверка cron")).toHaveCount(0);
       await button("К чату").click();
       await box.fill("Напоминай про тренировку по понедельникам в 10");
       await box.press("Enter");

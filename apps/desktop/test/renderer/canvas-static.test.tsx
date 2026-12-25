@@ -185,8 +185,13 @@ test("файл HTML: выбранный элемент — данные без �
     const ui = render(
       <FilePanel client={null} session={session} busy={false} tab={tab} bridge={bridge} />,
     );
-    select(await ui.findByText("@private.md"));
-    fireEvent.click(ui.getByText("С Luna"));
+    // После асинхронного чтения HTML текст может появиться до подписки на mouseup.
+    const title = await ui.findByText("@private.md");
+    const action = await waitFor(() => {
+      select(title);
+      return ui.getByRole("button", { name: "С Luna" });
+    });
+    fireEvent.click(action);
     expect(ui.getByRole("alertdialog").querySelector("pre")?.textContent).toBe("@private.md");
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.click(ui.getByText("Выбрать элемент"));
