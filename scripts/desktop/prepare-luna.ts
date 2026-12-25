@@ -49,6 +49,7 @@ console.log(`prepare-luna: ${outfile} + ресурсы парсеров`);
 // Встроенный Info.plist задаёт идентификатор подписи при упаковке. Без него
 // macOS выдаёт отдельные разрешения для вспомогательного исполняемого файла.
 if (process.platform === "darwin") {
+  const helper = join(outDir, "..", "LunaNotify");
   const notify = Bun.spawnSync(
     [
       "/usr/bin/clang",
@@ -64,11 +65,18 @@ if (process.platform === "darwin") {
       "-Wl,-sectcreate,__TEXT,__info_plist,scripts/desktop/notify.plist",
       "scripts/desktop/notify.m",
       "-o",
-      join(outDir, "..", "LunaNotify"),
+      helper,
     ],
     { cwd: root, stdout: "inherit", stderr: "inherit" },
   );
   if (notify.exitCode !== 0) process.exit(notify.exitCode ?? 1);
+  // В PR electron-builder пропускает подпись. Подписываем помощник локально
+  // без сертификатов, чтобы и в тестовой сборке он получил идентификатор Luna.
+  const sign = Bun.spawnSync(["/usr/bin/codesign", "--force", "--sign", "-", helper], {
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (sign.exitCode !== 0) process.exit(sign.exitCode ?? 1);
 }
 
 // Сборка установщика, ZIP и локального комплекта использует один помощник.
