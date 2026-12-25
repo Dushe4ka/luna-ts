@@ -41,7 +41,8 @@ test("D9 · согласование из чата, планировщик и п
       await button("Новая задача").click();
       const box = page.getByRole("combobox", { name: "Сообщение для Luna" });
       await box.fill("Каждый понедельник проверяй отчёт D9 в девять утра");
-      await box.press("Enter");
+      // В новом чате дожидаемся готовности профиля и загрузки черновика.
+      await button("Отправить").click();
       await expect(button("Запланировать")).toBeVisible();
       await shot("draft");
       await button("По понедельникам · 09:00").click();
@@ -268,6 +269,7 @@ test("D9 · по умолчанию сервер доставляет напом
   let desktop: ElectronApplication | undefined;
   let local: LunaClient | undefined;
   let pid: number | null = null;
+  let firstClose: Promise<void> | undefined;
   async function settings() {
     const { app, page } = await launchApp(env, [
       "--disable-background-networking",
@@ -304,16 +306,22 @@ test("D9 · по умолчанию сервер доставляет напом
       notify: false,
       rule: { type: "once", atMs, date: at.slice(0, 10), time: at.slice(11, 19) },
     });
-    const appPid = first.app.process().pid;
-    await first.app.close();
+    // В Windows Playwright запускает Electron через cmd. Событие close оболочки
+    // может ждать закрытия каналов вывода потомков. Проверяем сам процесс Luna,
+    // а завершения close() дожидаемся после остановки фонового сервера.
+    const appPid = await first.app.evaluate(() => process.pid);
+    console.log("D9 · Выходим из приложения с активным напоминанием");
+    firstClose = first.app.close();
+    void firstClose.catch(() => {}); // ошибка будет передана при await ниже
     desktop = undefined;
-    if (appPid) expect(alive(appPid)).toBe(false);
+    await expect.poll(() => alive(appPid), { message: "Процесс Luna завершился" }).toBe(false);
     expect(alive(pid)).toBe(true);
     expect((await client.planner()).history).toHaveLength(0);
     await expect.poll(async () => (await client.planner()).history[0]?.status).toBe("ok");
     expect(await client.history(id, workdir)).toMatchObject([
       { role: "assistant", content: "Отдохни" },
     ]);
+    console.log("D9 · Напоминание доставлено без окна, подключаемся повторно");
     const second = await settings();
     expect(serverPid(env)).toBe(pid);
     await expect(second.toggle).toBeChecked();
@@ -324,6 +332,8 @@ test("D9 · по умолчанию сервер доставляет напом
     desktop = undefined;
     await expect.poll(() => alive(pid as number)).toBe(false);
 
+    console.log("D9 · Сервер остановлен, проверяем завершение первого запуска");
+    await firstClose;
     const third = await settings();
     pid = serverPid(env);
     if (!pid) throw new Error("Нет сервера");
@@ -335,6 +345,7 @@ test("D9 · по умолчанию сервер доставляет напом
     await local?.close();
     await desktop?.close().catch(() => {});
     if (pid && serverPid(env) === pid && alive(pid)) process.kill(pid);
+    await firstClose?.catch(() => {});
     await env.dispose();
   }
 });
