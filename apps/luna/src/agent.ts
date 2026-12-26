@@ -80,6 +80,12 @@ import {
 import { CANVAS_PROMPT, canvasTool } from "./extensions/canvas.ts";
 import { canonicalMcp, mcpRedactions, mcpRevision, mcpSnapshot } from "./extensions/mcp.ts";
 import { knownMcp } from "./extensions/registry.ts";
+import { SCHEDULE_PROMPT, type ScheduleTask, scheduleTool } from "./extensions/schedule.ts";
+import {
+  MANAGE_SCHEDULES_PROMPT,
+  type ScheduleManagement,
+  scheduleManagementTools,
+} from "./extensions/schedule-management.ts";
 import { type SkillChange, skillDirs, skillSnapshot } from "./extensions/skills.ts";
 import { SubagentCatalog } from "./extensions/subagents.ts";
 import { switches } from "./extensions/switches.ts";
@@ -181,6 +187,8 @@ export interface BuildAgentOptions {
   /** Дополнительная строка системного промпта (папка материалов «Личного»); `null` — нет. */
   extraSystem?: () => string | null;
   canvas?: boolean;
+  scheduleTask?: ScheduleTask;
+  scheduleManagement?: ScheduleManagement;
   materials?: { store: MaterialStore; personalRoot: () => string | null };
   /**
    * Уровень доступа на каждом вызове (сервер — уровень сессии, `/access`); нет — уровень из
@@ -524,6 +532,13 @@ export async function buildAgent(
   ];
   const canvas = opts.canvas && (!spec || spec.capabilities.includes("canvas"));
   if (canvas) tools.push(canvasTool);
+  const schedule = !restricted && opts.scheduleTask ? scheduleTool(opts.scheduleTask) : null;
+  if (schedule) tools.push(schedule);
+  const management =
+    schedule && opts.scheduleManagement
+      ? scheduleManagementTools(opts.scheduleManagement, policy)
+      : null;
+  if (management) tools.push(...management.tools);
   if (opts.materials) {
     const { store, personalRoot } = opts.materials;
     tools.push(
@@ -820,6 +835,8 @@ export async function buildAgent(
       LUNA_SYSTEM_PROMPT +
       (documentSearch ? SOURCE_PROMPT : "") +
       (canvas ? CANVAS_PROMPT : "") +
+      (schedule ? SCHEDULE_PROMPT : "") +
+      (management ? MANAGE_SCHEDULES_PROMPT : "") +
       (spec?.instructions ? `\n\n${spec.instructions}\n` : "");
     // Собираем схемы только при первом ходе, в том числе при возобновлении сессии.
     class SessionAgent extends Agent {
@@ -841,6 +858,7 @@ export async function buildAgent(
             this.registered = true;
           }
         }
+        management?.reset();
         yield* super.run(...args);
       }
     }

@@ -8,4 +8,7 @@ dist/
 .DS_Store
 out/
 apps/desktop/resources/luna/
+apps/desktop/resources/LunaNotify
+apps/desktop/resources/native/
+scripts/desktop/notify-windows/target/
 apps/desktop/test-results/

@@ -26,6 +26,8 @@ import "../styles/isolated-task.css";
 import "../styles/task-branches.css";
 
 interface TaskListProps {
+  navigation?: ReactNode;
+  plannerOpen?: boolean;
   title: string;
   tasks: readonly SessionStatusRow[];
   filter: TaskFilter;
@@ -88,6 +90,8 @@ function revealSelected(button: HTMLButtonElement | null) {
 }
 
 export function TaskList({
+  navigation,
+  plannerOpen,
   title,
   tasks,
   filter,
@@ -248,11 +252,12 @@ export function TaskList({
         onClick={onNew}
         disabled={missing || creating}
         aria-busy={creating || undefined}
-        title={missing ? "Папка проекта не найдена" : undefined}
+        title={missing ? "Папка проекта не найдена" : "Новый чат"}
       >
         <Icon name="plus" size={16} />
-        <span>Новая задача</span>
+        <span>{plannerOpen ? "Новый чат" : "Новая задача"}</span>
       </button>
+      {navigation}
       {onNewIsolated && (
         <button
           type="button"

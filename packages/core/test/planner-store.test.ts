@@ -1,0 +1,399 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EventLog, type PlannerStore, toAbsPath } from "@luna/core";
+import type { ScheduledTask } from "@luna/protocol";
+
+const wd = toAbsPath(tmpdir());
+const at = 1_800_000_000_123;
+const logs = new Set<EventLog>();
+let dir: string | undefined;
+
+function open(path = ":memory:") {
+  const log = new EventLog(path);
+  logs.add(log);
+  return log;
+}
+
+function file() {
+  dir = mkdtempSync(join(tmpdir(), "luna-planner-"));
+  return join(dir, "luna.db");
+}
+
+afterEach(() => {
+  for (const log of logs) log.close();
+  logs.clear();
+  if (dir) rmSync(dir, { recursive: true, force: true });
+  dir = undefined;
+});
+
+function task(sessionId: string, id = "check"): ScheduledTask {
+  return {
+    id,
+    sessionId,
+    title: "Проверка",
+    text: "Проверь сборку",
+    rule: { type: "repeat", days: [0, 2], time: "09:15" },
+    zone: "Europe/Moscow",
+    miss: "once",
+    notify: false,
+    project: "demo",
+    profile: "default",
+    access: "read",
+    state: "active",
+    nextAt: at,
+    revision: 1,
+    running: false,
+  };
+}
+
+function read(store: PlannerStore, id: string) {
+  const value = store.get(id);
+  if (!value) throw new Error("missing task");
+  return value;
+}
+
+test("only due active tasks are returned in stable, limited batches", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  expect(store.nextDue()).toBeNull();
+  for (const state of ["draft", "paused", "done"] as const) {
+    const inactive = { ...task(sid, state), state, nextAt: at - 1 };
+    store.create(inactive);
+    expect(store.claim({ ...inactive, state: "active" }, null, at)).toBeNull();
+  }
+  const a = task(sid, "a");
+  const b = task(sid, "b");
+  const later = { ...task(log.create(wd), "later"), nextAt: at + 1 };
+  for (const item of [later, b, a]) store.create(item);
+  expect(store.nextDue()).toBe(at);
+  expect(store.due(at - 1, 10)).toEqual([]);
+  expect(store.due(at, 1)).toEqual([a]);
+  expect(store.due(at, 10)).toEqual([a]);
+  expect(store.due(at + 1, 2)).toEqual([a, later]);
+});
+
+test("manual and automatic claims exclude each other across connections for a whole session", () => {
+  const path = file();
+  const log = open(path);
+  const a = log.planner();
+  const b = open(path).planner();
+  const first = task(log.create(wd), "first");
+  const sibling = task(first.sessionId, "second");
+  const other = { ...task(log.create(wd), "third"), nextAt: at + 1 };
+  for (const item of [first, sibling, other]) a.create(item);
+  const manual = a.claimNow(sibling, at - 1);
+  if (!manual) throw new Error("missing manual run");
+  expect(b.claim(first, null, at)).toBeNull();
+  expect(b.claimNow(first, at)).toBeNull();
+  expect(b.nextDue()).toBe(at + 1);
+  expect(b.due(at + 1, 1)).toEqual([other]);
+  const automatic = b.claim(other, null, at + 1);
+  if (!automatic) throw new Error("missing automatic run");
+  expect(a.nextDue()).toBeNull();
+  expect(a.due(at + 1, 5)).toEqual([]);
+  a.finish(manual.id, "ok", "");
+  expect(b.nextDue()).toBe(at);
+  expect(b.due(at + 1, 5)).toEqual([first]);
+  const run = b.claim(first, at + 2, at + 1);
+  if (!run) throw new Error("missing first run");
+  const current = read(a, sibling.id);
+  expect(a.claimNow(current, at)).toBeNull();
+  expect(a.claim(current, null, at)).toBeNull();
+  expect(a.nextDue()).toBeNull();
+  b.finish(run.id, "ok", "");
+  expect(a.due(at + 2, 5)).toEqual([current]);
+  expect(b.list().history).toHaveLength(3);
+});
+
+test("manual runs preserve recurring schedules, consume one-shots and record actual time", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  for (const state of ["active", "paused"] as const) {
+    for (const rule of [
+      task(sid).rule,
+      { type: "cron", cron: "0 9 * * *" },
+      { type: "once", date: "2027-01-15", time: "11:00" },
+    ] as const) {
+      const item = {
+        ...task(sid, state + rule.type),
+        rule,
+        state,
+        nextAt: state === "paused" ? null : at,
+      };
+      store.create(item);
+      const run = store.claimNow(item, at - 100);
+      if (!run) throw new Error("missing manual run");
+      expect(run).toMatchObject({ at: at - 100, status: "running" });
+      expect(store.get(item.id)).toMatchObject({ state, running: true });
+      store.finish(run.id, "ok", "");
+      expect(store.get(item.id)).toMatchObject({
+        running: false,
+        state: rule.type === "once" ? "done" : state,
+        nextAt: rule.type === "once" ? null : item.nextAt,
+      });
+      expect(store.claimNow(item, at)).toBeNull();
+    }
+  }
+  expect(store.count()).toBe(4);
+  for (const state of ["draft", "done"] as const) {
+    const item = { ...task(sid, state), state };
+    store.create(item);
+    expect(store.claimNow(item, at)).toBeNull();
+    expect(store.claimNow({ ...item, state: "active" }, at)).toBeNull();
+  }
+});
+
+test("recovery checks the recorded owner even when the wall clock moves backwards", () => {
+  const path = file();
+  const log = open(path);
+  const live = task(log.create(wd), "live");
+  const paused: ScheduledTask = {
+    ...task(log.create(wd), "paused"),
+    state: "paused",
+    nextAt: null,
+  };
+  const store = log.planner();
+  store.create(live);
+  store.create(paused);
+  const auto = store.claim(live, at + 1, at);
+  const manual = store.claimNow(paused, Number.MAX_SAFE_INTEGER);
+  if (!auto || !manual) throw new Error("missing runs");
+  const peer = open(path).planner();
+  const checked = new Set<number>();
+  peer.recoverAbandoned((pid) => {
+    checked.add(pid);
+    return true;
+  });
+  expect([...checked]).toEqual([process.pid]);
+  expect(store.get(live.id)?.running).toBe(true);
+  expect(store.get(paused.id)?.running).toBe(true);
+  const raw = new Database(path);
+  try {
+    raw.query("UPDATE planner_runs SET pid = ? WHERE id = ?").run(process.pid + 1, manual.id);
+  } finally {
+    raw.close();
+  }
+  peer.recoverAbandoned((pid) => pid === process.pid);
+  expect(store.get(live.id)?.running).toBe(true);
+  expect(store.get(paused.id)).toMatchObject({ running: false, state: "paused", nextAt: null });
+  store.finish(manual.id, "ok", "late");
+  expect(store.list().history[0]).toMatchObject({ id: manual.id, status: "error" });
+  peer.recoverAbandoned(() => false);
+  expect(store.nextDue()).toBe(at + 1);
+  expect(store.due(at, 1)).toEqual([]);
+});
+
+test("legacy runs without an owner survive migration and the old finish trigger is replaced", () => {
+  const path = file();
+  const db = new Database(path, { create: true });
+  try {
+    db.run(`CREATE TABLE planner_runs(
+      id TEXT PRIMARY KEY, taskId TEXT, sessionId TEXT, title TEXT, project TEXT,
+      profile TEXT, at INTEGER, startedAt INTEGER, status TEXT, detail TEXT)`);
+    db.run(`INSERT INTO planner_runs VALUES
+      ('old', 'task', 'chat', 'task', 'demo', 'default', 1, 1, 'running', ''),
+      ('past', 'task', 'chat', 'task', 'demo', 'default', 0, 0, 'ok', 'done')`);
+    db.run(`CREATE TRIGGER finish_planner_run AFTER UPDATE OF status ON planner_runs
+      BEGIN SELECT RAISE(ABORT, 'legacy trigger'); END`);
+  } finally {
+    db.close();
+  }
+  const log = open(path);
+  const store = log.planner();
+  store.recoverAbandoned(() => true);
+  expect(store.list().history).toMatchObject([
+    { id: "old", status: "error" },
+    { id: "past", status: "ok", detail: "done" },
+  ]);
+  const item: ScheduledTask = { ...task(log.create(wd)), state: "paused", nextAt: null };
+  store.create(item);
+  const run = store.claimNow(item, at);
+  if (!run) throw new Error("missing manual run");
+  open(path).planner().finish(run.id, "ok", "");
+  expect(store.get(item.id)).toMatchObject({ state: "paused", running: false, nextAt: null });
+});
+
+test("two connections reject stale edits, deletes and claims, including while running", () => {
+  const path = file();
+  const log = open(path);
+  const a = log.planner();
+  const b = open(path).planner();
+  const original = task(log.create(wd));
+  a.create(original);
+  const changed = { ...original, title: "Новая задача", reviewId: "review", turnId: "turn" };
+  expect(b.update(changed)).toBe(true);
+  expect(a.update(original)).toBe(false);
+  expect(a.remove(original.id, original.revision)).toBe(false);
+  expect(a.claim(original, null, at)).toBeNull();
+  const current = read(a, original.id);
+  expect(current).toEqual({ ...changed, revision: 2 });
+  expect(a.claim({ ...current, nextAt: at - 1 }, null, at)).toBeNull();
+  const run = a.claim(current, at + 1, at + 10);
+  if (!run) throw new Error("missing run");
+  expect(b.claim(current, null, at + 10)).toBeNull();
+  const busy = read(b, original.id);
+  expect(busy).toMatchObject({ running: true, nextAt: at + 1, reviewId: "review", turnId: "turn" });
+  expect(b.update({ ...busy, running: false })).toBe(false);
+  expect(b.remove(busy.id, busy.revision)).toBe(false);
+  expect(b.claim({ ...busy, running: false }, null, at + 10)).toBeNull();
+  expect(b.nextDue()).toBeNull();
+  expect(b.due(at + 10, 1)).toEqual([]);
+  b.finish(run.id, "skipped", "Пропущено");
+  expect(a.nextDue()).toBe(at + 1);
+  expect(a.update(current)).toBe(false);
+  const updated = read(a, original.id);
+  expect(updated).toMatchObject({ state: "active", running: false, turnId: "turn" });
+  expect(a.update({ ...updated, title: "Другое название" })).toBe(true);
+  expect(b.remove(updated.id, read(b, updated.id).revision)).toBe(true);
+  expect(a.list()).toEqual({
+    tasks: [],
+    history: [{ ...run, title: changed.title, at, status: "skipped", detail: "Пропущено" }],
+  });
+  expect(log.info(original.sessionId)).not.toBeNull();
+});
+
+test("one-shot stays active until finish and cannot be replayed or finished twice", () => {
+  const log = open();
+  const store = log.planner();
+  const once: ScheduledTask = {
+    ...task(log.create(wd)),
+    rule: { type: "once", date: "2027-01-15", time: "11:00" },
+  };
+  store.create(once);
+  const run = store.claim(once, null, at + 100);
+  if (!run) throw new Error("missing run");
+  expect(run).toEqual({
+    id: expect.any(String),
+    taskId: once.id,
+    sessionId: once.sessionId,
+    title: once.title,
+    project: once.project,
+    profile: once.profile,
+    at,
+    status: "running",
+    detail: "",
+  });
+  expect(store.get(once.id)).toMatchObject({ state: "active", running: true, nextAt: null });
+  expect(store.list().history).toEqual([run]);
+  store.finish(run.id, "ok", "Готово");
+  store.finish(run.id, "error", "Поздний ответ");
+  expect(store.get(once.id)).toMatchObject({ state: "done", running: false, nextAt: null });
+  expect(store.list().history).toEqual([{ ...run, status: "ok", detail: "Готово" }]);
+  expect(store.claim(once, null, at + 101)).toBeNull();
+  expect(store.nextDue()).toBeNull();
+});
+
+test("recovery after reopen uses claim time and a late finish cannot unlock another run", () => {
+  const path = file();
+  const log = open(path);
+  const item = { ...task(log.create(wd)), reviewId: "r1", turnId: "t1" };
+  log.planner().create(item);
+  const old = log.planner().claim(item, at + 200, at + 100);
+  if (!old) throw new Error("missing run");
+  log.close();
+  logs.delete(log);
+  const store = open(path).planner();
+  store.recover(at + 100);
+  expect(store.forSession(item.sessionId)).toMatchObject([
+    { running: true, reviewId: "r1", turnId: "t1" },
+  ]);
+  store.recover(at + 101);
+  expect(store.list().history[0]).toMatchObject({ id: old.id, at, status: "error" });
+  expect(store.due(at + 101, 1)).toEqual([]);
+  expect(store.nextDue()).toBe(at + 200);
+  const next = store.claim(read(store, item.id), null, at + 200);
+  if (!next) throw new Error("missing second run");
+  store.finish(old.id, "ok", "Поздний ответ");
+  expect(store.get(item.id)?.running).toBe(true);
+  store.recover(at + 201);
+  expect(store.get(item.id)).toMatchObject({ state: "done", running: false, nextAt: null });
+  expect(store.list().history.map((run) => [run.at, run.status])).toEqual([
+    [at + 200, "error"],
+    [at, "error"],
+  ]);
+});
+
+test("session deletion cleans tasks and history for descendants but keeps a fork", () => {
+  const log = open();
+  const store = log.planner();
+  const parent = log.create(wd);
+  const child = log.create(wd, { parentId: parent });
+  const fork = log.fork(parent, null);
+  const first = task(parent, "first");
+  const second = task(parent, "second");
+  const other = task(child, "other");
+  const keep = task(fork, "keep");
+  for (const item of [first, second, other, keep]) store.create(item);
+  expect(
+    store
+      .forSession(parent)
+      .map((t) => t.id)
+      .sort(),
+  ).toEqual(["first", "second"]);
+  const run = store.claim(first, null, at);
+  if (!run) throw new Error("missing run");
+  store.finish(run.id, "error", "Ошибка");
+  expect(store.remove(first.id, read(store, first.id).revision)).toBe(true);
+  const childRun = store.claim(other, null, at);
+  if (!childRun) throw new Error("missing child run");
+  expect(log.delete(parent)).toBe(true);
+  store.finish(childRun.id, "ok", "Поздний ответ");
+  expect(store.forSession(parent)).toEqual([]);
+  expect(store.list()).toEqual({ tasks: [keep], history: [] });
+  expect(() => store.create(first)).toThrow();
+});
+
+test("failed history insert rolls back both the lock and the next scheduled time", () => {
+  const path = file();
+  const log = open(path);
+  const item = task(log.create(wd));
+  const store = log.planner();
+  store.create(item);
+  const raw = new Database(path);
+  try {
+    raw.run(`CREATE TRIGGER fail_run BEFORE INSERT ON planner_runs BEGIN
+      SELECT RAISE(ABORT, 'failed insert');
+    END`);
+    expect(() => store.claim(item, at + 1, at)).toThrow("failed insert");
+    expect(store.list()).toEqual({ tasks: [item], history: [] });
+    raw.run("DROP TRIGGER fail_run");
+    expect(store.claim(item, at + 1, at)).not.toBeNull();
+  } finally {
+    raw.close();
+  }
+});
+
+test("planner writes roll back with the outer EventLog transaction", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  expect(() =>
+    log.transaction(() => {
+      store.claim(item, null, at);
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(store.list()).toEqual({ tasks: [item], history: [] });
+});
+
+test("history is bounded and sorted by scheduled time, newest first", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  for (let i = 0; i < 30; i++) {
+    const run = store.claim(read(store, item.id), at + i + 1, at + i);
+    if (!run) throw new Error("missing run");
+    store.finish(run.id, "ok", "");
+  }
+  const history = store.list().history;
+  expect(history).toHaveLength(25);
+  expect(history[0]?.at).toBe(at + 29);
+  expect(history.at(-1)?.at).toBe(at + 5);
+});

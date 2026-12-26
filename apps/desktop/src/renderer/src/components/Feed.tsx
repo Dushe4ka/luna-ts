@@ -28,6 +28,7 @@ export function atBottom(el: { scrollHeight: number; scrollTop: number; clientHe
 }
 
 export interface FeedProps {
+  scheduleCards?: ((turnId: string) => ReactNode) | undefined;
   sessionId?: string;
   documents?: DocumentActions | undefined;
   items: readonly Item[];
@@ -55,6 +56,7 @@ export interface FeedProps {
 }
 
 export function Feed({
+  scheduleCards,
   sessionId,
   items,
   documents,
@@ -180,6 +182,7 @@ export function Feed({
                 renderRow={renderRow}
                 onToggle={afterToggle}
               />
+              {group.trail?.turnId && (!tail || !active) && scheduleCards?.(group.trail.turnId)}
               {group.trail && (!tail || !active) && <TurnTrail user={group.trail} />}
             </Fragment>
           );

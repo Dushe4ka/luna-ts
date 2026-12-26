@@ -58,7 +58,16 @@ export function noticeFor(
 ): TaskNotice | null {
   if (!isNoticeKind(row.status)) return null;
   const project = names.get(row.workdir) ?? baseName(row.workdir);
-  const task = row.title.trim() || "Новая задача";
+  if (row.reminder && row.status === "done" && row.scheduledTitle) {
+    return {
+      kind: row.status,
+      title: `Напоминание · ${project}`,
+      body: row.scheduledTitle,
+      sessionId: row.id,
+      workdir: row.workdir,
+    };
+  }
+  const task = row.scheduledTitle?.trim() || row.title.trim() || "Новая задача";
   return {
     kind: row.status,
     title: `${PREFIX[row.status]} · ${project}: ${task}`,
@@ -76,9 +85,8 @@ export const NSIS_UNINSTALLER = "Uninstall Luna.exe";
 
 /**
  * Как показывать уведомления: `toast` — системные (`Notification`), `balloon` — всплывающая
- * подсказка у значка в трее и мигание кнопки окна. Windows показывает toast только приложению
- * с ярлыком в «Пуске» (его создаёт установщик NSIS); у портативного `.zip` ярлыка нет, и
- * уведомления пропадали бы молча.
+ * подсказка у значка в трее и мигание кнопки окна. В открытом Desktop у ZIP нет ярлыка
+ * установщика. Трей поддерживает щелчок и переход к задаче без регистрации ярлыка.
  */
 export function noticeChannel(opts: {
   platform: NodeJS.Platform;
@@ -141,6 +149,8 @@ export class StreamNotifier {
   private statuses = new Map<string, string>();
   /** Был ли уже снимок: до него сверять не с чем. */
   private synced = false;
+  // Сервер может успеть выполнить просроченное задание до подписки на /stream.
+  private readonly startedAt = Date.now() / 1000;
   private names = new Map<string, string>();
   private openTask: string | null = null;
 
@@ -204,9 +214,13 @@ export class StreamNotifier {
       this.statuses = new Map(event.sessions.map((row) => [row.id, row.status]));
       this.synced = true;
       void this.refreshNames(client, signal);
-      if (!wasSynced) return;
       for (const row of event.sessions) {
-        if (previous.get(row.id) !== row.status) this.notify(row);
+        if (
+          wasSynced
+            ? previous.get(row.id) !== row.status
+            : row.status === "done" && row.scheduledTitle && row.updated >= this.startedAt
+        )
+          this.notify(row);
       }
     } else if (event.event === "session_status") {
       const prev = this.statuses.get(event.session.id);
@@ -220,6 +234,7 @@ export class StreamNotifier {
   }
 
   private notify(row: SessionStatusRow): void {
+    if (row.silent && row.status !== "waiting") return;
     const notice = noticeFor(row, this.names);
     if (notice === null) return;
     if (row.id === this.openTask && this.deps.focused()) return;

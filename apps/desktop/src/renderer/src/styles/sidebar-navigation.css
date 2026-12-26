@@ -1,0 +1,45 @@
+/* Переходы остаются в колонке чатов даже при минимальной ширине панели. */
+.tasks__nav {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.tasks__nav .btn {
+  justify-content: flex-start;
+  min-height: 44px;
+  padding-inline: var(--space-2);
+  border-color: transparent;
+  border-radius: var(--radius-s);
+  background: transparent;
+  font-size: var(--fs-13);
+}
+
+.tasks__nav .btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--surface);
+}
+
+.tasks__nav .btn:is([aria-current], :active):not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 600;
+}
+
+.tasks__nav small {
+  margin-left: auto;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.workshop-main[hidden] {
+  display: none;
+}
+
+.workshop-planner {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* При прямом входе остаётся штатная кнопка закрытия магазина. */
+.sidebar-store .shop-rail > button {
+  display: none;
+}

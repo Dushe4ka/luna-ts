@@ -53,6 +53,9 @@ jobs:
       - run: bun test apps/desktop
       - run: bun run desktop:dist -- --dir
         if: runner.os != 'Windows'
+      - name: Test Windows notifications
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path scripts/desktop/notify-windows/Cargo.toml
       # Проверяем те же NSIS и ZIP, что выпускаются в релизе. Без публикации.
       - run: bun run desktop:dist -- --publish never
         if: runner.os == 'Windows'
@@ -79,23 +82,27 @@ jobs:
         working-directory: apps/desktop
         run: |
           $ErrorActionPreference = 'Stop'
-          $portable = Join-Path $env:RUNNER_TEMP 'Luna-portable'
+          $portable = Join-Path $env:RUNNER_TEMP 'Luna portable'
           $installed = Join-Path $env:RUNNER_TEMP 'Luna-installed'
           $zip = @(Get-ChildItem -File 'dist/Luna-*-win.zip')
           $setup = @(Get-ChildItem -File 'dist/Luna-*-setup.exe')
           if ($zip.Count -ne 1 -or $setup.Count -ne 1) { throw 'Expected one ZIP and one installer' }
           Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $portable
-          function Test-LunaPackage([string] $folder) {
+          function Test-LunaPackage([string] $folder, [string] $mode) {
+            bun ../../scripts/desktop/smoke-notify.ts $folder $mode
+            if ($LASTEXITCODE -ne 0) { throw "Windows notifications failed in $folder" }
             $env:LUNA_TEST_DESKTOP = Join-Path $folder 'Luna.exe'
             if (!(Test-Path -LiteralPath $env:LUNA_TEST_DESKTOP)) { throw 'Luna.exe not found' }
             bunx playwright test --project=e2e e2e/canvas-offline.e2e.ts e2e/profiles.e2e.ts e2e/canvas-reading.e2e.ts e2e/canvas-lifecycle.e2e.ts
             if ($LASTEXITCODE -ne 0) { throw "D6/D7 failed in $folder" }
+            bunx playwright test --project=e2e e2e/planner.e2e.ts -g "сервер доставляет"
+            if ($LASTEXITCODE -ne 0) { throw "D9 failed in $folder" }
           }
           $env:LUNA_PREVIEW_STRESS = '1'
-          Test-LunaPackage $portable
+          Test-LunaPackage $portable portable
           $result = Start-Process -FilePath $setup[0].FullName -ArgumentList "/S /D=$installed" -PassThru -Wait
           if ($result.ExitCode -ne 0) { throw "Setup failed with code $($result.ExitCode)" }
-          Test-LunaPackage $installed
+          Test-LunaPackage $installed installed
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

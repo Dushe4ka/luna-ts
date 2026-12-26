@@ -13,6 +13,7 @@ interface Props {
   children: ReactNode;
   preview: boolean;
   setPreview: ReturnType<typeof useSidebars>["setPreview"];
+  hidden?: boolean;
   drawer?: boolean;
   disabled?: boolean;
   gripLabel?: string;
@@ -23,6 +24,7 @@ export function Sidebar({
   children,
   preview,
   setPreview,
+  hidden = false,
   drawer = false,
   disabled = false,
   gripLabel,
@@ -72,6 +74,7 @@ export function Sidebar({
     <div
       ref={root}
       className="sidebar"
+      hidden={hidden}
       data-side={side}
       data-preview={preview}
       data-drawer={drawer}

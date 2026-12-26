@@ -17,7 +17,10 @@ import {
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { LunaClient } from "@luna/client";
 import {
+  type BackgroundPatch,
+  type BackgroundSettings,
   IPC,
+  isBackgroundPatch,
   isPluginSourceKind,
   type ResultDragHandle,
   type ServerConnection,
@@ -210,6 +213,8 @@ export interface MainBridge<E = unknown>
   /** Текущее подключение; `null` — сервер не готов. */
   server(): ServerConnection | null;
   serverState(): ServerState;
+  backgroundGet(): BackgroundSettings;
+  backgroundSet(patch: BackgroundPatch): BackgroundSettings;
   retryServer(): Promise<void>;
   /** «Остановить другую версию»: надзор сам проверяет, что сейчас `busy-other`. */
   replaceServer(): Promise<void>;
@@ -252,6 +257,14 @@ export function registerIpc<E>(
     return conn;
   });
   handle(IPC.getServerState, () => bridge.serverState());
+  handle(IPC.backgroundGet, (...args) => {
+    if (args.length) throw new TypeError("Неожиданные параметры");
+    return bridge.backgroundGet();
+  });
+  handle(IPC.backgroundSet, (...args) => {
+    if (args.length !== 1 || !isBackgroundPatch(args[0])) throw new TypeError("Неверная настройка");
+    return bridge.backgroundSet(args[0]);
+  });
   handle(IPC.retryServer, () => bridge.retryServer());
   handle(IPC.replaceServer, () => bridge.replaceServer());
   handle(IPC.pickFolder, () => bridge.pickFolder());

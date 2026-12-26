@@ -32,6 +32,8 @@ import {
 } from "@luna/core";
 import {
   AnswerSources,
+  assistantMessage,
+  emptyUsage,
   ImageBlock,
   type Material,
   type MaterialReading,
@@ -40,8 +42,10 @@ import {
   messageText,
   outputDocumentPath,
   resultText,
+  type ScheduledTask,
   TurnAuthor,
   type TurnEvent,
+  text as textBlock,
   toolCalls,
   UserHistoryMessage,
   userMessage,
@@ -231,6 +235,7 @@ async function start(
   sessionId: string,
   follower: Follower | null,
   origin: "message" | "background",
+  scheduled?: ScheduledTask,
 ): Promise<Response | { launched: Promise<Launched> }> {
   const error = trustError(state.trustCheck, body.workdir);
   if (error !== null) return error;
@@ -294,7 +299,7 @@ async function start(
   }
   // свободная блокировка берётся синхронно, без уступки циклу событий: нет TOCTOU
   const launched = runtime.lock.run(() =>
-    launch(state, runtime, body, images, sessionId, follower, origin, submission),
+    launch(state, runtime, body, images, sessionId, follower, origin, submission, scheduled),
   );
   if (
     submission !== null ||
@@ -308,6 +313,94 @@ async function start(
   return { launched };
 }
 
+/** Обычное сообщение автора чата. Нет запроса модели, подготовки MCP или чтения файлов. */
+function deliverReminder(
+  state: ServerState,
+  runtime: SessionRuntime,
+  task: ScheduledTask,
+  body: string,
+): Launched {
+  const { session } = runtime;
+  const turnId = randomUUID();
+  const leader = runtime.binding()?.record;
+  const author: TurnAuthor = leader
+    ? { ref: leader.ref, name: leader.spec.name, avatar: leader.spec.avatar }
+    : { ref: { scope: "builtin", id: "main" }, name: "Основной" };
+  const label = makeTitle(task.title);
+  const runner: RunnableAgent = {
+    async *run(current, _input, signal): AsyncGenerator<TurnEvent> {
+      signal?.throwIfAborted();
+      if (
+        !state.planner.canStart(state, runtime, task) ||
+        trustError(state.trustCheck, runtime.workdir)
+      ) {
+        throw new LunaError("Запуск напоминания недоступен.");
+      }
+      const started = { turn_id: turnId, author };
+      const done = { usage: emptyUsage(), cost: 0, stop_reason: "end_turn" };
+      current.log.transaction(() => {
+        if (!current.title) current.log.setTitle(current.id, label);
+        current.append("turn_started", { ...started, scheduled: true });
+        current.append("assistant", {
+          message: assistantMessage([textBlock(body)]),
+          usage: done.usage,
+        });
+        current.append("turn_done", { turn_id: turnId, ...done });
+      });
+      yield { event: "turn_started", ...started };
+      yield { event: "text_delta", text: body };
+      yield { event: "turn_done", ...done };
+    },
+  };
+  const info = state.manager.start(runner, session, "", {
+    label,
+    origin: "background",
+    scheduled: "reminder",
+    silent: !task.notify,
+  });
+  return { runtime, info };
+}
+
+/** Тот же путь, что у обычного фона, без возможности подделать признаки расписания в JSON. */
+export async function runScheduled(
+  state: ServerState,
+  task: ScheduledTask,
+  workdir: string,
+  timeout: number,
+): Promise<{ status: "ok" | "error" | "skipped"; detail: string }> {
+  const id = task.sessionId;
+  const active = state.manager.get(id);
+  if (active && active.finished === null) await state.manager.wait(id);
+  const checked = await start(state, { workdir, content: task.text }, id, null, "background", task);
+  const started = checked instanceof Response ? checked : await checked.launched;
+  if (started instanceof Response) {
+    if (started.status === 409)
+      return { status: "skipped", detail: "Чат занят или изменились настройки профиля и доступа." };
+    return { status: "error", detail: "Проверьте доступ к проекту и настройки чата." };
+  }
+  if (typeof started === "string")
+    return {
+      status: "error",
+      detail: "Не удалось подготовить запуск. Проверьте настройки модели.",
+    };
+  const timer = setTimeout(() => {
+    if (state.manager.get(id) === started.info) state.manager.cancel(id);
+  }, timeout);
+  try {
+    await state.manager.wait(id);
+    if (started.info.status === "done") return { status: "ok", detail: "Ответ сохранён в чате." };
+    return {
+      status: "error",
+      detail:
+        started.info.status === "cancelled"
+          ? "Выполнение остановлено."
+          : "Не удалось выполнить задачу. Подробности в чате.",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Подготовить и стартовать ход под блокировкой сессии (см. {@link start}). */
 async function launch(
   state: ServerState,
@@ -318,6 +411,7 @@ async function launch(
   follower: Follower | null,
   origin: "message" | "background",
   submission: MaterialRequest | null,
+  scheduled?: ScheduledTask,
 ): Promise<Launched> {
   const deps = state.turnDeps;
   const store = state.materials;
@@ -367,6 +461,10 @@ async function launch(
     }
     // неверный проектный конфиг — отказ хода (fail closed, как `luna run`), даже если агент
     // уже собран с прежним; уровень доступа из конфига закрепляется на этот ход
+    if (scheduled && !state.planner.canStart(state, runtime, scheduled))
+      return Response.json({ error: "schedule_conflict" }, { status: 409 });
+    if (scheduled?.kind === "reminder")
+      return deliverReminder(state, runtime, scheduled, scheduled.text);
     runtime.beginTurn({ deferRecipients: true });
     if (runtime.extensionsPending && runtime.currentBundle) await runtime.rebuild();
     // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
@@ -484,7 +582,7 @@ async function launch(
       submission !== null && !String(body.content).trim()
         ? (materials[0]?.displayName ?? ocrCaption ?? prepared.titleLine)
         : prepared.titleLine;
-    const label = makeTitle(titleLine);
+    const label = makeTitle(scheduled?.title ?? titleLine);
     if (!runtime.session.title) state.log.setTitle(sessionId, label);
     // Уведомления стримящего запуска; фон оставляет их следующему видимому ходу.
     const agent = new WithNotices(bundle.agent, origin === "message" ? deps : null);
@@ -520,10 +618,19 @@ async function launch(
               );
             },
           } satisfies RunnableAgent);
+    if (
+      scheduled &&
+      (!state.planner.canStart(state, runtime, scheduled) ||
+        trustError(state.trustCheck, runtime.workdir) ||
+        runtime.turnAccess() !== scheduled.access)
+    )
+      return Response.json({ error: "schedule_conflict" }, { status: 409 });
     const info = state.manager.start(submitted, runtime.session, prepared.text, {
       images: [...prepared.images, ...images],
       label,
       origin,
+      ...(scheduled ? { scheduled: "agent" } : {}),
+      ...(scheduled && !scheduled.notify ? { silent: true } : {}),
     });
     if (submission !== null) {
       // wait покрывает и отмену в очереди, когда Agent.run ещё не был вызван.
@@ -844,10 +951,16 @@ function hiddenTurns(records: readonly EventRecord[]): Set<string> {
 
 export type HistoryEntry =
   | UserHistoryMessage
-  | ({ role: "assistant"; content: string; author?: TurnAuthor } & AnswerSources)
+  | ({
+      role: "assistant";
+      content: string;
+      author?: TurnAuthor;
+      scheduledStart?: boolean;
+    } & AnswerSources)
   | {
       role: "tool";
       author?: TurnAuthor;
+      scheduledStart?: boolean;
       name: string;
       call_id?: string;
       run_id?: string;
@@ -875,10 +988,12 @@ export function historyEntries(
   const calls = new Map<string, { name?: string; args?: Record<string, unknown> }>();
   const entries: HistoryEntry[] = [];
   let author: TurnAuthor | undefined;
+  let scheduledStart = false;
   let turn: string | null = null;
   for (const rec of records) {
     if (rec.type === "turn_started") {
       turn = rec.payload.turn_id as string;
+      scheduledStart = rec.payload.scheduled === true;
       author = rec.payload.author ? TurnAuthor.safeParse(rec.payload.author).data : undefined;
     }
     if (rec.type === LUNA_NOTICE) {
@@ -936,10 +1051,12 @@ export function historyEntries(
         discardStaleSearchCursor(sources?.coverage);
         entries.push({
           role: "assistant",
+          ...(scheduledStart ? { scheduledStart: true } : {}),
           content: text,
           ...sources,
           ...(author ? { author } : {}),
         });
+        scheduledStart = false;
       }
       for (const call of toolCalls(message))
         calls.set(call.id, { name: call.name, args: call.args });
@@ -966,6 +1083,7 @@ export function historyEntries(
                 : strip(resultText(result));
       entries.push({
         role: "tool",
+        ...(scheduledStart ? { scheduledStart: true } : {}),
         ...(author ? { author } : {}),
         name,
         ...(name === "task" || name === "delegate"
@@ -979,6 +1097,7 @@ export function historyEntries(
         ok: !result.is_error,
         detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",
       });
+      scheduledStart = false;
     }
   }
   return entries;

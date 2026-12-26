@@ -11,6 +11,7 @@ export default defineConfig({
       name: "e2e",
       testMatch: [
         "**/app.e2e.ts",
+        "**/planner.e2e.ts",
         "**/branches.e2e.ts",
         "**/plugins.e2e.ts",
         "**/profiles.e2e.ts",

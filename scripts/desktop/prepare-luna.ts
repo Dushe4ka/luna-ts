@@ -45,3 +45,59 @@ for (const name of ["pdfjs-dist", "fflate", "fast-xml-parser"]) {
 }
 copyPluginKit(outDir);
 console.log(`prepare-luna: ${outfile} + ресурсы парсеров`);
+
+// Встроенный Info.plist задаёт идентификатор подписи при упаковке. Без него
+// macOS выдаёт отдельные разрешения для вспомогательного исполняемого файла.
+if (process.platform === "darwin") {
+  const helper = join(outDir, "..", "LunaNotify");
+  const notify = Bun.spawnSync(
+    [
+      "/usr/bin/clang",
+      "-arch",
+      process.arch === "arm64" ? "arm64" : "x86_64",
+      "-mmacosx-version-min=12.0",
+      "-Os",
+      "-fobjc-arc",
+      "-framework",
+      "Foundation",
+      "-framework",
+      "UserNotifications",
+      "-Wl,-sectcreate,__TEXT,__info_plist,scripts/desktop/notify.plist",
+      "scripts/desktop/notify.m",
+      "-o",
+      helper,
+    ],
+    { cwd: root, stdout: "inherit", stderr: "inherit" },
+  );
+  if (notify.exitCode !== 0) process.exit(notify.exitCode ?? 1);
+  // В PR electron-builder пропускает подпись. Подписываем помощник локально
+  // без сертификатов, чтобы и в тестовой сборке он получил идентификатор Luna.
+  const sign = Bun.spawnSync(["/usr/bin/codesign", "--force", "--sign", "-", helper], {
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (sign.exitCode !== 0) process.exit(sign.exitCode ?? 1);
+}
+
+// Сборка установщика, ZIP и локального комплекта использует один помощник.
+// Cargo нужен только на машине сборки, в Desktop попадает один exe.
+if (process.platform === "win32") {
+  const cwd = join(import.meta.dirname, "notify-windows");
+  const target = join(cwd, "target");
+  const triple = process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+  const notify = Bun.spawnSync(
+    ["cargo", "build", "--locked", "--release", "--target", triple, "--target-dir", target],
+    {
+      cwd,
+      stdout: "inherit",
+      stderr: "inherit",
+      env: { ...process.env, RUSTFLAGS: "-C target-feature=+crt-static" },
+    },
+  );
+  if (notify.exitCode !== 0) process.exit(notify.exitCode ?? 1);
+  const native = join(outDir, "..", "native");
+  mkdirSync(native, { recursive: true });
+  copyFileSync(join(target, triple, "release/luna-notify.exe"), join(native, "LunaNotify.exe"));
+  // При запуске из исходников рядом с помощником тоже нужна иконка.
+  copyFileSync(join(root, "apps/desktop/build/icon.png"), join(native, "icon.png"));
+}

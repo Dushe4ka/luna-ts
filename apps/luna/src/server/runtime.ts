@@ -39,12 +39,15 @@ import type {
   Material,
   MaterialReading,
   ProfileBinding,
+  ScheduledTask,
+  ScheduleInput,
   TurnEvent,
 } from "@luna/protocol";
 import { MAX_RECORD } from "@luna/protocol";
 import { type AgentBundle, ATTACHMENT_TEXT_LIMIT, attachmentWindow, buildAgent } from "../agent.ts";
 import { defaultConfig, type LunaConfig, loadConfig } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
+import type { ScheduleManagement } from "../extensions/schedule-management.ts";
 import { attachmentName } from "../materials/passages.ts";
 import { mainPlugins } from "../plugins/bindings.ts";
 import { displayBinding, readBinding } from "../profiles/binding.ts";
@@ -230,6 +233,11 @@ export interface SessionRuntimeOptions {
  * клиент, подключившийся позже, тоже его увидел.
  */
 export class SessionRuntime {
+  /** Только сервер чата. На автоматическом ходе создание расписаний запрещено. */
+  scheduleTask?:
+    | ((input: ScheduleInput, turnId?: string, delayMs?: number) => ScheduledTask)
+    | undefined;
+  scheduleManagement?: ScheduleManagement;
   readonly state: SessionState;
   readonly slotProjectRoot: string | undefined;
   readonly session: Session;
@@ -923,8 +931,9 @@ export class SessionRuntime {
   }
 
   /** После запуска: сохранить состояние и пересобрать агента, если просили. */
-  async afterTurn(): Promise<void> {
-    this.save();
+  async afterTurn(scheduled = false): Promise<void> {
+    // Расписание не меняет настройки чата и не должно перезаписать изменившиеся права.
+    if (!scheduled) this.save();
     // subagents.toml не пересобирает агента: каталог субагентов живой (R1 фазы 6b)
     if (this.reloadRequested || this.reloadAfterTurn) {
       this.reloadRequested = false;
@@ -1279,7 +1288,19 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
     const context = runtime.profileContext(config);
     const main = profile ? undefined : mainPlugins(context);
     const ids = main && resolveProfile(main.record, context, main.items).recipientIds;
+    const info = runtime.scheduleTask && runtime.session.log.info(runtime.id);
     const bundle = await buildAgent(config, {
+      ...(info && isChatSession(info)
+        ? {
+            ...(runtime.scheduleManagement
+              ? { scheduleManagement: runtime.scheduleManagement }
+              : {}),
+            scheduleTask: (input, turnId, session, delayMs) =>
+              session === runtime.session
+                ? runtime.scheduleTask?.(input, turnId, delayMs)
+                : undefined,
+          }
+        : {}),
       defaultAuthor: { ref: { scope: "builtin", id: "main" }, name: "Основной" },
       pluginRoot: context.root,
       assignmentContext: () => {

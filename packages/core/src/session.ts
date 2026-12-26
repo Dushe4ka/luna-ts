@@ -11,6 +11,7 @@ import {
   text,
   toolCalls,
   Usage,
+  userMessage,
 } from "@luna/protocol";
 import { LunaError } from "./errors.ts";
 import type { AbsPath } from "./platform/paths.ts";
@@ -172,6 +173,14 @@ export class Session {
       records.some((r) => r.type === "turn_started" && r.payload.sourceLinks === true);
     return records.map((record) => {
       if (turnStart !== undefined && record.seq > turnStart) {
+        // Вход таймера доступен провайдеру лишь во время исполнения этого поручения.
+        if (record.type === "scheduled_input") {
+          return {
+            ...record,
+            type: "user" as const,
+            payload: { message: { ...userMessage(""), content: record.payload.content } },
+          };
+        }
         if (record.type !== "user") return record;
         const message =
           this.turnSubmission?.seq === record.seq

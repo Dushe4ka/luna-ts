@@ -130,6 +130,12 @@ export class StatusHub {
       status,
       updated: info.updated,
     };
+    const run = this.deps.manager.get(info.id);
+    if (run?.silent) row.silent = true;
+    else if (status === "done" && run?.scheduled && run.status === "done") {
+      row.scheduledTitle = run.label;
+      if (run.scheduled === "reminder") row.reminder = true;
+    }
     if (thread) row.thread = thread;
     const tree = taskTree(info);
     if (tree) row.projectRoot = tree.projectRoot;
@@ -169,7 +175,14 @@ export class StatusHub {
   /** Есть ли в сессии сообщение пользователя (как фильтр `conversations`). */
   private hasSpoken(sessionId: string): boolean {
     if (this.spoken.has(sessionId)) return true;
-    if (!this.deps.log.records(sessionId).some((r) => r.type === "user")) return false;
+    if (
+      !this.deps.log
+        .records(sessionId)
+        .some(
+          (r) => r.type === "user" || (r.type === "turn_started" && r.payload.scheduled === true),
+        )
+    )
+      return false;
     this.spoken.add(sessionId);
     return true;
   }

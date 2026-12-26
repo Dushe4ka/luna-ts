@@ -18,6 +18,9 @@ extraResources:
     to: luna
 npmRebuild: false
 mac:
+  extraFiles:
+    - from: resources/LunaNotify
+      to: MacOS/LunaNotify
   extendInfo:
     NSMicrophoneUsageDescription: "Luna использует микрофон для локальной диктовки, когда вы нажимаете кнопку микрофона."
   category: public.app-category.developer-tools
@@ -36,6 +39,9 @@ mac:
 dmg:
   artifactName: Luna-${version}-${arch}.${ext}
 win:
+  extraResources:
+    - from: resources/native/LunaNotify.exe
+      to: LunaNotify.exe
   icon: build/icon.ico
   target:
     - nsis

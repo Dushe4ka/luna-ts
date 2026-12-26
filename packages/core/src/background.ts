@@ -396,6 +396,8 @@ export type RunStatus = "queued" | "running" | "waiting" | "done" | "failed" | "
 
 /** Ход сессии, отсоединённый от клиентов (Python `RunInfo`). */
 export interface RunInfo {
+  scheduled?: "agent" | "reminder";
+  silent?: boolean;
   sessionId: string;
   label: string;
   status: RunStatus;
@@ -437,6 +439,8 @@ export interface AgentManagerOptions {
 }
 
 export interface RunStartOptions {
+  scheduled?: "agent" | "reminder";
+  silent?: boolean;
   images?: ImageBlock[];
   label?: string;
   origin?: string;
@@ -568,6 +572,8 @@ export class AgentManager {
       cost: 0,
       text: "",
       origin: opts.origin ?? "message",
+      ...(opts.scheduled ? { scheduled: opts.scheduled } : {}),
+      ...(opts.silent ? { silent: true } : {}),
     };
     this.runs.set(session.id, info);
     this.buffers.set(session.id, new EventBuffer(this.limit));
@@ -607,12 +613,18 @@ export class AgentManager {
     signal: AbortSignal,
   ): Promise<void> {
     try {
-      await this.semaphore.acquire(signal);
+      // Локальная доставка не занимает слот агента и не ждёт чужих запросов к модели.
+      const needsAgent = info.scheduled !== "reminder";
+      if (needsAgent) await this.semaphore.acquire(signal);
       try {
         signal.throwIfAborted();
         info.status = "running";
         this.changed(info);
-        for await (const event of agent.run(session, { text, images }, signal)) {
+        for await (const event of agent.run(
+          session,
+          { text, images, ...(info.scheduled ? { scheduled: true } : {}) },
+          signal,
+        )) {
           const before: RunStatus = info.status;
           AgentManager.track(session, info, event);
           if (info.status !== before) this.changed(info);
@@ -620,7 +632,7 @@ export class AgentManager {
           this.watchUnattended(session.id);
         }
       } finally {
-        this.semaphore.release();
+        if (needsAgent) this.semaphore.release();
       }
     } catch (err) {
       if (err instanceof Cancelled || signal.aborted) info.status = "cancelled";

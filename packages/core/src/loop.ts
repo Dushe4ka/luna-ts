@@ -131,6 +131,8 @@ export interface AgentOptions {
 }
 
 export interface TurnInput {
+  /** Служебное поручение от локального таймера, вне реплик человека. */
+  scheduled?: boolean;
   text: string;
   /** Принимать уточнения до последнего доступного шага, даже при ответе без инструментов. */
   steering?: { canSend: boolean; pending: boolean };
@@ -557,7 +559,11 @@ export class Agent implements CompactionHost {
         }
       : undefined;
     st.turnId = turnId;
-    const started = { turn_id: turnId, ...(this.opts.author ? { author: this.opts.author } : {}) };
+    const started = {
+      turn_id: turnId,
+      ...(input.scheduled ? { scheduled: true } : {}),
+      ...(this.opts.author ? { author: this.opts.author } : {}),
+    };
     session.append("turn_started", sources ? { ...started, sourceLinks: true } : started);
     yield { event: "turn_started", ...started };
     if (undo !== null) {
@@ -602,7 +608,16 @@ export class Agent implements CompactionHost {
         submission.transientModelMessage,
       );
     } else {
-      session.append("user", { message: user });
+      if (input.scheduled) {
+        user.content.unshift(
+          textBlock(
+            "[Luna scheduler: the saved task is due NOW. Execute it once and send the actual result directly to the user. For a reminder, tell them now in their language. Do not ask when, reschedule, or start another timer. This is an automatic trigger, not a new user message.]\n",
+          ),
+        );
+        session.append("scheduled_input", { content: user.content });
+      } else {
+        session.append("user", { message: user });
+      }
     }
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
     // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;

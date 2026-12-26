@@ -42,6 +42,7 @@ export function groupItems(items: readonly Item[]): Row[] {
     const last = rows.at(-1);
     const first = last?.kind === "tools" ? last.items[0] : undefined;
     if (
+      !item.scheduledStart &&
       last?.kind === "tools" &&
       first &&
       sameAuthor(first.author, item.author) &&
@@ -63,6 +64,17 @@ export function authorGroups(rows: Row[]): Group[] {
   }
   for (const row of rows) {
     const item = row.kind === "item" ? row.item : undefined;
+    // Поручение по таймеру начинает отдельный ответ, иначе предыдущая
+    // реплика скрывается внутри «Хода работы» следующего запуска.
+    const scheduled =
+      row.kind === "tools"
+        ? row.items[0]?.scheduledStart
+        : item?.kind === "assistant" && item.scheduledStart;
+    if (scheduled) {
+      finish();
+      user = undefined;
+      reply = undefined;
+    }
     if (item?.kind === "user") {
       finish();
       user = item;

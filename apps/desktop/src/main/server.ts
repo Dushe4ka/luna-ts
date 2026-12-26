@@ -1,9 +1,11 @@
 // Надзор за локальным сервером Luna: запускает `luna server ensure --json`, следит за здоровьем.
 // Правило R1: рантайм-импорта `electron` здесь нет — всё подставляется снаружи (index.ts).
 import { spawn as nodeSpawn } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import type { ServerConnection, ServerState } from "../shared/bridge.ts";
+import { readJson, writeJson } from "./jsonfile.ts";
 
 /** Читаемый поток дочернего процесса (минимум, нужный надзору). */
 interface StreamLike {
@@ -73,6 +75,7 @@ export class ServerSupervisor {
   private connection: ServerConnection | null = null;
   private started = false;
   private timer: unknown = null;
+  private background = false;
   /** Был перезапуск, после которого ещё не было ни одной успешной проверки. */
   private restarted = false;
   private checking = false;
@@ -114,6 +117,37 @@ export class ServerSupervisor {
     return this.connection && this.serverLog && isAbsolute(this.serverLog)
       ? join(dirname(this.serverLog), "server-source.key")
       : null;
+  }
+
+  // Передаём уведомления отдельному серверу только на время отсутствия Desktop.
+  // Идентификатор привязан к конкретному запуску. Токен не записываем повторно.
+  private handoff() {
+    if (!this.connection || !this.serverLog || !isAbsolute(this.serverLog)) return null;
+    const path = join(dirname(this.serverLog), "desktop-server.json");
+    const instance = createHash("sha256").update(this.connection.token).digest("hex");
+    return { path, instance };
+  }
+
+  detach(): boolean {
+    this.stopHealthLoop();
+    const entry = this.handoff();
+    if (!entry) return false;
+    writeJson(entry.path, { instance: entry.instance, owned: this.started });
+    return readJson(entry.path).instance === entry.instance;
+  }
+
+  private reattach() {
+    const entry = this.handoff();
+    if (!entry) return;
+    const handoff = readJson(entry.path);
+    if (handoff.instance !== entry.instance) return;
+    // Чужой сервер CLI даже после повторного открытия не останавливаем.
+    this.started ||= handoff.owned === true;
+    try {
+      rmSync(entry.path, { force: true });
+    } catch {
+      // Основной канал уведомлений останется доступен через Desktop.
+    }
   }
 
   /** Текущее подключение (уже выставлено к моменту `onState(ready)`); `null` — сервера нет. */
@@ -187,6 +221,7 @@ export class ServerSupervisor {
         version: typeof json.version === "string" ? json.version : "",
       };
       this.started = json.started === true;
+      this.reattach();
       this.emit({ kind: "ready", url: json.url });
       return this.connection;
     }
@@ -209,12 +244,22 @@ export class ServerSupervisor {
     return null;
   }
 
+  /** В фоне уведомления приходят по SSE. Отдельная проверка нужна только на случай сбоя. */
+  setBackground(hidden: boolean): void {
+    if (this.background === hidden) return;
+    this.background = hidden;
+    if (this.timer !== null) {
+      this.stopHealthLoop();
+      this.healthLoop();
+    }
+  }
+
   /** Раз в 5 с проверять `/health`; пропажа — один перезапуск, второй сбой подряд — `failed`. */
   healthLoop(): void {
     if (this.timer !== null) return;
     this.timer = this.timers.setInterval(
       () => void this.healthTick(),
-      this.opts.healthIntervalMs ?? HEALTH_INTERVAL_MS,
+      this.opts.healthIntervalMs ?? (this.background ? 60_000 : HEALTH_INTERVAL_MS),
     );
   }
 

@@ -30,6 +30,31 @@ export type ServerState =
 
 export type Platform = "darwin" | "win32" | "linux";
 
+export type BackgroundSettings = {
+  background: boolean;
+  keepServer: boolean;
+  autoStart: boolean;
+  supported: boolean;
+};
+
+export type BackgroundPatch =
+  | { background: boolean; autoStart?: never; keepServer?: never }
+  | { autoStart: boolean; background?: never; keepServer?: never }
+  | { keepServer: boolean; background?: never; autoStart?: never };
+
+/** Разрешена запись ровно одного переключателя. supported сообщает только main. */
+export function isBackgroundPatch(value: unknown): value is BackgroundPatch {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const keys = Reflect.ownKeys(value);
+  const key = keys[0];
+  if (keys.length !== 1 || (key !== "background" && key !== "autoStart" && key !== "keepServer"))
+    return false;
+  const field = Object.getOwnPropertyDescriptor(value, key);
+  return field?.enumerable === true && typeof field.value === "boolean";
+}
+
 export type PluginSourceKind = "folder" | "zip" | "catalog" | "mcp";
 export type PickedSource = { ticket: string; name: string };
 
@@ -82,6 +107,8 @@ export function isCanvasExportRequest(value: unknown): value is CanvasExportRequ
 }
 
 export interface LunaBridge {
+  backgroundGet?(): Promise<BackgroundSettings>;
+  backgroundSet?(patch: BackgroundPatch): Promise<BackgroundSettings>;
   /** Сайты и внешние действия требуют пользовательского жеста. Результат загрузки приходит через onPreview. */
   previewServers?(action?: PreviewAdmin): Promise<PreviewStatus>;
   preview?(request: PreviewRequest): Promise<boolean>;
@@ -163,6 +190,8 @@ export interface LunaBridge {
 
 /** Каналы IPC (preload `invoke`/`on` <-> main `handle`/`send`). */
 export const IPC = {
+  backgroundGet: "luna:background-get",
+  backgroundSet: "luna:background-set",
   server: "luna:server",
   serverState: "luna:server-state",
   getServerState: "luna:get-server-state",

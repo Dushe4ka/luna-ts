@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type CloseDeps,
+  closeWindow,
   decideClose,
   handleClose,
   quitServer,
@@ -55,6 +56,60 @@ function closeDeps(over: Partial<CloseDeps> = {}): { deps: CloseDeps; log: strin
   };
   return { deps, log };
 }
+
+describe("Закрытие окна и расписания", () => {
+  test.each([
+    ["win32", true, 0, true, "tray"],
+    ["win32", true, 0, false, "quit"],
+    ["win32", false, 0, true, "quit"],
+    ["darwin", true, 0, true, "hide"],
+    ["darwin", false, 0, true, "quit"],
+    ["darwin", false, 1, false, "hide"],
+    ["win32", false, 1, true, "tray"],
+  ] as const)(
+    "%s, фон %s, в работе %d, расписание %s",
+    async (platform, background, running, active, want) => {
+      const { deps, log } = closeDeps({ platform, background, running: () => running });
+      let calls = 0;
+      await closeWindow(deps, {
+        active: async () => {
+          calls++;
+          return active;
+        },
+        current: () => true,
+        quit: () => log.push("quit"),
+      });
+      expect(log).toContain(want);
+      expect(log.filter((s) => s === "prevent")).toHaveLength(1);
+      expect(log.includes("quit")).toBe(want === "quit");
+      expect(calls).toBe(platform === "win32" && background && !running ? 1 : 0);
+    },
+  );
+  test("ответ сервера не закрывает заново открытое окно", async () => {
+    const { deps, log } = closeDeps({ running: () => 0 });
+    await closeWindow(deps, {
+      active: async () => false,
+      current: () => false,
+      quit: () => log.push("quit"),
+    });
+    expect(log).toEqual(["prevent"]);
+  });
+  test("при временном обрыве остаётся значок, явный выход имеет приоритет", async () => {
+    const { deps, log } = closeDeps({ running: () => 0 });
+    const options = {
+      active: async () => {
+        throw Error("offline");
+      },
+      current: () => true,
+      quit: () => log.push("quit"),
+    };
+    await closeWindow(deps, options);
+    expect(log).toContain("tray");
+    log.length = 0;
+    await closeWindow({ ...deps, quitting: () => true }, options);
+    expect(log).toEqual([]);
+  });
+});
 
 describe("handleClose", () => {
   test.each(["darwin", "win32", "linux"] as const)(

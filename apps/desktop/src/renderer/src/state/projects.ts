@@ -181,10 +181,12 @@ export function useProjects(
     if (client === null) return last.current;
     // `settings_changed` сервера (в том числе от TUI) — всем перечитать настройки и правила
     const onSettingsChanged = () => settingsChanged();
+    const onPlannerChanged = (finished?: string) =>
+      window.dispatchEvent(new CustomEvent("luna-planner-change", { detail: finished }));
     return new ProjectsStore(
       scheduler === undefined
-        ? { client, onSettingsChanged }
-        : { client, scheduler, onSettingsChanged },
+        ? { client, onSettingsChanged, onPlannerChanged }
+        : { client, scheduler, onSettingsChanged, onPlannerChanged },
     );
   }, [client, scheduler]);
   last.current = store;

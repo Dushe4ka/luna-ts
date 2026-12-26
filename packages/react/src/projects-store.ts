@@ -31,6 +31,7 @@ export interface ProjectsStoreOptions {
    * Сервер сообщил `settings_changed` (настройки или правила доступа изменил кто угодно, в
    * том числе другой клиент). Хранилище само ничего не перечитывает — только сообщает.
    */
+  onPlannerChanged?: (finished?: string) => void;
   onSettingsChanged?: () => void;
 }
 
@@ -66,6 +67,7 @@ export class ProjectsStore {
   private readonly client: ProjectsClient;
   private readonly scheduler: Scheduler;
   private readonly delay: Delay;
+  private readonly onPlannerChanged: ((finished?: string) => void) | undefined;
   private readonly onSettingsChanged: (() => void) | undefined;
   private readonly listeners = new Set<() => void>();
 
@@ -86,6 +88,7 @@ export class ProjectsStore {
     this.client = opts.client;
     this.scheduler = opts.scheduler ?? frameScheduler;
     this.delay = opts.delay ?? defaultDelay;
+    this.onPlannerChanged = opts.onPlannerChanged;
     this.onSettingsChanged = opts.onSettingsChanged;
     this.snapshot = this.build();
   }
@@ -146,6 +149,8 @@ export class ProjectsStore {
             if (this.rows.delete(event.id)) this.changed();
           } else if (event.event === "projects_changed") {
             void this.refreshProjects();
+          } else if (event.event === "planner_changed") {
+            this.onPlannerChanged?.(event.finished);
           } else if (event.event === "settings_changed") {
             try {
               this.onSettingsChanged?.();
