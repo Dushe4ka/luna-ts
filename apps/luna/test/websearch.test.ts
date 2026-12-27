@@ -117,7 +117,7 @@ describe("searchWeb (PY test_websearch)", () => {
     );
     const out = await searchWeb("hi", 5, { env: {}, fetch });
     expect(out).toBe(
-      "Web search failed on every configured backend: duckduckgo: unrecognised response",
+      "Web search failed on every configured backend: duckduckgo: unrecognised response; exa: unrecognised response",
     );
   });
 
@@ -127,6 +127,79 @@ describe("searchWeb (PY test_websearch)", () => {
     expect(await searchWeb("asdkfjh", 5, { env: {}, fetch })).toBe(
       "No results for 'asdkfjh' (via duckduckgo).",
     );
+  });
+
+  test("403 from DuckDuckGo falls through to Exa, filters links and stops at the requested count", async () => {
+    const text = [
+      "Title: invalid\nURL: javascript:alert(1)",
+      "Title: <b>Псков</b>\nURL: https://x.test/forecast\nAuthor: N/A\nHighlights:\nСнег &amp; ветер",
+      "Title: other\nURL: https://x.test/2",
+    ].join("\n\n---\n\n");
+    const payload = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } };
+    const { fetch, seen } = fakeFetch((url) =>
+      url.startsWith("https://mcp.exa.ai/")
+        ? new Response(
+            'data:\n\ndata: {"method":"notifications/progress"}\n\nevent: message\ndata: ' +
+              JSON.stringify(payload) +
+              "\n\n",
+            { headers: { "content-type": "text/event-stream; charset=utf-8" } },
+          )
+        : html("Forbidden", 403),
+    );
+    const query = "погода Псков сегодня";
+    const result = await searchWeb(query, 1, { fetch, env: { BRAVE_API_KEY: "private" } });
+    expect(result).toContain("(via exa):\n- Псков — https://x.test/forecast\n  Снег & ветер");
+    expect(result).not.toContain("/2");
+    expect(seen).toHaveLength(3);
+    const req = seen[2];
+    expect(req?.url).toBe("https://mcp.exa.ai/mcp");
+    expect(req?.headers.has("X-Subscription-Token")).toBe(false);
+    expect(req?.headers.has("Authorization")).toBe(false);
+    expect(JSON.parse(req?.body ?? "")).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "web_search_exa", arguments: { query, numResults: 1 } },
+    });
+  });
+
+  test("Exa JSON results are bounded, malformed replies never pass through", async () => {
+    for (const [id, expected] of [
+      [1, "via exa"],
+      [2, "exa: unrecognised response"],
+    ] as const) {
+      const { fetch } = fakeFetch((_, n) =>
+        n === 1
+          ? html("bad", 403)
+          : json({
+              id,
+              jsonrpc: "2.0",
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: `Title: Hit\nURL: https://x.test/a\nText: ${"a".repeat(3000)}`,
+                  },
+                ],
+              },
+            }),
+      );
+      const result = await searchWeb("q", 1, { env: {}, fetch });
+      expect(result).toContain(expected);
+      expect(result.length).toBeLessThan(1100);
+    }
+  });
+
+  test("cancellation after the first request prevents further providers", async () => {
+    const controller = new AbortController();
+    const { fetch, seen } = fakeFetch(() => {
+      controller.abort();
+      return html("blocked", 403);
+    });
+    await expect(
+      searchWeb("q", 1, { env: {}, fetch, signal: controller.signal }),
+    ).rejects.toThrow();
+    expect(seen).toHaveLength(1);
   });
 
   test("no backend available gives an actionable message", async () => {
@@ -188,7 +261,7 @@ describe("searchWeb (PY test_websearch)", () => {
     );
     const out = await searchWeb("hi", 5, { env: { TAVILY_API_KEY: "tvly-SECRET-KEY" }, fetch });
     expect(out).toBe(
-      "Web search failed on every configured backend: tavily: HTTP 401; duckduckgo: HTTP 500",
+      "Web search failed on every configured backend: tavily: HTTP 401; duckduckgo: HTTP 500; exa: HTTP 500",
     );
     expect(out).not.toContain("SECRET");
   });
@@ -199,7 +272,7 @@ describe("searchWeb (PY test_websearch)", () => {
     });
     const out = await searchWeb("hi", 5, { env: { BRAVE_API_KEY: "brave-SECRET" }, fetch });
     expect(out).toBe(
-      "Web search failed on every configured backend: brave: TypeError; duckduckgo: TypeError",
+      "Web search failed on every configured backend: brave: TypeError; duckduckgo: TypeError; exa: TypeError",
     );
   });
 
@@ -222,7 +295,7 @@ describe("searchWeb (PY test_websearch)", () => {
     const out = await searchWeb("hi", 5, { env: { TAVILY_API_KEY: "t" }, fetch });
     expect(out).toBe(
       "Web search failed on every configured backend: tavily: response too large; " +
-        "duckduckgo: unrecognised response",
+        "duckduckgo: unrecognised response; exa: unrecognised response",
     );
   });
 });
@@ -244,6 +317,64 @@ describe("web_search tool", () => {
     state: newToolState(),
     sandbox: new LocalSandbox(),
     emit: () => {},
+  });
+
+  test("going offline during a search prevents the next request", async () => {
+    let offline = false;
+    const { fetch, seen } = fakeFetch(() => {
+      offline = true;
+      return html("blocked", 403);
+    });
+    const tool = makeWebSearch({ env: {}, fetch, offline: () => offline });
+    for (let i = 0; i < 2; i++) {
+      const out = await tool.invoke(ctx(), { query: "q" });
+      expect(out.isError).toBe(true);
+      expect(JSON.stringify(out)).toContain("offline mode");
+    }
+    expect(seen).toHaveLength(1);
+  });
+
+  test("switching offline also blocks a same-origin redirect", async () => {
+    let offline = false;
+    const { fetch, seen } = fakeFetch(() => {
+      offline = true;
+      return new Response(null, { status: 307, headers: { location: "/redirect" } });
+    });
+    const out = await makeWebSearch({ env: {}, fetch, offline: () => offline }).invoke(ctx(), {
+      query: "q",
+    });
+    expect(out.isError).toBe(true);
+    expect(JSON.stringify(out)).toContain("offline mode");
+    expect(seen).toHaveLength(1);
+  });
+
+  test("Exa streams are capped even if no message was completed", async () => {
+    const { fetch } = fakeFetch((_, n) =>
+      n === 1
+        ? html("blocked", 403)
+        : new Response(`data: ${"a".repeat(1_100_000)}`, {
+            headers: { "content-type": "text/event-stream" },
+          }),
+    );
+    const out = await makeWebSearch({ env: {}, fetch }).invoke(ctx(), { query: "q" });
+    expect(out.isError).toBe(true);
+    expect(JSON.stringify(out)).toContain("exa: response too large");
+  });
+
+  test("an MCP error is a failed step with no provider response text", async () => {
+    const { fetch } = fakeFetch((_, n) =>
+      n === 1
+        ? html("blocked", 403)
+        : json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { isError: true, content: [{ type: "text", text: "SECRET" }] },
+          }),
+    );
+    const out = await makeWebSearch({ env: {}, fetch }).invoke(ctx(), { query: "q" });
+    expect(out.isError).toBe(true);
+    expect(JSON.stringify(out)).toContain("exa: search failed");
+    expect(JSON.stringify(out)).not.toContain("SECRET");
   });
 
   test("schema, default max_results and plain-text result", async () => {

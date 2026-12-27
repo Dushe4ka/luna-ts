@@ -559,20 +559,25 @@ describe("approval of mutating MCP tools (decision 2026-12-06)", () => {
     );
   });
 
-  test("--yes (yolo) runs a mutating MCP tool without asking", async () => {
-    projectMcp({ echo: echoSpec("yolo") });
-    const fake = new FakeProvider([
-      FakeProvider.call("echo_echo", { text: "да" }, "c1"),
-      FakeProvider.text("done"),
-    ]);
-    const { requests, approver } = recording();
-    const bundle = await buildAgent(config({ yolo: true }), { provider: fake, env, approver });
-    bundles.push(bundle);
-    pidOf("yolo");
-    const events = await turn(bundle);
-    expect(requests).toEqual([]);
-    expect(toolResults(events)).toEqual([{ name: "echo_echo", ok: true }]);
-  });
+  for (const access of ["auto", "full"] as const) {
+    test(`mutating MCP tool in ${access}: ${access === "auto" ? "asks" : "runs without asking"}`, async () => {
+      projectMcp({ echo: echoSpec(access) });
+      const fake = new FakeProvider([
+        FakeProvider.call("echo_echo", { text: "да" }, "c1"),
+        FakeProvider.text("done"),
+      ]);
+      const { requests, approver } = recording();
+      const cfg = config(access === "auto" ? { yolo: true } : { access });
+      const bundle = await buildAgent(cfg, { provider: fake, env, approver });
+      bundles.push(bundle);
+      pidOf(access);
+      const events = await turn(bundle);
+      const expected = access === "auto" ? ["echo_echo"] : [];
+      expect(requests.map((r) => r.name)).toEqual(expected);
+      expect(asked(events)).toEqual(expected);
+      expect(toolResults(events)).toEqual([{ name: "echo_echo", ok: true }]);
+    });
+  }
 });
 
 describe("rebuilds reuse running MCP servers", () => {

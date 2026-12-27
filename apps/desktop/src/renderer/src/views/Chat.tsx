@@ -88,6 +88,8 @@ export function Chat({
   workdir,
   readOnly,
   status,
+  queueRevision,
+  noticeRunId,
   interrupted = false,
   hasChangesTab = false,
   openExternal,
@@ -98,7 +100,12 @@ export function Chat({
   onCheckConnection,
   fileExists,
 }: ChatProps) {
-  const session = useSession(cache, sessionId, workdir, { readOnly, status });
+  const session = useSession(cache, sessionId, workdir, {
+    readOnly,
+    status,
+    queueRevision,
+    noticeRunId,
+  });
   useCanvasRefresh(sessionId, session);
   const { view, decide } = session;
   const scheduleCards = useChatSchedules(

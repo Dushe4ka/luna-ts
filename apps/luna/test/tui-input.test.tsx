@@ -306,16 +306,18 @@ describe("отправка и правила хода", () => {
     });
   });
 
-  test("во время хода read-команда уходит, сообщение отклоняется текстом Python", async () => {
+  test("во время хода текст и /queue уходят контроллеру, /undo остаётся недоступной", async () => {
     await withInput({ commands: CMDS, busy: true }, async (setup, calls) => {
       await type(setup, "/usage");
       await press(setup, () => setup.mockInput.pressEnter());
       await type(setup, "hello");
       await press(setup, () => setup.mockInput.pressEnter());
+      await type(setup, "/queue");
+      await press(setup, () => setup.mockInput.pressEnter());
       await type(setup, "/undo");
       await press(setup, () => setup.mockInput.pressEnter());
-      expect(calls.submitted).toEqual(["/usage"]);
-      expect(calls.refused).toEqual(["Дождитесь окончания ответа.", "Дождитесь окончания ответа."]);
+      expect(calls.submitted).toEqual(["/usage", "hello", "/queue"]);
+      expect(calls.refused).toEqual(["Дождитесь окончания ответа."]);
     });
   });
 

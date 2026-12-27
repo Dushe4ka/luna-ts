@@ -16,7 +16,7 @@ import type { SessionStatusRow, StreamEvent, TaskStatus } from "@luna/protocol";
 import type { Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { overviewAccess } from "../config/config.ts";
-import type { StatusFields } from "../session-state.ts";
+import type { RunNotice, StatusFields } from "../session-state.ts";
 import type { ServerState } from "./app.ts";
 import { taskTree } from "./review.ts";
 import type { RuntimeRegistry } from "./runtime.ts";
@@ -49,11 +49,28 @@ export function sessionTitle(info: SessionInfo): string {
   return info.title || (taskTree(info) ? "Новая задача" : "(new session)");
 }
 
+/** В общем чате источник задаёт ход. Для расписания адресат и notify уже учтены в silent. */
+function runNotice(run: RunInfo): RunNotice {
+  const notice: RunNotice = { noticeRunId: run.runId };
+  if (run.silent || (run.telegram && !run.scheduled)) notice.silent = true;
+  else if (run.scheduled && run.status === "done" && run.finished !== null) {
+    notice.noticeFinishedAt = run.finished;
+    notice.scheduledTitle = run.label;
+    if (run.scheduled === "reminder") notice.reminder = true;
+  }
+  return notice;
+}
+
 /** Строки статусов сессий и подписчики потока `/stream`. */
 export class StatusHub {
   private readonly deps: StatusHubDeps;
   /** Последняя опубликованная строка каждой сессии. */
   private readonly rows = new Map<string, SessionStatusRow>();
+  private readonly queueVersions = new Map<string, number>();
+  queueChanged(id: string): void {
+    this.queueVersions.set(id, (this.queueVersions.get(id) ?? 0) + 1);
+    this.refresh(id);
+  }
   /** Буфер AgentManager может пережить удаление и повторное использование того же id. */
   private readonly removedRuns = new WeakSet<RunInfo>();
   private readonly subscribers = new Set<(event: StreamEvent) => void>();
@@ -130,11 +147,14 @@ export class StatusHub {
       status,
       updated: info.updated,
     };
-    const run = this.deps.manager.get(info.id);
-    if (run?.silent) row.silent = true;
-    else if (status === "done" && run?.scheduled && run.status === "done") {
-      row.scheduledTitle = run.label;
-      if (run.scheduled === "reminder") row.reminder = true;
+    const revision = this.queueVersions.get(info.id);
+    if (revision) row.queueRevision = revision;
+    if (status !== "idle") {
+      const run = this.deps.manager.get(info.id);
+      if (run?.telegram && !run.scheduled && run.finished === null && !this.removedRuns.has(run))
+        row.activeChannel = "telegram";
+      const notice = run && !this.removedRuns.has(run) ? runNotice(run) : fields?.notice;
+      if (notice) Object.assign(row, notice);
     }
     if (thread) row.thread = thread;
     const tree = taskTree(info);
@@ -292,10 +312,10 @@ export class StatusHub {
       if (info.finished !== null) {
         this.started.delete(id);
         const error = this.failure(info);
-        store.markFinished(id, workdir, error === null ? "done" : "error", error);
+        store.markFinished(id, workdir, error === null ? "done" : "error", error, runNotice(info));
       } else if (!this.started.has(id)) {
         this.started.add(id);
-        store.markStarted(id, workdir, info.started);
+        store.markStarted(id, workdir, info.started, runNotice(info));
       }
     }
     this.refresh(id);
@@ -342,6 +362,7 @@ export class StatusHub {
 
   /** Сессия удалена. */
   removed(sessionId: string): void {
+    this.queueVersions.delete(sessionId);
     this.rows.delete(sessionId);
     this.started.delete(sessionId);
     this.spoken.delete(sessionId);

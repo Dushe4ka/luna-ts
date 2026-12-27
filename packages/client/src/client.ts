@@ -18,6 +18,8 @@ import {
   CanvasId,
   CanvasList,
   CanvasVersion,
+  ChannelChange,
+  ChannelStatus,
   type CommandInfo,
   type CommandResultWire,
   ConversationFork,
@@ -29,6 +31,7 @@ import {
   Material,
   MaterialList,
   type MaterialReading,
+  MessageQueue,
   OcrIds,
   OcrPages,
   OcrPreparation,
@@ -67,6 +70,7 @@ import {
   parseSettings,
   parseSettingsPatch,
   pyTruthy,
+  QueueAction,
   Review,
   ReviewAction,
   ReviewQuery,
@@ -112,6 +116,7 @@ export type {
   Material,
   MaterialErrorCode,
   MaterialList,
+  MessageQueue,
   Permissions,
   PortableProfile,
   ProfileBinding,
@@ -128,6 +133,8 @@ export type {
   ProviderCheckRequest,
   ProviderEntry,
   ProviderModelsRequest,
+  QueueAction,
+  QueueItem,
   SessionStatusRow,
   Settings,
   SettingsPatch,
@@ -160,6 +167,8 @@ export interface LunaClientOptions {
 }
 
 export interface MaterialSendOptions {
+  /** Ожидаемый reviewId при отправке. null требует чата без привязки к профилю. */
+  expectedProfile?: string | null;
   materialIds?: readonly string[];
   materialReadings?: Readonly<Record<string, MaterialReading>>;
   clientMessageId?: string;
@@ -173,8 +182,6 @@ export interface SendOptions extends MaterialSendOptions {
   reloadAfter?: boolean;
   /** Первое сообщение со сводкой, без подстановок команд и упоминаний. */
   literalSummary?: boolean;
-  /** Ожидаемый reviewId при отправке. null требует чата без привязки к профилю. */
-  expectedProfile?: string | null;
   /** Отмена чтения: поток тихо заканчивается, ответ закрывается. Ход на сервере не отменяет. */
   signal?: AbortSignal;
 }
@@ -292,6 +299,13 @@ const canvasDelta = canvasRef.or(CanvasDoc).array().max(CANVAS_DOC_LIMIT);
 
 /** Сегмент пути: id сессии не может уйти в соседний маршрут. */
 const seg = (value: string): string => encodeURIComponent(value);
+
+function queueSnapshot(sessionId: string, data: JsonObject): MessageQueue {
+  const queue = validated(MessageQueue, data, "message queue");
+  if (queue.sessionId !== sessionId || (sessionId === "_" && queue.items.length > 0))
+    throw new ServerError("unexpected message queue for session");
+  return queue;
+}
 
 function profilesPath(id: string | null): string {
   return id === null ? "/settings/profiles" : `/sessions/${seg(id)}/profiles`;
@@ -546,9 +560,13 @@ export class LunaClient {
     );
   }
 
-  /** Создать сессию в личной папке («Личное»): сервер сам выбирает папку и возвращает её. */
-  async createPersonalSession(options: SessionOptions = {}): Promise<PersonalSession> {
+  /** Сервер выбирает папку. expectedPersonalDir фиксирует показанный клиентом канонический путь. */
+  async createPersonalSession(
+    options: SessionOptions & { expectedPersonalDir?: string } = {},
+  ): Promise<PersonalSession> {
     const body = sessionBody({ personal: true }, options);
+    if (options.expectedPersonalDir !== undefined)
+      body.expected_personal_dir = options.expectedPersonalDir;
     const data = await this.json("POST", "/sessions", { body });
     const id = field(data, "id");
     const workdir = field(data, "workdir");
@@ -692,6 +710,20 @@ export class LunaClient {
     ) as JsonObject[];
   }
 
+  /** Очередь чата. Идентификатор «_» позволяет прочитать общий режим без открытой сессии. */
+  async messageQueue(sessionId: string): Promise<MessageQueue> {
+    const data = await this.json("GET", `/sessions/${seg(sessionId)}/queue`);
+    return queueSnapshot(sessionId, data);
+  }
+
+  async queueAction(sessionId: string, action: QueueAction): Promise<MessageQueue> {
+    const body = validated(QueueAction, action, "queue action");
+    if (sessionId === "_" && body.action !== "mode")
+      throw new ServerError("only the queue mode can be changed without a session");
+    const data = await this.json("POST", `/sessions/${seg(sessionId)}/queue`, { body });
+    return queueSnapshot(sessionId, data);
+  }
+
   /** Вызывается один раз при закрытии окна, без загрузки самих задач. */
   async hasActiveSchedules(): Promise<boolean> {
     const { count } = await this.json("GET", "/planner/count", { query: { active: "1" } }, 1500);
@@ -708,6 +740,27 @@ export class LunaClient {
     if (typeof data.count !== "number") throw new ServerError("malformed schedule count");
     return data.count;
   }
+  async channels(): Promise<ChannelStatus> {
+    return validated(
+      ChannelStatus,
+      await this.json("GET", "/channels", { query: { control: "1" } }),
+      "channels",
+    );
+  }
+
+  async channel(change: ChannelChange): Promise<ChannelStatus> {
+    const body = validated(ChannelChange, change, "channel action");
+    return validated(
+      ChannelStatus,
+      await this.json("POST", "/channels", { body, query: { control: "1" } }, 30000),
+      "channels",
+    );
+  }
+
+  async retryDelivery(runId: string, attempt: number): Promise<void> {
+    await this.json("POST", `/planner/runs/${seg(runId)}/retry`, { body: { attempt } }, 30000);
+  }
+
   async planner(): Promise<PlannerData> {
     return validated(PlannerData, await this.json("GET", "/planner"), "planner");
   }
@@ -1141,8 +1194,12 @@ export class LunaClient {
   }
 
   /** Отменить идущий ход. */
-  async cancel(sessionId: string): Promise<boolean> {
-    const data = await this.json("POST", `/sessions/${seg(sessionId)}/cancel`);
+  async cancel(sessionId: string, expectedRunId?: string): Promise<boolean> {
+    const data = await this.json(
+      "POST",
+      `/sessions/${seg(sessionId)}/cancel`,
+      expectedRunId === undefined ? {} : { query: { expected_run: expectedRunId } },
+    );
     return pyTruthy(field(data, "cancelled"));
   }
 
@@ -1190,7 +1247,14 @@ export class LunaClient {
   ): Promise<JsonObject> {
     const path = `/sessions/${seg(sessionId)}/background`;
     return this.json("POST", path, {
-      body: { content: text, workdir, ...materialFields(options) },
+      body: {
+        content: text,
+        workdir,
+        ...materialFields(options),
+        ...(options.expectedProfile === undefined
+          ? {}
+          : { expected_profile: options.expectedProfile }),
+      },
     });
   }
 
@@ -1309,7 +1373,7 @@ export class LunaClient {
 
   private init(method: string, spec: RequestSpec, call: Call): RequestInit {
     const headers: Record<string, string> = { ...this.headers };
-    const init: RequestInit = { method, headers, signal: call.signal };
+    const init: RequestInit = { method, headers, signal: call.signal, redirect: "error" };
     if ("file" in spec) {
       headers["Content-Type"] = spec.file.type || "application/octet-stream";
       init.body = spec.file;

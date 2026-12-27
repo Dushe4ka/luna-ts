@@ -14,9 +14,11 @@ import {
   type SlotGate,
   userConfigDir,
 } from "@luna/core";
-import { PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
+import { ChannelChange, PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import pkg from "../../package.json" with { type: "json" };
+import { type ChannelOptions, Gateway } from "../channels/gateway.ts";
 import { loadConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { bypassProxyFor } from "../noproxy.ts";
@@ -29,6 +31,7 @@ import { detachedNotices } from "./detached-notice.ts";
 import { extensionRoutes } from "./extensions.ts";
 import { registerForks } from "./forks.ts";
 import { type MaterialExtractor, MaterialJobs, materialRoutes } from "./materials.ts";
+import { ChatQueue, queueRoutes } from "./message-queue.ts";
 import { type OcrPolicy, OcrService, ocrRoutes } from "./ocr.ts";
 import { permissionRoutes } from "./permissions.ts";
 import { Planner, plannerRoutes } from "./planner.ts";
@@ -52,6 +55,7 @@ import {
   RUN_DONE,
   type TurnDeps,
   turnRoutes,
+  usesSessionAgent,
 } from "./turns.ts";
 
 type Env = Record<string, string | undefined>;
@@ -66,6 +70,8 @@ export interface ServerState {
   readonly materialJobs: MaterialJobs;
   readonly ocr: OcrService;
   readonly planner: Planner;
+  readonly channels: Gateway;
+  readonly messageQueue: ChatQueue;
   readonly manager: AgentManager;
   readonly runtimes: RuntimeRegistry;
   /** `null` — проверки доверия нет (тесты, встраивание). */
@@ -95,6 +101,7 @@ export interface ServerState {
 export type LunaApp = Hono & { readonly state: ServerState };
 
 export interface CreateAppOptions {
+  channels?: ChannelOptions;
   /** Bearer-токен, без которого сервер отвечает `401`. */
   token: string;
   /** Собирает бандл агента сессии (см. `makeSessionBuild`). */
@@ -151,7 +158,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   }
   const log = opts.log ?? new EventLog(dbPath(opts.env));
   const materials = log.materialStore();
-  materials.recover();
+  materials.recover(() => log.channels().pendingMaterialIds());
   const materialJobs = new MaterialJobs(materials, opts.materialExtractor);
   let state: ServerState;
   const manager = new AgentManager({
@@ -164,12 +171,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     async (runtime) => {
       runtime.scheduleTask = (input, turnId, delayMs) =>
         planner.create(state, runtime, input, "chat", turnId, delayMs);
-      runtime.scheduleManagement = {
-        session: runtime.session,
-        list: () => planner.chatTasks(state, runtime),
-        change: (id, change, confirmed, delayMs) =>
-          planner.changeFromChat(state, runtime, id, change, confirmed, delayMs),
-      };
+      runtime.scheduleManagement = planner.management(state, runtime.session, () => runtime);
       return opts.build(runtime);
     },
     {
@@ -182,6 +184,12 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   );
   const trustCheck = withTaskTrust(opts.trustCheck, log);
   state = {
+    get messageQueue() {
+      return messageQueue;
+    },
+    get channels() {
+      return channels;
+    },
     reviewing: new Map(),
     reviewGit,
     planner,
@@ -203,6 +211,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     finishing: new Set(),
     ownsLog: opts.log === undefined,
   };
+  const messageQueue: ChatQueue = new ChatQueue(state);
+  const channels: Gateway = new Gateway(state, opts.channels);
+  planner.setDelivery(channels.delivery);
   const notify = detachedNotices(opts.env, opts.token);
   state.onRunDone = (info) => {
     onDone(state, info);
@@ -234,6 +245,26 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     state.planner.checkClock(state);
     return c.json({ ok: true, version: pkg.version, protocol: PROTOCOL_VERSION });
   });
+  // Клиенты D9.1 строго проверяют ответ и не знают поля control.
+  function channelStatus(status: ReturnType<Gateway["status"]>, control?: string) {
+    if (control === "1") return status;
+    const { control: _, ...legacy } = status;
+    return legacy;
+  }
+  app.get("/channels", (c) => c.json(channelStatus(channels.status(), c.req.query("control"))));
+  app.post("/channels", bodyLimit({ maxSize: 64 * 1024 }), async (c) => {
+    const parsed = ChannelChange.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "bad_request" }, 400);
+    try {
+      const status = await channels.change(parsed.data);
+      return c.json(channelStatus(status, c.req.query("control")));
+    } catch {
+      return c.json(
+        { error: "channel_change_failed", detail: "Проверьте подключение и доступ к проектам." },
+        400,
+      );
+    }
+  });
   sessionRoutes(app, state);
   registerForks(app, state);
   canvasRoutes(app, state);
@@ -246,6 +277,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   sourceRoutes(app, state);
   ocrRoutes(app, state);
   credentialRoutes(app, state);
+  queueRoutes(app, state);
   turnRoutes(app, state);
   stateRoutes(app, state);
   commandRoutes(app, state);
@@ -262,6 +294,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     console.error(`luna server: unhandled ${err.name} on ${c.req.method} ${c.req.path}`);
     return c.json({ error: "internal_error" }, 500);
   });
+  messageQueue.start();
   return Object.assign(app, { state });
 }
 
@@ -283,7 +316,7 @@ async function finished(
         // Python `contextlib.suppress(Exception)`: сессию могли удалить
       }
     }
-    if (runtime === null) return;
+    if (runtime === null || !usesSessionAgent(info)) return;
     if (events.some((e) => e.event === "reload_requested")) runtime.reloadRequested = true;
     try {
       await runtime.afterTurn(!!info.scheduled);
@@ -294,6 +327,8 @@ async function finished(
     }
   } finally {
     state.runtimes.finishing.delete(info.sessionId);
+    state.messageQueue.finished(info);
+    state.channels.sessionIdle(info.sessionId);
   }
 }
 
@@ -319,6 +354,8 @@ function onDone(state: ServerState, info: RunInfo): void {
  */
 export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
+  state.messageQueue.stop();
+  state.channels.stop();
   state.planner.stop();
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
@@ -326,6 +363,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   await state.ocr.stop();
   await state.manager.shutdown();
   await state.planner.settled();
+  await state.channels.settled();
   while (state.finishing.size > 0) await Promise.allSettled([...state.finishing]);
   await state.runtimes.aclose();
   // фоновый анализ, который успел запустить последний запуск субагента

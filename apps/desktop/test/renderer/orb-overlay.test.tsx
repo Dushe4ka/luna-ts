@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { expect, test } from "bun:test";
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import { Overlay } from "../../src/renderer/src/orb/Overlay.tsx";
 import { DEFAULT_ORB, type OrbCommand, type OrbEvent, orbPrefs } from "../../src/shared/orb.ts";
 import { withDom, withLunaMock } from "./setup.ts";
@@ -27,6 +27,7 @@ function setup() {
   const receive = (event: OrbEvent) => act(() => notify(event));
   const field = ui.getByRole("textbox") as HTMLTextAreaElement;
   const change = (value: string) => {
+    field.focus();
     fireEvent.change(field, { target: { value } });
     fireEvent.keyUp(field, { key: "Unidentified" });
   };
@@ -40,6 +41,200 @@ function setup() {
   };
   return { ui, field, receive, change, drop, send, commands };
 }
+test("мини ждёт режима отправки для занятого чата", () => {
+  const { ui, commands, field, change, receive } = setup();
+  receive({ type: "queueState", view: { queue: null, error: null, pending: false } });
+  receive({
+    type: "snapshot",
+    data: {
+      status: "working",
+      prefs: DEFAULT_ORB,
+      answer: "",
+      visible: false,
+      paused: false,
+      view: "input",
+      ticket: 0,
+      paste: "",
+    },
+  });
+  change("черновик");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(ui.queryByText(/попадёт в очередь/)).toBeNull();
+  expect(ui.queryByRole("button", { name: "Отправить сейчас" })).toBeNull();
+  expect(field.value).toBe("черновик");
+  expect(commands.some((c) => c.type === "send")).toBe(false);
+});
+
+test("мини сохраняет режим кнопки до чтения вложения и отправки через IPC", async () => {
+  const { ui, commands, change, receive } = setup();
+  const mode = (mode: "queue" | "interrupt") =>
+    receive({
+      type: "queueState",
+      view: {
+        queue: { sessionId: "mini", mode, paused: false, items: [] },
+        pending: false,
+        error: null,
+      },
+    });
+  receive({
+    type: "snapshot",
+    data: {
+      status: "working",
+      prefs: DEFAULT_ORB,
+      answer: "",
+      visible: false,
+      paused: false,
+      view: "input",
+      ticket: 0,
+      paste: "",
+    },
+  });
+  mode("queue");
+  change("   ");
+  expect(ui.container.querySelector(".mq, .mq-strip, .mq-count, .mq-now")).toBeNull();
+  expect(ui.queryByRole("button", { name: "Отправить сейчас" })).toBeNull();
+  change("не прерывай");
+  const bytes = Promise.withResolvers<ArrayBuffer>();
+  const file = new File(["a"], "note.txt");
+  Object.defineProperty(file, "arrayBuffer", { value: () => bytes.promise });
+  const picker = ui.container.querySelector('input[type="file"]');
+  if (!picker) throw Error("Нет поля вложений");
+  fireEvent.change(picker, { target: { files: [file] } });
+  fireEvent.click(ui.getByRole("button", { name: "В очередь" }));
+  expect(commands.some((c) => c.type === "send")).toBe(false);
+  mode("interrupt");
+  await act(async () => bytes.resolve(new ArrayBuffer(1)));
+  expect(commands.find((c) => c.type === "send")).toMatchObject({
+    sessionId: "mini",
+    expectedMode: "queue",
+    text: "не прерывай",
+    attachments: [{ name: "note.txt" }],
+  });
+});
+
+test("мини передаёт действия очереди с привязкой к сессии и оставляет текст как есть", () => {
+  const { ui, commands, change, receive } = setup();
+  const queue = {
+    sessionId: "mini",
+    mode: "queue" as const,
+    paused: true,
+    items: [{ id: 7, content: "из чата", source: "desktop" as const, attachments: 1, now: false }],
+  };
+  receive({ type: "queueState", view: { queue, pending: false, error: null } });
+  const paused = ui.getByRole("button", { name: "На паузе · 1", expanded: false });
+  expect(ui.container.querySelector(".mq-strip .mq-count")).toBe(paused);
+  expect(ui.queryByRole("button", { name: "Возобновить" })).toBeNull();
+  expect(ui.queryByRole("button", { name: "Очистить" })).toBeNull();
+  expect(ui.queryByRole("list", { name: "Сообщения в очереди" })).toBeNull();
+  paused.focus();
+  fireEvent.click(paused, { detail: 0 });
+  expect(ui.getByRole("button", { name: "На паузе · 1", expanded: true })).toBeTruthy();
+  const panel = ui.getByRole("region", { name: "Очередь сообщений" });
+  expect(panel.matches("section.mq")).toBe(true);
+  expect(panel.getAttribute("tabindex")).toBe("-1");
+  expect(document.activeElement === panel).toBe(true);
+  fireEvent.keyDown(panel, { key: "Escape" });
+  expect(panel.hidden).toBe(true);
+  expect(paused.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement === paused).toBe(true);
+  expect(commands.some((c) => c.type === "close")).toBe(false);
+  fireEvent.click(paused, { detail: 0 });
+  expect(document.activeElement === panel).toBe(true);
+  fireEvent.click(ui.getByRole("button", { name: "Возобновить" }));
+  expect(commands.at(-1)).toEqual({
+    type: "queueAction",
+    sessionId: "mini",
+    action: { action: "resume" },
+  });
+  receive({
+    type: "queueState",
+    view: { queue: { ...queue, paused: false }, pending: false, error: null },
+  });
+  expect(ui.getByRole("button", { name: "В очереди · 1", expanded: true })).toBeTruthy();
+  expect(ui.getByRole("button", { name: "Пауза" })).toBeTruthy();
+  expect(ui.getByRole("button", { name: "Очистить" })).toBeTruthy();
+  fireEvent.click(ui.getByRole("button", { name: "Отправить сейчас" }));
+  expect(commands.at(-1)).toEqual({
+    type: "queueAction",
+    sessionId: "mini",
+    action: { action: "now", id: 7 },
+  });
+  change("  Напиши как есть  ");
+  fireEvent.keyDown(ui.getByRole("textbox"), { key: "Enter" });
+  expect(commands.at(-1)).toMatchObject({
+    type: "send",
+    sessionId: "mini",
+    text: "  Напиши как есть  ",
+  });
+  expect(commands.at(-1)).not.toHaveProperty("now");
+});
+
+test("мини разделяет отправку элемента очереди и текущего черновика", () => {
+  const { ui, commands, field, change, receive } = setup();
+  receive({
+    type: "queueState",
+    view: {
+      queue: {
+        sessionId: "mini",
+        mode: "queue",
+        paused: false,
+        items: [
+          { id: 4, content: "Первое", source: "desktop", attachments: 0, now: false },
+          { id: 9, content: "Второе", source: "orb", attachments: 1, now: false },
+        ],
+      },
+      pending: false,
+      error: null,
+    },
+  });
+  const toggle = (expanded: boolean) => ui.getByRole("button", { name: "В очереди · 2", expanded });
+  expect(ui.container.querySelector(".mq-strip .mq-count")).toBe(toggle(false));
+  expect(ui.container.querySelector(".mq")).toBeNull();
+  expect(ui.queryByRole("button", { name: "Пауза" })).toBeNull();
+  expect(ui.queryByRole("button", { name: "Очистить" })).toBeNull();
+  expect(ui.queryByRole("button", { name: "Отправить черновик сейчас" })).toBeNull();
+  const draft = "  Вопрос\nс продолжением  ";
+  change(draft);
+  expect(ui.queryByRole("button", { name: "Отправить сейчас" })).toBeNull();
+  expect(ui.getByRole("button", { name: "Отправить черновик сейчас" })).toBeTruthy();
+  fireEvent.click(toggle(false));
+  const panel = ui.getByRole("region", { name: "Очередь сообщений" });
+  const list = within(panel).getByRole("list", { name: "Сообщения в очереди" });
+  expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+  expect(within(list).getAllByRole("button", { name: "Отправить сейчас" })).toHaveLength(2);
+  const second = within(list).getByText("Второе").closest("li");
+  if (!second) throw Error("Нет второго элемента очереди");
+  fireEvent.click(within(second).getByRole("button", { name: "Отправить сейчас" }));
+  expect(commands.at(-1)).toEqual({
+    type: "queueAction",
+    sessionId: "mini",
+    action: { action: "now", id: 9 },
+  });
+  expect(field.value).toBe(draft);
+  fireEvent.click(within(second).getByRole("button", { name: "Изменить" }));
+  const editor = ui.getByRole("textbox", { name: "Текст сообщения в очереди" });
+  editor.focus();
+  fireEvent.change(editor, { target: { value: "  Не сохранено  " } });
+  fireEvent.keyUp(editor, { key: "Unidentified" });
+  fireEvent.click(toggle(true));
+  expect(ui.container.querySelector(".mq-strip .mq-count")).toBe(toggle(false));
+  expect(ui.container.querySelector(".mq[hidden]")).toBe(panel);
+  expect(ui.queryByRole("region", { name: "Очередь сообщений" })).toBeNull();
+  expect(ui.queryByRole("button", { name: "Сохранить" })).toBeNull();
+  fireEvent.click(toggle(false));
+  expect(ui.getByRole("textbox", { name: "Текст сообщения в очереди" })).toHaveProperty(
+    "value",
+    "  Не сохранено  ",
+  );
+  expect(commands.filter((c) => c.type === "queueAction")).toHaveLength(1);
+  fireEvent.click(toggle(true));
+  fireEvent.click(ui.getByRole("button", { name: "Отправить черновик сейчас" }));
+  expect(commands.filter((c) => c.type === "send")).toMatchObject([
+    { sessionId: "mini", expectedMode: "queue", now: true, text: draft },
+  ]);
+  expect(field.value).toBe("");
+});
+
 test("Enter сразу очищает текст, отказ восстанавливает сообщение", () => {
   const { field, commands, change, receive } = setup();
   change("первое");
@@ -52,13 +247,16 @@ test("Enter сразу очищает текст, отказ восстанав�
   expect(field.value).toBe("первое");
 });
 test("поздний отказ не перезаписывает следующий черновик", () => {
-  const { field, change, send, receive } = setup();
+  const { ui, field, change, send, receive } = setup();
   change("первое");
   const id = send();
   expect(field.value).toBe("");
   change("следующее");
   receive({ type: "accepted", id, ok: false });
   expect(field.value).toBe("следующее");
+  fireEvent.click(ui.getByRole("button", { name: "Поменять местами" }));
+  expect(field.value).toBe("первое");
+  expect(ui.getByText("следующее")).toBeTruthy();
 });
 test("подтверждение освобождает только отправленный черновик", async () => {
   const { ui, change, drop, receive, commands, field } = setup();

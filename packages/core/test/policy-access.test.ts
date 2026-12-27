@@ -68,11 +68,144 @@ describe("уровни доступа", () => {
     s.done();
   });
 
-  test("auto: всё в проекте без вопроса, кроме правил ask", () => {
-    const s = setup("auto", { ask: ["execute:rm *"] });
-    expect(s.policy.check(tool("execute"), { command: "bun test" }).action).toBe("allow");
-    expect(s.policy.check(tool("execute"), { command: "rm -rf x" }).action).toBe("ask");
-    s.done();
+  test("auto: пользовательский approvalTools действует и для дочерней политики", () => {
+    const approvalTools = new Set(["custom_flow", "read_file"]);
+    const parent = new Policy({ access: "auto", approvalTools });
+    for (const policy of [parent, parent.child(), new Policy({ yolo: true, approvalTools })]) {
+      for (const name of approvalTools) {
+        expect(policy.check(tool(name), {})).toMatchObject({ action: "ask", request: { name } });
+      }
+      expect(policy.check(tool("ls"), {}).action).toBe("allow");
+      expect(policy.check(tool("delete"), { path: "a" }).action).toBe("ask");
+      expect(policy.check(tool("execute"), { command: "git push" }).action).toBe("ask");
+    }
+  });
+
+  test("auto: requiresApproval сохраняет вопрос и для обычных правок и команд", () => {
+    const policy = new Policy({ access: "auto" });
+    for (const name of ["write_file", "edit_file", "execute"]) {
+      const args = name === "execute" ? { command: "ls" } : { file_path: "a.txt" };
+      expect(policy.check(tool(name, { requiresApproval: true }), args).action).toBe("ask");
+    }
+  });
+
+  test("auto: обычные правки и простые команды проходят без вопроса", () => {
+    const policy = new Policy({ access: "auto" });
+    for (const name of ["write_file", "edit_file"]) {
+      expect(policy.check(tool(name), { file_path: "src/a.ts" }).action).toBe("allow");
+    }
+    for (const command of [
+      "pwd",
+      "ls -la",
+      "git status",
+      "git  diff\t--stat",
+      "bun test",
+      "pytest",
+      "echo hello",
+    ]) {
+      expect([command, policy.check(tool("execute"), { command }).action]).toEqual([
+        command,
+        "allow",
+      ]);
+    }
+  });
+
+  test.each([
+    "rm -rf build",
+    "git reset --hard",
+    "git diff --output=out",
+    "bun test --update-snapshots",
+    "unknown-tool",
+    "sudo ls",
+    "env git status",
+    "sh -c 'ls'",
+    "./ls",
+    "ls > out",
+    "ls && git status",
+    "ls\nrm file",
+    "git status | cat",
+    "echo $(pwd)",
+    "echo `pwd`",
+    "ls '",
+    "",
+  ])("auto: спрашивает о команде вне списка %p", (command) => {
+    const policy = new Policy({ access: "auto" });
+    expect(policy.check(tool("execute"), { command })).toMatchObject({
+      action: "ask",
+      request: { name: "execute", args: { command } },
+    });
+  });
+
+  test.each([
+    "curl https://example.invalid/",
+    "wget https://example.invalid/file",
+    "ssh example.invalid",
+    "scp a.txt example.invalid:/tmp/",
+    "git fetch origin",
+    "git push",
+    "npm install",
+    "bun install",
+    "git status && curl https://example.invalid/",
+  ])("auto и старый yolo спрашивают перед сетевой командой %p", (command) => {
+    for (const policy of [new Policy({ access: "auto" }), new Policy({ yolo: true })]) {
+      expect(policy.check(tool("execute"), { command })).toMatchObject({
+        action: "ask",
+        request: { name: "execute", args: { command } },
+      });
+    }
+  });
+
+  test("auto: разрешение одной сетевой команды не распространяется на другие", () => {
+    const rules = new Rules({ allow: ["execute:git fetch origin"], deny: ["execute:git push *"] });
+    const policy = new Policy({ access: "auto", rules });
+    const check = (command: string) => policy.check(tool("execute"), { command }).action;
+    expect(check("git fetch origin")).toBe("allow");
+    expect(check("git fetch upstream")).toBe("ask");
+    expect(check("git fetch origin && git push origin")).toBe("deny");
+  });
+
+  test("auto: правила пользователя, план и разовые подтверждения сохраняют приоритет", () => {
+    const rules = new Rules({
+      ask: ["execute:git status", "write:src/**"],
+      deny: ["execute:ls *", "delete:keep"],
+      allow: ["execute:my-check", "execute:ls *", "write:**"],
+    });
+    const policy = new Policy({ access: "auto", rules });
+    expect(policy.check(tool("execute"), { command: "git status" }).action).toBe("ask");
+    expect(policy.check(tool("execute"), { command: "ls" }).action).toBe("deny");
+    expect(policy.check(tool("execute"), { command: "my-check" }).action).toBe("allow");
+    expect(policy.check(tool("delete"), { path: "keep" }).action).toBe("deny");
+    expect(policy.check(tool("edit_file"), { file_path: "src/a" }).action).toBe("ask");
+    expect(policy.check(tool("write_file"), { file_path: ".luna.toml" }).action).toBe("ask");
+    const plan = new Policy({ access: "auto", planMode: true, rules });
+    expect(plan.check(tool("execute"), { command: "pwd" }).action).toBe("deny");
+    const review = tool("send_file", { reviewOperation: () => ({}), describe: () => "send" });
+    for (const access of ["auto", "full"] as const) {
+      expect(new Policy({ access }).check(review, {})).toMatchObject({
+        action: "ask",
+        request: { suggested_rule: "", description: "send" },
+      });
+    }
+  });
+
+  test("уровень чата меняется и для уже созданной дочерней политики", () => {
+    let level: AccessLevel = "ask";
+    const parent = new Policy({ access: () => level });
+    const child = parent.child();
+    for (const access of ["ask", "edits", "auto", "full", "ask"] as const) {
+      level = access;
+      for (const policy of [parent, child]) {
+        const guarded = access === "full" ? "allow" : "ask";
+        expect(policy.check(tool("delete"), { path: "old.txt" }).action).toBe(guarded);
+        expect(policy.check(tool("execute"), { command: "git clean -fd" }).action).toBe(guarded);
+        expect(
+          policy.check(tool("execute", { requiresApproval: true }), { command: "ls" }).action,
+        ).toBe(guarded);
+        expect(policy.check(tool("execute"), { command: "ls" }).action).toBe(
+          access === "ask" || access === "edits" ? "ask" : "allow",
+        );
+      }
+    }
   });
 
   test("full: правила ask не действуют, deny действует", () => {
@@ -276,6 +409,9 @@ describe("уровни доступа", () => {
 
   test("yolo без access — это auto", () => {
     expect(new Policy({ yolo: true }).level).toBe("auto");
+    for (const access of ["ask", "edits"] as const) {
+      expect(new Policy({ yolo: true, access }).level).toBe(access);
+    }
     expect(new Policy({}).level).toBe("ask");
   });
 });

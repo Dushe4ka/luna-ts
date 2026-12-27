@@ -221,6 +221,42 @@ function rawPath(args: Record<string, unknown>): unknown {
   return "";
 }
 
+// Только целые вызовы. Правило вида «git *» разрешило бы и смену состояния репозитория.
+// Штатный запуск тестов предполагает доверие к коду проекта.
+const AUTO_COMMANDS = new Set([
+  "pwd",
+  "ls",
+  "ls -l",
+  "ls -a",
+  "ls -la",
+  "ls -al",
+  "git status",
+  "git status -s",
+  "git status --short",
+  "git status --porcelain",
+  "git diff",
+  "git diff --stat",
+  "git diff --name-only",
+  "git diff --cached",
+  "git log --oneline",
+  "git branch --show-current",
+  "git ls-files",
+  "bun test",
+  "pytest",
+  "pytest -q",
+]);
+
+/** Rules.match уже проверил правила по сегментам. Для auto сохраняем все операторы,
+ * переводы строк, обёртки и подстановки, которые мог бы снять разбор shell. */
+function routineCommand(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  const line = command
+    .split(/[ \t]+/)
+    .filter(Boolean)
+    .join(" ");
+  return AUTO_COMMANDS.has(line) || /^echo [\w .-]+$/.test(line);
+}
+
 /** Решает на каждый вызов инструмента: выполнить, отказать или спросить человека. */
 export class Policy {
   readonly rules: Rules;
@@ -364,11 +400,15 @@ export class Policy {
       !isOutside(rel) &&
       isControlFile(rel, { delete: name === "delete" });
     if (!control && (match === "allow" || level === "full")) return { action: "allow" };
-    if (!control && level === "auto" && match !== "ask") return { action: "allow" };
-    if (!control && level === "edits" && match !== "ask" && EDIT_TOOLS.has(name) && !flagged) {
-      return { action: "allow" };
+    const auto = level === "auto";
+    if (!control && match !== "ask" && !flagged) {
+      if ((level === "edits" || auto) && EDIT_TOOLS.has(name)) return { action: "allow" };
+      if (auto && name === "execute" && routineCommand(arg(args, "command"))) {
+        return { action: "allow" };
+      }
     }
-    if (control || match === "ask" || needsApproval) {
+    // В auto пользовательский approvalTools дополняет базовые проверки удаления и команд.
+    if (control || match === "ask" || needsApproval || (auto && DEFAULT_APPROVAL.has(name))) {
       const request: ApprovalRequest = {
         call_id: "",
         name,

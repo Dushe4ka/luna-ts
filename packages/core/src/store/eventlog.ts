@@ -5,6 +5,7 @@ import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
+import { ChannelStore } from "./channel.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
 import { OcrStore } from "./ocr.ts";
 import { initPlannerSchema, PlannerStore } from "./planner.ts";
@@ -92,6 +93,11 @@ interface EventRow {
 const now = () => Date.now() / 1000;
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 16);
 
+// Условие taskTree в сервере. CASE защищает и построение индекса на старых данных.
+const HAS_TASK_TREE = `CASE WHEN json_valid(meta) THEN
+  json_extract(meta, '$.taskTree.workdir') = workdir
+  AND json_type(meta, '$.taskTree.projectRoot') = 'text' END`;
+
 /** Версия схемы БД (`PRAGMA user_version`); база фаз 1-3 имела 0. */
 export const DB_SCHEMA_VERSION = 1;
 
@@ -123,6 +129,12 @@ function parseMeta(raw: string | null): Record<string, unknown> {
 
 /** Append-only журнал сессий в SQLite (WAL, одна транзакция IMMEDIATE на запись). */
 export class EventLog {
+  private channelStore?: ChannelStore;
+  channels(): ChannelStore {
+    this.channelStore ??= new ChannelStore(this.db);
+    return this.channelStore;
+  }
+
   private readonly db: Database;
   private readonly path: string;
   private readonly canvases: CanvasStore;
@@ -143,7 +155,12 @@ export class EventLog {
         initCanvasSchema(db);
         initPlannerSchema(db);
       },
-      after: migrate,
+      after: (db) => {
+        migrate(db);
+        // В старых базах столбец meta появляется только при миграции.
+        db.run(`CREATE INDEX IF NOT EXISTS sessions_task_tree
+          ON sessions(workdir, updated, created) WHERE ${HAS_TASK_TREE}`);
+      },
     });
     this.canvases = new CanvasStore(this.db);
     this.schedules = new PlannerStore(this.db);
@@ -391,6 +408,17 @@ export class EventLog {
     return row ? toInfo(row) : null;
   }
 
+  /** Последняя сессия с привязкой рабочей копии в том же порядке, что и list. */
+  latestTaskTreeSession(workdir: AbsPath): SessionInfo | null {
+    const row = this.db
+      .query<SessionRow, [string]>(
+        `SELECT * FROM sessions WHERE workdir = ? AND ${HAS_TASK_TREE}
+         ORDER BY updated DESC, created DESC LIMIT 1`,
+      )
+      .get(workdir);
+    return row ? toInfo(row) : null;
+  }
+
   /** Сессии, недавно обновлённые первыми (все каталоги, если `workdir` не задан). */
   list(workdir?: AbsPath, limit = 100): SessionInfo[] {
     const where = workdir === undefined ? "" : "WHERE workdir = ? ";
@@ -577,6 +605,101 @@ export class EventLog {
         type: row.type as RecordType,
         payload: JSON.parse(row.payload) as Record<string, unknown>,
       }));
+  }
+
+  /** Завершённые пары от новых к старым. До отбора пары читаем только границы
+   * ходов и номера записей. Вложения, model_message и результаты инструментов
+   * не попадают в JS, даже если занимают мегабайты в той же строке.
+   * При заданном фильтре проверяем id до чтения текста и пропускаем пары без id. */
+  *dialoguePairs(
+    sessionId: string,
+    allowTurn?: (turnId: string) => boolean,
+  ): Generator<{ turnId: string | null; body: string; result: string }> {
+    // После раннего выхода из iterate курсор остаётся активным. Держим его вне
+    // кэша query и освобождаем при закрытии генератора, включая break у читателя.
+    using timeline = this.db.prepare<
+      { seq: number; type: RecordType; id: string | null; skip: number | null; cut: number | null },
+      [string]
+    >(`SELECT seq, type,
+        CASE WHEN type IN ('turn_started','turn_done','rewound','restored')
+          THEN json_extract(payload,'$.turn_id') END AS id,
+        CASE WHEN type='turn_started' THEN
+          coalesce(json_extract(payload,'$.scheduled'),0) OR
+          coalesce(json_extract(payload,'$.background'),0) OR
+          coalesce(json_extract(payload,'$.hidden'),0) END AS skip,
+        CASE WHEN type='compacted' THEN json_extract(payload,'$.upto_seq') END AS cut
+      FROM events WHERE session_id=? AND type IN
+        ('turn_started','turn_done','turn_error','cancelled','scheduled_input',
+         'user','assistant','rewound','restored','compacted')
+      ORDER BY seq DESC`);
+    const pair = this.db.query<
+      { body: string | null; result: string | null },
+      [string, number, number]
+    >(
+      `SELECT json_extract(u.payload,'$.message.content[0].text') AS body,
+          (SELECT group_concat(json_extract(value,'$.text'),'')
+             FILTER (WHERE json_extract(value,'$.type')='text')
+           FROM json_each(a.payload,'$.message.content')
+           HAVING count(*) FILTER (WHERE json_extract(value,'$.type') NOT IN ('text','thinking'))=0) AS result
+       FROM events u JOIN events a ON a.session_id=u.session_id
+       WHERE u.session_id=? AND u.seq=? AND a.seq=?
+         AND json_extract(u.payload,'$.message.role')='user'
+         AND json_extract(u.payload,'$.message.content[0].type')='text'
+         AND json_extract(a.payload,'$.message.role')='assistant'
+         AND NOT coalesce(json_extract(u.payload,'$.hidden'),0)
+         AND NOT coalesce(json_extract(a.payload,'$.hidden'),0)`,
+    );
+    // В старых журналах до первого turn_started встречаются простые пары без id.
+    const first = this.db
+      .query<{ seq: number; type: RecordType }, [string]>(
+        `SELECT seq,type FROM events WHERE session_id=?
+         AND type IN ('turn_started','turn_done','cancelled','scheduled_input','turn_error')
+         ORDER BY seq LIMIT 1`,
+      )
+      .get(sessionId);
+    const legacyEnd = !first ? Infinity : first.type === "turn_started" ? first.seq : 0;
+    const hidden = new Map<string, boolean>();
+    let cut = 0;
+    let done: string | null = null;
+    let question = 0;
+    let answer = 0;
+    for (const { seq, type, id, skip, cut: upto } of timeline.iterate(sessionId)) {
+      if (seq <= cut) break;
+      if (type === "compacted") {
+        cut = upto ?? 0;
+        continue;
+      }
+      if (type === "rewound" || type === "restored") {
+        // При обратном обходе решает первое встреченное действие undo/redo.
+        if (id && !hidden.has(id)) hidden.set(id, type === "rewound");
+        continue;
+      }
+      const legacy = !allowTurn && seq < legacyEnd;
+      if (type === "assistant") {
+        if (!answer) answer = seq;
+        continue;
+      }
+      if (type === "user") {
+        // Второй user в ходе — очередь, результат фоновой задачи или сообщение хука.
+        if (question) done = null;
+        question = seq;
+        if (!legacy) continue;
+      }
+      const visible =
+        type === "turn_started" &&
+        id &&
+        id === done &&
+        !skip &&
+        !hidden.get(id) &&
+        (!allowTurn || allowTurn(id));
+      if ((visible || (legacy && type === "user")) && question && answer > question) {
+        const row = pair.get(sessionId, question, answer);
+        if (typeof row?.body === "string" && typeof row.result === "string")
+          yield { turnId: id, body: row.body, result: row.result };
+      }
+      done = type === "turn_done" ? id : null;
+      question = answer = 0;
+    }
   }
 
   setTitle(id: string, title: string): void {

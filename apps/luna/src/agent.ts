@@ -333,7 +333,7 @@ export function attachmentWindow(
   return { text: output(), nextOffset: null, locators: [...locators] };
 }
 
-function readAttachmentTool(store: MaterialStore): Tool {
+export function readAttachmentTool(store: MaterialStore, canRead?: (id: string) => boolean): Tool {
   return jsonTool({
     name: "read_attachment",
     description: "Read an accepted attachment by ID. Continue with offset=nextOffset.",
@@ -359,7 +359,8 @@ function readAttachmentTool(store: MaterialStore): Tool {
         limit < 1
       )
         return fail("invalid attachment ID, offset or limit");
-      if (!store.isAcceptedInput(sessionId, id)) return fail("attachment not found");
+      if ((canRead && !canRead(id)) || !store.isAcceptedInput(sessionId, id))
+        return fail("attachment not found");
       const material = store.get(sessionId, id);
       if (!material) return fail("attachment not found");
       if (material.mediaType.startsWith("image/")) {

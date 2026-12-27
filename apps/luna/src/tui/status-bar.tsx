@@ -3,15 +3,17 @@
  * расход, `@file`, режим плана, закреплённые файлы, глубина `/undo`. Вид — `#status-bar` в
  * `PY/luna/tui/luna.tcss`: одна строка, фон `panel`, текст `muted`, отступ `0 1`.
  */
-import { pyFixed } from "@luna/core";
+import { type AccessLevel, pyFixed } from "@luna/core";
 import type { BoxRenderable } from "@opentui/core";
 import { memo, type ReactNode, useState } from "react";
+import { ACCESS_LABELS } from "../access.ts";
 import { usePanelProbe } from "./probe.ts";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
 
 /** Состояние строки статуса. */
 export interface StatusLineState {
+  access?: AccessLevel | null;
   model: string;
   provider: string;
   costUsd: number;
@@ -53,6 +55,7 @@ function statusParts(s: StatusLineState): StatusPart[] {
   );
   if (s.contextFile) parts.push({ text: `@${s.contextFile}`, drop: 2 });
   parts.push({ text: `plan: ${s.planMode ? "on" : "off"}`, drop: null });
+  if (s.access) parts.push({ text: ACCESS_LABELS[s.access], drop: s.access === "full" ? null : 4 });
   if (s.pinned > 0) parts.push({ text: `pinned: ${s.pinned}`, drop: 0 });
   if (s.undoDepth > 0) parts.push({ text: `undo: ${s.undoDepth}`, drop: 1 });
   return parts;
@@ -86,8 +89,8 @@ function ellipsize(text: string, columns: number): string {
 /**
  * Строка статуса не шире `columns` ячеек. Части не режутся посреди слова: на узком экране они
  * уходят целиком, сначала наименее важные — `pinned`, `undo`, `@file`, затем подробный расход
- * (сперва сжимается до голой стоимости, потом уходит). Модель и план остаются; если не влезают
- * и они — название модели сокращается с `…`.
+ * (сперва сжимается до голой стоимости, потом уходит), затем обычный уровень доступа.
+ * Полный доступ сохраняем даже за счёт названия модели и плана.
  */
 export function fitStatusLine(s: StatusLineState, columns: number): string {
   const parts = statusParts(s);
@@ -101,11 +104,13 @@ export function fitStatusLine(s: StatusLineState, columns: number): string {
     parts.splice(parts.indexOf(part), 1);
   }
   if (cells(joined(parts)) <= columns) return joined(parts);
+  const warning = s.access === "full" ? parts.pop()?.text : undefined;
   const [model, plan] = parts;
-  if (model === undefined || plan === undefined) return ellipsize(joined(parts), columns);
-  // модель сокращается, план виден целиком; совсем узко — только модель с `…`
-  const room = columns - cells(SEP + plan.text);
-  if (room >= 2) return `${ellipsize(model.text, room)}${SEP}${plan.text}`;
+  if (!model || !plan) return ellipsize(warning ?? joined(parts), columns);
+  const suffix = warning ? plan.text + SEP + warning : plan.text;
+  const room = columns - cells(SEP + suffix);
+  if (room >= 2) return `${ellipsize(model.text, room)}${SEP}${suffix}`;
+  if (warning) return cells(suffix) <= columns ? suffix : ellipsize(warning, columns);
   return ellipsize(model.text, columns);
 }
 

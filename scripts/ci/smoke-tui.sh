@@ -27,3 +27,8 @@ set -e
 [[ "$code" == 0 ]] || fail "exit $code: $(cat "$tmp/err")"
 [[ "$out" == "tui-selfcheck ok "*" themes=6" ]] || fail "stdout: $out; stderr: $(cat "$tmp/err")"
 echo "smoke-tui: ok ($out)"
+
+# Check the real entry point too. The selfcheck bypasses the first-run import graph.
+case "$(uname -s)" in
+  Linux|Darwin) python3 "$(dirname "$0")/smoke-setup.py" "$bin" ;;
+esac

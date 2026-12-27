@@ -44,6 +44,8 @@ export interface KeyNeed {
 /** Модалка ключа; `onDone(true)` — ключ сохранён, `onDone(false)` — отмена. */
 export function KeyModal(props: {
   need: KeyNeed;
+  /** Локальная привязка бота. Ни путь к API-ключу, ни детали ошибки сервера не показываем. */
+  telegram?: boolean;
   save(key: string): Promise<void>;
   onDone(saved: boolean): void;
 }): ReactNode {
@@ -73,7 +75,11 @@ export function KeyModal(props: {
     const key = typed.current.trim();
     set("");
     if (key === "") {
-      setError(KEY_EMPTY);
+      setError(props.telegram ? "Вставьте токен или нажмите Esc." : KEY_EMPTY);
+      return;
+    }
+    if (props.telegram && key.length > 256) {
+      setError("Слишком длинный токен. Скопируйте только токен бота.");
       return;
     }
     saving.current = true;
@@ -83,7 +89,13 @@ export function KeyModal(props: {
     } catch (err) {
       if (closed.current) return;
       // текст чужой ошибки мог бы содержать ключ — показываем только ответы сервера
-      setError(err instanceof ServerError ? readable(err) : KEY_FAILED);
+      setError(
+        props.telegram
+          ? "Не удалось подключить бота. Проверьте токен и webhook."
+          : err instanceof ServerError
+            ? readable(err)
+            : KEY_FAILED,
+      );
       return;
     } finally {
       saving.current = false;
@@ -98,6 +110,7 @@ export function KeyModal(props: {
       done(false);
       return;
     }
+    if (saving.current || closed.current) return;
     if (key.name === "return" || key.name === "kpenter") {
       void submit();
       return;
@@ -113,6 +126,7 @@ export function KeyModal(props: {
 
   const onPaste = (event: PasteEvent): void => {
     event.preventDefault();
+    if (saving.current || closed.current) return;
     const text = new TextDecoder().decode(event.bytes).replace(/[\r\n]/g, "");
     set(typed.current + text.replace(new RegExp(CONTROL_RE.source, "g"), ""));
   };
@@ -131,21 +145,27 @@ export function KeyModal(props: {
       paddingRight={2}
       paddingTop={1}
       paddingBottom={1}
-      width="60%"
-      maxHeight="70%"
+      width={props.telegram ? "88%" : "60%"}
+      maxHeight={props.telegram ? "95%" : "70%"}
     >
       <box paddingBottom={1} flexShrink={0}>
         <text fg={color.text}>
-          <strong>{literal(`Ключ для ${need.provider}`)}</strong>
+          <strong>
+            {props.telegram ? "Telegram · токен бота" : literal(`Ключ для ${need.provider}`)}
+          </strong>
         </text>
       </box>
       {/* путь и ссылка не рвутся посреди слова (B5) */}
       <WordWrapText
         fg={color.muted}
-        text={literal(
-          `${need.env_var || "API-ключ"} · хранится в ` +
-            `${need.path || "~/.config/luna/credentials.toml"}, права 0600`,
-        )}
+        text={
+          props.telegram
+            ? "Создайте личного бота через @BotFather → /newbot. Вставьте токен только в это поле."
+            : literal(
+                `${need.env_var || "API-ключ"} · хранится в ` +
+                  `${need.path || "~/.config/luna/credentials.toml"}, права 0600`,
+              )
+        }
       />
       {need.hint ? <WordWrapText fg={color.muted} text={literal(need.hint)} /> : null}
       <box
@@ -165,13 +185,13 @@ export function KeyModal(props: {
           </text>
         ) : (
           <text fg={color.muted} wrapMode="none">
-            вставьте ключ
+            {props.telegram ? "вставьте токен" : "вставьте ключ"}
           </text>
         )}
       </box>
       {error !== "" ? <WordWrapText fg={color.err} text={literal(error)} /> : null}
       <box paddingTop={1} flexShrink={0}>
-        <text fg={color.muted}>{KEY_HINT}</text>
+        <text fg={color.muted}>{saving.current ? "Проверяем…" : KEY_HINT}</text>
       </box>
     </box>
   );

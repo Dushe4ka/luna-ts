@@ -56,7 +56,7 @@ export function noticeFor(
   row: SessionStatusRow,
   names: ReadonlyMap<string, string>,
 ): TaskNotice | null {
-  if (!isNoticeKind(row.status)) return null;
+  if (row.silent || !isNoticeKind(row.status)) return null;
   const project = names.get(row.workdir) ?? baseName(row.workdir);
   if (row.reminder && row.status === "done" && row.scheduledTitle) {
     return {
@@ -135,18 +135,33 @@ const defaultDelay: Delay = (ms, signal) =>
     signal.addEventListener("abort", done, { once: true });
   });
 
+type NoticeState = Pick<SessionStatusRow, "status" | "noticeRunId" | "silent">;
+
+function noticeState({ status, noticeRunId, silent }: SessionStatusRow): NoticeState {
+  return { status, noticeRunId, silent };
+}
+
+/** За время обрыва в этом же чате мог завершиться другой ход с тем же статусом. */
+function changed(previous: NoticeState | undefined, row: SessionStatusRow) {
+  if (previous?.status !== row.status) return true;
+  if (row.noticeRunId && previous.noticeRunId) return previous.noticeRunId !== row.noticeRunId;
+  return previous.silent === true && !row.silent;
+}
+
 /**
  * Следит за статусами задач и показывает уведомления на переходах в `waiting`/`done`/`error`.
- * Первый снимок только запоминается; повтор того же статуса не уведомляется; задача, открытая
- * в сфокусированном окне, тоже. Обрыв — переподключение с паузой, новый снимок сверяется с
- * известными статусами (изменения за время обрыва не теряются).
+ * Первый снимок сообщает только о новых результатах расписаний. Повтор того же статуса хода
+ * и открытая в сфокусированном окне задача не дают баннер. После обрыва сверяем снимок
+ * с последними известными запусками.
  */
 export class StreamNotifier {
   private readonly deps: NotifierDeps;
   private readonly delay: Delay;
   private abort: AbortController | null = null;
   /** Последний известный статус задач. */
-  private statuses = new Map<string, string>();
+  private statuses = new Map<string, NoticeState>();
+  /** При смене подключения сбрасываются статусы, но сервер может вернуть тот же итог. */
+  private readonly handledSchedules = new Set<string>();
   /** Был ли уже снимок: до него сверять не с чем. */
   private synced = false;
   // Сервер может успеть выполнить просроченное задание до подписки на /stream.
@@ -184,7 +199,7 @@ export class StreamNotifier {
   /** Сколько задач работает (идёт, в очереди, ждёт решения). */
   running(): number {
     let n = 0;
-    for (const status of this.statuses.values()) if (WORKING_STATUSES.has(status)) n += 1;
+    for (const { status } of this.statuses.values()) if (WORKING_STATUSES.has(status)) n += 1;
     return n;
   }
 
@@ -211,21 +226,23 @@ export class StreamNotifier {
     if (event.event === "snapshot") {
       const previous = this.statuses;
       const wasSynced = this.synced;
-      this.statuses = new Map(event.sessions.map((row) => [row.id, row.status]));
+      this.statuses = new Map(event.sessions.map((row) => [row.id, noticeState(row)]));
       this.synced = true;
       void this.refreshNames(client, signal);
       for (const row of event.sessions) {
         if (
           wasSynced
-            ? previous.get(row.id) !== row.status
-            : row.status === "done" && row.scheduledTitle && row.updated >= this.startedAt
+            ? changed(previous.get(row.id), row)
+            : row.status === "done" &&
+              row.scheduledTitle &&
+              (row.noticeFinishedAt ?? row.updated) >= this.startedAt
         )
           this.notify(row);
       }
     } else if (event.event === "session_status") {
       const prev = this.statuses.get(event.session.id);
-      this.statuses.set(event.session.id, event.session.status);
-      if (prev !== event.session.status) this.notify(event.session);
+      this.statuses.set(event.session.id, noticeState(event.session));
+      if (changed(prev, event.session)) this.notify(event.session);
     } else if (event.event === "session_removed") {
       this.statuses.delete(event.id);
     } else if (event.event === "projects_changed") {
@@ -234,9 +251,12 @@ export class StreamNotifier {
   }
 
   private notify(row: SessionStatusRow): void {
-    if (row.silent && row.status !== "waiting") return;
     const notice = noticeFor(row, this.names);
     if (notice === null) return;
+    if (row.status === "done" && row.scheduledTitle && row.noticeRunId) {
+      if (this.handledSchedules.has(row.noticeRunId)) return;
+      remember(this.handledSchedules, row.noticeRunId, 1000);
+    }
     if (row.id === this.openTask && this.deps.focused()) return;
     try {
       this.deps.show(notice);

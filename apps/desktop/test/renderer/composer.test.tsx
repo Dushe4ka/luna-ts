@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CommandInfo, CommandResultWire, LunaClient } from "@luna/client";
-import type { Material } from "@luna/protocol";
+import type { Material, MessageQueue, QueueAction } from "@luna/protocol";
 import type { SendTurnOptions, SessionView, SubmissionResult } from "@luna/react";
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { useState } from "react";
@@ -23,6 +23,7 @@ import {
 import { allowedWhileBusy } from "../../src/renderer/src/state/commands.ts";
 import type { TaskStatus } from "../../src/renderer/src/state/projects.ts";
 import type { SessionApi } from "../../src/renderer/src/state/session.ts";
+import { settingsChanged } from "../../src/renderer/src/state/settings.ts";
 import { AskLuna } from "../../src/renderer/src/views/settings/AskLuna.tsx";
 import { withDom } from "./setup.ts";
 
@@ -72,6 +73,7 @@ function fake(opts: FakeOptions = {}) {
     serverCancel: 0,
     commands: [] as string[],
     run: [] as string[],
+    queue: [] as QueueAction[],
     state: 0,
     files: [] as string[],
   };
@@ -83,7 +85,28 @@ function fake(opts: FakeOptions = {}) {
     usage_summary: "12k in · 3k out · $0.04",
     ...opts.state,
   };
+  let queue: MessageQueue = { sessionId: SID, mode: "queue", paused: false, items: [] };
   const client = {
+    messageQueue: async () => queue,
+    queueAction: async (id: string, action: QueueAction) => {
+      expect(id).toBe(SID);
+      calls.queue.push(action);
+      if (action.action === "send")
+        queue = {
+          ...queue,
+          items: [
+            ...queue.items,
+            {
+              id: calls.queue.length,
+              source: action.source,
+              content: String(action.body.content),
+              attachments: 0,
+              now: !!action.now,
+            },
+          ],
+        };
+      return queue;
+    },
     state: async () => {
       calls.state += 1;
       return state;
@@ -126,6 +149,7 @@ interface MountOptions extends FakeOptions {
   /** Хранилище ленты ещё не готово (история не загружена). */
   notLive?: boolean;
   status?: TaskStatus | null;
+  telegramActive?: boolean;
   readOnly?: boolean;
   noClient?: boolean;
   onSend?: (
@@ -160,6 +184,7 @@ async function mount(opts: MountOptions = {}) {
         workdir={WORKDIR}
         readOnly={opts.readOnly ?? false}
         status={opts.status ?? null}
+        telegramActive={!!opts.telegramActive}
         listFiles={f.listFiles}
         debounceMs={20}
       />,
@@ -225,17 +250,206 @@ describe("поле ввода: отправка", () => {
     expect(m.calls.send).toEqual([]);
   });
 
-  test("во время хода — «Стоп» (cancel), текст не уходит и остаётся в поле", async () => {
+  test("пока неизвестен режим, при занятом чате Enter сохраняет черновик", async () => {
+    const snapshot = Promise.withResolvers<MessageQueue>();
+    const f = fake();
+    f.client.messageQueue = () => snapshot.promise;
+    const m = await mount({ reuse: f, busy: true });
+    await m.type("не прерывай");
+    await m.key("Enter");
+    expect(m.ui.queryByText(/попадёт в очередь/)).toBeNull();
+    expect(m.ui.queryByRole("button", { name: "В очередь" })).toBeNull();
+    expect(m.input().value).toBe("не прерывай");
+    expect(m.calls.queue).toEqual([]);
+    const stop = m.ui.getByRole("button", { name: "Стоп" });
+    stop.focus();
+    fireEvent.keyDown(stop, { key: " " });
+    await act(async () =>
+      snapshot.resolve({ sessionId: SID, paused: false, mode: "interrupt", items: [] }),
+    );
+    expect(stop.isConnected).toBe(false);
+    expect(document.activeElement === m.input()).toBe(true);
+    fireEvent.keyUp(stop, { key: " " });
+    fireEvent.click(stop);
+    expect(m.ui.getByText(/прервёт ответ/)).toBeTruthy();
+    expect(m.ui.getByRole("button", { name: "Прерывать и отправлять" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(m.calls.queue).toEqual([]);
+  });
+
+  test("смена режима с ошибкой оставляет черновик до успешного обновления", async () => {
+    const f = fake();
+    const m = await mount({ reuse: f, busy: true });
+    await m.type("следующий запрос");
+    const loading = Promise.withResolvers<MessageQueue>();
+    f.client.messageQueue = () => loading.promise;
+    act(() => settingsChanged());
+    expect(m.ui.queryByRole("button", { name: "В очередь" })).toBeNull();
+    await act(async () => loading.reject(new Error("offline")));
+    expect(m.ui.getByRole("button", { name: "Стоп" })).toBeTruthy();
+    expect(m.ui.queryByRole("button", { name: "Отправить сейчас" })).toBeNull();
+    await m.key("Enter");
+    expect(m.input().value).toBe("следующий запрос");
+    f.client.messageQueue = async () => ({
+      sessionId: SID,
+      mode: "interrupt",
+      paused: false,
+      items: [],
+    });
+    await m.click(m.ui.getByRole("button", { name: "Обновить" }));
+    expect(m.ui.getByRole("button", { name: "Прерывать и отправлять" })).toBeTruthy();
+    expect(m.calls.queue).toEqual([]);
+    expect(m.calls.send).toEqual([]);
+  });
+
+  test("автоповтор Enter на кнопке очереди не вызывает остановку", async () => {
+    const m = await mount({ busy: true });
+    await m.type("запрос");
+    const button = m.ui.getByRole("button", { name: "В очередь" });
+    button.focus();
+    await m.click(button);
+    expect(button.isConnected).toBe(false);
+    expect(document.activeElement === m.input()).toBe(true);
+    fireEvent.click(button);
+    expect(m.calls.cancel).toBe(0);
+    expect(m.calls.queue).toHaveLength(1);
+  });
+
+  test("ошибка записи в очередь не стирает ни первый, ни следующий текст", async () => {
+    const f = fake();
+    const action = Promise.withResolvers<MessageQueue>();
+    f.client.queueAction = () => action.promise;
+    const m = await mount({ reuse: f, busy: true });
+    await m.type("первое");
+    await m.key("Enter");
+    await m.type("второе");
+    await act(async () => action.reject(new Error("offline")));
+    expect(m.input().value).toBe("второе");
+    expect(m.ui.getByText("первое")).toBeTruthy();
+    await m.click(m.ui.getByRole("button", { name: "Поменять местами" }));
+    expect(m.input().value).toBe("первое");
+    expect(m.ui.getByText("второе")).toBeTruthy();
+  });
+
+  test("во время хода доступны «Стоп», очередь и явная отправка сейчас без изменения текста", async () => {
     const m = await mount({ busy: true });
     expect(m.ui.queryByRole("button", { name: "Отправить" })).toBeNull();
+    expect(m.ui.queryByRole("button", { name: "В очередь" })).toBeNull();
+    expect(m.ui.queryByRole("region", { name: "Очередь сообщений" })).toBeNull();
+    await m.type("   ");
+    expect(m.ui.container.querySelector(".mq, .mq-strip, .mq-count, .mq-now")).toBeNull();
+    expect(m.ui.queryByText(/попадёт в очередь/)).toBeNull();
+    expect(m.ui.queryByRole("button", { name: "Пауза" })).toBeNull();
     const stopButton = m.ui.getByRole("button", { name: "Стоп" });
     expect(stopButton.getAttribute("title")).toBe("Стоп");
     await m.click(stopButton);
     expect(m.calls.cancel).toBe(1);
     await m.type("ещё");
+    expect(m.ui.queryByRole("button", { name: "Стоп" })).toBeNull();
+    expect(m.ui.getByRole("button", { name: "В очередь" })).toBeTruthy();
     await m.key("Enter");
+    expect(m.ui.getByRole("button", { name: "Стоп" })).toBeTruthy();
     expect(m.calls.send).toEqual([]);
-    expect(m.input().value).toBe("ещё");
+    expect(m.input().value).toBe("");
+    expect(m.calls.queue[0]).toMatchObject({
+      action: "send",
+      source: "desktop",
+      body: { workdir: WORKDIR, content: "ещё" },
+    });
+    expect(m.calls.queue[0]).not.toHaveProperty("now");
+    expect(m.ui.queryByRole("list", { name: "Сообщения в очереди" })).toBeNull();
+    await m.click(m.ui.getByRole("button", { name: "В очереди · 1", expanded: false }));
+    await m.type("  ещё\nточно  ");
+    expect(m.ui.getByRole("button", { name: "Отправить сейчас" })).toBeTruthy();
+    await m.click(m.ui.getByRole("button", { name: "Отправить черновик сейчас" }));
+    expect(m.calls.queue[1]).toMatchObject({
+      action: "send",
+      source: "desktop",
+      now: true,
+      body: { content: "  ещё\nточно  " },
+    });
+    expect(m.calls.cancel).toBe(1);
+  });
+
+  test("клавиатура переносит фокус со счётчика в очередь, Escape возвращает его", async () => {
+    const m = await mount({ busy: true });
+    await m.type("Следующий вопрос");
+    await m.key("Enter");
+    const count = m.ui.getByRole("button", { name: "В очереди · 1", expanded: false });
+    count.focus();
+    fireEvent.click(count, { detail: 0 });
+    const panel = m.ui.getByRole("region", { name: "Очередь сообщений" });
+    expect(panel.matches("section.mq")).toBe(true);
+    expect(panel.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement === panel).toBe(true);
+    fireEvent.keyDown(panel, { key: "Escape" });
+    expect(panel.hidden).toBe(true);
+    expect(count.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement === count).toBe(true);
+    expect(m.calls.queue).toHaveLength(1);
+    expect(m.calls.cancel).toBe(0);
+  });
+
+  test("компактная очередь над настройками сохраняет правку и черновик при сворачивании", async () => {
+    const m = await mount({ busy: true });
+    for (const text of ["Первый вопрос", "Второй вопрос"]) {
+      await m.type(text);
+      await m.key("Enter");
+    }
+    const toggle = (expanded: boolean) =>
+      m.ui.getByRole("button", { name: "В очереди · 2", expanded });
+    const meta = m.ui.container.querySelector(".composer__meta");
+    const collapsed = () => {
+      expect(meta?.lastElementChild).toBe(toggle(false));
+      expect(toggle(false).matches(".mq-count")).toBe(true);
+      expect(m.ui.queryByRole("region", { name: "Очередь сообщений" })).toBeNull();
+      expect(m.ui.queryByRole("list", { name: "Сообщения в очереди" })).toBeNull();
+      expect(
+        m.ui.queryAllByRole("button", {
+          name: /^(Пауза|Возобновить|Очистить|Отправить сейчас|Изменить|Удалить|Сохранить)$/,
+        }),
+      ).toHaveLength(0);
+    };
+    expect(m.ui.container.querySelector(".mq")).toBeNull();
+    collapsed();
+    expect(m.ui.queryByRole("button", { name: "Отправить черновик сейчас" })).toBeNull();
+    await m.type("  Новый вопрос  ");
+    expect(m.ui.getByRole("button", { name: "Отправить черновик сейчас" })).toBeTruthy();
+    await m.click(toggle(false));
+    expect(meta?.lastElementChild).toBe(toggle(true));
+    const panel = m.ui.getByRole("region", { name: "Очередь сообщений" });
+    expect(panel.matches(".mq")).toBe(true);
+    expect(meta?.previousElementSibling).toBe(panel);
+    expect(toggle(true).getAttribute("aria-controls")).toBe(panel.id);
+    const queue = within(panel);
+    expect(queue.getByRole("button", { name: "Пауза" })).toBeTruthy();
+    expect(queue.getByRole("button", { name: "Очистить" })).toBeTruthy();
+    const list = queue.getByRole("list", { name: "Сообщения в очереди" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    for (const [index, row] of rows.entries()) {
+      expect(within(row).getByText(index === 0 ? "Первый вопрос" : "Второй вопрос")).toBeTruthy();
+      expect(within(row).getByRole("button", { name: "Отправить сейчас" })).toBeTruthy();
+    }
+    const second = rows[1];
+    if (!second) throw Error("Нет второго элемента очереди");
+    await m.click(within(second).getByRole("button", { name: "Изменить" }));
+    const editor = () => m.ui.getByRole("textbox", { name: "Текст сообщения в очереди" });
+    const unsaved = "  Уточнение\nко второму вопросу  ";
+    const edit = editor();
+    edit.focus();
+    fireEvent.change(edit, { target: { value: unsaved } });
+    fireEvent.keyUp(edit, { key: "Unidentified" });
+    await m.click(toggle(true));
+    collapsed();
+    expect(m.ui.container.querySelector(".mq[hidden]")).toBe(panel);
+    expect(m.ui.queryByRole("textbox", { name: "Текст сообщения в очереди" })).toBeNull();
+    await m.click(toggle(false));
+    expect(editor()).toHaveProperty("value", unsaved);
+    expect(m.input().value).toBe("  Новый вопрос  ");
+    expect(m.calls.queue).toHaveLength(2);
   });
 
   test("задача идёт без хода этого окна — «Стоп» отменяет на сервере", async () => {
@@ -421,7 +635,9 @@ describe("поле ввода: автодополнение", () => {
 describe("доступ и модель", () => {
   test("бейджи уровня и модели над полем; модель и расход под полем не повторяются", async () => {
     const m = await mount();
-    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Спрашивать");
+    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain(
+      "Запрашивать разрешение",
+    );
     expect(m.ui.getByRole("button", { name: "Сменить модель: qwen3-32b" }).textContent).toBe(
       "qwen3-32b",
     );
@@ -435,75 +651,102 @@ describe("доступ и модель", () => {
     expect(m.ui.container.querySelector(".status-line")?.textContent).toBe("Офлайн");
   });
 
-  test("меню: четыре уровня; «Правки без спроса» шлёт /access edits и перечитывает состояние", async () => {
+  test("три режима с пояснениями и галочкой, смена режима перечитывает состояние", async () => {
     const m = await mount();
-    await m.click(m.ui.getByRole("button", { name: /^Доступ:/ }));
-    expect(m.ui.getAllByRole("menuitemradio").map((i) => i.textContent)).toEqual([
-      "Спрашивать",
-      "Правки без спроса",
-      "Без спроса",
+    const trigger = m.ui.getByRole("button", { name: /^Доступ:/ });
+    await m.click(trigger);
+    const menu = within(m.ui.getByRole("menu", { name: "Как подтверждать действия Luna?" }));
+    const options = menu.getAllByRole("menuitemradio");
+    expect(options).toHaveLength(3);
+    for (const [index, name] of [
+      "Запрашивать разрешение",
+      "Подтверждать за меня",
       "Полный доступ",
-    ]);
+    ].entries()) {
+      const item = menu.getByRole("menuitemradio", { name });
+      expect(options[index]).toBe(item);
+      expect(item.getAttribute("aria-checked")).toBe(String(index === 0));
+      expect(!!item.querySelector("svg")).toBe(index === 0);
+      expect(item.getAttribute("aria-describedby")).toBeTruthy();
+    }
+    expect(options[0]?.textContent).toContain("запуском команд");
+    expect(options[1]?.textContent).toContain("рискованные — с подтверждением");
+    expect(options[2]?.textContent).toContain("вне проекта");
     const before = m.calls.state;
-    await m.click(m.ui.getByRole("menuitemradio", { name: "Правки без спроса" }));
-    expect(m.calls.run).toEqual(["/access edits"]);
+    await m.click(menu.getByRole("menuitemradio", { name: "Подтверждать за меня" }));
+    expect(m.calls.run).toEqual(["/access auto"]);
     expect(m.calls.state).toBeGreaterThan(before);
-    expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain(
-      "Правки без спроса",
-    );
+    expect(trigger.textContent).toContain("Подтверждать за меня");
+    expect(document.activeElement).toBe(trigger);
   });
 
-  test("полный доступ: текст спеки дословно, фокус на «Отмена», «Отмена» ничего не шлёт", async () => {
+  test("стрелки, подробности и Escape не меняют доступ и возвращают фокус", async () => {
+    const m = await mount({ state: { access: "auto" } });
+    const trigger = m.ui.getByRole("button", { name: /^Доступ:/ });
+    const key = (key: string) => fireEvent.keyDown(document.activeElement ?? trigger, { key });
+    trigger.focus();
+    key("ArrowDown");
+    expect(document.activeElement?.getAttribute("aria-checked")).toBe("true");
+    key("ArrowDown");
+    expect(document.activeElement?.textContent).toContain("Полный доступ");
+    key("Home");
+    const details = m.ui.getByRole("menuitem", { name: "Подробнее" });
+    expect(document.activeElement).toBe(details);
+    await m.click(details);
+    expect(details.getAttribute("aria-expanded")).toBe("true");
+    expect(m.ui.getByText(/Настройки → Доступ/)).toBeTruthy();
+    key("End");
+    key("ArrowUp");
+    expect(document.activeElement?.textContent).toContain("Подтверждать за меня");
+    key("Escape");
+    expect(m.ui.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    key("ArrowUp");
+    expect(m.ui.getByRole("menu")).toBeTruthy();
+    expect(
+      fireEvent.keyDown(document.activeElement ?? trigger, { key: "Tab", shiftKey: true }),
+    ).toBe(true);
+    expect(m.ui.queryByRole("menu")).toBeNull();
+    expect(m.calls.run).toEqual([]);
+  });
+
+  test("сохранённый edits остаётся текущим режимом без выбора и повышения", async () => {
+    const m = await mount({ state: { access: "edits" } });
+    const trigger = m.ui.getByRole("button", { name: /Автоправки \(старый режим\)/ });
+    await m.click(trigger);
+    const menu = within(m.ui.getByRole("menu"));
+    expect(menu.queryByRole("menuitemradio", { name: /Автоправки/ })).toBeNull();
+    expect(menu.queryByRole("menuitemradio", { checked: true })).toBeNull();
+    expect(menu.getAllByRole("menuitemradio")).toHaveLength(3);
+    expect(m.calls.run).toEqual([]);
+  });
+
+  test("полный доступ предупреждает об изменениях вне проекта, отмена не меняет чат", async () => {
     const m = await mount();
     await m.pick("Полный доступ");
     const dialog = m.ui.getByRole("alertdialog");
     expect(dialog.textContent).toContain(FULL_ACCESS_TEXT);
-    expect(FULL_ACCESS_TEXT).toBe(
-      "Luna сможет менять любые файлы на компьютере и выполнять любые команды без вопросов. " +
-        "Откат работает только для файлов внутри проекта.",
-    );
+    expect(dialog.textContent).toContain("вне проекта");
+    expect(dialog.textContent).toContain("только для этого чата");
     expect(document.activeElement?.textContent).toBe("Отмена");
-    const scopes = within(dialog).getAllByRole("radio") as HTMLInputElement[];
-    expect(scopes.map((r) => r.parentElement?.textContent)).toEqual([
-      "Эта задача",
-      "Этот проект",
-      "Всегда",
-    ]);
-    expect(scopes[0]?.checked).toBe(true);
-    // «всегда» поясняется словами; запреты действуют и при полном доступе
-    const always = scopes[2] as HTMLInputElement;
-    const hintId = always.getAttribute("aria-describedby") ?? "";
-    expect(document.getElementById(hintId)?.textContent).toBe("на все проекты, пока не выключите");
+    expect(within(dialog).queryByRole("radiogroup")).toBeNull();
     expect(dialog.textContent).toContain(DENIES_STILL_APPLY);
-    const enable = within(dialog).getByRole("button", { name: "Включить" });
-    expect(enable.classList.contains("btn--danger-solid")).toBe(true);
+    expect(
+      within(dialog)
+        .getByRole("button", { name: "Включить" })
+        .classList.contains("btn--danger-solid"),
+    ).toBe(true);
     await m.click(within(dialog).getByRole("button", { name: "Отмена" }));
     expect(m.ui.queryByRole("alertdialog")).toBeNull();
     expect(m.calls.run).toEqual([]);
   });
 
-  test("«Включить» с областью «этот проект» шлёт /access full --project --confirmed", async () => {
-    const m = await mount();
-    await m.pick("Полный доступ");
-    const dialog = m.ui.getByRole("alertdialog");
-    await m.click(within(dialog).getByRole("radio", { name: "Этот проект" }));
-    await m.click(within(dialog).getByRole("button", { name: "Включить" }));
-    expect(m.calls.run).toEqual(["/access full --project --confirmed"]);
-  });
-
-  test("«эта задача» и «всегда» — свои строки команды", async () => {
+  test("из меню полный доступ включается для текущего чата", async () => {
     const m = await mount();
     await m.pick("Полный доступ");
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
-    await m.pick("Спрашивать");
-    await m.pick("Полный доступ");
-    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
-    await m.click(m.ui.getByRole("button", { name: "Включить" }));
-    expect(m.calls.run).toEqual([
-      "/access full --confirmed",
-      "/access ask",
-      "/access full --always --confirmed",
-    ]);
+    await m.pick("Запрашивать разрешение");
+    expect(m.calls.run).toEqual(["/access full --confirmed", "/access ask"]);
   });
 
   test("при полном доступе — розовый контур поля (токен --full-access)", async () => {
@@ -522,11 +765,11 @@ describe("доступ и модель", () => {
     const m = await mount({ busy: true, state: { access: "edits" } });
     await m.pick("Полный доступ");
     expect(m.ui.queryByRole("alertdialog")).toBeNull();
-    await m.pick("Без спроса");
+    await m.pick("Подтверждать за меня");
     expect(m.calls.run).toEqual([]);
     expect(m.ui.getByText(RAISE_LATER)).toBeTruthy();
     expect(RAISE_LATER).toContain("после ответа");
-    await m.pick("Спрашивать");
+    await m.pick("Запрашивать разрешение");
     expect(m.calls.run).toEqual(["/access ask"]);
   });
 });
@@ -594,8 +837,8 @@ describe("диалоги друг над другом", () => {
 });
 
 const ENGLISH_ACCESS = result({
-  notices: [{ level: "info", text: "access: edits (this session)" }],
-  effects: { access: "edits" },
+  notices: [{ level: "info", text: "access: auto (this session)" }],
+  effects: { access: "auto" },
 });
 
 describe("доработки ревью", () => {
@@ -637,6 +880,20 @@ describe("доработки ревью", () => {
     expect(m.ui.getByText(NOT_READY)).toBeTruthy();
   });
 
+  test("во время хода из Telegram новый текст попадает в ту же очередь", async () => {
+    const m = await mount({ status: "running", telegramActive: true });
+    expect(m.ui.getByText(/Luna отвечает в Telegram/)).toBeTruthy();
+    await m.type("следующий вопрос");
+    await m.key("Enter");
+    expect(m.calls.send).toEqual([]);
+    expect(m.input().value).toBe("");
+    expect(m.calls.queue[0]).toMatchObject({
+      action: "send",
+      body: { content: "следующий вопрос" },
+    });
+    expect(m.ui.getByRole("button", { name: "В очереди · 1", expanded: false })).toBeTruthy();
+  });
+
   test("во время хода mutate-команды не уходят, read и /access <уровень> — уходят", async () => {
     const m = await mount({ busy: true, state: { access: "auto" } });
     await m.type("/undo");
@@ -668,11 +925,10 @@ describe("доработки ревью", () => {
 
   test("бейдж локализует ответ, а полный доступ не дублирует под полем", async () => {
     const m = await mount({ commandResult: ENGLISH_ACCESS });
-    await m.pick("Правки без спроса");
-    expect(m.ui.queryByText("access: edits (this session)")).toBeNull();
-    expect(m.ui.getByText("Доступ: Правки без спроса (эта задача)")).toBeTruthy();
+    await m.pick("Подтверждать за меня");
+    expect(m.ui.queryByText("access: auto (this session)")).toBeNull();
+    expect(m.ui.getByText("Доступ: Подтверждать за меня (этот чат)")).toBeTruthy();
     await m.pick("Полный доступ");
-    await m.click(m.ui.getByRole("radio", { name: "Всегда" }));
     await m.click(m.ui.getByRole("button", { name: "Включить" }));
     expect(m.ui.getByRole("button", { name: /^Доступ:/ }).textContent).toContain("Полный доступ");
     expect(m.ui.queryByRole("button", { name: "Скрыть" })).toBeNull();
@@ -931,6 +1187,152 @@ test("D2: большая группа видна одной строкой, ли
   await settle();
   expect(toggle.textContent).toContain("10 файлов");
   expect(form.ui.getByRole("button", { name: "Отправить" })).toHaveProperty("disabled", false);
+});
+
+test("во время прерывания виден статус даже со свёрнутой очередью", async () => {
+  const f = fake();
+  Object.assign(f.client, {
+    messageQueue: async () => ({
+      sessionId: SID,
+      mode: "queue",
+      paused: false,
+      items: [{ id: 1, content: "только за март", attachments: 0, now: true, source: "telegram" }],
+    }),
+  });
+  const form = await mount({ reuse: f, status: "running" });
+  expect(form.ui.getByRole("button", { name: "В очереди · 1", expanded: false })).toBeTruthy();
+  expect(form.ui.getByText("Останавливаю текущий ответ…")).toBeTruthy();
+});
+
+test("завершение загрузки файла не подменяет нажатый Стоп отправкой", async () => {
+  const f = fake();
+  const file = new File(["строка"], "заметка.txt", { type: "text/plain" });
+  const upload = Promise.withResolvers<Material>();
+  f.client.uploadMaterial = () => upload.promise;
+  const m = await mount({ reuse: f, busy: true });
+  selectFiles(m.ui, file);
+  await settle();
+  const stop = m.ui.getByRole("button", { name: "Стоп" });
+  stop.focus();
+  fireEvent.keyDown(stop, { key: " " });
+  await act(async () => upload.resolve(readyFile(SID, file)));
+  expect(m.ui.getByRole("button", { name: "В очередь" })).toBeTruthy();
+  expect(stop.isConnected).toBe(false);
+  fireEvent.keyUp(stop, { key: " " });
+  fireEvent.click(stop);
+  expect(m.calls.queue).toEqual([]);
+});
+
+test("при занятой задаче в очередь уходит идентификатор вложения и исходный профиль", async () => {
+  const f = fake();
+  const file = new File(["строка"], "Смета.txt", { type: "text/plain" });
+  const material = readyFile(SID, file);
+  Object.assign(f.client, {
+    listMaterials: async () => ({ draft: [], inputs: [], results: [] }),
+    uploadMaterial: async () => material,
+  });
+  const form = await mount({ reuse: f, status: "running" });
+  selectFiles(form.ui, file);
+  await settle();
+  await form.key("Enter");
+  expect(f.calls.send).toEqual([]);
+  const action = f.calls.queue[0];
+  if (action?.action !== "send") throw new Error("нет запроса очереди");
+  expect(action.body).toEqual({
+    content: "",
+    workdir: WORKDIR,
+    material_ids: [material.id],
+    client_message_id: action.requestId,
+    expected_profile: null,
+  });
+  expect(form.ui.queryByText(file.name)).toBeNull();
+});
+
+test("редактирование, приоритет, удаление, пауза и очистка управляют очередью при idle", async () => {
+  const f = fake();
+  let queue: MessageQueue = {
+    sessionId: SID,
+    mode: "queue",
+    paused: false,
+    items: [1, 2].map((id) => ({
+      id,
+      content: `Элемент ${id}`,
+      attachments: 1,
+      now: false,
+      source: "telegram",
+    })),
+  };
+  Object.assign(f.client, {
+    messageQueue: async () => queue,
+    queueAction: async (_: string, a: QueueAction) => {
+      f.calls.queue.push(a);
+      if (a.action === "edit")
+        queue = {
+          ...queue,
+          items: queue.items.map((i) => (i.id === a.id ? { ...i, content: a.content } : i)),
+        };
+      if (a.action === "pause" || a.action === "resume")
+        queue = { ...queue, paused: a.action === "pause" };
+      if (a.action === "clear") queue = { ...queue, items: [] };
+      if (a.action === "remove")
+        queue = { ...queue, items: queue.items.filter((i) => i.id !== a.id) };
+      return queue;
+    },
+  });
+  const m = await mount({ reuse: f });
+  const click = (name: string) => m.click(m.ui.getAllByRole("button", { name })[0] as HTMLElement);
+  await click("В очереди · 2");
+  await click("Пауза");
+  expect(m.ui.getByRole("button", { name: "На паузе · 2", expanded: true })).toBeTruthy();
+  await click("На паузе · 2");
+  expect(m.ui.getByRole("button", { name: "На паузе · 2", expanded: false })).toBeTruthy();
+  expect(m.ui.queryByRole("button", { name: "Возобновить" })).toBeNull();
+  expect(m.ui.queryByRole("button", { name: "Очистить" })).toBeNull();
+  await click("На паузе · 2");
+  await m.click(m.ui.getAllByRole("button", { name: "Изменить" })[1] as HTMLElement);
+  fireEvent.keyDown(m.ui.getByRole("textbox", { name: "Текст сообщения в очереди" }), {
+    key: "Escape",
+  });
+  expect(document.activeElement === m.ui.getAllByRole("button", { name: "Изменить" })[1]).toBe(
+    true,
+  );
+  await click("Очистить");
+  queue = { ...queue, items: queue.items.map((item) => ({ ...item, content: "Другой текст" })) };
+  act(() => settingsChanged());
+  await settle();
+  expect(m.ui.queryByRole("button", { name: "Да, очистить" })).toBeNull();
+  await click("Изменить");
+  const edit = m.ui.getByRole("textbox", { name: "Текст сообщения в очереди" });
+  edit.focus();
+  fireEvent.change(edit, { target: { value: "  правка " } });
+  fireEvent.keyUp(edit, { key: "Unidentified" });
+  await click("Сохранить");
+  expect(m.ui.queryByRole("textbox")).toBeNull();
+  expect(document.activeElement === m.ui.getAllByRole("button", { name: "Изменить" })[0]).toBe(
+    true,
+  );
+  await click("Возобновить");
+  expect(m.ui.getByRole("button", { name: "В очереди · 2", expanded: true })).toBeTruthy();
+  await click("Отправить сейчас");
+  await click("Удалить");
+  await click("Да, удалить");
+  const badge = m.ui.getByRole("button", { name: "В очереди · 1", expanded: true });
+  expect(document.activeElement === badge).toBe(true);
+  await click("Очистить");
+  await click("Отмена");
+  expect(document.activeElement === m.ui.getByRole("button", { name: "Очистить" })).toBe(true);
+  await click("Очистить");
+  await click("Да, очистить");
+  expect(m.calls.queue).toEqual([
+    { action: "pause" },
+    { action: "edit", id: 1, content: "  правка " },
+    { action: "resume" },
+    { action: "now", id: 1 },
+    { action: "remove", id: 1 },
+    { action: "clear" },
+  ]);
+  expect(m.ui.queryByRole("region", { name: "Очередь сообщений" })).toBeNull();
+  expect(m.ui.container.querySelector(".mq, .mq-count")).toBeNull();
 });
 
 test("D2: текст и вложения скрываются сразу при отправке, не дожидаясь ответа", async () => {

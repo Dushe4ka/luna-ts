@@ -176,6 +176,61 @@ describe("тексты уведомлений", () => {
 });
 
 describe("StreamNotifier", () => {
+  test("один чат, разные отправители. Тихий ход виден в счётчике, баннеры получает только локальный", async () => {
+    const { shown, stream, notifier } = setup(false);
+    const phone = { noticeRunId: "phone", silent: true };
+    const local = { noticeRunId: "local" };
+    stream.push(snapshot(row("chat", "idle")));
+    stream.push(status(row("chat", "running", phone)));
+    stream.push(status(row("chat", "waiting", phone)));
+    await flush();
+    expect(notifier.running()).toBe(1);
+    expect(shown).toEqual([]);
+    stream.push(status(row("chat", "error", phone)));
+    stream.push(status(row("chat", "running", local)));
+    stream.push(status(row("chat", "waiting", local)));
+    stream.push(status(row("chat", "done", local)));
+    stream.push(status(row("chat", "running", phone)));
+    stream.push(status(row("chat", "done", phone)));
+    await flush();
+    expect(shown.map((n) => n.kind)).toEqual(["waiting", "done"]);
+    expect(notifier.running()).toBe(0);
+    notifier.stop();
+  });
+
+  test("при восстановлении одинаковый статус нового запуска уведомляет один раз", async () => {
+    const { shown, stream, notifier } = setup(false);
+    stream.push(snapshot(row("chat", "running")));
+    stream.end();
+    stream.push(snapshot(row("chat", "error", { noticeRunId: "phone", silent: true })));
+    stream.end();
+    const error = row("chat", "error", { noticeRunId: "local", error: "нет ключа" });
+    stream.push(snapshot(error));
+    stream.push(status({ ...error, updated: 2 }));
+    stream.end();
+    stream.push(snapshot(error));
+    stream.end();
+    stream.push(snapshot(row("chat", "error", { noticeRunId: "next", error: "Ошибка модели" })));
+    await flush();
+    expect(shown.map((n) => n.body)).toEqual(["нет ключа", "Ошибка модели"]);
+    notifier.stop();
+  });
+
+  test("восстановленное ожидание не обходит silent, смена источника сохраняет локальное напоминание", async () => {
+    const { shown, stream, notifier } = setup(false);
+    stream.push(snapshot(row("chat", "running")));
+    stream.end();
+    stream.push(snapshot(row("chat", "waiting", { silent: true })));
+    stream.push(status(row("chat", "done", { silent: true })));
+    stream.end();
+    stream.push(
+      snapshot(row("chat", "done", { scheduledTitle: "Проверить отчёт", reminder: true })),
+    );
+    await flush();
+    expect(shown.map((n) => n.body)).toEqual(["Проверить отчёт"]);
+    notifier.stop();
+  });
+
   test("переходы дают уведомления, снимок — нет, повтор того же статуса — нет", async () => {
     const { shown, stream, notifier } = setup(false);
     stream.push(snapshot(row("a", "waiting"), row("b", "running")));
@@ -219,6 +274,47 @@ describe("StreamNotifier", () => {
     expect(shown.map((n) => n.sessionId)).toEqual(["now"]);
     notifier.stop();
   });
+
+  test("первый снимок сверяет время завершения расписания, даже если позже правили холст", async () => {
+    const { shown, stream, notifier } = setup(false);
+    const now = Date.now() / 1000;
+    const reminder = { scheduledTitle: "Кофе", reminder: true };
+    stream.push(
+      snapshot(
+        row("canvas", "done", { ...reminder, noticeFinishedAt: now - 60, updated: now }),
+        row("fresh", "done", { ...reminder, noticeFinishedAt: now, updated: now - 60 }),
+        row("legacy", "done", { ...reminder, updated: now }),
+      ),
+    );
+    await flush();
+    expect(shown.map((n) => n.sessionId)).toEqual(["fresh", "legacy"]);
+    notifier.stop();
+  });
+
+  test("перезапуск сервера не дублирует баннер расписания и не скрывает следующий запуск", async () => {
+    const { shown, stream, notifier } = setup(false);
+    const result = {
+      scheduledTitle: "Пора на встречу",
+      reminder: true,
+      noticeRunId: "first",
+      updated: Date.now() / 1000,
+    };
+    stream.push(snapshot(row("chat", "running")));
+    stream.push(status(row("chat", "done", result)));
+    await flush();
+    expect(shown).toHaveLength(1);
+    notifier.stop();
+    const next = new FakeStream();
+    notifier.connect(client(next));
+    next.push(snapshot(row("chat", "done", result)));
+    await flush();
+    expect(shown).toHaveLength(1);
+    next.push(status(row("chat", "done", { ...result, noticeRunId: "second" })));
+    await flush();
+    expect(shown).toHaveLength(2);
+    notifier.stop();
+  });
+
   test("задача, открытая в сфокусированном окне, не уведомляется", async () => {
     const { shown, stream, notifier, state } = setup(true);
     stream.push(snapshot(row("a", "running")));

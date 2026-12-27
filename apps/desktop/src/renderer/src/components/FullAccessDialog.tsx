@@ -1,20 +1,18 @@
 /** @jsxImportSource react */
-// Подтверждение «Полного доступа»: текст спецификации дословно и область — эта задача (по
-// умолчанию), этот проект или всегда. «Отмена» ничего не шлёт; фокус по умолчанию на ней.
+// «Отмена» ничего не шлёт, фокус по умолчанию на ней.
 import { useId, useState } from "react";
 import type { AccessScope } from "../state/commands.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 
-/** Вопрос перед включением (спека «Уровень „Полный доступ“ в интерфейсе», дословно). */
 export const FULL_ACCESS_TEXT =
-  "Luna сможет менять любые файлы на компьютере и выполнять любые команды без вопросов. " +
+  "Luna сможет без подтверждения выполнять команды и менять файлы на компьютере, в том числе вне проекта. " +
   "Откат работает только для файлов внутри проекта.";
 
 /** Запреты действуют и при полном доступе. */
 export const DENIES_STILL_APPLY = "Запреты из настроек продолжают действовать.";
 
 const SCOPES: readonly { value: AccessScope; label: string; hint?: string }[] = [
-  { value: "task", label: "Эта задача" },
+  { value: "task", label: "Этот чат" },
   { value: "project", label: "Этот проект" },
   { value: "always", label: "Всегда", hint: "на все проекты, пока не выключите" },
 ];
@@ -22,7 +20,7 @@ const SCOPES: readonly { value: AccessScope; label: string; hint?: string }[] = 
 interface FullAccessDialogProps {
   /** Область, выбранная заранее (набранное `/access full --project`); по умолчанию — задача. */
   initialScope?: AccessScope;
-  /** Область уже задана (уровень по умолчанию в настройках — «всегда»): выбора нет. */
+  /** Меню чата и настройки задают область заранее. */
   hideScope?: boolean;
   onConfirm: (scope: AccessScope) => void;
   onCancel: () => void;
@@ -41,6 +39,13 @@ export function FullAccessDialog({
       title="Включить полный доступ?"
       message={
         <>
+          {hideScope && (
+            <p>
+              {scope === "task"
+                ? "Режим изменится только для этого чата."
+                : "Полный доступ станет режимом по умолчанию для всех проектов."}
+            </p>
+          )}
           <p>{FULL_ACCESS_TEXT}</p>
           <p>{DENIES_STILL_APPLY}</p>
         </>

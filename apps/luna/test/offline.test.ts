@@ -103,6 +103,29 @@ test("offline: агенту не даётся web_search", async () => {
   expect((await names(false)).has("web_search")).toBe(true);
 });
 
+test("закрытая политика блокирует веб-поиск при регистрации и в уже открытой сессии", async () => {
+  let calls = 0;
+  const fetch = Object.assign(
+    async () => {
+      calls++;
+      throw new Error("unexpected request");
+    },
+    { preconnect: globalThis.fetch.preconnect },
+  );
+  const search = () =>
+    makeExtensionTools(live, { env, fetch }).find((t) => t.name === "web_search");
+  const online = search();
+  if (!online) throw new Error("missing online search");
+  for (const mode of ["local", "intranet"]) {
+    env.LUNA_PLUGIN_MODE = mode;
+    expect(search()).toBeUndefined();
+    const result = await online.invoke(ctx(tmp), { query: "погода" });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toContain("offline");
+  }
+  expect(calls).toBe(0);
+});
+
 function ctx(work: string): ToolContext {
   return {
     workspace: new Workspace(work),

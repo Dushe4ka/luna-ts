@@ -1,11 +1,18 @@
 /** @jsxImportSource react */
 import type { LunaClient } from "@luna/client";
-import { type ScheduledTask, ScheduleInput, type ScheduleRule, scheduleTime } from "@luna/protocol";
+import {
+  type ChannelStatus,
+  type ScheduleDelivery,
+  type ScheduledTask,
+  ScheduleInput,
+  type ScheduleRule,
+  scheduleTime,
+} from "@luna/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScheduleKindField } from "../../components/ChatSchedules.tsx";
-import { accessLabel } from "../../lib/access.ts";
 import { afterApproval, dateKey, days, week } from "./agenda.ts";
 import { ChatTarget, type Target } from "./ChatTarget.tsx";
+import { destinations, external, local, scheduleAccess, scheduleProfile } from "./delivery.ts";
 import { preview, SchedulePreview } from "./SchedulePreview.tsx";
 
 const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -15,6 +22,8 @@ type Props = {
   client: LunaClient;
   sessionId: string | null;
   task: ScheduledTask | null;
+  channel: ChannelStatus | undefined;
+  checking: boolean;
   now: number;
   busy: boolean;
   error: string;
@@ -22,7 +31,18 @@ type Props = {
   save: (input: ScheduleInput, resolveSession: () => Promise<string>) => void;
 };
 
-export function Editor({ client, sessionId, task, now, busy, error, cancel, save }: Props) {
+export function Editor({
+  client,
+  sessionId,
+  task,
+  channel,
+  checking,
+  now,
+  busy,
+  error,
+  cancel,
+  save,
+}: Props) {
   const titleField = useRef<HTMLInputElement>(null);
   useEffect(() => {
     titleField.current?.focus();
@@ -35,6 +55,64 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
   const [miss, setMiss] = useState(task?.miss ?? "once");
   const [notify, setNotify] = useState(task?.notify ?? true);
   const [target, setTarget] = useState<Target | null>(null);
+  const [choice, setChoice] = useState<{
+    delivery: ScheduleDelivery;
+    binding: string | undefined;
+  } | null>(null);
+  // У локального окна свой адрес по умолчанию, даже если выбрана сессия бота.
+  const delivery = choice
+    ? choice.delivery
+    : (task?.delivery ?? (!task && typeof client.channels === "function" ? "local" : undefined));
+  const binding = channel?.binding;
+  const available = !!channel && channel.state !== "closed";
+  const connected = channel?.state === "connected" && !!binding;
+  const [lookupFailed, setLookupFailed] = useState(false);
+  useEffect(() => {
+    if (!task || !connected) return;
+    // В расписании только название папки. Проверяем путь исходной сессии, даже
+    // когда редактор открыли из другого чата или есть две одноимённые папки.
+    let ignore = false;
+    setLookupFailed(false);
+    setTarget(null);
+    Promise.all([client.listAllSessions(), client.listProjects()]).then(
+      ([sessions, projects]) => {
+        if (ignore) return;
+        const session = sessions.find((s) => s.id === task.sessionId);
+        if (
+          !session?.workdir ||
+          session.thread?.deletedAt !== undefined ||
+          session.thread?.editPending
+        ) {
+          setLookupFailed(true);
+          return;
+        }
+        const personal = projects.some(
+          (p) => p.kind === "personal" && p.workdir === session.workdir,
+        );
+        setTarget({ sessionId: task.sessionId, workdir: personal ? null : session.workdir });
+      },
+      () => {
+        if (!ignore) setLookupFailed(true);
+      },
+    );
+    return () => {
+      ignore = true;
+    };
+  }, [client, task, connected]);
+  const allowed =
+    connected &&
+    !!target &&
+    (target.workdir === null ||
+      channel.projects.some(
+        (p) => p.path === target.workdir && (task?.origin !== "telegram" || p.access === "edit"),
+      ));
+  const changed = choice
+    ? choice.binding !== binding
+    : task?.deliveryIssue === "revoked" ||
+      (task && external(delivery) && task.binding?.id !== binding);
+  const verifying = checking && external(delivery);
+  const invalid =
+    (reminder && delivery === "journal") || (external(delivery) && (!allowed || changed));
   const [type, setType] = useState(task?.rule.type ?? "repeat");
   const [selected, setSelected] = useState(
     task?.rule.type === "repeat" ? task.rule.days : week.slice(0, 5),
@@ -76,7 +154,9 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
     rule,
     zone,
     miss,
-    notify,
+    notify: (local(delivery) || task?.delivery === delivery) && notify,
+    ...(delivery && { delivery }),
+    ...(external(delivery) && binding && { expectedBinding: binding }),
   });
   const zoneOptions = useMemo(
     () => Array.from(new Set([localZone, "UTC", task?.zone ?? localZone, ...zones])),
@@ -105,7 +185,14 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
       className="planner-body planner-form"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!busy && input.success && typeof times !== "string" && (task || target))
+        if (
+          !busy &&
+          !verifying &&
+          !invalid &&
+          input.success &&
+          typeof times !== "string" &&
+          (task || target)
+        )
           save(input.data, resolveSession);
       }}
     >
@@ -135,10 +222,11 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
             onInput={(event) => setText(event.currentTarget.value)}
           />
         </label>
-        {reminder && <small>Луна покажет этот текст в чате без обращения к модели.</small>}
+        {reminder && <small>Луна отправит этот текст без обращения к модели.</small>}
         {task ? (
           <p className="planner-muted">
-            {task.project} · {task.profile} · {accessLabel(task.access)}
+            {task.project} · {scheduleProfile(task.profile, available)} ·{" "}
+            {scheduleAccess(task.access, available)}
           </p>
         ) : (
           <ChatTarget client={client} sessionId={sessionId} onChange={setTarget} />
@@ -237,18 +325,66 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
             <option value="once">Выполнить один раз после пробуждения</option>
           </select>
         </label>
-        <label className="planner-check">
-          <input
-            type="checkbox"
-            checked={notify}
-            onChange={(event) => setNotify(event.target.checked)}
-          />
-          {reminder ? "Показать уведомление" : "Уведомить о результате"}
+        <label>
+          Куда
+          <select
+            required
+            value={invalid ? "" : (delivery ?? "local")}
+            onChange={(event) =>
+              setChoice({ delivery: event.currentTarget.value as ScheduleDelivery, binding })
+            }
+          >
+            {invalid && (
+              <option value="" disabled>
+                Выберите получателя
+              </option>
+            )}
+            <option value="local">{destinations.local}</option>
+            {available && (
+              <option value="telegram" disabled={!allowed || checking}>
+                {destinations.telegram}
+              </option>
+            )}
+            {available && (
+              <option value="both" disabled={!allowed || checking}>
+                {destinations.both}
+              </option>
+            )}
+            {!reminder && <option value="journal">{destinations.journal}</option>}
+          </select>
         </label>
-        <p className="planner-muted">
-          {!reminder && "Ответ появится в чате. "}Для запуска компьютер и служба Luna должны
-          работать.
-        </p>
+        {invalid && (!connected || target || delivery === "journal") && (
+          <p role="alert" className="planner-error">
+            {delivery === "journal"
+              ? "Для напоминания нужен получатель."
+              : "Прежний адрес недоступен. Выберите получателя заново."}
+          </p>
+        )}
+        {available && !allowed && (
+          <small>
+            {!connected
+              ? "Для доставки в Telegram подключите аккаунт в настройках."
+              : lookupFailed
+                ? "Не удалось проверить папку чата. Откройте редактор ещё раз."
+                : !target
+                  ? "Проверяю папку чата…"
+                  : "Разрешите доступ к этому проекту в настройках Telegram."}
+          </small>
+        )}
+        {allowed && external(delivery) && !invalid && (
+          <small>Получатель · {channel.account ?? "Привязанный аккаунт"}</small>
+        )}
+        {local(delivery) && (
+          <label className="planner-check">
+            <input
+              type="checkbox"
+              checked={notify}
+              onChange={(event) => setNotify(event.target.checked)}
+            />
+            {reminder ? "Показать уведомление" : "Уведомить о результате"}
+          </label>
+        )}
+        <p className="planner-muted">Для запуска компьютер и служба Luna должны работать.</p>
         <div aria-live="polite">
           {delay ? afterApproval(delay) : <SchedulePreview times={times} zone={zone} now={now} />}
         </div>
@@ -271,7 +407,13 @@ export function Editor({ client, sessionId, task, now, busy, error, cancel, save
           <button
             className="btn btn--primary"
             type="submit"
-            disabled={!input.success || typeof times === "string" || (!task && !target)}
+            disabled={
+              verifying ||
+              !!invalid ||
+              !input.success ||
+              typeof times === "string" ||
+              (!task && !target)
+            }
           >
             {busy ? "Сохраняю…" : task && task.state !== "done" ? "Сохранить" : "Запланировать"}
           </button>

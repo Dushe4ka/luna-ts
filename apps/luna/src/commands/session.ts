@@ -5,7 +5,6 @@
  */
 import { existsSync } from "node:fs";
 import {
-  ACCESS_LEVELS,
   type AccessLevel,
   comparePy,
   LunaError,
@@ -24,13 +23,22 @@ import {
   writeProjectFileAsync,
 } from "@luna/core";
 import { messageText, totalTokens } from "@luna/protocol";
-import { FULL_ACCESS_QUESTION } from "../access.ts";
+import {
+  ACCESS_CHOICES,
+  ACCESS_HELP,
+  ACCESS_HINTS,
+  ACCESS_LABELS,
+  ACCESS_LIST,
+  accessTitle,
+  FULL_ACCESS_QUESTION,
+} from "../access.ts";
 import { initPrompt } from "../extensions/initgen.ts";
 import * as diagnose from "../turn/diagnose.ts";
 import type { Notice, NoticeLevel } from "../turn/engine.ts";
 import { runVerify } from "../turn/verify.ts";
 import { type AccessScope, type CommandEnv, type CommandResult, commandResult } from "./base.ts";
-import { register } from "./registry.ts";
+import { isManagement } from "./management.ts";
+import { REGISTRY, register } from "./registry.ts";
 
 const notice = (level: NoticeLevel, text: string): Notice => ({ level, text });
 const notices = (level: NoticeLevel, text: string): CommandResult =>
@@ -410,7 +418,14 @@ register("/commands", "list custom slash commands", "read", (env) => {
   if (names.length === 0) return notices("dim", "(no custom commands)");
   return commandResult({
     text: names
-      .map((n) => `- \`/${n}\` — ${env.userCommands.get(n)?.description ?? ""}`)
+      .map((n) => {
+        const name = `/${n}`;
+        const info =
+          REGISTRY.has(name) || isManagement(name)
+            ? "имя занято встроенной командой, переименуйте файл .md"
+            : (env.userCommands.get(n)?.description ?? "");
+        return `- \`${name}\` — ${info}`;
+      })
       .join("\n"),
   });
 });
@@ -426,8 +441,6 @@ register("/plan", "toggle plan mode (blocks writes/execute)", "mutate", (env, ar
   });
 });
 
-const ACCESS_LIST = ACCESS_LEVELS.join(", ");
-
 /** Флаг области `/access` → область. */
 const SCOPE_FLAGS: Readonly<Record<string, AccessScope>> = {
   "--project": "project",
@@ -436,93 +449,100 @@ const SCOPE_FLAGS: Readonly<Record<string, AccessScope>> = {
 
 /** Что сказать после смены уровня в области `scope`. */
 function accessNotices(level: AccessLevel, scope: AccessScope): Notice[] {
-  if (scope === "always") {
-    return [notice("info", `access: ${level} (this session and the default in the user config)`)];
-  }
-  if (scope === "project" && level === "full") {
-    return [notice("info", "access: full (this session and new sessions in this folder)")];
-  }
-  if (scope === "project") {
-    return [
-      notice("info", `access: ${level} (this session)`),
+  const where =
+    scope === "always"
+      ? "В этом чате и по умолчанию в настройках пользователя"
+      : scope === "project" && level === "full"
+        ? "В этом чате и новых чатах папки"
+        : "В этом чате";
+  const out = [
+    notice(
+      level === "full" ? "warn" : "info",
+      `${where} · ${ACCESS_LABELS[level]}. ${ACCESS_HINTS[level]}`,
+    ),
+  ];
+  if (scope === "project" && level !== "full") {
+    out.push(
       notice(
         "dim",
-        "the user config keeps only full for a folder, so full access for this folder is " +
-          `removed; to make ${level} the folder level, set [agent] access in its .luna.toml`,
+        "Полный доступ для папки снят. Чтобы задать уровень для новых чатов этой папки, " +
+          `укажите access = "${level}" в разделе [agent] файла .luna.toml.`,
       ),
-    ];
+    );
   }
-  return [notice("info", `access: ${level} (this session)`)];
+  return out;
 }
 
-register(
-  "/access",
-  `access level: ${ACCESS_LIST} (/access [level] [--project|--always])`,
-  "mutate",
-  (env, arg) => {
-    const current = env.getAccess();
-    if (current === null) return notices("dim", "access levels are not available here");
-    const words = arg.split(/\s+/).filter(Boolean);
-    const levels = words.filter((w) => !w.startsWith("--"));
-    const flags = words.filter((w) => w.startsWith("--"));
-    const unknown = flags.find((f) => f !== "--confirmed" && !(f in SCOPE_FLAGS));
-    if (unknown !== undefined) {
-      return notices("error", `unknown option ${pyRepr(unknown)}; use --project or --always`);
-    }
-    const scopes = flags.filter((f) => f in SCOPE_FLAGS);
-    if (scopes.length > 1) return notices("error", "use only one of --project and --always");
-    if (levels.length === 0) {
-      if (flags.length > 0) return notices("error", `name a level: ${ACCESS_LIST}`);
-      return commandResult({
-        choice: {
-          title: `Уровень доступа (сейчас: ${current})`,
-          options: ACCESS_LEVELS.map((level) => [level, level] as const),
-          resubmit: "/access {value}",
-        },
-      });
-    }
-    const level = levels.length === 1 ? parseAccess(levels[0]) : null;
-    if (level === null) {
-      return notices(
-        "error",
-        `unknown access level ${pyRepr(levels.join(" "))}; use one of: ${ACCESS_LIST}`,
-      );
-    }
-    const flag = scopes[0];
-    const scope: AccessScope = flag === undefined ? "session" : (SCOPE_FLAGS[flag] as AccessScope);
-    if (level === "full" && !flags.includes("--confirmed")) {
-      // переход на full — только после «да» человека: клиент присылает команду заново
-      return commandResult({
-        confirm: {
-          question: FULL_ACCESS_QUESTION,
-          resubmit: `/access full${flag === undefined ? "" : ` ${flag}`} --confirmed`,
-          cancelled: `access unchanged: ${current}`,
-        },
-      });
-    }
-    try {
-      env.setAccess(level, scope);
-    } catch (err) {
-      return notices("error", `/access failed: ${errorText(err)}`);
-    }
-    const out = accessNotices(level, scope);
-    // ниже full, а конфиг держит full: новые сессии здесь начнутся с full — сказать откуда
-    const folder = level !== "full" ? (env.folderAccess?.() ?? null) : null;
-    if (folder?.level === "full") {
-      out.push(
-        folder.source === "project"
-          ? notice(
-              "warn",
-              "this folder still has full access for new sessions ([access.projects] in the " +
-                `user config); run /access ${level} --project to clear it`,
-            )
-          : notice(
-              "warn",
-              "new sessions still get full access — set globally in [agent] access " +
-                `(user config or LUNA_ACCESS); run /access ${level} --always to change it`,
-            ),
-      );
-    }
-    return commandResult({ notices: out, effects: { access: level } });
-  },
-);
+register("/access", ACCESS_HELP, "mutate", (env, arg) => {
+  const current = env.getAccess();
+  if (current === null) return notices("dim", "access levels are not available here");
+  const words = arg.split(/\s+/).filter(Boolean);
+  const levels = words.filter((w) => !w.startsWith("--"));
+  const flags = words.filter((w) => w.startsWith("--"));
+  const unknown = flags.find((f) => f !== "--confirmed" && !(f in SCOPE_FLAGS));
+  if (unknown !== undefined) {
+    return notices("error", `unknown option ${pyRepr(unknown)}; use --project or --always`);
+  }
+  const scopes = flags.filter((f) => f in SCOPE_FLAGS);
+  if (scopes.length > 1) return notices("error", "use only one of --project and --always");
+  if (levels.length === 0) {
+    if (flags.length > 0) return notices("error", `name a level: ${ACCESS_LIST}`);
+    return commandResult({
+      choice: {
+        title: accessTitle(current),
+        current,
+        options: ACCESS_CHOICES.map((level) => [level, ACCESS_LABELS[level]] as const),
+        resubmit: "/access {value}",
+      },
+    });
+  }
+  const level = levels.length === 1 ? parseAccess(levels[0]) : null;
+  if (level === null) {
+    return notices(
+      "error",
+      `unknown access level ${pyRepr(levels.join(" "))}; use one of: ${ACCESS_LIST}`,
+    );
+  }
+  const flag = scopes[0];
+  const scope: AccessScope = flag === undefined ? "session" : (SCOPE_FLAGS[flag] as AccessScope);
+  if (level === "full" && !flags.includes("--confirmed")) {
+    // переход на full — только после «да» человека: клиент присылает команду заново
+    const question =
+      scope === "always"
+        ? "Включить полный доступ в этом чате и по умолчанию?"
+        : scope === "project"
+          ? "Включить полный доступ в этом чате и новых чатах папки?"
+          : "Включить полный доступ?";
+    return commandResult({
+      confirm: {
+        question: `${question}\n${FULL_ACCESS_QUESTION}`,
+        resubmit: `/access full${flag === undefined ? "" : ` ${flag}`} --confirmed`,
+        cancelled: `Доступ не изменён · ${ACCESS_LABELS[current]}`,
+      },
+    });
+  }
+  try {
+    env.setAccess(level, scope);
+  } catch (err) {
+    return notices("error", `/access failed: ${errorText(err)}`);
+  }
+  const out = accessNotices(level, scope);
+  // ниже full, а конфиг держит full: новые сессии здесь начнутся с full — сказать откуда
+  const folder = level !== "full" ? (env.folderAccess?.() ?? null) : null;
+  if (folder?.level === "full") {
+    out.push(
+      folder.source === "project"
+        ? notice(
+            "warn",
+            "Для новых чатов папки по-прежнему включён полный доступ ([access.projects]). " +
+              `Снять его — /access ${level} --project`,
+          )
+        : notice(
+            "warn",
+            "В новых чатах по-прежнему включён полный доступ ([agent] access или LUNA_ACCESS). " +
+              `Изменить настройки пользователя — /access ${level} --always`,
+          ),
+    );
+  }
+  return commandResult({ notices: out, effects: { access: level } });
+});

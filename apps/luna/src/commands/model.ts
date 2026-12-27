@@ -11,15 +11,17 @@ import { pyRepr, strip } from "@luna/core";
 import type { LunaConfig } from "../config/config.ts";
 import { rememberModel } from "../config/config.ts";
 import { credentialsPath, LunaConfigError } from "../config/credentials.ts";
-import { knownModels, listModels } from "../config/model-discovery.ts";
+import { fallbackModels, listModels } from "../config/model-discovery.ts";
 import {
   keyHint,
   mergeProviders,
   ollamaEndpoint,
+  PROVIDERS,
   type ProviderSpec,
   resolveApiKey,
 } from "../config/providers.ts";
 import { isLocalUrl } from "../config/url.ts";
+import { hasModelPolicy } from "../plugins/policy.ts";
 import type { Notice, NoticeLevel } from "../turn/engine.ts";
 import {
   type CommandEnv,
@@ -34,7 +36,7 @@ import { register } from "./registry.ts";
 export const MAX_DISCOVERY = 8;
 
 /** Источники списков моделей (подменяются в тестах, как Python `monkeypatch`). */
-export const discovery = { listModels, knownModels };
+export const discovery = { listModels, knownModels: fallbackModels };
 
 const notice = (level: NoticeLevel, text: string): Notice => ({ level, text });
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -55,22 +57,29 @@ const apiKey = (provider: string, spec: ProviderSpec, env: Env): string | null =
  * 3 с каждый). Провайдер с ключом, чей API не ответил, и провайдер сессии берут встроенный
  * список.
  */
-export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[string, string[]]>> {
+export async function modelGroups(
+  cfg: LunaConfig,
+  env: Env,
+  scope: "current" | "all" = "all",
+): Promise<Array<[string, string[]]>> {
   const registry = mergeProviders(cfg.customProviders);
   const current = cfg.provider;
-  const connected = Object.entries(registry)
-    .filter(([key, spec]) => !spec.envVar || apiKey(key, spec, env))
-    .map(([key]) => key);
-  const keys = [current, ...connected.filter((k) => k !== current)];
+  const restricted = cfg.offline || hasModelPolicy(env);
+  const keys = [current, ...Object.keys(registry).filter((key) => key !== current)];
   const fetchOne = async (key: string): Promise<string[]> => {
     const spec = Object.hasOwn(registry, key) ? registry[key] : undefined;
     if (spec === undefined) return [];
-    // Автоматический опрос в офлайне — только для локальных адресов, включая OLLAMA_HOST.
+    const fallback = () => discovery.knownModels(key, spec, key === current ? cfg.model : null);
     const base = key === "ollama" ? ollamaEndpoint(env)?.baseUrl : spec.baseUrl;
-    if (cfg.offline && !isLocalUrl(base ?? "")) return discovery.knownModels(key);
-    const live = await discovery.listModels(key, spec, { apiKey: apiKey(key, spec, env), env });
-    if (live === null && (key === current || spec.envVar)) return discovery.knownModels(key);
-    return live ?? [];
+    if (restricted && !isLocalUrl(base ?? "")) return key === current ? fallback() : [];
+    const secret = apiKey(key, spec, env);
+    if (key !== current && spec.envVar && !secret) return [];
+    // Открытие меню не рассылает ключи всем остальным провайдерам.
+    if (scope === "current" && key !== current)
+      return secret || (spec.baseUrl && !Object.hasOwn(PROVIDERS, key)) ? fallback() : [];
+    const live = await discovery.listModels(key, spec, { apiKey: secret, env });
+    if (!live?.length) return key === current || spec.envVar ? fallback() : [];
+    return [...new Set(live)];
   };
   // не больше MAX_DISCOVERY запросов сразу (Python `ThreadPoolExecutor(max_workers=min(8, …))`)
   const lists: string[][] = new Array(keys.length);
@@ -84,7 +93,7 @@ export async function modelGroups(cfg: LunaConfig, env: Env): Promise<Array<[str
   await Promise.all(Array.from({ length: Math.min(MAX_DISCOVERY, keys.length) }, worker));
   // У своего сервера с корпоративным DNS нет встроенного списка. Сохраняем ручной
   // выбор первым в группе текущего провайдера даже без ответа /models.
-  if (cfg.offline && cfg.model && !lists[0]?.includes(cfg.model)) {
+  if (restricted && cfg.model && !lists[0]?.includes(cfg.model)) {
     lists[0] = [cfg.model, ...(lists[0] ?? [])];
   }
   return keys
@@ -172,7 +181,7 @@ register(
         "dim",
         `model: ${cfg.model || "(provider default)"} (${cfg.provider})`,
       );
-      const groups = await modelGroups(cfg, env.env);
+      const groups = await modelGroups(cfg, env.env, "current");
       if (groups.length === 0) return commandResult({ notices: [current] });
       return commandResult({
         notices: [current],

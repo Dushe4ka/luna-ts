@@ -24,6 +24,7 @@ jobs:
         with:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
+      - run: bun scripts/cli/stamp.ts
       # версия приложения берётся из тега desktop-vX.Y.Z
       - run: bun run desktop:dist -- --publish never -c.extraMetadata.version=${GITHUB_REF_NAME#desktop-v}
         shell: bash
@@ -51,8 +52,42 @@ jobs:
             apps/desktop/dist/*.dmg
             apps/desktop/dist/*.exe
             apps/desktop/dist/*.zip
+  console:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/cli/stamp.ts
+      - run: bun run build
+      - run: bun scripts/cli/bundle.ts
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LUNA_BIN_DIR="$RUNNER_TEMP/luna-test" sh dist/cli/install.sh dist/cli
+          test "$("$RUNNER_TEMP/luna-test/luna" --version)" = "luna ${GITHUB_REF_NAME#desktop-v}"
+          bash scripts/ci/smoke-tui.sh "$RUNNER_TEMP/luna-test/luna"
+          bash scripts/ci/smoke-server.sh "$RUNNER_TEMP/luna-test/luna"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./dist/cli/install.ps1 -Bundle dist/cli -Destination "$env:RUNNER_TEMP/luna-test"
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/ci/smoke-tui.sh "$(cygpath -u "$RUNNER_TEMP")/luna-test/luna.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os }}
+          if-no-files-found: error
+          path: dist/cli/*
   release:
-    needs: build
+    needs: [build, console]
     runs-on: ubuntu-latest
     permissions:
       contents: write

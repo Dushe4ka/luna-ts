@@ -479,8 +479,11 @@ describe("MCP tools that need approval (requiresApproval)", () => {
     expect(glob.check(write, { text: "x" }).action).toBe("ask");
   });
 
-  test("yolo allows, but an ask rule still asks", () => {
-    expect(makePolicy({ yolo: true }).check(write, { text: "x" }).action).toBe("allow");
+  test("auto and its yolo alias ask for flagged tools even without an ask rule", () => {
+    for (const p of [makePolicy({ access: "auto" }), makePolicy({ yolo: true })]) {
+      expect(request(p.check(write, { text: "x" })).name).toBe("srv_write");
+      expect(p.check(read, { text: "x" }).action).toBe("allow");
+    }
     const p = new Policy({ rules: rules({ ask: ["srv_write:*"] }), yolo: true });
     expect(p.check(write, { text: "x" }).action).toBe("ask");
   });

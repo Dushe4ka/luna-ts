@@ -37,6 +37,7 @@ export const HISTORY_COMMANDS: ReadonlySet<string> = new Set(["/undo", "/redo", 
  */
 export interface Choice {
   readonly title: string;
+  readonly current?: string;
   readonly options: ReadonlyArray<readonly [string, string]>;
   readonly resubmit: string;
 }
@@ -78,6 +79,7 @@ export function toJson(result: CommandResult): CommandResultWire {
     choice: result.choice
       ? {
           title: result.choice.title,
+          ...(result.choice.current !== undefined ? { current: result.choice.current } : {}),
           options: result.choice.options.map(([value, label]) => [value, label]),
           resubmit: result.choice.resubmit,
         }

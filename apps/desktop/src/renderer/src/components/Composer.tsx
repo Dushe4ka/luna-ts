@@ -1,11 +1,11 @@
 /** @jsxImportSource react */
 // Поле ввода задачи: Enter — отправить, Shift+Enter — перенос; «/» — команды, «@» — файлы и исполнители;
 // над полем — бейджи доступа и модели, под ним — «Офлайн», если он включён. Во время хода —
-// «Стоп».
+// «Стоп» и действия очереди.
 
 import { type CommandResultWire, type LunaClient, ServerError } from "@luna/client";
 import { MAX_MESSAGE_FILES, type Material } from "@luna/protocol";
-import { readable } from "@luna/react";
+import { readable, type SendTurnOptions } from "@luna/react";
 import {
   type ChangeEvent,
   type KeyboardEvent,
@@ -36,6 +36,7 @@ import {
   useTaskState,
 } from "../state/commands.ts";
 import { listenForExtensionDraft } from "../state/extension-draft.ts";
+import { useMessageQueue } from "../state/message-queue.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import { type TaskStatus, type TextDraft, WORKING_STATUSES } from "../state/projects.ts";
 import { listenForReviewComment } from "../state/review-comment.ts";
@@ -52,8 +53,10 @@ import "./assignment-suggestions.css";
 import { useAssignmentActions } from "./AssignmentActions.tsx";
 import { AttachmentCards } from "./AttachmentCards.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
+import { useDraftRecovery } from "./DraftRecovery.tsx";
 import { FullAccessDialog } from "./FullAccessDialog.tsx";
 import { Icon } from "./Icon.tsx";
+import { useQueueButtonRef, useQueuePanel } from "./MessageQueue.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { type ProfileActions, ProfilePicker } from "./ProfilePicker.tsx";
 import { ProfileRecipients } from "./ProfileTransfer.tsx";
@@ -91,6 +94,8 @@ export interface ComposerProps extends ProfileActions {
   /** Папка пропала: только история. */
   readOnly: boolean;
   status: TaskStatus | null;
+  queueRevision?: number | undefined;
+  telegramActive?: boolean;
   listFiles: (workdir: string, prefix: string) => Promise<string[]>;
   /** Пауза перед `listFiles`, мс (тесты укорачивают). */
   debounceMs?: number;
@@ -302,6 +307,8 @@ function SessionComposer({
   workdir,
   readOnly,
   status,
+  queueRevision,
+  telegramActive,
   listFiles,
   debounceMs = FILES_DEBOUNCE_MS,
   onProfiles,
@@ -329,6 +336,27 @@ function SessionComposer({
   const target =
     !summary && !repeating && canvas?.active && canvas.active.id !== detached ? canvas : null;
   const working = view.busy || (status !== null && WORKING_STATUSES.has(status));
+  const { store: queueStore, view: queueView } = useMessageQueue(
+    readOnly ? null : client,
+    sessionId,
+    queueRevision,
+  );
+  const { queue } = queueView;
+  const queueing = !!queueStore && (working || !!queue?.items.length || !!queue?.paused);
+  const waitingForMode = queueing && (!queue || queueView.stale === true);
+  const deliver = (message: string, now: boolean, options?: SendTurnOptions) =>
+    queueStore
+      ? queueStore.send({
+          source: "desktop",
+          workdir,
+          text: message,
+          busy: working,
+          expectedMode: queue?.mode,
+          now,
+          options: options ?? {},
+          direct: send,
+        })
+      : send(message, options);
   // конец хода и смена статуса — повод перечитать модель, доступ и расход
   const { state, reload, profileReady } = useTaskState(
     client,
@@ -377,6 +405,7 @@ function SessionComposer({
   const [fullAsk, setFullAsk] = useState<FullAsk | null>(null);
   const [confirm, setConfirm] = useState<CommandResultWire["confirm"]>(null);
   const field = useDraftFocus(textDraft, false);
+  const queueButton = useQueueButtonRef(field);
 
   // Панели меняют доступную ширину текста даже при неизменном размере окна.
   useLayoutEffect(() => {
@@ -415,7 +444,8 @@ function SessionComposer({
   const draftLocked = switching || preparing || sendingFiles || unknown !== null;
   // За время сохранения можно сменить документ или потерять соединение с задачей.
   const recipient = useRef<string | undefined>(undefined);
-  const recipientId = session.live && !disabled && !working ? target?.active?.id : undefined;
+  const recipientId =
+    session.live && !disabled && (!working || queueStore) ? target?.active?.id : undefined;
   useLayoutEffect(() => {
     recipient.current = recipientId;
     return () => {
@@ -438,6 +468,11 @@ function SessionComposer({
     [write, prefix],
   );
   const pendingComment = useRef<{ text: string; key: string; id: string } | null>(null);
+  const { recover, recovery } = useDraftRecovery(
+    assignment.raw,
+    write,
+    disabled || draftLocked || summary || repeating,
+  );
   useEffect(() => {
     if (disabled || draftLocked || working || !session.live) return;
     return listenForReviewComment(
@@ -807,7 +842,7 @@ function SessionComposer({
     }
   };
 
-  const submitFiles = async (materials: Material[], message: string) => {
+  const submitFiles = async (materials: Material[], message: string, now: boolean) => {
     const ids = materials.map((file) => file.id);
     const previous = retryKey;
     if (readings?.pendingFor(ids)) {
@@ -838,7 +873,13 @@ function SessionComposer({
       text.trim() ? text : (original?.displayName ?? draft.cards[0]?.name ?? ocr?.label ?? ""),
     );
     try {
-      const result = await send(message, {
+      const result = await deliver(message, now, {
+        onAccepted: () => {
+          if (pendingSubmissions.get(sessionId) !== submission) return;
+          (submission.resumed ?? acceptSubmission)(ids);
+          submissionBusy.current = false;
+          setSendingFiles(false);
+        },
         ...(expectedProfile === undefined ? {} : { expectedProfile }),
         ...(summary ? { literalSummary: true } : {}),
         materialIds: ids,
@@ -855,33 +896,39 @@ function SessionComposer({
         if (prefix) reload();
         pendingSubmissions.delete(sessionId);
         submission.resumed?.(null);
-        setRetryKey(null);
+        setRetryKey(queueStore?.getSnapshot().error ? submission : null);
         setHint(
-          summary
-            ? "Не удалось отправить сводку. Проверьте профиль. Черновик сохранён."
-            : prefix && !materials.length
-              ? "Не удалось отправить поручение. Проверьте исполнителя. Черновик сохранён."
-              : ocr
-                ? "Не удалось отправить распознанный текст. Проверьте документ и выберите страницы заново."
-                : result.error?.status === 422
-                  ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
-                  : "Не удалось отправить вложения. Черновик сохранён.",
+          queueStore?.getSnapshot().error
+            ? "Сообщение не добавлено. Черновик сохранён."
+            : summary
+              ? "Не удалось отправить сводку. Проверьте профиль. Черновик сохранён."
+              : prefix && !materials.length
+                ? "Не удалось отправить поручение. Проверьте исполнителя. Черновик сохранён."
+                : ocr
+                  ? "Не удалось отправить распознанный текст. Проверьте документ и выберите страницы заново."
+                  : result.error?.status === 422
+                    ? "Эта модель не принимает изображения. Смените модель или удалите изображения."
+                    : "Не удалось отправить вложения. Черновик сохранён.",
         );
       } else {
         setUnknown(submission);
         setHint("Нужно проверить, приняла ли Luna сообщение.");
       }
     } catch {
-      setUnknown(submission);
-      setHint("Нужно проверить, приняла ли Luna сообщение.");
+      if (pendingSubmissions.get(sessionId) === submission) {
+        setUnknown(submission);
+        setHint("Нужно проверить, приняла ли Luna сообщение.");
+      }
     } finally {
-      submissionBusy.current = false;
-      setSendingFiles(false);
+      if (!pendingSubmissions.has(sessionId) || pendingSubmissions.get(sessionId) === submission) {
+        submissionBusy.current = false;
+        setSendingFiles(false);
+      }
     }
   };
 
-  const submit = async () => {
-    if (disabled || draftLocked || submissionBusy.current || reassign) return;
+  const submit = async (now = false) => {
+    if (disabled || draftLocked || submissionBusy.current || reassign || queueView.pending) return;
     const line = text.trim();
     if (line === "" && needsText) return;
     setModelChoice(null);
@@ -915,11 +962,11 @@ function SessionComposer({
       void run(line);
       return;
     }
-    if (working) {
-      // текст остаётся в поле: отправить можно после ответа
+    if (working && !queueStore) {
       setHint(WAIT_ANSWER);
       return;
     }
+    if (waitingForMode) return;
     if (!session.live) {
       // хранилище ленты ещё не готово: текст не теряется, отправит следующий Enter
       setHint(NOT_READY);
@@ -968,26 +1015,31 @@ function SessionComposer({
     if (prefix) message = prefix + message;
     if (summary || prefix || ocr || draft.cards.length > 0) {
       const materials = draft.cards.flatMap((card) => (card.material ? [card.material] : []));
-      void submitFiles(materials, message);
+      void submitFiles(materials, message, now);
       return;
     }
     setNote(null);
     rememberTitle(sessionId, text);
     try {
-      const sent =
-        expectedProfile === undefined || !onProfiles
-          ? send(message)
-          : send(message, { expectedProfile });
+      const sent = deliver(
+        message,
+        now,
+        expectedProfile === undefined || !onProfiles ? undefined : { expectedProfile },
+      );
       edit("", 0);
       const result = await sent;
       if (result?.status === "rejected") {
-        if (field.current && !field.current.value) edit(text, text.length);
+        recover(text);
         reload();
-        setHint("Профиль изменился. Проверьте получателя и повторите отправку.");
+        setHint(
+          queueStore?.getSnapshot().error
+            ? "Сообщение не добавлено. Проверьте очередь."
+            : "Профиль изменился. Проверьте получателя и повторите отправку.",
+        );
       }
     } catch {
       // Не затираем следующий черновик, если пользователь уже начал печатать.
-      if (field.current && !field.current.value) edit(text, text.length);
+      recover(text);
       setHint("Не удалось отправить сообщение. Повторите попытку.");
     }
   };
@@ -1028,7 +1080,7 @@ function SessionComposer({
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      submit();
+      if (!event.repeat) void submit();
     }
   };
 
@@ -1049,7 +1101,36 @@ function SessionComposer({
     ? "Вернуть исходный черновик"
     : `Убрать исполнителя «${assignment.name}»`;
   const full = state?.access === "full";
+  const command =
+    !ocr && !summary && !prefix && !draft.cards.length && text.trimStart().startsWith("/");
+  const cannotSend =
+    disabled ||
+    draftLocked ||
+    ((waitingForMode || (working && !queueStore)) && !command) ||
+    queueView.pending ||
+    !!reassign ||
+    (!!onProfiles && !profileReady) ||
+    !attachmentsReady ||
+    ((!session.live || draft.loading) && !command) ||
+    (!text.trim() && needsText);
+  const sendLabel =
+    queueing && !waitingForMode && queue && !command
+      ? queue?.mode === "interrupt"
+        ? "Прерывать и отправлять"
+        : "В очередь"
+      : "Отправить";
   const closeModel = useCallback(() => setModelChoice(null), []);
+  const controls = useQueuePanel(
+    queueStore && {
+      field,
+      view: queueView,
+      busy: working,
+      onAction: queueStore.act,
+      disabled: !session.live,
+      onRefresh: queueStore.refresh,
+      onNow: queueing && !cannotSend && !command ? () => void submit(true) : undefined,
+    },
+  );
   const optionId = (index: number) => `${listId}-${index}`;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: выбор и удаление доступны с клавиатуры через кнопки
@@ -1080,6 +1161,7 @@ function SessionComposer({
           draft.add(Array.from(event.dataTransfer.files));
       }}
     >
+      {controls?.panel}
       <div className="composer__meta">
         {client && onProfiles && !readOnly && (
           <ProfilePicker
@@ -1222,11 +1304,20 @@ function SessionComposer({
             {target && <Icon name="close" size={14} />}
           </button>
         )}
-        {hint !== null && (
+        {telegramActive && working && hint === null ? (
           <span className="composer__hint" role="status">
-            {hint}
+            {status === "waiting"
+              ? "Запрос из Telegram ждёт подтверждения."
+              : "Luna отвечает в Telegram."}
           </span>
+        ) : (
+          hint !== null && (
+            <span className="composer__hint" role="status">
+              {hint}
+            </span>
+          )
         )}
+        {controls?.badge}
       </div>
       {overLimit && (
         <p className="material__error" role="alert">
@@ -1273,6 +1364,8 @@ function SessionComposer({
           Проверить отправку
         </button>
       )}
+      {recovery}
+      {controls?.strip}
       <div className={full ? "composer__field composer__field--full" : "composer__field"}>
         <AttachmentCards
           cards={sendingFiles ? [] : draft.cards}
@@ -1449,8 +1542,11 @@ function SessionComposer({
             if (!summary && !repeating && !disabled && !draftLocked) draft.add(files);
           }}
         />
-        {working ? (
+        {/* При смене действия отпускание пробела не должно нажать новую кнопку. */}
+        {working && (!queueStore || cannotSend) ? (
           <button
+            key="stop"
+            ref={queueButton}
             type="button"
             className="composer__btn composer__btn--stop"
             aria-label="Стоп"
@@ -1462,20 +1558,14 @@ function SessionComposer({
           </button>
         ) : (
           <button
+            key={sendLabel}
+            ref={queueButton}
             type="button"
             className="composer__btn composer__btn--send"
-            aria-label="Отправить"
-            title="Отправить (Enter)"
-            disabled={
-              disabled ||
-              draftLocked ||
-              !!reassign ||
-              (!!onProfiles && !profileReady) ||
-              !attachmentsReady ||
-              ((!session.live || draft.loading) && !text.trimStart().startsWith("/")) ||
-              (text.trim() === "" && needsText)
-            }
-            onClick={submit}
+            aria-label={sendLabel}
+            title={`${sendLabel} (Enter)`}
+            disabled={cannotSend}
+            onClick={() => void submit()}
           >
             <Icon name="send" />
           </button>
@@ -1539,6 +1629,7 @@ function SessionComposer({
       {fullAsk !== null && (
         <FullAccessDialog
           initialScope={fullAsk.scope}
+          hideScope={fullAsk.cancelled === null}
           onConfirm={enableFull}
           onCancel={cancelFull}
         />

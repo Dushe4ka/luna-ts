@@ -32,10 +32,19 @@ export const SessionStatusRow = z.looseObject({
   title: z.string(),
   status: z.enum(TASK_STATUSES),
   updated: z.number(),
+  /** Меняется при обновлении очереди сообщений, даже если статус хода остался прежним. */
+  queueRevision: z.int().nonnegative().optional(),
   error: z.string().optional(),
   /** Просмотренная задача осталась прерванной до следующего запуска. */
+  activeRunId: z.string().optional(),
+  activeChannel: z.literal("telegram").optional(),
   interrupted: z.boolean().optional(),
   thread: ChatThread.optional(),
+  /** Идентификатор хода для сверки уведомлений после переподключения, включая его итог. */
+  noticeRunId: z.string().optional(),
+  /** Время завершения запуска по расписанию в секундах Unix. Правки чата его не меняют. */
+  noticeFinishedAt: z.number().optional(),
+  /** Не показывать системное уведомление об этом ходе, включая ожидание решения. */
   silent: z.boolean().optional(),
   scheduledTitle: z.string().optional(),
   reminder: z.boolean().optional(),

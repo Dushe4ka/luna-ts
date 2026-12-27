@@ -1,4 +1,5 @@
-import type { Citation, TurnAuthor, ViewedSource } from "@luna/protocol";
+import type { Citation, MessageQueue, TurnAuthor, ViewedSource } from "@luna/protocol";
+import type { QueueControl, QueueView } from "@luna/react";
 
 export const MAIN_AUTHOR: TurnAuthor = { ref: { scope: "builtin", id: "main" }, name: "Основной" };
 export type OrbSpeakers = { lead: TurnAuthor; author?: TurnAuthor };
@@ -58,6 +59,7 @@ export function orbPrefs(value: unknown): OrbPrefs {
 export type OrbStatus = "idle" | "working" | "waiting" | "done" | "error" | "paused";
 export type OrbAction =
   | "send"
+  | "now"
   | "attach"
   | "remove"
   | "mic"
@@ -74,6 +76,10 @@ export type OrbAction =
   | "copy"
   | "stop";
 export interface QuickProps {
+  queue?: QueueView | undefined;
+  onQueue?: (action: QueueControl) => void;
+  onRefreshQueue?: () => void;
+  sending?: boolean;
   viewedSources?: readonly ViewedSource[] | undefined;
   citations?: readonly Citation[] | undefined;
   onSource?: ((citation: ViewedSource) => void) | undefined;
@@ -140,7 +146,18 @@ export type OrbCommand =
   | { type: "profiles"; request: string; key?: string }
   | { type: "profileResult"; request: string; result: OrbProfileResult }
   | { type: "pasteMain"; text: string }
-  | { type: "send"; id: string; text: string; attachments: OrbFile[] }
+  | {
+      type: "send";
+      id: string;
+      text: string;
+      attachments: OrbFile[];
+      now?: boolean;
+      expectedMode?: MessageQueue["mode"];
+      sessionId?: string;
+    }
+  | { type: "queueState"; view: QueueView | null }
+  | { type: "queueRefresh" }
+  | { type: "queueAction"; sessionId: string; action: QueueControl }
   | { type: "drop"; attachments: OrbFile[] }
   | { type: "accepted"; id: string; ok: boolean };
 export type OrbFile = { name: string; bytes: ArrayBuffer };

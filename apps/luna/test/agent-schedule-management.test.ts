@@ -120,6 +120,43 @@ for (const access of ACCESS_LEVELS) {
   });
 }
 
+for (const [delivery, replacement] of [
+  ["telegram", { id: "pair-B", version: 1 }],
+  ["both", { id: "pair-A", version: 2 }],
+  ["telegram", null],
+] as const) {
+  test(`правка local → ${delivery} учитывает привязку на момент запроса подтверждения (${replacement?.id ?? "без смены"})`, async () => {
+    rt.setAccess("ask");
+    const task = seed();
+    const { state } = app;
+    const original = { id: "pair-A", version: 1 };
+    let current = original;
+    const sent: string[] = [];
+    state.planner.setDelivery({
+      resolve: () => current,
+      async send({ binding }) {
+        sent.push(binding.id);
+        return "sent";
+      },
+    });
+    const { errors, approvals, texts } = await chat([list(), change(task, "edit", { delivery })], {
+      onReview() {
+        if (!replacement) return;
+        state.planner.revoke(state, original);
+        current = replacement;
+      },
+    });
+    expect(approvals).toHaveLength(1);
+    expect(JSON.stringify([texts, approvals])).not.toContain(original.id);
+    expect(errors).toEqual([false, !!replacement]);
+    if (replacement) expect(tasks()).toEqual([task]);
+    else expect(tasks()).toMatchObject([{ delivery, binding: original }]);
+    state.planner.tick(state, task.nextAt ?? 0);
+    await state.planner.settled();
+    expect(sent).toEqual(replacement ? [] : [original.id]);
+  });
+}
+
 test("авто — всегда и allow не заменяют следующее разовое подтверждение", async () => {
   rt.setAccess("auto");
   writeFileSync(join(rt.workdir, ".luna", "permissions.toml"), 'allow = ["change_schedule:*"]');

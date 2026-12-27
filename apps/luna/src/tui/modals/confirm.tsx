@@ -4,6 +4,7 @@
  * Esc — «нет». Вопрос — литерал.
  */
 import type { KeyEvent } from "@opentui/core";
+import { useTerminalDimensions } from "@opentui/react";
 import { type ReactNode, useState } from "react";
 import { STRIPE_CHARS } from "../blocks.tsx";
 import { literal } from "../text.ts";
@@ -19,6 +20,8 @@ const BUTTONS: readonly DecisionButton[] = [
 /** Модалка «Да/Нет»; `onAnswer(true)` — «Да». */
 export function ConfirmModal(props: { question: string; onAnswer(yes: boolean): void }): ReactNode {
   const { color } = useTheme();
+  const { width, height } = useTerminalDimensions();
+  const compact = height < 18;
   const [focus, setFocus] = useState(1);
   const press = (index: number): void => props.onAnswer(BUTTONS[index]?.id === "confirm-yes");
 
@@ -43,11 +46,10 @@ export function ConfirmModal(props: { question: string; onAnswer(yes: boolean): 
       flexDirection="column"
       paddingLeft={2}
       paddingRight={2}
-      paddingTop={1}
-      paddingBottom={1}
-      minWidth={40}
-      maxWidth="60%"
-      maxHeight="70%"
+      paddingY={compact ? 0 : 1}
+      maxWidth={width < 80 || compact ? "94%" : "60%"}
+      minWidth={Math.min(40, width - 2)}
+      maxHeight={compact ? "100%" : "70%"}
     >
       <box paddingBottom={1} flexShrink={0}>
         <text fg={color.text}>

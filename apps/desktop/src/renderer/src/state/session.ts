@@ -38,6 +38,8 @@ export interface UseSessionOptions {
   readOnly?: boolean;
   /** Статус задачи из списка задач (поток `/stream`). */
   status?: TaskStatus | null;
+  queueRevision?: number | undefined;
+  noticeRunId?: string | undefined;
 }
 
 /** Как часто продлевать наблюдение вне хода, пока задача работает, мс. */
@@ -138,14 +140,29 @@ export function useSession(
   const ownRun = useRef(false);
   if (view.busy) ownRun.current = true;
   const wasActive = useRef(active);
+  // Собственный и следующий серверный ход могут смениться без промежуточного idle.
+  const revision = useRef(options.queueRevision);
+  const lastRun = useRef(options.noticeRunId);
+  const queued = useRef(false);
   useEffect(() => {
     const before = wasActive.current;
     wasActive.current = active;
-    const store = live.current;
+    // В одном снимке после переподключения может оказаться уже следующий завершённый ход.
+    if (options.noticeRunId && lastRun.current !== options.noticeRunId) {
+      lastRun.current = options.noticeRunId;
+      if (!before && !active) queued.current = true;
+    }
+    if (revision.current !== options.queueRevision) {
+      revision.current = options.queueRevision;
+      if (before || active || view.busy) queued.current = true;
+    }
+    const store = ready ? own : null;
     if (active && !before && !(store?.getSnapshot().busy ?? false)) ownRun.current = false;
-    if (!before || active || store === null || ownRun.current) return;
+    if (active || view.busy || store === null || (!queued.current && (!before || ownRun.current)))
+      return;
+    queued.current = false;
     void store.loadHistory();
-  }, [active]);
+  }, [active, view.busy, options.queueRevision, options.noticeRunId, ready, own]);
 
   const [failed, setFailed] = useState<{ notice: Item; text: string } | null>(null);
   const send = useCallback(

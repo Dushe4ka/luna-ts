@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import { DEFAULT_ORB } from "../../../../shared/orb.ts";
 import { Icon } from "../../components/Icon.tsx";
+import { ACCESS_LABELS } from "../../lib/access.ts";
 import { Sphere } from "../../orb/Sphere.tsx";
 
 export function Guide({ onClose }: { onClose: () => void }) {
@@ -45,8 +46,8 @@ export function Guide({ onClose }: { onClose: () => void }) {
         <div>
           <dt>Как проверить работу</dt>
           <dd>
-            Выберите «Спрашивать» над полем ввода. Читайте запросы на изменение файлов и запуск
-            команд. В «О задаче» можно посмотреть ход работы агентов и изменения в Git.
+            Выберите «{ACCESS_LABELS.ask}» над полем ввода. Читайте запросы на изменение файлов и
+            запуск команд. В «О задаче» можно посмотреть ход работы агентов и изменения в Git.
           </dd>
         </div>
       </dl>

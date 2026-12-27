@@ -153,6 +153,7 @@ async function settle() {
 }
 
 interface MountOptions extends FakeOptions {
+  noticeRunId?: string;
   interrupted?: boolean;
   hasChangesTab?: boolean;
   documents?: ChatProps["documents"];
@@ -166,6 +167,8 @@ interface MountOptions extends FakeOptions {
 }
 
 interface HarnessProps {
+  queueRevision?: number;
+  noticeRunId?: string | undefined;
   interrupted: boolean;
   hasChangesTab: boolean;
   documents?: ChatProps["documents"];
@@ -183,6 +186,8 @@ interface HarnessProps {
 
 /** Как App: кэш лент на время жизни клиента, лента — со своим ключом на задачу. */
 function Harness({
+  queueRevision,
+  noticeRunId,
   interrupted,
   hasChangesTab,
   documents,
@@ -206,6 +211,8 @@ function Harness({
       client={client}
       sessionId={sessionId}
       workdir={WORKDIR}
+      queueRevision={queueRevision}
+      noticeRunId={noticeRunId}
       readOnly={readOnly}
       status={status}
       interrupted={interrupted}
@@ -236,6 +243,8 @@ async function mount(opts: MountOptions = {}) {
     client: fake.client as LunaClient | null,
     sessionId: SID,
     status: opts.status ?? null,
+    queueRevision: 0,
+    noticeRunId: opts.noticeRunId,
     interrupted: opts.interrupted ?? false,
   };
   const ui = () => (
@@ -244,6 +253,8 @@ async function mount(opts: MountOptions = {}) {
       client={state.client}
       sessionId={state.sessionId}
       status={state.status}
+      queueRevision={state.queueRevision}
+      noticeRunId={state.noticeRunId}
       interrupted={state.interrupted}
       hasChangesTab={opts.hasChangesTab ?? false}
       readOnly={opts.readOnly ?? false}
@@ -634,6 +645,35 @@ describe("лента", () => {
     await rerender(client, "done");
     expect(calls.history).toBe(2);
     expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
+  });
+
+  test("быстрый ход done → done обновляет историю по noticeRunId ровно один раз", async () => {
+    const history: Record<string, unknown>[] = [];
+    const { view, calls, update } = await mount({ history, status: "done", noticeRunId: "one" });
+    await update({ queueRevision: 1 });
+    expect(calls.history).toBe(1);
+    history.push({ role: "assistant", content: "Быстрый ответ" });
+    await update({ noticeRunId: "two" });
+    expect(view.getByText("Быстрый ответ")).toBeTruthy();
+    await update({ noticeRunId: "two", queueRevision: 2 });
+    expect(calls.history).toBe(2);
+  });
+
+  test("стык своего хода и серверной очереди без idle обновляет историю один раз в конце", async () => {
+    const history: Record<string, unknown>[] = [];
+    const { view, session, update, calls, turn } = await mount({ history });
+    await act(async () => {
+      void session().send("первый");
+    });
+    await update({ status: "running", queueRevision: 1 });
+    turn.close();
+    await settle();
+    await update({ status: "running", queueRevision: 2 });
+    expect(calls.history).toBe(1);
+    history.push({ role: "assistant", content: "Ответ из очереди" });
+    await update({ status: "done" });
+    expect(calls.history).toBe(2);
+    expect(view.getByText("Ответ из очереди")).toBeTruthy();
   });
 
   test("связь потеряна — лента остаётся", async () => {

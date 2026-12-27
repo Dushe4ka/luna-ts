@@ -8,6 +8,7 @@ import { ConstellationBackground } from "./components/ConstellationBackground.ts
 import { MaterialImageClient } from "./components/FilePreview.tsx";
 import { useOrbPrefs } from "./orb/preferences.ts";
 import { useAppearance } from "./state/appearance.ts";
+import { ChannelOffline } from "./state/channel.ts";
 import { defaultMakeClient, type MakeClient, useConnection } from "./state/connection.ts";
 import { type StartTarget, useFirstRun } from "./state/firstRun.ts";
 import type { OpenTask } from "./state/projects.ts";
@@ -231,18 +232,20 @@ export function App({ bridge = window.luna, makeClient = defaultMakeClient }: Ap
           ) : firstRun.wizard === true ? (
             <Wizard client={client} bridge={bridge} onDone={finishWizard} />
           ) : (
-            <MaterialImageClient.Provider value={client}>
-              <Workshop
-                sessions={sessions}
-                client={client}
-                bridge={bridge}
-                renderTask={renderTask}
-                onOpenPlugins={setSection}
-                onOpenSettings={openSettings}
-                renderSettings={section === null ? null : renderSettings}
-                start={start}
-              />
-            </MaterialImageClient.Provider>
+            <ChannelOffline.Provider value={settingsError !== null || settings?.offline !== false}>
+              <MaterialImageClient.Provider value={client}>
+                <Workshop
+                  sessions={sessions}
+                  client={client}
+                  bridge={bridge}
+                  renderTask={renderTask}
+                  onOpenPlugins={setSection}
+                  onOpenSettings={openSettings}
+                  renderSettings={section === null ? null : renderSettings}
+                  start={start}
+                />
+              </MaterialImageClient.Provider>
+            </ChannelOffline.Provider>
           )}
         </>
       ) : (

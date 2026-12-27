@@ -2,6 +2,7 @@ import { fail, jsonTool, ok, type Session, type Tool, ToolError } from "@luna/co
 import {
   nextSchedule,
   resolveReminder,
+  ScheduleDelivery,
   type ScheduledTask,
   ScheduleInput,
   scheduleLocal,
@@ -20,6 +21,10 @@ and in_minutes=N. For seconds or mixed durations use type=once and in_seconds
 For weekdays use type=repeat and days=[1,2,3,4,5].
 For cron use type=cron and a five-field expression.
 Catch up once after missed runs by default. Set miss=skip only if requested.
+Omit delivery for "here" or when unspecified. Only on explicit request use
+local for this computer, telegram for the paired chat, both for both destinations,
+or journal for a silent agent report. Never substitute another destination.
+Report the returned delivery and time zone. notify controls only the local banner.
 Use the local time zone unless the user specifies another. Do not use shell,
 sleep or OS schedulers. Only active means scheduled. For draft tell the user
 to confirm the card in this chat. Do not create another task to confirm it.
@@ -33,6 +38,16 @@ export type ScheduleTask = (
 ) => ScheduledTask | undefined;
 
 const MINUTE = 60_000;
+
+/** Только фиксированные пояснения планировщика можно вернуть модели. */
+export class ScheduleDeliveryError extends Error {}
+
+export const destination = {
+  local: "Чат Luna",
+  telegram: "Telegram",
+  both: "Чат Luna и Telegram",
+  journal: "Только журнал",
+};
 
 /** Общие поля создания и частичного изменения. Адаптер Gemini удаляет ключ title. */
 export const scheduleProperties = {
@@ -72,7 +87,12 @@ export const scheduleProperties = {
   },
   notify: {
     type: "boolean",
-    description: "Notify in addition to the chat result (default true)",
+    description: "Show a local banner for local or both (default true)",
+  },
+  delivery: {
+    type: "string",
+    enum: ScheduleDelivery.options,
+    description: "Omit to keep the current destination. journal is only for agent reports.",
   },
 } as const;
 
@@ -144,6 +164,7 @@ export function scheduleInput(
     zone,
     miss: args.miss ?? current?.miss ?? "once",
     notify: args.notify ?? current?.notify ?? true,
+    delivery: args.delivery ?? current?.delivery,
   });
   if (!parsed.success) {
     const paths = parsed.error.issues.map((issue) => issue.path.join("."));
@@ -151,6 +172,8 @@ export function scheduleInput(
   }
   const input = resolveReminder(parsed.data);
   input.kind ??= "agent";
+  if (input.kind === "reminder" && input.delivery === "journal")
+    throw new ToolError("Choose at least one destination for a reminder.");
   // При правке текста относительного черновика пример времени мог уже устареть.
   if (current && "draftDelayMs" in current && current.draftDelayMs && rule === old) return input;
   const next = nextSchedule(input.rule, input.zone, now);
@@ -194,13 +217,14 @@ export function scheduleTool(create: ScheduleTask): Tool {
       let task: ScheduledTask | undefined;
       try {
         task = create(input, turnId, session, delayMs);
-      } catch {
+      } catch (error) {
+        if (error instanceof ScheduleDeliveryError) return fail(error.message);
         // Ошибки хранилища и настроек не должны попадать в историю чата.
         return fail("Scheduling failed or is forbidden in this turn. Do not retry automatically.");
       }
       if (!task) return fail("Scheduling is unavailable or forbidden in this turn.");
       created.add(key);
-      const { state, id, nextAt } = task;
+      const { state, id, nextAt, revision, delivery = "local" } = task;
       const detail =
         state === "active"
           ? "Запланировано"
@@ -210,6 +234,9 @@ export function scheduleTool(create: ScheduleTask): Tool {
       return ok(
         JSON.stringify({
           id,
+          revision,
+          delivery,
+          notify: task.notify,
           state,
           kind: task.kind ?? "agent",
           ...(task.draftDelayMs
@@ -217,9 +244,9 @@ export function scheduleTool(create: ScheduleTask): Tool {
             : { rule: task.rule }),
           zone: task.zone,
           nextAt,
-          message: detail,
+          message: `${detail} · ${destination[delivery]}`,
         }),
-        detail,
+        `${detail} · ${destination[delivery]}`,
       );
     },
   });

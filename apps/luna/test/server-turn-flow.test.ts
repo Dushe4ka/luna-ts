@@ -266,6 +266,8 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
         FakeProvider.text("a"),
       ],
     });
+    // Проверяем отключение клиента уже авторизованной команды без нового диалога.
+    (await app.state.runtimes.get("t1", project)).setAccess("full");
     const controller = new AbortController();
     const resp = await s.fetch("/sessions/t1/messages", {
       method: "POST",

@@ -231,6 +231,11 @@ export function commandRoutes(app: Hono, state: ServerState): void {
     const busy =
       state.reviewing.has(runtime.workdir) ||
       runtime.lock.locked ||
+      (name === "/access" &&
+        (runtime.hasLiveTasks ||
+          state.runtimes.finishing.has(sessionId) ||
+          state.planner.reserved(sessionId) ||
+          runtime.session.pendingApprovals().length > 0)) ||
       state.runtimes.running(sessionId);
     // понизить уровень доступа можно и посреди хода (политика берёт его со следующего
     // вызова инструмента); повысить — только между ходами
@@ -249,7 +254,10 @@ export function commandRoutes(app: Hono, state: ServerState): void {
       const done = await dispatch(env, line);
       if (kind !== "read") {
         runtime.save();
-        if (name === "/access") state.status.forgetAccess();
+        if (name === "/access") {
+          state.status.forgetAccess();
+          state.status.refresh(sessionId);
+        }
       }
       return c.json(toJson(done));
     };

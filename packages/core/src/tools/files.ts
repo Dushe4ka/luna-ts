@@ -63,6 +63,11 @@ const roots = new WeakMap<Workspace, () => string | null>();
 type SourceAccess = (tool: string, path: string) => boolean;
 const access = new WeakMap<Workspace, () => SourceAccess>();
 
+/** Свежие правила чтения для одной синхронной подготовки контекста. */
+export function sourceAccess(workspace: Workspace): SourceAccess | undefined {
+  return access.get(workspace)?.();
+}
+
 export function setSourceRoot(
   workspace: Workspace,
   root: () => string | null,
@@ -251,7 +256,7 @@ export const readFile = defineTool({
     const target = entry?.abs ?? workspace.resolve(file_path);
     const rel = workspace.label(target);
     const mayRead = () => {
-      const allowed = access.get(workspace)?.();
+      const allowed = sourceAccess(workspace);
       return !allowed || allowed("read_file", rel);
     };
     if (!mayRead()) return fail("file unavailable");

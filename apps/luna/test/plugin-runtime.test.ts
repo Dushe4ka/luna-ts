@@ -226,7 +226,9 @@ test("отложенный MCP сверяет схему до регистрац
   expect(starts).toHaveLength(2);
   expect(calls).toBe(0);
   expect(JSON.stringify(session.messages())).toMatch(/схем|состав/);
-  expect(second.agent.tool("report_search")?.reviewOperation?.(session, {}).revision).toBe("new");
+  expect((await second.agent.tool("report_search")?.reviewOperation?.(session, {}))?.revision).toBe(
+    "new",
+  );
 });
 test("явно выбранный аналитик получает только чтение, конфликт имён не замещает инструмент хоста", async () => {
   const record = builtins().find((r) => r.ref.id === "analyst");
@@ -524,7 +526,7 @@ for (const [before, after] of [
     const chat = Session.create(log, toAbsPath(root));
     await turn(two, chat);
     expect(submitted).toBe(0);
-    expect(two.agent.tool(key)?.reviewOperation?.(chat, {}).revision).toBe("new");
+    expect((await two.agent.tool(key)?.reviewOperation?.(chat, {}))?.revision).toBe("new");
   });
 }
 

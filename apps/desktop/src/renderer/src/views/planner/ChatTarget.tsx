@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { accessLabel } from "../../lib/access.ts";
 import { displayTitle } from "../../state/pending-titles.ts";
 
-export type Target = { sessionId: string } | { workdir: string | null };
+export type Target = { sessionId?: string; workdir: string | null };
 
 type Project = Pick<ProjectRow, "workdir" | "kind" | "name">;
 type Catalog = { projects: Project[]; sessions: SessionStatusRow[] };
@@ -70,7 +70,7 @@ export function ChatTarget({
     let ignore = false;
     setError("");
     if (!selected) {
-      setDescription("Основной · Спрашивать");
+      setDescription(`Основной · ${accessLabel("ask")}`);
       onChange({ workdir: project.kind === "personal" ? null : project.workdir });
       return;
     }
@@ -89,7 +89,10 @@ export function ChatTarget({
           setError("Проверьте профиль в чате или выберите другой чат.");
           return;
         }
-        onChange({ sessionId: selected.id });
+        onChange({
+          sessionId: selected.id,
+          workdir: project.kind === "personal" ? null : selected.workdir,
+        });
       },
       () => {
         if (ignore) return;

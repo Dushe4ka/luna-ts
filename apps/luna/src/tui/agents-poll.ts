@@ -87,6 +87,7 @@ export class AgentsPoller {
   private polling = false;
   /** Идёт серия неудачных опросов: о ней уже сказано тостом. */
   private failing = false;
+  private detached: string | null = null;
 
   constructor(host: AgentsPollHost) {
     this.host = host;
@@ -95,6 +96,12 @@ export class AgentsPoller {
   /** Опросить на ближайшем тике (только что запущена фоновая работа). */
   arm(): void {
     this.armed = true;
+  }
+
+  /** После повторного входа по SSH стрима исходного хода у этого окна нет. */
+  followDetached(sessionId: string): void {
+    this.detached = sessionId;
+    this.arm();
   }
 
   /** Тик таймера (каждые 3 с, Python `_tick`). */
@@ -190,6 +197,13 @@ export class AgentsPoller {
       if (seenTasks.has(handle)) continue;
       this.tasks.delete(handle);
       if (LIVE.has(status)) this.announceTask(handle, "done");
+    }
+    if (this.detached !== null) {
+      if (this.detached !== open) this.detached = null;
+      else if (!seen.has(open) || !LIVE.has(this.runs.get(open) ?? "")) {
+        this.detached = null;
+        reload = true;
+      }
     }
     if (changed) await this.host.refreshSessions();
     if (reload) {

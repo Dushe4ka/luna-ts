@@ -19,7 +19,19 @@ export const ScheduleRule = z.discriminatedUnion("type", [
 ]);
 export type ScheduleRule = z.output<typeof ScheduleRule>;
 
-export const ScheduleInput = z.strictObject({
+export const ScheduleDelivery = z.enum(["local", "telegram", "both", "journal"]);
+export type ScheduleDelivery = z.output<typeof ScheduleDelivery>;
+export const ScheduleBinding = z.strictObject({
+  threadId: z.int().positive().optional(),
+  id: z.string().min(1).max(256),
+  version: z.union([z.string().min(1).max(256), z.int()]),
+  /** Дополнительное разрешение для хода Telegram, использовавшего историю компьютера. */
+  historyVersion: z.string().min(1).max(256).optional(),
+  projectKey: z.string().min(1),
+});
+export type ScheduleBinding = z.output<typeof ScheduleBinding>;
+
+const scheduleFields = z.strictObject({
   kind: z.enum(["agent", "reminder"]).optional(),
   title: z.string().trim().min(1).max(100),
   text: z.string().trim().min(1).max(4000),
@@ -27,7 +39,17 @@ export const ScheduleInput = z.strictObject({
   zone: z.string().trim().min(1).max(80),
   miss: z.enum(["skip", "once"]),
   notify: z.boolean(),
+  delivery: ScheduleDelivery.optional(),
 });
+export const ScheduleInput = scheduleFields
+  .extend({
+    /** Адрес, показанный пользователю при редактировании. Не входит в сохранённую задачу. */
+    expectedBinding: z.string().min(1).max(256).optional(),
+  })
+  .refine(({ kind, delivery }) => kind !== "reminder" || delivery !== "journal", {
+    path: ["delivery"],
+    message: "Для напоминания нужен хотя бы один получатель.",
+  });
 export type ScheduleInput = z.output<typeof ScheduleInput>;
 /** Старые записи D9 и модели, пропустившие вид задачи. Явный выбор сохраняем дословно. */
 export function resolveReminder<T extends ScheduleInput>(task: T): T {
@@ -40,7 +62,10 @@ export function resolveReminder<T extends ScheduleInput>(task: T): T {
   return { ...task, kind: "reminder", text: text.length <= 4000 ? text : legacy[1] };
 }
 
-export const ScheduledTask = ScheduleInput.extend({
+export const ScheduledTask = scheduleFields.extend({
+  origin: z.enum(["local", "telegram"]).optional(),
+  binding: ScheduleBinding.optional(),
+  deliveryIssue: z.literal("revoked").optional(),
   id: z.string(),
   sessionId: z.string(),
   project: z.string(),
@@ -55,6 +80,17 @@ export const ScheduledTask = ScheduleInput.extend({
   running: z.boolean(),
 });
 export type ScheduledTask = z.output<typeof ScheduledTask>;
+const localStatus = z.enum(["pending", "sent", "skipped"]);
+export const TelegramDeliveryStatus = z.enum([
+  "pending",
+  "sending",
+  "sent",
+  "failed",
+  "unknown",
+  "revoked",
+  "skipped",
+]);
+export type TelegramDeliveryStatus = z.output<typeof TelegramDeliveryStatus>;
 export const ScheduleRun = z.strictObject({
   id: z.string(),
   taskId: z.string(),
@@ -65,6 +101,14 @@ export const ScheduleRun = z.strictObject({
   at: z.int(),
   status: z.enum(["running", "ok", "skipped", "error"]),
   detail: z.string(),
+  deliveries: z
+    .strictObject({
+      local: localStatus.optional(),
+      journal: localStatus.optional(),
+      telegram: TelegramDeliveryStatus.optional(),
+      attempt: z.int().nonnegative().optional(),
+    })
+    .optional(),
 });
 export type ScheduleRun = z.output<typeof ScheduleRun>;
 export const PlannerData = z.strictObject({

@@ -10,15 +10,18 @@
  *
  * Тексты — литералы (`literal`), подсказки — дословно Python.
  */
+import type { AccessLevel } from "@luna/core";
 import type { KeyEvent, ScrollBoxRenderable } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { ACCESS_CHOICES, ACCESS_HINTS, ACCESS_LABELS, accessTitle } from "../../access.ts";
 import { FILTER_FROM, GROUP_HEADER } from "../../commands/base.ts";
 import { AUTO, AUTO_TITLE, loadThemes, type ThemeSpec } from "../../ui/themes/index.ts";
 import { STRIPE_CHARS } from "../blocks.tsx";
 import { QuietScrollbox } from "../scroll.tsx";
 import { literal } from "../text.ts";
 import { useTheme } from "../theme.ts";
+import { wrapWords } from "../wrap.tsx";
 import { useModalKeys } from "./layer.tsx";
 
 /** Подсказки клавиш — дословно Python. */
@@ -31,12 +34,12 @@ export const NOTHING_FOUND = "ничего не найдено";
 export interface ChoiceItem {
   value: string;
   label: string;
+  detail?: string;
+  warning?: boolean;
 }
 
 /** Строка списка: заголовок группы (`header`) или вариант. */
-interface Row {
-  value: string;
-  label: string;
+interface Row extends ChoiceItem {
   header: boolean;
 }
 
@@ -45,7 +48,8 @@ function rowsFor(items: readonly ChoiceItem[], needle: string): Row[] {
   const lower = needle.trim().toLowerCase();
   const rows: Row[] = [];
   let header: string | null = null;
-  for (const { value, label } of items) {
+  for (const item of items) {
+    const { value, label } = item;
     if (value === GROUP_HEADER) {
       header = label;
       continue;
@@ -57,7 +61,7 @@ function rowsFor(items: readonly ChoiceItem[], needle: string): Row[] {
       rows.push({ value: GROUP_HEADER, label: header, header: true });
       header = null;
     }
-    rows.push({ value, label, header: false });
+    rows.push({ ...item, header: false });
   }
   return rows;
 }
@@ -97,13 +101,14 @@ export function ChoiceModal(props: {
   onHighlight?(value: string): void;
 }): ReactNode {
   const { color } = useTheme();
-  const { height } = useTerminalDimensions();
+  const { height, width } = useTerminalDimensions();
   const pickable = props.items.filter((i) => i.value !== GROUP_HEADER).length;
   const filterable = props.filter ?? pickable >= FILTER_FROM;
   const [needle, setNeedle] = useState("");
   const rows = useMemo(() => rowsFor(props.items, needle), [props.items, needle]);
   const [index, setIndex] = useState<number | null>(() => indexOf(rows, props.current));
   const scroll = useRef<ScrollBoxRenderable>(null);
+  const description = useRef<ScrollBoxRenderable>(null);
 
   /** Выделить строку `next`; о смене выделенного значения сообщить `onHighlight`. */
   const highlight = (next: number | null, from: readonly Row[]): void => {
@@ -126,10 +131,19 @@ export function ChoiceModal(props: {
         key.preventDefault();
         props.onPick(null);
         return;
+      case "pageup":
+      case "pagedown":
+        if (description.current) {
+          key.preventDefault();
+          description.current.scrollBy(key.name === "pageup" ? -1 : 1, "viewport");
+        }
+        return;
       case "up":
+      case "tab":
       case "down":
         key.preventDefault();
-        if (index !== null) highlight(step(rows, index, key.name === "up" ? -1 : 1), rows);
+        if (index !== null)
+          highlight(step(rows, index, key.name === "up" || key.shift ? -1 : 1), rows);
         return;
       case "return":
       case "kpenter": {
@@ -152,6 +166,38 @@ export function ChoiceModal(props: {
   const cap = Math.max(1, Math.floor(height * 0.4));
   const lines = rows.reduce((n, row, i) => n + 1 + (row.header && i > 0 ? 1 : 0), 0);
   const listHeight = filterable ? cap : Math.max(1, Math.min(lines, cap));
+  const hint = filterable ? FILTER_HINT : (props.hint ?? CHOICE_HINT);
+  const title = literal(props.title);
+  const widthPercent = width < 100 ? 94 : 60;
+  const columns = Math.max(1, Math.floor((width * widthPercent) / 100) - 5);
+  // Пояснение относится к выделенному варианту. При смене фокуса список остаётся на месте.
+  const selected = index === null ? undefined : rows[index];
+  const detailRows = useMemo(
+    () =>
+      rows.reduce(
+        (max, row) =>
+          row.detail ? Math.max(max, wrapWords(row.detail, columns).split("\n").length) : max,
+        0,
+      ),
+    [rows, columns],
+  );
+  const detailHeight = Math.min(detailRows, Math.max(0, height - listHeight - 5));
+  // Длинные условия не должны вытеснять действия за край экрана. В обычной
+  // раскладке четыре строки отступов, фильтр с рамкой занимает ещё четыре.
+  const controls = listHeight + (filterable ? 4 : 0) + (detailHeight ? detailHeight + 1 : 0);
+  const compact = useMemo(() => {
+    if (!detailHeight && !title.includes("\n")) return false;
+    const textRows = wrapWords(`${title}\n${hint}`, columns).split("\n").length;
+    return textRows + controls + 4 > Math.floor(height * 0.9);
+  }, [title, hint, columns, height, controls, detailHeight]);
+  const compactHint = detailHeight
+    ? "↑↓ выбор · Enter · Esc отмена"
+    : "PgUp/PgDn текст · Tab Enter Esc";
+  const heading = (
+    <text fg={color.text}>
+      <strong>{title}</strong>
+    </text>
+  );
 
   return (
     <box
@@ -161,17 +207,24 @@ export function ChoiceModal(props: {
       borderColor={color.primary}
       backgroundColor={color.panel}
       flexDirection="column"
-      paddingLeft={2}
-      paddingRight={2}
-      paddingTop={1}
-      paddingBottom={1}
-      width="60%"
-      maxHeight="90%"
+      paddingX={compact ? 1 : 2}
+      paddingY={compact ? 0 : 1}
+      width={`${widthPercent}%`}
+      maxHeight={compact ? "100%" : "90%"}
     >
       <box paddingBottom={1} flexShrink={0}>
-        <text fg={color.text}>
-          <strong>{literal(props.title)}</strong>
-        </text>
+        {compact ? (
+          <QuietScrollbox
+            scrollRef={description}
+            frame={{ height: Math.max(1, height - controls - 2) }}
+            background="panel"
+            scrollY
+          >
+            {heading}
+          </QuietScrollbox>
+        ) : (
+          heading
+        )}
       </box>
       {filterable ? (
         <box
@@ -218,6 +271,7 @@ export function ChoiceModal(props: {
                 <text
                   fg={row.header ? color.muted : lit ? color.on_primary : color.text}
                   wrapMode="none"
+                  truncate
                 >
                   {row.header || lit ? <strong>{literal(row.label)}</strong> : literal(row.label)}
                 </text>
@@ -230,10 +284,41 @@ export function ChoiceModal(props: {
           <text fg={color.muted}>{NOTHING_FOUND}</text>
         </box>
       )}
-      <box paddingTop={1} flexShrink={0}>
-        <text fg={color.muted}>{filterable ? FILTER_HINT : (props.hint ?? CHOICE_HINT)}</text>
+      {detailHeight > 0 ? (
+        <box marginTop={1} height={detailHeight} flexShrink={0}>
+          <text fg={selected?.warning ? color.warn : color.text}>
+            {literal(selected?.detail ?? "")}
+          </text>
+        </box>
+      ) : null}
+      <box paddingTop={compact ? 0 : 1} flexShrink={0}>
+        <text fg={color.muted}>{compact ? compactHint : hint}</text>
       </box>
     </box>
+  );
+}
+
+/** У старого сервера в списке встречается edits. Показываем его только как текущий уровень. */
+export function AccessModal(props: {
+  current: AccessLevel | null;
+  items: readonly ChoiceItem[];
+  onPick(value: string | null): void;
+}): ReactNode {
+  const items = ACCESS_CHOICES.filter((level) => props.items.some((i) => i.value === level)).map(
+    (value) => ({
+      value,
+      label: ACCESS_LABELS[value],
+      detail: ACCESS_HINTS[value],
+      warning: value === "full",
+    }),
+  );
+  return (
+    <ChoiceModal
+      title={props.current ? accessTitle(props.current) : "Доступ в этом чате"}
+      items={items}
+      current={props.current ?? ""}
+      onPick={props.onPick}
+    />
   );
 }
 

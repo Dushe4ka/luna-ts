@@ -1,7 +1,7 @@
 // apps/luna/test/server-personal.test.ts
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { FakeProvider, toAbsPath, userStateDir } from "@luna/core";
 import { materialsName, personalDir, safeSegment } from "../src/server/personal.ts";
 import { absolute, makeTrustCheck } from "../src/server/trust.ts";
@@ -115,6 +115,44 @@ describe("personalDir", () => {
 });
 
 describe("«Личное»", () => {
+  test("сервер запрещает HOME, USERPROFILE и корень даже без проверки пути клиентом", async () => {
+    env.USERPROFILE = join(tmp, "профиль");
+    const { app, s } = start();
+    for (const dir of [String(env.HOME), env.USERPROFILE, parse(tmp).root]) {
+      env.LUNA_PERSONAL_DIR = dir;
+      const response = await s.fetch("/sessions", { method: "POST", json: { personal: true } });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: "personal_dir_unsafe" });
+      expect(app.state.trustCheck?.(dir)).toBe(false);
+    }
+    expect(existsSync(env.USERPROFILE)).toBe(false);
+    expect(app.state.log.list()).toEqual([]);
+  });
+
+  test("проверка пути до mkdir и доверия: перемещение родителя не меняет подтверждённый путь", async () => {
+    const shown = toAbsPath(docs);
+    const { app, s } = start();
+    const other = join(tmp, "другая");
+    mkdirSync(other);
+    symlinkSync(other, join(tmp, "Документы"), "junction");
+    const request = (expected: unknown) =>
+      s.fetch("/sessions", {
+        method: "POST",
+        json: { personal: true, expected_personal_dir: expected },
+      });
+    for (const invalid of [false, null, "", "relative", `${shown}\0`])
+      expect((await request(invalid)).status).toBe(400);
+    const response = await request(shown);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "personal_dir_changed" });
+    expect(existsSync(docs)).toBe(false);
+    expect(app.state.trustCheck?.(docs)).toBe(false);
+    expect(app.state.log.list()).toEqual([]);
+    const current = toAbsPath(docs);
+    expect((await request(current)).status).toBe(200);
+    expect(app.state.trustCheck?.(current)).toBe(true);
+  });
+
   test("на новом профиле все чаты в одной служебной папке без Documents/Luna", async () => {
     delete env.LUNA_PERSONAL_DIR;
     const { app, s } = start();

@@ -20,6 +20,7 @@ import type { LiveExtensions } from "../agent.ts";
 import { userOffline } from "../config/config.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { isRemoteSource, mcpOfflineWarning, OFFLINE_SKILLS_REFUSAL } from "../offline.ts";
+import { resolvePluginPolicy } from "../plugins/policy.ts";
 import { addMcpServer, loadMcp, mcpFiles, removeMcpServer } from "./mcp.ts";
 import { knownMcp, knownSkills, resolveMcp } from "./registry.ts";
 import { installSkill, listSkills, removeSkill } from "./skills.ts";
@@ -249,12 +250,14 @@ export function makeExtensionTools(live: LiveExtensions, opts: ExtensionToolsOpt
     manageMcp(live, env, offline),
     manageSkills(live, env, opts.skillRunner, offline, opts.skills),
   ];
-  if (!offline) {
+  // В закрытой поставке внутренние модели могут работать при offline=false.
+  // Публичный поиск всё равно должен оставаться недоступным.
+  if (!offline && resolvePluginPolicy({ env, offline }).mode === "online") {
     tools.push(
       makeWebSearch({
         env,
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
-        offline: () => userOffline(env),
+        offline: () => userOffline(env) || resolvePluginPolicy({ env, offline }).mode !== "online",
       }),
     );
   }

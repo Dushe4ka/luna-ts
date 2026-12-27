@@ -11,6 +11,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { taskStateChanged } from "./commands.ts";
 import { settingsChanged } from "./settings.ts";
 import { chatId, chatRows } from "./threads.ts";
 
@@ -337,10 +338,20 @@ export function useProjects(
   // закончилась, пока открыта; в пропавшей папке сервер не ответит
   const openedId = opened?.id ?? null;
   const openedWorkdir = opened?.projectRoot ?? opened?.workdir ?? null;
-  const openedStatus =
+  const openedRow =
     openedWorkdir === null
       ? undefined
-      : view.sessions[openedWorkdir]?.find((t) => t.id === openedId)?.status;
+      : view.sessions[openedWorkdir]?.find((t) => t.id === openedId);
+  const openedStatus = openedRow?.status;
+  const openedAccess = openedRow?.access;
+  // При смене доступа из Telegram статус чата может остаться прежним.
+  const lastAccess = useRef({ id: openedId, access: openedAccess });
+  useEffect(() => {
+    const previous = lastAccess.current;
+    lastAccess.current = { id: openedId, access: openedAccess };
+    if (openedId && previous.id === openedId && openedAccess !== previous.access)
+      taskStateChanged(openedId);
+  }, [openedId, openedAccess]);
   const openedReadOnly = openedWorkdir !== null && isReadOnly(openedWorkdir);
   useEffect(() => {
     if (client === null || openedId === null || openedReadOnly) return;

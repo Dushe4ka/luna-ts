@@ -237,6 +237,7 @@ function listDir(path: string): string[] {
 export function expandMentions(
   text: string,
   workspace: Workspace,
+  canRead?: (path: string) => boolean,
 ): { text: string; images: ImageBlock[] } {
   let tokens: string[];
   try {
@@ -261,6 +262,7 @@ export function expandMentions(
           : `\n(@${rel}: invalid path)`;
       continue;
     }
+    if (canRead && !canRead(workspace.rel(path))) continue;
     const media = IMAGES[pyLower(suffix(path))];
     if (isDir(path)) {
       extra += `\n\n<dir ${rel}>\n${listDir(path).join("\n")}\n</dir>`;
@@ -305,12 +307,16 @@ export class PinnedFiles {
  * Текущее содержимое каждого существующего закреплённого файла. Путь разрешается через
  * `Workspace`: вне корня (в том числе ссылкой) — пропускается (Python читал бы его).
  */
-export function renderPinned(pinned: PinnedFiles, root: string): string {
+export function renderPinned(
+  pinned: PinnedFiles,
+  root: string,
+  canRead?: (path: string) => boolean,
+): string {
   const workspace = new Workspace(root);
   let out = "";
   for (const rel of pinned.paths) {
     const path = inside(workspace, rel);
-    if (path !== null && isFile(path)) {
+    if (path !== null && (!canRead || canRead(workspace.rel(path))) && isFile(path)) {
       out += `\n\n<attached: ${rel}>\n${readCapped(path, MAX_ATTACH)}\n</attached>`;
     }
   }

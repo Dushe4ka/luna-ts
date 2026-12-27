@@ -199,6 +199,8 @@ test("createPersonalSession шлёт personal и access, возвращает id
   const made = await client.createPersonalSession({ access: "full", confirmFull: true });
   expect(made).toEqual({ id: "p1", workdir: "/home/p" });
   expect(calls[0]?.body).toEqual({ personal: true, access: "full", confirm_full: true });
+  await client.createPersonalSession({ expectedPersonalDir: "/home/p" });
+  expect(calls[1]?.body).toEqual({ personal: true, expected_personal_dir: "/home/p" });
 });
 
 test("getSettings отдаёт настройки; patchSettings шлёт PATCH", async () => {

@@ -20,7 +20,7 @@ const SCOPE_FLAG: Readonly<Record<AccessScope, string>> = Object.freeze({
 
 /** Названия областей в интерфейсе. */
 export const SCOPE_LABELS: Readonly<Record<AccessScope, string>> = Object.freeze({
-  task: "эта задача",
+  task: "этот чат",
   project: "этот проект",
   always: "всегда",
 });

@@ -16,6 +16,7 @@
 import { assertNever } from "@luna/protocol";
 import { type Item, type SessionStore, type SessionView, useLunaSession } from "@luna/react";
 import type { ScrollBoxRenderable } from "@opentui/core";
+import { useKeyboard } from "@opentui/react";
 import { createContext, memo, type ReactNode, useContext, useEffect, useRef } from "react";
 import { VERSION } from "../version.ts";
 import { LunaBanner } from "./banner.tsx";
@@ -103,6 +104,13 @@ export function Transcript(props: {
   const { view } = props;
   const { color } = useTheme();
   const scroll = useRef<ScrollBoxRenderable>(null);
+  useKeyboard((key) => {
+    const box = scroll.current;
+    if (!box || key.ctrl || key.meta || (key.name !== "pageup" && key.name !== "pagedown")) return;
+    key.preventDefault();
+    const page = Math.max(1, box.viewport.height - 1);
+    box.scrollBy(key.name === "pageup" ? -page : page);
+  });
 
   // новый ход — снова вниз и прилипнуть
   const userCount = view.items.reduce((n, item) => n + (item.kind === "user" ? 1 : 0), 0);

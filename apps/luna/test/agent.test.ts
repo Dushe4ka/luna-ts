@@ -24,6 +24,7 @@ import {
   type ModelRequest,
   ProviderError,
   RateGate,
+  rejectAll,
   Session,
   toAbsPath,
 } from "@luna/core";
@@ -174,31 +175,76 @@ describe("buildAgent", () => {
     expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("x");
 
     rmSync(join(tmp, "a.txt"));
-    const yolo = await build({ model: "m", yolo: true }, new FakeProvider(script()));
+    const yolo = await build({ model: "m", yolo: true }, new FakeProvider(script()), {
+      approver: rejectAll,
+    });
     const quiet = await turn(yolo, session());
     expect(quiet.some((e) => e.event === "approval_needed")).toBe(false);
     expect(quiet.at(-1)?.event).toBe("turn_done");
+    expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("x");
   });
 
-  test("remember and save_skill ask for approval unless yolo", async () => {
+  test("legacy CLI yolo allows a project write but asks before deleting and stays scoped", async () => {
+    const cfg = loadConfig({ env, cwd: tmp, cli: { yolo: true } });
+    const asked: string[] = [];
+    const bundle = await build(
+      { access: cfg.access, yolo: cfg.yolo },
+      new FakeProvider([
+        FakeProvider.call("write_file", { file_path: "a.txt", content: "keep" }, "w"),
+        FakeProvider.call("delete", { file_path: "a.txt" }, "d"),
+        FakeProvider.text("done"),
+      ]),
+      {
+        approver: async (request) => {
+          asked.push(request.name);
+          return { type: "reject" };
+        },
+      },
+    );
+    expect(bundle.agent.policy.level).toBe("auto");
+    expect(() => bundle.agent.policy.workspace?.resolve("../other.txt")).toThrow(
+      /outside the project/,
+    );
+    const id = session();
+    await turn(bundle, id);
+    expect(asked).toEqual(["delete"]);
+    expect(results(id).map((r) => r.is_error)).toEqual([false, true]);
+    expect(readFileSync(join(tmp, "a.txt"), "utf8")).toBe("keep");
+  });
+
+  test("auto asks about all extension tools registered by buildAgent", async () => {
+    const { agent } = await build({ access: "auto" }, new FakeProvider([]));
+    for (const name of ["manage_mcp", "manage_skills", "save_skill", "remember"]) {
+      const tool = agent.tool(name);
+      if (!tool) throw new Error(`missing extension tool: ${name}`);
+      expect(agent.policy.check(tool, {})).toMatchObject({ action: "ask", request: { name } });
+    }
+  });
+
+  test("remember and save_skill ask in ask and legacy yolo, but run without approval in full", async () => {
     const script = () => [
       FakeProvider.call("remember", { kind: "failures", topic: "t", note: "n" }, "r"),
       FakeProvider.call("save_skill", { name: "s", description: "d", body: "b" }, "s"),
       FakeProvider.text("done"),
     ];
-    const asked: string[] = [];
-    const approver: Approver = async (request) => {
-      asked.push(request.name);
-      return { type: "reject" };
-    };
-    const bundle = await build({ model: "m" }, new FakeProvider(script()), { approver });
-    await turn(bundle, session());
-    expect(asked).toEqual(["remember", "save_skill"]);
-    expect(existsSync(join(tmp, ".luna", "memory", "failures.md"))).toBe(false);
-    expect(existsSync(join(tmp, ".luna", "skills", "s"))).toBe(false);
+    for (const yolo of [false, true]) {
+      const asked: string[] = [];
+      const approver: Approver = async (request) => {
+        asked.push(request.name);
+        return { type: "reject" };
+      };
+      const bundle = await build({ yolo }, new FakeProvider(script()), { approver });
+      await turn(bundle, session());
+      expect(asked).toEqual(["remember", "save_skill"]);
+      expect(existsSync(join(tmp, ".luna", "memory", "failures.md"))).toBe(false);
+      expect(existsSync(join(tmp, ".luna", "skills", "s"))).toBe(false);
+    }
 
-    const yolo = await build({ model: "m", yolo: true }, new FakeProvider(script()));
-    await turn(yolo, session());
+    const full = await build({ access: "full" }, new FakeProvider(script()), {
+      approver: rejectAll,
+    });
+    const events = await turn(full, session());
+    expect(events.some((e) => e.event === "approval_needed")).toBe(false);
     expect(existsSync(join(tmp, ".luna", "memory", "failures.md"))).toBe(true);
     expect(existsSync(join(tmp, ".luna", "skills", "s", "SKILL.md"))).toBe(true);
   });
@@ -225,7 +271,7 @@ describe("buildAgent", () => {
         model: "big",
         roles: { fast: "small", summarize: "small" },
         hooks: [{ event: "pre_tool", match: "execute", command: "exit 2" }],
-        yolo: true,
+        access: "full",
       },
       new FakeProvider([
         FakeProvider.call("execute", { command: "echo hi" }),
@@ -290,10 +336,10 @@ describe("buildAgent", () => {
     expect(estimateTokens(retry)).toBeLessThan(estimateTokens(rejected) / 2);
   });
 
-  test("yolo disables approvals for every mutating tool", async () => {
+  test("full runs writes, edits, deletion and shell commands without approval", async () => {
     writeFileSync(join(tmp, "old.txt"), "bye");
     const bundle = await build(
-      { yolo: true },
+      { access: "full" },
       new FakeProvider([
         FakeProvider.call("write_file", { file_path: "a.txt", content: "x" }, "1"),
         FakeProvider.call(
@@ -360,6 +406,7 @@ describe("buildAgent", () => {
           call,
           FakeProvider.text("done"),
         ]),
+        { approver: rejectAll },
       );
       const id = session();
       await turn(bundle, id, "read it");
@@ -481,7 +528,7 @@ describe("buildAgent", () => {
 
   test("save_skill writes user skills under the config dir", async () => {
     const bundle = await build(
-      { yolo: true },
+      { access: "full" },
       new FakeProvider([
         FakeProvider.call("save_skill", { name: "u", description: "d", body: "b", project: false }),
         FakeProvider.text("ok"),
@@ -520,7 +567,7 @@ esac
     try {
       const bundle = await buildAgent(
         config({
-          yolo: true,
+          access: "full",
           sandbox: "docker",
           sandboxImage: "img:7",
           sandboxNetwork: "bridge",

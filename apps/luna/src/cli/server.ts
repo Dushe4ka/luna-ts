@@ -28,15 +28,15 @@ export async function runServerCommand(
   if (sub === "stop" && rest.length === 0) {
     // десктоп останавливает только сервер, который сам запустил (`started: true`)
     const { stopServer } = await import("../server/run.ts");
-    const stopped = await stopServer({
-      env: deps.env,
-      ...(extras.isAlive ? { isAlive: extras.isAlive } : {}),
-      ...(extras.isOurs ? { isOurs: extras.isOurs } : {}),
-      ...(extras.kill ? { kill: extras.kill } : {}),
-      ...(extras.timeoutMs !== undefined ? { timeoutMs: extras.timeoutMs } : {}),
-    });
-    deps.out(`${JSON.stringify({ ok: true, stopped })}\n`);
-    return 0;
+    try {
+      const stopped = await stopServer({ ...extras, env: deps.env });
+      deps.out(`${JSON.stringify({ ok: true, stopped })}\n`);
+      return 0;
+    } catch {
+      const error = "Сервер не остановлен. Проверьте активные задачи и luna service status.";
+      deps.out(`${JSON.stringify({ ok: false, stopped: false, error })}\n`);
+      return 1;
+    }
   }
   if (sub !== "ensure" || rest.some((a) => !ENSURE_FLAGS.has(a))) {
     deps.err(`${USAGE}\n`);
@@ -58,7 +58,8 @@ export async function runServerCommand(
       env: deps.env,
       refuseBusyRestart: !replace,
     });
-    const started = !before.has(info.token);
+    // Служба может опубликовать токен, пока Desktop ждёт server.lock.
+    const started = !info.managed && !before.has(info.token);
     const result = {
       ok: true,
       url: info.url,

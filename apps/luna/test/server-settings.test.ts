@@ -317,6 +317,29 @@ describe("PATCH /settings", () => {
 });
 
 describe("офлайн без перезагрузки сессии", () => {
+  test("после включения сети существующий чат снова предлагает поиск", async () => {
+    await s.close();
+    const providers = new Map<string, FakeProvider>();
+    s = serve(
+      makeApp(env, { providers, default: [FakeProvider.text("ок"), FakeProvider.text("ок")] }),
+    );
+    const wd = join(tmp, "сеть");
+    mkdirSync(wd);
+    expect((await patch({ offline: true })).status).toBe(200);
+    const { id } = await (
+      await s.fetch("/sessions", { method: "POST", json: { workdir: wd } })
+    ).json();
+    const tools = () =>
+      providers
+        .get(id)
+        ?.requests.at(-1)
+        ?.tools.map((t) => t.name);
+    await send(s, id, wd, "до");
+    expect(tools()).not.toContain("web_search");
+    expect((await patch({ offline: false })).status).toBe(200);
+    await send(s, id, wd, "после");
+    expect(tools()).toContain("web_search");
+  });
   test("web_search уже собранного агента отказывает после PATCH offline", async () => {
     await s.close();
     s = serve(

@@ -146,6 +146,17 @@ describe("fitStatusLine", () => {
     expect(Bun.stringWidth(line)).toBeLessThanOrEqual(24);
   });
 
+  test("полный доступ важнее длинной модели и остаётся целиком даже без модели", () => {
+    for (const state of [FULL, BASE]) {
+      for (const width of [13, 24, 28, 34, 58]) {
+        const line = fitStatusLine({ ...state, access: "full" }, width);
+        expect(line).toContain("Полный доступ");
+        expect(Bun.stringWidth(line)).toBeLessThanOrEqual(width);
+        if (width >= 28) expect(line).toContain("plan:");
+      }
+    }
+  });
+
   test("совсем узко — только модель с «…»", () => {
     expect(fitStatusLine(FULL, 8)).toBe("claude-…");
     expect(fitStatusLine(FULL, 0)).toBe("");

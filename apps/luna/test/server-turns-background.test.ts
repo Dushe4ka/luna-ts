@@ -97,6 +97,11 @@ describe("background (PY tests/test_server_background.py)", () => {
 
   test("a background session survives a client disconnect", async () => {
     yolo();
+    mkdirSync(join(project, ".luna"), { recursive: true });
+    writeFileSync(
+      join(project, ".luna", "permissions.toml"),
+      '[permissions]\nallow = ["execute:sleep 0.3"]\n',
+    );
     const { app, s } = start({
       default: [
         FakeProvider.call("execute", { command: "sleep 0.3" }, "c1"),
@@ -146,6 +151,11 @@ describe("background (PY tests/test_server_background.py)", () => {
 
   test("the background endpoint, attach and cancel", async () => {
     yolo();
+    mkdirSync(join(project, ".luna"), { recursive: true });
+    writeFileSync(
+      join(project, ".luna", "permissions.toml"),
+      '[permissions]\nallow = ["execute:sleep 30"]\n',
+    );
     const { app, s } = start({
       default: [FakeProvider.call("execute", { command: "sleep 30" }, "c1")],
     });

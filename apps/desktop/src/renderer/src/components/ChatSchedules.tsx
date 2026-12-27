@@ -2,8 +2,15 @@
 import type { LunaClient } from "@luna/client";
 import { type ScheduledTask, scheduleTime } from "@luna/protocol";
 import { type ReactNode, useEffect, useState } from "react";
-import { accessLabel } from "../lib/access.ts";
+import { useChannel } from "../state/channel.ts";
 import { afterApproval, dateKey, frequency, week } from "../views/planner/agenda.ts";
+import {
+  external,
+  local,
+  recipientLabel,
+  scheduleAccess,
+  telegramAccount,
+} from "../views/planner/delivery.ts";
 import { preview } from "../views/planner/SchedulePreview.tsx";
 import { Icon } from "./Icon.tsx";
 import "./chat-schedules.css";
@@ -38,7 +45,10 @@ export function useChatSchedules(
   sessionId: string,
   hasSchedules: boolean,
 ) {
-  const [data, setData] = useState<{ id: string; cards: Cards } | null>(null);
+  const [data, setData] = useState<{ id: string; cards: Cards; external: boolean } | null>(null);
+  const channel = useChannel(
+    hasSchedules && data?.id === sessionId && data.external ? client : null,
+  );
   useEffect(() => {
     setData(null);
     if (!hasSchedules || !client?.sessionSchedules) return;
@@ -55,7 +65,7 @@ export function useChatSchedules(
           list.push(task);
           cards.set(task.turnId, list);
         }
-        setData({ id: sessionId, cards });
+        setData({ id: sessionId, cards, external: tasks.some((task) => external(task.delivery)) });
       } catch {
         // Потеря соединения не должна скрывать последнюю карточку.
       }
@@ -71,7 +81,16 @@ export function useChatSchedules(
   return (turnId: string): ReactNode =>
     data.cards
       .get(turnId)
-      ?.map((task) => <ChatSchedule key={task.id} task={task} client={client} />);
+      ?.map((task) => (
+        <ChatSchedule
+          key={task.id}
+          task={task}
+          client={client}
+          visible={channel.visible}
+          recipient={channel.failed ? undefined : telegramAccount(task, channel.status)}
+          checking={channel.checking && external(task.delivery)}
+        />
+      ));
 }
 
 function formatNext(at: number, rule: ScheduledTask["rule"], zone: string) {
@@ -98,15 +117,23 @@ function label(task: ScheduledTask) {
 export function ChatSchedule({
   task,
   client,
+  visible = false,
+  recipient,
+  checking = false,
 }: {
   task: ScheduledTask;
   client: Pick<LunaClient, "changeSchedule">;
+  visible?: boolean;
+  recipient?: string | undefined;
+  checking?: boolean;
 }) {
   const [edit, setEdit] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
   const draft = task.state === "draft";
   const paused = task.state === "paused";
+  const unavailable = !!task.deliveryIssue || (external(task.delivery) && !recipient);
+  const quick = draft && task.rule.type !== "cron" && !unavailable;
   const next = task.nextAt === null ? "" : formatNext(task.nextAt, task.rule, task.zone);
   async function change(action: "approve" | "delete" | "resume" | "pause") {
     if (pending) return;
@@ -123,9 +150,13 @@ export function ChatSchedule({
   }
   return (
     <section className="chat-schedule" aria-label={task.title}>
-      {!(draft && edit) && (
+      {!(quick && edit) && (
         <small>
           {task.kind === "reminder" ? "Напоминание · Без обращения к модели" : "Поручение агенту"}
+          {" · Куда · "}
+          {recipientLabel(task.delivery, visible)}
+          {recipient && visible && !unavailable && ` · ${recipient}`}
+          {unavailable && " · Проверьте получателя в планировщике"}
         </small>
       )}
       {draft && (
@@ -137,25 +168,32 @@ export function ChatSchedule({
           <details>
             <summary>Условия запуска</summary>
             <small>
-              {accessLabel(task.access)} · {task.notify ? "С уведомлением" : "Только чат"} ·{" "}
+              {scheduleAccess(task.access, visible)} ·{" "}
+              {local(task.delivery) && task.notify && "С уведомлением · "}
               {task.miss === "skip" ? "Пропустить при опоздании" : "Выполнить после пробуждения"}
             </small>
           </details>
         </div>
       )}
-      {draft && edit ? (
-        <QuickTime key={task.revision} task={task} client={client} onClose={() => setEdit(false)} />
+      {quick && edit ? (
+        <QuickTime
+          key={task.revision}
+          task={task}
+          checking={checking}
+          client={client}
+          onClose={() => setEdit(false)}
+        />
       ) : (
         <div className="chat-schedule__actions">
           <button
             type="button"
             className="btn btn--small"
             title={
-              draft && task.rule.type !== "cron"
+              quick
                 ? "Изменить время и повтор"
                 : `${task.title} · ${next} ${task.zone}. Открыть планировщик`
             }
-            onClick={() => (draft && task.rule.type !== "cron" ? setEdit(true) : openDetails(task))}
+            onClick={() => (quick ? setEdit(true) : openDetails(task))}
           >
             <Icon name="calendar" size={16} />
             {label(task)}
@@ -164,7 +202,7 @@ export function ChatSchedule({
             <span className="chat-schedule__buttons">
               <button
                 type="button"
-                disabled={pending}
+                disabled={pending || checking || unavailable}
                 className="btn btn--primary btn--small"
                 onClick={() => void change("approve")}
               >
@@ -186,7 +224,7 @@ export function ChatSchedule({
             !task.running && (
               <button
                 type="button"
-                disabled={pending}
+                disabled={pending || (paused && (checking || unavailable))}
                 className="btn btn--ghost btn--small"
                 onClick={() => void change(paused ? "resume" : "pause")}
               >
@@ -211,10 +249,12 @@ function openDetails(task: ScheduledTask) {
 
 function QuickTime({
   task,
+  checking,
   client,
   onClose,
 }: {
   task: ScheduledTask;
+  checking: boolean;
   client: Pick<LunaClient, "changeSchedule">;
   onClose: () => void;
 }) {
@@ -226,6 +266,7 @@ function QuickTime({
   const displayTime = scheduleTime(rule, task.zone);
   const now = Date.now();
   const delay = rule === task.rule && task.draftDelayMs;
+  const needsRecipient = kind === "reminder" && task.delivery === "journal";
   const times = delay ? [now + delay] : preview(rule, task.zone, now);
   const first = typeof times === "string" ? null : times[0];
   const choice =
@@ -237,12 +278,14 @@ function QuickTime({
           ? "work"
           : "custom";
   async function save() {
-    if (!first || busy) return;
+    if (!first || busy || checking || needsRecipient) return;
     setBusy(true);
     try {
       const { title, text, zone, miss, notify } = task;
       await client.changeSchedule(task.id, task.revision, "edit", {
         ...(kind && { kind }),
+        ...(task.delivery && { delivery: task.delivery }),
+        ...(external(task.delivery) && task.binding && { expectedBinding: task.binding.id }),
         title,
         text,
         zone,
@@ -316,7 +359,11 @@ function QuickTime({
           />
         </label>
       )}
-      {kind === "reminder" && <small>Луна покажет текст в чате без обращения к модели.</small>}
+      {needsRecipient ? (
+        <small role="alert">Для напоминания выберите получателя в разделе «Все настройки».</small>
+      ) : (
+        kind === "reminder" && <small>Луна отправит текст без обращения к модели.</small>
+      )}
       <small aria-live="polite">
         {error ||
           (delay && afterApproval(delay)) ||
@@ -344,7 +391,7 @@ function QuickTime({
         <button
           type="button"
           className="btn btn--small btn--primary"
-          disabled={!first || busy}
+          disabled={!first || busy || checking || needsRecipient}
           onClick={() => void save()}
         >
           Готово

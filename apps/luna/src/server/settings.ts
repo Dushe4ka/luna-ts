@@ -276,7 +276,7 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
       } catch {
         fresh = null;
       }
-      if (wrote) finish(state, fresh);
+      if (wrote) finish(state, fresh, before.offline);
       // ничего не записано и причина — само значение: обычная ошибка проверки
       if (!wrote && err instanceof LunaConfigError) return invalid(message);
       // запись оборвалась на середине: клиенту — реальное состояние файла, а не его догадки
@@ -291,16 +291,22 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
     }
     const after = current();
     if ("response" in after) {
-      finish(state, null);
+      finish(state, null, before.offline);
       return after.response;
     }
-    finish(state, after.cfg);
+    finish(state, after.cfg, before.offline);
     return c.json(view(after.cfg, env));
   });
 }
 
 /** После записи: пересчитать предел запросов к модели и сообщить клиентам. */
-function finish(state: ServerState, cfg: LunaConfig | null): void {
+function finish(state: ServerState, cfg: LunaConfig | null, wasOffline: boolean): void {
+  // При отключённой сети web_search не включён в схему. Обновляем её
+  // перед следующим ходом, сохраняя текущий ход и историю.
+  if (wasOffline && cfg && !cfg.offline) {
+    for (const runtime of state.runtimes.all()) runtime.invalidateExtensions();
+  }
+  state.channels.refresh();
   if (cfg !== null) state.slots?.setSize(defaultConcurrency(cfg));
   state.status.publish({ event: "settings_changed" });
 }
