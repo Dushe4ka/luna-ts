@@ -139,8 +139,9 @@ test("Смена в открытом чате сразу применяет пр
     ["s", { ref: card.record.ref, revision: "rev", reviewId: "new" }, "old"],
     ["reload"],
   ]);
+  // reload вызывается до завершения эффекта, возвращающего фокус после закрытия меню.
+  await waitFor(() => expect(document.activeElement === trigger).toBe(true));
   expect(view.queryByRole("alertdialog")).toBeNull();
-  expect(document.activeElement === trigger).toBe(true);
 });
 
 test("Смена получателя не подтверждает историю и создаёт пустой чат только по выбору", async () => {
