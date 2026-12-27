@@ -655,7 +655,11 @@ export class AgentManager {
           const before: RunStatus = info.status;
           AgentManager.track(session, info, event);
           if (info.status !== before || event.event === "approval_needed") this.changed(info);
-          this.publish(session.id, event);
+          // Один идентификатор для отправителя, повтора /events и статуса сессии.
+          this.publish(
+            session.id,
+            event.event === "turn_started" && info.runId ? { ...event, run_id: info.runId } : event,
+          );
           this.watchUnattended(session.id);
         }
       } finally {
