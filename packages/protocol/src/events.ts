@@ -27,6 +27,7 @@ export const TurnAuthor = LeadProfile.pick({ ref: true, name: true, avatar: true
 export type TurnAuthor = z.output<typeof TurnAuthor>;
 export const TurnStarted = wireEvent("turn_started", {
   turn_id: z.string(),
+  run_id: z.string().optional(),
   author: TurnAuthor.optional(),
 });
 export const TextDeltaEvent = wireEvent("text_delta", { text: z.string() });

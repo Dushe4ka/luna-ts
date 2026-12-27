@@ -647,6 +647,26 @@ describe("лента", () => {
     expect(view.queryByRole("status", { name: "Luna думает" })).toBeNull();
   });
 
+  for (const early of [true, false]) {
+    test(`свой быстрый ответ остаётся в ленте, ранний статус = ${early}`, async () => {
+      const { view, calls, session, update, turn } = await mount();
+      await act(async () => {
+        void session().send("вопрос");
+      });
+      if (early) await update({ status: "done", noticeRunId: "mine" });
+      turn.push({ event: "turn_started", turn_id: "t", run_id: "mine" });
+      turn.push({ event: "text_delta", text: "Живой ответ" });
+      turn.close();
+      await settle();
+      const answer = view.getByText("Живой ответ");
+      if (!early) await update({ status: "done", noticeRunId: "mine" });
+      expect(calls.history).toBe(1);
+      expect(view.getByText("Живой ответ")).toBe(answer);
+      await update({ status: "done", noticeRunId: "remote" });
+      expect(calls.history).toBe(2);
+    });
+  }
+
   test("быстрый ход done → done обновляет историю по noticeRunId ровно один раз", async () => {
     const history: Record<string, unknown>[] = [];
     const { view, calls, update } = await mount({ history, status: "done", noticeRunId: "one" });

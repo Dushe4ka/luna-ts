@@ -144,13 +144,15 @@ export function useSession(
   const revision = useRef(options.queueRevision);
   const lastRun = useRef(options.noticeRunId);
   const queued = useRef(false);
+  const missed = useRef<string | undefined>(undefined);
   useEffect(() => {
     const before = wasActive.current;
     wasActive.current = active;
     // В одном снимке после переподключения может оказаться уже следующий завершённый ход.
+    if (active && !before && !options.noticeRunId) lastRun.current = undefined;
     if (options.noticeRunId && lastRun.current !== options.noticeRunId) {
       lastRun.current = options.noticeRunId;
-      if (!before && !active) queued.current = true;
+      missed.current = !before && !active ? options.noticeRunId : undefined;
     }
     if (revision.current !== options.queueRevision) {
       revision.current = options.queueRevision;
@@ -158,7 +160,16 @@ export function useSession(
     }
     const store = ready ? own : null;
     if (active && !before && !(store?.getSnapshot().busy ?? false)) ownRun.current = false;
-    if (active || view.busy || store === null || (!queued.current && (!before || ownRun.current)))
+    if (active || view.busy || store === null) return;
+    // Статус быстрого ответа может прийти раньше turn_started. Сверяем после конца
+    // потока, чтобы не пересоздать уже показанные документы и раскрытые источники.
+    const external = missed.current !== undefined && !store.receivedRun(missed.current);
+    missed.current = undefined;
+    if (
+      !queued.current &&
+      !external &&
+      (!before || ownRun.current || store.receivedRun(lastRun.current))
+    )
       return;
     queued.current = false;
     void store.loadHistory();

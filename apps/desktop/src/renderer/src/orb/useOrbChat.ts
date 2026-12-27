@@ -93,11 +93,17 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     if (!task) return;
     const run = row?.noticeRunId;
     const missed = run && lastRun.current?.id === task.id && lastRun.current.run !== run;
-    if (run || lastRun.current?.id !== task.id) lastRun.current = { id: task.id, run };
+    if (run || active || lastRun.current?.id !== task.id) lastRun.current = { id: task.id, run };
     const previous = lastActive.current;
     const changed = previous === task.id || missed;
     lastActive.current = active || (changed && view?.busy) ? task.id : null;
-    if (!active && changed && task.id !== projects.openedTask?.id && !view?.busy)
+    if (
+      !active &&
+      changed &&
+      task.id !== projects.openedTask?.id &&
+      !view?.busy &&
+      !store?.receivedRun(lastRun.current?.run)
+    )
       void store?.loadHistory();
   }, [active, task, store, projects.openedTask?.id, view?.busy, row?.noticeRunId]);
   const profile = useOrbProfiles(

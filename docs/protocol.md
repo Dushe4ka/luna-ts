@@ -731,6 +731,11 @@ After a disconnect, check the same key before offering an explicit retry.
 A missing or reserved key leaves the outcome unresolved. An interrupted
 reservation permits an explicit retry with the same key and payload.
 
+The direct `/messages` stream can include `turn_started.run_id`. It matches
+`noticeRunId` in the session status so the sender can identify its own streamed
+reply even when status updates arrive out of order. It is distinct from
+`turn_id` and does not confirm acceptance.
+
 Request errors use `400` for invalid fields, `404` for unavailable objects,
 `409` for conflicts or inputs that are still processing, `413` for size or
 quota, `415` for unsupported formats, and `422` for a model that cannot

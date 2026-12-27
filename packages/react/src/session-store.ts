@@ -266,6 +266,12 @@ export class SessionStore {
   /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
   private readonly watchApprovals = new Set<string>();
   private disposed = false;
+  private directRunId: string | undefined;
+
+  /** Последний запуск, для которого эта лента сама читала поток /messages. */
+  receivedRun(id: string | undefined): boolean {
+    return id !== undefined && this.directRunId === id;
+  }
 
   constructor(opts: SessionStoreOptions) {
     this.client = opts.client;
@@ -444,6 +450,7 @@ export class SessionStore {
           onAccepted();
           onAccepted = undefined;
         }
+        if (event.event === "turn_started") this.directRunId = event.run_id;
         if (echoId && event.event === "turn_started") {
           const at = this.items.findLastIndex((item) => item.id === echoId);
           const user = this.items[at];

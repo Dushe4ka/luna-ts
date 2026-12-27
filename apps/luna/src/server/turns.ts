@@ -1515,7 +1515,13 @@ export function turnRoutes(app: Hono, state: ServerState): void {
         for (;;) {
           const item = await follower.next();
           if (item === null) return;
-          await send(approvalEvent(started.runtime.session, relevel(item.event)));
+          const event = approvalEvent(started.runtime.session, relevel(item.event));
+          // Связь личного потока /messages с noticeRunId в общем /stream.
+          await send(
+            item.run && event.event === "turn_started" && started.info.runId
+              ? { ...event, run_id: started.info.runId }
+              : event,
+          );
           if (item.run && FINAL.has(item.event.event)) return;
         }
       },

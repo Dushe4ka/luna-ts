@@ -360,6 +360,14 @@ describe("a broken project config fails closed", () => {
     expect(app.state.runtimes.running("t1")).toBe(false);
   });
 
+  test("поток отправителя содержит идентификатор запуска из статуса сессии", async () => {
+    const { app, s } = start();
+    const { events } = await send(s, "t1", project, "hi");
+    const id = app.state.manager.get("t1")?.runId;
+    expect(id).toBeString();
+    expect(events.find((e) => e.event === "turn_started")?.run_id).toBe(id);
+  });
+
   test("a config broken after the agent was built still refuses the next turn", async () => {
     const { s } = start();
     expect((await send(s, "t1", project, "hi")).events.at(-1)?.event).toBe("turn_done");
