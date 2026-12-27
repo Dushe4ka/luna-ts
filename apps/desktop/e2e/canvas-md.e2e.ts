@@ -147,6 +147,7 @@ test("Готовый Markdown из чата открывается для чте
     const feed = page.getByRole("log", { name: "Лента задачи" });
     const doc = feed.locator(".doc-list").filter({ hasText: "PROJECT_REPORT.md" });
     await expect(doc).toBeVisible();
+    await expect(send).toBeVisible();
     const capture = { scale: "css" as const, animations: "disabled" as const };
     await page.mouse.move(0, 0);
     await doc.screenshot({ ...capture, path: test.info().outputPath("report-dark.png") });
@@ -166,6 +167,7 @@ test("Готовый Markdown из чата открывается для чте
     await box.press("Enter");
     const group = feed.locator(".doc-list").filter({ hasText: "Смета ремонта.xlsx" });
     await expect(group.locator(".doc-card")).toHaveCount(3);
+    await expect(send).toBeVisible();
     await group.screenshot({ ...capture, path: test.info().outputPath("group-dark.png") });
   } finally {
     await app.close().catch(() => {});

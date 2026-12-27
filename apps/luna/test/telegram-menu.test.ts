@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { canonicalPath } from "@luna/core";
 import { assistantMessage, text as textBlock, userMessage } from "@luna/protocol";
 import { type Button, inlineKeyboard } from "../src/channels/buttons.ts";
 import { maxPage } from "../src/channels/menu.ts";
@@ -18,7 +19,7 @@ let routes: ChannelRoutes;
 beforeEach(() => {
   const fixture = makeEnv("telegram-menu-");
   tmp = fixture.tmp;
-  project = join(realpathSync(tmp), "Интернет-магазин");
+  project = join(canonicalPath(tmp), "Интернет-магазин");
   mkdirSync(project);
   app = makeApp({ ...fixture.env, LUNA_PLUGIN_MODE: "local" });
   routes = new ChannelRoutes(app.state);
@@ -61,7 +62,7 @@ test("без выбранного чата меню не создаёт сесс
 });
 
 test("из /menu можно пройти по подписям Telegram до чата на компьютере", () => {
-  const path = join(realpathSync(tmp), "Orders");
+  const path = join(canonicalPath(tmp), "Orders");
   mkdirSync(path);
   routes.configure(binding, [{ path, access: "read", chats: true }]);
   const id = seed(app.state.log, path, "Тест корзины");

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { FakeProvider, ProjectIndex, toAbsPath } from "@luna/core";
+import { canonicalPath, FakeProvider, ProjectIndex, toAbsPath } from "@luna/core";
 import { userMessage } from "@luna/protocol";
 import { safeReply } from "../src/channels/files.ts";
 import { type Button, botCommands } from "../src/channels/menu.ts";
@@ -21,7 +21,7 @@ let routes: ChannelRoutes;
 beforeEach(() => {
   const fixture = makeEnv("telegram-navigation-");
   tmp = fixture.tmp;
-  project = join(realpathSync(tmp), "Магазин");
+  project = join(canonicalPath(tmp), "Магазин");
   mkdirSync(project);
   app = makeApp({ ...fixture.env, LUNA_PLUGIN_MODE: "local" });
   routes = new ChannelRoutes(app.state);
@@ -168,7 +168,7 @@ test("в all без проектов открывается «Личное», н
 
 test("длинный список проектов возвращается к странице выбора, личный раздел остаётся первым", () => {
   const projects = Array.from({ length: 7 }, (_, i) => {
-    const path = join(realpathSync(tmp), `Отдел ${i + 1}`);
+    const path = join(canonicalPath(tmp), `Отдел ${i + 1}`);
     mkdirSync(path);
     return { path, access: "read" as const };
   });

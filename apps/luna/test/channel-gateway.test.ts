@@ -3,7 +3,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -11,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { LunaClient } from "@luna/client";
-import { FakeProvider, type FetchLike, type ScriptItem } from "@luna/core";
+import { canonicalPath, FakeProvider, type FetchLike, type ScriptItem } from "@luna/core";
 import { assistantMessage, ChannelStatus, text as textBlock, userMessage } from "@luna/protocol";
 import { safeReply } from "../src/channels/files.ts";
 import { ChannelRoutes } from "../src/channels/routes.ts";
@@ -37,7 +36,7 @@ function setup(script: ScriptItem[] = [], closed = false, local?: FakeProvider, 
   const { env, tmp } = makeEnv("gateway-");
   if (closed) env.LUNA_PLUGIN_MODE = "local";
   if (model !== "fake") env.LUNA_MODEL = model;
-  const root = realpathSync(tmp);
+  const root = canonicalPath(tmp);
   const path = join(root, "Orders");
   mkdirSync(path);
   const file = join(path, "orders.log");

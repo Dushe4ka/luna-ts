@@ -176,6 +176,8 @@ export async function launchApp(
     cwd: APP_DIR,
   });
   const page = await app.firstWindow();
+  // Первое окно может ещё показывать about:blank до загрузки renderer.
+  await page.waitForURL("app://bundle/index.html", { waitUntil: "domcontentloaded" });
   return { app, page };
 }
 

@@ -7,7 +7,6 @@ import {
   openSync,
   readdirSync,
   readSync,
-  realpathSync,
   renameSync,
   type Stats,
   unlinkSync,
@@ -17,6 +16,7 @@ import { open } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setImmediate as yieldLoop } from "node:timers/promises";
 import {
+  canonicalPath,
   fail,
   jsonTool,
   ok,
@@ -138,7 +138,7 @@ function resolve(workspace: Workspace, path: string, kind: "directory" | "text" 
     current = join(current, part);
     if (lstatSync(current).isSymbolicLink()) throw Error(blocked);
   }
-  if (realpathSync(current) !== current || workspace.resolve(path) !== current)
+  if (canonicalPath(current) !== current || workspace.resolve(path) !== current)
     throw Error(blocked);
   return current;
 }
@@ -352,7 +352,7 @@ export class TelegramPolicy extends Policy {
 }
 
 function currentAccess(state: FileHost, root: string, path: string, foldCase = false) {
-  if (state.trustCheck?.(root) !== true || realpathSync(root) !== root) return false;
+  if (state.trustCheck?.(root) !== true || canonicalPath(root) !== root) return false;
   const rules = Rules.load(permissionFiles(state, root, true));
   rules.foldCase = foldCase || process.platform === "darwin" || process.platform === "win32";
   const args = { file_path: path };

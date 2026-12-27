@@ -1,15 +1,8 @@
 import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  realpathSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import {
+  canonicalPath,
   DOCUMENT_LIMIT,
   defaultSleep,
   fail,
@@ -414,7 +407,7 @@ export function saveAttachmentTool(
       state.log.info(sessionId)?.workdir !== root ||
       state.trustCheck?.(root) !== true ||
       state.runtimes.deleting.has(sessionId) ||
-      realpathSync(root) !== root
+      canonicalPath(root) !== root
     )
       throw Error(blocked);
     let parent: string = root;
@@ -475,7 +468,7 @@ export function saveAttachmentTool(
               return entry?.dev === file.dev && entry.ino === file.ino;
             };
             try {
-              if (!same() || realpathSync(item.target) !== item.target) throw Error(blocked);
+              if (!same() || canonicalPath(item.target) !== item.target) throw Error(blocked);
               writeFileSync(fd, bytes);
             } catch (error) {
               if (same()) unlinkSync(item.target);

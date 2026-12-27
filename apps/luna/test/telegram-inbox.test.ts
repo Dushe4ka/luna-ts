@@ -1,14 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Agent, FakeProvider, Session, toAbsPath, Workspace } from "@luna/core";
+import { Agent, canonicalPath, FakeProvider, Session, toAbsPath, Workspace } from "@luna/core";
 import { TelegramPolicy } from "../src/channels/files.ts";
 import { Inbox, type InboxTarget, saveAttachmentTool } from "../src/channels/inbox.ts";
 import { Telegram, type TelegramEvent } from "../src/channels/telegram.ts";
@@ -177,7 +170,7 @@ beforeEach(() => {
   const fixture = makeEnv("inbox-");
   tmp = fixture.tmp;
   mkdirSync(join(tmp, "project"));
-  root = realpathSync(join(tmp, "project"));
+  root = canonicalPath(join(tmp, "project"));
   allowed = true;
   replies = [];
   submissions = [];
