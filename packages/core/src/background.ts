@@ -396,6 +396,10 @@ export type RunStatus = "queued" | "running" | "waiting" | "done" | "failed" | "
 
 /** Ход сессии, отсоединённый от клиентов (Python `RunInfo`). */
 export interface RunInfo {
+  /** Идентификатор конкретного запуска для условной отмены. */
+  runId?: string;
+  /** Канал конкретного хода, даже если сама сессия локальная. */
+  telegram?: boolean;
   scheduled?: "agent" | "reminder";
   silent?: boolean;
   sessionId: string;
@@ -439,6 +443,7 @@ export interface AgentManagerOptions {
 }
 
 export interface RunStartOptions {
+  telegram?: boolean;
   scheduled?: "agent" | "reminder";
   silent?: boolean;
   images?: ImageBlock[];
@@ -447,6 +452,7 @@ export interface RunStartOptions {
 }
 
 interface LiveRun {
+  steering: { canSend: boolean; pending: boolean };
   done: Promise<void>;
   cancel: AbortController;
   session: Session;
@@ -563,6 +569,7 @@ export class AgentManager {
       throw new LunaError(`session ${session.id} is already running`);
     }
     const info: RunInfo = {
+      runId: crypto.randomUUID(),
       sessionId: session.id,
       label: opts.label || session.title || pySlice(text, 0, 60),
       status: "queued",
@@ -572,6 +579,7 @@ export class AgentManager {
       cost: 0,
       text: "",
       origin: opts.origin ?? "message",
+      ...(opts.telegram ? { telegram: true } : {}),
       ...(opts.scheduled ? { scheduled: opts.scheduled } : {}),
       ...(opts.silent ? { silent: true } : {}),
     };
@@ -580,9 +588,22 @@ export class AgentManager {
     if (!this.nextIndex.has(session.id)) this.nextIndex.set(session.id, 0);
     this.done.delete(session.id);
     const cancel = new AbortController();
-    const live: LiveRun = { done: Promise.resolve(), cancel, session };
+    const live: LiveRun = {
+      done: Promise.resolve(),
+      cancel,
+      session,
+      steering: { canSend: false, pending: false },
+    };
     this.live.set(session.id, live);
-    live.done = this.run(agent, session, text, opts.images ?? [], info, cancel.signal);
+    live.done = this.run(
+      agent,
+      session,
+      text,
+      opts.images ?? [],
+      info,
+      cancel.signal,
+      live.steering,
+    );
     // запуск мог закончиться синхронно (отмена до старта): конец уже сообщён
     if (info.finished === null) this.changed(info);
     return info;
@@ -611,6 +632,7 @@ export class AgentManager {
     images: ImageBlock[],
     info: RunInfo,
     signal: AbortSignal,
+    steering: LiveRun["steering"],
   ): Promise<void> {
     try {
       // Локальная доставка не занимает слот агента и не ждёт чужих запросов к модели.
@@ -622,13 +644,22 @@ export class AgentManager {
         this.changed(info);
         for await (const event of agent.run(
           session,
-          { text, images, ...(info.scheduled ? { scheduled: true } : {}) },
+          {
+            text,
+            images,
+            ...(info.scheduled ? { scheduled: true } : { steering }),
+            ...(info.origin === "background" ? { background: true } : {}),
+          },
           signal,
         )) {
           const before: RunStatus = info.status;
           AgentManager.track(session, info, event);
-          if (info.status !== before) this.changed(info);
-          this.publish(session.id, event);
+          if (info.status !== before || event.event === "approval_needed") this.changed(info);
+          // Один идентификатор для отправителя, повтора /events и статуса сессии.
+          this.publish(
+            session.id,
+            event.event === "turn_started" && info.runId ? { ...event, run_id: info.runId } : event,
+          );
           this.watchUnattended(session.id);
         }
       } finally {
@@ -763,6 +794,15 @@ export class AgentManager {
       if (current.length === 0) this.listeners.delete(sessionId);
       this.watchUnattended(sessionId);
     };
+  }
+
+  /** A final model reply must re-enter the loop if it accepted a new instruction. */
+  steeringFor(sessionId: string, runId: string) {
+    const current = this.get(sessionId);
+    const live = this.live.get(sessionId);
+    if (current?.runId !== runId || current.finished !== null || live?.cancel.signal.aborted)
+      return;
+    return live?.steering;
   }
 
   /** Остановить запуск. */

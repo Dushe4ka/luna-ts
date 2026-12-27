@@ -39,7 +39,15 @@ import {
   type Usage,
   type WireDecision,
 } from "@luna/protocol";
-import { ACCESS_FLAG_ERROR, FULL_ACCESS_QUESTION, flagAccess, sessionAccess } from "./access.ts";
+import {
+  ACCESS_CHOICES,
+  ACCESS_FLAG_ERROR,
+  ACCESS_HINTS,
+  ACCESS_LABELS,
+  FULL_ACCESS_QUESTION,
+  flagAccess,
+  sessionAccess,
+} from "./access.ts";
 import { type AgentBundle, buildAgent } from "./agent.ts";
 import { defaultConcurrency, type LunaConfig, loadConfig } from "./config/config.ts";
 import { getApiKey, LunaConfigError } from "./config/credentials.ts";
@@ -109,7 +117,7 @@ export interface CliDeps {
   liveServer?: (env: Record<string, string | undefined>) => ServerAddress | null;
   /** `git clone` для `luna skills add` (тесты); по умолчанию — `runArgv` ядра. */
   skillRunner?: SkillRunner;
-  /** `fetch` для `luna models update` (тесты); по умолчанию — глобальный. */
+  /** Транспорт моделей и локального клиента мастера/TUI (тесты). */
   fetch?: FetchLike;
   /** Рендерер TUI (тесты); по умолчанию — настоящий `launchTui` на OpenTUI. */
   tuiLaunch?: (launch: TuiLaunch) => Promise<number>;
@@ -135,6 +143,8 @@ export { NOT_TRUSTED_MESSAGE };
 const YES = new Set(["y", "yes", "д", "да"]);
 
 const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model ID] [--access LEVEL]
+       luna setup
+       luna service {install,status,start,stop,uninstall}
        luna run [--json] [--provider NAME] [--model ID] [--access LEVEL] [--yes] [--no-server] "prompt"
        luna init [--json] [--provider NAME] [--model ID] [--access LEVEL] [--yes] [--no-server]
        luna config {path,show,set,set-key,unset-key} ...
@@ -185,7 +195,15 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   if (argv[0] === "-h" || argv[0] === "--help") {
     // как argparse Python: справка в stdout и код 0, а не ошибка разбора флагов TUI
-    deps.out(`${USAGE}\n`);
+    const { channelsAllowed } = await import("./cli/wizard.ts");
+    const channels = channelsAllowed(deps.env)
+      ? "       luna channels {setup telegram,list,status,disable,unlink}\n"
+      : "";
+    deps.out(`${USAGE.replace("       luna service", `${channels}       luna service`)}\n`);
+    deps.out("\n--access LEVEL · Доступ к чату\n");
+    for (const level of ACCESS_CHOICES) {
+      deps.out(`  ${level} · ${ACCESS_LABELS[level]}\n    ${ACCESS_HINTS[level]}\n`);
+    }
     return 0;
   }
   if (argv[0] === "serve") {
@@ -240,6 +258,9 @@ type Subcommand = (argv: string[], deps: CliDeps) => Promise<number>;
 const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
   Object.create(null) as Record<string, () => Promise<Subcommand>>,
   {
+    setup: async () => (await import("./cli/setup.ts")).runSetup,
+    channels: async () => (await import("./cli/channels.ts")).runChannels,
+    service: async () => (await import("./service/index.ts")).serviceCommand,
     config: async () => (await import("./cli/config.ts")).runConfig,
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
@@ -806,6 +827,15 @@ async function runInProcess(
  * только отмечается открытой; неизвестная — вопрос в терминале, без терминала — отказ.
  */
 export async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<boolean> {
+  return (await chooseWorkspace(deps, dbPath, false)) === true;
+}
+
+/** Для нового чата можно отказаться от проекта, не наделяя папку доверием. */
+export async function chooseWorkspace(
+  deps: CliDeps,
+  dbPath: string,
+  allowPersonal: boolean,
+): Promise<boolean | "personal"> {
   const workdir = toAbsPath(resolve(deps.cwd));
   const index = new ProjectIndex(dbPath);
   try {
@@ -820,11 +850,13 @@ export async function ensureTrusted(deps: CliDeps, dbPath: string): Promise<bool
     let reply = "";
     try {
       reply = await (deps.ask ?? askLine)(
-        `Доверять папке ${workdir}? Luna сможет читать и менять файлы в ней. [y/N] `,
+        `Доверять папке ${workdir}? Luna сможет читать и менять файлы в ней. ` +
+          (allowPersonal ? "[y — да / p — чат без проекта / N — выход] " : "[y/N] "),
       );
     } catch {
       deps.err("\n"); // Ctrl+C / EOF — «нет»
     }
+    if (allowPersonal && ["p", "л"].includes(reply.trim().toLowerCase())) return "personal";
     if (!YES.has(reply.trim().toLowerCase())) {
       deps.err(`${REFUSED_MESSAGE}\n`);
       return false;
@@ -963,7 +995,9 @@ export function render(event: TurnEvent, deps: CliDeps): void {
   }
 }
 
-if (import.meta.main) {
+// У мастера и TUI есть ленивые импорты помощников cli.ts. Top-level await
+// оставлял точку входа незавершённой, и собранный Bun ждал загрузки самого себя.
+async function runCli(): Promise<void> {
   // до любого `fetch`: локальный сервер и локальные модели — мимо `HTTP_PROXY`
   bypassProxyForLocal(process.env);
   const code = await main(process.argv.slice(2), {
@@ -977,3 +1011,5 @@ if (import.meta.main) {
   if (process.argv[2] === "__material-parse") process.exitCode = code;
   else process.exit(code);
 }
+
+if (import.meta.main) void runCli();

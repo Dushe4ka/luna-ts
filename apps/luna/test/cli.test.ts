@@ -1110,7 +1110,7 @@ describe("--access", () => {
 
   test("неизвестный уровень — ошибка и код 2", async () => {
     expect(await main(["run", "--access", "всё", "x"], deps)).toBe(2);
-    expect(stderr.join("")).toContain("luna: --access must be one of ask, edits, auto, full");
+    expect(stderr.join("")).toContain("luna: --access must be one of ask, auto, full");
   });
 
   test("в терминале --access full спрашивает; «нет» — ничего не делается", async () => {
@@ -1127,6 +1127,7 @@ describe("--access", () => {
     };
     expect(await main(["run", "--json", "--access", "full", "--no-server", "x"], deps)).toBe(1);
     expect(asked[0]).toContain("Полный доступ: Luna сможет менять любые файлы");
+    expect(asked[0]).toContain("вне проекта");
     expect(asked[0]).toContain("[y/N]");
     expect(made).toBe(false);
   });
@@ -1313,7 +1314,7 @@ describe("luna run through the server", () => {
       turnDeps: {
         beforeTurn: async () => {
           if (opts.signalOnPrepare === undefined) return;
-          // сигнал, пока ход готовится: запуска ещё нет, отмена отвечает `false`
+          // Сигнал до запуска. Ждём подтверждения отмены подготовки от сервера.
           process.emit(opts.signalOnPrepare);
           await until(() => cancels.length > 0);
         },
@@ -1380,8 +1381,9 @@ describe("luna run through the server", () => {
     const server = proxied({ provider: waiting(3000), signalOnPrepare: "SIGINT" });
     try {
       expect(await main(["run", "x"], deps)).toBe(130);
-      // первая отмена — до запуска (`false`), вторая — на первом событии
-      expect(server.cancels).toEqual([false, true]);
+      // Сервер принял первую отмену. Запускать ход для повторной отмены не нужно.
+      expect(server.cancels).toEqual([true]);
+      expect(server.app.state.manager.list()).toHaveLength(0);
       expect(stderr.join("")).toContain("cancelled");
     } finally {
       await server.close();
@@ -1576,7 +1578,17 @@ describe("luna run on the Luna agent", () => {
     expect(events).toContainEqual({ event: "notice", level: "ok", text: "✓ verify ok" });
   });
 
+  // В этих тестах проверяем окружение, хуки и остановку уже разрешённых команд.
+  function allowTestCommand(command: string) {
+    mkdirSync(join(dir, ".luna"), { recursive: true });
+    writeFileSync(
+      join(dir, ".luna", "permissions.toml"),
+      `[permissions]\nallow = ${JSON.stringify(["execute:" + command])}\n`,
+    );
+  }
+
   test("a secret in the environment is not visible to execute", async () => {
+    allowTestCommand("echo *");
     const saved = { leak: process.env.OPENAI_API_KEY, pass: process.env.LUNA_TEST_TOKEN };
     process.env.OPENAI_API_KEY = "sk-must-not-leak";
     process.env.LUNA_TEST_TOKEN = "passed-on-purpose";
@@ -1603,6 +1615,7 @@ describe("luna run on the Luna agent", () => {
   });
 
   test("project [[hooks]] run after the trust gate", async () => {
+    allowTestCommand("echo *");
     project('[[hooks]]\nevent = "pre_tool"\nmatch = "execute"\ncommand = "exit 2"\n');
     deps.makeProvider = () =>
       new FakeProvider([
@@ -1657,6 +1670,7 @@ esac
         const savedPath = process.env.PATH;
         process.env.PATH = `${bin}:${savedPath ?? ""}`;
         try {
+          allowTestCommand("echo *");
           project('[sandbox]\nkind = "docker"\nimage = "img:3"\n');
           const fake = new FakeProvider([
             FakeProvider.call("execute", { command: "echo inside > inside.txt" }),

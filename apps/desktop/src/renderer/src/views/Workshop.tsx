@@ -63,6 +63,9 @@ export interface TaskSlot {
   readOnly: boolean;
   /** Статус задачи из списка; `null` — строки ещё нет. */
   status: TaskStatus | null;
+  queueRevision?: number | undefined;
+  noticeRunId?: string | undefined;
+  telegramActive?: boolean;
   interrupted?: boolean;
   hasChangesTab?: boolean;
   creating?: boolean;
@@ -561,6 +564,9 @@ export function Workshop({
       workdir: opened.workdir,
       readOnly,
       status: openedRow?.status ?? null,
+      queueRevision: openedRow?.queueRevision,
+      noticeRunId: openedRow?.noticeRunId,
+      telegramActive: openedRow?.activeChannel === "telegram",
       interrupted:
         openedRow?.interrupted === true ||
         (openedRow?.status === "error" && openedRow.error === SERVER_INTERRUPTED),

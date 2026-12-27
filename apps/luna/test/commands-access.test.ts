@@ -62,19 +62,14 @@ const state = async (sid: string) =>
   ).json()) as Record<string, unknown>;
 const userConfig = () => (existsSync(configPath(env)) ? readFileSync(configPath(env), "utf8") : "");
 
-test("/access без аргумента — выбор из четырёх уровней", async () => {
+test("/access предлагает только три уровня, у каждого есть название и значение команды", async () => {
   const r = await run(id, "/access");
-  expect(r.choice.options.map((o: [string, string]) => o[1])).toEqual([
-    "ask",
-    "edits",
-    "auto",
-    "full",
-  ]);
-  expect(r.choice.options.map((o: [string, string]) => o[0])).toEqual([
-    "ask",
-    "edits",
-    "auto",
-    "full",
+  expect(r.choice.title).toContain("Сейчас · Запрашивать разрешение");
+  expect(r.choice.current).toBe("ask");
+  expect(r.choice.options).toEqual([
+    ["ask", "Запрашивать разрешение"],
+    ["auto", "Подтверждать за меня"],
+    ["full", "Полный доступ"],
   ]);
   expect(r.choice.resubmit).toBe("/access {value}");
 });
@@ -82,10 +77,9 @@ test("/access без аргумента — выбор из четырёх ур�
 test("/access full — сначала подтверждение, потом уровень", async () => {
   const r = await run(id, "/access full");
   expect(r.confirm.resubmit).toBe("/access full --confirmed");
-  expect(r.confirm.question).toBe(
-    "Luna сможет менять любые файлы на компьютере и выполнять любые команды без вопросов. " +
-      "Откат работает только для файлов внутри проекта.",
-  );
+  expect(r.confirm.question).toContain("вне проекта");
+  expect(r.confirm.question).toContain("без запросов");
+  expect(r.confirm.question).toContain("Откат");
   expect((await state(id)).access).toBe("ask");
   const ok = await run(id, "/access full --confirmed");
   expect(ok.effects).toEqual({ access: "full" });
@@ -94,6 +88,7 @@ test("/access full — сначала подтверждение, потом у�
 
 test("/access full --project тоже спрашивает и переносит флаг области в resubmit", async () => {
   const r = await run(id, "/access full --project");
+  expect(r.confirm.question).toContain("новых чатах папки");
   expect(r.confirm.resubmit).toBe("/access full --project --confirmed");
   expect(userConfig()).not.toContain("full");
   await run(id, "/access full --project --confirmed");
@@ -106,7 +101,27 @@ test("/access full --project тоже спрашивает и переносит
 test("/access edits — уровень сессии без записи в конфиг", async () => {
   const ok = await run(id, "/access edits");
   expect(ok.effects).toEqual({ access: "edits" });
+  expect(ok.notices[0].text).toContain("Автоправки (старый режим)");
+  const { choice } = await run(id, "/access");
+  expect(choice.title).toContain("Сейчас · Автоправки (старый режим)");
+  expect(choice.current).toBe("edits");
+  expect(choice.options.map(([value]: string[]) => value)).toEqual(["ask", "auto", "full"]);
+  expect((await run(id, "/access full")).confirm.cancelled).toContain("Автоправки (старый режим)");
   expect((await state(id)).access).toBe("edits");
+  expect(userConfig()).toBe("");
+});
+
+test("/access auto меняет только текущий чат и объясняет подтверждение риска", async () => {
+  const second = await s.fetch("/sessions", {
+    method: "POST",
+    body: JSON.stringify({ workdir: wd }),
+  });
+  const other = ((await second.json()) as { id: string }).id;
+  const changed = await run(id, "/access auto");
+  expect(changed.notices[0].text).toContain("Подтверждать за меня");
+  expect(changed.notices[0].text).toContain("рискован");
+  expect((await state(id)).access).toBe("auto");
+  expect((await state(other)).access).toBe("ask");
   expect(userConfig()).toBe("");
 });
 
@@ -124,7 +139,7 @@ test("/access auto --project снимает full папки и не пишет a
 test("/access ерунда — ошибка с перечнем уровней", async () => {
   const r = await run(id, "/access всё");
   expect(r.notices[0].level).toBe("error");
-  expect(r.notices[0].text).toContain("ask, edits, auto, full");
+  expect(r.notices[0].text).toContain("ask, auto, full");
   const both = await run(id, "/access auto --project --always");
   expect(both.notices[0].level).toBe("error");
 });
@@ -149,7 +164,7 @@ test("/access ниже full при full папки: уведомление, чт
   await run(id, "/access full --project --confirmed");
   const always = await run(id, "/access edits --always");
   const texts = always.notices.map((n: { text: string }) => n.text).join("\n");
-  expect(texts).toContain("still has full access");
+  expect(texts).toContain("по-прежнему включён полный доступ");
   expect(texts).toContain("/access edits --project");
   const session = await run(id, "/access ask");
   expect(session.notices.map((n: { text: string }) => n.text).join("\n")).toContain(
@@ -158,7 +173,7 @@ test("/access ниже full при full папки: уведомление, чт
   // --project снимает full папки — напоминание не нужно
   const cleared = await run(id, "/access auto --project");
   expect(cleared.notices.map((n: { text: string }) => n.text).join("\n")).not.toContain(
-    "still has full access",
+    "по-прежнему включён полный доступ",
   );
 });
 
@@ -166,7 +181,7 @@ test("/access ниже full при глобальном [agent] access = full: �
   setConfigValues({ "agent.access": "full" }, env);
   const r = await run(id, "/access ask");
   const texts = r.notices.map((n: { text: string }) => n.text).join("\n");
-  expect(texts).toContain("globally in [agent] access");
+  expect(texts).toContain("[agent] access или LUNA_ACCESS");
   expect(texts).toContain("/access ask --always");
   expect(texts).not.toContain("--project");
   expect(texts).not.toContain("[access.projects]");

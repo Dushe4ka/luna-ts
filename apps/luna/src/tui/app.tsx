@@ -24,6 +24,7 @@
  */
 import type { LunaClient } from "@luna/client";
 import { ServerError } from "@luna/client";
+import { parseAccess } from "@luna/core";
 import {
   readable,
   SessionStore,
@@ -44,8 +45,11 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { Env } from "../commands/base.ts";
+import { terminalCommands } from "../commands/management.ts";
+import { hasModelPolicy } from "../plugins/policy.ts";
 import { resolveTheme, type ThemeSpec } from "../ui/themes/index.ts";
 import { AgentsPoller } from "./agents-poll.ts";
 import {
@@ -55,11 +59,13 @@ import {
 } from "./chat-controller.tsx";
 import { CTRL_C_WINDOW_MS, EXIT_INTERRUPTED } from "./exit-keys.ts";
 import { ChatInput, type ChatInputHandle } from "./input.tsx";
+import { localServer } from "./management/host.ts";
 import { ApprovalModal } from "./modals/approval.tsx";
 import { ModalLayer } from "./modals/layer.tsx";
 import { motionEnabled } from "./motion.ts";
 import { usePanelProbe } from "./probe.ts";
 import { PulseProvider } from "./pulse.tsx";
+import { QUEUE_COMMAND, TuiQueue } from "./queue.ts";
 import { SessionsSidebar, SIDEBAR_WIDTH } from "./sidebar.tsx";
 import { StatusBar } from "./status-bar.tsx";
 import { buildTuiTheme, SyntaxStyleProvider, ThemeContext, useTheme } from "./theme.ts";
@@ -93,6 +99,7 @@ export interface LunaAppProps {
   /** `ui.motion`; `NO_MOTION` и `TEXTUAL_ANIMATIONS=none` из `env` тоже выключают анимацию. */
   motion: boolean;
   env: Env;
+  language?: string;
   /** Предупреждения загрузки тем — тостами после монтирования (R3). */
   themeWarnings?: readonly string[];
   /** Выход из приложения (`/exit`, Ctrl+Q — 0, двойной Ctrl+C — 130). */
@@ -133,6 +140,11 @@ function sameShellSlice(a: ReturnType<typeof shellSlice>, b: ReturnType<typeof s
 
 /** Приложение TUI; тема и анимация — свои провайдеры контекста внутри. */
 export function LunaApp(props: LunaAppProps): ReactNode {
+  const [location, setLocation] = useState({
+    workdir: props.workdir,
+    sessionId: props.sessionId,
+    themeChoice: props.themeChoice,
+  });
   const [spec, setSpec] = useState<ThemeSpec>(
     () =>
       resolveTheme(props.themeChoice, { darkTerminal: props.darkTerminal, env: props.env }).theme,
@@ -142,7 +154,15 @@ export function LunaApp(props: LunaAppProps): ReactNode {
     <ThemeContext.Provider value={theme}>
       <PulseProvider enabled={motionEnabled(props.env, props.motion)}>
         <SyntaxStyleProvider>
-          <AppShell {...props} onTheme={setSpec} />
+          <AppShell
+            key={location.workdir}
+            {...props}
+            {...location}
+            onTheme={setSpec}
+            onProject={(workdir, sessionId, themeChoice) =>
+              setLocation({ workdir, sessionId, themeChoice })
+            }
+          />
         </SyntaxStyleProvider>
       </PulseProvider>
     </ThemeContext.Provider>
@@ -178,7 +198,12 @@ const Footer = memo(function Footer(): ReactNode {
   );
 });
 
-function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): ReactNode {
+function AppShell(
+  props: LunaAppProps & {
+    onTheme(spec: ThemeSpec): void;
+    onProject(workdir: string, sessionId: string, themeChoice: string): void;
+  },
+): ReactNode {
   usePanelProbe("shell");
   const { client, workdir } = props;
   const { color } = useTheme();
@@ -200,10 +225,44 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   // не весь снимок: дельта текста не должна перерисовывать оболочку (ленту читает
   // `SessionTranscript`)
   const view = useSessionSelector(store, shellSlice, sameShellSlice);
+  const queue = useMemo(() => new TuiQueue(client, sessionId), [client, sessionId]);
+  const queueView = useSyncExternalStore(queue.subscribe, queue.getSnapshot);
   const sessions = useMemo(() => new SessionsStore({ client, workdir }), [client, workdir]);
   useEffect(() => () => sessions.dispose(), [sessions]);
   const sessionsView = useSessions(sessions);
-  const commands = useCommands(client, workdir);
+  const shared = useCommands(client, workdir);
+  const local = localServer(client.baseUrl);
+  const [closed] = useState(() => hasModelPolicy(props.env));
+  const [offline, setOffline] = useState<boolean | null>(null);
+  const [channels, setChannels] = useState(false);
+  useEffect(() => {
+    if (!local || closed || offline !== false) return;
+    let current = true;
+    // Только локальный статус, без проверки токена, модели и фонового опроса.
+    void client.channels().then(
+      (status) => {
+        if (current) setChannels(status.state !== "closed");
+      },
+      () => {
+        if (current) setChannels(false);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [client, local, closed, offline]);
+  const language =
+    props.language || props.env.LC_ALL || props.env.LC_MESSAGES || props.env.LANG || "";
+  const commands = useMemo(() => {
+    const all = local
+      ? terminalCommands(
+          shared,
+          !closed && offline === false && channels,
+          !/^(en\b|en_|english)/i.test(language),
+        )
+      : shared;
+    return [...all.filter((c) => c.name !== "/queue"), QUEUE_COMMAND];
+  }, [shared, channels, local, closed, offline, language]);
 
   // `null` — сайдбар по ширине терминала; Ctrl+B ставит явный выбор
   const [sidebarChoice, setSidebarChoice] = useState<boolean | null>(null);
@@ -212,6 +271,8 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   const [deciding, setDeciding] = useState<string | null>(null);
   const [lines, setLines] = useState(0);
   const [status, setStatus] = useState<StatusFields>({
+    sessionId,
+    access: null,
     provider: props.provider,
     model: props.model ?? "",
     plan: false,
@@ -225,8 +286,9 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   const latestProps = useRef(props);
   latestProps.current = props;
   const busy = view.busy || lines > 0;
-  const live = useRef({ store, sessionId, busy, commands, sessionsView });
-  live.current = { store, sessionId, busy, commands, sessionsView };
+  const access = status.sessionId === sessionId ? status.access : null;
+  const live = useRef({ store, queue, sessionId, access, busy, commands, sessionsView });
+  live.current = { store, queue, sessionId, access, busy, commands, sessionsView };
 
   // контроллер команд и хода: один на приложение, состояние читает из `live`
   const [chat] = useState<ChatController>(() =>
@@ -236,6 +298,10 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
       env: props.env,
       darkTerminal: props.darkTerminal,
       themeChoice: props.themeChoice,
+      closed,
+      setOffline,
+      setChannels,
+      onProject: props.onProject,
       live: () => live.current,
       input: () => input.current,
       toast: (text, opts) => toasts.push(text, opts),
@@ -269,6 +335,35 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
     [client, sessions, toasts, chat],
   );
   chat.setPoller(poller);
+  useEffect(() => {
+    const abort = new AbortController();
+    let detached = false;
+    void queue.watch(
+      abort.signal,
+      (running, missed) => {
+        if (live.current.store !== store || store.getSnapshot().busy) return;
+        if (running) {
+          detached = true;
+          store.startWatching();
+          poller.arm();
+        } else if (detached || missed) {
+          detached = false;
+          void chat.reloadHistory(store);
+          void sessions.refresh();
+        }
+      },
+      (value) => {
+        const level = parseAccess(value);
+        if (!level || live.current.store !== store) return;
+        setStatus((prev) =>
+          prev.sessionId === store.sessionId && prev.access !== level
+            ? { ...prev, access: level }
+            : prev,
+        );
+      },
+    );
+    return () => abort.abort();
+  }, [queue, store, chat, poller, sessions]);
   useEffect(() => {
     const id = setInterval(() => void poller.tick(), props.pollMs ?? POLL_MS);
     return () => clearInterval(id);
@@ -357,7 +452,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   // стабильные обработчики для панелей под `memo`: свежие действия берутся из ref
   const onSelectSession = useCallback((id: string) => actions.current.openSession(id), []);
   const onNewSession = useCallback(() => void actions.current.newSession(), []);
-  const onSubmit = useCallback((text: string) => chat.submit(text), [chat]);
+  const onSubmit = useCallback((text: string, now?: boolean) => chat.submit(text, now), [chat]);
   const onCancel = useCallback(() => void chat.cancel(), [chat]);
   const onRefused = useCallback((text: string) => toasts.push(text, { level: "warn" }), [toasts]);
 
@@ -373,7 +468,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
             return;
           }
           lastCtrlC.current = now;
-          if (chat.isBusy()) void chat.cancel();
+          if (chat.isBusy() || queue.getSnapshot().running) void chat.cancel();
           else toasts.push(EXIT_HINT, { timeoutMs: 3_000 });
           return;
         }
@@ -402,7 +497,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
     if (key.name === "escape") {
       // поле ввода отменяет ход само (обработчики глобальные идут раньше поля): здесь — только
       // когда фокус на сайдбаре; `preventDefault` не нужен
-      if (inSidebar && chat.isBusy()) void chat.cancel();
+      if (inSidebar && (chat.isBusy() || queue.getSnapshot().running)) void chat.cancel();
       return;
     }
     if (key.name === "tab") {
@@ -421,6 +516,16 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
   });
 
   const approval = view.approvals.find((a) => a.call_id !== deciding);
+  const showWorking =
+    queueView.running &&
+    !view.busy &&
+    !approval &&
+    !(
+      showSidebar &&
+      sessionsView.groups.some((group) =>
+        group.rows.some((row) => row.id === sessionId && row.running),
+      )
+    );
   const layer: ReactNode[] = modals.map((m) => <Fragment key={m.key}>{m.node}</Fragment>);
   if (approval !== undefined) {
     layer.push(
@@ -457,10 +562,14 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
         >
           <SessionTranscript key={sessionId} store={store} banner={banner} cleared={cleared} />
           <ChatInput
+            queue={queueView.queue}
+            running={view.busy || queueView.running}
+            showWorking={showWorking}
+            width={showSidebar ? width - SIDEBAR_WIDTH : width}
             workdir={workdir}
             commands={commands}
             busy={busy}
-            focused={!sidebarFocused}
+            focused={!sidebarFocused && modals.length === 0 && approval === undefined}
             planMode={status.plan}
             onSubmit={onSubmit}
             onCancel={onCancel}
@@ -468,6 +577,7 @@ function AppShell(props: LunaAppProps & { onTheme(spec: ThemeSpec): void }): Rea
             handleRef={input}
           />
           <StatusBar
+            access={access}
             model={status.model}
             provider={status.provider}
             costUsd={view.cost ?? 0}

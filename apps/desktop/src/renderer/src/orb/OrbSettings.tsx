@@ -107,6 +107,7 @@ function Preview({
         setStatus("idle");
         show("input");
         break;
+      case "now":
       case "send":
         setStatus("idle");
         show("answer");

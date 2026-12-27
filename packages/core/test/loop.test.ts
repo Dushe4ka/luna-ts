@@ -141,6 +141,30 @@ const asked = (events: TurnEvent[]) =>
 const names = (events: TurnEvent[]) => events.map((e) => e.event);
 
 describe("Agent.run", () => {
+  test("provider citations split across deltas never reach the stream or journal", async () => {
+    const plain = "Псков [афиша](https://example.org) [S1] turn0search1 \uE200other\uE201";
+    const raw =
+      "Псков \uE200cite\uE202turn0search1\uE202turn2view3\uE201" +
+      plain.slice(6) +
+      "\uE200cite\uE202turn1search0\uE201";
+    const events = await turn(
+      agent(new FakeProvider([Array.from(raw, (text) => ({ type: "text_delta" as const, text }))])),
+      "go",
+    );
+    expect(events.flatMap((e) => (e.event === "text_delta" ? [e.text] : [])).join("")).toBe(plain);
+    expect(log.records(sid).find((r) => r.type === "assistant")?.payload.message).toEqual(
+      FakeProvider.text(plain),
+    );
+  });
+
+  test("a provider marker cut off at the token limit does not leak into the reply", async () => {
+    const fake = new FakeProvider([FakeProvider.text("Ответ\uE200cite\uE202turn0search")]);
+    const events = await turn(agent(fake), "go");
+    expect(events.flatMap((e) => (e.event === "text_delta" ? [e.text] : [])).join("")).toBe(
+      "Ответ",
+    );
+  });
+
   test("plain answer", async () => {
     const events = await turn(agent(new FakeProvider([FakeProvider.text("hi")])), "hello");
     expect(names(events)).toEqual(["turn_started", "text_delta", "usage_delta", "turn_done"]);
@@ -282,7 +306,7 @@ describe("Agent.run", () => {
       FakeProvider.call("execute", { command: "sleep 20" }),
       FakeProvider.text("again"),
     ]);
-    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, access: "full" }) });
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 300);
     const started = Date.now();
@@ -304,7 +328,7 @@ describe("Agent.run: consumer closes the generator", () => {
       FakeProvider.call("execute", { command: "sleep 2; echo done > z.txt" }),
       FakeProvider.text("again"),
     ]);
-    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, access: "full" }) });
     for await (const e of a.run(session, { text: "slow" })) if (e.event === "tool_started") break;
     const types = log.records(sid).map((r) => r.type);
     expect(types.slice(-2)).toEqual(["tool_results", "cancelled"]);
@@ -443,7 +467,7 @@ describe("Agent.run: session", () => {
 
   test("closing the consumer mid-turn is recorded as a cancel", async () => {
     const fake = new FakeProvider([FakeProvider.call("execute", { command: "sleep 5" }, "c1")]);
-    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, access: "full" }) });
     const gen = a.run(session, { text: "go" });
     for await (const e of gen) if (e.event === "tool_started") break;
     expect(log.records(sid).some((r) => r.type === "cancelled")).toBe(true);
@@ -463,7 +487,7 @@ describe("Agent.run: session", () => {
       FakeProvider.call("execute", { command: "sleep 5" }, "c1"),
       FakeProvider.text("never"),
     ]);
-    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }) });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, access: "full" }) });
     const events: TurnEvent[] = [];
     for await (const e of a.run(session, { text: "go" })) {
       events.push(e);
@@ -742,7 +766,7 @@ describe("Agent.run: policy and approvals", () => {
   });
 
   test("a tool whose invoke throws still gets a result, tool_finished and policy.after", async () => {
-    const policy = new Policy({ workspace: ws, yolo: true });
+    const policy = new Policy({ workspace: ws });
     const after: Array<[string, boolean]> = [];
     const original = policy.after.bind(policy);
     policy.after = (name, args, okay) => {
@@ -889,7 +913,7 @@ describe("Agent.run: undo journal", () => {
     await turn(
       agent(fake, {
         tools: [...builtinTools(), editor],
-        policy: new Policy({ workspace: ws, yolo: true }),
+        policy: new Policy({ workspace: ws, access: "full" }),
         undo,
       }),
       "go",
@@ -907,7 +931,7 @@ describe("Agent.run: undo journal", () => {
       FakeProvider.call("execute", { command: "printf changed > c.txt" }, "c1"),
       FakeProvider.text("done"),
     ]);
-    await turn(agent(fake, { policy: new Policy({ workspace: ws, yolo: true }), undo }), "go");
+    await turn(agent(fake, { policy: new Policy({ workspace: ws, access: "full" }), undo }), "go");
     expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("changed");
     const res = await undo.undo();
     expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("user file\n");
@@ -1030,7 +1054,7 @@ describe("Agent.run: undo journal", () => {
       FakeProvider.call("execute", { command: "sleep 2" }, "c1"),
       FakeProvider.text("again"),
     ]);
-    const a = agent(fake, { policy: new Policy({ workspace: ws, yolo: true }), undo });
+    const a = agent(fake, { policy: new Policy({ workspace: ws, access: "full" }), undo });
     for await (const e of a.run(session, { text: "slow" })) if (e.event === "tool_started") break;
     expect(calls.map((c) => c.split(" ")[0])).toEqual(["begin", "command", "end"]);
     expect(

@@ -15,7 +15,7 @@ import { realpathSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isFile, isWithinReal } from "@luna/core";
-import type { CommandInfo } from "@luna/protocol";
+import type { CommandInfo, MessageQueue } from "@luna/protocol";
 import { filterCommands } from "@luna/react";
 import type { KeyEvent, PasteEvent, TextareaOptions, TextareaRenderable } from "@opentui/core";
 import {
@@ -27,7 +27,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { taskCommand } from "../commands/management.ts";
 import { StripeBlock } from "./blocks.tsx";
+import { QueueHint } from "./modals/queue.tsx";
 import { usePanelProbe } from "./probe.ts";
 import { literal } from "./text.ts";
 import { useTheme } from "./theme.ts";
@@ -123,6 +125,7 @@ function commandName(line: string): string {
  */
 export function allowedWhileBusy(line: string, commands: readonly CommandInfo[]): boolean {
   const name = commandName(line);
+  if (!line.startsWith("/") || name === "/queue" || taskCommand(name)) return true;
   if (name === "/help" || name === "/clear" || name === "/exit" || name === "/quit") return true;
   if (name === "/access" && line.slice(name.length).trim() !== "") return true;
   return commands.some((c) => c.name === name && c.kind === "read");
@@ -146,12 +149,18 @@ export interface ChatInputHandle {
 export interface ChatInputProps {
   workdir: string;
   commands: readonly CommandInfo[];
-  /** Идёт ход: отправляются только команды `_allowed_while_busy`, Esc отменяет ход. */
+  /** Идёт ход: текст идёт в очередь, команды проверяет allowedWhileBusy. */
   busy: boolean;
+  /** Ход может идти из очереди или другого окна без локального потока ответа. */
+  running?: boolean;
+  /** Ход из другого окна без индикатора в ленте или боковой панели. */
+  showWorking?: boolean;
+  queue?: MessageQueue | null;
+  width?: number;
   focused: boolean;
   /** Режим плана: рамка поля цвета `accent` (Python `ChatPane.-plan #chat-input`). */
   planMode?: boolean;
-  onSubmit(text: string): void;
+  onSubmit(text: string, now?: boolean): void;
   onCancel(): void;
   /** Отказ или предупреждение для тоста (warning): текст Python дословно. */
   onRefused?(text: string): void;
@@ -253,7 +262,7 @@ export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNo
   };
 
   /** Отправить строку (Python `on_input_submitted`). */
-  const submit = (): void => {
+  const submit = (now: boolean): void => {
     if (accept()) return;
     const content = area.current?.plainText ?? "";
     setText("");
@@ -270,7 +279,8 @@ export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNo
       onRefused?.(CLEAR_REFUSAL);
       return;
     }
-    onSubmit(content);
+    if (now && !content.startsWith("/")) onSubmit(content, true);
+    else onSubmit(content);
   };
 
   const onKeyDown = (key: KeyEvent): void => {
@@ -281,7 +291,7 @@ export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNo
       if (open) {
         close();
         key.preventDefault();
-      } else if (latest.current.busy) {
+      } else if (latest.current.busy || latest.current.running) {
         latest.current.onCancel();
         key.preventDefault();
       }
@@ -299,7 +309,7 @@ export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNo
     }
     if ((key.name === "return" || key.name === "kpenter") && !key.shift) {
       key.preventDefault();
-      submit();
+      submit(!!key.ctrl);
     }
   };
 
@@ -327,6 +337,15 @@ export const ChatInput = memo(function ChatInput(props: ChatInputProps): ReactNo
 
   return (
     <box flexDirection="column" flexShrink={0}>
+      {props.queue || props.showWorking ? (
+        <QueueHint
+          queue={props.queue ?? null}
+          busy={props.running ?? props.busy}
+          showWorking={!!props.showWorking && !dd.value.trim()}
+          width={props.width ?? 0}
+          hasDraft={!dd.value.startsWith("/") && !!dd.value.trim()}
+        />
+      ) : null}
       {visible.length > 0 ? (
         <StripeBlock stripe="border">
           {visible.map((m, i) => {

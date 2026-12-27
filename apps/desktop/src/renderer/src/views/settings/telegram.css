@@ -1,0 +1,67 @@
+.telegram {
+  overflow-wrap: anywhere;
+}
+.telegram .st-fields,
+.telegram .st-field,
+.telegram-modes {
+  grid-template-columns: minmax(0, 1fr);
+}
+.telegram-modes {
+  flex-basis: 100%;
+}
+.telegram .st-radio {
+  min-height: 44px;
+}
+.telegram-control {
+  /* Диалог монтируется вне .settings. */
+  --st-check: 16px;
+}
+.dialog:has(.telegram-control) {
+  width: min(520px, 100%);
+}
+.dialog:has(.telegram-control) .btn {
+  min-height: 44px;
+}
+.telegram-modes .st-hint,
+.telegram .st-label {
+  text-wrap: pretty;
+}
+.telegram .st-project {
+  flex-wrap: wrap;
+}
+.telegram .st-project__text {
+  flex: 1 1 210px;
+}
+.telegram .telegram-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  max-width: 100%;
+}
+.telegram .st-list:has(.st-check) .telegram-permissions {
+  flex-basis: 22em;
+}
+.telegram .st-check {
+  gap: var(--space-2);
+  min-height: 44px;
+}
+.telegram .st-check:has(input:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+.telegram .st-project select {
+  width: auto;
+  max-width: 100%;
+}
+.telegram .st-input {
+  min-width: 0;
+}
+.telegram code {
+  user-select: all;
+}
+@media (pointer: coarse) {
+  .telegram :is(.btn, .st-input, .link) {
+    min-height: 44px;
+  }
+}

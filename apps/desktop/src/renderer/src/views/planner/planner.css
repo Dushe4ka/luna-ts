@@ -83,6 +83,20 @@
 .planner-bar > .planner-button {
   flex: none;
 }
+.planner-recipient {
+  min-width: 0;
+  max-width: 40%;
+  min-height: var(--control-h);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text);
+  padding-inline: var(--space-2);
+  cursor: pointer;
+}
+.planner-recipient:hover {
+  border-color: var(--text-2);
+}
 .planner-search {
   display: flex;
   align-items: center;
@@ -456,6 +470,13 @@
   }
 }
 @container agenda (max-width: 490px) {
+  .planner-list .planner-bar {
+    flex-wrap: wrap;
+  }
+  .planner-recipient {
+    flex: 1 0 100%;
+    max-width: none;
+  }
   .planner-head .btn span,
   .planner-search kbd {
     display: none;
@@ -490,6 +511,10 @@
   }
 }
 @media (pointer: coarse) {
+  .planner-recipient {
+    min-height: 44px;
+    font-size: var(--fs-16);
+  }
   .planner :is(.planner-button, .btn, .planner-tabs button, .link, .planner-check) {
     min-width: 44px;
     min-height: 44px;

@@ -1,10 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { type LunaClient, ServerError } from "@luna/client";
-import type { TurnEvent } from "@luna/protocol";
+import type { QueueAction, TurnEvent } from "@luna/protocol";
 import { act, renderHook } from "@testing-library/react";
+import { useOrbBridge } from "../../src/renderer/src/orb/useOrbBridge.ts";
 import { useOrbChat } from "../../src/renderer/src/orb/useOrbChat.ts";
 import type { ProjectsApi } from "../../src/renderer/src/state/projects.ts";
 import { SessionCache, sessionKey } from "../../src/renderer/src/state/session-cache.ts";
+import type { LunaBridge } from "../../src/shared/bridge.ts";
+import type { OrbCommand, OrbEvent } from "../../src/shared/orb.ts";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -139,6 +142,194 @@ test("не отправляет текст без неудачного влож�
   expect(h.result.current.status).toBe("error");
   expect(h.sent).toEqual([]);
   expect(h.removed).toEqual(["broken", "first"]);
+});
+
+test("мини ставит вторую реплику в очередь своего чата, пока первая ещё поступает", async () => {
+  const finish = Promise.withResolvers<void>();
+  const actions: unknown[] = [];
+  const h = mount({
+    async *send() {
+      yield { event: "text_delta", text: "Начало" };
+      await finish.promise;
+    },
+    messageQueue: async (sessionId: string) => ({
+      sessionId,
+      paused: false,
+      mode: "queue",
+      items: [],
+    }),
+    queueAction: async (sessionId: string, a: unknown) => {
+      actions.push([sessionId, a]);
+      return { sessionId, paused: false, mode: "queue", items: [] };
+    },
+  });
+  try {
+    expect(await h.send("начинай")).toBe(true);
+    expect(await h.send("  и ещё  ")).toBe(true);
+    await act(async () => {
+      expect(await h.result.current.send("сейчас", [], true)).toBe(true);
+    });
+    expect(actions).toMatchObject([
+      [
+        "orb-1",
+        { action: "send", source: "orb", body: { workdir: "/site", content: "  и ещё  " } },
+      ],
+      ["orb-1", { action: "send", source: "orb", now: true, body: { content: "сейчас" } }],
+    ]);
+    expect(h.cancelled).toEqual([]);
+  } finally {
+    await act(async () => finish.resolve());
+  }
+});
+
+test("мини отклоняет В очередь из IPC, если за время чтения файла включилось прерывание", async () => {
+  const actions: QueueAction[] = [];
+  const replies: OrbCommand[] = [];
+  const queue = { sessionId: "orb-1", mode: "interrupt", paused: false, items: [] };
+  const h = mount({
+    messageQueue: async () => queue,
+    queueAction: async (_id: string, action: QueueAction) => {
+      actions.push(action);
+      return queue;
+    },
+    uploadMaterial: async (sessionId: string) => ({ sessionId, id: "m", status: "ready" }),
+  });
+  h.projects.sessions = {
+    "/site": [{ id: "orb-1", workdir: "/site", title: "", status: "running", updated: 1 }],
+  };
+  let receive: (event: OrbEvent) => void = () => {};
+  const bridge = {
+    onOrb(cb: typeof receive) {
+      receive = cb;
+      return () => {};
+    },
+    orbCommand(command: OrbCommand) {
+      replies.push(command);
+    },
+  } as LunaBridge;
+  renderHook(() =>
+    useOrbBridge(bridge, {
+      client: h.sessions.client,
+      sessions: h.sessions,
+      projects: h.projects,
+    }),
+  );
+  await act(async () => receive({ type: "new" }));
+  const send = (expectedMode: "queue" | "interrupt") =>
+    receive({
+      type: "send",
+      sessionId: "orb-1",
+      id: expectedMode,
+      expectedMode,
+      text: "ещё",
+      attachments: [{ name: "note.txt", bytes: new ArrayBuffer(1) }],
+    });
+  await act(async () => send("queue"));
+  expect(replies).toContainEqual({ type: "accepted", id: "queue", ok: false });
+  expect(actions).toEqual([]);
+  expect(h.sent).toEqual([]);
+  await act(async () => send("interrupt"));
+  expect(replies).toContainEqual({ type: "accepted", id: "interrupt", ok: true });
+  expect(actions).toHaveLength(1);
+});
+
+test("мини сверяет потерянное подтверждение очереди с прежним ключом и вложениями", async () => {
+  const actions: QueueAction[] = [];
+  const checked: string[] = [];
+  let uploads = 0;
+  const snapshot = { sessionId: "orb-1", mode: "queue", paused: true, items: [] };
+  const h = mount({
+    uploadMaterial: async (sessionId: string) => ({
+      sessionId,
+      id: String(++uploads),
+      status: "ready",
+    }),
+    messageQueue: async () => ({ ...snapshot }),
+    queueAction: async (_id: string, action: QueueAction) => {
+      actions.push(action);
+      if (actions.length === 1) throw new Error("ответ потерян после записи");
+      return { ...snapshot };
+    },
+    getSubmission: async (_id: string, key: string) => {
+      checked.push(key);
+      throw new ServerError("ещё нет хода", { status: 404 });
+    },
+  });
+  await act(async () => h.result.current.newTask());
+  expect(await h.send("текст", files())).toBe(false);
+  expect(h.removed).toEqual([]);
+  snapshot.paused = false;
+  await act(async () => h.result.current.queue.store?.refresh());
+  expect(await h.send("текст", files())).toBe(true);
+  expect(actions).toHaveLength(2);
+  expect(actions[0]).toMatchObject({
+    action: "send",
+    source: "orb",
+    requestId: checked[0],
+    body: { material_ids: ["1", "2"], client_message_id: checked[0] },
+  });
+  expect(actions[1]).toEqual(actions[0]);
+  expect(uploads).toBe(2);
+  expect(h.sent).toEqual([]);
+  expect(h.removed).toEqual([]);
+});
+
+test("мини после повреждённого ответа 200 сверяет приём и не отправляет второй раз", async () => {
+  const requests: QueueAction[] = [];
+  const checked: string[] = [];
+  const h = mount({
+    uploadMaterial: async (sessionId: string, file: File) => ({
+      sessionId,
+      id: file.name,
+      status: "ready",
+    }),
+    messageQueue: async (sessionId: string) => ({
+      sessionId,
+      mode: "queue",
+      paused: true,
+      items: [],
+    }),
+    queueAction: async (_id: string, action: QueueAction) => {
+      requests.push(action);
+      throw new ServerError("malformed answer", { status: 200 });
+    },
+    getSubmission: async (_id: string, key: string) => {
+      checked.push(key);
+      return { status: "accepted" };
+    },
+  });
+  await act(async () => h.result.current.newTask());
+  expect(await h.send("запрос", files())).toBe(false);
+  expect(await h.send("запрос", files())).toBe(true);
+  expect(checked).toHaveLength(1);
+  expect(requests).toMatchObject([{ action: "send", requestId: checked[0] }]);
+  expect(h.removed).toEqual([]);
+  expect(h.sent).toEqual([]);
+});
+
+test("мини видит быстрый ход done → done и не перечитывает историю по той же метке", async () => {
+  let reads = 0;
+  const h = mount({
+    history: async () => [{ role: "assistant", content: `Ответ ${++reads}` }],
+  });
+  const row = {
+    id: "orb-1",
+    workdir: "/site",
+    title: "",
+    status: "done" as const,
+    updated: 1,
+    noticeRunId: "one",
+    queueRevision: 0,
+  };
+  h.projects.sessions = { "/site": [row] };
+  await act(async () => h.result.current.newTask());
+  expect(h.result.current.answer).toBe("Ответ 1");
+  row.noticeRunId = "two";
+  await act(async () => h.rerender());
+  expect(h.result.current.answer).toBe("Ответ 2");
+  row.queueRevision++;
+  await act(async () => h.rerender());
+  expect(reads).toBe(2);
 });
 
 test("показывает поток и ожидание решения, останавливает только ход сферы", async () => {

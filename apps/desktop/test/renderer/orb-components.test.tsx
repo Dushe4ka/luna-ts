@@ -63,6 +63,7 @@ test("ввод получает фокус и передаёт изменени�
   ui.update({ text: "Вопрос" });
   fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
   fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+  fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
   fireEvent.keyDown(field, { key: "Enter", repeat: true });
   expect(ui.actions).toEqual([]);
   fireEvent.keyDown(field, { key: "Enter" });
@@ -123,6 +124,60 @@ test("панель растёт независимо от текущего ок�
   ui.click("Меню Луны");
   ui.click("Свернуть панель");
   expect(ui.actions).toEqual(["send", "remove", "copy", "new", "menu", "close"]);
+});
+
+test("в мини-окне пустой ввод оставляет только остановку, черновик заменяет её отправкой", () => {
+  const ui = panel({
+    status: "working",
+    queue: {
+      queue: { sessionId: "mini", items: [], mode: "queue", paused: false },
+      pending: false,
+      error: null,
+    },
+    onQueue: () => {},
+  });
+  expect(ui.queryByRole("region", { name: "Очередь сообщений" })).toBeNull();
+  expect(ui.getByRole("textbox").getAttribute("placeholder")).toBe("Спросите Луну…");
+  expect(ui.queryByRole("button", { name: "В очередь" })).toBeNull();
+  expect(ui.getByRole("button", { name: "Остановить запрос" })).toBeTruthy();
+  ui.update({ text: "Ещё вопрос" });
+  expect(ui.queryByRole("button", { name: "Остановить запрос" })).toBeNull();
+  const send = ui.getByRole("button", { name: "В очередь" });
+  send.focus();
+  ui.click("В очередь");
+  ui.update({ text: " " });
+  expect(send.isConnected).toBe(false);
+  expect(document.activeElement === ui.getByRole("textbox")).toBe(true);
+  fireEvent.click(send);
+  ui.click("Остановить запрос");
+  expect(ui.actions).toEqual(["send", "stop"]);
+});
+
+test("мини не отправляет при отпускании пробела на Стоп и по устаревшему режиму", () => {
+  const ui = panel({ status: "working", text: "черновик", onQueue: () => {} });
+  const stop = ui.getByRole("button", { name: "Остановить запрос" });
+  stop.focus();
+  fireEvent.keyDown(stop, { key: " " });
+  const queue = { sessionId: "mini", items: [], paused: false, mode: "queue" as const };
+  ui.update({ queue: { queue, pending: false, error: null } });
+  expect(stop.isConnected).toBe(false);
+  expect(document.activeElement === ui.getByRole("textbox")).toBe(true);
+  const focused = ui.getByRole("textbox");
+  // В happy-dom смена фокуса во время размонтирования кнопки не вызывает focusin.
+  fireEvent.focusIn(focused);
+  fireEvent.keyUp(focused, { key: " " });
+  fireEvent.click(stop);
+  const send = ui.getByRole("button", { name: "В очередь" });
+  ui.update({ queue: { queue: { ...queue, mode: "interrupt" }, pending: false, error: null } });
+  expect(send.isConnected).toBe(false);
+  ui.update({
+    queue: { queue, pending: false, error: "Не удалось загрузить очередь.", stale: true },
+  });
+  expect(ui.getByRole("button", { name: "Остановить запрос" })).toBeTruthy();
+  expect(ui.queryByRole("button", { name: "В очередь" })).toBeNull();
+  expect(ui.queryByRole("button", { name: "Отправить сейчас" })).toBeNull();
+  fireEvent.keyDown(ui.getByRole("textbox"), { key: "Enter" });
+  expect(ui.actions).toEqual([]);
 });
 
 test("во время работы и ожидания можно остановить запрос, пауза запрещает отправку", () => {

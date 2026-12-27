@@ -17,6 +17,7 @@ import {
   RateGate,
   SlotGate,
   spawnDetached,
+  tryFileLock,
   userConfigDir,
   userStateDir,
   withFileLockAsync,
@@ -24,6 +25,15 @@ import {
 import { defaultConcurrency, loadConfig } from "../config/config.ts";
 import { weeklyDistill } from "../extensions/autoprofiles.ts";
 import { piPack } from "../extensions/pi-pack.ts";
+import type { Host } from "../service/manager.ts";
+import {
+  compatible,
+  managed,
+  readService,
+  ServiceError,
+  sameProfile,
+  serviceLaunch,
+} from "../service/state.ts";
 import { CANCEL_SIGNALS } from "../signals.ts";
 import { dbPath } from "../store.ts";
 import { createApp, shutdown } from "./app.ts";
@@ -51,11 +61,6 @@ export const TOKEN_ENV = "LUNA_SERVER_TOKEN";
 const SPAWN_TIMEOUT_MS = 5000;
 /** Сколько `stopServer` (и перезапуск устаревшего сервера) ждёт выхода остановленного. */
 const STOP_TIMEOUT_MS = 5000;
-/**
- * Сколько сверх ожидания файла токена держатель lock'а запуска может проработать: проверка
- * `/health` (2 с) и ожидание выхода устаревшего сервера (5 с) плюс запас.
- */
-const LOCK_EXTRA_MS = 10_000;
 
 /**
  * Простой соединения в секундах для `Bun.serve` (максимум Bun — 255; по умолчанию 10 — меньше
@@ -64,7 +69,11 @@ const LOCK_EXTRA_MS = 10_000;
 const IDLE_TIMEOUT_S = 255;
 
 /** Данные запущенного сервера: содержимое `server.json` и его адрес. */
-export type ServerInfo = TokenFile & { url: string };
+export type ServerInfo = TokenFile & {
+  url: string;
+  /** При подключении во время старта службы клиент не должен считать сервер своим. */
+  managed?: boolean;
+};
 
 /**
  * Журнал stdout/stderr фонового сервера. Без него ошибка хода внутри сервера (провайдер,
@@ -81,6 +90,32 @@ export function logPath(env: Env): string {
  */
 export function lockPath(env: Env): string {
   return join(dirname(tokenPath(env)), "server.lock");
+}
+
+/** Клиенты и менеджер сериализуют переходы. Сам дочерний serve не ждёт родителя. */
+export function withServerLock<T>(env: Env, fn: () => Promise<T>): Promise<T> {
+  return withFileLockAsync(lockPath(env), fn, {
+    staleMs: Infinity,
+    timeoutMs: 30000,
+    onTimeout: () =>
+      new LunaError("Luna уже запускает или останавливает сервер. Проверьте luna service status."),
+  });
+}
+
+/** Владелец планировщика и каналов удерживает lock и во время shutdown. */
+const ownerPath = (env: Env) => join(userConfigDir(env), "server.owner.lock");
+
+function claimServer(env: Env) {
+  return tryFileLock(ownerPath(env), { staleMs: Infinity });
+}
+
+/** Дождаться выхода даже у процесса службы, ещё не успевшего опубликовать server.json. */
+export async function waitForOwnerExit(env: Env, timeoutMs = STOP_TIMEOUT_MS) {
+  await withFileLockAsync(ownerPath(env), async () => {}, {
+    timeoutMs,
+    staleMs: Infinity,
+    onTimeout: () => new ServiceError("Служба ещё работает. Повторите остановку."),
+  });
 }
 
 /** Жив ли `pid` (Python `_default_is_alive`): WinAPI на Windows, `kill(pid, 0)` на POSIX. */
@@ -115,12 +150,11 @@ export function codeFingerprint(): number {
     const st = statSync(process.execPath);
     const stamp = Math.max(st.mtimeMs, st.ctimeMs);
     // Один бинарник поставляется с разными наборами ресурсов. Не переиспользуем сервер другой редакции.
-    return piPack
-      ? createHash("sha256")
-          .update(`${stamp}:${piPack.service?.name ?? "public"}:${piPack.root}`)
-          .digest()
-          .readUIntBE(0, 6)
-      : stamp;
+    // Две поставки с одинаковым VERSION (0.1.16) могут различаться поддержкой каналов.
+    return createHash("sha256")
+      .update(`d9.1:${stamp}:${piPack?.service?.name ?? "public"}:${piPack?.root ?? ""}`)
+      .digest()
+      .readUIntBE(0, 6);
   }
   let latest = 0;
   let count = 0;
@@ -135,7 +169,7 @@ export function codeFingerprint(): number {
   } catch {
     // нет lock-файла
   }
-  const digest = createHash("sha256").update(`${latest}:${count}:${lock}`).digest();
+  const digest = createHash("sha256").update(`d9.1:${latest}:${count}:${lock}`).digest();
   return digest.readUIntBE(0, 6);
 }
 
@@ -257,8 +291,7 @@ export function defaultKill(pid: number, deps: KillDeps = KILL_DEPS): void {
   }
 }
 
-export interface EnsureRunningOptions {
-  env: Env;
+export interface EnsureRunningOptions extends Host {
   /** Предупреждение пользователю (перезапуск устаревшего сервера). */
   onWarn?: (text: string) => void;
   isAlive?: (pid: number) => boolean;
@@ -276,7 +309,7 @@ export interface EnsureRunningOptions {
   timeoutMs?: number;
   /**
    * Не перезапускать устаревший сервер, если у него идёт работа: вместо этого бросить
-   * {@link BusyOtherVersionError}. По умолчанию выключено (TUI, `luna run` перезапускают).
+   * {@link BusyOtherVersionError}. По умолчанию включено для серверов, сообщающих путь к БД.
    */
   refuseBusyRestart?: boolean;
   /** Подмена опроса занятости чужого сервера (тесты); по умолчанию — HTTP-запросы к нему. */
@@ -405,9 +438,10 @@ const withUrl = (data: TokenFile): ServerInfo => ({
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-async function waitExit(pid: number, isAlive: (pid: number) => boolean, ms: number) {
+export async function waitExit(pid: number, isAlive: (pid: number) => boolean, ms: number) {
   const deadline = Date.now() + ms;
   while (isAlive(pid) && Date.now() < deadline) await Bun.sleep(100);
+  if (isAlive(pid)) throw new LunaError("Сервер Luna ещё не остановился. Повторите позже.");
 }
 
 /**
@@ -421,15 +455,7 @@ async function waitExit(pid: number, isAlive: (pid: number) => boolean, ms: numb
  * запускается свой, чужой pid не трогается.
  */
 export async function ensureRunning(opts: EnsureRunningOptions): Promise<ServerInfo> {
-  const hold = (opts.timeoutMs ?? SPAWN_TIMEOUT_MS) + LOCK_EXTRA_MS;
-  const path = lockPath(opts.env);
-  return withFileLockAsync(path, () => ensureLocked(opts), {
-    // держатель дольше `hold` не работает: такой lock брошен (или его владелец мёртв)
-    staleMs: hold,
-    timeoutMs: hold + LOCK_EXTRA_MS,
-    onTimeout: () =>
-      new LunaError(`timed out waiting for another Luna to start the server (${path})`),
-  });
+  return withServerLock(opts.env, () => ensureLocked(opts));
 }
 
 async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
@@ -437,12 +463,38 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const isAlive = opts.isAlive ?? defaultIsAlive;
   const kill = opts.kill ?? defaultKill;
   const onWarn = opts.onWarn ?? ((text: string) => process.stderr.write(`${text}\n`));
+  const service = readService(env);
+  if (managed(service)) {
+    if (service.mode === "stopped")
+      throw new ServiceError("Служба остановлена. Выполните luna service start.");
+    if (!sameProfile(service, env))
+      throw new ServiceError(
+        "Служба использует другой профиль или редакцию. Проверьте luna service status.",
+      );
+    // Клиент (включая Desktop --replace) никогда не подменяет службу своим процессом.
+    const { currentService } = await import("../service/index.ts");
+    const server = await currentService(opts);
+    if (!compatible(service, server.fingerprint)) {
+      throw new ServiceError(
+        "Код службы Luna изменился. После завершения задач выполните luna service install.",
+      );
+    }
+    if (
+      (server.dbPath !== undefined && server.dbPath !== dbPath(env)) ||
+      (server.stateDir !== undefined && server.stateDir !== userStateDir(env))
+    ) {
+      throw new ServiceError(
+        "Служба использует другую базу или каталог состояния. Проверьте luna service status.",
+      );
+    }
+    return { ...withUrl(server), managed: true };
+  }
   const fingerprint = (opts.fingerprint ?? codeFingerprint)();
   const existing = readTokenFile(env);
   if (existing !== null && isAlive(existing.pid)) {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
       if (existing.fingerprint === fingerprint) return withUrl(existing);
-      if (opts.refuseBusyRestart) {
+      if (opts.refuseBusyRestart ?? existing.dbPath !== undefined) {
         const state = await (opts.busyCheck ?? defaultBusyCheck)(existing);
         if (state.busy) throw new BusyOtherVersionError(state.version, state.unknownWork === true);
       }
@@ -455,10 +507,18 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
     // не наш (pid достался чужому процессу) — не трогаем, запускаем свой
   }
 
-  if (existing !== null) {
-    // Устарел (мёртв или только что остановлен): удалить, чтобы раннее чтение ниже не вернуло
-    // данные сервера, которого больше нет.
-    rmSync(tokenPath(env), { force: true });
+  // Не удалять server.json, пока другой serve запускается или временно не отвечает.
+  const release = claimServer(env);
+  if (!release)
+    throw new LunaError("Сервер Luna уже запускается или не отвечает. Повторите позже.");
+  try {
+    if (existing !== null && readTokenFile(env)?.token === existing.token) {
+      // Устарел (мёртв или только что остановлен): удалить, чтобы раннее чтение ниже не вернуло
+      // данные сервера, которого больше нет.
+      rmSync(tokenPath(env), { force: true });
+    }
+  } finally {
+    release();
   }
 
   const token = randomBytes(16).toString("hex");
@@ -513,8 +573,8 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   }
 }
 
-export interface StopServerOptions {
-  env: Env;
+export interface StopServerOptions extends Host {
+  busyCheck?: (data: TokenFile) => Promise<ServerBusy>;
   isAlive?: (pid: number) => boolean;
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
   kill?: (pid: number) => void;
@@ -527,6 +587,18 @@ export interface StopServerOptions {
  * подтвердил, что это наш сервер; затем до `timeoutMs` ждём его выхода.
  */
 export async function stopServer(opts: StopServerOptions): Promise<boolean> {
+  return withServerLock(opts.env, async () => {
+    const entry = readService(opts.env);
+    if (managed(entry)) {
+      const { stopManagedLocked } = await import("../service/index.ts");
+      return stopManagedLocked(opts, entry, false);
+    }
+    return stopUnmanagedLocked(opts);
+  });
+}
+
+/** Вызывается под server.lock, в том числе при переходе со старого сервера на службу. */
+export async function stopUnmanagedLocked(opts: StopServerOptions): Promise<boolean> {
   const isAlive = opts.isAlive ?? defaultIsAlive;
   const existing = readTokenFile(opts.env);
   const pid: unknown = existing?.pid;
@@ -536,7 +608,8 @@ export async function stopServer(opts: StopServerOptions): Promise<boolean> {
   if (!isAlive(pid) || !(await (opts.isOurs ?? defaultIsOurs)(existing))) return false;
   (opts.kill ?? defaultKill)(pid);
   await waitExit(pid, isAlive, opts.timeoutMs ?? STOP_TIMEOUT_MS);
-  rmSync(tokenPath(opts.env), { force: true });
+  if (readTokenFile(opts.env)?.token === existing.token)
+    rmSync(tokenPath(opts.env), { force: true });
   return true;
 }
 
@@ -629,11 +702,15 @@ export function untilSignal(): Promise<void> {
  * `server.json` второй не запускается.
  */
 export async function runServe(argv: string[], deps: ServeDeps): Promise<number> {
-  let values: { port?: string | undefined; token?: string | undefined };
+  let values: {
+    port?: string | undefined;
+    token?: string | undefined;
+    service?: string | undefined;
+  };
   try {
     ({ values } = parseArgs({
       args: argv,
-      options: { port: { type: "string" }, token: { type: "string" } },
+      options: { port: { type: "string" }, token: { type: "string" }, service: { type: "string" } },
     }));
   } catch (err) {
     deps.err(`${SERVE_USAGE}\n${err instanceof Error ? err.message : String(err)}\n`);
@@ -651,8 +728,40 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   }
   const envToken = deps.env[TOKEN_ENV];
   delete deps.env[TOKEN_ENV];
-  const token = values.token || envToken || randomBytes(16).toString("hex");
+  const supervised = values.service !== undefined;
+  try {
+    if (values.service !== undefined) {
+      if (!serviceLaunch(deps.env, values.service)) return 0;
+    } else if (managed(readService(deps.env))) {
+      throw new ServiceError("Сервером управляет служба. Выполните luna service start.");
+    }
+  } catch (err) {
+    deps.err(
+      `luna serve: ${err instanceof ServiceError ? err.message : "Проверьте настройки службы."}\n`,
+    );
+    return 1;
+  }
+  const token = (!supervised && (values.token || envToken)) || randomBytes(16).toString("hex");
+  const release = claimServer(deps.env);
+  if (!release) {
+    deps.err("luna serve: a Luna server is already running for this profile\n");
+    return 1;
+  }
+  try {
+    // Остановка из менеджера могла опередить захват lock запускающимся процессом.
+    if (supervised && readService(deps.env)?.mode !== "enabled") return 0;
+    return await serveOwned(deps, token, port, supervised);
+  } finally {
+    release();
+  }
+}
 
+async function serveOwned(
+  deps: ServeDeps,
+  token: string,
+  port: number,
+  supervised: boolean,
+): Promise<number> {
   const existing = readTokenFile(deps.env);
   if (
     existing !== null &&
@@ -676,9 +785,13 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
     token,
     env: deps.env,
     slots,
+    channels: { gate },
     build: makeSessionBuild({ env: deps.env, gate, slots }),
     trustCheck: makeTrustCheck(deps.env),
-    weekly: (signal) => weeklyAtStart(deps.env, gate, slots, signal),
+    // Вход пользователя в ОС сам по себе не должен инициировать запрос к модели.
+    ...(!supervised && {
+      weekly: (signal: AbortSignal) => weeklyAtStart(deps.env, gate, slots, signal),
+    }),
   });
   let server: Listening;
   try {
@@ -691,6 +804,9 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
   let stopSourceAuth: (() => void) | undefined;
   try {
     stopSourceAuth = startSourceAuth(app.state, server.port ?? port);
+    // Только владелец очереди восстанавливает привязки до первого пробуждения D9.
+    app.state.channels.start();
+    app.state.planner.start(app.state);
     writeTokenFile(
       {
         port: server.port ?? port,
@@ -705,7 +821,6 @@ export async function runServe(argv: string[], deps: ServeDeps): Promise<number>
       },
       deps.env,
     );
-    app.state.planner.start(app.state);
     await (deps.wait ?? untilSignal)();
   } finally {
     stopSourceAuth?.();

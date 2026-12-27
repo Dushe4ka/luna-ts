@@ -166,8 +166,18 @@ export class Session {
     );
   }
 
-  private modelRecords(turnStart?: number, sourceLinks = false): EventRecord[] {
-    const records = this.records();
+  /** Только шаги текущего хода. Историю для удалённого агента отбирает сам канал. */
+  turnMessages(): Message[] {
+    if (this.turnStart === undefined) return [];
+    const records = this.log.records(this.id, this.turnStart);
+    return buildContext(this.modelRecords(this.turnStart, false, records));
+  }
+
+  private modelRecords(
+    turnStart?: number,
+    sourceLinks = false,
+    records = this.records(),
+  ): EventRecord[] {
     const scoped =
       sourceLinks ||
       records.some((r) => r.type === "turn_started" && r.payload.sourceLinks === true);

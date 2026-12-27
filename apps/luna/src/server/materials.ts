@@ -287,7 +287,7 @@ export function materialRoutes(app: Hono, state: ServerState): void {
 
   app.get(
     path,
-    checked(state, (c, sessionId) => c.json(store.list(sessionId))),
+    checked(state, (c, sessionId) => c.json(store.list(sessionId, "composer"))),
   );
   app.get(
     `${path}/:materialId`,

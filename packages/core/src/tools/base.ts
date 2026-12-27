@@ -82,12 +82,15 @@ export type ToolDef<S extends z.ZodObject> = CommonDef<S> &
     | { mutating: true; describe: (args: z.output<S>) => string }
   );
 
+type OperationReview = { description: string; revision: string };
+
 export interface Tool {
   /** Внешнее действие требует разового подтверждения конкретной ревизии. */
   reviewOperation?(
     session: Session,
     args: Record<string, unknown>,
-  ): { description: string; revision: string };
+    signal?: AbortSignal,
+  ): OperationReview | Promise<OperationReview>;
   readonly name: string;
   readonly description: string;
   readonly mutating: boolean;

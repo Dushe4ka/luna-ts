@@ -38,6 +38,8 @@ export interface UseSessionOptions {
   readOnly?: boolean;
   /** Статус задачи из списка задач (поток `/stream`). */
   status?: TaskStatus | null;
+  queueRevision?: number | undefined;
+  noticeRunId?: string | undefined;
 }
 
 /** Как часто продлевать наблюдение вне хода, пока задача работает, мс. */
@@ -138,14 +140,40 @@ export function useSession(
   const ownRun = useRef(false);
   if (view.busy) ownRun.current = true;
   const wasActive = useRef(active);
+  // Собственный и следующий серверный ход могут смениться без промежуточного idle.
+  const revision = useRef(options.queueRevision);
+  const lastRun = useRef(options.noticeRunId);
+  const queued = useRef(false);
+  const missed = useRef<string | undefined>(undefined);
   useEffect(() => {
     const before = wasActive.current;
     wasActive.current = active;
-    const store = live.current;
+    // В одном снимке после переподключения может оказаться уже следующий завершённый ход.
+    if (active && !before && !options.noticeRunId) lastRun.current = undefined;
+    if (options.noticeRunId && lastRun.current !== options.noticeRunId) {
+      lastRun.current = options.noticeRunId;
+      missed.current = !before && !active ? options.noticeRunId : undefined;
+    }
+    if (revision.current !== options.queueRevision) {
+      revision.current = options.queueRevision;
+      if (before || active || view.busy) queued.current = true;
+    }
+    const store = ready ? own : null;
     if (active && !before && !(store?.getSnapshot().busy ?? false)) ownRun.current = false;
-    if (!before || active || store === null || ownRun.current) return;
+    if (active || view.busy || store === null) return;
+    // Статус быстрого ответа может прийти раньше turn_started. Сверяем после конца
+    // потока, чтобы не пересоздать уже показанные документы и раскрытые источники.
+    const external = missed.current !== undefined && !store.receivedRun(missed.current);
+    missed.current = undefined;
+    if (
+      !queued.current &&
+      !external &&
+      (!before || ownRun.current || store.receivedRun(lastRun.current))
+    )
+      return;
+    queued.current = false;
     void store.loadHistory();
-  }, [active]);
+  }, [active, view.busy, options.queueRevision, options.noticeRunId, ready, own]);
 
   const [failed, setFailed] = useState<{ notice: Item; text: string } | null>(null);
   const send = useCallback(

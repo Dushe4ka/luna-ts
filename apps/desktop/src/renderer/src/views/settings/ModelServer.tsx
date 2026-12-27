@@ -3,11 +3,57 @@
 // к модели и лимит стоимости задачи.
 import type { LunaClient, Settings, SettingsPatch } from "@luna/client";
 import { useEffect, useId, useState } from "react";
+import { useMessageQueue } from "../../state/message-queue.ts";
 import { errorText } from "../../state/settings.ts";
 import { Card, type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
 import { ProviderForm } from "./ProviderForm.tsx";
 
 export { KEY_SAVED, TOOLS_NO } from "./ProviderForm.tsx";
+
+function QueueMode({ client }: { client: LunaClient | null }) {
+  const { store, view } = useMessageQueue(client, "_");
+  const id = useId();
+  if (!store) return null;
+  return (
+    <Card>
+      <fieldset className="st-group" disabled={!view.queue || view.pending}>
+        <legend className="st-label">Когда Luna занята</legend>
+        <p className="st-hint">
+          Для приложения, мини-окна и терминала. В Telegram сообщения отправляются сразу.
+        </p>
+        <div className="st-radios">
+          {(["queue", "interrupt"] as const).map((mode) => (
+            <label className="st-radio" key={mode}>
+              <input
+                type="radio"
+                name={id}
+                value={mode}
+                checked={view.queue?.mode === mode}
+                onChange={() => void store.act({ action: "mode", mode })}
+              />
+              <span className="st-radio__text">
+                <span>{mode === "queue" ? "В очередь" : "Прерывать и отправлять"}</span>
+                <span className="st-hint">
+                  {mode === "queue"
+                    ? "Luna закончит текущий ответ и перейдёт к следующему сообщению."
+                    : "Каждое новое сообщение остановит текущий ответ. Уже выполненные действия сохранятся."}
+                </span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      {view.error && (
+        <p role="alert">
+          {view.error}{" "}
+          <button type="button" className="link" onClick={store.refresh}>
+            Повторить
+          </button>
+        </p>
+      )}
+    </Card>
+  );
+}
 
 /** Целое ≥ 1 или пусто (по умолчанию); иначе `undefined` — ошибка ввода. */
 function parseConcurrent(text: string): number | null | undefined {
@@ -77,6 +123,7 @@ export function ModelServer({ client, settings, patch }: ModelServerProps) {
             <ProviderForm client={client} settings={settings} patch={patch} />
           </div>
         </Card>
+        <QueueMode client={client} />
 
         <Card>
           <div className="st-fields">

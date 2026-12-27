@@ -230,7 +230,7 @@ test("ручная задача сохраняется в существующе
   const { client, view, click, input, select } = await setup();
   await click("Новая задача");
   expect(client.state).toHaveBeenCalledWith("chat", "/demo");
-  expect(view.getByText(/Аналитик · Правки без спроса/)).toBeTruthy();
+  expect(view.getByText(/Аналитик · Автоправки \(старый режим\)/)).toBeTruthy();
   input("Название", "  Напоминание ");
   input("Что сделать", "Напомни про звонок");
   select("Повтор", "once");
@@ -350,7 +350,7 @@ test("локальный таймер не запрашивает данные, 
   }
 });
 
-test("новый чат проекта создаётся только при сохранении, с доступом «Спрашивать»", async () => {
+test("новый чат проекта создаётся только при сохранении, с режимом «Запрашивать разрешение»", async () => {
   const { client, click, input, select, view } = await setup();
   await click("Новая задача");
   select("Чат", "");

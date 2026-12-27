@@ -46,7 +46,7 @@ test("plugin requires one-off approval even with full access; lost result surviv
       rules: new Rules({ allow: ["create"] }),
     });
     expect(policy.check(tool, args).action).toBe("ask");
-    const accepted = tool.reviewOperation?.(session, args);
+    const accepted = await tool.reviewOperation?.(session, args);
     expect(accepted?.description).toContain("2");
     const invoke = (revision?: string, signal = new AbortController().signal) =>
       tool.invoke(
@@ -69,11 +69,11 @@ test("plugin requires one-off approval even with full access; lost result surviv
     session = Session.open(log, id);
     expect((await invoke(accepted?.revision)).isError).toBe(true);
     expect(calls).toBe(1);
-    const reviewed = tool.reviewOperation?.(session, args);
+    const reviewed = await tool.reviewOperation?.(session, args);
     expect(reviewed?.description).toContain("повтор");
     expect((await invoke(reviewed?.revision)).isError).toBe(false);
     expect(calls).toBe(2);
-    expect(tool.reviewOperation?.(session, args).description).toContain("42");
+    expect((await tool.reviewOperation?.(session, args))?.description).toContain("42");
   } finally {
     log.close();
     rmSync(dir, { recursive: true, force: true });

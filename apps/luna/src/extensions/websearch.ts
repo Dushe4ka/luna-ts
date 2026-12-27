@@ -1,16 +1,13 @@
 /**
- * Встроенный веб-поиск (порт `PY/luna/extensions/websearch.py`): бэкенд с ключом по
- * приоритету — Tavily (`TAVILY_API_KEY`), Brave (`BRAVE_API_KEY`), — и бесплатный запасной
- * без ключа. Отличие от Python (решение 2026-12-06): библиотеки `ddgs` в TS нет, запасной —
- * HTML-выдача DuckDuckGo (`POST https://html.duckduckgo.com/html/`). Если DuckDuckGo сменит
- * разметку, бесплатный поиск перестанет работать (`unrecognised response`), а Tavily/Brave —
- * нет.
+ * Встроенный веб-поиск. Сначала настроенные Tavily и Brave, затем DuckDuckGo.
+ * При отказе HTML-поиска используем ограниченный по частоте Exa MCP без ключа.
  *
  * Безопасность: каждый запрос идёт через `safeFetch` (ключ не уходит на чужой origin при
  * переадресации), тело читается не больше 1 MiB, заголовки и сниппеты — простой текст без
  * HTML, в тексте ошибки — только `HTTP <код>` или класс ошибки сети, никогда ключ.
  */
 import { argsPreview, fail, jsonTool, ok, pyRepr, safeFetch, type Tool } from "@luna/core";
+import { parseSse } from "@luna/protocol";
 import { OFFLINE_REFUSAL } from "../offline.ts";
 
 type Env = Record<string, string | undefined>;
@@ -25,6 +22,8 @@ export const MAX_RESPONSE_BYTES = 1024 * 1024;
 export interface SearchDeps {
   env: Env;
   fetch: typeof fetch;
+  /** Настройка может измениться между попытками. */
+  offline?: () => boolean;
   /** Отмена хода. */
   signal?: AbortSignal | undefined;
 }
@@ -38,6 +37,12 @@ export interface Hit {
 /** Ошибка бэкенда, чей текст безопасно показать модели. */
 class SearchError extends Error {
   override name = "SearchError";
+}
+
+class OfflineSearch extends SearchError {
+  constructor() {
+    super(`${OFFLINE_REFUSAL}web search is off`);
+  }
 }
 
 /** Бэкенд поиска: `null` — не настроен (нет ключа). */
@@ -55,7 +60,12 @@ async function request(
 ): Promise<Response> {
   const signals = [AbortSignal.timeout(timeoutMs)];
   if (deps.signal) signals.push(deps.signal);
-  const res = await safeFetch(deps.fetch)(url, { ...init, signal: AbortSignal.any(signals) });
+  // Проверяем конфигурацию только перед реальным запросом, включая каждый редирект.
+  const send = ((input, options) => {
+    if (deps.offline?.()) throw new OfflineSearch();
+    return deps.fetch(input, options);
+  }) as typeof fetch;
+  const res = await safeFetch(send)(url, { ...init, signal: AbortSignal.any(signals) });
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});
     throw new SearchError(`HTTP ${res.status}`);
@@ -261,7 +271,7 @@ export function parseDuckDuckGo(html: string, maxResults: number): Hit[] {
 const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-/** Бесплатный запасной без ключа — последний, чтобы `web_search` работал без настройки. */
+/** HTML-поиск без ключа. */
 const duckduckgo: Backend = {
   name: "duckduckgo",
   async search(query, maxResults, deps) {
@@ -284,8 +294,85 @@ const duckduckgo: Backend = {
   },
 };
 
-/** Порядок: платные с ключом (лучше выдача), бесплатный — последним. */
-export const BACKENDS: readonly Backend[] = [tavily, brave, duckduckgo];
+/** Exa может вернуть JSON или SSE. Не ждём закрытия потока после ответа на наш вызов. */
+async function exaReply(res: Response) {
+  const type = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (type.includes("application/json")) return record(await readJson(res));
+  if (type.includes("text/event-stream") && res.body) {
+    let size = 0;
+    const limited = res.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          size += chunk.byteLength;
+          if (size > MAX_RESPONSE_BYTES) throw new SearchError("response too large");
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    for await (const event of parseSse(limited)) {
+      if (!event.data.trim()) continue;
+      const reply = record(JSON.parse(event.data));
+      if (reply.id === 1) return reply;
+    }
+  } else {
+    await res.body?.cancel().catch(() => {});
+  }
+  throw new SearchError("unrecognised response");
+}
+
+function exaHits(reply: Record<string, unknown>, maxResults: number): Hit[] {
+  if (reply.jsonrpc !== "2.0" || reply.id !== 1) throw new SearchError("unrecognised response");
+  const result = record(reply.result);
+  if (reply.error || result.isError) throw new SearchError("search failed");
+  const hits: Hit[] = [];
+  for (const part of list(result.content)) {
+    const block = record(part);
+    if (block.type !== "text") continue;
+    const text = str(block.text).replaceAll("\r\n", "\n").trim();
+    if (/^No (?:search )?results (?:were )?found\b/i.test(text)) return hits;
+    // Один текстовый блок может содержать несколько результатов.
+    for (const entry of text.split(/^---\n+(?=Title:)/m)) {
+      const fields = /^Title: *([^\n]+)\nURL: *(https?:\/\/\S+)[^\n]*\n?/.exec(entry);
+      if (!fields?.[2]) continue;
+      const url = URL.parse(fields[2]);
+      if (!url || url.username || url.password) continue;
+      const snippet = entry
+        .slice(fields[0].length)
+        .replace(/^(?:(?:Published|Author):[^\n]*\n)*(?:Highlights|Text):\s*/, "");
+      hits.push(hit(fields[1]?.slice(0, 300), url.href, snippet.trimEnd().slice(0, 900)));
+      if (hits.length === maxResults) return hits;
+    }
+  }
+  if (!hits.length) throw new SearchError("unrecognised response");
+  return hits;
+}
+
+const exa: Backend = {
+  name: "exa",
+  async search(query, maxResults, deps) {
+    const res = await request(
+      "https://mcp.exa.ai/mcp",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "web_search_exa", arguments: { query, numResults: maxResults } },
+        }),
+      },
+      deps,
+      KEYLESS_TIMEOUT_MS,
+    );
+    return exaHits(await exaReply(res), maxResults);
+  },
+};
+
+export const BACKENDS: readonly Backend[] = [tavily, brave, duckduckgo, exa];
 
 function formatResults(query: string, source: string, hits: Hit[]): string {
   if (hits.length === 0) return `No results for ${pyRepr(query)} (via ${source}).`;
@@ -299,49 +386,55 @@ const reason = (err: unknown): string =>
   err instanceof SearchError ? err.message : err instanceof Error ? err.name : typeof err;
 
 /** Перебрать бэкенды по приоритету; результат — текст для модели. */
+async function runSearch(
+  query: string,
+  maxResults: number,
+  deps: SearchDeps,
+  backends: readonly Backend[] = BACKENDS,
+): Promise<{ text: string; failed: boolean }> {
+  const n = Math.max(1, Math.min(Math.trunc(maxResults), 10));
+  const errors: string[] = [];
+  for (const backend of backends) {
+    deps.signal?.throwIfAborted();
+    let hits: Hit[] | null;
+    try {
+      hits = await backend.search(query, n, deps);
+    } catch (err) {
+      // отмена хода — не повод пробовать следующий бэкенд
+      deps.signal?.throwIfAborted();
+      if (err instanceof OfflineSearch) return { text: err.message, failed: true };
+      errors.push(`${backend.name}: ${reason(err)}`);
+      continue;
+    }
+    if (hits === null) continue;
+    return { text: formatResults(query, backend.name, hits), failed: false };
+  }
+  return {
+    failed: true,
+    text: errors.length
+      ? `Web search failed on every configured backend: ${errors.join("; ")}`
+      : "No web search backend is available: set TAVILY_API_KEY or BRAVE_API_KEY.",
+  };
+}
+
 export async function searchWeb(
   query: string,
   maxResults: number,
   deps: SearchDeps,
   backends: readonly Backend[] = BACKENDS,
 ): Promise<string> {
-  const n = Math.max(1, Math.min(Math.trunc(maxResults), 10));
-  const errors: string[] = [];
-  for (const backend of backends) {
-    let hits: Hit[] | null;
-    try {
-      hits = await backend.search(query, n, deps);
-    } catch (err) {
-      // отмена хода — не повод пробовать следующий бэкенд
-      if (deps.signal?.aborted) throw err;
-      errors.push(`${backend.name}: ${reason(err)}`);
-      continue;
-    }
-    if (hits === null) continue;
-    return formatResults(query, backend.name, hits);
-  }
-  if (errors.length > 0) {
-    return `Web search failed on every configured backend: ${errors.join("; ")}`;
-  }
-  return "No web search backend is available: set TAVILY_API_KEY or BRAVE_API_KEY.";
+  return (await runSearch(query, maxResults, deps, backends)).text;
 }
 
 const DESCRIPTION = `Search the web: title, URL and snippet of the top results.
+Cite sources with Markdown links using the exact URLs from the results. Never invent reference IDs or use internal citation tokens.
 
 Uses Tavily (TAVILY_API_KEY) or Brave (BRAVE_API_KEY) when configured and
-falls back to a free, keyless search otherwise. Use it for anything beyond
+falls back to DuckDuckGo, then Exa without API keys. Use it for anything beyond
 your training knowledge: current events, library/API versions, live docs.`;
 
 /** Инструмент `web_search`; по умолчанию — `process.env` и глобальный `fetch`. */
-export function makeWebSearch(
-  deps: Partial<Omit<SearchDeps, "signal">> & {
-    /**
-     * Включён ли режим «Без интернета» сейчас — на момент вызова, а не при сборке агента:
-     * переключение в настройках действует и на уже открытые сессии.
-     */
-    offline?: () => boolean;
-  } = {},
-): Tool {
+export function makeWebSearch(deps: Partial<Omit<SearchDeps, "signal">> = {}): Tool {
   return jsonTool({
     name: "web_search",
     description: DESCRIPTION,
@@ -353,15 +446,15 @@ export function makeWebSearch(
     mutating: false,
     describe: (args) => argsPreview(args),
     async run(args, ctx) {
-      if (deps.offline?.()) return fail(`${OFFLINE_REFUSAL}web search is off`);
       const maxResults = typeof args.max_results === "number" ? args.max_results : 5;
-      const text = await searchWeb(String(args.query ?? ""), maxResults, {
+      const { text, failed } = await runSearch(String(args.query ?? ""), maxResults, {
+        ...deps,
         env: deps.env ?? process.env,
         // глобальный fetch — на момент вызова (не при сборке агента)
         fetch: deps.fetch ?? (((input, init) => fetch(input, init)) as typeof fetch),
         signal: ctx.signal,
       });
-      return ok(text);
+      return failed ? fail(text) : ok(text);
     },
   });
 }

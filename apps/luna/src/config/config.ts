@@ -777,7 +777,11 @@ export function projectAccessOf(workdir: string, env: Env): AccessLevel | null {
 
 /** Запоминает (`level`) или забывает (`null`) уровень доступа для папки в `[access.projects]`. */
 export function setProjectAccess(workdir: string, level: AccessLevel | null, env: Env): string {
-  const key = toAbsPath(resolve(workdir));
+  return setStoredProjectAccess(toAbsPath(resolve(workdir)), level, env);
+}
+
+/** Используем стабильный ключ из индекса, даже если цель симлинка изменилась. */
+export function setStoredProjectAccess(key: string, level: AccessLevel | null, env: Env): string {
   const current = asTable(asTable(asTable(userSettingTable(env)).access).projects);
   const next = { ...current };
   // забыть то, чего нет, — без записи файла

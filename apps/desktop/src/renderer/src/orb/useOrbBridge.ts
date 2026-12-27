@@ -58,6 +58,10 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
   }, [bridge]);
   const last = useRef(chat);
   last.current = chat;
+  const { store, view } = chat.queue;
+  useEffect(() => {
+    bridge.orbCommand?.({ type: "queueState", view: store ? view : null });
+  }, [bridge, store, view]);
   useEffect(() => {
     if (!bridge.orbCommand) return;
     const timer = setTimeout(
@@ -94,10 +98,24 @@ export function useOrbBridge(bridge: LunaBridge, options: Parameters<typeof useO
                 bridge.orbCommand?.({ type: "profileResult", request: event.request, result }),
               );
             break;
+          case "queueRefresh":
+            void current.queue.store?.refresh();
+            break;
+          case "queueAction":
+            if (current.queue.store?.sessionId === event.sessionId)
+              void current.queue.store.act(event.action);
+            break;
           case "send": {
+            if (
+              event.sessionId !== undefined &&
+              event.sessionId !== current.queue.store?.sessionId
+            ) {
+              bridge.orbCommand?.({ type: "accepted", id: event.id, ok: false });
+              break;
+            }
             const files = event.attachments.map((f) => new File([f.bytes], f.name));
             void current
-              .send(event.text, files)
+              .send(event.text, files, event.now, event.expectedMode)
               .then((ok) => bridge.orbCommand?.({ type: "accepted", id: event.id, ok }));
             break;
           }

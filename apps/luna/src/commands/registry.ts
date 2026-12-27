@@ -11,6 +11,7 @@ import {
   type CommandResult,
   commandResult,
 } from "./base.ts";
+import { isManagement } from "./management.ts";
 import { expandUserCommand, type UserCommand } from "./usercmd.ts";
 
 /** Зарегистрированные команды (порядок вставки — как Python `dict`). */
@@ -95,6 +96,7 @@ export function commandKind(
 ): CommandKind {
   const command = REGISTRY.get(name);
   if (command !== undefined) return command.kind;
+  if (isManagement(name)) return "ui";
   return userCommands.has(name.slice(1)) ? "prompt" : "mutate";
 }
 
@@ -134,7 +136,8 @@ export async function dispatch(env: CommandEnv, line: string): Promise<CommandRe
       });
     }
   }
-  const user = command === undefined ? env.userCommands.get(name.slice(1)) : undefined;
+  const user =
+    command === undefined && !isManagement(name) ? env.userCommands.get(name.slice(1)) : undefined;
   if (user !== undefined) {
     return commandResult({ prompt: await expandUserCommand(user, arg, env.workdir) });
   }
@@ -148,7 +151,7 @@ export function listCommands(userCommands: ReadonlyMap<string, UserCommand>): Co
   const out: CommandInfo[] = builtins().map((c) => ({ name: c.name, help: c.help, kind: c.kind }));
   const names = [...userCommands.keys()].sort(comparePy);
   for (const name of names) {
-    if (!REGISTRY.has(`/${name}`)) {
+    if (!REGISTRY.has(`/${name}`) && !isManagement(`/${name}`)) {
       out.push({
         name: `/${name}`,
         help: userCommands.get(name)?.description ?? "",

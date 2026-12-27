@@ -163,6 +163,19 @@ sent. No body.
 ← 200 {"ok": true, "version": "0.3.0", "protocol": 1}
 ```
 
+### Local channels and schedules (D9.1)
+
+The authenticated local client uses `GET /channels` and `POST /channels`. The server owns Telegram polling and never returns the bot token. Public inbound Telegram webhooks are unnecessary. See [the schemas](../packages/protocol/src/channels.ts) for the exact payloads.
+
+- `setup` accepts a token in the JSON body. A temporary `pairing` state includes a private one-time link. `confirm` must echo the candidate account shown on the host. It defaults to `projectMode: "all"`. Set `projectMode: "selected"` to pair with no project grants or desktop chats.
+- `GET /channels` returns `projectMode` and the effective list of project grants for a binding. In `all` mode, current and future trusted projects include chats and edits subject to the channel and project policy. Personal chats are available without file tools. A legacy response with no mode represents an explicit selection.
+- D9.2 clients request `/channels?control=1` on GET and POST to receive the optional `control` field. Older clients receive the original shape. Only the host can send the `control` action with `binding`, `expectedRevision` and `control` (`limited` by default, `ask` or `full`). Changing control invalidates pending Telegram actions, topics and their grants. See [channel controls](chat-channels.md).
+- Return the opaque `call_id` from the current approval request unchanged. After a decision through Telegram, subsequent HTTP requests for that session use distinct IDs even if a provider reuses its tool call ID.
+- For the `projects` action, send `projectMode: "all"` with `projects: []` to follow the trusted project index. In `selected` mode, `projects` replaces the grants for the specified binding. An empty selection leaves only conversations with the bot. The `chats` flag controls continuation of local conversations in each granted project. Omitting the mode on this action retains the original `selected` behavior. When editing any settings, pass the displayed status revision as `expectedRevision`. Refresh if the server returns an error, even with HTTP 200. Active chat selection is separate from settings.
+- `test`, `disable`, `enable`, `pair` and `unlink` are explicit local actions. In closed mode the status is `closed`, with no token, link, account or projects.
+- `GET /planner` lists tasks and runs. Use `POST /sessions/{id}/schedules` to create a schedule and `POST /planner/{id}` to change it. [Delivery](../packages/protocol/src/planner.ts) supports `local`, `telegram`, `both` and `journal`. When selecting Telegram send the reviewed binding ID in `expectedBinding`. A new binding never inherits the previous recipient's grants.
+- `POST /planner/runs/{id}/retry` accepts the current `attempt` number. It retries delivery of the stored result only. A revoked address prevents delivery.
+
 ### `GET /sessions`
 
 Lists the conversations of one project, most recently updated first:
@@ -718,6 +731,11 @@ After a disconnect, check the same key before offering an explicit retry.
 A missing or reserved key leaves the outcome unresolved. An interrupted
 reservation permits an explicit retry with the same key and payload.
 
+Both `/messages` and `/events` can include `turn_started.run_id`. It matches
+`noticeRunId` in the session status so the sender can identify its own streamed
+reply even when status updates arrive out of order. It is distinct from
+`turn_id` and does not confirm acceptance.
+
 Request errors use `400` for invalid fields, `404` for unavailable objects,
 `409` for conflicts or inputs that are still processing, `413` for size or
 quota, `415` for unsupported formats, and `422` for a model that cannot
@@ -819,6 +837,8 @@ the same text is the run's `error` in `GET /agents`. A client that re-attaches w
 time (or answers on `/approve`) stops the countdown.
 
 ### `POST /sessions/{id}/cancel`
+
+When cancelling from a task list, pass the row's `activeRunId` from `GET /sessions?all=1` as the optional query parameter `expected_run`. A mismatch returns `{"cancelled":false}` and leaves the new run alone. Background submissions accept `expected_profile` with the same semantics as foreground submissions.
 
 Asks the running turn to stop. Returns `false` when the session was not
 running (not an error) — the stream, if one is open, will still end with a
@@ -1014,6 +1034,31 @@ not a JSON object, `provider`/`key` are not strings), `400 unknown_provider`,
 printable ASCII without spaces is accepted), `413 too_large` (body over
 8 KiB), `500 cannot_store`. Without the bearer token: `401`, as on every
 route.
+
+### `GET /sessions/{id}/queue` and `POST /sessions/{id}/queue`
+
+GET returns a snapshot of the shared conversation queue. POST applies one
+`QueueAction` and returns the updated `MessageQueue`. See
+`packages/protocol/src/queue.ts` for the wire types. Use `_` as the session
+ID to read or change the global mode without opening a conversation.
+
+```json
+→ POST /sessions/s1/queue {"action":"send","source":"desktop","requestId":"r1","body":{"workdir":"/repo","content":"Only March"}}
+← 200 {"sessionId":"s1","mode":"queue","paused":false,"items":[{"id":17,"source":"desktop","content":"Only March","attachments":0,"now":false}]}
+→ POST /sessions/s1/queue {"action":"now","id":17}
+```
+
+Keep the same request ID, source and session when retrying an uncertain send.
+Pending messages survive a restart in the local journal. A snapshot includes
+attachment counts only. The client refreshes on a changed `queueRevision` in
+the status stream. The server rechecks access and conversation settings
+before dispatch.
+
+The default mode is `queue`. The `interrupt` mode, an explicit `now: true`
+on send or the `now` action interrupts the active turn, waits for it to stop
+and submits the selected text unchanged in the same conversation. No text
+is interpreted as a stop command by the queue. Already completed operations
+are preserved. Other pending messages pause after an interruption.
 
 ### `POST /sessions/{id}/background`
 

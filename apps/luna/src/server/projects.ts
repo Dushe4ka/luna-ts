@@ -3,11 +3,11 @@
  * доверием, о котором клиент уже спросил пользователя) и удаление из списка.
  */
 import { existsSync, lstatSync, statSync } from "node:fs";
-import { basename, resolve } from "node:path";
-import { type AbsPath, ProjectIndex, realpathLoose, toAbsPath } from "@luna/core";
+import { basename, dirname, resolve } from "node:path";
+import { type AbsPath, ProjectIndex, toAbsPath } from "@luna/core";
 import type { ProjectRow } from "@luna/protocol";
 import type { Hono } from "hono";
-import { setProjectAccess } from "../config/config.ts";
+import { setStoredProjectAccess } from "../config/config.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
 import { personalKey, restorePersonal } from "./personal.ts";
@@ -80,15 +80,6 @@ function folderBusy(state: ServerState, path: string): boolean {
     );
 }
 
-/** Реальный путь; цикл симлинков и т. п. — сохранённый путь, чтобы не ронять весь список. */
-function safeReal(path: string): string {
-  try {
-    return realpathLoose(path);
-  } catch {
-    return path;
-  }
-}
-
 /** `GET/POST/DELETE /projects`. */
 export function projectRoutes(app: Hono, state: ServerState): void {
   app.get("/projects", (c) => {
@@ -97,9 +88,7 @@ export function projectRoutes(app: Hono, state: ServerState): void {
     const personal = personalKey(state.env);
     const known = trusted.find((p) => p.path === personal);
     if (known && state.trustCheck?.(known.path) !== false) restorePersonal(state.env, known.path);
-    const rows = trusted.map((p) =>
-      rowOf(state, p.path === personal ? p.path : safeReal(p.path), snapshot, personal),
-    );
+    const rows = trusted.map((p) => rowOf(state, p.path, snapshot, personal));
     // «Личное» — первым и только когда его папка уже доверена (с первой личной беседы)
     rows.sort((a, b) => Number(b.kind === "personal") - Number(a.kind === "personal"));
     return c.json({ projects: rows });
@@ -125,16 +114,28 @@ export function projectRoutes(app: Hono, state: ServerState): void {
   app.delete("/projects", (c) => {
     const workdir = c.req.query("workdir");
     if (!workdir || !absolute(workdir)) return c.json({ error: "bad_request" }, 400);
-    const path = norm(workdir);
-    const known = withIndex(state, (index) => index.list()).some(
-      (p) => p.trusted && safeReal(p.path) === path,
-    );
-    if (!known) return c.json({ error: "not_found" }, 404);
+    // GET and POST return the stored project ID. Following a link here could remove
+    // a different trusted project on retry after the original was already forgotten.
+    const requested = resolve(workdir);
+    const rows = withIndex(state, (index) => index.list());
+    let entry = rows.find((p) => p.path === requested);
+    if (!entry) {
+      // macOS aliases /var and /tmp. Resolve the parent only, never the final link.
+      try {
+        const key = resolve(norm(dirname(requested)), basename(requested));
+        entry = rows.find((p) => p.path === key);
+      } catch {
+        return c.json({ error: "not_found" }, 404);
+      }
+    }
+    if (!entry?.trusted) return c.json({ error: "not_found" }, 404);
+    const path = entry.path;
     if (folderBusy(state, path)) return c.json({ error: "session_busy" }, 409);
     try {
       // full папки уходит вместе с ней: иначе повторное добавление молча вернуло бы full
-      setProjectAccess(path, null, state.env);
-      withIndex(state, (index) => index.untrust(path as AbsPath));
+      state.channels.forgetProject(path);
+      setStoredProjectAccess(path, null, state.env);
+      withIndex(state, (index) => index.untrustStored(path));
     } catch (err) {
       return c.json({ error: "trust_failed", detail: String(err) }, 500);
     }

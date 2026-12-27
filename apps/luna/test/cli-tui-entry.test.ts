@@ -192,6 +192,10 @@ describe("checks before the TUI", () => {
       expect(await main([flag], deps)).toBe(0);
       expect(stdout.join("")).toStartWith("usage: luna [--resume ID | --continue]");
       expect(stdout.join("")).toContain("luna run [--json]");
+      expect(stdout.join("")).toContain("ask · Запрашивать разрешение");
+      expect(stdout.join("")).toContain("auto · Подтверждать за меня");
+      expect(stdout.join("")).toContain("full · Полный доступ");
+      expect(stdout.join("")).not.toContain("edits");
     }
     expect(errText()).toBe("");
     expect(launches).toHaveLength(0);
@@ -275,7 +279,7 @@ describe("--access", () => {
 
   test("неизвестный уровень — ошибка и код 2, TUI не открывается", async () => {
     expect(await main(["--access", "всё"], deps)).toBe(2);
-    expect(errText()).toContain("luna: --access must be one of ask, edits, auto, full");
+    expect(errText()).toContain("luna: --access must be one of ask, auto, full");
     expect(launches).toHaveLength(0);
   });
 
@@ -287,6 +291,7 @@ describe("--access", () => {
     };
     expect(await main(["--access", "full"], deps)).toBe(1);
     expect(asked[0]).toContain("Полный доступ: Luna сможет менять любые файлы");
+    expect(asked[0]).toContain("вне проекта");
     expect(launches).toHaveLength(0);
     deps.ask = async () => "y";
     const seen = accessSeen();

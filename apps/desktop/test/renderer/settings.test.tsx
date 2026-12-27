@@ -269,6 +269,32 @@ beforeEach(() => {
 });
 
 describe("Модель и сервер", () => {
+  test("«Когда Luna занята» меняет общий режим без выбора чата", async () => {
+    const { client, calls } = fake();
+    const changes: unknown[] = [];
+    Object.assign(client, {
+      messageQueue: async (id: string) => {
+        expect(id).toBe("_");
+        return { sessionId: id, mode: "queue", paused: false, items: [] };
+      },
+      queueAction: async (id: string, action: unknown) => {
+        changes.push([id, action]);
+        return { sessionId: id, mode: "interrupt", paused: false, items: [] };
+      },
+    });
+    const view = render(<Harness client={client} initial="model" task={null} />);
+    await settle();
+    const group = within(view.getByRole("group", { name: "Когда Luna занята" }));
+    expect(group.getByText(/В Telegram сообщения отправляются сразу/)).toBeTruthy();
+    expect(group.getByRole("radio", { name: /В очередь/ })).toHaveProperty("checked", true);
+    await click(group.getByRole("radio", { name: /Прерывать и отправлять/ }));
+    expect(changes).toEqual([["_", { action: "mode", mode: "interrupt" }]]);
+    expect(group.getByRole("radio", { name: /Прерывать и отправлять/ })).toHaveProperty(
+      "checked",
+      true,
+    );
+    expect(calls.patch).toEqual([]);
+  });
   test("свой сервер: сохранить → patchSettings и setKey без папки; ключ не виден", async () => {
     // чистая установка: ни «Личного», ни проектов — ключ всё равно сохраняется (R6)
     const { view, calls } = await mount("model", { projects: [] });
@@ -394,6 +420,21 @@ describe("Без интернета", () => {
 });
 
 describe("Доступ", () => {
+  test("старый режим виден отдельно, доступ по умолчанию не повышается", async () => {
+    const { view, calls } = await mount("access", { settings: baseSettings({ access: "edits" }) });
+    const q = within(view.container);
+    expect(q.getByText(/Автоправки \(старый режим\)/)).toBeTruthy();
+    expect(q.getAllByRole("radio").map((r) => r.getAttribute("value"))).toEqual([
+      "ask",
+      "auto",
+      "full",
+    ]);
+    expect(q.queryByRole("radio", { checked: true })).toBeNull();
+    expect(q.getByRole("radio", { name: /Запрашивать разрешение/ })).toBeTruthy();
+    expect(q.getByRole("radio", { name: /Подтверждать за меня/ })).toBeTruthy();
+    expect(calls.patch).toEqual([]);
+  });
+
   test("правила добавляются и удаляются через PUT /permissions", async () => {
     const { view, calls } = await mount("access", {
       rules: { allow: [], ask: [], deny: ["fs:.env"] },
@@ -501,8 +542,8 @@ describe("Доступ", () => {
     await click(q.getByRole("radio", { name: /Полный доступ/ }));
     await click(within(view.baseElement).getByRole("button", { name: "Отмена" }));
     expect(calls.patch).toEqual([]);
-    await click(q.getByRole("radio", { name: /Правки без спроса/ }));
-    expect(calls.patch).toEqual([{ access: "edits" }]);
+    await click(q.getByRole("radio", { name: /Подтверждать за меня/ }));
+    expect(calls.patch).toEqual([{ access: "auto" }]);
   });
 });
 

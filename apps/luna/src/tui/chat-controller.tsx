@@ -7,13 +7,15 @@
  * `live()`, поэтому долгие сценарии (команда с модалкой) не держат устаревшее состояние.
  */
 import { type CommandResultWire, type LunaClient, ServerError } from "@luna/client";
+import { type AccessLevel, parseAccess } from "@luna/core";
 import type { CommandInfo } from "@luna/protocol";
-import type { SessionStore, SessionsView } from "@luna/react";
+import type { SendTurnOptions, SessionStore, SessionsView } from "@luna/react";
 import { readable } from "@luna/react";
 import type { ReactNode } from "react";
 import { resumedAccessNotice } from "../access.ts";
 import type { Env } from "../commands/base.ts";
 import { GROUP_HEADER } from "../commands/base.ts";
+import { channelLine, isManagement, type ManagementName } from "../commands/management.ts";
 import { loadThemes, resolveTheme, type ThemeSpec } from "../ui/themes/index.ts";
 import type { AgentsPoller } from "./agents-poll.ts";
 import {
@@ -25,9 +27,13 @@ import {
   splitCommand,
 } from "./command-effects.ts";
 import { allowedWhileBusy, BUSY_REFUSAL, type ChatInputHandle } from "./input.tsx";
-import { type ChoiceItem, ChoiceModal, ThemeModal } from "./modals/choice.tsx";
+import { type Host, localServer, UserIssue } from "./management/host.ts";
+import { AccessModal, type ChoiceItem, ChoiceModal, ThemeModal } from "./modals/choice.tsx";
 import { ConfirmModal } from "./modals/confirm.tsx";
 import { KeyModal, type KeyNeed } from "./modals/key.tsx";
+import { FieldModal, ReviewModal } from "./modals/management.tsx";
+import { QueueModal } from "./modals/queue.tsx";
+import { QUEUE_MODES, queueError, queueSend, type TuiQueue } from "./queue.ts";
 import type { ToastOptions } from "./toasts.tsx";
 
 /** Тексты Python дословно. */
@@ -35,10 +41,13 @@ export const LOADING_REFUSAL = "История обновляется, повт�
 export const BACKGROUND_EMPTY = "Введите задачу, затем Ctrl+G.";
 export const BACKGROUND_SENT = "отправлено в фон — результат придёт уведомлением (/agents)";
 export const BACKGROUND_USAGE = "/background <задача>";
+const CHANNEL_USAGE = "Откройте /channels без аргументов. Ввод токена только в скрытом поле.";
 export const KEY_CANCELLED = "ввод ключа отменён";
 
 /** Строка статуса с сервера. */
 export interface StatusFields {
+  sessionId: string;
+  access: AccessLevel | null;
   provider: string;
   model: string;
   plan: boolean;
@@ -50,7 +59,9 @@ export interface StatusFields {
 /** Текущее состояние приложения, которое читает контроллер. */
 export interface LiveState {
   store: SessionStore;
+  queue?: TuiQueue;
   sessionId: string;
+  access?: AccessLevel | null;
   /** Идёт ход (снимок хранилища). */
   busy: boolean;
   commands: readonly CommandInfo[];
@@ -63,6 +74,10 @@ export interface ChatControllerDeps {
   env: Env;
   darkTerminal: boolean;
   themeChoice: string;
+  closed?: boolean;
+  setChannels?(visible: boolean): void;
+  setOffline?(offline: boolean): void;
+  onProject?(workdir: string, sessionId: string, themeChoice: string): void;
   live(): LiveState;
   input(): ChatInputHandle | null;
   toast(text: string, opts?: ToastOptions): void;
@@ -96,6 +111,16 @@ const str = (value: unknown): string => (typeof value === "string" ? value : "")
 
 export function createChatController(deps: ChatControllerDeps) {
   const { client, workdir } = deps;
+  let offline = true;
+  let managing = false;
+  let profile: { sessionId: string; reviewId: string | null } | undefined;
+  const expected = (store: SessionStore) =>
+    profile?.sessionId === store.sessionId ? profile.reviewId : undefined;
+  function network(value: boolean) {
+    offline = value;
+    deps.setOffline?.(value);
+    if (value) deps.setChannels?.(false);
+  }
   /** Строк, держащих панель занятой; счётчик синхронный (Python ставит `busy` до воркера). */
   let lines = 0;
   /** Идёт перечитывание истории (Python `loading_history`). */
@@ -135,7 +160,7 @@ export function createChatController(deps: ChatControllerDeps) {
   /** Перечитать строку статуса открытой сессии (Python `refresh_state`). */
   async function refreshState(): Promise<Record<string, unknown> | null> {
     const sid = deps.live().sessionId;
-    let state: Record<string, unknown>;
+    let state: Awaited<ReturnType<LunaClient["state"]>>;
     try {
       state = await client.state(sid, workdir);
     } catch (err) {
@@ -143,7 +168,11 @@ export function createChatController(deps: ChatControllerDeps) {
       return null;
     }
     if (deps.live().sessionId !== sid) return null;
+    network(state.offline !== false);
+    profile = { sessionId: sid, reviewId: state.lead_profile?.reviewId ?? null };
     deps.setStatus({
+      sessionId: sid,
+      access: parseAccess(state.access),
       provider: str(state.provider),
       model: str(state.model),
       plan: Boolean(state.plan),
@@ -155,12 +184,13 @@ export function createChatController(deps: ChatControllerDeps) {
   }
 
   /**
-   * Открытие сессии: история, строка статуса и напоминание об уровне `auto` / `full` в ленте —
+   * Открытие сессии: история, строка статуса и напоминание об автоматических разрешениях —
    * уровень сохраняется в сессии, и продолжение не должно молча работать с ним.
    */
   async function openHistory(store: SessionStore): Promise<void> {
     await store.loadHistory();
     const state = await refreshState();
+    if (state?.running && deps.live().store === store) poller?.followDetached(store.sessionId);
     const notice = state === null ? null : resumedAccessNotice(state.access);
     if (notice !== null && deps.live().store === store) {
       store.append({ kind: "notice", level: notice.level, text: notice.text });
@@ -181,26 +211,105 @@ export function createChatController(deps: ChatControllerDeps) {
     await refreshState();
   }
 
-  /** Ход: стримить ответ, затем строка статуса и список сессий (Python `TurnFinished`). */
+  async function showQueue(modeOnly = false): Promise<void> {
+    const queue = deps.live().queue;
+    if (!queue) return;
+    try {
+      await queue.refresh();
+      if (queue !== deps.live().queue) return;
+      await ask<void>((done) => (
+        <QueueModal
+          store={queue}
+          modeOnly={modeOnly}
+          onClose={(notice) => {
+            done();
+            if (notice) deps.toast(notice, { timeoutMs: 3000 });
+          }}
+        />
+      ));
+      if (queue === deps.live().queue) poller?.arm();
+    } catch (err) {
+      deps.toast(queueError(err), { level: "error" });
+    }
+  }
+
+  /** Ход без очереди по-прежнему идёт через /messages. Только отказ session_busy допускает перенос. */
   async function send(
     store: SessionStore,
     text: string,
-    opts: { echo?: boolean; reloadAfter?: boolean } = {},
+    opts: SendTurnOptions = {},
+    enqueue = false,
+    now = false,
   ): Promise<void> {
-    await store.send(text, opts);
-    await Promise.all([refreshState(), deps.refreshSessions()]);
+    const queue = deps.live().queue;
+    const expectedProfile = expected(store);
+    const options: SendTurnOptions = {
+      ...opts,
+      returnBusy: !!queue,
+      ...(expectedProfile === undefined ? {} : { expectedProfile }),
+    };
+    const request = { workdir, ...options };
+    const expectedMode = queue?.getSnapshot().queue?.mode;
+    const retry = queue?.retry(text, request, now);
+    if (!queue || (!enqueue && !retry)) {
+      const before = queue?.runRevision ?? 0;
+      const result = await store.send(text, options);
+      if (deps.live().store !== store) return;
+      // Пока открыт поток /messages, перечитывать ленту нельзя. За это время
+      // сервер мог перейти от нашего хода к следующему и даже закончить его.
+      if (queue && queue.runRevision > before + 1) {
+        if (queue.getSnapshot().running) poller?.followDetached(store.sessionId);
+        else await store.loadHistory();
+      }
+      if (
+        !queue ||
+        result?.status !== "rejected" ||
+        result.error?.status !== 409 ||
+        result.error.code !== "session_busy"
+      ) {
+        await Promise.all([refreshState(), deps.refreshSessions()]);
+        return;
+      }
+    }
+    try {
+      await queue.change(
+        retry ?? {
+          ...queueSend(text, request, now),
+          ...(!now && expectedMode ? { expectedMode } : {}),
+        },
+      );
+      if (deps.live().store !== store) return;
+      // QueueHint уже отражает состояние. Всплывающая копия перекрывала быстрые ответы.
+      poller?.arm();
+    } catch (err) {
+      if (deps.live().store !== store) return;
+      const field = deps.input();
+      if (field && !field.text()) field.setText(text);
+      else store.append({ kind: "notice", level: "error", text: `Не отправлено · ${text}` });
+      deps.toast(queueError(err), { level: "error" });
+      if (err instanceof ServerError && err.status === 409) await refreshState();
+    }
   }
 
   /** Запустить `text` в фоне в этой сессии (Python `send_background`). */
   async function sendBackground(store: SessionStore, text: string): Promise<void> {
+    if (channelLine(text)) return deps.toast(CHANNEL_USAGE, { level: "warn" });
+    if (expected(store) === undefined) await refreshState();
+    if (deps.live().store !== store) return;
+    const expectedProfile = expected(store);
+    if (expectedProfile === undefined) {
+      deps.toast(LOADING_REFUSAL, { level: "warn" });
+      return;
+    }
     try {
-      await client.background(store.sessionId, text, workdir);
+      await client.background(store.sessionId, text, workdir, { expectedProfile });
     } catch (err) {
       store.append({ kind: "notice", level: "error", text: errorText(err) });
       return;
     }
     store.append({ kind: "user", text });
     store.append({ kind: "notice", level: "dim", text: BACKGROUND_SENT });
+    poller?.arm();
     await deps.refreshSessions();
   }
 
@@ -244,7 +353,7 @@ export function createChatController(deps: ChatControllerDeps) {
   }
 
   /** Спросить недостающий ключ, сохранить его и повторить переключение (Python `_collect_key`). */
-  async function collectKey(store: SessionStore, need: KeyNeed): Promise<void> {
+  async function collectKey(store: SessionStore, need: KeyNeed, modelLine?: string): Promise<void> {
     const { provider } = need;
     const saved = await ask<boolean>((done) => (
       <KeyModal
@@ -262,7 +371,12 @@ export function createChatController(deps: ChatControllerDeps) {
     }
     let result: CommandResultWire;
     try {
-      result = await client.runCommand(store.sessionId, `/provider ${provider}`, workdir);
+      result = await client.runCommand(
+        store.sessionId,
+        modelLine ?? `/provider ${provider}`,
+        workdir,
+        expected(store),
+      );
     } catch (err) {
       deps.toast(`Ключ сохранён. ${errorText(err)}`, { level: "warn" });
       return;
@@ -276,7 +390,11 @@ export function createChatController(deps: ChatControllerDeps) {
   }
 
   /** Показать ответ команды и выполнить её эффекты (Python `_render_command_result`). */
-  async function renderResult(store: SessionStore, result: CommandResultWire): Promise<void> {
+  async function renderResult(
+    store: SessionStore,
+    result: CommandResultWire,
+    modelLine?: string,
+  ): Promise<void> {
     const fx = readEffects(result.effects);
     if (fx.theme !== null) {
       // сервер сохранил выбор; рисует его этот процесс (для «auto» — по своему терминалу)
@@ -293,9 +411,14 @@ export function createChatController(deps: ChatControllerDeps) {
     } else if (result.choice) {
       const { title, options, resubmit } = result.choice;
       const items = options.map(([value, label]) => ({ value, label }));
-      const picked = await ask<string | null>((done) => (
-        <ChoiceModal title={title} items={items} onPick={done} />
-      ));
+      const current = parseAccess(result.choice.current) ?? deps.live().access ?? null;
+      const picked = await ask<string | null>((done) =>
+        resubmit === "/access {value}" ? (
+          <AccessModal current={current} items={items} onPick={done} />
+        ) : (
+          <ChoiceModal title={title} items={items} onPick={done} />
+        ),
+      );
       if (picked !== null) await runCommand(store, resubmit.replaceAll("{value}", picked), false);
     } else if (result.confirm) {
       const { question, resubmit, cancelled } = result.confirm;
@@ -309,7 +432,7 @@ export function createChatController(deps: ChatControllerDeps) {
       await send(store, result.prompt, { echo: false, reloadAfter: fx.reloadAfterTurn });
     }
     if (fx.needKey) {
-      await collectKey(store, fx.needKey);
+      await collectKey(store, fx.needKey, modelLine);
       return;
     }
     if (fx.any) await refreshState();
@@ -327,17 +450,110 @@ export function createChatController(deps: ChatControllerDeps) {
     }
     let result: CommandResultWire;
     try {
-      result = await client.runCommand(store.sessionId, line, workdir);
+      result = await client.runCommand(store.sessionId, line, workdir, expected(store));
     } catch (err) {
       deps.toast(errorText(err), { title: line, level: "error" });
       return;
     }
+    if (result.confirm && splitCommand(line).name === "/access") {
+      deps.toast("Чтобы подтвердить полный доступ, повторите /access после ответа.", {
+        level: "warn",
+      });
+      return;
+    }
     deps.toast(commandToastBody(result), { title: line, timeoutMs: 10_000 });
+    if (result.effects.access !== undefined) await refreshState();
+  }
+
+  async function manage(
+    store: SessionStore,
+    name: ManagementName,
+    midTurn: boolean,
+  ): Promise<void> {
+    if (managing) return;
+    if (!localServer(client.baseUrl)) {
+      deps.toast("Управление доступно только через локальный сервер.", { level: "warn" });
+      return;
+    }
+    const queueMode = deps.live().queue?.getSnapshot().queue?.mode;
+    const host: Host = {
+      client,
+      workdir,
+      env: deps.env,
+      sessionId: store.sessionId,
+      access: deps.live().access ?? null,
+      offline,
+      closed:
+        !!deps.closed ||
+        (name === "/planner" && !deps.live().commands.some((c) => c.name === "/channels")),
+      pick: (title, options, current) =>
+        ask<string | null>((done) => (
+          <ChoiceModal
+            title={title}
+            items={options.map(([value, label]) => ({ value, label }))}
+            {...(current ? { current } : {})}
+            onPick={done}
+          />
+        )),
+      input: (title, initial = "", hint = "") =>
+        ask<string | null>((done) => (
+          <FieldModal title={title} initial={initial} hint={hint} onDone={done} />
+        )),
+      secret: (provider, save, telegram = false) =>
+        ask<boolean>((done) => (
+          <KeyModal need={{ provider }} telegram={telegram} save={save} onDone={done} />
+        )),
+      review: (title, body, action) =>
+        ask<boolean>((done) => (
+          <ReviewModal title={title} body={body} {...(action ? { action } : {})} onDone={done} />
+        )),
+      notice: (text) => deps.toast(text),
+      open: (path, id) => {
+        if (midTurn || deps.live().store !== store) {
+          deps.toast("Дождитесь конца ответа или откройте задачу в другом терминале.", {
+            level: "warn",
+          });
+          return;
+        }
+        poller?.arm();
+        if (path === workdir) deps.openSession(id, false);
+        else deps.onProject?.(path, id, themeChoice);
+      },
+      command: (line) => runCommand(store, line, false),
+      queueMode: () => showQueue(true),
+      ...(queueMode ? { queueModeLabel: QUEUE_MODES[queueMode] } : {}),
+      refresh: refreshState,
+      setOffline: network,
+      setChannels: (visible) => deps.setChannels?.(visible),
+    };
+    managing = true;
+    try {
+      const { runManagement } = await import("./management/index.ts");
+      await runManagement(host, name);
+    } catch (error) {
+      const text =
+        error instanceof UserIssue
+          ? error.message
+          : "Не удалось выполнить действие. Обновите данные и повторите выбор.";
+      deps.toast(text, { level: "error" });
+    } finally {
+      managing = false;
+    }
   }
 
   /** Slash-команда: команды клиента здесь, остальные — на сервере (Python `_run_command`). */
   async function runCommand(store: SessionStore, line: string, midTurn: boolean): Promise<void> {
     const { name, arg } = splitCommand(line);
+    if (name === "/queue") {
+      if (arg.trim()) deps.toast("Откройте /queue без аргументов.", { level: "warn" });
+      else await showQueue();
+      return;
+    }
+    if (isManagement(name)) {
+      if (arg.trim()) deps.toast(`Откройте ${name} без аргументов.`, { level: "warn" });
+      else await manage(store, name, midTurn);
+      return;
+    }
     if (name === "/exit" || name === "/quit") {
       deps.exit(0);
       return;
@@ -367,17 +583,22 @@ export function createChatController(deps: ChatControllerDeps) {
     } else {
       let result: CommandResultWire;
       try {
-        result = await client.runCommand(store.sessionId, line, workdir);
+        result = await client.runCommand(store.sessionId, line, workdir, expected(store));
       } catch (err) {
         store.append({ kind: "notice", level: "error", text: errorText(err) });
         return;
       }
-      await renderResult(store, result);
+      await renderResult(store, result, name === "/model" ? line : undefined);
     }
   }
 
   /** Строка целиком; неожиданная ошибка — в ленту, а не в никуда (Python `_run_line`). */
-  async function runLine(content: string, ownsBusy: boolean, midTurn: boolean): Promise<void> {
+  async function runLine(
+    content: string,
+    ownsBusy: boolean,
+    midTurn: boolean,
+    now: boolean,
+  ): Promise<void> {
     const store = deps.live().store;
     if (ownsBusy) {
       lines += 1;
@@ -385,7 +606,7 @@ export function createChatController(deps: ChatControllerDeps) {
     }
     try {
       if (content.startsWith("/")) await runCommand(store, content, midTurn);
-      else await send(store, content);
+      else await send(store, content, {}, midTurn, now);
     } catch (err) {
       store.append({ kind: "notice", level: "error", text: errorText(err) });
     } finally {
@@ -406,8 +627,18 @@ export function createChatController(deps: ChatControllerDeps) {
     },
 
     /** Отправленная строка поля (Python `on_input_submitted` после проверок поля). */
-    submit(content: string): void {
-      if (loadingHistory) {
+    submit(content: string, now = false): void {
+      if (channelLine(content)) {
+        if (content.trim().toLowerCase() !== "/channels") {
+          deps.toast(CHANNEL_USAGE, { level: "warn" });
+          return;
+        }
+        content = "/channels";
+      }
+      const command = content.startsWith("/");
+      const name = command ? splitCommand(content).name : "";
+      const queued = !command && !!deps.live().queue?.active;
+      if (loadingHistory && !queued && name !== "/queue") {
         // перечитывание стёрло бы отправленное: текст возвращается в поле
         deps.toast(LOADING_REFUSAL, { level: "warn" });
         deps.input()?.setText(content);
@@ -420,13 +651,33 @@ export function createChatController(deps: ChatControllerDeps) {
         deps.toast(BUSY_REFUSAL, { level: "warn" });
         return;
       }
-      const midTurn = isBusy() && light;
-      void runLine(content, !light, midTurn);
+      const midTurn = isBusy() || queued;
+      void runLine(
+        content,
+        !command || !light || (!midTurn && (isManagement(name) || name === "/queue")),
+        midTurn,
+        now,
+      );
     },
 
     /** Esc / Ctrl+C: отменить идущий ход (Python `action_cancel_turn`). */
     async cancel(): Promise<void> {
-      await deps.live().store.cancel();
+      const { store, queue } = deps.live();
+      const runId = queue?.activeRunId;
+      // У хода из очереди нет потока store.send. Останавливаем только увиденный запуск.
+      if (!runId) {
+        if (queue?.getSnapshot().running && !store.getSnapshot().busy) {
+          deps.toast("Остановите задачу через /stop.", { level: "warn" });
+          return;
+        }
+        return store.cancel();
+      }
+      try {
+        const cancelled = await client.cancel(store.sessionId, runId);
+        if (!cancelled && deps.live().store === store) deps.toast("Ход уже завершён.");
+      } catch (error) {
+        if (deps.live().store === store) deps.toast(errorText(error), { level: "error" });
+      }
     },
 
     /** Ctrl+G: текст поля — в фон этой сессии (Python `action_send_background`). */
@@ -437,12 +688,16 @@ export function createChatController(deps: ChatControllerDeps) {
         deps.toast(BACKGROUND_EMPTY, { level: "warn" });
         return;
       }
+      if (channelLine(text)) {
+        field?.setText("");
+        deps.toast(CHANNEL_USAGE, { level: "warn" });
+        return;
+      }
       if (isBusy()) {
         deps.toast(BUSY_REFUSAL, { level: "warn" });
         return;
       }
       field?.setText("");
-      poller?.arm();
       await sendBackground(deps.live().store, text);
     },
   };

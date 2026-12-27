@@ -199,7 +199,7 @@ export class MaterialStore {
     if (!this.db.query("SELECT 1 FROM sessions WHERE id = ?").get(sessionId)) throw missing();
   }
 
-  list(sessionId: string): MaterialList {
+  list(sessionId: string, drafts: "all" | "composer" = "all"): MaterialList {
     const list: MaterialList = { draft: [], inputs: [], results: [] };
     const rows = this.db
       .query<MaterialRow, [string]>(
@@ -213,7 +213,8 @@ export class MaterialStore {
       if (!item) continue;
       if (item.kind === "result") list.results.push(item);
       else if (this.isAcceptedInput(sessionId, item.id)) list.inputs.push(item);
-      else list.draft.push(item);
+      // Вложения из очереди каналов не принадлежат неотправленному сообщению Desktop.
+      else if (drafts === "all" || !row.requestId?.startsWith("channel:")) list.draft.push(item);
     }
     return list;
   }
@@ -756,7 +757,7 @@ export class MaterialStore {
   }
 
   /** Восстановление выполняет только сервер, владеющий очередью разборов. */
-  recover(): void {
+  recover(queued?: () => ReadonlySet<string>): void {
     this.db
       .transaction(() => {
         this.db.run("DELETE FROM materials WHERE status = 'writing'");
@@ -766,6 +767,23 @@ export class MaterialStore {
         this.db.run("UPDATE submissions SET status = 'interrupted' WHERE status = 'reserved'");
       })
       .immediate();
+    // У прерванной до постановки в очередь загрузки нет владельца для повторной отправки.
+    if (queued) {
+      let retained: ReadonlySet<string> | undefined;
+      const rows = this.db
+        .query<{ sessionId: string; id: string }, []>(
+          `SELECT sessionId, id FROM materials m WHERE requestId GLOB 'channel:*' AND kind = 'input'
+         AND NOT EXISTS (SELECT 1 FROM submission_materials sm JOIN submissions s
+           ON s.sessionId=sm.sessionId AND s.key=sm.key
+           WHERE sm.materialId=m.id AND s.status='accepted')`,
+        )
+        .all();
+      for (const { sessionId, id } of rows) {
+        if (this.linked(sessionId, id)) continue;
+        retained ??= queued();
+        if (!retained.has(id)) this.deleteDraft(sessionId, id);
+      }
+    }
     this.expireDrafts();
     this.sweepFiles();
   }

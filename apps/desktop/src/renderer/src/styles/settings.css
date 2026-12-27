@@ -363,6 +363,14 @@
   border-color: var(--full-access);
 }
 
+.st-radio--full .st-radio__text > :first-child {
+  color: var(--full-access);
+}
+
+.st-radio--full input {
+  accent-color: var(--full-access);
+}
+
 .st-group:disabled .st-radio {
   cursor: default;
 }

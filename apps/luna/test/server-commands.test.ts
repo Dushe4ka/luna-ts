@@ -110,6 +110,24 @@ describe("ported from test_server_commands.py", () => {
     expect(await resp.json()).toEqual({ error: "client_command" });
   });
 
+  test("активный субагент не получает повышенный уровень доступа задним числом", async () => {
+    const { app, s } = start();
+    const runtime = await app.state.runtimes.get("t1", project);
+    runtime.setAccess("auto");
+    const gate = Promise.withResolvers<void>();
+    const handle = runtime.background.start("slow", () => gate.promise.then(() => "done"), {
+      session: runtime.session,
+    });
+    try {
+      expect((await cmd(s, "/access full --confirmed")).status).toBe(409);
+      expect((await cmd(s, "/access ask")).status).toBe(200);
+      expect(runtime.access()).toBe("ask");
+    } finally {
+      gate.resolve();
+      await runtime.background.wait(handle);
+    }
+  });
+
   test("/access во время хода: понизить можно, повысить — 409", async () => {
     const { app, s } = start();
     const runtime = await app.state.runtimes.get("t1", project);

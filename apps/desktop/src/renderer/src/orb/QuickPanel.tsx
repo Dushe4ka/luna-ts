@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import {
   MAIN_AUTHOR,
   type OrbAction,
@@ -14,6 +14,7 @@ import {
 } from "../components/AttachmentGroup.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { Markdown } from "../components/Markdown.tsx";
+import { useQueueButtonRef, useQueuePanel } from "../components/MessageQueue.tsx";
 import { ViewedFiles } from "../components/SourceLink.tsx";
 import { OrbName, OrbProfilePicker } from "./OrbProfilePicker.tsx";
 import "./QuickPanel.css";
@@ -121,11 +122,12 @@ function fileId(file: File) {
   return id;
 }
 
-export function QuickPanel(props: QuickProps) {
+export function QuickPanel(props: QuickProps & { recovery?: ReactNode }) {
   const { prefs, status, view, text, onText, files, answer, micAvailable, preview, onAction } =
     props;
   const [tools, setTools] = useState(false);
   const field = useRef<HTMLTextAreaElement>(null);
+  const queueButton = useQueueButtonRef(field);
   const menu = view === "menu";
   const paused = status === "paused";
   const busy = status === "working" || status === "waiting";
@@ -157,7 +159,36 @@ export function QuickPanel(props: QuickProps) {
     file,
   }));
   const hasFiles = attachments.length > 0;
-  const canSend = !busy && !paused && !listening && Boolean(text.trim() || hasFiles);
+  const queue = props.queue?.queue;
+  const queueing = !!props.queue && (busy || !!queue?.items.length || queue?.paused);
+  const waitingForMode = queueing && (!queue || props.queue?.stale);
+  const canSend =
+    (!busy || !!queue) &&
+    !waitingForMode &&
+    !props.sending &&
+    !props.queue?.pending &&
+    !paused &&
+    !listening &&
+    Boolean(text.trim() || hasFiles);
+  const label =
+    queueing && !waitingForMode && queue
+      ? queue?.mode === "interrupt"
+        ? "Прерывать и отправлять"
+        : "В очередь"
+      : "Отправить";
+  const controls = useQueuePanel(
+    props.queue && props.onQueue && !paused && !menu
+      ? {
+          field,
+          view: props.queue,
+          busy,
+          onAction: props.onQueue,
+          onRefresh: props.onRefreshQueue,
+          onNow: queueing && canSend ? () => onAction("now") : undefined,
+        }
+      : null,
+    true,
+  );
   const shortcuts = !listening && status === "idle" && (tools || hasFiles);
   function button(action: OrbAction, label: string) {
     return (
@@ -334,6 +365,9 @@ export function QuickPanel(props: QuickProps) {
           {picker}
         </div>
       )}
+      {props.recovery}
+      {controls?.panel}
+      {controls?.strip}
       <div className="oq-prompt">
         <button
           type="button"
@@ -343,7 +377,7 @@ export function QuickPanel(props: QuickProps) {
         >
           <Glyph name="attach" />
         </button>
-        {!hasFiles && status === "idle" && !listening && (
+        {!hasFiles && !queueing && status === "idle" && !listening && (
           <button
             type="button"
             aria-expanded={tools}
@@ -357,14 +391,15 @@ export function QuickPanel(props: QuickProps) {
         <textarea
           ref={field}
           aria-label="Сообщение для Luna"
-          placeholder={answer ? "Уточнить…" : "Спросите Луну…"}
+          placeholder="Спросите Луну…"
           rows={prefs.rows}
           value={text}
           // biome-ignore lint/a11y/noAutofocus: пользователь явно открыл быстрый ввод.
           autoFocus={!preview}
           onChange={(e) => onText(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229)
+              return;
             e.preventDefault();
             if (canSend && !e.repeat) onAction("send");
           }}
@@ -382,8 +417,11 @@ export function QuickPanel(props: QuickProps) {
             {listening ? <Icon name="stop" /> : <Glyph name="mic" />}
           </button>
         )}
-        {busy ? (
+        {/* Нажатие и отпускание клавиши должны относиться к одному действию. */}
+        {busy && !canSend ? (
           <button
+            key="stop"
+            ref={queueButton}
             type="button"
             data-action="stop"
             aria-label="Остановить запрос"
@@ -394,10 +432,12 @@ export function QuickPanel(props: QuickProps) {
           </button>
         ) : (
           <button
+            key={label}
+            ref={queueButton}
             type="button"
             data-action="send"
-            aria-label="Отправить"
-            title="Отправить · Enter"
+            aria-label={label}
+            title={`${label} · Enter`}
             disabled={!canSend}
             onClick={() => onAction("send")}
           >

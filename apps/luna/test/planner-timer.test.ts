@@ -234,6 +234,115 @@ test("запись другой задачи до /health не скрывает 
   ]);
 });
 
+test("долгое отключение Telegram сохраняет явный пропуск разового напоминания", async () => {
+  const { state } = app;
+  const binding = { id: "bot", version: "project" };
+  let disabled = false;
+  let sent = 0;
+  state.planner.setDelivery({
+    resolve: () => (disabled ? null : binding),
+    async send() {
+      sent++;
+      return "sent";
+    },
+  });
+  const task = await create({
+    delivery: "telegram",
+    kind: "reminder",
+    miss: "skip",
+    rule: once(start + minute),
+  });
+  state.planner.start(state);
+  disabled = true;
+  const status = spyOn(state.channels, "status").mockReturnValue({
+    state: "disabled",
+    binding: binding.id,
+    projects: [],
+  });
+  jest.advanceTimersByTime(4 * minute);
+  status.mockRestore();
+  disabled = false;
+  const store = state.log.planner();
+  expect(store.get(task.id)?.state).toBe("paused");
+  expect(store.list().history).toEqual([]);
+  await state.planner.change(state, task.id, { action: "resume", revision: task.revision + 1 });
+  jest.advanceTimersByTime(1);
+  await state.planner.settled();
+  expect(sent).toBe(0);
+  expect(store.list().history).toMatchObject([{ taskId: task.id, status: "skipped" }]);
+  expect(store.get(task.id)?.state).toBe("done");
+});
+
+test("занятый чат не зацикливает таймер и оставляет все три слота другим чатам", async () => {
+  const { state } = app;
+  const store = state.log.planner();
+  const blocked = await create({ miss: "skip", rule: once(start + minute) });
+  const runtime = await state.runtimes.get(blocked.sessionId, root.tmp);
+  const release = Promise.withResolvers<void>();
+  const tick = spyOn(state.planner, "tick");
+  state.manager.start(
+    {
+      async *run() {
+        await release.promise;
+        yield { event: "notice", level: "dim", text: "Desktop" };
+      },
+    },
+    runtime.session,
+    "Desktop",
+  );
+  try {
+    state.planner.start(state);
+    jest.advanceTimersByTime(minute);
+    expect(store.get(blocked.id)).toEqual(blocked);
+    expect(jest.getTimerCount()).toBe(0);
+    for (const id of ["a", "b", "c"]) await create({ rule: once(start + 2 * minute) }, id);
+    jest.advanceTimersByTime(3 * minute);
+    expect(tick).toHaveBeenCalledTimes(2);
+    await wake();
+    expect(
+      store
+        .list()
+        .history.map((run) => run.sessionId)
+        .sort(),
+    ).toEqual(["a", "b", "c"]);
+  } finally {
+    release.resolve();
+  }
+  await state.manager.wait(blocked.sessionId);
+  await state.planner.settled();
+  jest.advanceTimersByTime(1);
+  await state.planner.settled();
+  expect(store.list().history.find((run) => run.taskId === blocked.id)).toMatchObject({
+    at: blocked.nextAt,
+    status: "ok",
+  });
+  expect(providers.get(blocked.sessionId)?.requests).toHaveLength(1);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("после освобождения блокировки чата планировщик учитывает паузу и остановку сервера", async () => {
+  const { state } = app;
+  const task = await create({ rule: once(start + minute) });
+  const rt = await state.runtimes.get(task.sessionId, root.tmp);
+  state.planner.start(state);
+  await rt.lock.run(async () => {
+    jest.advanceTimersByTime(minute);
+    await state.planner.change(state, task.id, { action: "pause", revision: task.revision });
+  });
+  await state.planner.settled();
+  const store = state.log.planner();
+  expect(store.get(task.id)?.state).toBe("paused");
+  const second = await create({ rule: once(start + 2 * minute) });
+  await rt.lock.run(async () => {
+    jest.advanceTimersByTime(minute);
+    state.planner.stop();
+  });
+  await state.planner.settled();
+  expect(store.get(second.id)).toEqual(second);
+  expect(store.list().history).toHaveLength(0);
+  expect(providers.size).toBe(0);
+});
+
 test("очередь при занятых слотах не опрашивается и не считается сном", async () => {
   const { state } = app;
   const tick = spyOn(state.planner, "tick");

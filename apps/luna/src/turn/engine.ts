@@ -102,7 +102,11 @@ export function delegateLine(line: string, subagentNames: ReadonlySet<string>): 
 export function prepareTurn(
   state: PipelineState,
   line: string,
-  opts: { workdir: string; subagentNames: ReadonlySet<string> },
+  opts: {
+    workdir: string;
+    subagentNames: ReadonlySet<string>;
+    canRead?: (path: string) => boolean;
+  },
 ): PreparedTurn {
   const title = line;
   const delegated = delegateLine(line, opts.subagentNames);
@@ -110,8 +114,8 @@ export function prepareTurn(
     ? `<diagnostics>\n${state.pendingDiagnostics}\n</diagnostics>\n\n`
     : "";
   state.pendingDiagnostics = "";
-  const pinned = renderPinned(state.pinned, opts.workdir);
-  const { text, images } = expandMentions(delegated, new Workspace(opts.workdir));
+  const pinned = renderPinned(state.pinned, opts.workdir, opts.canRead);
+  const { text, images } = expandMentions(delegated, new Workspace(opts.workdir), opts.canRead);
   return { text: diag + (pinned ? `${pinned}\n\n` : "") + text, images, titleLine: title };
 }
 

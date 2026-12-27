@@ -1,4 +1,6 @@
 /** @jsxImportSource react */
+
+import type { QueueView } from "@luna/react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_ORB,
@@ -10,6 +12,7 @@ import {
   type OrbProfileResult,
   type OrbSnapshot,
 } from "../../../shared/orb.ts";
+import { useDraftRecovery } from "../components/DraftRecovery.tsx";
 import { FILE_ACCEPT } from "../components/useAttachmentDraft.ts";
 import { invalidFile } from "./orbMaterial.ts";
 import { type Dictation, localEngine, useMicAvailable } from "./preferences.ts";
@@ -101,6 +104,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
   const [error, setError] = useState("");
   const submission = useRef<{ id: string; text: string; files: File[] } | null>(null);
   const [sending, setSending] = useState(false);
+  const [queue, setQueue] = useState<QueueView | null>(null);
   const [listening, listen] = useState(false);
   const mic = useMicAvailable();
   const speech = useRef<Dictation | null>(null);
@@ -110,10 +114,21 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
   const drag = useRef<{ x: number; y: number; distance: number } | null>(null);
   const isPanel = surface === "panel";
   const { prefs, view, visible } = data;
-  const status = data.paused ? "paused" : error ? "error" : sending ? "working" : data.status;
+  const { recover, recovery } = useDraftRecovery(text, setText, sending);
+  const status = data.paused
+    ? "paused"
+    : data.status === "waiting"
+      ? "waiting"
+      : sending || data.status === "working"
+        ? "working"
+        : error
+          ? "error"
+          : data.status;
   useEffect(() => {
     const off = window.luna.onOrb?.((event) => {
-      if (event.type === "snapshot") {
+      if (event.type === "queueState") {
+        setQueue(event.view);
+      } else if (event.type === "snapshot") {
         const next = event.data;
         if (ticket.current !== next.ticket) {
           ticket.current = next.ticket;
@@ -131,7 +146,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         setError(event.message);
       } else if (event.type === "problem") {
         const sent = submission.current;
-        if (sent) setText((draft) => draft || sent.text);
+        if (sent) recover(sent.text);
         submission.current = null;
         setError(event.message);
         setSending(false);
@@ -143,7 +158,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         if (event.ok) {
           replaceFiles(draftFiles.current.filter((file) => !sent.files.includes(file)));
         } else {
-          setText((draft) => draft || sent.text);
+          recover(sent.text);
         }
       } else if (event.type === "drop") {
         appendFiles(event.attachments.map((f) => new File([f.bytes], f.name)));
@@ -159,7 +174,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       window.removeEventListener("keydown", onEscape);
       speech.current?.abort();
     };
-  }, [appendFiles, replaceFiles, isPanel]);
+  }, [appendFiles, replaceFiles, isPanel, recover]);
   useEffect(() => {
     if (!visible || !mic || view === "menu" || !prefs.mic) speech.current?.abort();
   }, [visible, mic, view, prefs.mic]);
@@ -180,7 +195,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
     observer.observe(root);
     measure();
     const focus = requestAnimationFrame(() =>
-      root.querySelector<HTMLElement>(view === "input" ? "textarea" : "button")?.focus(),
+      root.querySelector<HTMLElement>(view === "input" ? ".oq-prompt textarea" : "button")?.focus(),
     );
     return () => {
       observer.disconnect();
@@ -214,7 +229,7 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       if (!incoming.length) return;
       event.preventDefault();
       appendFiles(incoming);
-      wrap.current?.querySelector("textarea")?.focus();
+      wrap.current?.querySelector<HTMLElement>(".oq-prompt textarea")?.focus();
     };
     window.addEventListener("paste", paste);
     window.addEventListener("dragover", over);
@@ -234,8 +249,13 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         replaceFiles(files.filter((_, i) => i !== index));
         setError("");
         return;
+      case "now":
       case "send": {
         if (submission.current || data.paused) return;
+        const snapshot = queue?.queue;
+        const target = snapshot
+          ? { sessionId: snapshot.sessionId, expectedMode: snapshot.mode }
+          : {};
         setSending(true);
         setError("");
         const id = crypto.randomUUID();
@@ -244,18 +264,26 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
         setText("");
         try {
           const attachments = files.length ? await encodeFiles(files) : [];
-          if (submission.current?.id === id) command({ type: "send", id, text, attachments });
+          if (submission.current?.id === id)
+            command({
+              type: "send",
+              id,
+              text,
+              attachments,
+              ...(action === "now" ? { now: true } : {}),
+              ...target,
+            });
         } catch {
           if (submission.current?.id !== id) return;
           submission.current = null;
           setSending(false);
-          setText((draft) => draft || text);
+          recover(text);
           setError("Не удалось прочитать вложение. Добавьте файл заново.");
         }
         return;
       }
       case "paste":
-        wrap.current?.querySelector("textarea")?.focus();
+        wrap.current?.querySelector<HTMLElement>(".oq-prompt textarea")?.focus();
         command({ type: "paste" });
         return;
       case "copy":
@@ -364,6 +392,14 @@ export function Overlay({ surface }: { surface: "orb" | "panel" }) {
       />
       <QuickPanel
         prefs={prefs}
+        recovery={recovery}
+        queue={queue ?? undefined}
+        sending={sending}
+        onRefreshQueue={() => command({ type: "queueRefresh" })}
+        onQueue={(action) => {
+          if (queue?.queue && !data.paused)
+            command({ type: "queueAction", sessionId: queue.queue.sessionId, action });
+        }}
         speakers={data.speakers}
         onProfiles={requestProfiles}
         panelVisible={visible}

@@ -9,8 +9,19 @@ import {
   type ToolContext,
   ToolError,
 } from "@luna/core";
-import { ScheduleChange, type ScheduledTask, scheduleTime } from "@luna/protocol";
-import { scheduleInput, scheduleProperties } from "./schedule.ts";
+import {
+  type ScheduleBinding,
+  ScheduleChange,
+  type ScheduledTask,
+  type ScheduleInput,
+  scheduleTime,
+} from "@luna/protocol";
+import {
+  destination,
+  ScheduleDeliveryError,
+  scheduleInput,
+  scheduleProperties,
+} from "./schedule.ts";
 
 export const MANAGE_SCHEDULES_PROMPT = `
 For existing reminders or scheduled work, first call list_schedules in this turn.
@@ -23,16 +34,24 @@ Use pause for a temporary stop, resume for a paused task and approve only for
 an explicit request to activate an existing draft. Never approve your own new
 draft. Use edit with only the changed fields, including type when switching
 schedules. Do not delete and recreate. If stale, list again. Respect rejection.
+Preserve delivery when changing the time. Never add Telegram without an explicit request.
 There is no chat tool to run a task immediately. Refer to the planner button.
 `;
+
+export interface ScheduleReview {
+  binding: ScheduleBinding | undefined;
+}
 
 export interface ScheduleManagement {
   session: Session;
   list(): ScheduledTask[];
+  /** Только для записей, которые попадут в текущую страницу ответа модели. */
+  onListed?(task: ScheduledTask): void;
+  reviewBinding(task: ScheduledTask, input: ScheduleInput): ScheduleBinding | undefined;
   change(
     id: string,
     change: ScheduleChange,
-    confirmed: boolean,
+    review: ScheduleReview | undefined,
     delayMs?: number,
   ): Promise<ScheduledTask | null>;
 }
@@ -81,6 +100,8 @@ function summary(task: ScheduledTask) {
     zone,
     miss,
     notify,
+    delivery: task.delivery ?? "local",
+    ...(task.deliveryIssue ? { deliveryIssue: task.deliveryIssue } : {}),
     state,
     nextAt,
     running,
@@ -90,7 +111,7 @@ function summary(task: ScheduledTask) {
 /** Доступ к списку и разовое подтверждение действуют только в одном ходе этого чата. */
 export function scheduleManagementTools(host: ScheduleManagement, policy: Policy) {
   const listed = new Map<string, number>();
-  const pending = new Map<string, string>();
+  const pending = new Map<string, { args: string; review: ScheduleReview }>();
   let turnId: string | undefined;
   function reset() {
     listed.clear();
@@ -137,6 +158,7 @@ export function scheduleManagementTools(host: ScheduleManagement, policy: Policy
         const item = summary(task);
         length += JSON.stringify(item).length + 1;
         if (length > 28000) break;
+        host.onListed?.(task);
         tasks.push(item);
         listed.set(item.id, item.revision);
       }
@@ -179,8 +201,11 @@ export function scheduleManagementTools(host: ScheduleManagement, policy: Policy
       throw new ToolError("Only edit accepts schedule fields.");
     }
     let description = `${actions[change.action]} расписание «${task.title}» · ${describeTime(task)}`;
+    description += ` · ${destination[task.delivery ?? "local"]}`;
     const updated = change.input;
     if (updated) {
+      if (updated.delivery && updated.delivery !== task.delivery)
+        description += ` → ${destination[updated.delivery]}`;
       if (task.title !== updated.title) description += ` → «${updated.title}»`;
       if (delayMs) description += ` → через ${delayMs / 1000} с после подтверждения`;
       else if (
@@ -196,7 +221,7 @@ export function scheduleManagementTools(host: ScheduleManagement, policy: Policy
       if (task.kind !== updated.kind || task.text !== updated.text)
         description += ` · ${updated.kind === "reminder" ? "Напоминание" : "Поручение"} «${updated.text}»`;
       if (task.notify !== updated.notify)
-        description += updated.notify ? " · С уведомлением" : " · Только чат";
+        description += updated.notify ? " · С уведомлением" : " · Без баннера";
       if (task.miss !== updated.miss)
         description +=
           updated.miss === "once"
@@ -209,9 +234,11 @@ export function scheduleManagementTools(host: ScheduleManagement, policy: Policy
   function review(session: Session, args: Record<string, unknown>) {
     if (session !== host.session || policy.planning)
       throw new ToolError("A main chat turn is required.");
-    const { description } = prepare(args);
+    const { description, task, change } = prepare(args);
+    // Снимок адресата остаётся на сервере, вне аргументов модели и запроса подтверждения.
+    const binding = change.input ? host.reviewBinding(task, change.input) : undefined;
     const revision = randomUUID();
-    pending.set(revision, JSON.stringify(args));
+    pending.set(revision, { args: JSON.stringify(args), review: { binding } });
     return { description, revision };
   }
 
@@ -225,18 +252,20 @@ export function scheduleManagementTools(host: ScheduleManagement, policy: Policy
     async run(args, ctx) {
       if (!inChat(ctx) || turnId !== ctx.turnId) return fail(missing);
       const token = ctx.operationRevision;
-      const confirmed = token !== undefined && pending.get(token) === JSON.stringify(args);
+      const request = token !== undefined ? pending.get(token) : undefined;
       if (token !== undefined) pending.delete(token);
-      if (!confirmed && (token !== undefined || policy.level !== "full"))
+      const approved = request?.args === JSON.stringify(args) ? request.review : undefined;
+      if (!approved && (token !== undefined || policy.level !== "full"))
         return fail("Разовое подтверждение недействительно.");
       const { task, change, delayMs } = prepare(args);
       listed.delete(task.id);
       try {
-        const updated = await host.change(task.id, change, confirmed, delayMs);
+        const updated = await host.change(task.id, change, approved, delayMs);
         if (updated === null)
           return ok(JSON.stringify({ id: task.id, deleted: true }), "Расписание удалено");
         return ok(JSON.stringify(summary(updated)), "Расписание обновлено");
-      } catch {
+      } catch (error) {
+        if (error instanceof ScheduleDeliveryError) return fail(error.message);
         return fail("The change was not applied. Check permissions and list_schedules again.");
       }
     },

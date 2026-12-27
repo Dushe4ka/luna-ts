@@ -17,12 +17,18 @@ import type { Hono } from "hono";
 import { captureReviewBase, type TaskTree } from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
-import { ensurePersonal, insideReal, personalDir, personalKey } from "./personal.ts";
+import {
+  ensurePersonal,
+  insideReal,
+  PersonalDirError,
+  personalDir,
+  personalKey,
+} from "./personal.ts";
 import { forNewSession } from "./profiles.ts";
 import { gitError, taskTree, treeForPath } from "./review.ts";
 import { changeChat, purgeBranches, sessionThread } from "./session-threads.ts";
 import { sessionTitle } from "./status.ts";
-import { trustError } from "./trust.ts";
+import { absolute, trustError } from "./trust.ts";
 
 const MONTHS = [
   "янв",
@@ -180,6 +186,7 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
         group: sessionGroup(info.updated, now),
         relative_time: relativeTime(info.updated, now),
         running,
+        ...(all && running ? { activeRunId: state.manager.get(info.id)?.runId } : {}),
         background: running && !state.manager.hasListeners(info.id),
         ...(norm(info.workdir) === personal ? materialsFields(materialsBy.get(info.id)) : {}),
       };
@@ -208,6 +215,15 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
     if (body.personal !== undefined && typeof body.personal !== "boolean") {
       return c.json({ error: "bad_request" }, 400);
     }
+    const expectedPersonalDir = body.expected_personal_dir;
+    if (
+      expectedPersonalDir !== undefined &&
+      (!personal ||
+        typeof expectedPersonalDir !== "string" ||
+        !absolute(expectedPersonalDir) ||
+        expectedPersonalDir.includes("\0"))
+    )
+      return c.json({ error: "bad_request" }, 400);
     // «Личное»: `workdir` из тела игнорируется, папка берётся из настроек сервера
     if (!personal) {
       const error = trustError(state.trustCheck, body.workdir);
@@ -236,13 +252,15 @@ export function sessionRoutes(app: Hono, state: ServerState): void {
       try {
         const index = new ProjectIndex(dbPath(state.env));
         try {
-          const root = ensurePersonal(state.env, index);
+          const root = ensurePersonal(state.env, index, expectedPersonalDir);
           workdir = root.workdir;
           if (root.changed) state.status.publish({ event: "projects_changed" });
         } finally {
           index.close();
         }
       } catch (err) {
+        if (err instanceof PersonalDirError)
+          return c.json({ error: err.code }, err.code === "personal_dir_changed" ? 409 : 403);
         return c.json({ error: "personal_failed", detail: String(err) }, 500);
       }
     } else {

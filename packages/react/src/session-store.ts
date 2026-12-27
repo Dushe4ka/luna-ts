@@ -115,6 +115,8 @@ export type FeedEntry =
 
 /** Настройки `send`. */
 export interface SendTurnOptions extends MaterialSendOptions {
+  /** Вызывающий сам обработает гонку с другим ходом через серверную очередь. */
+  returnBusy?: boolean;
   ocrIds?: readonly string[];
   /** Ответ модели подтверждает запись сообщения в журнал. */
   onAccepted?: () => void;
@@ -264,6 +266,12 @@ export class SessionStore {
   /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
   private readonly watchApprovals = new Set<string>();
   private disposed = false;
+  private directRunId: string | undefined;
+
+  /** Последний запуск, для которого эта лента сама читала поток /messages. */
+  receivedRun(id: string | undefined): boolean {
+    return id !== undefined && this.directRunId === id;
+  }
 
   constructor(opts: SessionStoreOptions) {
     this.client = opts.client;
@@ -345,6 +353,7 @@ export class SessionStore {
   send(
     text: string,
     opts?: SendTurnOptions & {
+      returnBusy?: false;
       expectedProfile?: undefined;
       clientMessageId?: undefined;
       materialIds?: undefined;
@@ -364,6 +373,11 @@ export class SessionStore {
     const rejected = d2 ? { status: "rejected" as const } : undefined;
     if (this.disposed) return rejected;
     if (this.turnActive()) {
+      if (opts.returnBusy)
+        return {
+          status: "rejected",
+          error: new ServerError("session_busy", { status: 409, code: "session_busy" }),
+        };
       this.push({
         kind: "notice",
         id: this.id(),
@@ -404,6 +418,7 @@ export class SessionStore {
     let result: SubmissionResult | undefined;
     let onAccepted = opts.onAccepted;
     let replay = false;
+    let started = false;
     try {
       const stream = this.client.send(this.sessionId, text, {
         workdir: this.workdir,
@@ -419,6 +434,7 @@ export class SessionStore {
       });
       for await (const event of stream) {
         if (this.disposed) break;
+        started = true;
         // turn_started предшествует appendSubmission. До первого действия модели
         // принятие подтверждает только сверка по clientMessageId в finally.
         if (
@@ -434,6 +450,7 @@ export class SessionStore {
           onAccepted();
           onAccepted = undefined;
         }
+        if (event.event === "turn_started") this.directRunId = event.run_id;
         if (echoId && event.event === "turn_started") {
           const at = this.items.findLastIndex((item) => item.id === echoId);
           const user = this.items[at];
@@ -446,9 +463,17 @@ export class SessionStore {
     } catch (err) {
       replay =
         d2 && err instanceof ServerError && err.status === 409 && err.code === "submission_exists";
-      if (!replay) {
+      const busyConflict =
+        opts.returnBusy &&
+        err instanceof ServerError &&
+        err.status === 409 &&
+        err.code === "session_busy";
+      if (!started && busyConflict) {
+        result = { status: "rejected", error: err };
+      } else if (!replay) {
         this.fail(errorText(err));
         if (
+          !busyConflict &&
           (d2 ||
             (err instanceof ServerError &&
               (err.code === "profile_conflict" || err.code === "profile_blocked"))) &&

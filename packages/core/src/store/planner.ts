@@ -1,8 +1,17 @@
 import type { Database } from "bun:sqlite";
-import { type PlannerData, resolveReminder, ScheduledTask, type ScheduleRun } from "@luna/protocol";
+import {
+  type PlannerData,
+  resolveReminder,
+  ScheduleBinding,
+  type ScheduleDelivery,
+  ScheduledTask,
+  type ScheduleRun,
+  type TelegramDeliveryStatus,
+} from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 
 const HISTORY_LIMIT = 25;
+const REVOCABLE = "telegram IN ('pending','sending','unknown','failed')";
 const READY = "state = 'active' AND runId IS NULL AND nextAt IS NOT NULL";
 const SESSION_FREE = `NOT EXISTS (
   SELECT 1 FROM planner_tasks AS busy
@@ -35,6 +44,24 @@ export function initPlannerSchema(db: Database): void {
     db.run("ALTER TABLE planner_runs ADD COLUMN keepSchedule INTEGER NOT NULL DEFAULT 0");
     db.run("DROP TRIGGER IF EXISTS finish_planner_run");
   }
+  // initPlannerSchema выполняется под BEGIN IMMEDIATE. Адрес старых задач не зависит
+  // от подключения бота. notify остаётся отдельным выбором локального баннера.
+  if (!columns.some((column) => column.name === "delivery")) {
+    db.run("DROP TRIGGER IF EXISTS finish_planner_run");
+    db.run("ALTER TABLE planner_runs ADD COLUMN delivery TEXT DEFAULT 'local'");
+    db.run("ALTER TABLE planner_runs ADD COLUMN recipient TEXT");
+    db.run("ALTER TABLE planner_runs ADD COLUMN telegram TEXT");
+    db.run("ALTER TABLE planner_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0");
+    db.run("ALTER TABLE planner_runs ADD COLUMN body TEXT");
+    db.run(`UPDATE planner_tasks SET spec = json_insert(spec, '$.delivery', 'local', '$.origin', 'local')
+      WHERE json_valid(spec)`);
+  }
+  db.run(`CREATE INDEX IF NOT EXISTS planner_sending ON planner_runs(pid)
+    WHERE telegram = 'sending'`);
+  db.run("DROP INDEX IF EXISTS planner_revocable");
+  db.run(
+    `CREATE INDEX IF NOT EXISTS planner_revocable_runs ON planner_runs(taskId) WHERE ${REVOCABLE}`,
+  );
   db.run("CREATE INDEX IF NOT EXISTS planner_runs_by_session ON planner_runs(sessionId)");
   db.run("CREATE INDEX IF NOT EXISTS planner_history ON planner_runs(at)");
   db.run(`CREATE INDEX IF NOT EXISTS planner_running ON planner_runs(startedAt)
@@ -44,7 +71,8 @@ export function initPlannerSchema(db: Database): void {
   db.run(`CREATE TRIGGER IF NOT EXISTS finish_planner_run AFTER UPDATE OF status ON planner_runs
     WHEN OLD.status = 'running' AND NEW.status <> 'running' BEGIN
       UPDATE planner_tasks SET runId = NULL, revision = revision + 1,
-        state = CASE WHEN OLD.keepSchedule = 0 AND nextAt IS NULL THEN 'done' ELSE state END
+        state = CASE WHEN OLD.keepSchedule = 0 AND nextAt IS NULL
+          AND (state <> 'paused' OR json_extract(spec,'$.deliveryIssue') IS NULL) THEN 'done' ELSE state END
       WHERE id = OLD.taskId AND runId = OLD.id;
     END`);
   db.run(`CREATE TRIGGER IF NOT EXISTS delete_session_planner AFTER DELETE ON sessions BEGIN
@@ -61,6 +89,25 @@ interface TaskRow {
   nextAt: number | null;
   revision: number;
   runId: string | null;
+}
+
+type DeliveryOutcome = Extract<TelegramDeliveryStatus, "sent" | "failed" | "unknown" | "revoked">;
+
+interface HistoryRow extends ScheduleRun {
+  delivery: ScheduleDelivery | null;
+  telegram: TelegramDeliveryStatus | null;
+  attempt: number;
+}
+
+function history({ delivery, telegram, attempt, ...run }: HistoryRow): ScheduleRun {
+  if (!delivery) return run;
+  const status = run.status === "ok" ? "sent" : run.status === "running" ? "pending" : "skipped";
+  run.deliveries = {
+    ...(delivery === "local" || delivery === "both" ? { local: status } : {}),
+    ...(delivery === "journal" ? { journal: status } : {}),
+    ...(telegram ? { telegram, attempt } : {}),
+  };
+  return run;
 }
 
 function decode({ spec, runId, ...row }: TaskRow): ScheduledTask {
@@ -97,11 +144,13 @@ export class PlannerStore {
           .all()
           .map(decode),
         history: this.db
-          .query<ScheduleRun, [number]>(
-            `SELECT id, taskId, sessionId, title, project, profile, at, status, detail
+          .query<HistoryRow, [number]>(
+            `SELECT id, taskId, sessionId, title, project, profile, at, status, detail,
+                    delivery, telegram, attempt
              FROM planner_runs ORDER BY at DESC, rowid DESC LIMIT ?`,
           )
-          .all(HISTORY_LIMIT),
+          .all(HISTORY_LIMIT)
+          .map(history),
       }))
       .deferred();
   }
@@ -174,9 +223,14 @@ export class PlannerStore {
   }
 
   /** Плановое время остаётся в истории. Для восстановления отсчитываем возраст от захвата. */
-  claim(task: ScheduledTask, nextAt: number | null, now: number): ScheduleRun | null {
+  claim(
+    task: ScheduledTask,
+    nextAt: number | null,
+    now: number,
+    duringRun?: string,
+  ): ScheduleRun | null {
     if (task.running || task.state !== "active" || task.nextAt === null) return null;
-    return this.start(task, now, { at: task.nextAt, nextAt });
+    return this.start(task, now, { at: task.nextAt, nextAt }, duringRun);
   }
 
   /** Ручной запуск повтора не расходует плановый интервал и не снимает паузу. */
@@ -189,18 +243,37 @@ export class PlannerStore {
     task: ScheduledTask,
     now: number,
     scheduled: { at: number; nextAt: number | null } | null,
+    duringRun?: string,
   ): ScheduleRun | null {
     return this.db
       .transaction(() => {
         // IMMEDIATE удерживает блокировку записи от проверки всей сессии до вставки запуска.
         const row = this.db
-          .query<TaskRow, [string, string, number, string, number | null]>(
+          .query<TaskRow, [string, string, number, string, number | null, string | null, number]>(
             `SELECT * FROM planner_tasks WHERE id = ? AND sessionId = ? AND revision = ?
-             AND state = ? AND nextAt IS ? AND ${SESSION_FREE}`,
+             AND state = ? AND nextAt IS ? AND runId IS NULL
+             AND CASE WHEN ?6 IS NULL THEN ${SESSION_FREE}
+               ELSE EXISTS (SELECT 1 FROM planner_runs WHERE id = ?6 AND pid = ?7
+                 AND sessionId = planner_tasks.sessionId AND status = 'running') END`,
           )
-          .get(task.id, task.sessionId, task.revision, task.state, task.nextAt);
+          .get(
+            task.id,
+            task.sessionId,
+            task.revision,
+            task.state,
+            task.nextAt,
+            duringRun ?? null,
+            process.pid,
+          );
         if (!row) return null;
         const current = decode(row);
+        // Исключение только для доставки без хода. Проверяем сохранённую задачу,
+        // а не переданный вызывающим кодом вид или флаг уведомления.
+        if (
+          duringRun !== undefined &&
+          (current.kind !== "reminder" || (current.notify && current.delivery !== "telegram"))
+        )
+          return null;
         const keepSchedule = !scheduled && current.rule.type !== "once";
         const nextAt = keepSchedule ? current.nextAt : (scheduled?.nextAt ?? null);
         const at = scheduled?.at ?? now;
@@ -210,12 +283,16 @@ export class PlannerStore {
             "UPDATE planner_tasks SET runId = ?, nextAt = ?, revision = revision + 1 WHERE id = ?",
           )
           .run(id, nextAt, task.id);
-        const { sessionId, title, project, profile } = current;
+        const { sessionId, title, project, profile, binding, delivery } = current;
+        const telegram =
+          delivery === "both" || delivery === "telegram"
+            ? (current.deliveryIssue ?? "pending")
+            : null;
         this.db
           .query(
             `INSERT INTO planner_runs(id, taskId, sessionId, title, project, profile, at, startedAt,
-              status, detail, pid, keepSchedule)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', '', ?, ?)`,
+              status, detail, pid, keepSchedule, delivery, recipient, telegram)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', '', ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
@@ -228,8 +305,11 @@ export class PlannerStore {
             now,
             process.pid,
             Number(keepSchedule),
+            delivery ?? null,
+            telegram && binding ? JSON.stringify(binding) : null,
+            telegram,
           );
-        return {
+        return history({
           id,
           taskId: task.id,
           sessionId,
@@ -239,21 +319,105 @@ export class PlannerStore {
           at,
           status: "running" as const,
           detail: "",
-        };
+          delivery: delivery ?? null,
+          telegram,
+          attempt: 0,
+        });
       })
       .immediate();
   }
 
-  finish(runId: string, status: "ok" | "error" | "skipped", detail: string): void {
+  /** Фиксируем результат и право на первую отправку одной записью до обращения к сети. */
+  finish(
+    runId: string,
+    status: "ok" | "error" | "skipped",
+    detail: string,
+    delivery?: { body: string } | "revoked" | "failed",
+  ): boolean {
+    const send = status === "ok" && typeof delivery === "object";
+    const result = this.db
+      .query<{ telegram: string | null }, [string, string, string, string | null, number, string]>(
+        `UPDATE planner_runs SET status = ?, detail = ?,
+         telegram = CASE WHEN telegram = 'pending' THEN ? ELSE telegram END,
+         body = CASE WHEN telegram = 'pending' THEN ? END,
+         attempt = CASE WHEN telegram = 'pending' THEN ? ELSE attempt END
+       WHERE id = ? AND status = 'running' RETURNING telegram`,
+      )
+      .get(
+        status,
+        detail,
+        send ? "sending" : typeof delivery === "string" ? delivery : "skipped",
+        send ? delivery.body : null,
+        Number(send),
+        runId,
+      );
+    return result?.telegram === "sending";
+  }
+
+  /** Поздняя квитанция предыдущей попытки не меняет следующую. Текст нужен лишь до успеха. */
+  delivered(runId: string, attempt: number, outcome: DeliveryOutcome): void {
     this.db
-      .query("UPDATE planner_runs SET status = ?, detail = ? WHERE id = ? AND status = 'running'")
-      .run(status, detail, runId);
+      .query(`UPDATE planner_runs SET telegram = ?,
+      body = CASE WHEN ? IN ('unknown', 'failed') THEN body END
+      WHERE id = ? AND attempt = ? AND telegram = 'sending'`)
+      .run(outcome, outcome, runId, attempt);
+  }
+
+  retryable(runId: string, attempt: number) {
+    const row = this.db
+      .query<{ taskId: string; recipient: string; body: string }, [string, number]>(
+        `SELECT taskId, recipient, body FROM planner_runs
+       WHERE id = ? AND status = 'ok' AND telegram IN ('unknown','failed')
+       AND attempt = ? AND recipient IS NOT NULL AND body IS NOT NULL`,
+      )
+      .get(runId, attempt);
+    if (!row) return null;
+    return {
+      taskId: row.taskId,
+      binding: ScheduleBinding.parse(JSON.parse(row.recipient)),
+      text: row.body,
+    };
+  }
+
+  retry(runId: string, attempt: number): boolean {
+    return (
+      this.db
+        .query(`UPDATE planner_runs SET telegram = 'sending', pid = ?, attempt = attempt + 1
+      WHERE id = ? AND status = 'ok' AND telegram IN ('unknown','failed')
+      AND attempt = ? AND body IS NOT NULL`)
+        .run(process.pid, runId, attempt).changes === 1
+    );
+  }
+
+  /** Отзыв касается и выполняющейся задачи. Пауза не превращает черновик в активируемый повтор. */
+  revoke(binding: Pick<ScheduleBinding, "id" | "version">, taskId?: string): number {
+    return this.db
+      .transaction(() => {
+        this.db
+          .query(`UPDATE planner_runs SET telegram = 'revoked', body = NULL
+        WHERE ${REVOCABLE} AND (?1 IS NULL OR taskId = ?1)
+        AND json_extract(recipient, '$.id') = ?2 AND (?3 = '*' OR json_extract(recipient, '$.version') = ?3
+          OR json_extract(recipient, '$.historyVersion') = ?3)`)
+          .run(taskId ?? null, binding.id, binding.version);
+        const pause = `state = 'active' AND (json_extract(spec,'$.origin') = 'telegram'
+        OR (json_extract(spec,'$.delivery') = 'telegram' AND json_extract(spec,'$.kind') = 'reminder'))`;
+        return this.db
+          .query(`UPDATE planner_tasks SET spec = json_set(spec,'$.deliveryIssue','revoked'),
+        state = CASE WHEN ${pause} THEN 'paused' ELSE state END,
+        nextAt = CASE WHEN ${pause} THEN NULL ELSE nextAt END, revision = revision + 1
+        WHERE state <> 'done' AND (?1 IS NULL OR id = ?1) AND json_extract(spec,'$.deliveryIssue') IS NULL
+        AND json_extract(spec,'$.binding.id') = ?2 AND (?3 = '*' OR json_extract(spec,'$.binding.version') = ?3
+          OR json_extract(spec,'$.binding.historyVersion') = ?3)`)
+          .run(taskId ?? null, binding.id, binding.version).changes;
+      })
+      .immediate();
   }
 
   recover(before: number): void {
     this.db
       .query(
-        `UPDATE planner_runs SET status = 'error', detail = ?
+        `UPDATE planner_runs SET status = 'error', detail = ?,
+         telegram = CASE WHEN telegram = 'pending' THEN 'skipped' ELSE telegram END
          WHERE status = 'running' AND startedAt < ?`,
       )
       .run(INTERRUPTED, before);
@@ -261,6 +425,14 @@ export class PlannerStore {
 
   /** Не полагаемся на системные часы. У запусков из старой схемы нет PID владельца. */
   recoverAbandoned(alive: (pid: number) => boolean): void {
+    const sending = this.db
+      .query<{ id: string; pid: number; attempt: number }, []>(
+        "SELECT id, pid, attempt FROM planner_runs WHERE telegram = 'sending'",
+      )
+      .all();
+    for (const { id, pid, attempt } of sending) {
+      if (!alive(pid)) this.delivered(id, attempt, "unknown");
+    }
     const runs = this.db
       .query<{ id: string; pid: number | null }, []>(
         "SELECT id, pid FROM planner_runs WHERE status = 'running'",

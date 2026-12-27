@@ -1,13 +1,24 @@
 /** @jsxImportSource react */
 import { type ScheduledTask, type ScheduleRun, scheduleTime } from "@luna/protocol";
+import { useState } from "react";
+import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Icon } from "../../components/Icon.tsx";
-import { accessLabel } from "../../lib/access.ts";
 import { PlanIcon } from "./AgendaList.tsx";
 import { afterApproval, clock, dayLabel, frequency, results } from "./agenda.ts";
+import {
+  deliveryReport,
+  external,
+  local,
+  recipientLabel,
+  scheduleAccess,
+  scheduleProfile,
+} from "./delivery.ts";
 import { preview, SchedulePreview } from "./SchedulePreview.tsx";
 
 export function Details({
   task,
+  visible,
+  recipient,
   now,
   busy,
   launch,
@@ -17,6 +28,8 @@ export function Details({
   edit,
 }: {
   task: ScheduledTask;
+  recipient: string | undefined;
+  visible: boolean;
   now: number;
   busy: boolean;
   launch: ScheduleRun | "accepted" | null;
@@ -28,6 +41,8 @@ export function Details({
   const { rule, state, zone } = task;
   const disabled = busy || task.running;
   const reminder = task.kind === "reminder";
+  const needsRecipient = task.origin === "telegram" || (reminder && task.delivery === "telegram");
+  const unavailable = !!task.deliveryIssue || (external(task.delivery) && !recipient);
   const time = rule.type === "cron" ? null : scheduleTime(rule, zone);
   const times =
     (state === "active" && task.nextAt !== null) || state === "draft"
@@ -52,11 +67,18 @@ export function Details({
         <p className="planner-text">{task.text}</p>
       </div>
       <p className="planner-muted">
-        {task.profile} · {task.project}
+        {scheduleProfile(task.profile, visible)} · {task.project}
         <br />
-        {reminder ? "Без обращения к модели" : accessLabel(task.access)} ·{" "}
-        {task.notify ? "Чат и уведомление" : "Только чат"}
+        {reminder ? "Без обращения к модели" : scheduleAccess(task.access, visible)} · Куда ·{" "}
+        {recipientLabel(task.delivery, visible)}
+        {recipient && ` · ${recipient}`}
+        {local(task.delivery) && task.notify && " · С уведомлением"}
       </p>
+      {task.deliveryIssue === "revoked" && (
+        <p className="planner-error" role="status">
+          Доступ отозван. Выберите получателя в настройках поручения.
+        </p>
+      )}
       {task.draftDelayMs ? (
         <p>{afterApproval(task.draftDelayMs)}</p>
       ) : (
@@ -78,6 +100,12 @@ export function Details({
           {launch !== "accepted" && (
             <>
               {results[launch.status]} · {clock(launch.at)}
+              {launch.deliveries && (
+                <>
+                  <br />
+                  {deliveryReport(launch, visible)}
+                </>
+              )}
               {launch.detail && (
                 <>
                   <br />
@@ -92,7 +120,7 @@ export function Details({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={disabled}
+          disabled={disabled || (needsRecipient && unavailable)}
           onClick={() => change("run")}
         >
           <PlanIcon name="play" />
@@ -103,7 +131,7 @@ export function Details({
         {state === "draft" ? (
           <button
             type="button"
-            disabled={disabled || typeof times === "string"}
+            disabled={disabled || unavailable || typeof times === "string"}
             className="btn btn--primary"
             onClick={() => change("approve")}
           >
@@ -116,7 +144,7 @@ export function Details({
         ) : (
           <button
             type="button"
-            disabled={disabled}
+            disabled={disabled || (state === "paused" && unavailable)}
             className="btn"
             onClick={() => change(state === "paused" ? "resume" : "pause")}
           >
@@ -149,16 +177,26 @@ export function Details({
 
 export function Result({
   run,
+  visible,
+  recipient,
+  busy,
+  retry,
   now,
   onOpenChat,
   openTask,
 }: {
   run: ScheduleRun;
+  visible: boolean;
+  recipient: string | undefined;
+  busy: boolean;
+  retry: ((attempt: number) => void) | undefined;
   now: number;
   onOpenChat: (id: string) => void;
   openTask: (() => void) | undefined;
 }) {
   const date = dayLabel(run.at, now);
+  const [asking, setAsking] = useState(false);
+  const { telegram, attempt } = run.deliveries ?? {};
   return (
     <div className="planner-body">
       <div>
@@ -167,10 +205,45 @@ export function Result({
         <p className="planner-muted">
           {date.name}, {date.stamp} · {clock(run.at)}
           <br />
-          {run.profile} · {run.project}
+          {scheduleProfile(run.profile, visible)} · {run.project}
         </p>
       </div>
       <p className="planner-text">{run.detail}</p>
+      {run.deliveries && <p>{deliveryReport(run, visible)}</p>}
+      {retry &&
+        recipient &&
+        run.status === "ok" &&
+        (telegram === "failed" || telegram === "unknown") &&
+        attempt !== undefined &&
+        attempt > 0 && (
+          <>
+            <button type="button" className="btn" disabled={busy} onClick={() => setAsking(true)}>
+              Повторить доставку в Telegram
+            </button>
+            {asking && (
+              <ConfirmDialog
+                title="Отправить результат ещё раз?"
+                message={
+                  <>
+                    <strong style={{ overflowWrap: "anywhere" }}>Telegram · {recipient}</strong>
+                    <p>
+                      {telegram === "unknown"
+                        ? "Telegram уже мог принять сообщение. При повторной отправке возможен дубликат. Задача заново не запустится."
+                        : "Луна отправит сохранённый результат в тот же чат без повторного запуска задачи."}
+                    </p>
+                  </>
+                }
+                confirmDisabled={busy}
+                confirmLabel="Отправить ещё раз"
+                onCancel={() => setAsking(false)}
+                onConfirm={() => {
+                  setAsking(false);
+                  retry(attempt);
+                }}
+              />
+            )}
+          </>
+        )}
       <button type="button" className="btn" onClick={() => onOpenChat(run.sessionId)}>
         <Icon name="chat" />
         Перейти в чат

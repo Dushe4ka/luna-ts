@@ -23,6 +23,16 @@ export function knownModels(provider: string): string[] {
   return Array.isArray(models) ? models.filter((m): m is string => typeof m === "string") : [];
 }
 
+/** Список без сети. Ручной ID и актуальный пресет могут опережать встроенный каталог. */
+export function fallbackModels(
+  provider: string,
+  spec: Pick<ProviderSpec, "defaultModel">,
+  selected?: string | null,
+): string[] {
+  const ids = [selected, spec.defaultModel, ...knownModels(provider)];
+  return [...new Set(ids.map((id) => id?.trim() ?? "").filter(Boolean))];
+}
+
 const ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models";
 const ANTHROPIC_VERSION = "2023-06-01";
 const GOOGLE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -174,9 +184,11 @@ export async function listModels(
 
   const base =
     spec.baseUrl ||
-    (Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, provider)
-      ? OPENAI_COMPATIBLE_BASE_URLS[provider]
-      : undefined);
+    (provider === "openai_chat"
+      ? OPENAI_COMPATIBLE_BASE_URLS.openai
+      : Object.hasOwn(OPENAI_COMPATIBLE_BASE_URLS, provider)
+        ? OPENAI_COMPATIBLE_BASE_URLS[provider]
+        : undefined);
   if (!base) return null;
   const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
   const data = await safeGetJson(`${base.replace(/\/+$/, "")}/models`, headers, fetchFn, timeout);

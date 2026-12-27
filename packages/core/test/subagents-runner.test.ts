@@ -645,6 +645,7 @@ describe("worktrees", () => {
       child,
       { specs },
     );
+    agent.policy.rememberAlways("execute:sleep 30");
     const session = newSession();
     const t0 = performance.now();
     for await (const ev of agent.run(session, { text: "go" })) {
@@ -847,6 +848,7 @@ describe("worktrees", () => {
     const { agent, runner } = makeParent(fx, [], child, {
       tools: [...builtinTools(), tool],
     });
+    agent.policy.rememberAlways("execute:echo changed > README.md");
     const result = await runner.run(agent, newSession(), "general-purpose", "work");
     expect(result.patch).toBeNull();
     expect(result.ok).toBe(false);

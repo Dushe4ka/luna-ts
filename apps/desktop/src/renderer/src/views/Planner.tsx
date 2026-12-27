@@ -4,9 +4,11 @@ import type { PlannerData, ScheduledTask } from "@luna/protocol";
 import { readable } from "@luna/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon.tsx";
+import { useChannel } from "../state/channel.ts";
 import { AgendaList } from "./planner/AgendaList.tsx";
 import type { Tab } from "./planner/agenda.ts";
 import { Details, Result } from "./planner/Details.tsx";
+import { destinations, external, type Recipient, telegramAccount } from "./planner/delivery.ts";
 import { Editor } from "./planner/Editor.tsx";
 import "./planner/planner.css";
 
@@ -74,6 +76,9 @@ function usePlanner(client: LunaClient) {
 
 export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initialTaskId }: Props) {
   const { data, now, failed, refresh, rememberCreated } = usePlanner(client);
+  const channel = useChannel(client);
+  const [filter, setFilter] = useState<Recipient>("all");
+  const recipient = !channel.visible && filter !== "all" && external(filter) ? "all" : filter;
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<Tab>("all");
   const [panel, setPanel] = useState<Panel | null>(null);
@@ -90,6 +95,8 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
   const run =
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
   const linked = run && data?.tasks.find((item) => item.id === run.taskId);
+  const status = channel.failed ? undefined : channel.status;
+  const retryAccount = telegramAccount(linked, status);
   const editing = panel?.kind === "edit";
   const panelTitle = editing
     ? panel.task
@@ -110,6 +117,7 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
   }, []);
   useEffect(() => {
     if (initialTaskId) {
+      setFilter("all");
       setTab("all");
       setQuery("");
       show({ kind: "task", id: initialTaskId });
@@ -255,6 +263,22 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
               <kbd>{/Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
             )}
           </div>
+          <select
+            className="planner-recipient"
+            aria-label="Получатель"
+            value={recipient}
+            onChange={(event) => {
+              setFilter(event.currentTarget.value as Recipient);
+              if (scroll.current) scroll.current.scrollTop = 0;
+              if (!editing && !busy) show(null);
+            }}
+          >
+            <option value="all">Все получатели</option>
+            <option value="local">{destinations.local}</option>
+            {channel.visible && <option value="telegram">{destinations.telegram}</option>}
+            {channel.visible && <option value="both">Оба канала</option>}
+            <option value="journal">{destinations.journal}</option>
+          </select>
         </header>
         <div ref={scroll} className="planner-scroll">
           <div className="planner-desk">
@@ -291,6 +315,8 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                 data={data}
                 tab={tab}
                 query={query}
+                recipient={recipient}
+                visible={channel.visible}
                 now={now}
                 selected={selected ?? undefined}
                 busy={busy || editing}
@@ -298,7 +324,10 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                   setTab(key);
                   if (!editing && !busy) show(null);
                 }}
-                onClear={clear}
+                onClear={() => {
+                  setFilter("all");
+                  clear();
+                }}
                 onSelect={(item) => {
                   if (!busy) show({ kind: "status" in item ? "run" : "task", id: item.id });
                 }}
@@ -354,6 +383,8 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
               client={client}
               sessionId={sessionId}
               task={panel.task}
+              channel={status}
+              checking={channel.checking}
               busy={busy}
               now={now}
               error={error}
@@ -370,6 +401,7 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                     show({ kind: "task", id: created.id });
                   }
                   setQuery("");
+                  setFilter("all");
                   setTab("all");
                 })
               }
@@ -392,7 +424,16 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
             </div>
           ) : run ? (
             <Result
+              key={JSON.stringify([run.id, run.deliveries?.attempt, linked?.binding, retryAccount])}
               run={run}
+              visible={channel.visible}
+              recipient={retryAccount}
+              busy={busy || channel.checking}
+              retry={
+                retryAccount
+                  ? (attempt) => void mutate(() => client.retryDelivery(run.id, attempt))
+                  : undefined
+              }
               now={now}
               onOpenChat={onOpenChat}
               openTask={linked ? () => show({ kind: "task", id: linked.id }) : undefined}
@@ -400,8 +441,10 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
           ) : task ? (
             <Details
               task={task}
+              visible={channel.visible}
+              recipient={telegramAccount(task, status)}
               now={now}
-              busy={busy}
+              busy={busy || (channel.checking && external(task.delivery))}
               onOpenChat={onOpenChat}
               launch={
                 launch?.taskId === task.id

@@ -111,11 +111,16 @@ export class ProjectIndex {
 
   /** Снимает доверие (строка остаётся, `last_opened` сохраняется); ошибка базы — {@link LunaError}. */
   untrust(path: AbsPath): void {
+    this.untrustStored(key(path));
+  }
+
+  /** Удаление по ключу из list(). Папку могли перенести или заменить ссылкой. */
+  untrustStored(path: string): void {
     const fail = (why: string) =>
       new LunaError(`cannot remove folder trust: database ${this.dbPath} is unavailable (${why})`);
     if (this.db === null) throw fail(this.openError ?? "not open");
     try {
-      this.db.query("UPDATE luna_projects SET trusted_at = NULL WHERE path = ?").run(key(path));
+      this.db.query("UPDATE luna_projects SET trusted_at = NULL WHERE path = ?").run(path);
     } catch (err) {
       throw fail(reason(err));
     }

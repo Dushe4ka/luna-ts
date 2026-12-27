@@ -413,7 +413,10 @@ test("4б. кнопка копирует блок кода в системный
     await send("Расскажи про проект");
     const copy = feed().getByRole("button", { name: "Копировать", exact: true });
     await expect(copy).toBeVisible();
-    expect((await copy.boundingBox())?.width).toBeLessThanOrEqual(44);
+    await expect(page.getByRole("button", { name: "Отправить", exact: true })).toBeVisible();
+    await expect
+      .poll(async () => (await copy.boundingBox())?.width ?? Infinity)
+      .toBeLessThanOrEqual(44);
     const codePadding = await feed()
       .locator(".md-code pre")
       .evaluate((block) => {

@@ -123,6 +123,20 @@ export function materialsName(created: number, title: string): string {
   return `${date} ${clean || "беседа"}`;
 }
 
+/** Сравниваем реальные пути, включая домашнюю папку процесса и профиль Windows. */
+export function homeOrRoot(real: AbsPath, env: Env): boolean {
+  return (
+    dirname(real) === real ||
+    [env.HOME, env.USERPROFILE, homedir()].some((home) => home && real === toAbsPath(resolve(home)))
+  );
+}
+
+export class PersonalDirError extends Error {
+  constructor(readonly code: "personal_dir_unsafe" | "personal_dir_changed") {
+    super(code);
+  }
+}
+
 /**
  * Создать папку при явном выборе «Личного». Клиентам нужен свежий список проектов
  * только при появлении папки или первой выдаче доверия.
@@ -130,9 +144,15 @@ export function materialsName(created: number, title: string): string {
 export function ensurePersonal(
   env: Env,
   index: ProjectIndex,
+  expectedPersonalDir?: string,
 ): { workdir: AbsPath; changed: boolean } {
   const dir = personalDir(env);
   const expected = toAbsPath(dir);
+  if (homeOrRoot(expected, env)) throw new PersonalDirError("personal_dir_unsafe");
+  // Клиент передаёт уже раскрытый путь. Повторное раскрытие после подмены
+  // родителя симлинком подменило бы и подтверждённое пользователем значение.
+  if (expectedPersonalDir !== undefined && expectedPersonalDir !== expected)
+    throw new PersonalDirError("personal_dir_changed");
   const created = mkdirSync(dir, { recursive: true, mode: 0o700 });
   const real = toAbsPath(dir);
   if (!lstatSync(dir).isDirectory() || real !== expected) {

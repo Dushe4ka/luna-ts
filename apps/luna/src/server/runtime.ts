@@ -7,7 +7,8 @@
  * сессии — на `/model`, `/provider` или `/reload`. Ходы идут в `AgentManager` приложения;
  * здесь — только состояние сессии вокруг них.
  */
-import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -62,6 +63,10 @@ import { sessionThread } from "./session-threads.ts";
 
 type Env = Record<string, string | undefined>;
 
+// Политика, Workspace и дочерние задачи читают один и тот же геттер доступа.
+// Ограничение следует за асинхронной работой хода, включая его фоновые задачи.
+const askOnly = new AsyncLocalStorage<SessionRuntime | null>();
+
 /** Состояния запуска, в которых сессия считается идущей. */
 export const LIVE: ReadonlySet<string> = new Set(["queued", "running", "waiting"]);
 
@@ -88,6 +93,10 @@ export class AsyncLock {
   /** Занята ли блокировка (или ждёт ли её кто-то). */
   get locked(): boolean {
     return this.held > 0;
+  }
+
+  whenReleased(): Promise<void> {
+    return this.tail;
   }
 
   /** Выполнить `fn` под блокировкой. */
@@ -311,6 +320,8 @@ export class SessionRuntime {
   private readonly waitListeners = new Set<(waiting: boolean) => void>();
   /** Последний удачно прочитанный конфиг (для pipeline хода); `null` — ещё не было. */
   private lastGood: LunaConfig | null = null;
+  /** Версия выбора для одноразовых подтверждений в Telegram. */
+  accessRevision: string = randomUUID();
   /** Уровень доступа из конфига при последнем удачном чтении (без уровня сессии). */
   private lastConfigAccess: AccessLevel | null = null;
   /** Уровень доступа из конфига, закреплённый подготовкой хода ({@link beginTurn}). */
@@ -633,12 +644,17 @@ export class SessionRuntime {
     );
   }
 
+  withChannelAccess<T>(access: "ask" | "full" | "session", run: () => T): T {
+    return askOnly.run(access === "ask" ? this : null, run);
+  }
+
   /**
    * Уровень доступа для политики и рабочей папки агента: уровень сессии (`/access` действует
    * сразу), иначе уровень из конфига, закреплённый подготовкой хода; до первого хода — из
    * конфига сейчас.
    */
   turnAccess(): AccessLevel {
+    if (askOnly.getStore() === this) return "ask";
     return this.state.access ?? this.turnConfigAccess ?? this.displayConfig().access;
   }
 
@@ -695,8 +711,15 @@ export class SessionRuntime {
 
   /** Уровень доступа этой сессии (`null` — из конфига); сохраняется в состоянии сессии. */
   setAccess(level: AccessLevel | null): void {
+    const previous = this.state.access;
     this.state.access = level;
-    this.save();
+    try {
+      this.store.save(this.state, true);
+      if (previous !== level) this.accessRevision = randomUUID();
+    } catch (error) {
+      this.state.access = previous;
+      throw error;
+    }
   }
 
   /** Провайдер, модель и уровень доступа этой сессии поверх конфига проекта. */

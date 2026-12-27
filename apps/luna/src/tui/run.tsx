@@ -4,7 +4,7 @@
  *
  * Порядок:
  * 1. Разбор флагов; stdin и stdout — терминал, иначе подсказка про `luna run` и код 2.
- * 2. Доверие папки (`ensureTrusted`) — до чтения проектных настроек.
+ * 2. Первый запуск без проекта. Доверие — до чтения проектных настроек.
  * 3. Конфиг, провайдер, модель и ключ проверяются заранее (`buildProvider`): ошибка —
  *    `luna: <сообщение>` и код 2, сервер не запускается.
  * 4. `--resume` / `--continue` — выбор сессии по журналу (Python `_resolve_resume`).
@@ -12,27 +12,32 @@
  * 6. `detectDark()` → `resolveTheme` → `createCliRenderer` (R3) → `LunaApp`; ждать выхода,
  *    `renderer.destroy()` восстанавливает терминал на любом пути выхода.
  *
- * OpenTUI и React грузятся только в `launchTui`: проверки и ошибки до запуска их не трогают,
+ * OpenTUI и React грузятся только при показе мастера или в `launchTui`,
  * а `luna --version` не грузит этот модуль вовсе.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { LunaClient, ServerError } from "@luna/client";
+import { ServerError } from "@luna/client";
 import {
   type AccessLevel,
   conversations,
   EventLog,
+  ProjectIndex,
   type SessionInfo,
   toAbsPath,
+  userConfigDir,
+  userStateDir,
   Workspace,
 } from "@luna/core";
 import type { CliRenderer, CliRendererConfig } from "@opentui/core";
 import type { ReactNode } from "react";
 import { ACCESS_FLAG_ERROR, flagAccess, sessionAccess } from "../access.ts";
+import { launchModel, profile, ready, type Selection } from "../cli/setup-profile.ts";
+import { clientAt, interactiveServer, terminal } from "../cli/wizard.ts";
 import {
   type CliDeps,
+  chooseWorkspace,
   confirmFullAccess,
-  defaultConnect,
   ensureTrusted,
   errorText,
   keyWarning,
@@ -40,8 +45,8 @@ import {
   type ServerAddress,
 } from "../cli.ts";
 import { type LunaConfig, loadConfig } from "../config/config.ts";
-import { buildProvider, mergeProviders } from "../config/providers.ts";
-import { bypassProxyForLocal } from "../noproxy.ts";
+import { mergeProviders } from "../config/providers.ts";
+import { homeOrRoot, personalDir } from "../server/personal.ts";
 import { CANCEL_SIGNALS, SIGNAL_EXIT } from "../signals.ts";
 import { dbPath as appDbPath } from "../store.ts";
 import { detectDark } from "../ui/termbg.ts";
@@ -86,15 +91,25 @@ function parseTuiArgs(argv: string[]) {
   });
 }
 
-/** Терминал ли stdin и stdout (TUI рисует в stdout). */
-const isTerminal = (deps: CliDeps): boolean =>
-  deps.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
+function trusted(deps: CliDeps, dbPath: string): boolean {
+  const index = new ProjectIndex(dbPath, { readonly: true });
+  try {
+    return index.isTrusted(toAbsPath(resolve(deps.cwd)));
+  } finally {
+    index.close();
+  }
+}
 
 /**
  * Точка входа TUI. Возвращает код выхода: 0 — обычный выход, 130 — двойной Ctrl+C, 2 — нет
  * терминала, плохие флаги, провайдер или сессия, 1 — недоверенная папка или сбой сервера.
  */
-export async function runTui(argv: string[], deps: CliDeps, usage: string): Promise<number> {
+export async function runTui(
+  argv: string[],
+  deps: CliDeps,
+  usage: string,
+  selected?: Selection,
+): Promise<number> {
   let values: ReturnType<typeof parseTuiArgs>["values"];
   try {
     ({ values } = parseTuiArgs(argv));
@@ -110,21 +125,66 @@ export async function runTui(argv: string[], deps: CliDeps, usage: string): Prom
     deps.err(`${ACCESS_FLAG_ERROR}\n`);
     return 2;
   }
-  if (!isTerminal(deps)) {
+  if (!terminal(deps)) {
     deps.err(`${NEEDS_TERMINAL}\n`);
     return 2;
   }
   const dbPath = appDbPath(deps.env);
-  if (!(await ensureTrusted(deps, dbPath))) return 1;
+  const resume = values.continue || values.resume !== undefined;
+  // Явный ID личного чата не даёт прав на папку, из которой запущен терминал.
+  // Номер и --continue по-прежнему относятся только к выбранной папке.
+  const exact =
+    values.resume === undefined || sessionNumber(values.resume)
+      ? null
+      : sessionById(dbPath, values.resume);
+  let personal =
+    homeOrRoot(toAbsPath(resolve(deps.cwd)), deps.env) ||
+    (exact !== null && exact.workdir === toAbsPath(personalDir(deps.env)));
+  const automatic = !resume && !values.provider && !values.model;
+  if (automatic && (personal || !trusted(deps, dbPath))) {
+    if (!selected) {
+      let user: LunaConfig | undefined;
+      try {
+        user = profile(deps.env);
+      } catch {
+        // Восстановление профиля тоже не требует доступа к проекту.
+      }
+      if (!user || !ready(user, deps.env)) {
+        const result = await (await import("../cli/setup.ts")).configure(deps, user);
+        if (!result) return 130;
+        if (result.action === "save") return 0;
+        selected = result.selection;
+      }
+    }
+    if (selected) personal = true;
+  }
+  if (!personal) {
+    const choice = await chooseWorkspace(deps, dbPath, !resume);
+    if (!choice) return 1;
+    personal = choice === "personal";
+  }
   if (access === "full" && !(await confirmFullAccess(deps))) return 1;
   try {
-    const config = resolveConfig(deps, { ...values, access });
+    let config: LunaConfig;
+    try {
+      config = resolveConfig(deps, { ...values, ...selected, access }, personal);
+    } catch (err) {
+      if (!(err instanceof TuiExit) || !automatic || selected || personal) throw err;
+      const result = await (await import("../cli/setup.ts")).configure(deps);
+      if (!result) return 130;
+      if (result.action === "save") return 0;
+      config = resolveConfig(deps, { ...result.selection, access }, false);
+    }
     const workdir = config.workdir;
-    const resumed =
-      values.continue || values.resume !== undefined
-        ? pickSession(dbPath, workdir, values.resume ?? null)
-        : null;
-    return await openTui(deps, config, resumed, access);
+    if (personal) {
+      if (homeOrRoot(toAbsPath(workdir), deps.env))
+        throw new TuiExit("luna: укажите отдельную папку для личных чатов.", 2);
+      const managed = join(toAbsPath(userStateDir(deps.env)), "personal");
+      if (workdir !== managed && !(await ensureTrusted({ ...deps, cwd: workdir }, dbPath)))
+        return 1;
+    }
+    const resumed = resume ? pickSession(dbPath, workdir, values.resume ?? null, exact) : null;
+    return await openTui(deps, config, resumed, access, personal);
   } catch (err) {
     if (!(err instanceof TuiExit)) throw err;
     deps.err(`${err.message}\n`);
@@ -143,24 +203,26 @@ function resolveConfig(
     model?: string | undefined;
     access?: AccessLevel | undefined;
   },
+  personal: boolean,
 ): LunaConfig {
   let config: LunaConfig;
+  const cwd = personal ? userConfigDir(deps.env) : deps.cwd;
   try {
     config = loadConfig({
       cli: { provider: values.provider, model: values.model, access: values.access },
       env: deps.env,
-      cwd: deps.cwd,
+      cwd,
     });
     // --provider без --model: модель из конфига принадлежит прежнему провайдеру
     if (values.provider && !values.model) {
-      const base = loadConfig({ env: deps.env, cwd: deps.cwd });
+      const base = loadConfig({ env: deps.env, cwd });
       if (base.provider !== config.provider) config = { ...config, model: null };
     }
   } catch (err) {
     throw new TuiExit(`luna: ${errorText(err)}`, 2);
   }
   for (const warning of config.warnings) deps.err(`warning: ${warning}\n`);
-  if (resolve(deps.cwd, config.workdir) !== resolve(deps.cwd)) {
+  if (!personal && resolve(deps.cwd, config.workdir) !== resolve(deps.cwd)) {
     deps.err(
       `warning: luna ignores the workdir '${config.workdir}' ([agent] workdir / ` +
         "LUNA_WORKDIR) and works in the current folder\n",
@@ -169,14 +231,29 @@ function resolveConfig(
   let model: string;
   try {
     // ошибка провайдера, модели или ключа — сразу, а не внутри сервера
-    ({ model } = buildProvider(config.provider, config.model, {
-      env: deps.env,
-      registry: mergeProviders(config.customProviders),
-    }));
+    model = launchModel(config, deps.env);
   } catch (err) {
     throw new TuiExit(`luna: ${errorText(err)}`, 2);
   }
-  return { ...config, model, workdir: new Workspace(deps.cwd).root };
+  return {
+    ...config,
+    model,
+    workdir: personal ? toAbsPath(personalDir(deps.env)) : new Workspace(deps.cwd).root,
+  };
+}
+
+/** В `luna sessions` до 100 разговоров. Длинный ID может состоять только из цифр. */
+function sessionNumber(value: string): boolean {
+  return /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 100;
+}
+
+function sessionById(dbPath: string, id: string): SessionInfo | null {
+  const log = new EventLog(dbPath);
+  try {
+    return log.info(id);
+  } finally {
+    log.close();
+  }
 }
 
 /**
@@ -185,25 +262,25 @@ function resolveConfig(
  * от Python неизвестный id — ошибка, а не пустой разговор под этим id; выбор без значения —
  * `/sessions` внутри TUI.
  */
-function pickSession(dbPath: string, workdir: string, resume: string | null): string {
-  const log = new EventLog(dbPath);
-  let rows: SessionInfo[];
-  let known: SessionInfo | null = null;
+function pickSession(
+  dbPath: string,
+  workdir: string,
+  resume: string | null,
+  known: SessionInfo | null,
+): string {
   const abs = toAbsPath(workdir);
-  try {
-    rows = conversations(log, abs);
-    if (resume !== null) known = log.info(resume);
-  } finally {
-    log.close();
-  }
-  if (resume === null) {
-    const latest = rows[0];
-    if (latest === undefined) throw new TuiExit("luna: no previous session for this directory", 2);
-    return latest.id;
-  }
-  if (/^\d+$/.test(resume)) {
-    const row = rows[Number(resume) - 1];
-    if (row !== undefined) return row.id;
+  if (resume === null || sessionNumber(resume)) {
+    const log = new EventLog(dbPath);
+    try {
+      const position = resume === null ? 1 : Number(resume);
+      const row = conversations(log, abs, position)[position - 1];
+      if (row) return row.id;
+      if (resume === null) throw new TuiExit("luna: no previous session for this directory", 2);
+      const byId = log.info(resume);
+      if (byId?.workdir === abs) return byId.id;
+    } finally {
+      log.close();
+    }
   }
   if (known !== null && known.workdir === abs) return known.id;
   throw new TuiExit(`luna: no session '${resume}' in this directory`, 2);
@@ -215,10 +292,13 @@ async function openTui(
   config: LunaConfig,
   resumed: string | null,
   access: AccessLevel | undefined,
+  personal: boolean,
 ) {
   let server: ServerAddress;
+  let client: ReturnType<typeof clientAt>;
   try {
-    server = await (deps.connect ?? defaultConnect)(deps.env, (text) => deps.err(`${text}\n`));
+    server = await interactiveServer(deps);
+    client = clientAt(deps, server);
   } catch (err) {
     throw new TuiExit(`luna: cannot start the local server: ${errorText(err)}`, 1);
   }
@@ -231,20 +311,37 @@ async function openTui(
   );
   if (warning !== null) deps.err(warning);
   for (const text of placeWarnings(deps.env, server)) deps.err(text);
-  // клиент идёт на 127.0.0.1 с bearer-токеном: мимо `HTTP_PROXY` (см. JSDoc `LunaClient`)
-  bypassProxyForLocal(process.env);
-  const client = new LunaClient({ baseUrl: server.url, token: server.token });
   try {
     let sessionId = resumed;
     if (sessionId === null) {
       try {
-        sessionId = await client.createSession(config.workdir, {
+        const options = {
           provider: config.provider,
           ...(config.model ? { model: config.model } : {}),
           ...sessionAccess(config, access),
-        });
+        };
+        if (personal) {
+          const settings = await client.getSettings();
+          if (!settings.personal_dir || toAbsPath(settings.personal_dir) !== config.workdir) {
+            throw new TuiExit("luna: проверьте папку личных чатов на сервере.", 1);
+          }
+          const created = await client.createPersonalSession({
+            ...options,
+            expectedPersonalDir: config.workdir,
+          });
+          if (toAbsPath(created.workdir) !== config.workdir)
+            throw new TuiExit("luna: папка личных чатов изменилась. Повторите запуск.", 1);
+          sessionId = created.id;
+          config = { ...config, workdir: created.workdir };
+        } else {
+          sessionId = await client.createSession(config.workdir, options);
+        }
       } catch (err) {
         if (!(err instanceof ServerError)) throw err;
+        if (err.code === "personal_dir_changed")
+          throw new TuiExit("luna: папка личных чатов изменилась. Повторите запуск.", 1);
+        if (err.code === "personal_dir_unsafe")
+          throw new TuiExit("luna: укажите отдельную папку для личных чатов.", 2);
         throw new TuiExit(`luna: ${err.message}`, 1);
       }
     } else if (access !== undefined) {
@@ -273,6 +370,7 @@ async function openTui(
         provider: config.provider,
         model: config.model,
         themeChoice: config.theme,
+        language: config.language,
         darkTerminal: dark,
         motion: config.motion,
         env: deps.env,

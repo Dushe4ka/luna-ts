@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { QueueAction } from "@luna/protocol";
 import type { BrowserWindow, IpcMainEvent } from "electron";
 import {
   MAX_ORB_FILE,
@@ -56,6 +57,7 @@ export function createOrbHost(
   let pendingFiles: OrbFile[] | undefined;
   let pendingError = "";
   let chatReady = false;
+  let queueState: Extract<OrbCommand, { type: "queueState" }> = { type: "queueState", view: null };
   let panelReady = false;
   let receipt: string | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -65,6 +67,8 @@ export function createOrbHost(
   }
   function chatGone() {
     chatReady = false;
+    queueState = { type: "queueState", view: null };
+    send(windows.get("panel"), queueState);
     if (receipt)
       send(windows.get("panel"), {
         type: "problem",
@@ -230,6 +234,10 @@ export function createOrbHost(
         case "collapse":
           if (state.prefs.enabled) controller.collapse();
           break;
+        case "queueState":
+          queueState = c;
+          send(windows.get("panel"), c);
+          break;
         case "profileResult":
           send(windows.get("panel"), c);
           break;
@@ -254,6 +262,7 @@ export function createOrbHost(
       publish();
       if (fromPanel) {
         panelReady = true;
+        send(windows.get("panel"), queueState);
         if (pendingError) {
           send(windows.get("panel"), { type: "fileError", message: pendingError });
           pendingError = "";
@@ -357,6 +366,22 @@ export function createOrbHost(
       case "paste":
         if (state.view === "input" && e.sender.isFocused()) e.sender.paste();
         break;
+      case "queueRefresh":
+        if (chatReady && !state.paused) send(main, { type: "queueRefresh" });
+        break;
+      case "queueAction": {
+        if (
+          !chatReady ||
+          state.paused ||
+          !queueState.view?.queue ||
+          queueState.view.queue.sessionId !== c.sessionId
+        )
+          return;
+        const action = QueueAction.safeParse(c.action);
+        if (action.success && action.data.action !== "send" && action.data.action !== "mode")
+          send(main, { type: "queueAction", sessionId: c.sessionId, action: action.data });
+        break;
+      }
       case "send":
         if (!chatReady || receipt || typeof c.id !== "string" || !c.id) {
           send(windows.get("panel"), {
@@ -367,6 +392,11 @@ export function createOrbHost(
         }
         if (
           state.paused ||
+          (c.now !== undefined && typeof c.now !== "boolean") ||
+          (c.expectedMode !== undefined &&
+            c.expectedMode !== "queue" &&
+            c.expectedMode !== "interrupt") ||
+          (c.sessionId !== undefined && c.sessionId !== queueState.view?.queue?.sessionId) ||
           typeof c.text !== "string" ||
           c.text.length > 100000 ||
           !validFiles(c.attachments)

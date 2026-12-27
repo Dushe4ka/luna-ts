@@ -4,10 +4,11 @@
 // вид — настройки окна. Esc и «Назад» возвращают в «Мастерскую».
 import type { LunaClient } from "@luna/client";
 import type { ProfileCard } from "@luna/protocol";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useContext, useEffect, useRef } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { Icon } from "../components/Icon.tsx";
 import type { AppearanceApi } from "../state/appearance.ts";
+import { ChannelOffline, useChannel } from "../state/channel.ts";
 import { useTaskState } from "../state/commands.ts";
 import type { OpenTask } from "../state/projects.ts";
 import { useSettings } from "../state/settings.ts";
@@ -20,6 +21,7 @@ import { Offline } from "./settings/Offline.tsx";
 import { Preview } from "./settings/Preview.tsx";
 import { Profiles } from "./settings/Profiles.tsx";
 import { Projects } from "./settings/Projects.tsx";
+import { Telegram } from "./settings/Telegram.tsx";
 
 export type SettingsSection =
   | "guide"
@@ -29,6 +31,7 @@ export type SettingsSection =
   | "offline"
   | "access"
   | "projects"
+  | "telegram"
   | "preview"
   | "appearance";
 
@@ -39,6 +42,7 @@ export const SECTIONS: readonly { id: SettingsSection; label: string }[] = [
   { id: "profiles", label: "Профили агентов" },
   { id: "extensions", label: "Плагины" },
   { id: "projects", label: "Проекты" },
+  { id: "telegram", label: "Telegram" },
   { id: "preview", label: "Предпросмотр" },
   { id: "appearance", label: "Внешний вид" },
   { id: "guide", label: "Быстрый старт" },
@@ -114,6 +118,9 @@ export function Settings({
   }
   const extensionsButton = useRef<HTMLButtonElement>(null);
   const { settings, error, patch } = useSettings(showProfilePanel ? null : client);
+  const offline = useContext(ChannelOffline);
+  const online = showProfilePanel ? offline === false : !error && settings?.offline === false;
+  const channel = useChannel(online && section !== "welcome" ? client : null);
 
   // Esc закрывает настройки, если поверх нет диалога (у диалога свой Esc)
   useEffect(() => {
@@ -170,6 +177,16 @@ export function Settings({
     case "projects":
       panel = <Projects client={client} />;
       break;
+    case "telegram":
+      panel =
+        client && channel.visible && channel.status ? (
+          <Telegram client={client} bridge={bridge} channel={channel} status={channel.status} />
+        ) : (
+          <p className="st-hint" role="status">
+            Настройки канала недоступны.
+          </p>
+        );
+      break;
     case "preview":
       panel = <Preview client={client} />;
       break;
@@ -201,7 +218,7 @@ export function Settings({
         )}
         <div className="settings__layout">
           <nav className="settings__nav" aria-label="Разделы настроек">
-            {SECTIONS.map((item) => (
+            {SECTIONS.filter((item) => item.id !== "telegram" || channel.visible).map((item) => (
               <button
                 key={item.id}
                 ref={item.id === "extensions" ? extensionsButton : undefined}

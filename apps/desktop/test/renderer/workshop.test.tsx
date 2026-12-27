@@ -273,6 +273,111 @@ async function mountComposer(withPrevious = true) {
   return { ...fake, view, gate, sent, commands, box, type, create, enter, open };
 }
 
+test("session_status после /access или смены с телефона обновляет открытый чат даже при idle", async () => {
+  const { view, client, stream, gate, open, box, commands } = await mountComposer();
+  await act(async () => gate.resolve("new"));
+  let access = "ask";
+  let requests = 0;
+  Object.assign(client, {
+    state: async () => {
+      requests++;
+      return { access, model: "local" };
+    },
+  });
+  const status = (id: string, level: string) =>
+    stream.push({ event: "session_status", session: task(id, SHOP, "idle", { access: level }) });
+  status("old", access);
+  await settle();
+  await open("old");
+  await settle();
+  const badge = () => view.getByRole("button", { name: /^Доступ:/ });
+  const panel = view.getByRole("complementary", { name: "О задаче" });
+  expect(badge().textContent).toContain("Запрашивать разрешение");
+  fireEvent.click(badge());
+  const menu = within(view.getByRole("menu", { name: "Как подтверждать действия Luna?" }));
+  const checked = () => menu.getByRole("menuitemradio", { checked: true }).textContent;
+  expect(checked()).toContain("Запрашивать разрешение");
+  const before = requests;
+  status("another", "full");
+  status("old", access);
+  await settle();
+  expect(requests).toBe(before);
+  expect(checked()).toContain("Запрашивать разрешение");
+  access = "full";
+  status("old", access);
+  await settle();
+  expect(badge().textContent).toContain("Полный доступ");
+  expect(checked()).toContain("Полный доступ");
+  expect(panel.textContent).toContain("Полный доступ");
+  expect(view.container.querySelector(".composer__field--full")).toBeTruthy();
+  const after = requests;
+  status("old", access);
+  await settle();
+  expect(requests).toBe(after);
+  access = "auto";
+  status("old", access);
+  await settle();
+  expect(badge().textContent).toContain("Подтверждать за меня");
+  expect(checked()).toContain("Подтверждать за меня");
+  expect(panel.textContent).toContain("Подтверждать за меня");
+  expect(view.container.querySelector(".composer__field--full")).toBeNull();
+  access = "ask";
+  stream.push({ event: "settings_changed" });
+  await settle();
+  expect(checked()).toContain("Запрашивать разрешение");
+  expect(box().value).toBe("Старый черновик");
+  expect(commands).toEqual([]);
+});
+
+test("очередь меняется только по ревизии открытого чата даже при неизменном idle", async () => {
+  const { client, stream, gate, view, open, box } = await mountComposer();
+  await act(async () => gate.resolve("new"));
+  let reads = 0;
+  Object.assign(client, {
+    messageQueue: async (sessionId: string) => ({
+      sessionId,
+      mode: "queue",
+      paused: false,
+      items: [
+        { id: 1, source: "telegram", content: `сообщение ${++reads}`, attachments: 2, now: false },
+      ],
+    }),
+    queueAction: async () => {
+      throw new Error("unexpected");
+    },
+  });
+  await open("old");
+  await settle();
+  const status = (id: string, queueRevision: number) =>
+    stream.push({ event: "session_status", session: task(id, SHOP, "idle", { queueRevision }) });
+  fireEvent.click(view.getByRole("button", { name: "В очереди · 1", expanded: false }));
+  expect(view.getByText("сообщение 1")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Изменить" }));
+  const edit = view.getByRole("textbox", {
+    name: "Текст сообщения в очереди",
+  }) as HTMLTextAreaElement;
+  edit.focus();
+  fireEvent.change(edit, { target: { value: "локально" } });
+  fireEvent.keyUp(edit, { key: "Unidentified" });
+  fireEvent.click(view.getByRole("button", { name: "В очереди · 1", expanded: true }));
+  status("old", 1);
+  await settle();
+  fireEvent.click(view.getByRole("button", { name: "В очереди · 1", expanded: false }));
+  expect(view.getByRole("textbox", { name: "Текст сообщения в очереди" })).toBe(edit);
+  expect(edit.value).toBe("локально");
+  expect(view.getByText(/Сообщение в очереди изменилось/)).toBeTruthy();
+  expect(view.queryByRole("button", { name: "Сохранить" })).toBeNull();
+  expect(view.getByText("сообщение 2")).toBeTruthy();
+  status("old", 1);
+  status("another", 2);
+  await settle();
+  expect(reads).toBe(2);
+  status("old", 2);
+  await settle();
+  expect(view.getByText("сообщение 3")).toBeTruthy();
+  expect(box().value).toBe("Старый черновик");
+});
+
 describe("Набор во время создания задачи", () => {
   test("без открытого чата можно сразу набирать текст до получения первого id", async () => {
     const { gate, sent, box, type, enter } = await mountComposer(false);

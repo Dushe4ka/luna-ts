@@ -380,7 +380,8 @@ describe("RuntimeRegistry / SessionRuntime", () => {
       expect(old.slotProjectRoot).toBe(wd);
       await old.bundle();
       await old.rebuild();
-      expect(list).toHaveBeenCalledTimes(1);
+      // Даже для старого чата достаточно одного поиска по индексу рабочих копий.
+      expect(list).not.toHaveBeenCalled();
     } finally {
       hold();
       list.mockRestore();

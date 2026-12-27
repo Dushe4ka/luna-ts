@@ -8,11 +8,14 @@
  * конца, пишется в журнал, а его завершение выполняет `afterTurn`. Подтверждения — обычный
  * JSON-вызов (`POST /approve`); открытый поток продолжается.
  */
+
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  type Agent,
   type AgentManager,
   argsPreview,
+  cleanProviderCitations,
   decisionFromWire,
   EVENT_BUFFER,
   type EventRecord,
@@ -26,9 +29,12 @@ import {
   type RunnableAgent,
   type Session,
   SourceLedger,
+  sourceAccess,
   splitlines,
   strip,
   type TaskInfo,
+  type Tool,
+  type TurnInput,
 } from "@luna/core";
 import {
   AnswerSources,
@@ -55,15 +61,26 @@ import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { ATTACHMENT_TEXT_LIMIT } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
+import { ScheduleDeliveryError, scheduleTool } from "../extensions/schedule.ts";
+import { scheduleManagementTools } from "../extensions/schedule-management.ts";
 import { attachmentBudget } from "../materials/passages.ts";
 import { discardStaleSearchCursor } from "../materials/search.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
+import { approvalCall, approvalEvent } from "./channel-decisions.ts";
 import { ocrContext } from "./ocr-input.ts";
-import { restorePersonal } from "./personal.ts";
+import { personalKey, restorePersonal } from "./personal.ts";
+import {
+  type ChannelPlannerContext,
+  localNotice,
+  type PlannerResult,
+  remoteSession,
+  toTelegram,
+} from "./planner-delivery.ts";
 import { hasHistory } from "./profiles.ts";
 import {
   attachmentContext,
+  isChatSession,
   LIVE,
   relevel,
   runtimeFor,
@@ -218,9 +235,203 @@ function submissionReplay(
   return Response.json({ error: "submission_exists", submission: previous }, { status: 409 });
 }
 
-type Started = { runtime: SessionRuntime; info: RunInfo };
+type Started = { runtime: SessionRuntime; info: RunInfo; report?: { text: string } };
 /** Итог подготовки и старта: запуск, ответ-отказ или строка ошибки подготовки. */
 type Launched = Started | Response | string;
+
+// runtime.lock допускает одну подготовку. Сигнал runtime.cancelPreparation()
+// действует только до конца bundle(), здесь же ждём ещё вложения, beforeTurn и OCR.
+const preparing = new WeakMap<SessionRuntime, AbortController>();
+
+/** До manager.start ручная остановка и «Сейчас» прерывают одну и ту же подготовку. */
+export function interruptPreparation(runtime: SessionRuntime): boolean {
+  const preparation = preparing.get(runtime);
+  if (!preparation || preparation.signal.aborted) return false;
+  preparation.abort();
+  runtime.cancelPreparation();
+  return true;
+}
+
+interface ChannelTurn {
+  state: ServerState;
+  runtime: SessionRuntime;
+  content: string;
+  turnId: string;
+  materialIds: string[];
+  allowed: () => boolean;
+  onEvent: (event: TurnEvent) => void;
+  extraTools: Tool[];
+  appendSystem: string;
+  access: "ask" | "full" | "session";
+  onAccept: () => void;
+  threadId?: number | undefined;
+  historyVersion?: string | undefined;
+  readOnly?: boolean | undefined;
+  personal?: boolean | undefined;
+  plannerContext?: ChannelPlannerContext | undefined;
+}
+
+type ChannelLaunch = ChannelTurn & { personal: boolean; shared: boolean };
+const channelRuns = new WeakSet<RunInfo>();
+
+/** Изолированные запуски Telegram не используют бандл локальной сессии. */
+export function usesSessionAgent(info: RunInfo): boolean {
+  return !info.telegram || channelRuns.has(info);
+}
+
+const scheduleNames = new Set(["schedule_task", "list_schedules", "change_schedule"]);
+const sendTools = new Set(["send_file", "send_text_file"]);
+const readTools = new Set([
+  "ls",
+  "glob",
+  "grep",
+  "read_file",
+  "read_attachment",
+  "search_documents",
+]);
+
+/** Только на один ход. Фильтр применяется и к схемам модели, и к фактическим вызовам. */
+function channelScope(channel: ChannelLaunch, agent: Agent): NonNullable<TurnInput["scope"]> {
+  const { state, runtime, personal, shared, readOnly, historyVersion, threadId } = channel;
+  const profile = runtime.binding()?.record.ref;
+  const main = !profile || (profile.scope === "builtin" && profile.id === "main");
+  const extra = new Map<string, Tool>();
+  for (const tool of channel.extraTools) {
+    if (agent.tool(tool.name) || scheduleNames.has(tool.name) || extra.has(tool.name))
+      throw new LunaError("channel_tool_conflict");
+    if (runtime.state.plan && (tool.mutating || tool.requiresApproval)) continue;
+    if (personal && tool.name !== "send_text_file") continue;
+    const sending = sendTools.has(tool.name);
+    if (readOnly && !personal && !sending) continue;
+    if (
+      sending &&
+      (!tool.reviewOperation || (tool.name === "send_file" && !agent.tool("read_file")))
+    )
+      continue;
+    if (tool.name === "save_attachment") {
+      if (
+        !channel.materialIds.length ||
+        !agent.tool("read_attachment") ||
+        !agent.tool("write_file") ||
+        !tool.mutating ||
+        !tool.reviewOperation
+      )
+        continue;
+    } else if (!main && !(agent.tool("publish_file") && sending)) continue;
+    extra.set(
+      tool.name,
+      tool.mutating && !tool.reviewOperation ? { ...tool, requiresApproval: true } : tool,
+    );
+  }
+  // Локальные замыкания планировщика не знают тему и версию разрешения на историю.
+  // Без адресата не оставляем запасного пути к локальному расписанию.
+  if (agent.tool("schedule_task") && !runtime.state.plan && (personal || !readOnly)) {
+    try {
+      const host = state.planner.telegram(
+        state,
+        runtime.session,
+        shared,
+        historyVersion ? { historyVersion } : undefined,
+        threadId,
+      );
+      const management = scheduleManagementTools(host.scheduleManagement, agent.policy);
+      for (const tool of [scheduleTool(host.scheduleTask), ...management.tools]) {
+        if (agent.tool(tool.name)) extra.set(tool.name, tool);
+      }
+    } catch (err) {
+      if (!(err instanceof ScheduleDeliveryError)) throw err;
+    }
+  }
+  return {
+    allowed: channel.allowed,
+    appendSystem: channel.appendSystem,
+    tools(base) {
+      const tools = new Map<string, Tool>();
+      for (const [name, tool] of base) {
+        if (scheduleNames.has(name)) continue;
+        if (
+          personal
+            ? name !== "read_attachment" && name !== "canvas"
+            : readOnly && !readTools.has(name)
+        )
+          continue;
+        tools.set(name, tool);
+      }
+      for (const [name, tool] of extra) {
+        if (!base.has(name) || scheduleNames.has(name)) tools.set(name, tool);
+      }
+      return tools;
+    },
+  };
+}
+
+/** Шлюз уже держит runtime.lock. Возвращаем запуск, не дожидаясь ответа или подтверждений. */
+export async function startChannelTurn(options: ChannelTurn): Promise<RunInfo> {
+  const { state, runtime, content, turnId, materialIds } = options;
+  const id = runtime.id;
+  const info = state.log.info(id);
+  if (!info || !isChatSession(info) || state.runtimes.peek(id) !== runtime)
+    throw new LunaError("session_unavailable");
+  if (
+    state.reviewing.has(runtime.workdir) ||
+    state.runtimes.running(id) ||
+    state.runtimes.finishing.has(id)
+  )
+    throw new LunaError("session_busy");
+  const profile = runtime.binding()?.reviewId;
+  const allowed = () => {
+    try {
+      return (
+        options.allowed() &&
+        !trustError(state.trustCheck, runtime.workdir) &&
+        runtime.binding()?.reviewId === profile
+      );
+    } catch {
+      return false;
+    }
+  };
+  if (!allowed()) throw new LunaError("access_changed");
+  const shared = !remoteSession(info);
+  const personal = !!options.personal || runtime.workdir === personalKey(state.env);
+  const source = info.meta.telegram as { binding: string; version: string } | undefined;
+  const historyVersion =
+    !shared && source
+      ? (options.historyVersion ??
+        state.channels.delivery.historyVersion?.({ id: source.binding, version: source.version }))
+      : undefined;
+  if (!shared && !historyVersion) throw new LunaError("history_unavailable");
+  const ctx = options.plannerContext;
+  if (
+    ctx &&
+    (ctx.state !== state ||
+      ctx.sessionId !== id ||
+      ctx.control !== options.access ||
+      (options.threadId !== undefined && ctx.threadId !== options.threadId))
+  )
+    throw new LunaError("channel_context_changed");
+  const channel = {
+    ...options,
+    shared,
+    personal,
+    historyVersion,
+    allowed,
+    threadId: options.threadId ?? ctx?.threadId,
+  };
+  // Ключи HTTP — UUID. У канала собственное пространство стабильных ключей bot:update.
+  const body = { content, material_ids: materialIds, client_message_id: randomUUID() };
+  const submission = materialRequest(body, []);
+  if (!turnId || !submission || submission instanceof Response) throw new LunaError("bad_request");
+  submission.key = `telegram:${turnId}`;
+  const launched = await runtime.withChannelAccess(options.access, () =>
+    launch(state, runtime, body, [], id, null, "message", submission, undefined, channel),
+  );
+  if (launched instanceof Response) {
+    const { error } = (await launched.json()) as { error: string };
+    throw new LunaError(error);
+  }
+  if (typeof launched === "string") throw new LunaError("channel_preparation_failed");
+  return launched.info;
+}
 
 /**
  * Запуск хода: общая часть `/messages` и `/background`. Проверки запроса (доверие, тело,
@@ -236,6 +447,7 @@ async function start(
   follower: Follower | null,
   origin: "message" | "background",
   scheduled?: ScheduledTask,
+  queueGuard?: () => boolean,
 ): Promise<Response | { launched: Promise<Launched> }> {
   const error = trustError(state.trustCheck, body.workdir);
   if (error !== null) return error;
@@ -283,6 +495,7 @@ async function start(
   if (
     state.reviewing.has(runtime.workdir) ||
     runtime.lock.locked ||
+    (!queueGuard && !scheduled && state.messageQueue.hasPending(sessionId)) ||
     state.runtimes.running(sessionId)
   ) {
     if (submission !== null) {
@@ -299,7 +512,19 @@ async function start(
   }
   // свободная блокировка берётся синхронно, без уступки циклу событий: нет TOCTOU
   const launched = runtime.lock.run(() =>
-    launch(state, runtime, body, images, sessionId, follower, origin, submission, scheduled),
+    launch(
+      state,
+      runtime,
+      body,
+      images,
+      sessionId,
+      follower,
+      origin,
+      submission,
+      scheduled,
+      undefined,
+      queueGuard,
+    ),
   );
   if (
     submission !== null ||
@@ -313,6 +538,36 @@ async function start(
   return { launched };
 }
 
+/** Check the same wire format before a pending message can interrupt a live turn. */
+export function validatePending(
+  state: ServerState,
+  id: string,
+  body: Record<string, unknown>,
+): boolean {
+  const images = bodyImages(body.images);
+  if (!images || typeof body.content !== "string" || "literal_summary" in body) return false;
+  const request = materialRequest(body, images);
+  if (request instanceof Response) return false;
+  if (request) {
+    if (request.ocrIds.length && images.length) return false;
+    if (request.ids.length) state.materials.resolveAttachments(id, request.ids);
+    if (request.ocrIds.length) state.ocr.inputs(id, request.ocrIds);
+  }
+  return !!(body.content.trim() || images.length || request?.ids.length || request?.ocrIds.length);
+}
+
+export async function startQueued(
+  state: ServerState,
+  id: string,
+  body: Record<string, unknown>,
+  guard: () => boolean,
+): Promise<boolean> {
+  const checked = await start(state, body, id, null, "message", undefined, guard);
+  if (checked instanceof Response) return false;
+  const result = await checked.launched;
+  return typeof result !== "string" && !(result instanceof Response);
+}
+
 /** Обычное сообщение автора чата. Нет запроса модели, подготовки MCP или чтения файлов. */
 function deliverReminder(
   state: ServerState,
@@ -322,7 +577,7 @@ function deliverReminder(
 ): Launched {
   const { session } = runtime;
   const turnId = randomUUID();
-  const leader = runtime.binding()?.record;
+  const leader = task.origin === "telegram" ? null : runtime.binding()?.record;
   const author: TurnAuthor = leader
     ? { ref: leader.ref, name: leader.spec.name, avatar: leader.spec.avatar }
     : { ref: { scope: "builtin", id: "main" }, name: "Основной" };
@@ -356,7 +611,8 @@ function deliverReminder(
     label,
     origin: "background",
     scheduled: "reminder",
-    silent: !task.notify,
+    ...(task.origin === "telegram" ? { telegram: true } : {}),
+    silent: !localNotice(task),
   });
   return { runtime, info };
 }
@@ -367,8 +623,16 @@ export async function runScheduled(
   task: ScheduledTask,
   workdir: string,
   timeout: number,
-): Promise<{ status: "ok" | "error" | "skipped"; detail: string }> {
+): Promise<PlannerResult> {
   const id = task.sessionId;
+  // Не строим локальный bundle даже при прямом вызове или старой записи без origin.
+  const source = state.log.info(id);
+  if (
+    !source ||
+    (task.kind !== "reminder" &&
+      (task.origin === "telegram" || task.access === "telegram" || remoteSession(source)))
+  )
+    return { status: "skipped", detail: "Для задачи Telegram нужен ограниченный агент." };
   const active = state.manager.get(id);
   if (active && active.finished === null) await state.manager.wait(id);
   const checked = await start(state, { workdir, content: task.text }, id, null, "background", task);
@@ -388,7 +652,10 @@ export async function runScheduled(
   }, timeout);
   try {
     await state.manager.wait(id);
-    if (started.info.status === "done") return { status: "ok", detail: "Ответ сохранён в чате." };
+    if (started.info.status === "done") {
+      const text = task.kind === "reminder" ? task.text : started.report?.text;
+      return { status: "ok", detail: "Ответ сохранён в чате.", ...(text ? { text } : {}) };
+    }
     return {
       status: "error",
       detail:
@@ -412,10 +679,12 @@ async function launch(
   origin: "message" | "background",
   submission: MaterialRequest | null,
   scheduled?: ScheduledTask,
+  channel?: ChannelLaunch,
+  queueGuard?: () => boolean,
 ): Promise<Launched> {
   const deps = state.turnDeps;
   const store = state.materials;
-  const turnId = randomUUID();
+  const turnId = channel?.turnId ?? randomUUID();
   const sources = new SourceLedger();
   let materials: Material[] = [];
   let ocrBudget = 0;
@@ -428,6 +697,9 @@ async function launch(
   };
   let prepared: ReturnType<typeof prepareTurn>;
   let bundle: Awaited<ReturnType<SessionRuntime["bundle"]>>;
+  let scope: TurnInput["scope"];
+  let releasePlanner: (() => void) | undefined;
+  const preparation = new AbortController();
   try {
     if (!("content" in body)) {
       throw Object.assign(new Error("'content'"), { name: "KeyError" });
@@ -465,33 +737,53 @@ async function launch(
       return Response.json({ error: "schedule_conflict" }, { status: 409 });
     if (scheduled?.kind === "reminder")
       return deliverReminder(state, runtime, scheduled, scheduled.text);
+    preparing.set(runtime, preparation);
     runtime.beginTurn({ deferRecipients: true });
     if (runtime.extensionsPending && runtime.currentBundle) await runtime.rebuild();
     // имена `@name` — из живого каталога субагентов бандла (Python `subagent_summaries`)
     bundle = await runtime.bundle();
+    preparation.signal.throwIfAborted();
+    if (channel) {
+      if (!channel.allowed()) throw new LunaError("access_changed");
+      scope = channelScope(channel, bundle.agent);
+    }
     let content = body.content;
+    // Не раскрывать @путь, закреплённые файлы и диагностику в ходе без доступа к диску.
+    const literal =
+      body.literal_summary === true ||
+      (channel && (channel.personal || !bundle.agent.tool("read_file")));
     if (bundle.assignments) {
       try {
         const delegated = bundle.assignments.prepare(
-          body.literal_summary === true ? "" : content,
+          literal ? "" : content,
           bundle.subagents.names(),
         );
-        if (body.literal_summary !== true) content = delegated;
+        if (!literal) content = delegated;
       } catch {
         return Response.json({ error: "profile_blocked" }, { status: 409 });
       }
-    } else if (body.literal_summary !== true && /^@\[[^\n]*\]\(luna-agent:/.test(content)) {
+    } else if (!literal && /^@\[[^\n]*\]\(luna-agent:/.test(content)) {
       return Response.json({ error: "profile_blocked" }, { status: 409 });
     }
-    prepared =
-      body.literal_summary === true
-        ? { text: body.content, images: [], titleLine: body.content }
-        : bundle.assignments?.addressed()
-          ? { text: content, images: [], titleLine: content.slice(content.indexOf("\n") + 1) }
-          : deps.prepareTurn(runtime.state, content, {
-              workdir: runtime.workdir,
-              subagentNames: bundle.subagents.names(),
-            });
+    const { agent: host } = bundle;
+    let current: ReturnType<typeof sourceAccess>;
+    prepared = literal
+      ? { text: body.content, images: [], titleLine: body.content }
+      : bundle.assignments?.addressed()
+        ? { text: content, images: [], titleLine: content.slice(content.indexOf("\n") + 1) }
+        : deps.prepareTurn(runtime.state, content, {
+            workdir: runtime.workdir,
+            subagentNames: bundle.subagents.names(),
+            canRead(file_path) {
+              const read = host.tool("read_file");
+              current ??= sourceAccess(host.workspace);
+              return (
+                !!read &&
+                (!current || current("read_file", file_path)) &&
+                host.policy.check(read, { file_path }).action === "allow"
+              );
+            },
+          });
     if (submission !== null) {
       if (
         submission.ocrIds.length &&
@@ -552,13 +844,17 @@ async function launch(
         if (err instanceof MaterialStoreError && err.status === 413) throw err;
         throw new MaterialStoreError(500, "material_read_failed");
       });
+      preparation.signal.throwIfAborted();
       prepared.text += attachments.text;
       if (submission.ocrIds.length) ocrBudget = budget - [...attachments.text].length;
       images.push(...attachments.images);
     }
+    if (channel && materials.length && !channel.allowed()) throw new LunaError("access_changed");
     await deps.beforeTurn(runtime.state);
+    preparation.signal.throwIfAborted();
     if (submission?.ocrIds.length) {
       const pages = await state.ocr.evidence(state, sessionId, submission.ocrIds);
+      preparation.signal.throwIfAborted();
       prepared.text += ocrContext(pages, sessionId, turnId, sources, ocrBudget);
       if (!body.content.trim()) {
         const names = new Set(pages.map((page) => page.displayName));
@@ -567,6 +863,8 @@ async function launch(
     }
   } catch (err) {
     interrupt();
+    if (preparation.signal.aborted) return Response.json({ error: "cancelled" }, { status: 409 });
+    if (channel && err instanceof LunaError) throw err;
     const response = materialError(err);
     if (response !== null) return response;
     if (typeof body.expected_profile === "string" && err instanceof LunaConfigError)
@@ -574,8 +872,12 @@ async function launch(
     // сообщается пользователю, ход не начат
     console.error(`could not prepare a turn for ${sessionId}: ${errorName(err)}`);
     return `Не удалось подготовить ход: ${errorName(err)}: ${errorText(err)}`;
+  } finally {
+    // Дальше до manager.start нет await. После старта отменой владеет менеджер.
+    preparing.delete(runtime);
   }
   try {
+    if (channel && !channel.allowed()) throw new LunaError("access_changed");
     runtime.reloadAfterTurn = pyTruthy(body.reload_after);
     runtime.reloadRequested = false;
     const titleLine =
@@ -585,16 +887,26 @@ async function launch(
     const label = makeTitle(scheduled?.title ?? titleLine);
     if (!runtime.session.title) state.log.setTitle(sessionId, label);
     // Уведомления стримящего запуска; фон оставляет их следующему видимому ходу.
-    const agent = new WithNotices(bundle.agent, origin === "message" ? deps : null);
+    const report =
+      scheduled && (toTelegram(scheduled.delivery) || scheduled.delivery === "journal")
+        ? { text: "" }
+        : undefined;
+    const agent = new WithNotices(
+      bundle.agent,
+      origin === "message" && !channel ? deps : null,
+      report,
+    );
     const submitted =
       submission === null
         ? agent
         : ({
             run(session, input, signal) {
+              if (channel && !channel.allowed()) throw new LunaError("access_changed");
               return agent.run(
                 session,
                 {
                   ...input,
+                  ...(scope && { scope }),
                   submission: {
                     turnId,
                     sources,
@@ -604,14 +916,16 @@ async function launch(
                       const reading = submission.readings[item.id];
                       return reading ? { ...item, reading } : item;
                     }),
-                    accept: () =>
+                    accept: () => {
                       store.acceptSubmission(
                         sessionId,
                         submission.key,
                         turnId,
                         submission.readings,
                         ocrInputs,
-                      ),
+                      );
+                      channel?.onAccept();
+                    },
                   },
                 },
                 signal,
@@ -625,26 +939,38 @@ async function launch(
         runtime.turnAccess() !== scheduled.access)
     )
       return Response.json({ error: "schedule_conflict" }, { status: 409 });
+    if (queueGuard && !queueGuard()) throw new LunaError("queue_changed");
+    if (channel?.plannerContext && !runtime.state.plan && (channel.personal || !channel.readOnly))
+      releasePlanner = state.planner.channelTurn(channel.plannerContext);
     const info = state.manager.start(submitted, runtime.session, prepared.text, {
       images: [...prepared.images, ...images],
       label,
       origin,
+      ...(channel && { telegram: true, silent: true }),
       ...(scheduled ? { scheduled: "agent" } : {}),
-      ...(scheduled && !scheduled.notify ? { silent: true } : {}),
+      ...(scheduled && !localNotice(scheduled) ? { silent: true } : {}),
     });
+    if (channel) channelRuns.add(info);
     if (submission !== null) {
+      const unsubscribe = channel && state.manager.subscribe(sessionId, channel.onEvent);
       // wait покрывает и отмену в очереди, когда Agent.run ещё не был вызван.
       void state.manager
         .wait(sessionId)
-        .then(interrupt)
+        .finally(() => {
+          releasePlanner?.();
+          unsubscribe?.();
+          interrupt();
+        })
         .catch(() => {
           console.error(`could not finalize submission for ${sessionId}`);
         });
     }
     follower?.follow(info);
-    return { runtime, info };
+    return { runtime, info, ...(report ? { report } : {}) };
   } catch (err) {
+    releasePlanner?.();
     interrupt();
+    if (channel) throw err;
     if (err instanceof LunaError) return Response.json({ error: "session_busy" }, { status: 409 });
     throw err;
   }
@@ -682,6 +1008,7 @@ export class WithNotices implements RunnableAgent {
   constructor(
     private readonly agent: RunnableAgent,
     private readonly deps: Pick<TurnDeps, "deliverNotices"> | null,
+    private readonly report?: { text: string },
   ) {}
 
   async *run(
@@ -690,7 +1017,17 @@ export class WithNotices implements RunnableAgent {
     signal?: AbortSignal,
   ): AsyncGenerator<TurnEvent> {
     const confirm = trackRecipients(this.agent, session);
+    let step = "";
     for await (const event of this.agent.run(session, input, signal)) {
+      // RunInfo.text объединяет все шаги. Во внешний отчёт идёт только последний ответ модели.
+      if (this.report) {
+        if (event.event === "text_delta" && step.length < 4096)
+          step += event.text.slice(0, 4096 - step.length);
+        if (event.event === "usage_delta") {
+          this.report.text = step;
+          step = "";
+        }
+      }
       if (event.event === "turn_done") confirm?.();
       if (this.deps && (event.event === "turn_done" || event.event === "error")) {
         for (const notice of await takeNotices(session, this.deps)) yield notice;
@@ -1048,15 +1385,18 @@ export function historyEntries(
         else if (text) entries.push({ role: "user", content: text });
       } else if (text) {
         const sources = AnswerSources.safeParse(rec.payload).data;
+        const content = cleanProviderCitations(text, sources);
         discardStaleSearchCursor(sources?.coverage);
-        entries.push({
-          role: "assistant",
-          ...(scheduledStart ? { scheduledStart: true } : {}),
-          content: text,
-          ...sources,
-          ...(author ? { author } : {}),
-        });
-        scheduledStart = false;
+        if (content.trim()) {
+          entries.push({
+            role: "assistant",
+            ...(scheduledStart ? { scheduledStart: true } : {}),
+            content,
+            ...sources,
+            ...(author ? { author } : {}),
+          });
+          scheduledStart = false;
+        }
       }
       for (const call of toolCalls(message))
         calls.set(call.id, { name: call.name, args: call.args });
@@ -1157,8 +1497,11 @@ export function turnRoutes(app: Hono, state: ServerState): void {
           return;
         }
         if (started instanceof Response) {
-          // запуск уже идёт (гонка со стартом вне этой блокировки)
           const answer = (await started.json()) as { error?: string };
+          if (answer.error === "cancelled") {
+            await send({ event: "cancelled" });
+            return;
+          }
           await send({ event: "error", message: answer.error ?? "session_busy", kind: "error" });
           return;
         }
@@ -1172,7 +1515,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
         for (;;) {
           const item = await follower.next();
           if (item === null) return;
-          await send(relevel(item.event));
+          await send(approvalEvent(started.runtime.session, relevel(item.event)));
           if (item.run && FINAL.has(item.event.event)) return;
         }
       },
@@ -1222,10 +1565,10 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       }
       for (const event of backlog) {
         last = event.index;
-        await send(relevel(event));
+        await send(approvalEvent(runtime?.session ?? null, relevel(event)));
         if (FINAL.has(event.event)) return;
       }
-      for (const event of pending) await send(event);
+      for (const event of pending) await send(approvalEvent(runtime?.session ?? null, event));
       if (info === null) return;
       if (!live) {
         const closing = backlog.length > 0 ? closingEvent(info, backlog) : null;
@@ -1241,7 +1584,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
           if (event.index <= last) continue;
           last = event.index;
         }
-        await send(relevel(event));
+        await send(approvalEvent(runtime?.session ?? null, relevel(event)));
         if (run && FINAL.has(event.event)) return;
       }
     });
@@ -1264,6 +1607,9 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       return c.json({ error: `bad decision: ${errorText(err)}` }, 400);
     }
     try {
+      const call = approvalCall(state, runtime.session, callId);
+      if (!call) return c.json({ error: "approval expired" }, 404);
+      callId = call;
       runtime.session.decide(callId, body.decision);
     } catch (err) {
       // ничего не ждёт решения по этому вызову (неизвестный, уже решённый, ход отменён)
@@ -1275,13 +1621,19 @@ export function turnRoutes(app: Hono, state: ServerState): void {
   });
 
   /** Отменить идущий ход. */
-  app.post("/sessions/:id/cancel", (c) =>
-    c.json({
-      cancelled:
-        state.runtimes.peek(c.req.param("id"))?.cancelPreparation() ||
-        manager.cancel(c.req.param("id")),
-    }),
-  );
+  app.post("/sessions/:id/cancel", (c) => {
+    const id = c.req.param("id");
+    const expected = c.req.query("expected_run");
+    if (expected !== undefined)
+      return c.json({ cancelled: manager.get(id)?.runId === expected && manager.cancel(id) });
+    const runtime = state.runtimes.peek(id);
+    if (runtime && interruptPreparation(runtime)) {
+      // Только явный /cancel. При замене через «Сейчас» очередь сама сохраняет приоритет.
+      state.messageQueue.cancelPreparing(id);
+      return c.json({ cancelled: true });
+    }
+    return c.json({ cancelled: manager.cancel(id) });
+  });
 
   /** Транскрипт сессии, старые первыми. */
   app.get("/sessions/:id/messages", async (c) => {

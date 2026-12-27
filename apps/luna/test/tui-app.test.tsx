@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { LunaClient } from "@luna/client";
+import { LunaClient, ServerError } from "@luna/client";
 import { FakeProvider, type ModelRequest, type Provider } from "@luna/core";
 import { SessionStore } from "@luna/react";
 import { MockTreeSitterClient } from "@opentui/core/testing";
@@ -98,6 +98,8 @@ async function start(
     width?: number;
     height?: number;
     beforeRender?: (server: Server) => void;
+    /** Гонка с другим клиентом на /messages без запуска модели. */
+    messageConflict?: () => string;
     /** Пробник рендеров панелей (A1). */
     probe?: (name: PanelName) => void;
   } = {},
@@ -108,7 +110,11 @@ async function start(
   const client = new LunaClient({
     baseUrl: "http://luna.test",
     token: "t",
-    fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+    fetch: async (input, init) => {
+      if (opts.messageConflict && new URL(input).pathname.endsWith("/messages"))
+        return Response.json({ error: opts.messageConflict() }, { status: 409 });
+      return app.fetch(new Request(input, init));
+    },
   });
   const exits: number[] = [];
   const props: LunaAppProps = {
@@ -250,7 +256,7 @@ describe("раскладка и запуск (PY test_tui_app.py)", () => {
         setProjectAccess(project, "full", env);
       },
     });
-    await frameUntil(s, (f) => f.includes("access: full"));
+    await frameUntil(s, (f) => f.includes("Полный доступ") && f.includes("вне проекта"));
   });
 
   test("открытая сессия с ask — без уведомления об уровне", async () => {
@@ -259,8 +265,11 @@ describe("раскладка и запуск (PY test_tui_app.py)", () => {
         seed(app.state.log, project, "старая беседа", "t1");
       },
     });
-    const frame = await frameUntil(s, (f) => f.includes("старая беседа"));
-    expect(frame).not.toContain("access:");
+    const frame = await frameUntil(
+      s,
+      (f) => f.includes("старая беседа") && f.includes("plan: off · Запрашивать разрешение"),
+    );
+    expect(frame).not.toContain("/access");
   });
 
   test("отказ сервера показывается, TUI не падает", async () => {
@@ -891,20 +900,422 @@ describe("правки ревью задачи 5", () => {
     await frameUntil(s, (f) => f.includes("› session two") && !f.includes("Сессии "));
   });
 
-  test("быстрый второй Enter во время хода отказывается сразу", async () => {
+  test("/queue · 60×20 · чужой ход виден с пустым вводом до завершения", async () => {
+    const gate = Promise.withResolvers<void>();
+    const {
+      setup: s,
+      client,
+      server,
+    } = await start({
+      width: 60,
+      height: 20,
+      server: {
+        wrap: (p) => gated(p, gate.promise),
+        default: [FakeProvider.text("ответ из окна")],
+      },
+    });
+    try {
+      expect(s.captureCharFrame()).not.toContain("Luna работает");
+      await act(async () => {
+        await client.background("t1", "долгий запрос", project);
+      });
+      const running = await frameUntil(s, (f) => f.includes("Luna работает"), 2000);
+      expect(running).not.toContain("/queue");
+      expect(running).not.toContain("Luna думает");
+      await act(async () => {
+        await client.queueAction("t1", { action: "pause" });
+      });
+      await frameUntil(s, (f) => f.includes("/queue · Пауза · Luna работает"));
+      await act(async () => {
+        await client.queueAction("t1", { action: "resume" });
+      });
+      await frameUntil(s, (f) => !f.includes("/queue") && f.includes("Luna работает"));
+      await ctrl(s, "b");
+      const sidebar = await frameUntil(s, (f) => f.includes("◌ ") || f.includes("● "), 2000);
+      expect(sidebar).not.toContain("Luna работает");
+      await ctrl(s, "b");
+      await frameUntil(s, (f) => f.includes("Luna работает"));
+      await type(s, "я");
+      const draft = await frameUntil(s, (f) => f.includes("Ctrl+Enter"));
+      expect(draft).not.toContain("Luna работает");
+      await press(s, () => s.mockInput.pressBackspace());
+      await frameUntil(s, (f) => f.includes("Luna работает"));
+    } finally {
+      await act(async () => {
+        gate.resolve();
+        await server.state.manager.wait("t1");
+      });
+    }
+    const done = await frameUntil(s, (f) => f.includes("ответ из окна"));
+    expect(done).not.toContain("Luna работает");
+    expect(done).not.toContain("Ctrl+Enter");
+  });
+
+  test("/queue · при ответе нет нулевого счётчика, общий режим приходит из другого окна", async () => {
+    const gate = Promise.withResolvers<void>();
+    const {
+      setup: s,
+      client,
+      server,
+    } = await start({
+      width: 60,
+      server: { wrap: (p) => gated(p, gate.promise) },
+    });
+    try {
+      expect(s.captureCharFrame()).not.toContain("/queue");
+      await type(s, "первый");
+      await enter(s);
+      const busy = await frameUntil(s, (f) => f.includes("Luna думает"));
+      expect(busy).not.toContain("Luna работает");
+      expect(busy).not.toContain("/queue");
+      expect(busy).not.toContain("Ctrl+Enter");
+      expect(busy).not.toContain("Очередь пуста");
+      await act(async () => {
+        await client.queueAction("t1", { action: "pause" });
+      });
+      const paused = await frameUntil(s, (f) => f.includes("/queue · Пауза"));
+      expect(paused).not.toContain("/queue · 0");
+      await act(async () => {
+        await client.queueAction("t1", { action: "resume" });
+      });
+      await frameUntil(s, (f) => !f.includes("/queue"));
+      await type(s, "черновик");
+      const draft = await frameUntil(s, (f) => f.includes("Ctrl+Enter"));
+      expect(draft).not.toContain("/queue · 0");
+      await act(async () => {
+        await client.queueAction("_", { action: "mode", mode: "interrupt" });
+      });
+      const interrupt = await frameUntil(s, (f) => f.includes("Новое сообщение прервёт ответ"));
+      expect(interrupt).not.toContain("Ctrl+Enter");
+      await act(async () => {
+        await client.queueAction("_", { action: "mode", mode: "queue" });
+      });
+      await frameUntil(s, (f) => f.includes("Ctrl+Enter") && !f.includes("прервёт ответ"));
+    } finally {
+      await act(async () => {
+        gate.resolve();
+        await server.state.manager.wait("t1");
+      });
+    }
+    await frameUntil(s, (f) => !f.includes("Luna думает") && !f.includes("Ctrl+Enter"));
+  });
+
+  for (const mode of ["queue", "interrupt"] as const) {
+    test(`/queue · ${mode} · срочная замена прерывает один ход и показывает быстрый ответ`, async () => {
+      const gate = Promise.withResolvers<void>();
+      const inputs: ModelRequest[] = [];
+      const { setup: s, client } = await start({
+        server: {
+          default: [FakeProvider.text("результат замены")],
+          wrap: (p) => ({
+            name: p.name,
+            async *stream(request) {
+              inputs.push(request);
+              if (inputs.length === 1) yield* gated(p, gate.promise).stream(request);
+              else yield* p.stream(request);
+            },
+          }),
+        },
+      });
+      try {
+        await act(async () => {
+          await client.queueAction("_", { action: "mode", mode });
+        });
+        const action = spyOn(client, "queueAction");
+        const send = spyOn(client, "send");
+        await type(s, "исходный запрос");
+        await enter(s);
+        await frameUntil(s, (f) => f.includes("Luna думает") && inputs.length === 1);
+        const content = "  другой вопрос  ";
+        await type(s, content);
+        if (mode === "queue") await press(s, () => s.mockInput.pressKey("\x1b[13;5u"));
+        else await enter(s);
+        const frame = await frameUntil(s, (f) => f.includes("результат замены"), 3000);
+        expect(frame.split("результат замены")).toHaveLength(2);
+        expect(frame.split("другой вопрос")).toHaveLength(2);
+        expect(inputs).toHaveLength(2);
+        expect(inputs[0]?.signal.aborted).toBe(true);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(action.mock.calls[0]?.[1]).toMatchObject({
+          action: "send",
+          source: "tui",
+          ...(mode === "queue" && { now: true }),
+          body: { content },
+        });
+        expect((await client.messageQueue("t1")).items).toEqual([]);
+      } finally {
+        gate.resolve();
+      }
+    });
+  }
+
+  for (const key of ["Esc", "Ctrl+C"]) {
+    test(`/queue · ${key} останавливает по ID чужой ход и сохраняет остаток на паузе`, async () => {
+      const gate = Promise.withResolvers<void>();
+      const {
+        setup: s,
+        client,
+        server,
+      } = await start({
+        beforeRender: (app) => {
+          seed(app.state.log, project, "тест", "t1");
+        },
+        server: { wrap: (p) => gated(p, gate.promise) },
+      });
+      const cancel = spyOn(client, "cancel");
+      try {
+        await act(async () => {
+          await client.queueAction("t1", { action: "pause" });
+          for (const content of ["запрос", "следующий"])
+            await client.queueAction("t1", {
+              action: "send",
+              requestId: content,
+              source: "desktop",
+              body: { workdir: project, content },
+            });
+          await client.queueAction("t1", { action: "resume" });
+        });
+        await frameUntil(s, (f) => f.includes("/queue · 1") && !!server.state.manager.get("t1"));
+        const id = server.state.manager.get("t1")?.runId;
+        expect(id).toBeDefined();
+        if (key === "Esc") await esc(s);
+        else await ctrl(s, "c");
+        expect(cancel.mock.calls).toEqual([["t1", id]]);
+        await frameUntil(s, (f) => f.includes("/queue · 1 · Пауза"));
+        const queue = await client.messageQueue("t1");
+        expect(queue.paused).toBe(true);
+        expect(queue.items.map((i) => i.content)).toEqual(["следующий"]);
+      } finally {
+        gate.resolve();
+      }
+    });
+  }
+
+  for (const [width, height] of [
+    [36, 12],
+    [60, 20],
+  ] as const) {
+    test(`/access · ${width}×${height} · внешний полный доступ виден до отзыва`, async () => {
+      const { setup: s, client } = await start({
+        width,
+        height,
+        beforeRender: (app) => {
+          seed(app.state.log, project, "тест", "t1");
+        },
+      });
+      await act(async () => {
+        await client.runCommand("t1", "/access full --confirmed", project);
+      });
+      await frameUntil(s, (f) => f.includes("plan: off · Полный доступ"), 2000);
+      await act(async () => {
+        await client.runCommand("t1", "/access ask", project);
+      });
+      await frameUntil(s, (f) => !f.includes("Полный доступ"));
+    });
+  }
+
+  test("/access · внешний выбор в открытом чате обновляет статус без нового хода", async () => {
+    const { setup: s, client } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "тест", "t1");
+      },
+    });
+    for (const [level, label] of [
+      ["auto", "Подтверждать за меня"],
+      ["ask", "Запрашивать разрешение"],
+    ] as const) {
+      await act(async () => {
+        await client.runCommand("t1", `/access ${level}`, project);
+      });
+      await frameUntil(s, (f) => f.includes(`plan: off · ${label}`), 2000);
+    }
+  });
+
+  test("web_search · общий агент TUI получает инструмент и возвращает данные локальной выдачи", async () => {
+    const providers = new Map<string, FakeProvider>();
+    const html = readFileSync(join(import.meta.dir, "fixtures", "ddg.html"), "utf8");
+    const { setup: s } = await start({
+      server: {
+        providers,
+        default: [
+          FakeProvider.call("web_search", { query: "bun runtime" }),
+          FakeProvider.text("нашла документацию"),
+        ],
+      },
+    });
+    const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response(html));
+    try {
+      await type(s, "найди документацию Bun");
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("нашла документацию"), 3000);
+      const requests = providers.get("t1")?.requests;
+      expect(requests?.[0]?.tools.map((t) => t.name)).toContain("web_search");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(requests?.[1]?.messages)).toContain("Bun — Docs");
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test("web_search · в закрытом контуре общий агент TUI не получает веб-поиск", async () => {
+    env.LUNA_PLUGIN_MODE = "local";
+    const providers = new Map<string, FakeProvider>();
+    const { setup: s } = await start({
+      server: { providers, default: [FakeProvider.text("локальный ответ")] },
+    });
+    await type(s, "проверь доступные инструменты");
+    await enter(s);
+    await frameUntil(s, (f) => f.includes("локальный ответ"));
+    const request = providers.get("t1")?.requests[0];
+    if (!request) throw Error("Нет запроса агенту");
+    expect(request.tools.map((t) => t.name)).not.toContain("web_search");
+  });
+
+  test("/queue · быстрый ответ из другого окна приходит до закрытия локального потока", async () => {
+    const gate = Promise.withResolvers<void>();
+    const {
+      setup: s,
+      client,
+      server,
+    } = await start({
+      server: { default: [FakeProvider.text("первый итог"), FakeProvider.text("второй итог")] },
+    });
+    const send = client.send.bind(client);
+    spyOn(client, "send").mockImplementation(async function* (...args) {
+      yield* send(...args);
+      await gate.promise;
+    });
+    try {
+      await type(s, "первое");
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("первый итог"));
+      const first = server.state.manager.get("t1");
+      await act(async () => {
+        await client.queueAction("t1", {
+          action: "send",
+          requestId: "other",
+          source: "orb",
+          body: { workdir: project, content: "второе" },
+        });
+      });
+      await frameUntil(s, () => {
+        const next = server.state.manager.get("t1");
+        return next !== first && next?.status === "done";
+      });
+      // Изменение очереди подтверждает, что SSE уже прошёл оба завершения.
+      await act(async () => {
+        await client.queueAction("t1", { action: "pause" });
+      });
+      await frameUntil(s, (f) => f.includes("/queue · Пауза"));
+    } finally {
+      gate.resolve();
+    }
+    const frame = await frameUntil(s, (f) => f.includes("второй итог"), 2000);
+    expect(frame.split("первый итог")).toHaveLength(2);
+    expect(frame.split("второй итог")).toHaveLength(2);
+  });
+
+  test("/queue · быстрый второй Enter во время хода ставит текст в очередь один раз", async () => {
     const gate = Promise.withResolvers<void>();
     const { setup: s, client } = await start({ server: { wrap: (p) => gated(p, gate.promise) } });
     const send = spyOn(client, "send");
-    await type(s, "первый");
-    await press(s, () => {
-      s.mockInput.pressEnter();
-    });
-    await type(s, "второй");
-    await enter(s);
-    await frameUntil(s, (f) => f.includes("Дождитесь окончания ответа."));
-    expect(send).toHaveBeenCalledTimes(1);
-    gate.resolve();
+    const action = spyOn(client, "queueAction");
+    try {
+      await type(s, "первый");
+      await enter(s);
+      await type(s, "второй");
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("/queue · 1"));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(action.mock.calls[0]?.[1]).toMatchObject({
+        action: "send",
+        source: "tui",
+        body: { workdir: project, content: "второй" },
+      });
+      await type(s, "/queue");
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("Очередь · 1") && f.includes("второй"));
+      await press(s, () => s.mockInput.pressTab());
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("Возобновить"));
+      expect((await client.messageQueue("t1")).paused).toBe(true);
+      await press(s, () => s.mockInput.pressTab());
+      await enter(s);
+      await frameUntil(s, (f) => f.includes("Очередь возобновлена"));
+      expect((await client.messageQueue("t1")).paused).toBe(false);
+      await esc(s);
+    } finally {
+      gate.resolve();
+    }
     await frameUntil(s, (f) => !f.includes("Luna думает"));
+  });
+
+  test("/queue · 409 session_busy переносит сообщение, конфликт профиля не повторяет отправку", async () => {
+    let code = "profile_conflict";
+    const { setup: s, client } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "тест", "t1");
+      },
+      messageConflict: () => code,
+    });
+    const send = spyOn(client, "send");
+    const state = spyOn(client, "state");
+    const queue = spyOn(client, "queueAction").mockResolvedValue({
+      sessionId: "t1",
+      mode: "queue",
+      paused: false,
+      items: [],
+    });
+    await type(s, code);
+    await enter(s);
+    // После отклонённого хода контроллер перечитывает состояние, независимо от текста ошибки.
+    await frameUntil(s, () => send.mock.calls.length === 1 && state.mock.calls.length > 0);
+    expect(queue).not.toHaveBeenCalled();
+    code = "session_busy";
+    await type(s, code);
+    await enter(s);
+    await frameUntil(s, () => queue.mock.calls.length > 0);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0]?.[1]).toMatchObject({
+      action: "send",
+      source: "tui",
+      body: { content: "session_busy", workdir: project, expected_profile: null },
+    });
+  });
+
+  test("/queue · Ctrl+Enter передаёт исходный текст и now, отказ возвращает черновик", async () => {
+    const { setup: s, client } = await start({
+      beforeRender: (app) => {
+        seed(app.state.log, project, "тест", "t1");
+      },
+    });
+    await act(async () => {
+      await client.queueAction("t1", { action: "pause" });
+    });
+    await frameUntil(s, (f) => f.includes("/queue · Пауза"));
+    const queue = spyOn(client, "queueAction").mockRejectedValueOnce(
+      new ServerError("HTTP 409: queue_changed", { status: 409, code: "queue_changed" }),
+    );
+    const send = spyOn(client, "send");
+    const content = "  уточни  @image.png  ";
+    await type(s, content);
+    await press(s, () => s.mockInput.pressKey("\x1b[13;5u"));
+    await frameUntil(
+      s,
+      (f) => f.includes("Очередь изменилась") && f.includes("уточни  @image.png"),
+      2000,
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(queue).toHaveBeenCalledTimes(1);
+    expect(queue.mock.calls[0]?.[1]).toMatchObject({
+      action: "send",
+      now: true,
+      source: "tui",
+      body: { content, workdir: project, expected_profile: null },
+    });
   });
 });
 

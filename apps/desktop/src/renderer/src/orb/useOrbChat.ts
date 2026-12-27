@@ -1,9 +1,11 @@
 import { type LunaClient, ServerError } from "@luna/client";
-import type { SessionStore } from "@luna/react";
+import type { MessageQueue } from "@luna/protocol";
+import { MessageQueueStore, type SessionStore } from "@luna/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { OrbStatus } from "../../../shared/orb.ts";
 import { taskErrorText } from "../../../shared/server-errors.ts";
 import { cancellationText } from "../lib/model-error.ts";
+import { useMessageQueue } from "../state/message-queue.ts";
 import { rememberTitle } from "../state/pending-titles.ts";
 import {
   type OpenTask,
@@ -23,6 +25,14 @@ interface Options {
 
 interface OrbTask extends OpenTask {
   project: string;
+}
+
+interface OrbSubmission {
+  id: string;
+  key: string;
+  text: string;
+  files: File[];
+  materialIds: string[];
 }
 
 const empty = () => null;
@@ -52,13 +62,8 @@ export function useOrbChat({ client, sessions, projects }: Options) {
   const [working, setWorking] = useState(false);
   const operation = useRef<AbortController | null>(null);
   const sending = useRef<SessionStore | null>(null);
-  const pending = useRef<{
-    id: string;
-    key: string;
-    text: string;
-    files: File[];
-    materialIds: string[];
-  } | null>(null);
+  const pending = useRef<OrbSubmission | null>(null);
+  const unconfirmed = useRef<OrbSubmission | null>(null);
   const cache = sessions && !sessions.disposed && sessions.client === client ? sessions : null;
   const key = task && sessionKey(task.id, task.workdir);
   const store = key && cache ? cache.peek(key) : null;
@@ -79,6 +84,28 @@ export function useOrbChat({ client, sessions, projects }: Options) {
     (view?.error ? taskErrorText(view.error) : "") ||
     (row?.status === "error" ? taskErrorText(row.error ?? "") : "");
   const project = projects.selectedItem ?? projects.rail.find((item) => item.kind === "personal");
+  const current = task && task.project === project?.key && project.exists ? task : null;
+  const queue = useMessageQueue(cache ? client : null, current?.id ?? null, row?.queueRevision);
+  // У хода из очереди нет потока /messages в мини-панели. Итог приходит через историю.
+  const lastActive = useRef<string | null>(null);
+  const lastRun = useRef<{ id: string; run?: string | undefined } | null>(null);
+  useEffect(() => {
+    if (!task) return;
+    const run = row?.noticeRunId;
+    const missed = run && lastRun.current?.id === task.id && lastRun.current.run !== run;
+    if (run || active || lastRun.current?.id !== task.id) lastRun.current = { id: task.id, run };
+    const previous = lastActive.current;
+    const changed = previous === task.id || missed;
+    lastActive.current = active || (changed && view?.busy) ? task.id : null;
+    if (
+      !active &&
+      changed &&
+      task.id !== projects.openedTask?.id &&
+      !view?.busy &&
+      !store?.receivedRun(lastRun.current?.run)
+    )
+      void store?.loadHistory();
+  }, [active, task, store, projects.openedTask?.id, view?.busy, row?.noticeRunId]);
   const profile = useOrbProfiles(
     cache ? client : null,
     project,
@@ -136,10 +163,16 @@ export function useOrbChat({ client, sessions, projects }: Options) {
   }
 
   async function run(
-    message: { text: string; files: File[] } | null,
+    message: {
+      text: string;
+      files: File[];
+      now: boolean;
+      expectedMode: MessageQueue["mode"] | undefined;
+    } | null,
     accepted: () => void,
   ): Promise<boolean> {
-    if (operation.current || profile.applying.current || busy || waiting) return false;
+    if (operation.current || profile.applying.current || queue.view.pending) return false;
+    if ((busy || waiting) && (!message || !queue.store)) return false;
     if (!client || !cache || !project?.exists || (project.kind === "project" && !project.workdir)) {
       setError("Для отправки нужен доступный проект и подключение к Luna.");
       return false;
@@ -178,14 +211,30 @@ export function useOrbChat({ client, sessions, projects }: Options) {
         setTask(target);
         setOpening(null);
         pending.current = null;
+        unconfirmed.current = null;
       }
       if (!message || signal.aborted) return false;
       const { text, files } = message;
       const { id } = target;
       const feed = backgroundStore(cache, target, latestProjects.current);
-      if (feed.getSnapshot().busy) return false;
+      const messages =
+        queue.store?.sessionId === id
+          ? queue.store
+          : typeof client.queueAction === "function"
+            ? new MessageQueueStore(client, id)
+            : null;
+      if (feed.getSnapshot().busy && !messages) return false;
       problem = "Не удалось подтвердить отправку. Проверьте задачу.";
-      const previous = pending.current;
+      const queued = unconfirmed.current;
+      const retry =
+        queued?.id === id && queued.text === text && (await sameFiles(queued.files, files))
+          ? queued
+          : null;
+      if (retry && !messages) {
+        setError(problem);
+        return false;
+      }
+      const previous = pending.current ?? retry;
       if (previous?.id === id) {
         const check = await client.getSubmission(id, previous.key).catch((err) => {
           if (err instanceof ServerError && err.status === 404) return null;
@@ -197,46 +246,78 @@ export function useOrbChat({ client, sessions, projects }: Options) {
         }
         if (check?.status === "accepted") {
           await feed.loadHistory();
-          const duplicate = previous.text === text && (await sameFiles(previous.files, files));
-          pending.current = null;
+          const duplicate =
+            previous === retry ||
+            (previous.text === text && (await sameFiles(previous.files, files)));
+          if (previous === retry) unconfirmed.current = null;
+          else pending.current = null;
           if (duplicate) return true;
-        } else {
+        } else if (previous !== retry) {
           pending.current = null;
           await deleteDrafts(client, id, previous.materialIds);
         }
       }
       signal.throwIfAborted();
       problem = "Не удалось загрузить или обработать файл.";
-      const materials = await prepareMaterials(client, id, files, signal);
-      const materialIds = materials.map((m) => m.id);
+      // До старта хода у записи очереди ещё нет /submissions. Сверяем её повторным
+      // POST с тем же requestId даже после перехода в простой, без перезагрузки файлов.
+      const materials = retry ? [] : await prepareMaterials(client, id, files, signal);
+      const materialIds = retry?.materialIds ?? materials.map((m) => m.id);
       if (signal.aborted || cache.disposed) {
-        await deleteDrafts(client, id, materialIds);
+        if (!retry) await deleteDrafts(client, id, materialIds);
         return false;
       }
       problem = "Не удалось подтвердить отправку. Проверьте задачу.";
-      const clientMessageId = crypto.randomUUID();
+      const clientMessageId = retry?.key ?? crypto.randomUUID();
       pending.current = { id, key: clientMessageId, text, files, materialIds };
       sending.current = feed;
       const confirm = () => {
+        if (pending.current?.key !== clientMessageId) return;
         pending.current = null;
+        if (retry) unconfirmed.current = null;
+        // События первого ответа ещё идут, но следующее сообщение уже можно принять.
+        if (operation.current === controller) {
+          operation.current = null;
+          sending.current = null;
+          setWorking(false);
+        }
         rememberTitle(id, text.trim() || files[0]?.name || "");
         accepted();
       };
-      const result = await feed.send(text, {
+      const options = {
         clientMessageId,
         expectedProfile: profile.expected,
         onAccepted: confirm,
-        ...(materials.length ? { materialIds, materials } : {}),
-      });
-      if (!pending.current) return true;
-      if (result.status === "accepted") {
+        ...(materialIds.length ? { materialIds, materials } : {}),
+      };
+      const result = messages
+        ? await messages.send({
+            source: "orb",
+            workdir: target.workdir,
+            text,
+            options,
+            busy: !!retry || active || waiting || feed.getSnapshot().busy,
+            expectedMode: message.expectedMode,
+            now: message.now,
+            direct: (content, opts) => feed.send(content, opts),
+          })
+        : await feed.send(text, options);
+      if (pending.current?.key !== clientMessageId) return true;
+      if (result?.status === "accepted") {
         confirm();
         return true;
       }
-      if (result.status === "rejected") {
+      if (result?.status === "rejected") {
+        if (retry || messages?.unconfirmedRequestId === clientMessageId) {
+          unconfirmed.current = pending.current;
+          pending.current = null;
+          setError("Не удалось подтвердить отправку. Проверьте очередь. Черновик сохранён.");
+          return false;
+        }
         pending.current = null;
         await deleteDrafts(client, id, materialIds);
-        if (result.error?.code === "profile_conflict") {
+        if (messages?.getSnapshot().error) problem = "Проверьте очередь. Черновик сохранён.";
+        else if (result.error?.code === "profile_conflict") {
           await profile.refreshProfile();
           problem = "Профиль изменился. Проверьте, кто ответит, и отправьте ещё раз.";
         } else if (result.error?.code?.startsWith("profile_")) {
@@ -253,17 +334,25 @@ export function useOrbChat({ client, sessions, projects }: Options) {
       if (!signal.aborted) setError(problem);
       return false;
     } finally {
-      sending.current = null;
-      operation.current = null;
-      setWorking(false);
+      if (operation.current === controller) {
+        sending.current = null;
+        operation.current = null;
+        setWorking(false);
+      }
     }
   }
 
   // Подтверждение освобождает черновик, пока ответ продолжает поступать в общую ленту.
-  function send(text: string, files: File[]): Promise<boolean> {
+  function send(
+    text: string,
+    files: File[],
+    now = false,
+    expectedMode = queue.view.queue?.mode,
+  ): Promise<boolean> {
     return new Promise((resolve) => {
-      void run({ text, files: [...files] }, () => resolve(true)).then(resolve, () =>
-        resolve(false),
+      void run({ text, files: [...files], now, expectedMode }, () => resolve(true)).then(
+        resolve,
+        () => resolve(false),
       );
     });
   }
@@ -286,6 +375,7 @@ export function useOrbChat({ client, sessions, projects }: Options) {
 
   return {
     status,
+    queue,
     speakers: profile.speakers,
     profiles: profile.profiles,
     refreshProfile: profile.refreshProfile,

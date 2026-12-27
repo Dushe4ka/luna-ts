@@ -100,6 +100,30 @@ describe("turns (PY tests/test_server_turns.py)", () => {
     });
   });
 
+  test("legacy provider markers are hidden only in assistant replies", () => {
+    const s = session();
+    const token = "\uE200cite\uE202turn0search1\uE201";
+    add(s, userMessage(token));
+    const start = token.length * 2 + 2;
+    s.append("assistant", {
+      message: assistantMessage([{ type: "text", text: `${token}😀${token}[S1]` }]),
+      citations: [
+        {
+          marker: "S1",
+          start,
+          end: start + 4,
+          sourceId: "saved-1",
+          displayName: "log.txt",
+          locator: { kind: "page", page: 1 },
+        },
+      ],
+    });
+    expect(historyEntries(s.records())).toMatchObject([
+      { role: "user", content: token },
+      { role: "assistant", content: "😀[S1]", citations: [{ start: 2, end: 6 }] },
+    ]);
+  });
+
   test("history preserves the author at the time of each reply", () => {
     const s = session();
     const author = {

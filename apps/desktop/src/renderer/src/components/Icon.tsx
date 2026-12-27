@@ -5,6 +5,8 @@ export type IconName =
   | "paperclip"
   | "download"
   | "send"
+  | "pause"
+  | "play"
   | "stop"
   | "plus"
   | "search"
@@ -45,6 +47,8 @@ const PATHS: Record<IconName, ReactElement> = {
       <path d="M21 3 14.5 21l-4-7.5L3 9.5 21 3z" />
     </>
   ),
+  pause: <path d="M8 5v14M16 5v14" />,
+  play: <path d="M6 5v14l12-7z" />,
   stop: <rect x="6.5" y="6.5" width="11" height="11" rx="2" />,
   plus: <path d="M12 5v14M5 12h14" />,
   search: (

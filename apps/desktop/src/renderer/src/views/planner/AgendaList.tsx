@@ -3,6 +3,7 @@ import type { PlannerData, ScheduledTask } from "@luna/protocol";
 import { useMemo } from "react";
 import { Icon } from "../../components/Icon.tsx";
 import { agenda, clock, dayLabel, type Entry, type Tab, tabs } from "./agenda.ts";
+import { type Recipient, recipientLabel, runDelivery } from "./delivery.ts";
 
 const paths = {
   pause: "M8 5v14m8-14v14",
@@ -47,6 +48,8 @@ type Props = {
   data: PlannerData;
   tab: Tab;
   query: string;
+  recipient: Recipient;
+  visible: boolean;
   now: number;
   selected: string | undefined;
   busy: boolean;
@@ -60,6 +63,8 @@ export function AgendaList({
   data,
   tab,
   query,
+  recipient,
+  visible,
   now,
   selected,
   busy,
@@ -68,7 +73,10 @@ export function AgendaList({
   onSelect,
   onToggle,
 }: Props) {
-  const { counts, groups, total } = useMemo(() => agenda(data, tab, query), [data, tab, query]);
+  const { counts, groups, total } = useMemo(
+    () => agenda(data, tab, query, recipient),
+    [data, tab, query, recipient],
+  );
   return (
     <>
       <nav className="planner-tabs" aria-label="Группы задач">
@@ -94,7 +102,7 @@ export function AgendaList({
         ))}
       </nav>
       <span className="visually-hidden" role="status">
-        {query.trim() ? `Найдено — ${total}` : ""}
+        {query.trim() || recipient !== "all" ? `Найдено — ${total}` : ""}
       </span>
       {Array.from(groups, ([key, rows]) => {
         const at = rows[0]?.at;
@@ -125,7 +133,12 @@ export function AgendaList({
                     <span className="planner-name">
                       <strong>{item.title}</strong>
                       <small>
-                        {item.project} · {label}
+                        {item.project} · {label} ·{" "}
+                        {recipientLabel(
+                          "state" in item ? item.delivery : runDelivery(item),
+                          visible,
+                        )}
+                        {task?.deliveryIssue === "revoked" && " · Выберите получателя"}
                       </small>
                     </span>
                     <span className="planner-time">
@@ -141,7 +154,7 @@ export function AgendaList({
                   {task && (paused || task.state === "active") && (
                     <button
                       type="button"
-                      disabled={busy || task.running}
+                      disabled={busy || task.running || (paused && !!task.deliveryIssue)}
                       className="planner-button"
                       title={toggle}
                       aria-label={toggle}
@@ -166,12 +179,12 @@ export function AgendaList({
       })}
       {!total && (
         <div className="planner-empty">
-          {query.trim() ? (
+          {query.trim() || recipient !== "all" ? (
             <>
               <Icon name="search" />
-              Совпадений нет. Измените запрос или выберите другую вкладку.
+              Совпадений нет. Измените фильтры или выберите другую вкладку.
               <button type="button" className="link" onClick={onClear}>
-                Очистить поиск
+                {recipient === "all" ? "Очистить поиск" : "Сбросить фильтры"}
               </button>
             </>
           ) : (

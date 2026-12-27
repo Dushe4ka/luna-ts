@@ -82,7 +82,7 @@ export function hasHistory(state: ServerState, id: string): boolean {
 }
 
 /** Нельзя считать сегодняшние настройки Main доказательством прежнего доступа. */
-function acceptsHistory(
+export function acceptsHistory(
   rt: SessionRuntime,
   ctx: ProfileContext,
   old: ProfileBinding | null,

@@ -10,6 +10,7 @@ import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { type AccessLevel, openSqlite, PinnedFiles, parseAccess } from "@luna/core";
+import type { SessionStatusRow } from "@luna/protocol";
 import { dbPath } from "./store.ts";
 import type { PipelineState } from "./turn/engine.ts";
 
@@ -66,6 +67,12 @@ const DDL =
 /** Чем кончился последний запуск сессии. */
 export type RunOutcome = "done" | "error";
 
+/** Только параметры системного уведомления последнего хода, без текста ответа. */
+export type RunNotice = Pick<
+  SessionStatusRow,
+  "noticeRunId" | "noticeFinishedAt" | "silent" | "scheduledTitle" | "reminder"
+>;
+
 /** Статусные поля сессии для списка задач (`unread`, `outcome`, `running_since`, `error`). */
 export interface StatusFields {
   workdir: string;
@@ -76,6 +83,7 @@ export interface StatusFields {
   runningSince: number | null;
   /** Текст ошибки последнего запуска (`outcome = "error"`). */
   error: string | null;
+  notice: RunNotice;
   access: string | null;
 }
 
@@ -86,6 +94,11 @@ interface StatusRow {
   outcome: string | null;
   running_since: number | null;
   error: string | null;
+  notice_run_id: string | null;
+  notice_finished_at: number | null;
+  silent: number;
+  scheduled_title: string | null;
+  reminder: number;
   access: string | null;
 }
 
@@ -95,6 +108,11 @@ const STATUS_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ["outcome", "TEXT"],
   ["running_since", "REAL"],
   ["error", "TEXT"],
+  ["notice_run_id", "TEXT"],
+  ["notice_finished_at", "REAL"],
+  ["silent", "INTEGER NOT NULL DEFAULT 0"],
+  ["scheduled_title", "TEXT"],
+  ["reminder", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const statusFields = (row: StatusRow): StatusFields => ({
@@ -103,11 +121,19 @@ const statusFields = (row: StatusRow): StatusFields => ({
   outcome: row.outcome === "done" || row.outcome === "error" ? row.outcome : null,
   runningSince: row.running_since,
   error: row.error,
+  notice: {
+    ...(row.notice_run_id && { noticeRunId: row.notice_run_id }),
+    ...(row.notice_finished_at !== null && { noticeFinishedAt: row.notice_finished_at }),
+    ...(row.silent && { silent: true }),
+    ...(row.scheduled_title && { scheduledTitle: row.scheduled_title }),
+    ...(row.reminder && { reminder: true }),
+  },
   access: row.access,
 });
 
 const STATUS_SELECT =
-  "SELECT thread_id, workdir, unread, outcome, running_since, error, access " +
+  "SELECT thread_id, workdir, unread, outcome, running_since, error, access, " +
+  "notice_run_id, notice_finished_at, silent, scheduled_title, reminder " +
   "FROM luna_session_state";
 
 /** Таблица `luna_session_state` в `luna.db` (best effort). */
@@ -211,8 +237,11 @@ export class SessionStateStore {
   }
 
   /** Записать `state` (без базы — ничего). */
-  save(state: SessionState): void {
-    if (this.db === null) return;
+  save(state: SessionState, strict = false): void {
+    if (this.db === null) {
+      if (strict) throw Error("Не удалось сохранить настройки чата.");
+      return;
+    }
     try {
       this.db
         .query(
@@ -233,7 +262,8 @@ export class SessionStateStore {
           JSON.stringify(state.pinned.paths),
           state.pendingDiagnostics,
         );
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       // best effort, как в Python
     }
   }
@@ -323,14 +353,18 @@ export class SessionStateStore {
     }
   }
 
-  /** Запуск начался: `running_since = at` (строки нет — создаётся). */
-  markStarted(sessionId: string, workdir: string, at: number): void {
+  /** При падении сервера восстановление использует настройки именно прерванного хода. */
+  markStarted(sessionId: string, workdir: string, at: number, notice: RunNotice = {}): void {
     this.write(
-      "INSERT INTO luna_session_state(thread_id, workdir, running_since) VALUES (?, ?, ?) " +
-        "ON CONFLICT(thread_id) DO UPDATE SET running_since = excluded.running_since",
+      "INSERT INTO luna_session_state(thread_id, workdir, running_since, notice_run_id, silent) " +
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET running_since = excluded.running_since, " +
+        "notice_run_id = excluded.notice_run_id, notice_finished_at = NULL, " +
+        "silent = excluded.silent, scheduled_title = NULL, reminder = 0",
       sessionId,
       workdir,
       at,
+      notice.noticeRunId ?? null,
+      notice.silent ? 1 : 0,
     );
   }
 
@@ -340,15 +374,25 @@ export class SessionStateStore {
     workdir: string,
     outcome: RunOutcome,
     error: string | null,
+    notice: RunNotice = {},
   ): void {
     this.write(
-      "INSERT INTO luna_session_state(thread_id, workdir, unread, outcome, error) " +
-        "VALUES (?, ?, 1, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET unread = 1, " +
-        "outcome = excluded.outcome, error = excluded.error, running_since = NULL",
+      "INSERT INTO luna_session_state(thread_id, workdir, unread, outcome, error, " +
+        "notice_run_id, notice_finished_at, silent, scheduled_title, reminder) " +
+        "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(thread_id) DO UPDATE SET unread = 1, outcome = excluded.outcome, " +
+        "error = excluded.error, running_since = NULL, notice_run_id = excluded.notice_run_id, " +
+        "notice_finished_at = excluded.notice_finished_at, silent = excluded.silent, " +
+        "scheduled_title = excluded.scheduled_title, reminder = excluded.reminder",
       sessionId,
       workdir,
       outcome,
       error,
+      notice.noticeRunId ?? null,
+      notice.noticeFinishedAt ?? null,
+      notice.silent ? 1 : 0,
+      notice.scheduledTitle ?? null,
+      notice.reminder ? 1 : 0,
     );
   }
 

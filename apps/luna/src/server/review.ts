@@ -16,7 +16,7 @@ export function taskTree(info: SessionInfo | null): TaskTree | undefined {
 
 /** Проверка ветки распространяется и на другие сессии в той же рабочей копии. */
 export function treeForPath(log: EventLog, path: AbsPath): TaskTree | undefined {
-  return log.list(path, -1).map(taskTree).find(Boolean);
+  return taskTree(log.latestTaskTreeSession(path));
 }
 
 /** Храним связь в журнале, а решение о доверии каждый раз запрашиваем у исходного проекта. */

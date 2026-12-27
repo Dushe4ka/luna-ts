@@ -5,18 +5,10 @@
 import type { LunaClient, Permissions, Settings, SettingsPatch } from "@luna/client";
 import { useEffect, useId, useRef, useState } from "react";
 import { FullAccessDialog } from "../../components/FullAccessDialog.tsx";
-import { ACCESS_LABELS } from "../../lib/access.ts";
-import { ACCESS_ORDER, type AccessLevel } from "../../state/commands.ts";
+import { ACCESS_CHOICES, ACCESS_HINTS, ACCESS_LABELS } from "../../lib/access.ts";
+import type { AccessLevel } from "../../state/commands.ts";
 import { errorText, onSettingsChanged } from "../../state/settings.ts";
 import { Card, type Outcome, OutcomeLine, SectionHead } from "./controls.tsx";
-
-/** Что разрешает уровень (спека «Уровни доступа»). */
-const LEVEL_HINTS: Readonly<Record<AccessLevel, string>> = {
-  ask: "Без спроса — только чтение и поиск. Правки, удаление и команды — с вопросом.",
-  edits: "Без спроса — ещё и правки файлов внутри проекта.",
-  auto: "Без спроса — всё внутри проекта, кроме правил «Спрашивать».",
-  full: "Без спроса — всё, включая файлы вне проекта. Запреты действуют.",
-};
 
 /** Безопасные запреты, которые предлагаются при первом включении полного доступа. */
 export const SAFE_DENIES: readonly string[] = ["fs:.env", "fs:~/.ssh/**", "execute:rm -rf *"];
@@ -162,14 +154,19 @@ export function Access({ client, settings, patch }: AccessProps) {
       <SectionHead
         id={`${ids}-title`}
         title="Доступ"
-        lead="Что Luna делает без спроса. Уровень можно сменить и для одной задачи — бейджем над полем ввода."
+        lead="Выберите режим по умолчанию. Чтобы изменить его для одного чата, нажмите на название режима над полем ввода."
       />
       <div className="st-fields">
         <Card>
           <fieldset className="st-group" disabled={settings === null || client === null || busy}>
             <legend className="st-label">Уровень по умолчанию</legend>
+            {level === "edits" && (
+              <p className="st-hint">
+                Сейчас действуют «{ACCESS_LABELS.edits}». {ACCESS_HINTS.edits}
+              </p>
+            )}
             <div className="st-radios">
-              {ACCESS_ORDER.map((value) => (
+              {ACCESS_CHOICES.map((value) => (
                 <label
                   key={value}
                   className={value === "full" ? "st-radio st-radio--full" : "st-radio"}
@@ -183,7 +180,7 @@ export function Access({ client, settings, patch }: AccessProps) {
                   />
                   <span className="st-radio__text">
                     <span>{ACCESS_LABELS[value]}</span>
-                    <span className="st-hint">{LEVEL_HINTS[value]}</span>
+                    <span className="st-hint">{ACCESS_HINTS[value]}</span>
                   </span>
                 </label>
               ))}

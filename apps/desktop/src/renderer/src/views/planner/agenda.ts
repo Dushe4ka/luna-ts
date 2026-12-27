@@ -1,4 +1,5 @@
 import type { PlannerData, ScheduledTask, ScheduleRule, ScheduleRun } from "@luna/protocol";
+import { matchesRecipient, type Recipient, runDelivery } from "./delivery.ts";
 
 export const week = [1, 2, 3, 4, 5, 6, 0];
 export const days = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"];
@@ -89,7 +90,7 @@ function fold(text: string) {
 }
 
 // Даты списка — в одном локальном поясе. В карточке и редакторе — в поясе правила.
-export function agenda(data: PlannerData, tab: Tab, query: string) {
+export function agenda(data: PlannerData, tab: Tab, query: string, recipient: Recipient = "all") {
   const words = fold(query).trim().split(/\s+/).filter(Boolean);
   function matches(...fields: (string | undefined)[]) {
     if (!words.length) return true;
@@ -99,7 +100,7 @@ export function agenda(data: PlannerData, tab: Tab, query: string) {
   const counts = { all: 0, repeat: 0, once: 0, paused: 0 };
   const rows: Entry[] = [];
   for (const task of data.tasks) {
-    if (task.state === "done") continue;
+    if (task.state === "done" || !matchesRecipient(recipient, task.delivery)) continue;
     const { rule, state } = task;
     const at = state === "active" ? task.nextAt : null;
     const label = frequency(rule);
@@ -131,6 +132,7 @@ export function agenda(data: PlannerData, tab: Tab, query: string) {
   if (tab === "history") {
     const tasks = new Map(data.tasks.map((task) => [task.id, task]));
     for (const item of data.history) {
+      if (!matchesRecipient(recipient, runDelivery(item))) continue;
       const label = results[item.status];
       if (
         matches(

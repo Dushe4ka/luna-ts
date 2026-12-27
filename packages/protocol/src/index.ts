@@ -1,5 +1,6 @@
 export * from "./activity.ts";
 export * from "./canvas.ts";
+export * from "./channels.ts";
 export * from "./commands.ts";
 export * from "./csv.ts";
 export * from "./decision.ts";
@@ -12,6 +13,7 @@ export * from "./office.ts";
 export * from "./planner.ts";
 export * from "./plugins.ts";
 export * from "./profiles.ts";
+export * from "./queue.ts";
 export * from "./review.ts";
 export * from "./schedule-time.ts";
 export * from "./schema.ts";

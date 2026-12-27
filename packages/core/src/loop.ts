@@ -39,6 +39,7 @@ import {
 import { pyFormatG, pyLen, pyRepr, pySlice, pyStr, splitlines } from "./policy/pystr.ts";
 import { MUTATING_FILE_TOOLS, UnsafeRule } from "./policy/rules.ts";
 import { splitCommand } from "./policy/shellsplit.ts";
+import { cleanProviderCitations, ProviderTextFilter } from "./provider-citations.ts";
 import { StreamAccumulator } from "./providers/accumulator.ts";
 import { readableError } from "./providers/retry.ts";
 import type { ModelRequest, Provider, StopReason } from "./providers/types.ts";
@@ -77,6 +78,8 @@ export const rejectAll: Approver = async (request) => ({
 export const approveAll: Approver = async () => ({ type: "approve" });
 
 export interface AgentOptions {
+  /** Удалённый ход в общей сессии со своей историей и состоянием инструментов. */
+  telegram?: boolean;
   sourceLinks?: boolean;
   author?: TurnAuthor;
   provider: Provider;
@@ -131,6 +134,14 @@ export interface AgentOptions {
 }
 
 export interface TurnInput {
+  /** Представление возможностей только этого хода. Живые инструменты берём после подготовки плагинов. */
+  scope?: {
+    tools: (base: ReadonlyMap<string, Tool>) => ReadonlyMap<string, Tool>;
+    appendSystem: string;
+    allowed: () => boolean;
+  };
+  /** Явный запуск через /background, независимо от последующего отключения клиента. */
+  background?: boolean;
   /** Служебное поручение от локального таймера, вне реплик человека. */
   scheduled?: boolean;
   text: string;
@@ -361,7 +372,8 @@ export class Agent implements CompactionHost {
 
   /** Компактор истории (`/compact`); нет — ручная компакция недоступна. */
   get compactor(): Compactor | undefined {
-    return this.opts.compactor;
+    // Сводка и восстановление после переполнения работают со всей локальной историей.
+    return this.opts.telegram ? undefined : this.opts.compactor;
   }
 
   /**
@@ -493,10 +505,7 @@ export class Agent implements CompactionHost {
     const request: ModelRequest = {
       ...this.request(session, {
         model,
-        messages: [
-          ...session.messages({ sourceLinks: !!this.opts.sourceLinks }),
-          userMessage(text, images),
-        ],
+        messages: [...this.history(session), userMessage(text, images)],
         ...(opts.signal ? { signal: opts.signal } : {}),
       }),
       tools: [],
@@ -504,7 +513,7 @@ export class Agent implements CompactionHost {
     const acc = new StreamAccumulator(provider.name);
     for await (const event of provider.stream(request)) acc.feed(event);
     return {
-      text: messageText(acc.message()),
+      text: cleanProviderCitations(messageText(acc.message())),
       usage: acc.usage,
       cost: cost(acc.usage, modelInfo),
       notice,
@@ -542,9 +551,21 @@ export class Agent implements CompactionHost {
     signal: AbortSignal,
     st: TurnState,
   ): AsyncGenerator<TurnEvent> {
-    const { modelOverrides, maxCost } = this.opts;
+    const { modelOverrides, maxCost, telegram } = this.opts;
+    const { scope } = input;
+    const active = () => {
+      if (!signal.aborted && scope && !scope.allowed()) session.cancelTurn();
+      return !signal.aborted;
+    };
+    if (scope && !active()) {
+      st.terminated = true;
+      yield { event: "cancelled" };
+      return;
+    }
     const undo = session.undoJournal;
-    const first = !session.hasUserMessages;
+    const first = !telegram && !session.hasUserMessages;
+    const steering = telegram ? undefined : input.steering;
+    let toolState: ToolState | undefined;
     const { submission } = input;
     const turnId = submission?.turnId ?? newId();
     const sources = submission?.sources ?? (this.opts.sourceLinks ? new SourceLedger() : undefined);
@@ -564,7 +585,11 @@ export class Agent implements CompactionHost {
       ...(input.scheduled ? { scheduled: true } : {}),
       ...(this.opts.author ? { author: this.opts.author } : {}),
     };
-    session.append("turn_started", sources ? { ...started, sourceLinks: true } : started);
+    session.append("turn_started", {
+      ...started,
+      ...(sources && { sourceLinks: true }),
+      ...(input.background && { background: true }),
+    });
     yield { event: "turn_started", ...started };
     if (undo !== null) {
       try {
@@ -575,7 +600,7 @@ export class Agent implements CompactionHost {
     }
     const images = input.images ?? [];
     const user = userMessage(input.text, images);
-    if (first) {
+    if (first && (!scope || active())) {
       const outcome = await this.hooks.run(
         "session_start",
         {
@@ -596,7 +621,7 @@ export class Agent implements CompactionHost {
       yield warn(`${model} may not accept images; set a vision model in [roles] if it fails`);
     }
     if (submission !== undefined) {
-      if (signal.aborted) {
+      if (!active()) {
         yield this.cancelled(session, turnId, st);
         return;
       }
@@ -622,7 +647,9 @@ export class Agent implements CompactionHost {
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
     // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;
     // `invalidateSystem` посреди хода — пересборка перед следующим шагом
-    let system = this.systemPrompt(session);
+    const prompt = () =>
+      this.systemPrompt(session) + (scope?.appendSystem ? `\n\n${scope.appendSystem}` : "");
+    let system = prompt();
     let systemGeneration = this.systemGeneration;
 
     let total = emptyUsage();
@@ -631,36 +658,41 @@ export class Agent implements CompactionHost {
     let canvasFailures = 0;
     // Автосводка может уйти другой модели. Ей нельзя отдавать даже первый шаг
     // текущего хода. Не меняем общую политику агента и ручного /compact.
-    let automatic = this.opts.compactor;
+    const compactor = this.compactor;
+    let automatic = compactor;
     if (automatic && automatic.keepTurns < 1 && (sources || submission || images.length)) {
       automatic = Object.assign(new Compactor(), automatic, { keepTurns: 1 });
     }
     let recoveryBudget: number | undefined;
     let stopReason: StopReason | "max_steps" = "end";
     for (;;) {
-      if (signal.aborted) {
+      if (!active()) {
         yield this.cancelled(session, turnId, st);
         return;
       }
       // сообщения, поставленные в очередь во время шага, приходят на его границе
-      if (input.steering) {
-        input.steering.canSend = steps + 1 < this.maxSteps;
-        input.steering.pending = false;
+      if (steering) {
+        steering.canSend = steps + 1 < this.maxSteps;
+        steering.pending = false;
       }
-      for (const queued of session.drainQueue()) {
-        lastCanvasFailure = undefined;
-        session.append("user", { message: userMessage(queued) });
+      if (!telegram) {
+        for (const queued of session.drainQueue()) {
+          lastCanvasFailure = undefined;
+          session.append("user", { message: userMessage(queued) });
+        }
       }
       if (systemGeneration !== this.systemGeneration) {
         systemGeneration = this.systemGeneration;
-        system = this.systemPrompt(session);
+        system = prompt();
       }
       // контекст шага собирается один раз: его оценивает компакция и он же уходит модели
+      const tools = scope?.tools(this.tools) ?? this.tools;
       let request = this.request(session, {
         model,
         signal,
         system,
-        messages: session.messages({ currentTurn: true }),
+        tools,
+        messages: telegram ? session.turnMessages() : session.messages({ currentTurn: true }),
       });
       if (automatic !== undefined) {
         let compacted = false;
@@ -706,15 +738,32 @@ export class Agent implements CompactionHost {
       if (Number.isFinite(budget)) request = fitToolResults(request, budget);
       // Повторяем только запрос шага, максимум один раз за весь ход, до первого события.
       for (;;) {
+        if (scope && (automatic || recoveryBudget !== undefined) && !active()) {
+          yield this.cancelled(session, turnId, st);
+          return;
+        }
         st.acc = acc;
         let started = false;
         try {
+          const filter = new ProviderTextFilter();
           for await (const event of provider.stream(request)) {
             started = true;
+            if (event.type === "text_delta") {
+              const text = filter.push(event.text);
+              if (text) {
+                acc.feed({ type: "text_delta", text });
+                yield { event: "text_delta", text };
+              }
+              continue;
+            }
             acc.feed(event);
-            if (event.type === "text_delta") yield { event: "text_delta", text: event.text };
-            else if (event.type === "thinking_delta" && event.text)
+            if (event.type === "thinking_delta" && event.text)
               yield { event: "thinking_delta", text: event.text };
+          }
+          const tail = filter.finish();
+          if (tail) {
+            acc.feed({ type: "text_delta", text: tail });
+            yield { event: "text_delta", text: tail };
           }
           break;
         } catch (err) {
@@ -727,15 +776,9 @@ export class Agent implements CompactionHost {
             !signal.aborted &&
             recoveryBudget === undefined &&
             error.kind === "context_length" &&
-            this.opts.compactor
+            compactor
           ) {
-            const retry = yield* this.opts.compactor.recover(
-              this,
-              session,
-              provider,
-              request,
-              error.message,
-            );
+            const retry = yield* compactor.recover(this, session, provider, request, error.message);
             if (retry && !signal.aborted) {
               recoveryBudget = retry.budget;
               request = retry.request;
@@ -775,6 +818,10 @@ export class Agent implements CompactionHost {
         ...(calls.length && details.citations?.length ? { citations: details.citations } : {}),
       };
       if (calls.length === 0) {
+        if (scope && !active()) {
+          yield this.cancelled(session, turnId, st);
+          return;
+        }
         stopReason = acc.stopReason;
         if (stopReason === "max_tokens")
           yield { event: "notice", level: "warn", text: "the answer was cut off at max_tokens" };
@@ -792,11 +839,21 @@ export class Agent implements CompactionHost {
           session.append("user", { message: userMessage(outcome.message) });
           continue;
         }
-        if (input.steering?.pending && steps < this.maxSteps) continue;
+        if (steering?.pending && steps < this.maxSteps) continue;
         break;
       }
       const pending = st.pending as Pending;
-      const blocked = yield* this.runTools(session, turnId, pending, signal, sources);
+      toolState ??= telegram ? newToolState() : this.stateFor(session);
+      const blocked = yield* this.runTools(
+        session,
+        turnId,
+        pending,
+        signal,
+        toolState,
+        sources,
+        tools,
+        scope ? active : undefined,
+      );
       const results = collect(pending);
       if (evidence) for (const r of results) evidence.calls.add(r.call_id);
       session.append("tool_results", { message: toolResultsMessage(results) });
@@ -829,7 +886,7 @@ export class Agent implements CompactionHost {
           : undefined;
       canvasFailures = failure && failure === lastCanvasFailure ? canvasFailures + 1 : 1;
       lastCanvasFailure = failure;
-      if (canvasFailures >= 3 && !input.steering?.pending) {
+      if (canvasFailures >= 3 && !steering?.pending) {
         const text =
           "Три попытки предложить правку на холсте завершились одной ошибкой. Повторы остановлены. Откройте актуальную версию, выделите нужный фрагмент и повторите запрос.";
         session.append("assistant", {
@@ -859,17 +916,27 @@ export class Agent implements CompactionHost {
     };
   }
 
+  private history(session: Session): Message[] {
+    return this.opts.telegram ? [] : session.messages({ sourceLinks: !!this.opts.sourceLinks });
+  }
+
   /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
   request(
     session: Session,
-    opts: { model?: string; messages?: Message[]; signal?: AbortSignal; system?: string } = {},
+    opts: {
+      model?: string;
+      messages?: Message[];
+      signal?: AbortSignal;
+      system?: string;
+      tools?: ReadonlyMap<string, Tool>;
+    } = {},
   ): ModelRequest {
     const { maxTokens, temperature, reasoning } = this.opts;
     return {
       model: opts.model || this.opts.model,
       system: opts.system ?? this.systemPrompt(session),
-      messages: opts.messages ?? session.messages({ sourceLinks: !!this.opts.sourceLinks }),
-      tools: [...this.tools.values()].map((t) => t.spec),
+      messages: opts.messages ?? this.history(session),
+      tools: [...(opts.tools ?? this.tools).values()].map((t) => t.spec),
       maxTokens,
       temperature,
       reasoning,
@@ -883,7 +950,10 @@ export class Agent implements CompactionHost {
     turnId: string,
     pending: Pending,
     signal: AbortSignal,
-    sources?: SourceLedger,
+    state: ToolState,
+    sources: SourceLedger | undefined,
+    tools: ReadonlyMap<string, Tool>,
+    active?: () => boolean,
   ): AsyncGenerator<TurnEvent, string | null> {
     const { calls, results } = pending;
     const refuse = (call: ToolCallBlock, text: string): TurnEvent => {
@@ -921,8 +991,8 @@ export class Agent implements CompactionHost {
       args: Record<string, unknown>;
     }> = [];
     for (const call of calls) {
-      if (signal.aborted) break;
-      const tool = this.tools.get(call.name);
+      if (signal.aborted || active?.() === false) break;
+      const tool = tools.get(call.name);
       if (!tool) {
         yield refuse(call, `unknown tool: ${call.name}`);
         continue;
@@ -936,7 +1006,7 @@ export class Agent implements CompactionHost {
       }
       let outcome: Outcome;
       try {
-        outcome = yield* this.prepare(session, call, tool, signal);
+        outcome = yield* this.prepare(session, call, tool, signal, active);
       } catch (err) {
         const kind = err instanceof Error ? err.name : "Error";
         outcome = { kind: "refuse", text: `${call.name} failed: ${kind}: ${errorText(err)}` };
@@ -962,7 +1032,6 @@ export class Agent implements CompactionHost {
     // отмена во время подтверждения: из этой пачки не запускается ничего
     if (signal.aborted) approved.length = 0;
 
-    const state = this.stateFor(session);
     const channel = new Channel<TurnEvent>();
     const tasks = approved.map(({ call, tool, args, operationRevision }) =>
       this.pathLocks.hold(this.lockKeys(tool, args), async () => {
@@ -984,6 +1053,7 @@ export class Agent implements CompactionHost {
           try {
             // как Python `_invoke`: сбой журнала /undo — ошибка этого вызова, инструмент не идёт
             await this.noteJournal(session, turnId, tool, args);
+            if (active?.() === false) return;
             output = await tool.invoke(
               {
                 workspace: this.opts.workspace,
@@ -1043,18 +1113,31 @@ export class Agent implements CompactionHost {
     call: ToolCallBlock,
     tool: Tool,
     signal: AbortSignal,
+    active?: () => boolean,
   ): AsyncGenerator<TurnEvent, Outcome> {
     const { policy } = this.opts;
     let args: Record<string, unknown> = { ...call.args };
     const verdict = policy.check(tool, args);
     if (verdict.action === "deny") return { kind: "refuse", text: verdict.message };
-    const review = tool.reviewOperation?.(session, args);
+    const review = tool.reviewOperation
+      ? await tool.reviewOperation(session, args, signal)
+      : undefined;
+    if (signal.aborted) return { kind: "refuse", text: "Действие отменено." };
+    if (review && active?.() === false) return { kind: "stop" };
     if (review && (verdict.action !== "ask" || this.opts.approver === approveAll))
       return { kind: "refuse", text: "Требуется разовое подтверждение действия плагина." };
     if (verdict.action === "ask") {
       if (review) verdict.request.description = review.description;
-      const asked = yield* this.ask(session, call, args, verdict.request, signal, !!review);
+      const asked = yield* this.ask(
+        session,
+        call,
+        args,
+        verdict.request,
+        signal,
+        !!review || !!active,
+      );
       if (asked.kind !== "run") return asked;
+      if (active?.() === false) return { kind: "stop" };
       args = asked.args;
     }
     const pre = await this.hooks.run(
@@ -1111,7 +1194,7 @@ export class Agent implements CompactionHost {
     // отказ никогда не сохраняет правило (в Python reject+always молча сохранял allow-правило)
     if (once && decision.type === "edit")
       return { kind: "refuse", text: "Изменённые параметры нужно подтвердить заново." };
-    if (!once && decision.type !== "reject" && decision.always) {
+    if (!this.opts.telegram && !once && decision.type !== "reject" && decision.always) {
       // эхо `suggested_rule` значит «всегда разрешать этот вызов»: сохранить каждое его
       // правило (по одному на программу составной команды)
       const toSave =
@@ -1230,7 +1313,7 @@ export class Agent implements CompactionHost {
     if (!privateOutput) out = await this.clip(out, call.id);
     try {
       this.opts.policy.after(call.name, args, !out.isError);
-      if (call.name === "write_todos" && !out.isError) {
+      if (!this.opts.telegram && call.name === "write_todos" && !out.isError) {
         session.append("todos", { todos: state.todos ?? [] });
       }
     } catch (err) {

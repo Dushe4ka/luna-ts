@@ -266,6 +266,8 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
         FakeProvider.text("a"),
       ],
     });
+    // Проверяем отключение клиента уже авторизованной команды без нового диалога.
+    (await app.state.runtimes.get("t1", project)).setAccess("full");
     const controller = new AbortController();
     const resp = await s.fetch("/sessions/t1/messages", {
       method: "POST",
@@ -356,6 +358,14 @@ describe("a broken project config fails closed", () => {
     expect(String(events[0]?.message)).toStartWith("Не удалось подготовить ход: LunaConfigError: ");
     expect(built).toEqual([]);
     expect(app.state.runtimes.running("t1")).toBe(false);
+  });
+
+  test("поток отправителя содержит идентификатор запуска из статуса сессии", async () => {
+    const { app, s } = start();
+    const { events } = await send(s, "t1", project, "hi");
+    const id = app.state.manager.get("t1")?.runId;
+    expect(id).toBeString();
+    expect(events.find((e) => e.event === "turn_started")?.run_id).toBe(id);
   });
 
   test("a config broken after the agent was built still refuses the next turn", async () => {
