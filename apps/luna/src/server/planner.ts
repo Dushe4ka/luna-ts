@@ -1627,7 +1627,9 @@ export class Planner implements PlannerChannels {
         )
           count++;
       }
-      return count + this.events.emitAutomation(state.log, id, event, now);
+      return state.automations
+        ? count + this.events.emitAutomation(state.log, id, event, now)
+        : count;
     });
     if (accepted) {
       this.arm(state);

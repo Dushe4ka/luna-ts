@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { AutomationVersion, BlockDraft, BlockRef } from "@luna/protocol";
-import { AutomationStore, type Draft } from "./automation.ts";
+import { AutomationStore, AutomationStoreError, type Draft } from "./automation.ts";
 
 type Scope = { ownerId: string; projectId: string; sessionId: string };
 type Row = BlockRef & { content: string; projectId: string | null };
@@ -20,7 +20,7 @@ export function blockDigest(draft: BlockDraft) {
   return createHash("sha256").update(canonical(draft)).digest("hex");
 }
 function check(value: unknown): asserts value {
-  if (!value) throw Error("Версия блока недоступна или изменилась");
+  if (!value) throw new AutomationStoreError(409, "block_changed");
 }
 
 export class AutomationBlocks {

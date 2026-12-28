@@ -96,6 +96,19 @@ export function automationRoutes(app: Hono, state: ServerState) {
           if (other === "compare")
             return c.json(lib.compare(BlockRef.parse(data.from), BlockRef.parse(data.to)));
           if (other === "usages") return c.json({ items: lib.usages(BlockRef.parse(data.ref)) });
+          if (other === "upgrade") {
+            if (data.confirmed !== true) return c.json({ error: "confirmation_required" }, 422);
+            const ref = BlockRef.parse(data.ref);
+            const ids = AutomationId.array().min(1).max(100).parse(data.automationIds);
+            if (new Set(ids).size !== ids.length) return c.json({ error: "invalid_request" }, 422);
+            for (const a of ids) api.get(id, a);
+            const items = state.log.transaction(() => {
+              const drafts = lib.proposeUpgrade(ref, ids);
+              for (const draft of drafts) api.events.append(id, draft.automationId, "draft");
+              return drafts;
+            });
+            return c.json({ items });
+          }
           if (other === "rollback" && data.confirmed === true)
             return c.json(lib.rollback(BlockRef.parse(data.ref)));
         }

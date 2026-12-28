@@ -220,6 +220,11 @@ test("planner emits the same local signal twice, only one run executes", async (
   });
   const { state } = app;
   const event = { name: "build", id: "revision 4", text: "done" };
+  // D9.3 must neither acknowledge nor queue events for a disabled owner.
+  const { automations, ...disabled } = state;
+  expect(automations).toBeDefined();
+  expect(state.planner.emitEvent(disabled, session, event)).toBe(0);
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [] });
   expect(state.planner.emitEvent(state, session, event)).toBe(1);
   expect(state.planner.emitEvent(state, session, event)).toBe(0);
   for (let i = 0; i < 3; i++) await new Promise<void>((done) => setImmediate(done));
@@ -768,4 +773,53 @@ test("library expressions resolve an inner label before assigning private node i
     edges: [edge("start", "call"), edge("call", "finish")],
   });
   expect(JSON.stringify(await countNotices(id))).toContain("hello");
+});
+
+test("a confirmed block upgrade stages selected drafts only in the owning session", async () => {
+  const sdk = client.automations(session);
+  const draft = {
+    name: "Сумма",
+    description: "Сложить",
+    icon: "plus",
+    category: "Данные",
+    scope: "project",
+    favorite: true,
+    inputs: [],
+    outputs: [],
+    dependencies: [],
+    source: { kind: "description" },
+  } as const;
+  const publishBlock = async (description: string, previous?: unknown) => {
+    const result = await request("/library/publish", {
+      draft: { ...draft, description },
+      confirmed: true,
+      previous,
+    });
+    expect(result.status).toBe(200);
+    return (await result.json()) as import("@luna/protocol").BlockRef;
+  };
+  const v1 = await publishBlock("Сложить");
+  const v2 = await publishBlock("Сложить два числа", v1);
+  const created = await request("/drafts", {
+    ...create,
+    content: {
+      ...content,
+      dependencies: [v1],
+      graph: { nodes: [block("sum", "block", v1)], edges: [] },
+    },
+  });
+  expect(created.status).toBe(200);
+  const { automationId } = (await created.json()) as { automationId: string };
+  const body = { ref: v2, automationIds: [automationId], confirmed: true as const };
+  const path = "/library/upgrade";
+  expect((await request(path, { ...body, confirmed: false })).status).toBe(422);
+  expect((await request(path, body, await client.createSession(tmp))).status).toBe(404);
+  expect((await request(path, { ...body, automationIds: [automationId, "missing"] })).status).toBe(
+    404,
+  );
+  expect(await sdk.blockUsages(v1)).toEqual([automationId]);
+  const changed = await sdk.proposeUpgrade(body);
+  expect(changed[0]?.content.dependencies).toEqual([v2]);
+  expect(await sdk.blockUsages(v2)).toEqual([automationId]);
+  expect((await request(path, body)).status).toBe(409);
 });
