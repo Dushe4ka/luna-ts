@@ -473,3 +473,41 @@ test("новый сервер отдаёт снимок и seq при обычн
   expect(store.getSnapshot()).toMatchObject({ enabled: false, snapshot: null });
   store.dispose();
 });
+
+test("чтение истории не обновляет снимок и отменяется при смене сценария", async () => {
+  const { store, paths } = setup(async (path) => {
+    if (path === root) return Response.json(data(1));
+    if (path.endsWith("/runs")) return Response.json({ runs: [] });
+    return Response.json({ definition: data(1).items[0], draft: null, published: null });
+  });
+  await store.select("a");
+  const gate = Promise.withResolvers<number>();
+  const reads = paths.length;
+  const result = store.inspect("a", async () => gate.promise);
+  expect(await store.inspect("a", async () => 7)).toBe(7);
+  expect(paths.length).toBe(reads);
+  await store.select(null);
+  gate.resolve(8);
+  await expect(result).rejects.toThrow();
+  store.dispose();
+});
+
+test("inspect отклоняет чужой выбор и скрывает снимок при подтверждённом отзыве", async () => {
+  const { store } = setup(async () => Response.json(data(1)));
+  await store.sync();
+  let reads = 0;
+  await expect(store.inspect("other", async () => ++reads)).rejects.toThrow();
+  expect(reads).toBe(0);
+  await expect(
+    store.inspect(null, async () => {
+      throw new ServerError("forbidden", { status: 403 });
+    }),
+  ).rejects.toThrow();
+  expect(store.getSnapshot()).toMatchObject({
+    enabled: false,
+    reconnecting: false,
+    snapshot: null,
+    details: null,
+  });
+  store.dispose();
+});

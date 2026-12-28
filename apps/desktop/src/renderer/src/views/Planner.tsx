@@ -165,7 +165,7 @@ export function Planner({
     void store.select(requested);
     setOpened({ store, draftId: null });
   }, [requested, store, view?.enabled]);
-  const inEditor = !!opened && opened.store === store && view?.enabled;
+  const inEditor = !!opened && opened.store === store && (view?.enabled || view?.reconnecting);
   const run =
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
   const linked = run && data?.tasks.find((item) => item.id === run.taskId);

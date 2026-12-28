@@ -13,9 +13,8 @@ import {
   DraftReviewPanel,
   renderAutomationTools,
 } from "../../src/renderer/src/views/automation/Assistant.tsx";
-import { trace } from "../../src/renderer/src/views/automation/Debugger.tsx";
 import { AutomationEditor } from "../../src/renderer/src/views/automation/Editor.tsx";
-import { RunDetails, statistics } from "../../src/renderer/src/views/automation/Runs.tsx";
+import { RunDetails } from "../../src/renderer/src/views/automation/Runs.tsx";
 import { Planner } from "../../src/renderer/src/views/Planner.tsx";
 import { withDom } from "./setup.ts";
 
@@ -56,9 +55,12 @@ const run = {
   finishedAt: 10,
 };
 async function fixture() {
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const writes: string[] = [];
   const bodies: string[] = [];
   const current = { version: 1 };
+  const queries: URLSearchParams[] = [];
+  let paused = false;
   const client = new LunaClient({
     baseUrl: "http://fake.test",
     token: "fake",
@@ -76,11 +78,132 @@ async function fixture() {
         updatedAt: 0,
       };
       if (init.method === "POST") writes.push(p);
+      if (p === "/settings") {
+        if (init.method === "PATCH") bodies.push(String(init.body));
+        return Response.json({
+          provider: "test",
+          providers: [],
+          model: null,
+          offline: true,
+          access: "ask",
+          max_concurrent: null,
+          max_concurrent_effective: 2,
+          max_cost: null,
+          personal_dir: null,
+          automation_capacity: init.body
+            ? JSON.parse(String(init.body)).automation_capacity
+            : { mode: "balanced" },
+        });
+      }
+      if (p.endsWith("/stats"))
+        return Response.json({
+          ok: 97,
+          runs: 100,
+          partial: 1,
+          objects: 100,
+          unknown: 1,
+          averageMs: 12,
+          cost: 2,
+          tokens: 500,
+          previewCost: 0.3,
+          errors: [["invalid_input", 2]],
+          slow: [{ nodeId: "end", ms: 3 }],
+        });
+      const counts = { total: 100, succeeded: 97, failed: 2, skipped: 1 };
+      if (p.endsWith("/runs/live/control")) {
+        bodies.push(String(init.body));
+        paused = true;
+        return Response.json({ runId: "live", version: 1, status: "paused" });
+      }
+      if (p.endsWith("/runs/live"))
+        return Response.json({
+          ...run,
+          ...counts,
+          runId: "live",
+          status: paused ? "paused" : "running",
+          finishedAt: null,
+          items: [],
+          active: [],
+        });
+      if (p.endsWith("/history")) {
+        const query = new URL(url).searchParams;
+        queries.push(query);
+        if (query.has("before"))
+          return Response.json({
+            items: [
+              {
+                ...run,
+                ...counts,
+                seq: 1,
+                source: "start",
+                runId: "live",
+                status: "running",
+                finishedAt: null,
+              },
+            ],
+          });
+        return Response.json({
+          next: 1,
+          items: [
+            { ...run, ...counts, seq: 2, source: "start" },
+            { ...run, ...counts, status: "skipped", runId: "skip", seq: 1, source: "start" },
+          ],
+        });
+      }
+      if (p.endsWith("/runs/r") || p.endsWith("/runs/skip")) {
+        const skipped = p.endsWith("/skip");
+        return Response.json({
+          ...run,
+          ...counts,
+          ...(skipped ? { runId: "skip", status: "skipped" } : {}),
+          active: [],
+          items: skipped
+            ? []
+            : [
+                {
+                  sessionId: "s",
+                  runId: "r",
+                  automationId: "a",
+                  version: 1,
+                  seq: 1,
+                  at: 1,
+                  source: "start",
+                  nodeId: "end",
+                  stepId: "2",
+                  status: "failed",
+                  model: null,
+                  branch: null,
+                  preview: false,
+                  error: "invalid_input",
+                  attempt: 3,
+                  input: { x: 42 },
+                },
+              ],
+        });
+      }
+      if (p.endsWith("/debug")) {
+        const cmd = JSON.parse(String(init.body));
+        bodies.push(String(init.body));
+        const end = cmd.id && cmd.action === "step";
+        return Response.json({
+          id: "test",
+          status: cmd.action === "exit" ? "cancelled" : end ? "ok" : "paused",
+          ...(!end ? { next: "end" } : {}),
+          steps: [{ stepId: "1", nodeId: "start", value: {}, simulated: false }],
+        });
+      }
       if (p.endsWith("/drafts")) {
         bodies.push(String(init.body));
         return Response.json(draft);
       }
-      if (p.endsWith("/events")) return new Response(new ReadableStream());
+      if (p.endsWith("/events"))
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              streams.push(c);
+            },
+          }),
+        );
       if (p.endsWith("/automations"))
         return Response.json({ seq: current.version, items: [definition] });
       if (p.endsWith("/catalog")) return Response.json({ items: [] });
@@ -99,7 +222,7 @@ async function fixture() {
   await store.select("a");
   current.version = 2;
   await store.sync();
-  return { store, current, writes, client, bodies };
+  return { store, current, writes, client, bodies, streams, queries };
 }
 test("после смены версии открываем сбой и отклоняем правку без публикации", async () => {
   const { store, current, writes } = await fixture();
@@ -113,7 +236,7 @@ test("после смены версии открываем сбой и откл
       />
     </>,
   );
-  const view = { version: Number(ui.getByLabelText("Версия запуска").textContent) };
+  const view = { version: Number((await ui.findByLabelText("Версия запуска")).textContent) };
   fireEvent.click(ui.getByRole("button", { name: "Отклонить" }));
   const extraPublishes = writes.filter((p) => p.endsWith("/publish")).length;
   expect([view.version, current.version, extraPublishes]).toEqual([1, 2, 0]);
@@ -122,14 +245,17 @@ test("после смены версии открываем сбой и откл
   store.dispose();
 });
 
-test("97/100, частичные отдельно, без подстановки цены", () => {
-  const runs = Array.from({ length: 100 }, (_, i) => ({
-    ...run,
-    runId: String(i),
-    status: i < 97 ? "ok" : i === 97 ? "partial" : "failed",
-  }));
-  expect(statistics(runs)).toMatchObject({ ok: 97, total: 100, partial: 1, average: 9 });
-  expect(statistics([]).average).toBeNull();
+test("97/100, частичные отдельно, без подстановки цены", async () => {
+  const { store } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Статистика" }));
+  await ui.findByText(/Успешно 97\/100 · Частично 1/);
+  expect(ui.getByText(/Стоимость неизвестна/)).toBeTruthy();
+  expect(ui.getByText(/Расход на пробы отдельно/)).toBeTruthy();
+  ui.unmount();
+  store.dispose();
 });
 
 test("вкладки с клавиатуры, причины пропуска и общая отмена прав", async () => {
@@ -144,8 +270,8 @@ test("вкладки с клавиатуры, причины пропуска и
   });
   fireEvent.keyDown(tab("Редактор"), { key: "ArrowRight" });
   expect(document.activeElement === tab("Запуски")).toBe(true);
-  fireEvent.click(ui.getByRole("button", { name: /Пропущен/ }));
-  expect(ui.getByText(/Причина пропуска не сохранена/)).toBeTruthy();
+  fireEvent.click(await ui.findByRole("button", { name: /Пропущен/ }));
+  await ui.findByText(/Причина пропуска не сохранена/);
   fireEvent.click(tab("Редактор"));
   click("Библиотека и доступ");
   fireEvent.click(ui.getByLabelText("Выбрать все разрешения"));
@@ -224,7 +350,7 @@ test("из завершённого сообщения создаём тольк
     );
     fireEvent.click(await ui.findByRole("tab", { name: "Запуски" }));
     fireEvent.click(await ui.findByRole("button", { name: /Сбой/ }));
-    expect(ui.getByLabelText("Версия запуска").textContent).toBe("1");
+    expect((await ui.findByLabelText("Версия запуска")).textContent).toBe("1");
     fireEvent.click(ui.getByText(/Управление сценарием/));
     fireEvent.click(ui.getByRole("button", { name: "Запустить вручную" }));
     fireEvent.click(ui.getByRole("button", { name: "Отмена" }));
@@ -259,22 +385,29 @@ test("помощник не переносит согласие на измен�
   click("Отменить");
   click("Проба");
   click("До шага");
-  expect(ui.getByText(/Пауза перед шагом end/)).toBeTruthy();
+  await ui.findByText(/Пауза перед шагом end/);
   click("Шаг");
-  expect(ui.getByText(/Имитация завершена/)).toBeTruthy();
-  expect(writes).toEqual([]);
+  await ui.findByText(/Проба завершена/);
+  expect(writes).toEqual(["/sessions/s/automations/a/debug", "/sessions/s/automations/a/debug"]);
   ui.unmount();
   store.dispose();
 });
 
-test("проба пропускает другие ветки и останавливается при цикле", () => {
-  const graph = structuredClone(draft.content.graph);
-  const edge = graph.edges[0];
-  if (!edge) throw Error("нет связи");
-  edge.from.port = "yes";
-  expect(trace(graph, "no")?.at(-1)).toEqual({ id: "end", skipped: true });
-  graph.edges.push({ from: edge.to, to: edge.from });
-  expect(trace(graph, "yes")).toBeNull();
+test("проба не отправляет невалидный пример и несохранённые изменения", async () => {
+  const { store, writes } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Проба" }));
+  fireEvent.input(ui.getByLabelText("Поля примера в JSON без секретов"), {
+    target: { value: "[]" },
+  });
+  expect(ui.getByRole("button", { name: "Шаг" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.input(ui.getByLabelText("Название сценария"), { target: { value: "Правка" } });
+  expect(ui.queryByRole("button", { name: "Шаг" })).toBeNull();
+  expect(writes).toEqual([]);
+  ui.unmount();
+  store.dispose();
 });
 
 test("публикация в другом клиенте сохраняет ввод и блокирует устаревшее решение", async () => {
@@ -334,6 +467,158 @@ test("бюджет запуска сохраняет остальные огра
       },
     },
   ]);
+  ui.unmount();
+  store.dispose();
+});
+
+test("журнал использует серверную статистику, подробности и безопасную пробу", async () => {
+  const { store, bodies } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Статистика" }));
+  await ui.findByText(/Объектов · 100/);
+  fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
+  fireEvent.click(await ui.findByRole("button", { name: /Сбой/ }));
+  await ui.findByText(/invalid_input/);
+  fireEvent.click(ui.getByRole("tab", { name: "Редактор" }));
+  fireEvent.click(ui.getByRole("button", { name: "Проба" }));
+  fireEvent.click(ui.getByRole("button", { name: "Шаг" }));
+  await ui.findByText(/Пауза перед шагом end/);
+  expect(JSON.parse(bodies[0] ?? "{}")).toMatchObject({
+    action: "step",
+    version: 2,
+    draftRevision: 1,
+  });
+  ui.unmount();
+  store.dispose();
+});
+
+test("лимит сервера 1/3/6 и свой до 32, без изменения черновика", async () => {
+  const { store, bodies } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Библиотека и доступ" }));
+  const mode = (await ui.findByLabelText("Нагрузка сервера")) as HTMLSelectElement;
+  expect(mode.value).toBe("balanced");
+  expect([...mode.options].map((o) => o.value)).toEqual([
+    "eco",
+    "balanced",
+    "performance",
+    "custom",
+  ]);
+  fireEvent.change(mode, { target: { value: "custom" } });
+  const limit = ui.getByLabelText("Лимит тяжёлых задач");
+  fireEvent.input(limit, { target: { value: "33" } });
+  const save = ui.getByRole("button", { name: "Сохранить лимит" });
+  expect(save.hasAttribute("disabled")).toBe(true);
+  fireEvent.input(limit, { target: { value: "4" } });
+  fireEvent.click(save);
+  await ui.findByText("Лимит сервера сохранён");
+  expect(bodies.map((b) => JSON.parse(b))).toEqual([
+    { automation_capacity: { mode: "custom", limit: 4 } },
+  ]);
+  expect(ui.getByRole("button", { name: "Отменить" }).hasAttribute("disabled")).toBe(true);
+  ui.unmount();
+  store.dispose();
+});
+
+test("Planner сохраняет ввод и стек отмены через EOF до повторного подтверждения доступа", async () => {
+  const { client, streams, store, writes } = await fixture();
+  client.planner = async () => ({ tasks: [], history: [] });
+  const ui = render(
+    <Planner
+      client={client}
+      sessionId="s"
+      onClose={() => {}}
+      onOpenChat={() => {}}
+      onAsk={() => {}}
+    />,
+  );
+  fireEvent.click(await ui.findByRole("button", { name: /Договоры · Черновик/ }));
+  const title = await ui.findByLabelText("Название сценария");
+  fireEvent.input(title, { target: { value: "Мой локальный ввод" } });
+  expect(streams.length).toBe(1);
+  await act(async () => {
+    streams[0]?.close();
+  });
+  expect(ui.queryByLabelText("Название сценария")).toBeNull();
+  fireEvent.click(ui.getByRole("button", { name: "Восстановить связь" }));
+  const restored = (await ui.findByLabelText("Название сценария")) as HTMLInputElement;
+  expect(restored.value).toBe("Мой локальный ввод");
+  fireEvent.click(ui.getByRole("button", { name: "Отменить" }));
+  expect(restored.value).toBe("Договоры");
+  expect(writes).toEqual([]);
+  ui.unmount();
+  store.dispose();
+});
+
+test("фильтры и курсор на сервере, команда после подтверждения относится к версии запуска", async () => {
+  const { store, bodies, queries } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
+  const click = (name: string) => fireEvent.click(ui.getByRole("button", { name }));
+  fireEvent.input(ui.getByLabelText("ID блока"), { target: { value: "end" } });
+  click("Найти");
+  await ui.findByRole("button", { name: "Старее" });
+  click("Старее");
+  fireEvent.click(await ui.findByRole("button", { name: /Выполняется/ }));
+  expect(queries.at(-1)?.get("nodeId")).toBe("end");
+  expect(queries.at(-1)?.get("before")).toBe("1");
+  fireEvent.click(await ui.findByRole("button", { name: "Пауза" }));
+  expect(bodies).toEqual([]);
+  await act(async () => {
+    fireEvent.click(ui.getAllByRole("button", { name: "Пауза" }).at(-1) as HTMLButtonElement);
+  });
+  await ui.findByRole("button", { name: "Возобновить запуск" });
+  expect(bodies.map((b) => JSON.parse(b))).toEqual([{ version: 1, action: "pause" }]);
+  ui.unmount();
+  store.dispose();
+});
+
+test("серверное закрепление, продолжение и освобождение пробы при закрытии", async () => {
+  const { store, bodies } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  const click = (name: string) => fireEvent.click(ui.getByRole("button", { name }));
+  click("Настроить manual");
+  click("Проба");
+  fireEvent.change(ui.getByLabelText("Точка остановки"), { target: { value: "end" } });
+  click("Пройти схему");
+  await ui.findByText(/Пауза перед шагом end/);
+  click("Закрепить выход выбранного шага");
+  await ui.findByText(/Результат шага закреплён/);
+  click("Снять закрепление");
+  await ui.findByText("Закрепление снято");
+  click("Продолжить");
+  await act(async () => {});
+  click("Проба");
+  const commands = bodies.map((b) => JSON.parse(b));
+  expect(commands.map((c) => c.action)).toEqual(["run", "pin", "unpin", "resume", "exit"]);
+  expect(commands[0].breakpoints).toEqual(["end"]);
+  expect(commands[1]).toMatchObject({ id: "test", target: "start", draftRevision: 1 });
+  expect(commands.slice(1).every((c) => c.id === "test" && !c.input)).toBe(true);
+  ui.unmount();
+  store.dispose();
+});
+
+test("предустановки нагрузки сервера не отправляют лимит другого режима", async () => {
+  const { store, bodies } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Библиотека и доступ" }));
+  const mode = await ui.findByLabelText("Нагрузка сервера");
+  for (const value of ["eco", "performance", "balanced"]) {
+    fireEvent.change(mode, { target: { value } });
+    fireEvent.click(ui.getByRole("button", { name: "Сохранить лимит" }));
+    await ui.findByText("Лимит сервера сохранён");
+    expect(JSON.parse(bodies.at(-1) ?? "{}")).toEqual({ automation_capacity: { mode: value } });
+  }
   ui.unmount();
   store.dispose();
 });

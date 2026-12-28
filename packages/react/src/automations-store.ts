@@ -8,6 +8,7 @@ import {
   type Seq,
   ServerError,
 } from "@luna/client";
+import type { AutomationCapacity } from "@luna/protocol";
 import { useSyncExternalStore } from "react";
 import { readable } from "./errors.ts";
 import { type Delay, RECONNECT_DELAYS_MS } from "./projects-store.ts";
@@ -15,6 +16,7 @@ import { type Delay, RECONNECT_DELAYS_MS } from "./projects-store.ts";
 export interface AutomationsView {
   sessionId: string;
   enabled: boolean;
+  reconnecting: boolean;
   snapshot: AutomationSnapshot | null;
   selectedId: string | null;
   details: AutomationDetails | null;
@@ -24,7 +26,8 @@ export interface AutomationsView {
 }
 
 export interface AutomationsStoreOptions {
-  client: Pick<LunaClient, "automations">;
+  client: Pick<LunaClient, "automations"> &
+    Partial<Pick<LunaClient, "getSettings" | "patchSettings">>;
   sessionId: string;
   /** Хост может отключить область. Доступность подтверждает только GET снимка. */
   automationsV1?: boolean;
@@ -35,6 +38,7 @@ function empty(sessionId: string): AutomationsView {
   return {
     sessionId,
     enabled: false,
+    reconnecting: false,
     snapshot: null,
     selectedId: null,
     details: null,
@@ -75,6 +79,7 @@ export class AutomationsStore {
   private api: AutomationsClient;
   private view: AutomationsView;
   private readonly listeners = new Set<() => void>();
+  private selection = new AbortController();
   private scope = new AbortController();
   private read: { controller: AbortController; done: Promise<void> } | null = null;
   private watching = false;
@@ -101,9 +106,51 @@ export class AutomationsStore {
     for (const fn of this.listeners) fn();
   }
 
+  private cancelInspections() {
+    this.selection.abort();
+    this.selection = new AbortController();
+  }
+
+  /** Изолированные чтения и команды отладки не перезагружают снимок и не запускают второй SSE. */
+  async inspect<T>(
+    id: string | null,
+    read: (api: AutomationsClient, signal: AbortSignal) => Promise<T>,
+    external?: AbortSignal,
+  ): Promise<T> {
+    if (!this.view.enabled || id !== this.view.selectedId || this.disposed)
+      throw new ServerError("Сценарий недоступен.");
+    const signal = external
+      ? AbortSignal.any([external, this.selection.signal])
+      : this.selection.signal;
+    if (signal.aborted) throw new ServerError("Запрос отменён.");
+    try {
+      const result = await read(this.api, signal);
+      if (signal.aborted) throw new ServerError("Запрос отменён.");
+      return result;
+    } catch (error) {
+      if (signal.aborted) throw new ServerError("Запрос отменён.");
+      // 404 отдельного запуска бывает после очистки журнала. Проверяем доступ к самому сценарию.
+      if (error instanceof ServerError && (error.status === 404 || error.status === 409))
+        await this.sync();
+      else if (unavailable(error)) this.clear(message(error));
+      throw error;
+    }
+  }
+
+  async capacity(next?: AutomationCapacity) {
+    const client = this.options.client;
+    return this.inspect(this.view.selectedId, async () => {
+      const settings = next
+        ? await client.patchSettings?.({ automation_capacity: next })
+        : await client.getSettings?.();
+      return settings?.automation_capacity;
+    });
+  }
+
   private clear(error: string | null = null) {
     this.read?.controller.abort();
     this.read = null;
+    this.cancelInspections();
     this.scope.abort();
     this.scope = new AbortController();
     this.watching = false;
@@ -126,6 +173,7 @@ export class AutomationsStore {
   /** Историю и текущий черновик загружаем только для открытой карточки. */
   async select(id: string | null): Promise<void> {
     if (this.disposed) return;
+    this.cancelInspections();
     this.update({ selectedId: id, details: null, runs: [] });
     await this.sync();
   }
@@ -171,7 +219,15 @@ export class AutomationsStore {
           ? [null, []]
           : await Promise.all([api.details(selectedId, signal), api.runs(selectedId, signal)]);
       if (signal.aborted) return;
-      this.update({ enabled: true, snapshot, details, runs, loading: false, error: null });
+      this.update({
+        enabled: true,
+        reconnecting: false,
+        snapshot,
+        details,
+        runs,
+        loading: false,
+        error: null,
+      });
     } catch (error) {
       if (signal.aborted) return;
       if (unavailable(error)) {
@@ -237,8 +293,10 @@ export class AutomationsStore {
       if (signal.aborted) return;
       // EOF также означает отзыв доступа. Не показываем данные до повторной проверки.
       this.read?.controller.abort();
+      this.cancelInspections();
       this.update({
         ...empty(this.api.sessionId),
+        reconnecting: this.view.enabled || this.view.reconnecting,
         selectedId: this.view.selectedId,
         error: reset ? null : failure,
       });

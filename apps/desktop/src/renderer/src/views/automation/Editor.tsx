@@ -429,7 +429,7 @@ export function AutomationEditor({
   onClose,
   renderTools,
 }: EditorProps): ReactElement {
-  const { sessionId, enabled, details, selectedId, snapshot, error, loading } =
+  const { sessionId, enabled, reconnecting, details, selectedId, snapshot, error, loading } =
     useAutomations(store);
   const id = draftId
     ? snapshot?.items.find((item) => item.draftId === draftId)?.automationId
@@ -448,8 +448,15 @@ export function AutomationEditor({
     opened.current?.draftId === draftId &&
     opened.current?.id === selectedId &&
     opened.current?.sessionId === sessionId;
-  if (!enabled) return <span hidden />;
-  if ((draftId && !same && details?.draft?.draftId !== draftId) || (selectedId && !details)) {
+  const ready = useRef<string | null>(null);
+  const key = JSON.stringify([sessionId, selectedId, draftId]);
+  const waiting =
+    (draftId && !same && details?.draft?.draftId !== draftId) || (selectedId && !details);
+  useEffect(() => {
+    if (enabled && !waiting) ready.current = key;
+  }, [enabled, waiting, key]);
+  if (!enabled && !reconnecting) return <span hidden />;
+  if (reconnecting ? ready.current !== key : waiting) {
     return (
       <div role="status">
         {loading ? "Открываю черновик…" : (error ?? "Черновик недоступен")}
@@ -479,7 +486,8 @@ export function AutomationEditor({
   };
   return (
     <Workspace
-      key={JSON.stringify([sessionId, selectedId, draftId])}
+      key={key}
+      reconnecting={reconnecting}
       store={store}
       initial={initial}
       renderTools={renderTools}
@@ -512,6 +520,7 @@ function loadPositions(d: Draft): Positions {
 }
 
 function Workspace({
+  reconnecting,
   store,
   renderTools,
   initial,
@@ -519,6 +528,7 @@ function Workspace({
   error,
 }: {
   store: AutomationsStore;
+  reconnecting: boolean;
   initial: Draft;
   renderTools: EditorProps["renderTools"];
   close: (() => void) | undefined;
@@ -656,6 +666,15 @@ function Workspace({
       setBusy(false);
     }
   }
+  if (reconnecting)
+    return (
+      <div role="status" className="ae-row">
+        Проверяю доступ. Изменения остаются в этом окне.
+        <button type="button" className="btn" onClick={() => void store.sync()}>
+          Восстановить связь
+        </button>
+      </div>
+    );
   return (
     <section className="ae" aria-label="Редактор автоматизации">
       <fieldset disabled={busy} className="ae-shell">

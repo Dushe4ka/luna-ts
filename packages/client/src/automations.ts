@@ -5,13 +5,16 @@ import {
   AutomationDetails,
   AutomationDraft,
   AutomationId,
+  AutomationItem,
   AutomationPublish,
   AutomationReview,
   AutomationRunSummary,
   AutomationSave,
   AutomationSnapshot,
+  AutomationStepStatus,
   AutomationUpdate,
   AutomationValidation,
+  AutomationValue,
   AutomationVersionRef,
   parseSse,
 } from "@luna/protocol";
@@ -134,6 +137,152 @@ const cards = AutomationCard.array();
 const versions = AutomationVersionRef.array();
 const runs = AutomationRunSummary.array();
 
+export interface AutomationHistoryFilter {
+  from?: number;
+  to?: number;
+  before?: number;
+  limit?: number;
+  search?: string;
+  nodeId?: string;
+  source?: string;
+  status?: string;
+  runId?: string;
+  preview?: boolean;
+}
+export type AutomationDebugCommand = {
+  version: number;
+  draftRevision?: number;
+  action:
+    | "check"
+    | "run"
+    | "until"
+    | "step"
+    | "block"
+    | "pause"
+    | "resume"
+    | "cancel"
+    | "exit"
+    | "pin"
+    | "unpin";
+  id?: string;
+  source?: string;
+  target?: string;
+  breakpoints?: string[];
+  sample?: string;
+  input?: AutomationItem;
+  read?: { ref: string; version: string };
+  model?: { nodeId: string; name: string; consent: true; fields: string[] };
+};
+export type AutomationControlCommand = { version: number } & (
+  | { action: "pause" | "resume" | "cancel" | "step" }
+  | { action: "retry"; items: AutomationItem[]; replaceStep?: string }
+);
+
+const count = AutomationRunSummary.shape.version;
+const text = AutomationRunSummary.shape.status;
+const flag = AutomationValidation.shape.valid;
+const base = AutomationRunSummary.pick({ runId: true, version: true, status: true });
+const counts = { total: count, succeeded: count, skipped: count, failed: count };
+const entry = AutomationRunSummary.extend({ ...counts, seq: count.positive(), source: text });
+const active = base.pick({ status: true }).extend({ stepId: text, nodeId: text, attempt: count });
+const step = active.extend({
+  status: AutomationStepStatus,
+  runId: AutomationId,
+  automationId: AutomationId,
+  sessionId: AutomationId,
+  version: count,
+  at: count,
+  seq: count.positive(),
+  source: text,
+  preview: flag,
+  branch: text.nullable().optional(),
+  error: text.optional(),
+  input: AutomationValue.optional(),
+  output: AutomationValue.optional(),
+  model: text.nullable().optional(),
+  tokens: count.optional(),
+  durationMs: count.optional(),
+  cost: AutomationValue.refine((v) => v === null || (typeof v === "number" && v >= 0)).optional(),
+  replay: base
+    .pick({})
+    .extend({ ref: text, version: text, expiresAt: count, digest: text.optional() })
+    .optional(),
+});
+const page = base
+  .pick({})
+  .extend({ items: step.array().max(100), next: count.positive().optional() });
+const detailed = AutomationRunSummary.extend({
+  ...counts,
+  active: active.array().max(100),
+  parentRunId: AutomationId.optional(),
+  ...page.shape,
+});
+const trial = base.pick({ status: true }).extend({
+  id: AutomationId,
+  next: AutomationId.optional(),
+  steps: base
+    .pick({})
+    .extend({ nodeId: AutomationId, stepId: text, simulated: flag, value: AutomationValue })
+    .array()
+    .max(10000),
+});
+export type AutomationTrial = ReturnType<typeof trial.parse>;
+export type AutomationRunDetails = ReturnType<typeof detailed.parse>;
+export type AutomationHistoryStep = ReturnType<typeof step.parse>;
+export type AutomationHistoryRun = ReturnType<typeof entry.parse>;
+
+function queryFor(filter: AutomationHistoryFilter) {
+  const query: Record<string, string> = {};
+  for (const [key, v] of Object.entries(filter)) {
+    if (v === undefined) continue;
+    if (["from", "to", "before", "limit"].includes(key)) {
+      if (
+        typeof v !== "number" ||
+        !Number.isSafeInteger(v) ||
+        v < 0 ||
+        (key === "before" && v === 0) ||
+        (key === "limit" && (v < 1 || v > 100))
+      )
+        invalid();
+    } else if (
+      key === "preview"
+        ? typeof v !== "boolean"
+        : !["search", "nodeId", "source", "status", "runId"].includes(key) || typeof v !== "string"
+    )
+      invalid();
+    query[key] = String(v);
+  }
+  if (filter.from !== undefined && filter.to !== undefined && filter.from > filter.to) invalid();
+  return query;
+}
+function metric(v: unknown) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) invalid();
+  return v;
+}
+function readStats(data: JsonObject) {
+  if (!Array.isArray(data.errors) || !Array.isArray(data.slow)) invalid();
+  return {
+    runs: checked(count, data.runs),
+    ok: checked(count, data.ok),
+    partial: checked(count, data.partial),
+    objects: checked(count, data.objects),
+    unknown: checked(count, data.unknown),
+    tokens: checked(count, data.tokens),
+    averageMs: metric(data.averageMs),
+    cost: metric(data.cost),
+    previewCost: metric(data.previewCost),
+    errors: data.errors.map((pair: unknown) => {
+      if (!Array.isArray(pair) || pair.length !== 2) invalid();
+      return [checked(text, pair[0]), checked(count, pair[1])] as const;
+    }),
+    slow: data.slow.map((row: unknown) => {
+      if (!row || typeof row !== "object" || !("nodeId" in row) || !("ms" in row)) invalid();
+      return { nodeId: checked(text, row.nodeId), ms: metric(row.ms) };
+    }),
+  };
+}
+export type AutomationStats = ReturnType<typeof readStats>;
+
 export class AutomationsClient {
   private readonly root: string;
   constructor(
@@ -210,6 +359,137 @@ export class AutomationsClient {
     const history = checked(runs, data.runs);
     if (history.some((run) => run.automationId !== id)) invalid();
     return history;
+  }
+
+  async runHistory(
+    id: string,
+    filter: Omit<AutomationHistoryFilter, "preview" | "runId"> = {},
+    signal?: AbortSignal,
+  ) {
+    const query = { ...queryFor(filter), view: "runs" };
+    const result = checked(
+      page.extend({ items: entry.array().max(100) }),
+      await this.request("GET", `${this.root}/${segment(id)}/history`, { query }, signal),
+    );
+    if (result.items.some((r) => r.automationId !== id)) invalid();
+    return result;
+  }
+
+  async history(id: string, filter: AutomationHistoryFilter = {}, signal?: AbortSignal) {
+    const result = checked(
+      page,
+      await this.request(
+        "GET",
+        `${this.root}/${segment(id)}/history`,
+        { query: queryFor(filter) },
+        signal,
+      ),
+    );
+    for (const item of result.items) {
+      this.scoped(item, id);
+      if (
+        (filter.runId && filter.runId !== item.runId) ||
+        item.preview !== (filter.preview ?? false)
+      )
+        invalid();
+    }
+    return result;
+  }
+
+  inspect(id: string, runId: string, signal?: AbortSignal) {
+    return this.runDetails(id, runId, {}, signal);
+  }
+
+  async runDetails(
+    id: string,
+    runId: string,
+    filter: Omit<AutomationHistoryFilter, "preview" | "runId"> = {},
+    signal?: AbortSignal,
+  ) {
+    const result = checked(
+      detailed,
+      await this.request(
+        "GET",
+        `${this.root}/${segment(id)}/runs/${segment(runId)}`,
+        { query: queryFor(filter) },
+        signal,
+      ),
+    );
+    if (result.automationId !== id || result.runId !== runId) invalid();
+    for (const item of result.items) {
+      this.scoped(item, id);
+      if (item.runId !== runId || item.version !== result.version || item.preview) invalid();
+    }
+    return result;
+  }
+
+  async stats(
+    id: string,
+    filter: Pick<AutomationHistoryFilter, "from" | "to"> = {},
+    signal?: AbortSignal,
+  ) {
+    return readStats(
+      await this.request(
+        "GET",
+        `${this.root}/${segment(id)}/stats`,
+        { query: queryFor(filter) },
+        signal,
+      ),
+    );
+  }
+
+  async debug(id: string, command: AutomationDebugCommand, signal?: AbortSignal) {
+    checked(count, command.version);
+    if (command.draftRevision !== undefined) checked(count.positive(), command.draftRevision);
+    if (command.input) checked(AutomationItem, command.input);
+    if (
+      command.model &&
+      (command.model.consent !== true ||
+        !command.model.fields.length ||
+        command.model.fields.length > 64)
+    )
+      invalid();
+    if ([command.input, command.sample, command.read].filter(Boolean).length > 1) invalid();
+    const result = checked(
+      trial,
+      await this.request("POST", `${this.root}/${segment(id)}/debug`, { body: command }, signal),
+    );
+    if (
+      !["checked", "paused", "ok", "cancelled"].includes(result.status) ||
+      (command.id && result.id !== command.id)
+    )
+      invalid();
+    return result;
+  }
+
+  async control(
+    id: string,
+    runId: string,
+    command: AutomationControlCommand,
+    signal?: AbortSignal,
+  ) {
+    checked(count.positive(), command.version);
+    if (command.action === "retry") {
+      checked(AutomationItem.array().min(1).max(500), command.items);
+      if (command.replaceStep !== undefined && command.items.length !== 1) invalid();
+    }
+    const result = checked(
+      base.extend({ parentRunId: AutomationId.optional() }),
+      await this.request(
+        "POST",
+        `${this.root}/${segment(id)}/runs/${segment(runId)}/control`,
+        { body: command },
+        signal,
+      ),
+    );
+    if (
+      result.version !== command.version ||
+      (command.action === "retry"
+        ? result.parentRunId !== runId || result.runId === runId
+        : result.runId !== runId)
+    )
+      invalid();
+    return result;
   }
 
   createDraft(input: AutomationSave, signal?: AbortSignal): Promise<AutomationDraft> {

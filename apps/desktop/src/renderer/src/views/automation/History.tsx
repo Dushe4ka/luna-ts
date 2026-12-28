@@ -1,0 +1,436 @@
+/** @jsxImportSource react */
+import type {
+  AutomationControlCommand,
+  AutomationHistoryStep,
+  AutomationRunDetails,
+  AutomationStats,
+  AutomationsClient,
+} from "@luna/client";
+import { AutomationItem } from "@luna/protocol";
+import { type AutomationsStore, useAutomations } from "@luna/react";
+import { type ReactElement, useCallback, useEffect, useRef, useState } from "react";
+import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
+
+const labels = new Map(
+  Object.entries({
+    ok: "✓ Успешно",
+    succeeded: "✓ Успешно",
+    partial: "◐ Частично",
+    failed: "× Сбой",
+    skipped: "↷ Пропущен",
+    cancelled: "■ Отменён",
+    running: "▶ Выполняется",
+    ready: "В очереди",
+    waiting: "Ожидание",
+    paused: "Пауза",
+    uncertain: "? Результат неизвестен",
+  }),
+);
+export function status(code: string) {
+  return labels.get(code) ?? "Статус неизвестен";
+}
+export function useInspection<T>(
+  store: AutomationsStore,
+  read: (api: AutomationsClient, id: string, signal: AbortSignal) => Promise<T>,
+) {
+  const { sessionId, enabled, selectedId, snapshot } = useAutomations(store);
+  const [refresh, setRefresh] = useState(0);
+  const key = JSON.stringify([sessionId, selectedId, snapshot?.seq, refresh]);
+  const [state, setState] = useState<{
+    read: typeof read;
+    key: string;
+    data?: T;
+    error?: boolean;
+  }>();
+  useEffect(() => {
+    if (!enabled || !selectedId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void store
+      .inspect(selectedId, (api, scope) => read(api, selectedId, scope), signal)
+      .then(
+        (data) => {
+          if (!signal.aborted) setState({ read, key, data });
+        },
+        () => {
+          if (!signal.aborted) setState({ read, key, error: true });
+        },
+      );
+    return () => controller.abort();
+  }, [store, key, read, enabled, selectedId]);
+  const current = enabled && state?.key === key && state.read === read ? state : undefined;
+  return { data: current?.data, error: current?.error, refresh: () => setRefresh((n) => n + 1) };
+}
+
+export function Pages({
+  before,
+  next,
+  go,
+}: {
+  before: number[];
+  next: number | undefined;
+  go: (path: number[]) => void;
+}) {
+  if (!before.length && !next) return null;
+  return (
+    <div className="ae-row">
+      <button type="button" disabled={!before.length} onClick={() => go(before.slice(0, -1))}>
+        Новее
+      </button>
+      <span>Страница {before.length + 1}</span>
+      <button type="button" disabled={!next} onClick={() => next && go([...before, next])}>
+        Старее
+      </button>
+    </div>
+  );
+}
+
+export function Stats({ stats }: { stats: AutomationStats }) {
+  return (
+    <>
+      <strong>
+        Успешно {stats.ok}/{stats.runs} · Частично {stats.partial}
+      </strong>
+      <p>Объектов · {stats.objects}</p>
+      <p>
+        Средняя длительность · {stats.runs ? `${Math.round(stats.averageMs)} мс` : "нет данных"}
+      </p>
+      <p>
+        Токены · {stats.tokens} · Известная стоимость {stats.cost} $
+      </p>
+      {stats.unknown > 0 && <small>Стоимость неизвестна для {stats.unknown} шагов</small>}
+      <p>Расход на пробы отдельно · {stats.previewCost} $</p>
+      {stats.errors.length > 0 && (
+        <div>
+          <strong>Частые ошибки</strong>
+          <ol>
+            {stats.errors.slice(0, 10).map(([code, n]) => (
+              <li key={code}>
+                {code} · {n}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {stats.slow.length > 0 && (
+        <div>
+          <strong>Медленные блоки</strong>
+          <ol>
+            {stats.slow.slice(0, 10).map(({ nodeId, ms }) => (
+              <li key={nodeId}>
+                {nodeId} · {Math.round(ms)} мс
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </>
+  );
+}
+
+function Step({ item }: { item: AutomationHistoryStep }) {
+  return (
+    <details open={item.status === "failed" || undefined}>
+      <summary>
+        {item.nodeId} · {status(item.status)} · Попытка {item.attempt}
+      </summary>
+      <small>
+        {new Date(item.at).toLocaleString("ru-RU")} ·{" "}
+        {item.durationMs == null ? "Длительность неизвестна" : `${item.durationMs} мс`}
+      </small>
+      {item.branch && <p>Ветка · {item.branch}</p>}
+      {item.error ? (
+        <p>Ошибка · {item.error}</p>
+      ) : item.status === "skipped" && !item.branch ? (
+        <p>Причина пропуска не сохранена.</p>
+      ) : null}
+      {(item.model || item.tokens !== undefined || item.cost !== undefined) && (
+        <p>
+          Модель · {item.model ?? "не указана"} · Токены {item.tokens ?? "неизвестно"} · Стоимость{" "}
+          {typeof item.cost === "number" ? `${item.cost} $` : "неизвестна"}
+        </p>
+      )}
+      {(["input", "output"] as const).map((k) => (
+        <div key={k}>
+          <strong>{k === "input" ? "Вход" : "Выход"}</strong>
+          {item[k] === undefined ? (
+            <small>Нет сохранённых данных</small>
+          ) : (
+            <pre
+              style={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                maxHeight: "16rem",
+                overflow: "auto",
+              }}
+            >
+              {JSON.stringify(item[k], null, 2)}
+            </pre>
+          )}
+        </div>
+      ))}
+    </details>
+  );
+}
+
+// Сервер разрешает замену входа только для этих типов неудачных шагов.
+// Окончательное решение, включая уже совершённые эффекты, остаётся за control.
+const repeatable = new Set([
+  "if",
+  "filter",
+  "switch",
+  "loop",
+  "break",
+  "continue",
+  "parallel",
+  "join",
+  "transform",
+  "calculate",
+  "template",
+  "log",
+  "manual",
+  "read",
+  "ocr",
+  "ai",
+]);
+const actions = {
+  pause: "Пауза",
+  resume: "Возобновить запуск",
+  step: "Выполнить один шаг",
+  cancel: "Остановить запуск",
+  retry: "Повторить с новым входом",
+};
+function RunControls({
+  store,
+  run,
+  refresh,
+  setMessage,
+}: {
+  store: AutomationsStore;
+  run: AutomationRunDetails;
+  refresh: () => void;
+  setMessage: (value: string) => void;
+}) {
+  const { details } = useAutomations(store);
+  const [pending, setPending] = useState<AutomationControlCommand>();
+  const [busy, setBusy] = useState(false);
+  const [text, setText] = useState("");
+  const [target, setTarget] = useState("");
+  const lock = useRef(false);
+  const { runId, automationId, version } = run;
+  const live = run.finishedAt === null && run.status !== "uncertain";
+  const failed = run.items.filter(
+    (i) =>
+      i.status === "failed" &&
+      details?.published?.graph.nodes.some((n) => n.nodeId === i.nodeId && repeatable.has(n.type)),
+  );
+  const retry =
+    (run.status === "failed" || run.status === "partial") &&
+    details?.definition.currentVersion === version &&
+    failed.length > 0;
+  function replacement() {
+    try {
+      return AutomationItem.safeParse(JSON.parse(text)).data;
+    } catch {
+      return undefined;
+    }
+  }
+  const input = replacement();
+  async function submit() {
+    if (!pending || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await store.inspect(automationId, (api, signal) =>
+        api.control(automationId, runId, pending, signal),
+      );
+      setMessage(
+        result.parentRunId
+          ? `Новый запуск · ${result.runId}`
+          : `Состояние · ${status(result.status)}`,
+      );
+      void store.sync();
+      refresh();
+    } catch {
+      setMessage("Действие не подтверждено. Обновите журнал и проверьте состояние перед повтором.");
+    } finally {
+      lock.current = false;
+      setBusy(false);
+      setPending(undefined);
+    }
+  }
+  function control(action: "pause" | "resume" | "step" | "cancel") {
+    return (
+      <button type="button" disabled={busy} onClick={() => setPending({ version, action })}>
+        {actions[action]}
+      </button>
+    );
+  }
+  return (
+    <>
+      {live && (
+        <div className="ae-row">
+          {run.status === "paused" ? (
+            <>
+              {control("resume")}
+              {control("step")}
+            </>
+          ) : (
+            control("pause")
+          )}
+          {control("cancel")}
+        </div>
+      )}
+      {retry && (
+        <details>
+          <summary>Повторить неудачный шаг</summary>
+          <small>
+            Новый запуск с реальными действиями. Повтор разрешает сервер после проверки шага и прав.
+          </small>
+          <label>
+            Шаг с ошибкой
+            <select value={target} onChange={(e) => setTarget(e.currentTarget.value)}>
+              <option value="">Выберите шаг</option>
+              {failed.map((f) => (
+                <option key={f.seq} value={f.stepId}>
+                  {f.nodeId} · {f.stepId}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Новый вход в JSON
+            <textarea
+              placeholder='{"id":"example","version":1,"fields":{}}'
+              value={text}
+              onInput={(e) => setText(e.currentTarget.value)}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={busy || !target || !input || input.version === undefined}
+            onClick={() =>
+              input && setPending({ version, action: "retry", items: [input], replaceStep: target })
+            }
+          >
+            {actions.retry}
+          </button>
+        </details>
+      )}
+      {pending && (
+        <ConfirmDialog
+          title={`${actions[pending.action]}?`}
+          confirmLabel={actions[pending.action]}
+          confirmDisabled={busy}
+          onCancel={() => {
+            if (!busy) setPending(undefined);
+          }}
+          onConfirm={submit}
+          message={
+            <>
+              <p>
+                Запуск {runId} · версия {version}
+              </p>
+              {pending.action === "pause" || pending.action === "cancel" ? (
+                <p>Уже начатые действия могут завершиться.</p>
+              ) : (
+                <p>
+                  Будут выполнены реальные действия сценария. Возможны запись, отправка и расходы
+                  модели.
+                </p>
+              )}
+              {pending.action === "retry" && (
+                <p>
+                  Шаг {target} · Новый объект {input?.id}
+                </p>
+              )}
+            </>
+          }
+        />
+      )}
+    </>
+  );
+}
+
+export interface RunProps {
+  store: AutomationsStore;
+  runId: string;
+  version?: number | undefined;
+}
+export function RunDetails({ store, runId, version }: RunProps): ReactElement {
+  return <Details key={runId} store={store} runId={runId} version={version} />;
+}
+function Details({ store, runId, version }: RunProps) {
+  const { runs, selectedId, details } = useAutomations(store);
+  const [message, setMessage] = useState("");
+  const [pages, setPages] = useState<number[]>([]);
+  const before = pages.at(-1);
+  const read = useCallback(
+    (api: AutomationsClient, id: string, signal: AbortSignal) =>
+      before ? api.runDetails(id, runId, { before }, signal) : api.inspect(id, runId, signal),
+    [before, runId],
+  );
+  const { data: run, error, refresh } = useInspection(store, read);
+  const expected =
+    version ?? runs.find((r) => r.automationId === selectedId && r.runId === runId)?.version;
+  if (error || (run && expected !== undefined && run.version !== expected))
+    return (
+      <div role="alert">
+        Данные запуска недоступны. Проверьте версию и доступ.
+        <button type="button" onClick={refresh}>
+          Обновить запуск
+        </button>
+      </div>
+    );
+  if (!run) return <p role="status">Читаю данные запуска…</p>;
+  return (
+    <section
+      aria-label="Подробности запуска"
+      style={{ display: "grid", minWidth: 0, alignContent: "start", gap: "var(--space-2)" }}
+    >
+      <strong>
+        {status(run.status)} · версия <output aria-label="Версия запуска">{run.version}</output>
+      </strong>
+      <small>
+        {new Date(run.startedAt).toLocaleString("ru-RU")} · Запуск {run.runId}
+        {run.finishedAt !== null &&
+          run.finishedAt >= run.startedAt &&
+          ` · ${run.finishedAt - run.startedAt} мс`}
+      </small>
+      {run.parentRunId && <small>Повтор запуска {run.parentRunId}</small>}
+      {details && details.definition.currentVersion !== run.version && (
+        <p>
+          Сейчас опубликована версия {details.definition.currentVersion}. Показана история версии{" "}
+          {run.version}.
+        </p>
+      )}
+      <p>
+        Успешно {run.succeeded}/{run.total} · Ошибок {run.failed} · Пропущено {run.skipped}
+      </p>
+      {run.status === "uncertain" && (
+        <p role="alert">Проверьте результат у получателя перед повтором.</p>
+      )}
+      {run.status === "skipped" && !run.items.length && (
+        <p>Причина пропуска не сохранена в сводке.</p>
+      )}
+      {message && <p role="status">{message}</p>}
+      <RunControls
+        key={JSON.stringify([run.version, run.status, before])}
+        store={store}
+        run={run}
+        refresh={refresh}
+        setMessage={setMessage}
+      />
+      {run.active.map((s) => (
+        <p key={s.stepId}>
+          {s.nodeId} · {status(s.status)} · Попытка {s.attempt}
+        </p>
+      ))}
+      {run.items.map((item) => (
+        <Step key={item.seq} item={item} />
+      ))}
+      <Pages before={pages} next={run.next} go={setPages} />
+    </section>
+  );
+}

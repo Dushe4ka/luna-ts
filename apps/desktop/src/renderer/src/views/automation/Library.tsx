@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import { AutomationPermission, type AutomationVersion } from "@luna/protocol";
 import { type ReactElement, useState } from "react";
+import { Capacity } from "./Capacity.tsx";
 import { cardKey } from "./Catalog.tsx";
 import type { EditorTools } from "./Editor.tsx";
 
@@ -180,7 +181,7 @@ function Blocks({ draft, cards = [] }: Pick<EditorTools, "draft" | "cards">) {
     </details>
   );
 }
-export function Library({ draft, apply, conflict, cards = [] }: EditorTools) {
+export function Library({ store, draft, apply, conflict, cards = [] }: EditorTools) {
   const { permissions, settings, dependencies } = draft.content;
   const [selected, setSelected] = useState<string[]>([]);
   const [kind, setKind] = useState("read");
@@ -203,6 +204,7 @@ export function Library({ draft, apply, conflict, cards = [] }: EditorTools) {
   }
   return (
     <section aria-label="Библиотека и доступ">
+      <Capacity store={store} />
       <Blocks draft={draft} cards={cards} />
       <strong>Версии блоков</strong>
       {dependencies.length ? (
@@ -238,7 +240,7 @@ export function Library({ draft, apply, conflict, cards = [] }: EditorTools) {
           </select>
         </label>
         <label>
-          Параллельные запуски
+          Параллельные запуски этого сценария
           <input
             type="number"
             min="1"

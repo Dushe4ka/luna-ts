@@ -297,3 +297,101 @@ test("доступность определяется маршрутом авт�
   expect(await client.automations(sessionId).available()).toBe(true);
   expect(await client.automations("unavailable").available()).toBe(false);
 });
+
+test("серверная история, статистика, управление и проба по ревизии", async () => {
+  const base = {
+    runId: "r#1",
+    automationId,
+    version: 1,
+    status: "paused",
+    startedAt: 1,
+    finishedAt: null,
+    total: 100,
+    succeeded: 97,
+    failed: 2,
+    skipped: 1,
+  };
+  const step = {
+    seq: 5,
+    sessionId,
+    automationId,
+    version: 1,
+    runId: base.runId,
+    source: "start",
+    nodeId: "end",
+    stepId: "x",
+    at: 2,
+    status: "failed",
+    attempt: 2,
+    preview: false,
+    error: "missing",
+    cost: null,
+    input: { x: 1 },
+  };
+  const { api, requests } = setup(
+    { items: [{ ...base, source: "start", seq: 7 }], next: 7 },
+    { ...base, active: [], items: [step] },
+    { items: [step] },
+    {
+      runs: 1,
+      partial: 1,
+      ok: 0,
+      objects: 100,
+      cost: 0,
+      unknown: 1,
+      tokens: 5,
+      previewCost: 0,
+      averageMs: 0.5,
+      errors: [["missing", 1]],
+      slow: [{ nodeId: "end", ms: 1 }],
+    },
+    { id: "trial", status: "paused", steps: [], next: "end" },
+    { runId: "r#1", version: 1, status: "running" },
+  );
+  expect((await api.runHistory(automationId, { before: 8, nodeId: "end" })).next).toBe(7);
+  expect((await api.runDetails(automationId, base.runId)).items[0]?.attempt).toBe(2);
+  expect((await api.history(automationId, { runId: base.runId })).items[0]?.input).toEqual({
+    x: 1,
+  });
+  expect((await api.stats(automationId)).objects).toBe(100);
+  const cmd = { version: 0, draftRevision: 3, action: "until", target: "end" } as const;
+  expect((await api.debug(automationId, cmd)).next).toBe("end");
+  await api.control(automationId, base.runId, { action: "step", version: 1 });
+  const prefix = `${root}/a%3F1`;
+  expect(requests.map((x) => x.path.split("?")[0])).toEqual(
+    ["/history", "/runs/r%231", "/history", "/stats", "/debug", "/runs/r%231/control"].map(
+      (x) => prefix + x,
+    ),
+  );
+  expect(requests[0]?.path).toContain("view=runs");
+  expect(requests[4]?.body).toEqual(cmd);
+  expect(requests[5]?.body).toEqual({ action: "step", version: 1 });
+});
+
+test("чужие шаги, неправильный курсор и подмена версии управления отклонены", async () => {
+  const { api, requests } = setup(
+    {
+      items: [
+        {
+          sessionId: "other",
+          version: 1,
+          automationId,
+          runId: "r",
+          stepId: "1",
+          seq: 2,
+          at: 3,
+          nodeId: "n",
+          attempt: 1,
+          status: "failed",
+          source: "start",
+          preview: false,
+        },
+      ],
+    },
+    { runId: "r", status: "paused", version: 2 },
+  );
+  await expect(api.history(automationId)).rejects.toThrow();
+  await expect(api.control(automationId, "r", { version: 1, action: "pause" })).rejects.toThrow();
+  await expect(api.runHistory(automationId, { before: 0 })).rejects.toThrow();
+  expect(requests.length).toBe(2);
+});
