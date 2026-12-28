@@ -112,6 +112,30 @@ test("статистика завершённых запусков, расход
   expect(h.bytes()).toBe(0);
 });
 
+test("неизвестная цена пробы учитывается отдельно от нулевой и не меняет рабочие метрики", () => {
+  const { h } = setup();
+  const preview = { ...event, runId: "preview", preview: true };
+  h.appendRecord({ ...preview, cost: null, tokens: 0 });
+  expect(h.stats(filter)).toMatchObject({ unknown: 1, previewCost: 0 });
+  const { cost: _cost, ...unpriced } = preview;
+  h.appendRecord(unpriced);
+  h.appendRecord({ ...preview, cost: 0 });
+  h.appendRecord(preview);
+  expect(h.stats(filter)).toMatchObject({
+    unknown: 2,
+    previewCost: 2,
+    cost: 0,
+    tokens: 0,
+    errors: [],
+    slow: [],
+    runs: 0,
+  });
+  expect(h.stats({ ...filter, authorize: () => false })).toMatchObject({
+    unknown: 0,
+    previewCost: 0,
+  });
+});
+
 test("после завершения убирает рабочие данные и оставляет только очищенные детали", () => {
   const { runner, db, h } = setup();
   const lease = runner.claim(1, "a");

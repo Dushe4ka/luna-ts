@@ -49,7 +49,11 @@ export function automationDebugRoutes(
       if (stopped || log.closed.aborted) denied();
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
       const { definition, draft, published } = service.get(sessionId, automationId);
-      if (definition.state === "archived" || definition.state === "attention") denied();
+      if (
+        definition.state === "attention" ||
+        (definition.state === "archived" && c.req.method !== "GET")
+      )
+        denied();
       const store = log.automations();
       const authorize = (s: { version: number; grantId: string; grantRevision: number }) => {
         const grant = store.grant(sessionId, automationId, s.version);

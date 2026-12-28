@@ -281,7 +281,9 @@ test("закрытие журнала прекращает пробу даже �
 
 function previewServer() {
   const { tmp, env } = makeEnv("debug-");
-  const fake = new FakeProvider([FakeProvider.text('[{"id":"x","value":"done","reason":"ok"}]')]);
+  const fake = new FakeProvider([
+    FakeProvider.text('[{"id":"preview","value":"done","reason":"ok"}]'),
+  ]);
   const app = makeApp(
     { ...env, LUNA_AUTOMATIONS_V1: "1", LUNA_PLUGIN_MODE: "online" },
     { wrap: () => fake },
@@ -334,6 +336,8 @@ function previewServer() {
     tmp,
     state,
     sid,
+    app,
+    post,
     save,
     fake,
     graph,
@@ -345,6 +349,55 @@ function previewServer() {
     },
   };
 }
+test("архив сохраняет доступ к истории до отзыва прав и запрещает пробы и управление", async () => {
+  await using f = previewServer();
+  const d = await f.save();
+  await d.publish();
+  const { log, automations } = f.state;
+  const grant = log.automations().grant(f.sid, d.id, 1);
+  if (!grant || !automations) throw Error();
+  const { runner } = automations.execution;
+  runner.start(
+    {
+      ...run,
+      sessionId: f.sid,
+      automationId: d.id,
+      grantId: grant.id,
+      grantRevision: grant.revision,
+    },
+    [{ nodeId: "start", stepId: "1", input }],
+  );
+  const lease = runner.claim(Date.now(), "test");
+  if (!lease) throw Error();
+  runner.commitStep(lease, { status: "succeeded" });
+  const get = (path: string) =>
+    f.app.request(`/sessions/${f.sid}/automations/${d.id}/${path}`, {
+      headers: { Authorization: "Bearer t" },
+    });
+  const expected = { items: [{ runId: "r", nodeId: "start" }] };
+  expect(await (await get("history")).json()).toMatchObject(expected);
+  const archive = await f.post(`${d.id}/actions`, {
+    requestId: "archive",
+    action: "archive",
+    expectedRevision: 2,
+  });
+  expect(archive.status).toBe(200);
+  expect(log.automations().get(f.sid, d.id)?.state).toBe("archived");
+  const history = await get("history");
+  expect(history.status).toBe(200);
+  expect(await history.json()).toMatchObject(expected);
+  expect(await (await get("history?view=runs")).json()).toMatchObject({ items: [{ runId: "r" }] });
+  expect(await (await get("stats")).json()).toMatchObject({ runs: 1 });
+  expect((await get("runs/r")).status).toBe(200);
+  expect((await d.preview({ action: "run" })).status).toBe(404);
+  const resume = await f.post(`${d.id}/runs/r/control`, { action: "resume", version: 1 });
+  expect(resume.status).toBe(404);
+  log.automationStore((db) => db.run("DELETE FROM automation_grants WHERE automationId=?", [d.id]));
+  expect((await get("runs/r")).status).toBe(404);
+  expect(await (await get("history")).json()).toMatchObject({ items: [] });
+  expect(await (await get("stats")).json()).toMatchObject({ runs: 0 });
+});
+
 test("проба раскрывает библиотечный блок в черновике и публикации", async () => {
   await using f = previewServer();
   const { node, graph } = f;
@@ -460,7 +513,11 @@ test("опубликованная проба вызывает общую мод
   const model = { nodeId: "send", name: "wrong", consent: true, fields: ["text"] };
   const req = {
     action: "run",
-    input: { ...input, fields: { text: "selected", other: "omitted" } },
+    input: {
+      id: "privateItem",
+      version: "privateRev",
+      fields: { text: "selected", other: "omitted" },
+    },
     model,
   };
   expect((await d.preview(req, true)).ok).toBeFalse();
@@ -475,7 +532,11 @@ test("опубликованная проба вызывает общую мод
   expect((await d.preview({ ...req, action: "check" })).ok).toBeTrue();
   expect((await d.preview({ action: "run" })).ok).toBeTrue();
   expect(f.fake.requests).toHaveLength(0);
-  expect(await (await d.preview(req)).json()).toMatchObject({
+  const response = await d.preview(req);
+  const sent = JSON.stringify(f.fake.requests);
+  expect(sent).toContain("selected");
+  expect(sent).not.toMatch(/privateItem|privateRev|omitted|private history/);
+  expect(await response.json()).toMatchObject({
     steps: [{ nodeId: "start" }, { simulated: false, value: "done" }],
   });
   f.state.log.automationStore((db) =>
@@ -492,9 +553,6 @@ test("опубликованная проба вызывает общую мод
         Date.now(),
       ).items[0]?.model,
   ).toBe(model.name);
-  const sent = JSON.stringify(f.fake.requests);
-  expect(sent).toContain("selected");
-  expect(sent).not.toMatch(/omitted|private history/);
   expect(
     f.state.log.automationStore((db) =>
       db.query("SELECT * FROM automation_spend WHERE automation=? AND settled=1").all(d.id),

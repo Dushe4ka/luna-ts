@@ -444,9 +444,10 @@ export class AutomationDebug {
           return [key, step.input.fields[key]];
         }),
       );
+      // The provider echoes one item per preview call. Its source identity stays local.
       const selected = AutomationItem.parse({
-        id: step.input.id,
-        version: step.input.version ?? 1,
+        id: "preview",
+        version: 1,
         fields: history.clean(fields),
       });
       if (choice.fields.some((key) => !Object.hasOwn(selected.fields, key)))

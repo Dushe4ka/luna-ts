@@ -496,11 +496,14 @@ export class AutomationHistory {
         ok += Number(m.status === "ok");
         objects += m.objects;
         duration += m.durationMs;
-      } else if (m.preview) previewCost += m.cost ?? 0;
-      else {
+      } else {
+        if (m.cost === null || (m.tokens && m.cost === undefined)) unknown++;
+        if (m.preview) {
+          if (typeof m.cost === "number") previewCost += m.cost;
+          continue;
+        }
         cost += m.cost ?? 0;
         tokens += m.tokens ?? 0;
-        if (m.cost === null || (m.tokens && m.cost === undefined)) unknown++;
         if (m.error) errors.set(m.error, (errors.get(m.error) ?? 0) + 1);
         const b = blocks.get(m.nodeId) ?? { ms: 0, n: 0 };
         b.ms += m.durationMs ?? 0;
