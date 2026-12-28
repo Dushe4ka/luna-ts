@@ -177,6 +177,10 @@ export class AutomationExecution {
   }
   async stop() {
     this.stopped = true;
+    if (this.attached) {
+      this.attached = false;
+      this.state.planner.setAutomationClock(this.state, undefined);
+    }
     this.shutdown.abort();
     this.observations.stop();
     await Promise.allSettled(this.active);

@@ -146,3 +146,15 @@ test("после завершения убирает рабочие данные
   expect(h.records(filter, 2).items[0]?.input).toEqual({ title: "Счёт" });
   expect(h.stats(filter).runs).toBe(1);
 });
+
+test("первое открытие истории внутри отменённой транзакции не оставляет устаревший кеш", () => {
+  log = new EventLog(":memory:");
+  expect(() =>
+    log.transaction(() => {
+      expect(log.automationHistory().bytes()).toBe(0);
+      throw Error("undo-init");
+    }),
+  ).toThrow("undo-init");
+  expect(log.automationHistory().bytes()).toBe(0);
+  expect(log.automations().list("s")).toEqual([]);
+});

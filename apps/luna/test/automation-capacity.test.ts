@@ -131,3 +131,55 @@ test("обычный планировщик без схем не создаёт 
     cleanup(tmp);
   }
 });
+
+test("резерв для напоминания работает до первого графа, поручение ожидает слота", async () => {
+  const { tmp, env } = makeEnv("no-graph-");
+  const built: string[] = [];
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" }, { built });
+  const { state } = app;
+  const { planner } = state;
+  const blocked = spyOn(planner, "automationSlots").mockReturnValue(0);
+  try {
+    const rt = await state.runtimes.get("s", tmp);
+    const inputs = {
+      title: "Тест",
+      text: "Проверка",
+      rule: { type: "cron" as const, cron: "* * * * *" },
+      zone: "UTC",
+      miss: "once" as const,
+      notify: false,
+      delivery: "local" as const,
+    };
+    const agent = planner.create(state, rt, { ...inputs, kind: "agent" }, "manual");
+    const notice = planner.create(state, rt, { ...inputs, kind: "reminder" }, "manual");
+    const before = built.length;
+    planner.tick(state, notice.nextAt ?? 0);
+    await planner.settled();
+    expect(state.log.planner().get(agent.id)?.nextAt).toEqual(agent.nextAt);
+    expect(state.log.planner().get(notice.id)?.nextAt).toBeGreaterThan(notice.nextAt ?? 0);
+    expect(built.length).toBe(before);
+    expect(blocked).toHaveBeenCalled();
+  } finally {
+    blocked.mockRestore();
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+test("после остановки исполнителя часы D9.4 отсоединены от планировщика", async () => {
+  const { tmp, env } = makeEnv("detach-");
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+  const tick = spyOn(AutomationClock.prototype, "dispatchDue");
+  try {
+    const { automations, planner } = app.state;
+    if (!automations) throw Error("missing api");
+    automations.execution.start();
+    await automations.stop();
+    planner.tick(app.state, Date.now());
+    expect(tick).not.toHaveBeenCalled();
+  } finally {
+    tick.mockRestore();
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});

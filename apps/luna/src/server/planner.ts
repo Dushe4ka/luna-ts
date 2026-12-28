@@ -299,6 +299,7 @@ export class Planner implements PlannerChannels {
   private enabled = false;
   private missedThrough = -Infinity;
   private readonly gate = new CapacityGate();
+  private managedCapacity = false;
   private automation?: PlannerAutomation | undefined;
   private automationMissedThrough = -Infinity;
   private clockOrigin = 0;
@@ -311,7 +312,10 @@ export class Planner implements PlannerChannels {
   /** Служба автоматизаций подключается только на сервере, владеющем очередью. */
   setAutomationClock(state: ServerState, automation: PlannerAutomation | undefined) {
     this.automation = automation;
-    if (automation) this.gate.configure(readLimits(state.env));
+    if (automation && !this.managedCapacity) {
+      this.managedCapacity = true;
+      this.gate.configure(readLimits(state.env));
+    }
     this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
     this.arm(state);
   }
@@ -320,13 +324,14 @@ export class Planner implements PlannerChannels {
     return this.gate.free(this.pending.size + active);
   }
   configureCapacity(state: ServerState, config: Limits) {
+    this.managedCapacity = true;
     this.gate.configure(config);
     this.arm(state);
     if (this.automation) state.automations?.execution.wakeReady();
   }
   private freeSlots() {
-    return this.automation
-      ? this.automationSlots(this.automation.active?.() ?? 0)
+    return this.managedCapacity
+      ? this.automationSlots(this.automation?.active?.() ?? 0)
       : MAX_ACTIVE - this.pending.size;
   }
 
@@ -1047,7 +1052,7 @@ export class Planner implements PlannerChannels {
 
   private ready(now: number, slots: number) {
     // Один резерв для готового текста. Проверка события может вызвать модель.
-    const reserve = slots === 0 && !!this.automation;
+    const reserve = slots === 0 && this.managedCapacity;
     if (!reserve && slots <= 0) return [];
     const tasks = this.store.due(
       now,
@@ -1119,7 +1124,7 @@ export class Planner implements PlannerChannels {
         if (this.stopped) return;
         // За время ожидания шлюз мог начать следующий ход в том же чате.
         current = this.busy(state, sessionId);
-        if (!current && !this.automation && this.pending.size >= MAX_ACTIVE)
+        if (!current && !this.managedCapacity && this.pending.size >= MAX_ACTIVE)
           current = Promise.race(this.pending);
       }
       this.waiting.delete(sessionId);
@@ -1660,6 +1665,7 @@ function readable(state: ServerState, id: string) {
 
 export function plannerRoutes(app: Hono, state: ServerState) {
   if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+    state.planner.configureCapacity(state, readLimits(state.env));
     const root = "/sessions/:id/automations/legacy/:taskId";
     app.get(`${root}/blockers`, (c) => {
       if (!state.automations) return c.json({ error: "not_found" }, 404);
