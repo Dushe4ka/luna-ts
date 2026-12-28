@@ -670,14 +670,21 @@ export class Planner implements PlannerChannels {
     if (!this.enabled || this.stopped) return;
     const free = this.freeSlots();
     const now = Date.now();
-    // В ожидающем чате за поручением может стоять независимое напоминание.
-    const legacy =
-      free <= 0 || this.waiting.size || this.executing.size
-        ? this.ready(Number.MAX_SAFE_INTEGER, Math.min(free, 1))[0]?.nextAt
-        : this.store.nextDue();
+    const legacy = this.legacyWake(now, free);
     const wake = this.automation?.clock.nextWake(now, Math.max(0, free));
     const at = Math.min(legacy ?? Infinity, wake ?? Infinity);
     if (Number.isFinite(at)) this.scheduleTimer(state, now, at);
+  }
+
+  private legacyWake(now: number, free: number) {
+    if (free > 0 && !this.waiting.size && !this.executing.size) return this.store.nextDue();
+    if (this.managedCapacity) {
+      // Пока все сроки в будущем, не разбираем правила занятых чатов.
+      // После первого пробуждения ищем доступное действие, чтобы не крутить таймер.
+      const first = this.store.earliestScheduled();
+      if (first === null || first > now) return first;
+    }
+    return this.ready(Number.MAX_SAFE_INTEGER, Math.min(free, 1))[0]?.nextAt;
   }
 
   private scheduleTimer(state: ServerState, now: number, at: number) {

@@ -268,6 +268,17 @@ export class PlannerStore {
     return rows.reduce((n, row) => n + (visible(row.sessionId) ? row.n : 0), 0);
   }
 
+  /** Ближайший срок по индексу, без захвата или проверки занятости чата. */
+  earliestScheduled(): number | null {
+    return (
+      this.db
+        .query<{ nextAt: number }, []>(
+          `SELECT nextAt FROM planner_tasks WHERE ${READY} ORDER BY nextAt, id LIMIT 1`,
+        )
+        .get()?.nextAt ?? null
+    );
+  }
+
   nextDue(): number | null {
     const row = this.db
       .query<{ nextAt: number }, []>(

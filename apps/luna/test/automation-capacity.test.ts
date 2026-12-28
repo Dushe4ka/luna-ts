@@ -156,6 +156,14 @@ test("резерв для напоминания работает до перв�
     expect(planner.automationSlots(0)).toBe(0);
     const agent = planner.create(state, rt, { ...inputs, kind: "agent" }, "manual");
     const notice = planner.create(state, rt, { ...inputs, kind: "reminder" }, "manual");
+    // До самого срока для постановки таймера достаточно одного значения из индекса.
+    const lookup = spyOn(state.log.planner(), "firstReminder");
+    try {
+      planner.start(state);
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
     const received: string[] = [];
     const unsubscribe = state.manager.subscribe(rt.id, (event) => {
       if (event.event === "text_delta") received.push(event.text);
