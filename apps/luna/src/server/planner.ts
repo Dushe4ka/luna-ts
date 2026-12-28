@@ -1594,21 +1594,27 @@ export class Planner implements PlannerChannels {
 
   emitEvent(state: ServerState, id: string, event: PlannerSignal) {
     if (this.stopped) throw new PlanError(CHANGED);
-    session(state, id);
-    let accepted = 0;
-    const now = Date.now();
-    for (const task of this.store.forSession(id)) {
-      const { rule } = task;
-      if (
-        task.state === "active" &&
-        rule.type === "event" &&
-        rule.source.type === "signal" &&
-        rule.source.name === event.name &&
-        this.store.emitEvent(task.id, id, event.id, event.text, now, event.name)
-      )
-        accepted++;
+    const accepted = state.log.transaction(() => {
+      session(state, id);
+      let count = 0;
+      const now = Date.now();
+      for (const task of this.store.forSession(id)) {
+        const { rule } = task;
+        if (
+          task.state === "active" &&
+          rule.type === "event" &&
+          rule.source.type === "signal" &&
+          rule.source.name === event.name &&
+          this.store.emitEvent(task.id, id, event.id, event.text, now, event.name)
+        )
+          count++;
+      }
+      return count + this.events.emitAutomation(state.log, id, event, now);
+    });
+    if (accepted) {
+      this.arm(state);
+      state.automations?.execution.wakeReady();
     }
-    if (accepted) this.arm(state);
     return accepted;
   }
 

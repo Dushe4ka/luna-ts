@@ -1,6 +1,18 @@
-import type { SessionInfo } from "@luna/core";
-import { EventPreview, type EventRule, type ScheduledTask } from "@luna/protocol";
+import type { EventLog, SessionInfo } from "@luna/core";
+import {
+  EventPreview,
+  type EventRule,
+  type PlannerSignal,
+  type ScheduledTask,
+} from "@luna/protocol";
 import type { ServerState } from "../app.ts";
+import {
+  acceptObservation,
+  automationInbox,
+  emitAutomation,
+  observationRule,
+  type SourceRef,
+} from "../automation/sources.ts";
 import type { SessionRuntime } from "../runtime.ts";
 import { evaluateEvents } from "./conditions.ts";
 import { observe, verifyObservation } from "./observe.ts";
@@ -70,6 +82,71 @@ export class EventWatcher {
 
   clear(id: string) {
     this.failures.delete(id);
+  }
+
+  emitAutomation(log: EventLog, id: string, event: PlannerSignal, now: number) {
+    return emitAutomation(log, id, event, now);
+  }
+
+  /** Вызывается на сроке источника и при сверке после пропущенной подсказки ОС. */
+  async pollAutomation(
+    state: ServerState,
+    runtime: SessionRuntime,
+    ref: SourceRef,
+    now: number,
+    authorize: (ref: SourceRef) => boolean,
+  ) {
+    const { type } = ref.trigger;
+    const info = state.log.info(ref.sessionId);
+    if (!info || runtime.id !== info.id || !authorize(ref) || state.reviewing.has(info.workdir))
+      throw new EventProblem("Источник недоступен.");
+    if (type !== "file" && type !== "table" && type !== "web" && type !== "rss")
+      throw new EventProblem("Этот источник не поддерживает опрос.");
+    const rule = observationRule(state.log, ref);
+    const inbox = automationInbox(state.log);
+    const before = inbox.position(ref);
+    const pending = inbox.pending(ref);
+    if (pending) {
+      const observation: Observation = {
+        cursor: before.cursor ?? "",
+        items: pending.items.map(({ id, fields }) => ({
+          id,
+          label: typeof fields.title === "string" ? fields.title : "",
+          ...(typeof fields.path === "string" ? { path: fields.path } : {}),
+          ...(typeof fields.url === "string" ? { url: fields.url } : {}),
+          ...(fields.removed === true ? { removed: true } : {}),
+        })),
+      };
+      verifyObservation(state, info, runtime, rule, observation);
+      return { runs: inbox.drain(pending.batchId), result: evaluateEvents(rule, observation) };
+    }
+    if (before.openBatch) throw new EventProblem("Сначала завершите предыдущий снимок.");
+    const cursor = before.generation === ref.generation ? before.cursor : undefined;
+    const controller = new AbortController();
+    this.scans.add(controller);
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+      const observation = await observe(
+        state,
+        info,
+        runtime,
+        rule,
+        cursor,
+        false,
+        signal,
+        now,
+        undefined,
+        type,
+      );
+      signal.throwIfAborted();
+      if (!authorize(ref) || state.reviewing.has(info.workdir))
+        throw new EventProblem("Доступ к источнику изменился.");
+      verifyObservation(state, info, runtime, rule, observation);
+      const runs = acceptObservation(state.log, ref, before.revision, observation, now);
+      return { runs, result: evaluateEvents(rule, observation) };
+    } finally {
+      this.scans.delete(controller);
+    }
   }
 
   async preview(

@@ -59,6 +59,7 @@ export async function observe(
   signal: AbortSignal,
   now: number,
   taskId?: string,
+  capture?: "file" | "table" | "web" | "rss",
 ): Promise<Observation> {
   signal.throwIfAborted();
   guard(state, info);
@@ -68,7 +69,7 @@ export async function observe(
     preview,
     now,
     signal,
-    needText: rule.condition.type !== "always",
+    needText: capture === "web" || capture === "rss" || rule.condition.type !== "always",
     semantic: rule.condition.type === "semantic",
   };
   let result: Observation;
@@ -76,9 +77,17 @@ export async function observe(
     if (/^[\\/]{2}/.test(info.workdir) || canonicalPath(info.workdir) !== info.workdir)
       throw new EventProblem("Нужна локальная папка доверенного проекта.");
     const canRead = projectReadPolicy(state, info);
-    result = await scanFiles(info.workdir, source, cursor, { ...opts, canRead });
+    result = await scanFiles(info.workdir, source, cursor, {
+      ...opts,
+      canRead,
+      ...(capture === "file" || capture === "table" ? { capture } : {}),
+    });
   } else if (source.type === "web") {
-    result = await scanWeb(source, cursor, { ...opts, allowUrl: (url) => online(state, url) });
+    result = await scanWeb(source, cursor, {
+      ...opts,
+      allowUrl: (url) => online(state, url),
+      ...(capture === "web" || capture === "rss" ? { capture } : {}),
+    });
   } else {
     const items = taskId && !preview ? state.log.planner().eventSignals(taskId).slice(0, 5) : [];
     result = {
