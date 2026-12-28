@@ -54,7 +54,7 @@ import {
   TelegramPolicy,
 } from "./files.ts";
 import { historyButton } from "./history-menu.ts";
-import { Inbox, saveAttachmentTool } from "./inbox.ts";
+import { Inbox, type InboxTarget, saveAttachmentTool } from "./inbox.ts";
 import { type Button, cleanAnswer, shortTitle } from "./menu.ts";
 import { navigate } from "./navigation.ts";
 import { ChannelQueue, canManageQueue } from "./queue.ts";
@@ -156,7 +156,7 @@ export class Gateway {
   }
   private online() {
     const { env } = this.state;
-    if (this.stopped) return false;
+    if (this.stopped || !this.state.environment.telegram) return false;
     const policy = resolvePluginPolicy({ env, offline: userOffline(env) });
     return policy.mode === "online" && !policy.targets;
   }
@@ -171,6 +171,8 @@ export class Gateway {
       this.store.recover(binding);
       this.discardDrafts(binding);
       this.recovered = binding;
+      if (this.state.automations)
+        this.inbox.recover(binding, (event, id) => this.inboxTarget(event, id));
     }
     this.pump(binding);
   }
@@ -195,6 +197,7 @@ export class Gateway {
   }
   stop() {
     this.stopped = true;
+    this.inbox.suspend();
     this.bot.stop();
     this.cancelAll();
     this.waitingForDesktop.clear();
@@ -583,27 +586,10 @@ export class Gateway {
       }
       return;
     }
-    if (event.attachment || this.inbox.hasPending()) {
+    if (event.attachment || this.inbox.hasPending() || this.state.automations) {
       const sessionId = event.threadId ? this.topicSession(event) : this.routes.current(binding);
-      const scope = sessionId && this.scope(binding, sessionId);
-      if (sessionId && scope) {
-        const revision = this.revision;
-        const allowed = () =>
-          this.online() &&
-          this.revision === revision &&
-          (!event.threadId || this.topicSession(event) === sessionId) &&
-          this.scope(binding, sessionId)?.version === scope.version;
-        if (
-          this.inbox.handle(event, {
-            sessionId,
-            scope,
-            allowed,
-            reply: (message) => this.reply(event, message, [], sessionId, undefined, allowed),
-            submit: (prompt, ids) => allowed() && this.enqueue(prompt, sessionId, ids),
-          })
-        )
-          return;
-      }
+      const target = sessionId && this.inboxTarget(event, sessionId);
+      if (target && this.inbox.handle(event, target)) return;
     }
     if (event.attachment) {
       this.reply(event, "Чат недоступен. Выберите чат и отправьте вложение заново.", [
@@ -613,6 +599,41 @@ export class Gateway {
       return;
     }
     this.enqueue(event);
+  }
+  private inboxTarget(event: TelegramEvent, sessionId: string): InboxTarget | undefined {
+    const { binding, threadId } = event;
+    const scope = this.scope(binding, sessionId);
+    if (!scope) return;
+    const revision = this.revision;
+    const allowed = () =>
+      this.online() &&
+      this.revision === revision &&
+      this.binding() === binding &&
+      (!threadId || this.topicSession(event) === sessionId) &&
+      this.scope(binding, sessionId)?.version === scope.version;
+    const control = this.routes.control(binding);
+    return {
+      sessionId,
+      scope,
+      allowed,
+      ...(this.state.automations &&
+        control !== "limited" && {
+          channel: {
+            state: this.state,
+            sessionId,
+            binding,
+            threadId,
+            control,
+            scope,
+            allowed,
+            routes: this.routes,
+            scopeFor: (id: string) =>
+              allowed() && id === sessionId ? this.scope(binding, id) : null,
+          },
+        }),
+      reply: (message) => this.reply(event, message, [], sessionId, undefined, allowed),
+      submit: (prompt, ids) => allowed() && this.enqueue(prompt, sessionId, ids),
+    };
   }
   private enqueue(
     event: TelegramEvent,
@@ -721,6 +742,13 @@ export class Gateway {
         ? text.trim().slice(raw?.length).trim()
         : words.join(" ");
     const reply = (s: string, b?: Button[], session?: string) => this.reply(event, s, b, session);
+    if (
+      command === "/automations" &&
+      arg &&
+      !/^\d+$/.test(arg) &&
+      !(event.callback && event.menuMessage)
+    )
+      return reply("Откройте /automations и выберите действие кнопкой.");
     if (command === "/answer") {
       const visible = (item: { session: string; version: string; event: string }) =>
         this.scope(binding, item.session)?.version === item.version &&
@@ -791,6 +819,7 @@ export class Gateway {
         routes.selected(binding)?.grant.session ??
         (command === "/tasks" ||
         command === "/status" ||
+        command === "/automations" ||
         command === "/planner" ||
         (command === "/access" && !event.callback)
           ? routes.current(binding)
@@ -803,6 +832,7 @@ export class Gateway {
           this.online() &&
           (!threadId || this.topicSession(event) === sessionId) &&
           (command !== "/queue" || routes.selected(binding)?.grant.session === sessionId) &&
+          (command !== "/automations" || !!threadId || this.routes.isCurrent(binding, sessionId)) &&
           this.scope(binding, sessionId)?.version === scope.version &&
           this.routes.control(binding) === control;
         let responses = 0;
@@ -850,7 +880,23 @@ export class Gateway {
           (command === "/access" &&
             (await this.chatAccess.handle(ctx, !!event.callback && !!event.menuMessage))) ||
           (await this.channelWork.command(ctx)) ||
-          ((scope.shared || scope.history) && (await plannerCommand(ctx))) ||
+          ((scope.shared || scope.history) &&
+            (await plannerCommand(ctx, (bytes, check) =>
+              this.launch(
+                this.bot
+                  .send(
+                    binding,
+                    `map:${event.id}`,
+                    "Схема",
+                    [],
+                    () => allowed() && check(),
+                    undefined,
+                    undefined,
+                    { threadId, file: { name: "automation.svg", bytes } },
+                  )
+                  .then(() => {}),
+              ),
+            ))) ||
           (await channelCommand(ctx, (child, content, materialIds) => {
             const next = ctx.scopeFor(child);
             if (

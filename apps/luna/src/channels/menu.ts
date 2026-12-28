@@ -55,6 +55,7 @@ export function commandsFor(control?: ChannelControl) {
     : botCommands;
 }
 
+export const automationsButton: Button = { label: "Автоматизации", data: "/automations" };
 export const menu: Button = { label: "‹ Меню", data: "/menu", row: "browse" };
 export const projects: Button = { label: "📁 Проекты", data: "/projects", row: "browse" };
 export const chats: Button = { label: "💬 Чаты", data: "/chats", row: "browse" };

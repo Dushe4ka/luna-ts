@@ -9,6 +9,7 @@ import { componentKey, isMain } from "../profiles/inventory.ts";
 import { builtins } from "../profiles/presets.ts";
 import { profileCatalog, resolveProfile } from "../profiles/resolve.ts";
 import { ProfileStore } from "../profiles/store.ts";
+import { channelAccess } from "../server/automation/suggestions.ts";
 import { acceptsHistory, hasHistory } from "../server/profiles.ts";
 import type { SessionRuntime } from "../server/runtime.ts";
 import { sessionThread } from "../server/session-threads.ts";
@@ -139,6 +140,14 @@ function extensions(ctx: ChannelContext, runtime: SessionRuntime, expected?: str
       )
         tools.push("send_file");
       if (agent.policy.rules.match("send_text_file", {}) !== "deny") tools.push("send_text_file");
+    }
+    if (
+      tools.includes("schedule_task") &&
+      (!profile || isMain(profile)) &&
+      channelAccess(ctx)?.editable
+    ) {
+      for (const name of ["inspect_automation", "propose_automation"])
+        if (agent.policy.rules.match(name, {}) !== "deny") tools.push(name);
     }
     return list(ctx, "Инструменты чата", tools.sort());
   }

@@ -40,8 +40,112 @@ export class ChannelStore {
     db.transaction(() => this.init()).immediate();
   }
 
+  setWorkflowSubscription(
+    owner: string,
+    session: string,
+    automation: string,
+    version: number,
+    mode: "chat" | "only" | "off",
+  ) {
+    if (mode === "off") {
+      this.db.run(
+        "DELETE FROM channel_subscriptions WHERE owner=? AND session=? AND automation=?",
+        [owner, session, automation],
+      );
+      return;
+    }
+    this.db.run("INSERT OR REPLACE INTO channel_subscriptions VALUES(?,?,?,?,?,?)", [
+      owner,
+      session,
+      automation,
+      version,
+      mode,
+      crypto.randomUUID(),
+    ]);
+  }
+  workflowSubscriptions(owner: string, session: string) {
+    return this.db
+      .query<
+        { automation: string; version: number; mode: "chat" | "only"; revision: string },
+        [string, string]
+      >(
+        "SELECT automation,version,mode,revision FROM channel_subscriptions WHERE owner=? AND session=? ORDER BY automation",
+      )
+      .all(owner, session);
+  }
+  receivedPart(binding: string, event: string) {
+    return !!this.db
+      .query("SELECT 1 FROM channel_parts WHERE binding=? AND event=?")
+      .get(binding, event);
+  }
+  /** Состав группы, срок и оба назначения фиксируются до подтверждения offset. */
+  receivePart(
+    binding: string,
+    event: string,
+    session: string,
+    groupKey: string,
+    targets: string,
+    payload: string,
+    now: number,
+    delay: number,
+  ) {
+    return this.db
+      .transaction(() => {
+        if (this.receivedPart(binding, event)) return;
+        const previous = this.db
+          .query<{ batch: string }, [string, number]>(
+            "SELECT batch FROM channel_batches WHERE groupKey=? AND due>?",
+          )
+          .get(groupKey, now);
+        const batch = previous?.batch ?? crypto.randomUUID();
+        this.db.run(
+          "INSERT INTO channel_batches VALUES(?,?,?,?,?,?) ON CONFLICT(batch) DO UPDATE SET due=excluded.due",
+          [batch, binding, session, groupKey, targets, now + delay],
+        );
+        this.db.run("INSERT INTO channel_parts VALUES(?,?,?,?,?)", [
+          binding,
+          event,
+          batch,
+          now,
+          payload,
+        ]);
+        return batch;
+      })
+      .immediate();
+  }
+  pendingBatches(binding: string) {
+    return this.db
+      .query<{ batch: string; session: string; targets: string; due: number }, [string]>(
+        "SELECT batch,session,targets,due FROM channel_batches WHERE binding=? ORDER BY due",
+      )
+      .all(binding);
+  }
+  batchParts(batch: string) {
+    return this.db
+      .query<{ payload: string }, [string]>(
+        "SELECT payload FROM channel_parts WHERE batch=? ORDER BY rowid",
+      )
+      .all(batch);
+  }
+  finishBatch(batch: string) {
+    this.db
+      .transaction(() => {
+        this.db.run("UPDATE channel_parts SET payload=NULL,batch=NULL WHERE batch=?", [batch]);
+        this.db.run("DELETE FROM channel_batches WHERE batch=?", [batch]);
+        this.db.run("DELETE FROM channel_parts WHERE batch IS NULL AND received<?", [
+          Date.now() - 86400000,
+        ]);
+      })
+      .immediate();
+  }
+
   private init() {
     const db = this.db;
+    db.run(`CREATE TABLE IF NOT EXISTS channel_subscriptions(owner TEXT,session TEXT,automation TEXT,version INTEGER,mode TEXT,revision TEXT,PRIMARY KEY(owner,session,automation));
+    CREATE TABLE IF NOT EXISTS channel_batches(batch TEXT PRIMARY KEY,binding TEXT,session TEXT,groupKey TEXT,targets TEXT,due INTEGER);
+    CREATE INDEX IF NOT EXISTS channel_batch_key ON channel_batches(groupKey,due);
+    CREATE TABLE IF NOT EXISTS channel_parts(binding TEXT,event TEXT,batch TEXT,received INTEGER,payload TEXT,PRIMARY KEY(binding,event));
+    CREATE INDEX IF NOT EXISTS channel_batch_parts ON channel_parts(batch);`);
     db.run(`CREATE TABLE IF NOT EXISTS channel_routes (
       binding TEXT PRIMARY KEY, config TEXT NOT NULL)`);
     db.run(`CREATE TABLE IF NOT EXISTS channel_jobs (
@@ -127,6 +231,12 @@ export class ChannelStore {
       BEGIN DELETE FROM channel_standalone
         WHERE session=NEW.session AND event=NEW.event AND binding=NEW.binding; END`);
     // Keep the idempotency receipts only. This also runs for CLI deletes and cascades.
+    db.run(`CREATE TRIGGER IF NOT EXISTS channel_workflow_deleted AFTER DELETE ON sessions
+      BEGIN
+        UPDATE channel_parts SET payload=NULL,batch=NULL WHERE batch IN (SELECT batch FROM channel_batches WHERE session=OLD.id);
+        DELETE FROM channel_batches WHERE session=OLD.id;
+        DELETE FROM channel_subscriptions WHERE session=OLD.id;
+      END`);
     db.run(`CREATE TRIGGER IF NOT EXISTS channel_session_deleted AFTER DELETE ON sessions
       BEGIN DELETE FROM channel_jobs WHERE session=OLD.id; END`);
     db.run(`CREATE TRIGGER IF NOT EXISTS channel_standalone_deleted AFTER DELETE ON sessions
@@ -244,6 +354,11 @@ export class ChannelStore {
   }
   revoke(binding: string) {
     this.db.transaction(() => {
+      this.db.query("DELETE FROM channel_batches WHERE binding=?").run(binding);
+      this.db.query("DELETE FROM channel_parts WHERE binding=?").run(binding);
+      this.db
+        .query("DELETE FROM channel_subscriptions WHERE json_extract(owner,'$[1]')=?")
+        .run(binding);
       this.db.query("DELETE FROM channel_updates WHERE binding=?").run(binding);
       this.db.query("DELETE FROM channel_topics WHERE binding=?").run(binding);
       this.db.query("DELETE FROM channel_routes WHERE binding=?").run(binding);

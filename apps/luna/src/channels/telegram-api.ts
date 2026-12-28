@@ -496,6 +496,7 @@ function callbackKeyboard(message: ObjectData, data: string, bot: Bot) {
     return "menu";
   if (
     navigation.test(data) ||
+    /^\/automations(?: (?:[a-f0-9-]{36}|[1-9]\d{0,5}))?$/.test(data) ||
     /^\/(?:access|queue)(?: [a-f0-9]{32})?$/.test(data) ||
     /^\/edit [cx][a-f0-9]{32}$/.test(data) ||
     data === "/agent" ||
@@ -605,7 +606,9 @@ export function privateMessage(update: ObjectData, bot: Bot): Incoming | null {
     const keyboard = callbackKeyboard(message, callback.data, bot);
     // Подменённое нажатие не должно превращаться в текстовую команду.
     if (
-      /^\s*\/(?:history|download|topic|access|queue|edit|agent)(?:@|\s|$)/i.test(callback.data) &&
+      /^\s*\/(?:automations|history|download|topic|access|queue|edit|agent)(?:@|\s|$)/i.test(
+        callback.data,
+      ) &&
       keyboard !== "menu"
     )
       return null;
