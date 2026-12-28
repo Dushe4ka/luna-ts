@@ -5,6 +5,7 @@ import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { AutomationStore } from "./automation.ts";
+import { guardLegacyPublication } from "./automation-cutover.ts";
 import { AutomationHistory } from "./automation-history.ts";
 import { initAutomationSchema } from "./automation-schema.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
@@ -161,6 +162,7 @@ export class EventLog {
         initCanvasSchema(db);
         initPlannerSchema(db);
         initAutomationSchema(db);
+        guardLegacyPublication(db);
       },
       after: (db) => {
         migrate(db);
@@ -232,6 +234,17 @@ export class EventLog {
 
   automations(): AutomationStore {
     return this.automationDefinitions;
+  }
+
+  /** Схемы исполнителя и истории создаются в одной транзакции при первом обращении. */
+  initializeAutomation<T>(factory: (db: Database) => T) {
+    const { runtime, history } = this.transaction(() => {
+      const runtime = factory(this.db);
+      return { runtime, history: this.history ?? new AutomationHistory(this.db) };
+    });
+    const committed = !this.db.inTransaction;
+    if (committed) this.history = history;
+    return { runtime, committed };
   }
 
   /** Хранилища автоматизаций участвуют в общей транзакции и не закрывают соединение. */

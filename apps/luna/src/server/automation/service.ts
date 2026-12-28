@@ -95,22 +95,19 @@ export class AutomationService {
   private initialize() {
     if (this.runtime) return this.runtime;
     const { state } = this;
-    return state.log.automationStore((db) => {
-      const runtime = state.log.transaction(() => {
-        const events = new AutomationEvents(db);
-        const execution = new AutomationExecution(
-          state,
-          db,
-          events,
-          (id) => automationSession(state, id),
-          this.catalog,
-        );
-        return { events, execution };
-      });
-      // An outer transaction can still roll back the tables.
-      if (!db.inTransaction) this.runtime = runtime;
-      return runtime;
+    const { runtime, committed } = state.log.initializeAutomation((db) => {
+      const events = new AutomationEvents(db);
+      const execution = new AutomationExecution(
+        state,
+        db,
+        events,
+        (id) => automationSession(state, id),
+        this.catalog,
+      );
+      return { events, execution };
     });
+    if (committed) this.runtime = runtime;
+    return runtime;
   }
   get events() {
     return this.initialize().events;

@@ -24,7 +24,6 @@ import {
   scheduleLocal,
 } from "@luna/protocol";
 import type { Hono } from "hono";
-import { guardLegacyPublication } from "../../../../packages/core/src/store/automation-cutover.ts";
 import { safeReply } from "../channels/files.ts";
 import { ChannelRoutes } from "../channels/routes.ts";
 import { type LunaConfig, loadConfig } from "../config/config.ts";
@@ -1661,7 +1660,6 @@ function readable(state: ServerState, id: string) {
 
 export function plannerRoutes(app: Hono, state: ServerState) {
   if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
-    state.log.automationStore(guardLegacyPublication);
     const root = "/sessions/:id/automations/legacy/:taskId";
     app.get(`${root}/blockers`, (c) => {
       if (!state.automations) return c.json({ error: "not_found" }, 404);

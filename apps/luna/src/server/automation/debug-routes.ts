@@ -33,7 +33,6 @@ export function automationDebugRoutes(
 ) {
   const { log } = state;
   const server = "runtimes" in state ? state : undefined;
-  const history = log.automationHistory();
   const root = "/sessions/:sessionId/automations/:automationId";
   let debug: AutomationDebug | undefined;
   let stopped = false;
@@ -60,6 +59,7 @@ export function automationDebugRoutes(
         return !!grant && grant.id === s.grantId && grant.revision === s.grantRevision;
       };
       const now = Date.now();
+      const history = log.automationHistory();
       history.prune(now);
       const run = runId ? execution.runs.run(runId) : null;
       if (

@@ -71,13 +71,13 @@ test("Устойчивое давление снижает только новы
 test("отказ поздней миграции отменяет все изменения службы за одно открытие", async () => {
   const { tmp, env } = makeEnv("automation-init-");
   const app = makeApp(env);
+  if (!env.LUNA_DB) throw Error("missing test profile");
+  const db = new Database(env.LUNA_DB);
   try {
-    const { log } = app.state;
-    const db = log.automationStore((db) => db);
     const tables = () =>
       db
         .query(
-          "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_events') ORDER BY name",
+          "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_events','automation_history') ORDER BY name",
         )
         .all();
     db.run("CREATE TABLE automation_manual(runId TEXT PRIMARY KEY)");
@@ -87,8 +87,13 @@ test("отказ поздней миграции отменяет все изм�
     db.run("DROP TABLE automation_manual");
     app.state.automations = service;
     expect(service.execution).toBeDefined();
-    expect(tables()).toEqual([{ name: "automation_events" }, { name: "automation_polls" }]);
+    expect(tables()).toEqual([
+      { name: "automation_events" },
+      { name: "automation_history" },
+      { name: "automation_polls" },
+    ]);
   } finally {
+    db.close();
     await shutdown(app);
     cleanup(tmp);
   }
@@ -100,17 +105,25 @@ test("обычный планировщик без схем не создаёт 
   const next = spyOn(AutomationClock.prototype, "nextWake");
   const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
   try {
-    const { planner, log } = app.state;
+    const { planner } = app.state;
     planner.start(app.state);
     for (let i = 0; i < 10; i++) planner.tick(app.state, Date.now() + i);
     await new Promise<void>((done) => setImmediate(done));
     expect(poll).not.toHaveBeenCalled();
     expect(next).not.toHaveBeenCalled();
-    expect(
-      log.automationStore((db) =>
-        db.query("SELECT name FROM sqlite_schema WHERE name='automation_polls'").get(),
-      ),
-    ).toBeNull();
+    if (!env.LUNA_DB) throw Error("missing test profile");
+    const db = new Database(env.LUNA_DB, { readonly: true });
+    try {
+      expect(
+        db
+          .query(
+            "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_history')",
+          )
+          .all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
   } finally {
     poll.mockRestore();
     next.mockRestore();
