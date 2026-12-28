@@ -500,7 +500,25 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const existing = readTokenFile(env);
   if (existing !== null && isAlive(existing.pid)) {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
-      return verifyServer(existing, env, fingerprint, requested);
+      if (
+        existing.fingerprint === fingerprint ||
+        opts.refuseBusyRestart === undefined ||
+        existing.fingerprint === undefined
+      )
+        return verifyServer(existing, env, fingerprint, requested);
+      // Только явный режим обновления CLI и тот же профиль/политика. Старому
+      // процессу не передаём работу. После асинхронных проверок перечитываем владельца.
+      verifyServer(existing, env, existing.fingerprint, requested);
+      if (opts.refuseBusyRestart) {
+        const busy = await (opts.busyCheck ?? defaultBusyCheck)(existing);
+        if (busy.busy) throw new BusyOtherVersionError(busy.version, busy.unknownWork === true);
+      }
+      if (!(await (opts.isOurs ?? defaultIsOurs)(existing))) throw new ServerConflictError();
+      verifyServer(existing, env, existing.fingerprint, requested);
+      opts.onWarn?.("Обновляю фоновый сервер Luna");
+      kill(existing.pid);
+      await waitExit(existing.pid, isAlive, STOP_TIMEOUT_MS);
+      if (isAlive(existing.pid)) throw new ServerConflictError();
     }
     // не наш (pid достался чужому процессу) — не трогаем, запускаем свой
   }

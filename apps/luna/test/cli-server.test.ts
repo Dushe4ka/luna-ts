@@ -1,13 +1,30 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { FakeProvider, type ModelRequest, type Provider, toAbsPath } from "@luna/core";
+import {
+  FakeProvider,
+  type ModelRequest,
+  type Provider,
+  toAbsPath,
+  userStateDir,
+} from "@luna/core";
 import { runServerCommand } from "../src/cli/server.ts";
 import { main, VERSION } from "../src/cli.ts";
 import { writeTokenFile } from "../src/server/auth.ts";
+import { resolveEnvironment } from "../src/server/automation/environment.ts";
 import { defaultBusyCheck, logPath } from "../src/server/run.ts";
+import { dbPath } from "../src/store.ts";
 import { cleanup, type Env, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
 
+function identity() {
+  const { profileFingerprint, policyFingerprint } = resolveEnvironment({ env });
+  return {
+    profileFingerprint,
+    policyFingerprint,
+    dbPath: dbPath(env),
+    stateDir: userStateDir(env),
+  };
+}
 let tmp: string;
 let env: Env;
 let wd: string;
@@ -29,7 +46,13 @@ function startOld(opts: Parameters<typeof makeApp>[1] = {}) {
   const s = serve(app);
   served.push(s);
   writeTokenFile(
-    { port: Number(new URL(s.base).port), token: "t", pid: process.pid, fingerprint: 1 },
+    {
+      port: Number(new URL(s.base).port),
+      token: "t",
+      pid: process.pid,
+      fingerprint: 1,
+      ...identity(),
+    },
     env,
   );
   return s;
@@ -54,7 +77,13 @@ function fakeSpawn(started: Served[]) {
     served.push(s);
     started.push(s);
     writeTokenFile(
-      { port: Number(new URL(s.base).port), token, pid: process.pid, fingerprint: 2 },
+      {
+        port: Number(new URL(s.base).port),
+        token,
+        pid: process.pid,
+        fingerprint: 2,
+        ...identity(),
+      },
       env,
     );
   };
@@ -194,7 +223,7 @@ describe("luna server ensure --json", () => {
   });
 
   test("refuseBusyRestart со старым мёртвым сервером — свежий запуск, не busy", async () => {
-    writeTokenFile({ port: 1, token: "old", pid: 999999, fingerprint: 1 }, env);
+    writeTokenFile({ port: 1, token: "old", pid: 999999, fingerprint: 1, ...identity() }, env);
     const started: Served[] = [];
     const r = await run({
       fingerprint: () => 2,
@@ -205,13 +234,14 @@ describe("luna server ensure --json", () => {
     expect(started).toHaveLength(1);
   });
 
-  test("без refuseBusyRestart занятый сервер другой версии перезапускается", async () => {
+  test("явный refuseBusyRestart=false позволяет заменить занятую версию", async () => {
     startOld();
     const killed: number[] = [];
     const started: Served[] = [];
     const { ensureRunning } = await import("../src/server/run.ts");
     const info = await ensureRunning({
       env,
+      refuseBusyRestart: false,
       fingerprint: () => 2,
       spawn: fakeSpawn(started),
       kill: (pid) => killed.push(pid),
