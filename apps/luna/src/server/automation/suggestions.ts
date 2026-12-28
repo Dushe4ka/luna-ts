@@ -264,7 +264,11 @@ export function statistics(ctx: AccessContext, automationId: string) {
   };
 }
 
-export async function preview(ctx: AccessContext, automationId: string) {
+export async function preview(
+  ctx: AccessContext,
+  automationId: string,
+  expected?: { draftId: string; review: AutomationReview },
+) {
   const { sessionId, state } = ctx,
     api = service(ctx);
   const { definition, draft, published } = api.get(sessionId, automationId);
@@ -272,10 +276,13 @@ export async function preview(ctx: AccessContext, automationId: string) {
   if (!content) throw Error("not_found");
   const grant = state.log.automations().grant(sessionId, automationId, definition.currentVersion);
   if (!draft && !grant) throw Error("grant_revoked");
-  const validation = api.validation(content, api.require(sessionId));
-  if (!validation.valid) return { effects: false, validation, steps: 0 };
+  const validation = expected
+    ? api.validate(sessionId, expected.draftId, expected.review)
+    : api.validation(content, api.require(sessionId));
+  if (!validation.valid) return { effects: false, validation, steps: 0, simulatedSteps: 0 };
   const { AutomationDebug } = await import("./debug.ts");
   const debug = new AutomationDebug({
+    state,
     log: state.log,
     runs: api.execution.runs,
     runner: api.execution.runner,
@@ -308,7 +315,12 @@ export async function preview(ctx: AccessContext, automationId: string) {
       },
     );
     if (!active()) throw Error("changed");
-    return { effects: false, validation, steps: result.steps.length };
+    return {
+      effects: false,
+      validation,
+      steps: result.steps.length,
+      simulatedSteps: result.steps.filter((step) => step.simulated).length,
+    };
   } finally {
     debug.stop();
   }

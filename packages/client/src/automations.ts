@@ -700,15 +700,21 @@ export class AutomationsClient {
     input: AutomationReview,
     signal?: AbortSignal,
   ): Promise<AutomationValidation> {
-    return this.review("validate", draftId, input, signal);
+    return this.review("validate", draftId, input, signal).then((data) =>
+      checked(AutomationValidation, data),
+    );
   }
 
-  preview(
-    draftId: string,
-    input: AutomationReview,
-    signal?: AbortSignal,
-  ): Promise<AutomationValidation> {
-    return this.review("preview", draftId, input, signal);
+  preview(draftId: string, input: AutomationReview, signal?: AbortSignal) {
+    return this.review("preview", draftId, input, signal).then((data) =>
+      checked(
+        AutomationValidation.extend({
+          executedSteps: count.positive(),
+          simulatedSteps: count,
+        }).refine((v) => v.valid && v.simulatedSteps <= v.executedSteps),
+        data,
+      ),
+    );
   }
 
   private async review(
@@ -719,7 +725,7 @@ export class AutomationsClient {
   ) {
     const path = `${this.root}/drafts/${segment(draftId)}/${operation}`;
     const body = checked(AutomationReview, input);
-    return checked(AutomationValidation, await this.request("POST", path, { body }, signal));
+    return this.request("POST", path, { body }, signal);
   }
 
   /** При потере ответа повторять явно с тем же input, включая requestId и ревизии. */

@@ -193,11 +193,9 @@ export class AutomationService {
       requirements: compiled.requirements,
     };
   }
-  validate(id: string, draftId: string, cmd: AutomationReview, preview = false) {
-    const draft = this.candidate(id, draftId, cmd),
-      result = this.validation(draft.content, this.require(id));
-    if (preview && !result.valid) throw new AutomationStoreError(422, "invalid_graph");
-    return result;
+  validate(id: string, draftId: string, cmd: AutomationReview) {
+    const draft = this.candidate(id, draftId, cmd);
+    return this.validation(draft.content, this.require(id));
   }
   publish(id: string, draftId: string, cmd: AutomationPublish) {
     const info = this.require(id),

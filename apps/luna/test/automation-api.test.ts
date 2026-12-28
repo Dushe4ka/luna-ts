@@ -73,6 +73,17 @@ test("two clients publish, repeat and run once, cannot see another chat or fake 
   };
   const preview = await request(`${target}/preview`, command);
   expect(preview.status).toBe(200);
+  expect(await preview.json()).toMatchObject({ valid: true, executedSteps: 2, simulatedSteps: 1 });
+  expect(await client.automations(session).preview(draftId, command)).toMatchObject({
+    valid: true,
+    executedSteps: 2,
+    simulatedSteps: 1,
+  });
+  expect(
+    app.state.log.automationStore((db) =>
+      db.query("SELECT payload FROM events WHERE type='luna_notice'").all(),
+    ),
+  ).toEqual([]);
   expect(await (await request(`/${automationId}/runs`)).json()).toMatchObject({ runs: [] });
   const confirmation = { ...command, requestId: "publish", confirmed: true };
   const publish = await request(`${target}/publish`, confirmation);

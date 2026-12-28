@@ -17,6 +17,8 @@ import { automationDebugRoutes } from "./debug-routes.ts";
 import { blockLibrary } from "./library.ts";
 import { AutomationService, automationSession } from "./service.ts";
 
+import { preview } from "./suggestions.ts";
+
 export function automationRoutes(app: Hono, state: ServerState) {
   // One commit for runtime tables and indexes, before starting any workers.
   const api = state.log.automationStore((db) =>
@@ -136,8 +138,22 @@ export function automationRoutes(app: Hono, state: ServerState) {
         if (key === "drafts" && other && post) {
           if (verb === "publish")
             return c.json(api.publish(id, other, AutomationPublish.parse(raw)));
-          if (verb === "validate" || verb === "preview")
-            return c.json(api.validate(id, other, AutomationReview.parse(raw), verb === "preview"));
+          if (verb === "validate")
+            return c.json(api.validate(id, other, AutomationReview.parse(raw)));
+          if (verb === "preview") {
+            const review = AutomationReview.parse(raw);
+            const result = await preview(
+              { state, sessionId: id, allowed: () => !c.req.raw.signal.aborted },
+              review.automationId,
+              { draftId: other, review },
+            );
+            if (!result.validation.valid) throw new AutomationStoreError(422, "invalid_graph");
+            return c.json({
+              ...result.validation,
+              executedSteps: result.steps,
+              simulatedSteps: result.simulatedSteps,
+            });
+          }
         }
         if (key && other === "groups" && verb && post) {
           api.get(id, key);

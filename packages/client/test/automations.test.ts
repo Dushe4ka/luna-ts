@@ -171,7 +171,14 @@ test("создание, правка, проверка, проба и дейст
     draft,
     { ...draft, revision: 2 },
     validation,
-    validation,
+    {
+      ...validation,
+      valid: true,
+      issues: [],
+      steps: ["start", "notify"],
+      executedSteps: 2,
+      simulatedSteps: 1,
+    },
     { ok: true, runId: "r1" },
     draft,
     { ok: true },
@@ -179,7 +186,7 @@ test("создание, правка, проверка, проба и дейст
   expect(await api.createDraft(create)).toEqual(draft);
   expect((await api.updateDraft(draftId, edit)).revision).toBe(2);
   expect(await api.validate(draftId, review)).toEqual(validation);
-  expect(await api.preview(draftId, review)).toEqual(validation);
+  expect(await api.preview(draftId, review)).toMatchObject({ executedSteps: 2, simulatedSteps: 1 });
   expect(await api.action(automationId, run)).toEqual({ ok: true, runId: "r1" });
   expect(await api.action(automationId, rollback)).toEqual(draft);
   const pause = { ...run, action: "pause", requestId: "p" } as const;
