@@ -5,8 +5,13 @@ import { allowedEffect, identity, type RunContext } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
 
 export type MemoryMode = "isolated" | "automation" | "project";
+export function memoryResource(mode: MemoryMode, key: string) {
+  return `memory:${mode}:${key}`;
+}
 export interface MemoryView {
   read(key: string): { revision: number; value: AutomationValue } | null;
+  /** Check write access without disclosing the stored value to a write-only step. */
+  writeRevision(key: string): number;
   write(key: string, value: AutomationValue, expected: number): number;
 }
 export function openMemory(db: Database, mode: MemoryMode, ctx: RunContext): MemoryView {
@@ -32,7 +37,7 @@ export function openMemory(db: Database, mode: MemoryMode, ctx: RunContext): Mem
         operationId: fingerprint(ctx.runId, ctx.stepId, key),
         nodeId: ctx.nodeId,
         digest: fingerprint(scope, key, kind),
-        permission: { kind, resource: "memory" },
+        permission: { kind, resource: memoryResource(mode, key) },
       }) !== "allow"
     )
       throw Error("memory_denied");
@@ -48,6 +53,17 @@ export function openMemory(db: Database, mode: MemoryMode, ctx: RunContext): Mem
       return row
         ? { revision: row.revision, value: AutomationValue.parse(JSON.parse(row.data)) }
         : null;
+    },
+    writeRevision(key) {
+      verify("write", key);
+      if (ctx.preview) throw Error("memory_denied");
+      return (
+        db
+          .query<{ revision: number }, [string, string]>(
+            "SELECT revision FROM automation_memory WHERE scope=? AND name=?",
+          )
+          .get(scope, key)?.revision ?? 0
+      );
     },
     write(key, value, expected) {
       verify("write", key);

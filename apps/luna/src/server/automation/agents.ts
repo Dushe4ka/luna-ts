@@ -34,7 +34,8 @@ export interface AgentStep {
   select?: string;
   maxSteps?: number;
   timeoutMs?: number;
-  memory?: { mode: MemoryMode; keys: string[]; save?: { key: string; revision: number } };
+  /** An omitted save revision pins the destination at the start of this step. */
+  memory?: { mode: MemoryMode; keys: string[]; save?: { key: string; revision?: number } };
 }
 export interface WorkflowProfile {
   id: string;
@@ -171,7 +172,12 @@ export function createAutomationAI(options: AIOptions) {
       return { status: "complete", text: frame.answer, usage: frame.usage };
     const memory = step.memory ? openMemory(options.db, step.memory.mode, ctx) : undefined;
     const selectedMemory = step.memory?.keys.map((key) => ({ key, entry: memory?.read(key) }));
-    const memoryHash = fingerprint(selectedMemory);
+    const target = ctx.preview ? undefined : step.memory?.save;
+    const expected = target ? memory?.writeRevision(target.key) : undefined;
+    if (target?.revision !== undefined && expected !== target.revision)
+      throw Error("memory_conflict");
+    // Persist the write snapshot alongside the read set across approvals and budget waits.
+    const memoryHash = target ? fingerprint(selectedMemory, expected) : fingerprint(selectedMemory);
     if (frame.memory && frame.memory !== memoryHash) throw Error("memory_conflict");
     frame.memory = memoryHash;
     if (frame.pending && !frame.pending.grant)
@@ -359,8 +365,8 @@ export function createAutomationAI(options: AIOptions) {
           frame.usage = addUsage(teamUsage, addUsage(previousUsage, event.usage));
           options.db
             .transaction(() => {
-              const target = step.memory?.save;
-              if (target && !ctx.preview) memory?.write(target.key, text, target.revision);
+              if (target && memory && expected !== undefined)
+                memory.write(target.key, text, expected);
               journal.save(frame);
             })
             .immediate();

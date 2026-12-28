@@ -18,11 +18,14 @@ import {
   userConfigDir,
   Workspace,
 } from "@luna/core";
-import type {
-  AutomationItem,
-  AutomationNode,
-  AutomationPermission,
-  AutomationVersion,
+import {
+  type AutomationItem,
+  type AutomationNode,
+  type AutomationPermission,
+  type AutomationValue,
+  type AutomationVersion,
+  emptyUsage,
+  type Usage,
 } from "@luna/protocol";
 import { loadConfig } from "../../config/config.ts";
 import {
@@ -36,7 +39,7 @@ import {
 import { loadSubagentsFor } from "../../extensions/subagents.ts";
 import { resolvePluginPolicy } from "../../plugins/policy.ts";
 import { readBinding } from "../../profiles/binding.ts";
-import { filterTools } from "../../profiles/capabilities.ts";
+import { filterTools, isMain } from "../../profiles/capabilities.ts";
 import { resolveProfile } from "../../profiles/resolve.ts";
 import type { ServerState } from "../app.ts";
 import { allowedName } from "../events/files-workspace.ts";
@@ -44,11 +47,12 @@ import { sensitiveEventText } from "../events/sensitive.ts";
 import { personalKey } from "../personal.ts";
 import { AsyncLock, type SessionRuntime, slotProjectRoot } from "../runtime.ts";
 import { automationBusy } from "../turns.ts";
-import { createAutomationAI, type WorkflowProfile } from "./agents.ts";
+import { type AgentStep, createAutomationAI, type WorkflowProfile } from "./agents.ts";
 import { BudgetDelay, createBudget, type SpendRequest } from "./budgets.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import type { Connection } from "./environment.ts";
-import { infer, type ModelJob, type RunContext } from "./model.ts";
+import { memoryResource } from "./memory.ts";
+import { infer, MODEL_BATCH_LIMIT, type ModelJob, type RunContext } from "./model.ts";
 import { fingerprint, ModelCache } from "./model-cache.ts";
 
 const kinds = new Map<string, ModelJob["kind"]>([
@@ -64,6 +68,23 @@ const kinds = new Map<string, ModelJob["kind"]>([
 export const aiTypes = new Set([...kinds.keys(), "agent", "team"]);
 type Approval = { ticket: Ticket; decision: Decision; wake: () => boolean };
 type Work = Pick<AutomationLease, "run" | "step">;
+type AIResult =
+  | { ticket: Ticket; value?: never }
+  | {
+      text: string;
+      value: AutomationValue;
+      reason?: string;
+      usage: Usage;
+      cost: number | null;
+      model: string;
+      ticket?: never;
+    };
+type Pending = {
+  lease: Work;
+  inputs: AutomationItem["fields"];
+  signal: AbortSignal;
+  current: () => boolean;
+};
 type Limits = SpendRequest["limits"];
 function invalid(): never {
   throw new AutomationStoreError(422, "invalid_ai_config");
@@ -129,6 +150,41 @@ function ceilings(node: AutomationNode, version: AutomationVersion, maxCost: num
     result.run = { ...result.run, usd: Math.min(maxCost, result.run?.usd ?? Infinity) };
   return result;
 }
+function memoryKey(key: unknown): key is string {
+  return (
+    typeof key === "string" &&
+    key.length > 0 &&
+    key.length <= 256 &&
+    key.trim() === key &&
+    !/[\p{Cc}\p{Cf}]/u.test(key) &&
+    !sensitiveEventText(key)
+  );
+}
+function parseMemory(node: AutomationNode): AgentStep["memory"] {
+  const raw: unknown = node.config.memory;
+  if (raw === undefined) return;
+  if (
+    (node.type !== "agent" && node.type !== "team") ||
+    !object(raw) ||
+    Object.keys(raw).some((k) => !["mode", "keys", "save"].includes(k))
+  )
+    invalid();
+  const { mode, save } = raw;
+  if (mode !== "isolated" && mode !== "automation" && mode !== "project") invalid();
+  const keys = names(raw.keys === undefined ? [] : raw.keys);
+  if (!keys.every(memoryKey)) invalid();
+  if (save === undefined) return { mode, keys };
+  if (
+    !object(save) ||
+    Object.keys(save).some((k) => k !== "key" && k !== "revision") ||
+    !memoryKey(save.key)
+  )
+    invalid();
+  const { key, revision } = save;
+  if (revision === undefined) return { mode, keys, save: { key } };
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) invalid();
+  return { mode, keys, save: { key, revision } };
+}
 function parse(node: AutomationNode) {
   const c = node.config;
   if (
@@ -145,6 +201,7 @@ function parse(node: AutomationNode) {
           "tools",
           "paths",
           "members",
+          "memory",
           "labels",
           "fields",
           "criteria",
@@ -204,6 +261,7 @@ function parse(node: AutomationNode) {
     tools,
     paths,
     members,
+    memory: parseMemory(node),
     labels,
     fields,
     maxTokens: positive(c.maxTokens ?? 1024, 1_000_000),
@@ -233,6 +291,7 @@ function resolve(
   const binding = readBinding(info.meta);
   const root =
     info.workdir === personalKey(env) ? null : (slotProjectRoot(state.log, info) ?? info.workdir);
+  if (!root && cfg.memory?.mode === "project") invalid();
   const profile = binding ? resolveProfile(binding.record, { env, config: base, root }) : undefined;
   if (
     profile &&
@@ -332,6 +391,18 @@ function resolve(
     ...cfg.tools.map((resource) => ({ kind: "tool" as const, resource })),
     ...cfg.paths.map((resource) => ({ kind: "read" as const, resource })),
   ];
+  const memory = cfg.memory;
+  if (memory) {
+    if (profile && !isMain(profile)) {
+      const { capabilities } = profile.card.record.spec;
+      if (memory.keys.length && !capabilities.includes("read")) invalid();
+      if (memory.save && !capabilities.includes("write")) invalid();
+    }
+    for (const key of memory.keys)
+      permissions.push({ kind: "read", resource: memoryResource(memory.mode, key) });
+    if (memory.save)
+      permissions.push({ kind: "write", resource: memoryResource(memory.mode, memory.save.key) });
+  }
   return {
     cfg,
     config,
@@ -353,6 +424,10 @@ export class AIDispatch {
   private cache = new ModelCache();
   private meters = new Map<RateGate, () => void>();
   private locks = new Map<string, AsyncLock>();
+  private batches = new Map<
+    string,
+    { calls: Pending[]; result: ReturnType<AIDispatch["locked"]> }
+  >();
   private unsubscribe: () => void;
   constructor(
     private state: ServerState,
@@ -429,27 +504,74 @@ export class AIDispatch {
     signal: AbortSignal,
     current: () => boolean,
     approval?: Approval,
+  ): Promise<AIResult> {
+    const call = { lease, inputs, signal, current };
+    // drain issues ready leases synchronously. Only combine calls from the same
+    // immutable run and node, before taking the chat lock or reserving a request.
+    const key =
+      !approval && kinds.has(node.type)
+        ? fingerprint(lease.run, node, lease.step.branch, lease.step.iterationPath)
+        : undefined;
+    const id = lease.step.input.id;
+    let batch = key ? this.batches.get(key) : undefined;
+    if (
+      !batch ||
+      batch.calls.length >= MODEL_BATCH_LIMIT ||
+      batch.calls.some((c) => c.lease.step.input.id === id)
+    ) {
+      const calls = [call];
+      batch = { calls, result: this.locked(calls, node, version, approval) };
+      if (key) {
+        this.batches.set(key, batch);
+        queueMicrotask(() => {
+          if (this.batches.get(key) === batch) this.batches.delete(key);
+        });
+      }
+    } else {
+      batch.calls.push(call);
+    }
+    const result = await batch.result;
+    if (!result.output) return result;
+    const out = result.output;
+    const row = out.rows.find((r) => r.id === id);
+    if (!row || signal.aborted || !current()) invalid();
+    const charged = out.firstUncachedId === id;
+    return {
+      text: typeof row.value === "string" ? row.value : JSON.stringify(row.value),
+      value: row.value,
+      reason: row.reason,
+      usage: charged ? out.usage : emptyUsage(),
+      cost: charged ? out.cost : 0,
+      model: result.model,
+    };
+  }
+  private async locked(
+    calls: Pending[],
+    node: AutomationNode,
+    version: AutomationVersion,
+    approval?: Approval,
   ) {
-    const id = lease.run.sessionId;
+    const id = calls[0]?.lease.run.sessionId;
+    if (!id) invalid();
     const lock = this.locks.get(id) ?? new AsyncLock();
     this.locks.set(id, lock);
     try {
-      return await lock.run(() =>
-        this.dispatch(lease, node, inputs, version, signal, current, approval),
-      );
+      return await lock.run(() => this.dispatch(calls, node, version, approval));
     } finally {
       if (!lock.locked) this.locks.delete(id);
     }
   }
   private async dispatch(
-    lease: Work,
+    pending: Pending[],
     node: AutomationNode,
-    inputs: AutomationItem["fields"],
     version: AutomationVersion,
-    signal: AbortSignal,
-    current: () => boolean,
     approval?: Approval,
   ) {
+    const calls = pending.filter((c) => !c.signal.aborted && c.current());
+    const first = calls[0];
+    if (!first) invalid();
+    const { lease, inputs } = first;
+    const current = () => calls.every((c) => c.current());
     const { run, step } = lease,
       { sessionId } = run;
     const { state } = this;
@@ -470,7 +592,10 @@ export class AIDispatch {
         )
       )
         invalid();
-    const timeout = AbortSignal.any([signal, AbortSignal.timeout(cfg.timeoutMs)]);
+    const timeout = AbortSignal.any([
+      ...calls.map((c) => c.signal),
+      AbortSignal.timeout(cfg.timeoutMs),
+    ]);
     return state.runtimes.withModelRuntime(
       info,
       async (runtime) => {
@@ -590,7 +715,11 @@ export class AIDispatch {
                 profile: allowed ? "allow" : "deny",
                 node: effect.nodeId === node.nodeId ? "allow" : "deny",
                 tool: p?.kind === "tool" && !cfg.tools.includes(p.resource) ? "deny" : "allow",
-                explicit: p?.kind === "tool" && p.resource === "read_file" && cfg.paths.length > 0,
+                explicit:
+                  (p?.kind === "tool" && p.resource === "read_file" && cfg.paths.length > 0) ||
+                  (p?.kind === "write" &&
+                    !!cfg.memory?.save &&
+                    p.resource === memoryResource(cfg.memory.mode, cfg.memory.save.key)),
               };
             },
           },
@@ -600,24 +729,19 @@ export class AIDispatch {
           const job: ModelJob = {
             kind: cfg.kind,
             instruction: cfg.prompt,
-            items: [{ id: step.input.id, version: step.input.version ?? 1, value: inputs }],
+            items: calls.map((call) => {
+              const { id, version } = call.lease.step.input;
+              return { id, version: version ?? 1, value: call.inputs };
+            }),
             cache: node.config.cache === true,
             live: node.config.live === true,
             labels: cfg.labels,
             fields: cfg.fields,
             ...(typeof node.config.criteria === "string" ? { criteria: node.config.criteria } : {}),
           };
-          const out = await infer(job, ctx);
-          const row = out.rows[0];
-          if (!row || !active()) invalid();
-          return {
-            text: typeof row.value === "string" ? row.value : JSON.stringify(row.value),
-            value: row.value,
-            reason: row.reason,
-            usage: out.usage,
-            cost: out.cost,
-            model,
-          };
+          const output = await infer(job, ctx);
+          if (!active()) invalid();
+          return { output, model };
         }
         const profiles = new Map<string, WorkflowProfile>();
         profiles.set(profileId, {
@@ -670,6 +794,7 @@ export class AIDispatch {
             profile: profileId,
             goal,
             tools: cfg.tools,
+            ...(cfg.memory ? { memory: cfg.memory } : {}),
             maxSteps: cfg.maxSteps,
             timeoutMs: cfg.timeoutMs,
             members: [...delegates].map(([id, d]) => ({

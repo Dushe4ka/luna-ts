@@ -73,6 +73,8 @@ export interface ResultRow {
 export interface TypedOutput {
   status: "complete" | "proposal";
   rows: ResultRow[];
+  /** The runner records aggregate usage once, never against a cache hit. */
+  firstUncachedId?: string;
   usage: Usage;
   cost: number | null;
 }
@@ -238,6 +240,8 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
+export const MODEL_BATCH_LIMIT = 5;
+
 export async function infer(job: ModelJob, ctx: RunContext): Promise<TypedOutput> {
   const { items, ...options } = job;
   const { route } = ctx;
@@ -263,9 +267,9 @@ export async function infer(job: ModelJob, ctx: RunContext): Promise<TypedOutput
     return !cached;
   });
   let usage = emptyUsage();
-  for (let offset = 0; offset < missing.length; offset += 5) {
+  for (let offset = 0; offset < missing.length; offset += MODEL_BATCH_LIMIT) {
     if (snapshot !== identity(ctx)) throw Error("route_changed");
-    const batch = missing.slice(offset, offset + 5);
+    const batch = missing.slice(offset, offset + MODEL_BATCH_LIMIT);
     const provider = scopedProvider(ctx, fingerprint(options, batch));
     const request: ModelRequest = {
       model: route.model,
@@ -321,6 +325,7 @@ export async function infer(job: ModelJob, ctx: RunContext): Promise<TypedOutput
   checkAccess(ctx, snapshot);
   return {
     status: job.kind === "diagnose" ? "proposal" : "complete",
+    ...(missing[0] ? { firstUncachedId: missing[0].id } : {}),
     usage,
     cost: missing.length ? cost(usage, route.info) : 0,
     rows: items.map((item) => {

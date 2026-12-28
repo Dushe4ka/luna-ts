@@ -75,8 +75,17 @@ function setup(db: Database, dir: string) {
       { kind: "profile", resource: "main" },
       { kind: "profile", resource: "child" },
       { kind: "model", resource: "fake" },
-      { kind: "read", resource: "memory" },
-      { kind: "write", resource: "memory" },
+      ...[
+        "isolated:k",
+        "automation:k",
+        "project:k",
+        "automation:visible",
+        "automation:private",
+        "automation:answer",
+      ].flatMap((key) => [
+        { kind: "read" as const, resource: `memory:${key}` },
+        { kind: "write" as const, resource: `memory:${key}` },
+      ]),
       ...tools.map((t) => ({ kind: "tool" as const, resource: t.name })),
     ],
   };
@@ -142,6 +151,36 @@ function fixture() {
     },
   };
 }
+test("memory access requires the precise operation, mode and key before any agent call", async () => {
+  using f = fixture();
+  f.ctx.access.grant.permissions.push({ kind: "read", resource: "memory:project:report" });
+  const ai = f.open();
+  const project = ai.openMemory("project", f.ctx);
+  expect(project.read("report")).toBeNull();
+  expect(() => project.write("report", "unapproved", 0)).toThrow("memory_denied");
+  expect(() => project.read("other")).toThrow("memory_denied");
+  expect(() => ai.openMemory("automation", f.ctx).read("report")).toThrow("memory_denied");
+  await expect(
+    ai.runAgent({ ...step, memory: { mode: "project", keys: [], save: { key: "report" } } }, f.ctx),
+  ).rejects.toThrow("memory_denied");
+  expect(f.provider.requests).toHaveLength(0);
+});
+test("an unpinned memory write keeps its original revision while the agent is suspended", async () => {
+  using f = fixture();
+  const ai = f.open();
+  const agent: AgentStep = {
+    ...step,
+    memory: { mode: "automation", keys: [], save: { key: "answer" } },
+  };
+  const result = await ai.runAgent(agent, f.ctx);
+  if (result.status !== "waiting") throw Error("expected approval");
+  const memory = ai.openMemory("automation", f.ctx);
+  memory.write("answer", "concurrent", 0);
+  ai.resolveApproval(result.ticket, "approve");
+  await expect(ai.runAgent(agent, f.ctx)).rejects.toThrow("memory_conflict");
+  expect(f.calls).toEqual(["read"]);
+  expect(memory.read("answer")).toEqual({ revision: 1, value: "concurrent" });
+});
 test("memory isolates items and projects, persists selected results, refuses stale writes", () => {
   using f = fixture();
   const { ctx, open } = f;

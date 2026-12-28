@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, GatedProvider, type ScriptItem } from "@luna/core";
-import type { AutomationDraft } from "@luna/protocol";
+import { type AutomationDraft, messageText, ProfileCatalog } from "@luna/protocol";
 import { shutdown } from "../src/server/app.ts";
-import { cleanup, makeApp, makeEnv, seed } from "./support/server.ts";
+import { cleanup, makeApp, makeEnv, seed, until } from "./support/server.ts";
 
 const edge = (from: string, to: string) => ({
   from: { nodeId: from, port: "out" },
@@ -32,7 +32,7 @@ function fixture(
     });
   }
   let automationId = "";
-  async function publish() {
+  async function publish(settings = config, suffix = "") {
     const graph = {
       nodes: [
         { nodeId: "start", type: "manual", version: 1, inputs: {}, config: {} },
@@ -41,7 +41,7 @@ function fixture(
           type,
           version: 1,
           inputs: { data: { kind: "field", nodeId: "start", field: "query" } },
-          config: { prompt: "Сделай вывод", ...config },
+          config: { prompt: "Сделай вывод", ...settings },
         },
         {
           nodeId: "end",
@@ -54,7 +54,7 @@ function fixture(
       edges: [edge("start", "ai_step"), edge("ai_step", "end")],
     };
     const saved = await request("/drafts", {
-      requestId: "draft",
+      requestId: `draft${suffix}`,
       baseVersion: 0,
       expectedRevision: 0,
       expectedDraftRevision: 0,
@@ -65,7 +65,7 @@ function fixture(
     const d = (await saved.json()) as AutomationDraft;
     automationId = d.automationId;
     return request(`/drafts/${d.draftId}/publish`, {
-      requestId: "publish",
+      requestId: `publish${suffix}`,
       baseVersion: 0,
       expectedRevision: d.definitionRevision,
       expectedDraftRevision: d.revision,
@@ -73,31 +73,31 @@ function fixture(
       confirmed: true,
     });
   }
-  async function run(ids = ["item"]) {
+  async function run(ids = ["item"], requestId = "run") {
     const r = await request(`/${automationId}/actions`, {
       action: "run",
-      requestId: "run",
+      requestId,
       expectedRevision: 2,
       items: ids.map((id) => ({
         id,
-        fields: { query: "selected value", other: "unselected value" },
+        fields: { query: id === "item" ? "selected value" : id, other: "unselected value" },
       })),
     });
     expect(r.status).toBe(200);
-    for (let i = 0; i < 100; i++) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 2));
-      if (
-        app.state.log.automationStore((db) =>
+    const { runId } = (await r.json()) as { runId: string };
+    await until(() =>
+      app.state.log.automationStore(
+        (db) =>
           db
             .query(
-              "SELECT 1 FROM automation_runs WHERE automationId=? AND (finishedAt IS NOT NULL OR status='waiting')",
+              "SELECT 1 FROM automation_runs WHERE runId=? AND (finishedAt IS NOT NULL OR status='waiting')",
             )
-            .get(automationId),
-        )
-      )
-        break;
-    }
-    return app.state.automations?.execution.history(id, automationId);
+            .get(runId) !== null,
+      ),
+    );
+    return app.state.automations?.execution
+      .history(id, automationId)
+      .filter((r) => r.runId === runId);
   }
   return {
     publish,
@@ -106,6 +106,26 @@ function fixture(
     id,
     fake,
     tmp,
+    permissions: () => app.state.log.automations().grant(id, automationId, 1)?.permissions,
+    memory: () =>
+      app.state.log.automationStore((db) =>
+        db
+          .query(
+            "SELECT name,revision,json_extract(data,'$') value FROM automation_memory ORDER BY name",
+          )
+          .all(),
+      ),
+    aiSteps: () =>
+      app.state.log.automationStore((db) =>
+        db
+          .query(
+            `SELECT json_extract(d.payload,'$.input.start.query') id,json_extract(r.payload,'$.status') status,
+        json_extract(d.payload,'$.output.text') text,json_extract(d.payload,'$.output.usage.input') tokens
+       FROM automation_history r JOIN automation_history d ON d.parent=r.seq
+       WHERE d.kind='detail' AND json_extract(r.payload,'$.nodeId')='ai_step' ORDER BY r.seq`,
+          )
+          .all(),
+      ),
     notices: () =>
       app.state.log
         .records(id)
@@ -163,18 +183,187 @@ test("a changed model cannot use the previous consent", async () => {
   expect(f.fake.requests).toHaveLength(0);
   expect(f.notices()).toEqual([]);
 });
-test("concurrent items in an unloaded chat each finish once", async () => {
-  await using f = fixture(
-    "ai",
-    {},
-    ["a", "b", "c"].map((id) =>
-      FakeProvider.text(JSON.stringify([{ id, value: id, reason: "ok" }])),
-    ),
-  );
+function batch(...ids: string[]) {
+  return FakeProvider.text(JSON.stringify(ids.map((id) => ({ id, value: id, reason: "ok" }))));
+}
+function sentItems(fake: FakeProvider) {
+  return fake.requests.map((r) => {
+    const message = r.messages[0];
+    if (!message) throw Error("missing input");
+    return JSON.parse(messageText(message)).items.map((i: { id: string }) => i.id);
+  });
+}
+test("runner batches leases in an unloaded chat, routes by ID and charges once", async () => {
+  await using f = fixture("ai", { limits: { minute: 1 } }, [batch("c", "a", "b")]);
   expect((await f.publish()).status).toBe(200);
   expect(await f.run(["a", "b", "c"])).toMatchObject([{ status: "ok" }]);
+  expect(sentItems(f.fake)).toEqual([["a", "b", "c"]]);
+  expect(f.aiSteps()).toEqual([
+    { id: "a", status: "succeeded", text: "a", tokens: 10 },
+    { id: "b", status: "succeeded", text: "b", tokens: 0 },
+    { id: "c", status: "succeeded", text: "c", tokens: 0 },
+  ]);
   expect(f.notices().sort()).toEqual(["a", "b", "c"]);
 });
+test("concurrent runs of one version keep their requests and notifications separate", async () => {
+  await using f = fixture("ai", {}, [batch("b", "a"), batch("c")]);
+  expect((await f.publish()).status).toBe(200);
+  const runs = await Promise.all([f.run(["a", "b"], "left"), f.run(["c"], "right")]);
+  expect(runs).toMatchObject([[{ status: "ok" }], [{ status: "ok" }]]);
+  expect(sentItems(f.fake)).toEqual([["a", "b"], ["c"]]);
+  expect(f.notices().sort()).toEqual(["a", "b", "c"]);
+});
+test("runner bounds a model request to five and sends only cache misses on a later run", async () => {
+  await using f = fixture("analyze", { cache: true }, [
+    batch("e", "d", "c", "b", "a"),
+    batch("f"),
+    batch("g"),
+  ]);
+  f.app.state.planner.configureCapacity(f.app.state, { mode: "performance" });
+  expect((await f.publish()).status).toBe(200);
+  expect(await f.run(["a", "b", "c", "d", "e", "f"])).toMatchObject([{ status: "ok" }]);
+  expect(await f.run(["a", "g", "b"], "next")).toMatchObject([{ status: "ok" }]);
+  expect(sentItems(f.fake)).toEqual([["a", "b", "c", "d", "e"], ["f"], ["g"]]);
+  expect(f.aiSteps().slice(-3)).toMatchObject([
+    { id: "a", tokens: 0 },
+    { id: "g", tokens: 10 },
+    { id: "b", tokens: 0 },
+  ]);
+  expect(f.notices().sort()).toEqual(["a", "a", "b", "b", "c", "d", "e", "f", "g"]);
+});
+test("partial model reply fails every affected lease explicitly and cannot poison the cache", async () => {
+  await using f = fixture("model", { cache: true }, [batch("a"), batch("b", "a")]);
+  expect((await f.publish()).status).toBe(200);
+  expect(await f.run(["a", "b"])).toMatchObject([{ status: "failed" }]);
+  expect(f.aiSteps()).toMatchObject([
+    { id: "a", status: "failed" },
+    { id: "b", status: "failed" },
+  ]);
+  expect(f.notices()).toEqual([]);
+  expect(await f.run(["a", "b"], "retry")).toMatchObject([{ status: "ok" }]);
+  expect(sentItems(f.fake)).toEqual([
+    ["a", "b"],
+    ["a", "b"],
+  ]);
+  expect(f.notices().sort()).toEqual(["a", "b"]);
+});
+function promptMemory(fake: FakeProvider, index: number) {
+  const message = fake.requests[index]?.messages[0];
+  if (!message) throw Error("missing agent input");
+  return JSON.parse(messageText(message)).memory;
+}
+test("automation memory reads the prior result across runs with one write per completed agent", async () => {
+  await using f = fixture(
+    "agent",
+    { memory: { mode: "automation", keys: ["report"], save: { key: "report" } } },
+    ["first", "second"].map(FakeProvider.text),
+  );
+  expect((await f.publish()).status).toBe(200);
+  expect(f.permissions()?.filter((p) => p.kind === "read" || p.kind === "write")).toEqual([
+    { kind: "read", resource: "memory:automation:report" },
+    { kind: "write", resource: "memory:automation:report" },
+  ]);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(await f.run(["other"], "next")).toMatchObject([{ status: "ok" }]);
+  expect(promptMemory(f.fake, 0)).toEqual([{ key: "report", entry: null }]);
+  expect(promptMemory(f.fake, 1)).toEqual([
+    { key: "report", entry: { revision: 1, value: "first" } },
+  ]);
+  expect(f.memory()).toEqual([{ name: "report", revision: 2, value: "second" }]);
+  expect(f.notices()).toEqual(["first", "second"]);
+});
+test("isolated memory stays private between adjacent items and runs", async () => {
+  await using f = fixture(
+    "agent",
+    { memory: { mode: "isolated", keys: ["summary"], save: { key: "summary", revision: 0 } } },
+    ["one", "two", "three"].map(FakeProvider.text),
+  );
+  expect((await f.publish()).status).toBe(200);
+  expect(await f.run(["a", "b"])).toMatchObject([{ status: "ok" }]);
+  expect(await f.run(["a"], "next")).toMatchObject([{ status: "ok" }]);
+  for (let i = 0; i < 3; i++)
+    expect(promptMemory(f.fake, i)).toEqual([{ key: "summary", entry: null }]);
+  expect(f.memory()).toHaveLength(3);
+});
+test("only the team lead receives selected project memory and saves the combined result", async () => {
+  const team = { members: ["reviewer"] };
+  await using f = fixture(
+    "team",
+    { ...team, memory: { mode: "project", keys: [], save: { key: "source", revision: 0 } } },
+    ["child one", "project result", "child two", "combined"].map(FakeProvider.text),
+  );
+  expect((await f.publish()).status).toBe(200);
+  expect(f.permissions()?.filter((p) => p.kind === "read")).toEqual([]);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(
+    (
+      await f.publish(
+        { ...team, memory: { mode: "project", keys: ["source"], save: { key: "target" } } },
+        "other",
+      )
+    ).status,
+  ).toBe(200);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(promptMemory(f.fake, 2)).toBeUndefined();
+  expect(JSON.stringify(f.fake.requests[2])).not.toContain("project result");
+  expect(promptMemory(f.fake, 3)).toEqual([
+    { key: "source", entry: { revision: 1, value: "project result" } },
+  ]);
+  expect(f.memory()).toEqual([
+    { name: "source", revision: 1, value: "project result" },
+    { name: "target", revision: 1, value: "combined" },
+  ]);
+});
+test("a read-only lead can consult project memory but cannot publish a writer", async () => {
+  await using f = fixture("agent", { memory: { mode: "project", keys: ["report"] } }, [
+    FakeProvider.text("read"),
+  ]);
+  const response = await f.app.request(`/sessions/${f.id}/profiles`, {
+    headers: { Authorization: "Bearer t" },
+  });
+  const analyst = ProfileCatalog.parse(await response.json()).cards.find(
+    (c) => c.record.ref.id === "analyst",
+  );
+  if (!analyst) throw Error("missing analyst");
+  const { record, reviewId } = analyst;
+  f.app.state.log.setMeta(f.id, { leadProfile: { version: 1, record, reviewId } });
+  expect((await f.publish()).status).toBe(200);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  const writer = await f.publish(
+    { memory: { mode: "project", keys: [], save: { key: "report" } } },
+    "writer",
+  );
+  expect(writer.status).toBe(422);
+  expect(f.fake.requests).toHaveLength(1);
+});
+test("a stale pinned revision fails before sending the next agent request", async () => {
+  await using f = fixture(
+    "agent",
+    { memory: { mode: "project", keys: [], save: { key: "fixed", revision: 0 } } },
+    ["original", "replacement"].map(FakeProvider.text),
+  );
+  expect((await f.publish()).status).toBe(200);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(await f.run(["item"], "next")).toMatchObject([{ status: "failed" }]);
+  expect(f.fake.requests).toHaveLength(1);
+  expect(f.memory()).toEqual([{ name: "fixed", revision: 1, value: "original" }]);
+  expect(f.notices()).toEqual(["original"]);
+});
+for (const [type, memory] of [
+  ["model", { mode: "automation", keys: ["report"] }],
+  ["agent", { mode: "all", keys: [] }],
+  ["agent", { mode: "project", keys: ["report", "report"] }],
+  ["agent", { mode: "automation", keys: [""] }],
+  ["agent", { mode: "project", keys: [], save: { key: "summary", revision: -1 } }],
+  ["agent", { mode: "project", keys: [], save: { key: "summary", extra: true } }],
+  ["agent", { mode: "project", keys: ["a"], projectId: "other" }],
+] as const)
+  test(`invalid memory fails at publication: ${type} ${JSON.stringify(memory)}`, async () => {
+    await using f = fixture(type, { memory }, []);
+    expect((await f.publish()).status).toBe(422);
+    expect(f.fake.requests).toHaveLength(0);
+  });
 test("chat physical attempt counts against published connection limit", async () => {
   await using f = fixture("ai", { limits: { minute: 1 } }, [reply]);
   expect((await f.publish()).status).toBe(200);
