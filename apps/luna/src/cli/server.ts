@@ -56,6 +56,7 @@ export async function runServerCommand(
       onWarn: (text) => deps.err(`${text}\n`),
       ...extras,
       env: deps.env,
+      coordinateUpdate: true,
       refuseBusyRestart: !replace,
     });
     // Служба может опубликовать токен, пока Desktop ждёт server.lock.

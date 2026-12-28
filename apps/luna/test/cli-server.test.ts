@@ -241,6 +241,7 @@ describe("luna server ensure --json", () => {
     const { ensureRunning } = await import("../src/server/run.ts");
     const info = await ensureRunning({
       env,
+      coordinateUpdate: true,
       refuseBusyRestart: false,
       fingerprint: () => 2,
       spawn: fakeSpawn(started),

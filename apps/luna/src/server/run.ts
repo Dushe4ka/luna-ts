@@ -308,7 +308,9 @@ export interface EnsureRunningOptions extends Host {
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
   /** Сколько ждать файла токена нового сервера. */
   timeoutMs?: number;
-  /** Параметр D9.3. Несовместимый сервер теперь всегда требует отдельной остановки. */
+  /** Выделенный путь согласованного обновления локального процесса из Desktop. */
+  coordinateUpdate?: boolean;
+  /** Занятый процесс сохраняется, кроме явно подтверждённой замены. */
   refuseBusyRestart?: boolean;
   /** Подмена опроса занятости чужого сервера (тесты); по умолчанию — HTTP-запросы к нему. */
   busyCheck?: (data: TokenFile) => Promise<ServerBusy>;
@@ -502,14 +504,14 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
       if (
         existing.fingerprint === fingerprint ||
-        opts.refuseBusyRestart === undefined ||
+        !opts.coordinateUpdate ||
         existing.fingerprint === undefined
       )
         return verifyServer(existing, env, fingerprint, requested);
       // Только явный режим обновления CLI и тот же профиль/политика. Старому
       // процессу не передаём работу. После асинхронных проверок перечитываем владельца.
       verifyServer(existing, env, existing.fingerprint, requested);
-      if (opts.refuseBusyRestart) {
+      if (opts.refuseBusyRestart !== false) {
         const busy = await (opts.busyCheck ?? defaultBusyCheck)(existing);
         if (busy.busy) throw new BusyOtherVersionError(busy.version, busy.unknownWork === true);
       }
