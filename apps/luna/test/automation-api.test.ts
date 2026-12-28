@@ -820,8 +820,16 @@ test("a confirmed block upgrade stages selected drafts only in the owning sessio
     },
   });
   expect(created.status).toBe(200);
-  const { automationId } = (await created.json()) as { automationId: string };
-  const rev = { automationId, expectedRevision: 1, expectedDraftRevision: 1 };
+  const { automationId, draftId } = (await created.json()) as {
+    automationId: string;
+    draftId: string;
+  };
+  const rev = {
+    automationId,
+    expectedDraftId: draftId,
+    expectedRevision: 1,
+    expectedDraftRevision: 1,
+  };
   const body = {
     ref: v2,
     automationIds: [automationId],
@@ -842,10 +850,18 @@ test("a confirmed block upgrade stages selected drafts only in the owning sessio
     ).status,
   ).toBe(404);
   expect(
-    (await request(path, { ...body, revisions: [{ ...rev, expectedDraftRevision: 0 }] })).status,
+    (
+      await request(path, {
+        ...body,
+        revisions: [{ ...rev, expectedDraftId: null, expectedDraftRevision: 0 }],
+      })
+    ).status,
   ).toBe(409);
   expect(
     (await request(path, { ...body, revisions: [{ ...rev, expectedRevision: 3 }] })).status,
+  ).toBe(409);
+  expect(
+    (await request(path, { ...body, revisions: [{ ...rev, expectedDraftId: "another" }] })).status,
   ).toBe(409);
   expect(await sdk.blockUsages(v1)).toEqual([automationId]);
   const changed = await sdk.proposeUpgrade(body);

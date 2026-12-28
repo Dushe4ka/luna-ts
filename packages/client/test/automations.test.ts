@@ -530,3 +530,28 @@ test("после конфликта массовой паузы оставшие
   await expect(api.pauseAll({ confirmed: true, items })).rejects.toThrow(ServerError);
   expect(requests.map((r) => r.path)).toEqual([`${root}/one/actions`, `${root}/two/actions`]);
 });
+
+test("обновление блока привязано к подтверждённому черновику", async () => {
+  const { api, requests } = setup({ items: [{ ...draft, revision: 2, draftId: "other" }] });
+  const target = {
+    automationId,
+    expectedRevision: 1,
+    expectedDraftRevision: 1,
+    expectedDraftId: draftId,
+  };
+  const command = {
+    ref: { blockId: "report", version: 2, digest: "a".repeat(64) },
+    automationIds: [automationId],
+    revisions: [target],
+    requestId: "upgrade",
+    confirmed: true as const,
+  };
+  for (const change of [{ expectedDraftId: null }, { expectedDraftRevision: 0 }]) {
+    await expect(
+      api.proposeUpgrade({ ...command, revisions: [{ ...target, ...change }] }),
+    ).rejects.toThrow();
+  }
+  expect(requests).toHaveLength(0);
+  await expect(api.proposeUpgrade(command)).rejects.toThrow();
+  expect(requests[0]?.body).toEqual(command);
+});

@@ -158,8 +158,8 @@ test("15 схем, выбор двух с отменой, открытый че�
     confirmed: true,
     requestId: expect.any(String),
     revisions: [
-      { automationId: "a2", expectedRevision: 7, expectedDraftRevision: 4 },
-      { automationId: "a5", expectedRevision: 7, expectedDraftRevision: 0 },
+      { automationId: "a2", expectedRevision: 7, expectedDraftId: "d", expectedDraftRevision: 4 },
+      { automationId: "a5", expectedRevision: 7, expectedDraftId: null, expectedDraftRevision: 0 },
     ],
   });
 });

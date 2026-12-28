@@ -55,6 +55,7 @@ async function prepare(
     revisions.push({
       automationId,
       expectedRevision: definition.revision,
+      expectedDraftId: draft?.draftId ?? null,
       expectedDraftRevision: draft?.revision ?? 0,
     });
   }

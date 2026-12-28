@@ -421,9 +421,15 @@ export class AutomationsClient {
     const body = checked(BlockUpgrade, input);
     const ids = body.automationIds;
     const data = await this.request("POST", `${this.root}/library/upgrade`, { body }, signal);
-    return checked(AutomationDraft.array().length(ids.length), data.items).map((item, i) =>
-      this.scoped(item, ids[i]),
-    );
+    return checked(AutomationDraft.array().length(ids.length), data.items).map((item, i) => {
+      const expected = body.revisions[i];
+      if (
+        !expected ||
+        (expected.expectedDraftId !== null && item.draftId !== expected.expectedDraftId)
+      )
+        invalid();
+      return this.scoped(item, ids[i]);
+    });
   }
 
   async rollbackBlock(input: { ref: BlockRef; confirmed: true }, signal?: AbortSignal) {

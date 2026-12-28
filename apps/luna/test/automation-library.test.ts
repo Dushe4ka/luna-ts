@@ -47,48 +47,104 @@ test("выделение сохраняет внутренние связи и �
   });
   expect(importBlock(exportBlock(draft))).toEqual(draft);
 });
+function publishedBlocks(log: EventLog) {
+  log.create(toAbsPath(tmpdir()), { id: scope.sessionId });
+  const lib = log.automationStore((db) => new AutomationBlocks(db, scope));
+  const v1 = lib.publish(fromDescription(meta));
+  const v2 = lib.publish(fromDescription({ ...meta, description: "Сложить два числа" }), v1);
+  const a = log.automations();
+  const ids = Array.from({ length: 15 }, (_, i) => {
+    const d = a.draft({
+      ...scope,
+      requestId: `create${i}`,
+      expectedRevision: 0,
+      baseVersion: 0,
+      expectedDraftRevision: 0,
+      title: "test",
+      content: {
+        dependencies: [v1],
+        graph: { nodes: [{ ...node("x"), type: "block", config: { ...v1 } }], edges: [] },
+      },
+    });
+    const cmd = {
+      ...scope,
+      automationId: d.automationId,
+      draftId: d.draftId,
+      baseVersion: 0,
+      expectedRevision: d.definitionRevision,
+      expectedDraftRevision: d.revision,
+      requestId: `publish${i}`,
+      ticketId: `ticket${i}`,
+      ticketExpiresAt: 4000000000000,
+    };
+    return a.publish(cmd, {
+      ...scope,
+      id: `g${i}`,
+      automationId: d.automationId,
+      version: 1,
+      revision: 1,
+      mode: "ask",
+      permissions: [],
+    }).automationId;
+  });
+  return { lib, v1, v2, a, ids };
+}
+
+test("подтверждение не переносится на пересозданный черновик той же ревизии", () => {
+  const log = new EventLog(":memory:");
+  try {
+    const { lib, v2, a, ids } = publishedBlocks(log);
+    const [first, automationId] = ids;
+    if (!first || !automationId) throw Error();
+    const base = {
+      ...scope,
+      automationId,
+      expectedRevision: 2,
+      baseVersion: 1,
+      expectedDraftRevision: 0,
+    };
+    const old = a.draft({ ...base, requestId: "old" });
+    const command = {
+      ref: v2,
+      requestId: "upgrade",
+      confirmed: true as const,
+      automationIds: [first, automationId],
+      revisions: [
+        {
+          automationId: first,
+          expectedRevision: 2,
+          expectedDraftId: null,
+          expectedDraftRevision: 0,
+        },
+        {
+          automationId,
+          expectedRevision: 2,
+          expectedDraftId: old.draftId,
+          expectedDraftRevision: old.revision,
+        },
+      ],
+    };
+    a.discard({
+      ...base,
+      requestId: "discard",
+      draftId: old.draftId,
+      expectedDraftRevision: old.revision,
+    });
+    const replacement = a.draft({ ...base, requestId: "replacement", title: "Новая работа" });
+    expect(replacement.draftId).not.toBe(old.draftId);
+    expect(replacement.revision).toBe(old.revision);
+    expect(() => lib.proposeUpgrade(command)).toThrow("block_changed");
+    expect(a.get("chat", first)?.draftId).toBeNull();
+    expect(a.getDraft("chat", replacement.draftId)).toEqual(replacement);
+  } finally {
+    log.close();
+  }
+});
+
 test("15 опубликованных схем, два новых черновика, без переключения текущих версий", () => {
   const log = new EventLog(":memory:");
   try {
-    log.create(toAbsPath(tmpdir()), { id: scope.sessionId });
-    const lib = log.automationStore((db) => new AutomationBlocks(db, scope));
-    const v1 = lib.publish(fromDescription(meta));
-    const v2 = lib.publish(fromDescription({ ...meta, description: "Сложить два числа" }), v1);
-    const a = log.automations();
-    const ids = Array.from({ length: 15 }, (_, i) => {
-      const d = a.draft({
-        ...scope,
-        requestId: `create${i}`,
-        expectedRevision: 0,
-        baseVersion: 0,
-        expectedDraftRevision: 0,
-        title: "test",
-        content: {
-          dependencies: [v1],
-          graph: { nodes: [{ ...node("x"), type: "block", config: { ...v1 } }], edges: [] },
-        },
-      });
-      const cmd = {
-        ...scope,
-        automationId: d.automationId,
-        draftId: d.draftId,
-        baseVersion: 0,
-        expectedRevision: d.definitionRevision,
-        expectedDraftRevision: d.revision,
-        requestId: `publish${i}`,
-        ticketId: `ticket${i}`,
-        ticketExpiresAt: 4000000000000,
-      };
-      return a.publish(cmd, {
-        ...scope,
-        id: `g${i}`,
-        automationId: d.automationId,
-        version: 1,
-        revision: 1,
-        mode: "ask",
-        permissions: [],
-      }).automationId;
-    });
+    const { lib, v1, v2, a, ids } = publishedBlocks(log);
     expect(lib.usages(v1)).toHaveLength(15);
     const command = (automationIds: string[]) => ({
       requestId: "upgrade",
@@ -98,6 +154,7 @@ test("15 опубликованных схем, два новых чернови
       revisions: automationIds.map((automationId) => ({
         automationId,
         expectedRevision: 2,
+        expectedDraftId: null,
         expectedDraftRevision: 0,
       })),
     });

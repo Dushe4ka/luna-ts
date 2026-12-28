@@ -137,13 +137,15 @@ export class AutomationBlocks {
     this.read(target);
     return this.store.stageBlockUpgrade(
       { ...this.scope, ...command },
-      ({ automationId, expectedRevision, expectedDraftRevision }) => {
+      ({ automationId, expectedRevision, expectedDraftId, expectedDraftRevision }) => {
         const { sessionId } = this.scope;
         const def = this.store.get(sessionId, automationId);
         check(def && def.projectId === this.scope.projectId && def.ownerId === this.scope.ownerId);
         const existing = def.draftId ? this.store.getDraft(sessionId, def.draftId) : null;
         check(
-          expectedRevision === def.revision && expectedDraftRevision === (existing?.revision ?? 0),
+          expectedRevision === def.revision &&
+            expectedDraftId === def.draftId &&
+            expectedDraftRevision === (existing?.revision ?? 0),
         );
         const content =
           existing?.content ??

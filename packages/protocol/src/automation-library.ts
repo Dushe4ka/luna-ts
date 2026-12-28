@@ -83,6 +83,7 @@ export const BlockUpgrade = z
         z.strictObject({
           automationId: AutomationId,
           expectedRevision: z.int().positive(),
+          expectedDraftId: AutomationId.nullable(),
           expectedDraftRevision: z.int().nonnegative(),
         }),
       )
@@ -93,6 +94,7 @@ export const BlockUpgrade = z
     ({ automationIds, revisions }) =>
       new Set(automationIds).size === automationIds.length &&
       automationIds.length === revisions.length &&
-      automationIds.every((id, i) => id === revisions[i]?.automationId),
+      automationIds.every((id, i) => id === revisions[i]?.automationId) &&
+      revisions.every((r) => (r.expectedDraftId === null) === (r.expectedDraftRevision === 0)),
   );
 export type BlockUpgrade = z.output<typeof BlockUpgrade>;
