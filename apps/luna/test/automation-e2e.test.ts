@@ -21,7 +21,7 @@ import { automationSource } from "../src/server/automation/sources.ts";
 import { version } from "../src/server/events/files-workspace.ts";
 import { EventWatcher } from "../src/server/events/watcher.ts";
 import { automationMenu } from "../src/tui/management/automations.ts";
-import { cleanup, makeApp, makeEnv, serve } from "./support/server.ts";
+import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 for (const keyed of [true, false])
   test(`чат → Desktop → проба в TUI → владелец Telegram → перезапуск · clientMessageId ${keyed}`, async () => {
@@ -129,7 +129,7 @@ async function confirmOwner(state: State, sessionId: string, tmp: string) {
 }
 
 async function preview(client: LunaClient, sessionId: string, id: string, workdir: string) {
-  const keys = [`id:${id}`, "preview"];
+  const keys = [`id:${id}`, "validate", "preview", "exit"];
   const screens: string[] = [];
   await automationMenu(
     {
@@ -140,6 +140,8 @@ async function preview(client: LunaClient, sessionId: string, id: string, workdi
       offline: false,
       closed: false,
       async pick(_, options) {
+        if (options.some(([id]) => id === "exit"))
+          screens.push(...options.map(([, label]) => label));
         const key = keys.shift() ?? null;
         if (key) expect(options.map(([value]) => value)).toContain(key);
         return key;
@@ -167,8 +169,18 @@ async function preview(client: LunaClient, sessionId: string, id: string, workdi
     },
     sessionId,
   );
-  expect(screens).toHaveLength(1);
-  expect(screens[0]).toContain("Проба · Проверка пройдена");
+  expect(screens[0]).toContain("Проверка · Проверка пройдена");
+  expect(screens).toContain("start · результат");
+  expect(screens).toContain("out · имитация");
+  expect(keys).toEqual([]);
+}
+
+function connect(app: ReturnType<typeof makeApp>) {
+  return new LunaClient({
+    baseUrl: "http://localhost",
+    token: "t",
+    fetch: async (url, init) => app.fetch(new Request(url, init)),
+  });
 }
 
 export async function exerciseDelivery({
@@ -183,10 +195,9 @@ export async function exerciseDelivery({
       FakeProvider.text("Черновик готов"),
     ],
   });
-  const server = serve(app);
-  const connect = (baseUrl: string) => new LunaClient({ baseUrl, token: "t" });
+  let closed = false;
   try {
-    const chat = connect(server.base);
+    const chat = connect(app);
     const session = await chat.createSession(tmp);
 
     for await (const event of chat.send(
@@ -201,7 +212,7 @@ export async function exerciseDelivery({
           await chat.decide(session, request.call_id, { type: "approve" });
         }
     }
-    const desktop = connect(server.base).automations(session);
+    const desktop = connect(app).automations(session);
     const { items } = await desktop.snapshot();
     expect(items).toHaveLength(1);
     const id = items[0]?.automationId;
@@ -224,7 +235,7 @@ export async function exerciseDelivery({
     await expect(
       desktop.updateDraft(draft.draftId, { ...edit, requestId: "stale", title: "Конфликт" }),
     ).rejects.toThrow();
-    await preview(connect(server.base), session, id, tmp);
+    await preview(connect(app), session, id, tmp);
     const previewEffects = notices(app.state, session).length;
     expect(await desktop.runs(id)).toEqual([]);
     await confirmOwner(app.state, session, tmp);
@@ -240,21 +251,21 @@ export async function exerciseDelivery({
     const delivered = notices(app.state, session);
     expect(JSON.stringify(delivered)).toContain(message);
     const realEffects = delivered.length - previewEffects;
-    await server.close();
+    await shutdown(app);
+    closed = true;
     const restored = makeApp(profile);
-    const restart = serve(restored);
     try {
-      const history = connect(restart.base).automations(session);
+      const history = connect(restored).automations(session);
       expect(await history.action(id, run)).toEqual(first);
       expect(await history.runs(id)).toMatchObject([{ status: "ok" }]);
       const publishedVersions = (await history.versions(id)).length;
       const repeatedEffects = notices(restored.state, session).length - delivered.length;
       return { publishedVersions, realEffects, previewEffects, repeatedEffects };
     } finally {
-      await restart.close();
+      await shutdown(restored);
     }
   } finally {
-    await server.close();
+    if (!closed) await shutdown(app);
   }
 }
 
@@ -300,9 +311,8 @@ async function contracts({ env, tmp }: AcceptanceFixture) {
     { ...env, LUNA_AUTOMATIONS_V1: "1", LUNA_PLUGIN_MODE: "local" },
     { providers },
   );
-  const server = serve(app);
   try {
-    const client = new LunaClient({ baseUrl: server.base, token: "t" });
+    const client = connect(app);
     const session = await client.createSession(workdir);
     const api = client.automations(session);
     const edge = (a: string, b: string, port = "out") => ({
@@ -367,7 +377,7 @@ async function contracts({ env, tmp }: AcceptanceFixture) {
       providers: providers.size,
     };
   } finally {
-    await server.close();
+    await shutdown(app);
   }
 }
 

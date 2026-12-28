@@ -264,6 +264,7 @@ test("локальная схема от создания до журнала б
   try {
     seed(app.state.log, tmp, "Планировщик", "s");
     const calls: string[] = [];
+    const commands: unknown[] = [];
     const { host, screens } = fixture(
       [
         "new",
@@ -274,7 +275,9 @@ test("локальная схема от создания до журнала б
         "maxConcurrent",
         "3",
         "save",
+        "validate",
         "preview",
+        null, // Esc закрывает пробу и возвращает в карточку.
         "publish",
         "yes",
         "run",
@@ -286,6 +289,7 @@ test("локальная схема от создания до журнала б
         const path = new URL(url).pathname;
         if (init.method === "POST") {
           calls.push(path.split("/").at(-1) ?? "");
+          if (path.endsWith("/debug")) commands.push(JSON.parse(String(init.body)));
           if (path.endsWith("/publish"))
             expect(
               app.state.log.automationStore((db) =>
@@ -297,7 +301,21 @@ test("локальная схема от создания до журнала б
       },
     );
     await automationMenu(host, "s");
-    expect(calls).toEqual(["drafts", "preview", "validate", "publish", "actions"]);
+    expect(calls).toEqual([
+      "drafts",
+      "validate",
+      "debug",
+      "debug",
+      "validate",
+      "publish",
+      "actions",
+    ]);
+    expect(commands).toEqual([
+      { action: "run", version: 0, draftRevision: 1 },
+      { action: "exit", version: 0, draftRevision: 1, id: expect.any(String) },
+    ]);
+    expect(screens.join(" ")).toContain("Проверка пройдена");
+    expect(screens.join(" ")).toContain("· имитация");
     const api = host.client.automations("s");
     const a = (await api.snapshot()).items[0];
     if (!a) throw Error(screens.join("\n"));

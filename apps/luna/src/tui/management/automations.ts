@@ -619,7 +619,12 @@ async function history(h: UI, api: AutomationsClient, id: string, currentVersion
   }
 }
 
-async function debug(h: UI, api: AutomationsClient, d: AutomationDetails) {
+async function debug(
+  h: UI,
+  api: AutomationsClient,
+  d: AutomationDetails,
+  mode: "preview" | "debug",
+) {
   const { definition: a, draft, published } = d;
   const content = draft?.content ?? published;
   if (!content) return;
@@ -641,12 +646,15 @@ async function debug(h: UI, api: AutomationsClient, d: AutomationDetails) {
         )
       : undefined;
   if (source === null) return;
-  const action = await h.pick("Проба без последствий", [
-    ["run", "Вся схема"],
-    ["until", "До шага"],
-    ["step", "По шагам"],
-    ["block", "Один блок"],
-  ]);
+  const action =
+    mode === "preview"
+      ? "run"
+      : await h.pick("Проба без последствий", [
+          ["run", "Вся схема"],
+          ["until", "До шага"],
+          ["step", "По шагам"],
+          ["block", "Один блок"],
+        ]);
   if (action !== "run" && action !== "until" && action !== "step" && action !== "block") return;
   const target =
     action === "until" || action === "block" ? await h.pick("Выберите шаг", nodes) : undefined;
@@ -695,12 +703,11 @@ async function inspect(h: UI, api: AutomationsClient, id: string) {
     const options: Option[] = [["tree", "Схема и изменения"]];
     if (a.state !== "archived") {
       options.push(["edit", "Изменить черновик"]);
-      if (draft)
-        options.push(
-          ["validate", "Проверить"],
-          ["preview", "Проба без запуска"],
-          ["publish", "Включить"],
-        );
+      if (draft) {
+        options.push(["validate", "Проверить"]);
+        if (a.state !== "attention") options.push(["preview", "Проба всей схемы"]);
+        options.push(["publish", "Включить"]);
+      }
       if ((draft || published) && a.state !== "attention")
         options.push(["debug", "Пошаговая проба"]);
       if (published)
@@ -723,18 +730,17 @@ async function inspect(h: UI, api: AutomationsClient, id: string) {
         if (savedId) id = savedId;
       }
       if (key === "history") await history(h, api, id, a.currentVersion);
-      if (key === "debug") await debug(h, api, d);
-      if (draft && (key === "validate" || key === "preview" || key === "publish")) {
+      if (key === "debug" || key === "preview") await debug(h, api, d, key);
+      if (draft && (key === "validate" || key === "publish")) {
         const ref = {
           automationId: id,
           expectedRevision: draft.definitionRevision,
           baseVersion: draft.baseVersion,
           expectedDraftRevision: draft.revision,
         };
-        const result = await api[key === "preview" ? "preview" : "validate"](draft.draftId, ref);
+        const result = await api.validate(draft.draftId, ref);
         const body = diagnostics(result);
-        if (key !== "publish" || !result.valid)
-          await h.review(key === "preview" ? "Проба" : "Проверка", body);
+        if (key !== "publish" || !result.valid) await h.review("Проверка", body);
         else if (
           await h.review(
             "Включить сценарий?",
