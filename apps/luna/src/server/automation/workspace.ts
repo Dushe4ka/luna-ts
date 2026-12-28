@@ -15,7 +15,7 @@ import { allowedName } from "../events/files-workspace.ts";
 import { authorize } from "./access.ts";
 import { runLocal } from "./local.ts";
 
-export const fileActions = new Set(["read", "move", "write", "csv"]);
+export const fileActions = new Set(["read", "ocr", "move", "write", "csv"]);
 export const fileChanges = new Set(["move", "write", "csv"]);
 export function filePermissions(node: AutomationNode): AutomationPermission[] {
   if (!fileActions.has(node.type)) return [];
@@ -35,18 +35,13 @@ export function filePermissions(node: AutomationNode): AutomationPermission[] {
       { kind: "write", resource },
       { kind: "write", resource: path("to") },
     ];
-  return [{ kind: node.type === "read" ? "read" : "write", resource }];
+  return [{ kind: node.type === "read" || node.type === "ocr" ? "read" : "write", resource }];
 }
 
 export class AutomationWorkspace {
   private locks = new PathLocks();
   constructor(private state: ServerState) {}
-  async apply(
-    lease: AutomationLease,
-    node: AutomationNode,
-    inputs: AutomationItem["fields"],
-    signal: AbortSignal,
-  ) {
+  private access(lease: AutomationLease, node: AutomationNode) {
     const { run, step } = lease;
     const info = this.state.log.info(run.sessionId);
     const grant = this.state.log.automations().grant(run.sessionId, run.automationId, run.version);
@@ -102,9 +97,51 @@ export class AutomationWorkspace {
       );
       if (verdict !== "allow") throw Error("grant_revoked");
     }
-    return runLocal(
+    return { workdir: info.workdir, grant };
+  }
+  async apply(
+    lease: AutomationLease,
+    node: AutomationNode,
+    inputs: AutomationItem["fields"],
+    signal: AbortSignal,
+  ) {
+    const { run, step } = lease;
+    const { workdir, grant } = this.access(lease, node);
+    const scan = node.type === "ocr";
+    const ocrEnabled =
+      (scan || node.type === "read") && this.state.log.ocrStore().settings().enabled;
+    const check = () => {
+      signal.throwIfAborted();
+      const current = this.access(lease, node);
+      if (
+        current.workdir !== workdir ||
+        current.grant.id !== grant.id ||
+        current.grant.revision !== grant.revision
+      )
+        throw Error("grant_revoked");
+    };
+    if (scan) {
+      const [permission] = filePermissions(node);
+      if (
+        permission?.kind !== "read" ||
+        inputs.file !== undefined ||
+        (inputs.path ?? node.config.path) !== permission.resource
+      )
+        throw Error("invalid_path");
+    }
+    const out = await runLocal(
       { node, inputs, input: step.input, attempt: step.attempt },
-      { workspace: new Workspace(info.workdir), locks: this.locks, signal },
+      {
+        workspace: new Workspace(workdir),
+        locks: this.locks,
+        signal,
+        ocrEnabled,
+        ...(scan && ocrEnabled
+          ? { ocr: this.state.ocr.automation(run.sessionId, undefined, check) }
+          : {}),
+      },
     );
+    if (scan && out.status === "succeeded") check();
+    return out;
   }
 }
