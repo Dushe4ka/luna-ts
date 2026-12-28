@@ -1730,3 +1730,8 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     }),
   );
 }
+
+/** Check at dispatch and again after waiting for capacity. No chat turn is created. */
+export function automationBusy(runtime: SessionRuntime, sessionId: string) {
+  return runtime.id !== sessionId || runtime.automationBusy;
+}

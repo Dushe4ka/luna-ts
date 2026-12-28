@@ -114,6 +114,7 @@ export interface SubagentRunOptions {
 
 /** Ресурсы одного запуска. Готовые снимки не меняются при следующих переходах. */
 class RunState {
+  scope: Session["turnScope"];
   private readonly controller = new AbortController();
   signal: AbortSignal;
   reserved: string | null = null;
@@ -471,6 +472,7 @@ export class SubagentRunner {
   ) {
     const options = { ...opts };
     const state = new RunState(this.opts.onActivity, options, task);
+    state.scope = session.turnScope;
     return {
       signal: state.signal,
       running: this.execute(parent, session, spec, task, options, state),
@@ -494,6 +496,7 @@ export class SubagentRunner {
       };
     }
     const state = new RunState(this.opts.onActivity, opts, task);
+    state.scope = session.turnScope;
     let pending = true;
     state.signal.addEventListener("abort", cancel, { once: true });
     // Пока нет слота, только читаем профиль. Право на resume проверяем заново в runInner.
@@ -603,6 +606,8 @@ export class SubagentRunner {
     const { resume, assignment, validateAssignment } = opts;
     const { signal } = state;
     const label = typeof requested === "string" ? requested : requested.name;
+    if (state.scope && !state.scope.allowed())
+      return subagentResult(label, false, "", "access_changed");
     if (assignment) {
       if (
         typeof requested === "string" ||
@@ -989,7 +994,25 @@ export class SubagentRunner {
       session.adopt(childSession);
       state.attach(childSession);
       if (!resume) state.publish({ childId });
-      const input = { text: task, steering: state.steering };
+      const scope = state.scope;
+      const input = {
+        text: task,
+        steering: state.steering,
+        ...(scope
+          ? {
+              scope: {
+                allowed: scope.allowed,
+                appendSystem: scope.appendSystem,
+                ...(scope.dispatch ? { dispatch: scope.dispatch } : {}),
+                ...(scope.suspend ? { suspend: scope.suspend } : {}),
+                tools: (base: ReadonlyMap<string, Tool>) => {
+                  const filtered = scope.tools(base);
+                  return new Map([...filtered].filter(([name]) => base.has(name)));
+                },
+              },
+            }
+          : {}),
+      };
       for await (const event of child.run(childSession, input, signal)) {
         switch (event.event) {
           case "approval_needed":

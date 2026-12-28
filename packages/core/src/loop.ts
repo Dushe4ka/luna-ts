@@ -139,6 +139,10 @@ export interface TurnInput {
     tools: (base: ReadonlyMap<string, Tool>) => ReadonlyMap<string, Tool>;
     appendSystem: string;
     allowed: () => boolean;
+    /** A durable host owns receipts and decisions. Null suspends after checkpoint. */
+    dispatch?: (calls: ToolCallBlock[], usage: Usage) => Promise<ToolResultBlock[] | null>;
+    restored?: readonly Message[];
+    suspend?: (error: unknown) => boolean;
   };
   /** Явный запуск через /background, независимо от последующего отключения клиента. */
   background?: boolean;
@@ -192,6 +196,7 @@ interface Pending {
 
 interface TurnState {
   turnId?: string;
+  suspended?: boolean;
   terminated: boolean;
   /** `endTurn` журнала /undo уже вызван (или журнала нет). */
   journalEnded: boolean;
@@ -424,7 +429,7 @@ export class Agent implements CompactionHost {
    */
   async *run(session: Session, input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
     // второй ход в занятой сессии — `LunaError` до любой записи
-    const cancel = session[BEGIN_TURN]();
+    const cancel = session[BEGIN_TURN](input.scope);
     const ac = new AbortController();
     const onCancel = () => ac.abort();
     const onCaller = () => ac.abort(signal?.reason);
@@ -444,7 +449,7 @@ export class Agent implements CompactionHost {
       cancel.removeEventListener("abort", onCancel);
       signal?.removeEventListener("abort", onCaller);
       try {
-        if (!st.terminated && st.turnId !== undefined) {
+        if (!st.suspended && !st.terminated && st.turnId !== undefined) {
           ac.abort();
           await this.abandon(session, st);
         }
@@ -655,6 +660,11 @@ export class Agent implements CompactionHost {
         session.append("user", { message: user });
       }
     }
+    for (const message of scope?.restored ?? []) {
+      if (message.role === "assistant")
+        session.append("assistant", { message, usage: emptyUsage() });
+      else session.append("tool_results", { message });
+    }
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
     // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;
     // `invalidateSystem` посреди хода — пересборка перед следующим шагом
@@ -779,6 +789,10 @@ export class Agent implements CompactionHost {
           break;
         } catch (err) {
           st.acc = null;
+          if (!started && scope?.suspend?.(err)) {
+            st.suspended = true;
+            throw err;
+          }
           this.recordPartial(session, acc);
           const error =
             err instanceof ProviderError ? err : new ProviderError(String(err), "unknown");
@@ -855,16 +869,32 @@ export class Agent implements CompactionHost {
       }
       const pending = st.pending as Pending;
       toolState ??= telegram ? newToolState() : this.stateFor(session);
-      const blocked = yield* this.runTools(
-        session,
-        turnId,
-        pending,
-        signal,
-        toolState,
-        sources,
-        tools,
-        scope ? active : undefined,
-      );
+      let blocked: string | null = null;
+      if (scope?.dispatch) {
+        if (
+          !active() ||
+          calls.some((call) => !tools.has(call.name) || this.opts.blockedTools?.has(call.name))
+        )
+          throw new LunaError("tool_denied");
+        const receipts = await scope.dispatch(calls, acc.usage);
+        if (!receipts) {
+          st.suspended = true;
+          return;
+        }
+        if (receipts.length !== calls.length || receipts.some((r, i) => r.call_id !== calls[i]?.id))
+          throw new LunaError("invalid tool receipts");
+        for (const receipt of receipts) pending.results.set(receipt.call_id, receipt);
+      } else
+        blocked = yield* this.runTools(
+          session,
+          turnId,
+          pending,
+          signal,
+          toolState,
+          sources,
+          tools,
+          scope ? active : undefined,
+        );
       const results = collect(pending);
       if (evidence) for (const r of results) evidence.calls.add(r.call_id);
       session.append("tool_results", { message: toolResultsMessage(results) });

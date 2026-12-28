@@ -14,6 +14,7 @@ import {
   userMessage,
 } from "@luna/protocol";
 import { LunaError } from "./errors.ts";
+import type { TurnInput } from "./loop.ts";
 import type { AbsPath } from "./platform/paths.ts";
 import { type ApprovalDecision, decisionFromWire } from "./policy/policy.ts";
 import { pyJsonDumps, pyRepr, pySlice, splitlines, strip } from "./policy/pystr.ts";
@@ -67,6 +68,8 @@ const htmlEscape = (s: string): string =>
 
 /** Разговор, хранящийся в журнале событий. */
 export class Session {
+  /** Access snapshot captured by descendants before they enter a queue. */
+  turnScope: TurnInput["scope"];
   /** Состояние в памяти процесса (Python `session.state`): метки компакции, состояние инструментов. */
   readonly state = new Map<string, unknown>();
   readonly undoJournal: UndoJournal | null;
@@ -391,14 +394,16 @@ export class Session {
   }
 
   /** Начало хода (только `Agent.run`): сигнал отмены хода; второй ход — `LunaError`. @internal */
-  [BEGIN_TURN](): AbortSignal {
+  [BEGIN_TURN](scope?: TurnInput["scope"]): AbortSignal {
     if (this.cancel !== null) throw new LunaError("a turn is already running in this session");
+    this.turnScope = scope;
     this.cancel = new AbortController();
     return this.cancel.signal;
   }
 
   /** Конец хода (только `Agent.run`): ожидающие подтверждения снимаются. @internal */
   [END_TURN](): void {
+    this.turnScope = undefined;
     this.cancel = null;
     this.turnStart = undefined;
     this.turnSubmission = undefined;

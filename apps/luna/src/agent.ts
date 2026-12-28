@@ -1073,3 +1073,21 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
     },
   };
 }
+
+/** A workflow never inherits a chat bundle, its hooks, shell, roles or active extensions. */
+export function buildWorkflowAgent(
+  opts: Pick<
+    ConstructorParameters<typeof Agent>[0],
+    "workspace" | "provider" | "model" | "maxTokens" | "maxSteps" | "system" | "tools" | "policy"
+  >,
+) {
+  return new Agent({
+    ...opts,
+    sandbox: {
+      async run() {
+        throw new Error("workflow_shell_disabled");
+      },
+      async close() {},
+    },
+  });
+}

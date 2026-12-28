@@ -995,6 +995,10 @@ export class SessionRuntime {
     );
   }
 
+  get automationBusy(): boolean {
+    return this.session.busy || this.hasPendingModelCost || this.accountingSemanticCost;
+  }
+
   get accountingSemanticCost(): boolean {
     return !!this.semanticCost;
   }
