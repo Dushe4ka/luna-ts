@@ -34,7 +34,10 @@ export interface SandboxHost {
   verify(language: Language): Proof | null;
   run(proof: Proof, request: string, signal: AbortSignal): Promise<string>;
 }
-const reason = "Нет проверенной изоляции для этой среды. Код можно редактировать.";
+const reason =
+  process.platform === "darwin"
+    ? "Запуск запрещён. Для изоляции на macOS не подтверждён жёсткий предел памяти 128 МиБ. Код можно редактировать."
+    : "Нет проверенной изоляции для этой среды. Код можно редактировать.";
 function plain(data: AutomationValue): boolean {
   if (!data || typeof data !== "object") return true;
   if ("kind" in data && (data.kind === "file" || data.kind === "recipient")) return false;
