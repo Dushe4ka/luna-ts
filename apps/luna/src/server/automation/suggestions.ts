@@ -80,6 +80,36 @@ export type Intent = ReturnType<typeof Intent.parse>;
 export type DraftReview =
   | { ask: true; choices: AutomationSummary[]; active: false }
   | { ask: false; draft: AutomationDraft; active: false; approved: false };
+/** Просмотр и запись используют одну и ту же исходную ревизию и правку. */
+export function prepareEdit(intent: Extract<Intent, { automationId: string }>, ctx: AccessContext) {
+  const selected = service(ctx, true).get(ctx.sessionId, intent.automationId);
+  const { draft, published, definition } = selected;
+  const before = draft?.content ?? published;
+  if (
+    !before ||
+    definition.state === "archived" ||
+    definition.revision !== intent.expectedRevision ||
+    (draft?.revision ?? 0) !== intent.expectedDraftRevision
+  )
+    throw Error("changed");
+  const content = structuredClone(before);
+  const node = content.graph.nodes.find((n) => n.nodeId === intent.nodeId);
+  if (!node) throw Error("changed");
+  node.config = { ...node.config, ...intent.patch };
+  return {
+    selected,
+    before,
+    draftId: draft?.draftId,
+    command: {
+      title: draft?.title ?? definition.title,
+      content,
+      automationId: intent.automationId,
+      baseVersion: definition.currentVersion,
+      expectedRevision: intent.expectedRevision,
+      expectedDraftRevision: intent.expectedDraftRevision,
+    },
+  };
+}
 export async function propose(input: Intent, ctx: AccessContext): Promise<DraftReview> {
   const intent = Intent.parse(input),
     api = service(ctx, true),
@@ -87,27 +117,7 @@ export async function propose(input: Intent, ctx: AccessContext): Promise<DraftR
   let command: Omit<AutomationSave, "requestId">;
   let draftId: string | undefined;
   if ("automationId" in intent) {
-    const { draft, published, definition } = api.get(id, intent.automationId);
-    const content = draft?.content ?? published;
-    const node = content?.graph.nodes.find((n) => n.nodeId === intent.nodeId);
-    if (
-      !content ||
-      !node ||
-      definition.state === "archived" ||
-      definition.revision !== intent.expectedRevision ||
-      (draft?.revision ?? 0) !== intent.expectedDraftRevision
-    )
-      throw Error("changed");
-    node.config = { ...node.config, ...intent.patch };
-    draftId = draft?.draftId;
-    command = {
-      title: draft?.title ?? definition.title,
-      content,
-      automationId: intent.automationId,
-      baseVersion: definition.currentVersion,
-      expectedRevision: intent.expectedRevision,
-      expectedDraftRevision: intent.expectedDraftRevision,
-    };
+    ({ command, draftId } = prepareEdit(intent, ctx));
   } else {
     const choices = findAll(ctx, intent.title).filter(
       (x) => x.title.toLowerCase() === intent.title.toLowerCase(),
