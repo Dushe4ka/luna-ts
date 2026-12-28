@@ -206,3 +206,61 @@ test("смена личной папки при создании не сохра
   expect(window.localStorage.getItem(`luna.planner.session:${oldDir}`)).toBeNull();
   expect(window.localStorage.getItem(`luna.planner.session:${newDir}`)).toBe("new-session");
 });
+
+for (const saved of [true, false])
+  test(`смена папки до открытия планировщика · ${saved ? "сохранённый ID" : "ответ о создании"}`, async () => {
+    const oldDir = saved ? "/restore-old" : "/create-old";
+    const newDir = saved ? "/restore-new" : "/create-new";
+    const oldKey = `luna.planner.session:${oldDir}`;
+    const newKey = `luna.planner.session:${newDir}`;
+    if (saved) window.localStorage.setItem(oldKey, "old-id");
+    window.localStorage.setItem(newKey, "new-id");
+    let dir = oldDir;
+    const calls: string[] = [];
+    const client = {
+      getSettings: async () => ({
+        provider: "openai",
+        model: null,
+        providers: [],
+        offline: true,
+        personal_dir: dir,
+      }),
+      sessionSchedules: async (id: string) => {
+        calls.push(`schedules:${id}`);
+        dir = newDir;
+        return [];
+      },
+      createPersonalSession: async () => {
+        calls.push("create");
+        // Сервер уже проверил папку, но до получения ответа её сменили в другом окне.
+        dir = newDir;
+        return { id: "old-id", workdir: oldDir };
+      },
+      planner: async () => {
+        calls.push("planner");
+        return { tasks: [], history: [] };
+      },
+      channels: async () => ({ state: "closed", projects: [] }),
+    } as unknown as LunaClient;
+    const view = render(
+      <Wizard client={client} bridge={{ platform: "darwin" } as LunaBridge} onDone={() => {}} />,
+    );
+    try {
+      const open = await view.findByRole("button", { name: "Открыть планировщик без модели" });
+      await act(async () => {
+        fireEvent.click(open);
+      });
+      const first = saved ? "schedules:old-id" : "create";
+      expect(calls).toEqual([first]);
+      expect(view.queryByRole("region", { name: "Планировщик" })).toBeNull();
+      expect(view.getByRole("alert").textContent).toContain("Личная папка изменилась");
+      expect(window.localStorage.getItem(oldKey)).toBe("old-id");
+      expect(window.localStorage.getItem(newKey)).toBe("new-id");
+      fireEvent.click(open);
+      await view.findByRole("region", { name: "Планировщик" });
+      expect(calls).toEqual([first, "schedules:new-id", "planner"]);
+    } finally {
+      window.localStorage.removeItem(oldKey);
+      window.localStorage.removeItem(newKey);
+    }
+  });

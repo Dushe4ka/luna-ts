@@ -12,6 +12,8 @@ import { type Outcome, OutcomeLine } from "./settings/controls.tsx";
 import { OFFLINE_EFFECTS } from "./settings/Offline.tsx";
 import { ProviderForm } from "./settings/ProviderForm.tsx";
 
+const PERSONAL_DIR_CHANGED = "Личная папка изменилась. Откройте планировщик ещё раз.";
+
 const STEPS = [
   {
     name: "Модель",
@@ -143,6 +145,12 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
         : lastSession.current?.dir === dir
           ? lastSession.current.id
           : (await client.createPersonalSession()).id;
+      // Пока проверяли сохранённый ID или ждали ответ о создании, папка могла смениться.
+      const currentDir = (await client.getSettings()).personal_dir ?? null;
+      if (currentDir !== dir) {
+        setOutcome({ kind: "error", text: PERSONAL_DIR_CHANGED });
+        return;
+      }
       setConfigureModel(false);
       lastSession.current = { dir, id };
       setPlannerSession(id);
@@ -151,7 +159,7 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
         kind: "error",
         text:
           error instanceof ServerError && error.code === "personal_dir_changed"
-            ? "Личная папка изменилась. Откройте планировщик ещё раз."
+            ? PERSONAL_DIR_CHANGED
             : "Не удалось открыть планировщик. Проверьте локальный сервер Luna.",
       });
     } finally {
