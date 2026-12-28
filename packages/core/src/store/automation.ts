@@ -7,6 +7,7 @@ import {
   type AutomationNode,
   AutomationParseError,
   type AutomationVersion,
+  type BlockUpgrade,
   parseVersion,
 } from "@luna/protocol";
 import { hasUnknownAutomationVersion } from "./automation-schema.ts";
@@ -354,71 +355,89 @@ export class AutomationStore {
   }
 
   draft(change: DraftPatch): Draft {
-    return this.write("draft", change, (now) => {
-      const { sessionId, ownerId, projectId } = change;
-      const def =
-        change.automationId === undefined ? null : this.current(change, change.automationId);
-      const previous = def ? this.match(change, def) : null;
-      if (
-        !def &&
-        (change.draftId !== undefined ||
-          change.baseVersion !== 0 ||
-          change.expectedRevision !== 0 ||
-          change.expectedDraftRevision !== 0)
-      ) {
-        conflict();
-      }
-      const automationId = def?.automationId ?? crypto.randomUUID();
-      const base =
-        change.fromVersion !== undefined
-          ? this.version(sessionId, automationId, change.fromVersion)
-          : (previous ?? (def ? this.version(sessionId, automationId, def.currentVersion) : null));
-      if (!base && (def || change.fromVersion !== undefined)) {
-        throw new AutomationStoreError(404, "not_found");
-      }
-      const content = patched(base?.content ?? EMPTY, change);
-      const title = change.title ?? base?.title ?? "";
-      const draftId = previous?.draftId ?? crypto.randomUUID();
-      const revision = (previous?.revision ?? 0) + 1;
-      if (!def) {
-        this.db
-          .query(`INSERT INTO automation_definitions
+    return this.write("draft", change, (now) => this.applyDraft(change, now));
+  }
+
+  /** Одна квитанция на весь подтверждённый выбор, включая события обновления. */
+  stageBlockUpgrade(
+    input: Omit<Command, "expectedRevision"> & BlockUpgrade,
+    prepare: (target: BlockUpgrade["revisions"][number]) => DraftPatch,
+    onDraft: (draft: Draft) => void,
+  ): Draft[] {
+    const command = { ...input, expectedRevision: 0 };
+    return this.write("block_upgrade", command, (now) =>
+      input.revisions.map((target) => {
+        const draft = this.applyDraft(prepare(target), now);
+        onDraft(draft);
+        return draft;
+      }),
+    );
+  }
+
+  private applyDraft(change: DraftPatch, now: number): Draft {
+    const { sessionId, ownerId, projectId } = change;
+    const def =
+      change.automationId === undefined ? null : this.current(change, change.automationId);
+    const previous = def ? this.match(change, def) : null;
+    if (
+      !def &&
+      (change.draftId !== undefined ||
+        change.baseVersion !== 0 ||
+        change.expectedRevision !== 0 ||
+        change.expectedDraftRevision !== 0)
+    ) {
+      conflict();
+    }
+    const automationId = def?.automationId ?? crypto.randomUUID();
+    const base =
+      change.fromVersion !== undefined
+        ? this.version(sessionId, automationId, change.fromVersion)
+        : (previous ?? (def ? this.version(sessionId, automationId, def.currentVersion) : null));
+    if (!base && (def || change.fromVersion !== undefined)) {
+      throw new AutomationStoreError(404, "not_found");
+    }
+    const content = patched(base?.content ?? EMPTY, change);
+    const title = change.title ?? base?.title ?? "";
+    const draftId = previous?.draftId ?? crypto.randomUUID();
+    const revision = (previous?.revision ?? 0) + 1;
+    if (!def) {
+      this.db
+        .query(`INSERT INTO automation_definitions
           (automationId,sessionId,ownerId,projectId,title,state,currentVersion,revision,createdAt,updatedAt)
           VALUES(?,?,?,?,?,'draft',0,1,?,?)`)
-          .run(automationId, sessionId, ownerId, projectId, title, now, now);
-      } else {
-        this.db
-          .query(`UPDATE automation_definitions SET updatedAt=?,
-          title=CASE WHEN currentVersion=0 THEN ? ELSE title END WHERE automationId=?`)
-          .run(now, title, automationId);
-      }
+        .run(automationId, sessionId, ownerId, projectId, title, now, now);
+    } else {
       this.db
-        .query(`INSERT INTO automation_drafts
+        .query(`UPDATE automation_definitions SET updatedAt=?,
+          title=CASE WHEN currentVersion=0 THEN ? ELSE title END WHERE automationId=?`)
+        .run(now, title, automationId);
+    }
+    this.db
+      .query(`INSERT INTO automation_drafts
         (draftId,automationId,sessionId,baseVersion,revision,title,content,updatedAt)
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(automationId) DO UPDATE SET revision=excluded.revision,
         title=excluded.title, content=excluded.content, updatedAt=excluded.updatedAt`)
-        .run(
-          draftId,
-          automationId,
-          sessionId,
-          change.baseVersion,
-          revision,
-          title,
-          JSON.stringify(content),
-          now,
-        );
-      return {
+      .run(
         draftId,
         automationId,
         sessionId,
-        baseVersion: change.baseVersion,
+        change.baseVersion,
         revision,
-        definitionRevision: def?.revision ?? 1,
         title,
-        content,
-        updatedAt: now,
-      };
-    });
+        JSON.stringify(content),
+        now,
+      );
+    return {
+      draftId,
+      automationId,
+      sessionId,
+      baseVersion: change.baseVersion,
+      revision,
+      definitionRevision: def?.revision ?? 1,
+      title,
+      content,
+      updatedAt: now,
+    };
   }
 
   discard(input: ExpectedDraft): boolean {

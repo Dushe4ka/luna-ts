@@ -805,21 +805,48 @@ test("a confirmed block upgrade stages selected drafts only in the owning sessio
     content: {
       ...content,
       dependencies: [v1],
-      graph: { nodes: [block("sum", "block", v1)], edges: [] },
+      graph: { nodes: [block("sum", `block.${v1.blockId}.${v1.digest}`)], edges: [] },
     },
   });
   expect(created.status).toBe(200);
   const { automationId } = (await created.json()) as { automationId: string };
-  const body = { ref: v2, automationIds: [automationId], confirmed: true as const };
+  const rev = { automationId, expectedRevision: 1, expectedDraftRevision: 1 };
+  const body = {
+    ref: v2,
+    automationIds: [automationId],
+    confirmed: true as const,
+    requestId: "upgrade1",
+    revisions: [rev],
+  };
   const path = "/library/upgrade";
   expect((await request(path, { ...body, confirmed: false })).status).toBe(422);
   expect((await request(path, body, await client.createSession(tmp))).status).toBe(404);
-  expect((await request(path, { ...body, automationIds: [automationId, "missing"] })).status).toBe(
-    404,
-  );
+  expect(
+    (
+      await request(path, {
+        ...body,
+        automationIds: [automationId, "missing"],
+        revisions: [rev, { ...rev, automationId: "missing" }],
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (await request(path, { ...body, revisions: [{ ...rev, expectedDraftRevision: 0 }] })).status,
+  ).toBe(409);
+  expect(
+    (await request(path, { ...body, revisions: [{ ...rev, expectedRevision: 3 }] })).status,
+  ).toBe(409);
   expect(await sdk.blockUsages(v1)).toEqual([automationId]);
   const changed = await sdk.proposeUpgrade(body);
   expect(changed[0]?.content.dependencies).toEqual([v2]);
+  expect(changed[0]?.content.graph.nodes[0]).toMatchObject({
+    type: `block.${v2.blockId}.${v2.digest}`,
+    version: 2,
+  });
   expect(await sdk.blockUsages(v2)).toEqual([automationId]);
-  expect((await request(path, body)).status).toBe(409);
+  const seq = app.state.automations?.events.seq(session);
+  expect(await sdk.proposeUpgrade(body)).toEqual(changed);
+  expect(app.state.automations?.events.seq(session)).toBe(seq);
+  expect((await request(path, { ...body, ref: v1 })).status).toBe(409);
+  expect((await sdk.details(automationId)).draft?.revision).toBe(2);
 });

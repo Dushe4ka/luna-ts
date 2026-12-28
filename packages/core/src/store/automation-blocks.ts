@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { AutomationVersion, BlockDraft, BlockRef } from "@luna/protocol";
+import { AutomationVersion, BlockDraft, BlockRef, BlockUpgrade } from "@luna/protocol";
 import { AutomationStore, AutomationStoreError, type Draft } from "./automation.ts";
 
 type Scope = { ownerId: string; projectId: string; sessionId: string };
@@ -131,51 +131,60 @@ export class AutomationBlocks {
       )
       .map((r) => r.automationId);
   }
-  proposeUpgrade(ref: BlockRef, usages: string[]): Draft[] {
-    const target = BlockRef.parse(ref);
-    return this.db
-      .transaction(() => {
-        this.read(target);
-        check(new Set(usages).size === usages.length);
-        return usages.map((automationId) => {
-          const { sessionId } = this.scope;
-          const def = this.store.get(sessionId, automationId);
-          check(
-            def && def.projectId === this.scope.projectId && def.ownerId === this.scope.ownerId,
-          );
-          const existing = def.draftId ? this.store.getDraft(sessionId, def.draftId) : null;
-          const content =
-            existing?.content ??
-            this.store.version(sessionId, automationId, def.currentVersion)?.content;
-          check(content);
-          const refs = content.dependencies.filter((r) => r.blockId === target.blockId);
-          const old = refs[0];
-          check(old && refs.length === 1 && old.version !== target.version);
-          this.read(old);
-          for (const node of content.graph.nodes) {
-            if (node.type !== "block" || node.config.blockId !== target.blockId) continue;
+  proposeUpgrade(input: BlockUpgrade, changed: (draft: Draft) => void = () => {}): Draft[] {
+    const command = BlockUpgrade.parse(input);
+    const target = command.ref;
+    this.read(target);
+    return this.store.stageBlockUpgrade(
+      { ...this.scope, ...command },
+      ({ automationId, expectedRevision, expectedDraftRevision }) => {
+        const { sessionId } = this.scope;
+        const def = this.store.get(sessionId, automationId);
+        check(def && def.projectId === this.scope.projectId && def.ownerId === this.scope.ownerId);
+        const existing = def.draftId ? this.store.getDraft(sessionId, def.draftId) : null;
+        check(
+          expectedRevision === def.revision && expectedDraftRevision === (existing?.revision ?? 0),
+        );
+        const content =
+          existing?.content ??
+          this.store.version(sessionId, automationId, def.currentVersion)?.content;
+        check(content);
+        const refs = content.dependencies.filter((r) => r.blockId === target.blockId);
+        const old = refs[0];
+        check(old && refs.length === 1 && old.version !== target.version);
+        this.read(old);
+        for (const node of content.graph.nodes) {
+          if (node.type.startsWith(`block.${old.blockId}.`)) {
             check(
-              node.config.digest === old.digest &&
-                node.config.version === old.version &&
-                node.version === old.version,
+              node.type === `block.${old.blockId}.${old.digest}` && node.version === old.version,
             );
-            node.config = { ...node.config, ...target };
+            node.type = `block.${target.blockId}.${target.digest}`;
             node.version = target.version;
+            continue;
           }
-          content.dependencies = content.dependencies.map((r) => (r === old ? target : r));
-          content.permissions = [];
-          return this.store.draft({
-            ...this.scope,
-            automationId,
-            requestId: randomUUID(),
-            expectedRevision: def.revision,
-            expectedDraftRevision: existing?.revision ?? 0,
-            ...(existing ? { draftId: existing.draftId } : {}),
-            baseVersion: def.currentVersion,
-            content,
-          });
-        });
-      })
-      .immediate();
+          if (node.type !== "block" || node.config.blockId !== target.blockId) continue;
+          check(
+            node.config.digest === old.digest &&
+              node.config.version === old.version &&
+              node.version === old.version,
+          );
+          node.config = { ...node.config, ...target };
+          node.version = target.version;
+        }
+        content.dependencies = content.dependencies.map((r) => (r === old ? target : r));
+        content.permissions = [];
+        return {
+          ...this.scope,
+          automationId,
+          requestId: command.requestId,
+          expectedRevision,
+          expectedDraftRevision,
+          ...(existing ? { draftId: existing.draftId } : {}),
+          baseVersion: def.currentVersion,
+          content,
+        };
+      },
+      changed,
+    );
   }
 }

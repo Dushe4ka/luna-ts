@@ -70,3 +70,29 @@ export const LocalBlockManifest = z.strictObject({
   draft: BlockDraft,
   digest: BlockRef.shape.digest,
 });
+
+/** Every selected draft must still match the version shown at confirmation. */
+export const BlockUpgrade = z
+  .strictObject({
+    ref: BlockRef,
+    confirmed: z.literal(true),
+    requestId: AutomationId,
+    automationIds: z.array(AutomationId).min(1).max(100),
+    revisions: z
+      .array(
+        z.strictObject({
+          automationId: AutomationId,
+          expectedRevision: z.int().positive(),
+          expectedDraftRevision: z.int().nonnegative(),
+        }),
+      )
+      .min(1)
+      .max(100),
+  })
+  .refine(
+    ({ automationIds, revisions }) =>
+      new Set(automationIds).size === automationIds.length &&
+      automationIds.length === revisions.length &&
+      automationIds.every((id, i) => id === revisions[i]?.automationId),
+  );
+export type BlockUpgrade = z.output<typeof BlockUpgrade>;

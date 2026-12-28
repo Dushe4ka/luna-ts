@@ -19,6 +19,7 @@ import {
   AutomationVersionRef,
   BlockDraft,
   BlockRef,
+  BlockUpgrade,
   HeldAutomationGroup,
   parseSse,
 } from "@luna/protocol";
@@ -414,14 +415,9 @@ export class AutomationsClient {
     return checked(AutomationId.array(), data.items);
   }
 
-  async proposeUpgrade(
-    input: { ref: BlockRef; automationIds: string[]; confirmed: true },
-    signal?: AbortSignal,
-  ): Promise<AutomationDraft[]> {
-    if (input.confirmed !== true) invalid();
-    const ids = checked(AutomationId.array().min(1).max(100), input.automationIds);
-    if (new Set(ids).size !== ids.length) invalid();
-    const body = { confirmed: true, ref: checked(BlockRef, input.ref), automationIds: ids };
+  async proposeUpgrade(input: BlockUpgrade, signal?: AbortSignal): Promise<AutomationDraft[]> {
+    const body = checked(BlockUpgrade, input);
+    const ids = body.automationIds;
     const data = await this.request("POST", `${this.root}/library/upgrade`, { body }, signal);
     return checked(AutomationDraft.array().length(ids.length), data.items).map((item, i) =>
       this.scoped(item, ids[i]),

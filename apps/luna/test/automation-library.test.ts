@@ -90,9 +90,21 @@ test("15 опубликованных схем, два новых чернови
       }).automationId;
     });
     expect(lib.usages(v1)).toHaveLength(15);
-    expect(() => lib.proposeUpgrade(v2, [ids[0] ?? "", "foreign"])).toThrow();
+    const command = (automationIds: string[]) => ({
+      requestId: "upgrade",
+      ref: v2,
+      confirmed: true as const,
+      automationIds,
+      revisions: automationIds.map((automationId) => ({
+        automationId,
+        expectedRevision: 2,
+        expectedDraftRevision: 0,
+      })),
+    });
+    expect(() => lib.proposeUpgrade(command([ids[0] ?? "", "foreign"]))).toThrow();
     expect(lib.usages(v2)).toHaveLength(0);
-    const changed = lib.proposeUpgrade(v2, ids.slice(0, 2));
+    const changed = lib.proposeUpgrade(command(ids.slice(0, 2)));
+    expect(lib.proposeUpgrade(command(ids.slice(0, 2)))).toEqual(changed);
     expect(changed[0]?.content.graph.nodes[0]?.config).toEqual(v2);
     const running = ids.map((id) => a.version("chat", id, 1)?.content.dependencies[0]?.version);
     expect([
