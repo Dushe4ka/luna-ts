@@ -32,6 +32,7 @@ import { mergeProviders } from "../config/providers.ts";
 import { ScheduleDeliveryError, type ScheduleTask } from "../extensions/schedule.ts";
 import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-management.ts";
 import type { ServerState } from "./app.ts";
+import { CapacityGate, type Limits, readLimits } from "./automation/capacity.ts";
 import type { PlannerAutomation } from "./automation/clock.ts";
 import { LegacyAutomation, LegacyGrant, projectLegacy } from "./automation/legacy.ts";
 import { eventBody } from "./events/conditions.ts";
@@ -293,6 +294,7 @@ export class Planner implements PlannerChannels {
   }
   private enabled = false;
   private missedThrough = -Infinity;
+  private readonly gate = new CapacityGate();
   private automation?: PlannerAutomation | undefined;
   private automationMissedThrough = -Infinity;
   private clockOrigin = 0;
@@ -305,12 +307,23 @@ export class Planner implements PlannerChannels {
   /** Служба автоматизаций подключается только на сервере, владеющем очередью. */
   setAutomationClock(state: ServerState, automation: PlannerAutomation | undefined) {
     this.automation = automation;
+    if (automation) this.gate.configure(readLimits(state.env));
     this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
     this.arm(state);
   }
 
+  automationSlots(active: number) {
+    return this.gate.free(this.pending.size + active);
+  }
+  configureCapacity(state: ServerState, config: Limits) {
+    this.gate.configure(config);
+    this.arm(state);
+    state.automations?.execution.wakeReady();
+  }
   private freeSlots() {
-    return MAX_ACTIVE - this.pending.size - (this.automation?.active?.() ?? 0);
+    return this.automation
+      ? this.automationSlots(this.automation.active?.() ?? 0)
+      : MAX_ACTIVE - this.pending.size;
   }
 
   setDelivery(adapter: PlannerDelivery) {
@@ -1279,6 +1292,7 @@ export class Planner implements PlannerChannels {
       })
       .finally(() => {
         this.pending.delete(job);
+        state.automations?.execution.wakeReady();
         const viewed = this.viewedChecks.delete(task.id);
         if (quiet && !viewed && !manual) this.arm(state);
         else this.changed(state, task.sessionId);
@@ -1527,6 +1541,7 @@ export class Planner implements PlannerChannels {
       await job;
     } finally {
       this.pending.delete(job);
+      state.automations?.execution.wakeReady();
       this.changed(state);
     }
   }

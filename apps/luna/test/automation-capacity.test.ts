@@ -1,0 +1,68 @@
+import { Database } from "bun:sqlite";
+import { expect, jest, test } from "bun:test";
+import { AutomationWaits } from "@luna/core";
+import { shutdown } from "../src/server/app.ts";
+import { adjust, admit, capacity, readLimits } from "../src/server/automation/capacity.ts";
+import { AutomationClock } from "../src/server/automation/clock.ts";
+import { cleanup, makeApp, makeEnv } from "./support/server.ts";
+
+test("Тяжёлые операции делят слоты, доставка и восстановление доступны в резерве", async () => {
+  const { tmp, env } = makeEnv("capacity-");
+  const built: string[] = [];
+  const app = makeApp(env, { built });
+  const db = new Database(":memory:");
+  const waits = new AutomationWaits(db);
+  const clock = new AutomationClock(waits);
+  let delivered = 0,
+    recovered = 0,
+    heavyStarted = 0;
+  const state = capacity({ mode: "balanced" }, {});
+  for (let i = 0; i < 8; i++)
+    if (admit("heavy", { ...state, active: heavyStarted }).allowed) heavyStarted++;
+  jest.useFakeTimers({ now: 1800000000000 });
+  try {
+    for (let i = 0; i < 100; i++)
+      clock.schedule({ id: String(i), rule: { type: "delay", seconds: 3600 } }, Date.now());
+    for (const kind of ["delivery", "lease"] as const)
+      waits.enqueue({ id: kind, kind, at: Date.now() + 2000 });
+    app.state.planner.setAutomationClock(app.state, {
+      clock,
+      active: () => heavyStarted,
+      accept: (batch) => {
+        delivered += batch.filter((b) => b.kind === "delivery").length;
+        recovered += batch.filter((b) => b.kind === "lease").length;
+      },
+    });
+    app.state.planner.start(app.state);
+    const standbyTimers = jest.getTimerCount();
+    jest.advanceTimersByTime(3000);
+    expect([heavyStarted, delivered, recovered, standbyTimers]).toEqual([3, 1, 1, 1]);
+    expect(built).toEqual([]);
+    app.state.planner.stop();
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+    await shutdown(app);
+    db.close();
+    cleanup(tmp);
+  }
+});
+test("Устойчивое давление снижает только новые выдачи, восстановление постепенное", () => {
+  expect(
+    (["eco", "balanced", "performance"] as const).map((mode) => capacity({ mode }, {}).limit),
+  ).toEqual([1, 3, 6]);
+  let current = capacity({ mode: "custom", limit: 5 }, { active: 4 });
+  for (let i = 0; i < 2; i++) current = adjust(current, { cpu: 0.98 });
+  expect(current.limit).toBe(5);
+  for (let i = 0; i < 10; i++) current = adjust(current, { memory: 0.96 });
+  expect(current.limit).toBe(1);
+  expect(current.active).toBe(4);
+  expect(admit("heavy", current).allowed).toBe(false);
+  for (const job of ["delivery", "manual", "lease"] as const)
+    expect(admit(job, current).allowed).toBe(true);
+  for (let i = 0; i < 5; i++) current = adjust(current, { cpu: 0.1 });
+  expect(current.limit).toBe(2);
+  for (let i = 0; i < 15; i++) current = adjust(current, { cpu: 0.1 });
+  expect(current.limit).toBe(5);
+  expect(readLimits({})).toEqual({ mode: "balanced" });
+});
