@@ -3,10 +3,11 @@
 // → «Открыть папку» или «Начать в Личном». Показывается вместо «Мастерской», пока модель не
 // настроена; сам Esc его не закрывает.
 import type { LunaClient } from "@luna/client";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { needsWizard, type StartTarget } from "../state/firstRun.ts";
 import { errorText, useSettings } from "../state/settings.ts";
+import { Planner } from "./Planner.tsx";
 import { type Outcome, OutcomeLine } from "./settings/controls.tsx";
 import { OFFLINE_EFFECTS } from "./settings/Offline.tsx";
 import { ProviderForm } from "./settings/ProviderForm.tsx";
@@ -42,6 +43,11 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
 
+  const [plannerSession, setPlannerSession] = useState<string | null>(null);
+  const [configureModel, setConfigureModel] = useState(false);
+  const plannerRoot = useRef<HTMLDivElement>(null);
+  const plannerButton = useRef<HTMLButtonElement>(null);
+  const lastSession = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   // «Сохранить и продолжить» нажато: шаг сменится, как только модель окажется настроенной
   // (ключ сохраняется отдельно, и настройки перечитываются уже после ответа на сохранение)
@@ -50,11 +56,15 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const title = useRef<HTMLHeadingElement>(null);
 
   // смена шага уводит фокус на заголовок: читалка экрана называет новый шаг
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `step` — повод перенести фокус
   useLayoutEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0;
-    title.current?.focus({ preventScroll: true });
-  }, [step]);
+    if (plannerSession !== null) {
+      plannerRoot.current?.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
+      return;
+    }
+    if (lastSession.current && step === 0) plannerButton.current?.focus();
+    else title.current?.focus({ preventScroll: true });
+  }, [step, plannerSession]);
 
   const go = (next: typeof step) => {
     setOutcome(null);
@@ -104,6 +114,37 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
       return { kind: "task", id: made.id, workdir: made.workdir };
     });
 
+  async function openPlanner() {
+    if (!client || busy) return;
+    setBusy(true);
+    setOutcome(null);
+    try {
+      // Создание личной сессии выделяет запись журнала. Ход модели не начинается.
+      const id = lastSession.current ?? (await client.createPersonalSession()).id;
+      setConfigureModel(false);
+      lastSession.current = id;
+      setPlannerSession(id);
+    } catch {
+      setOutcome({
+        kind: "error",
+        text: "Не удалось открыть планировщик. Проверьте локальный сервер Luna.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  // Не опрашивать сохранённый сервер до первого изменения формы. Сам клиент
+  // общий с другими окнами, его методы и транспорт не изменяем.
+  const formClient = useMemo(() => {
+    if (!client || configureModel) return client;
+    return new Proxy(client, {
+      get(target, key) {
+        if (key === "providerModels") return async () => null;
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }, [client, configureModel]);
   const configured = settings !== null && !needsWizard(settings);
 
   useEffect(() => {
@@ -113,6 +154,34 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
     setStep(1);
   }, [advance, configured, step]);
 
+  if (plannerSession !== null) {
+    const close = () => setPlannerSession(null);
+    const setupChat = () => {
+      setOutcome({ kind: "error", text: "Для работы в чате сначала настройте модель." });
+      close();
+    };
+    return (
+      <div ref={plannerRoot} className="wizard" data-platform={bridge.platform}>
+        <div className="wizard-drag" aria-hidden="true" />
+        {client ? (
+          <Planner
+            client={client}
+            sessionId={plannerSession}
+            onClose={close}
+            onAsk={setupChat}
+            onOpenChat={setupChat}
+          />
+        ) : (
+          <div className="wizard__viewport">
+            <p role="status">Связь с Luna прервана.</p>
+            <button type="button" className="btn" onClick={close}>
+              К настройке
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="wizard" data-platform={bridge.platform}>
       <div className="wizard-drag" aria-hidden="true" />
@@ -153,13 +222,26 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
           {step === 0 && (
             <>
               <div className="st-fields">
-                <ProviderForm
-                  client={client}
-                  settings={settings}
-                  patch={patch}
-                  saveLabel="Сохранить и продолжить"
-                  onSaved={() => setAdvance(true)}
-                />
+                <button
+                  type="button"
+                  className="btn"
+                  ref={plannerButton}
+                  style={{ minHeight: 44, height: "auto", whiteSpace: "normal" }}
+                  disabled={busy || client === null || advance}
+                  onClick={() => void openPlanner()}
+                >
+                  Открыть планировщик без модели
+                </button>
+                <OutcomeLine outcome={outcome} />
+                <div className="st-fields" onChangeCapture={() => setConfigureModel(true)}>
+                  <ProviderForm
+                    client={busy ? null : formClient}
+                    settings={settings}
+                    patch={patch}
+                    saveLabel="Сохранить и продолжить"
+                    onSaved={() => setAdvance(true)}
+                  />
+                </div>
                 {advance && !configured && (
                   <p className="st-hint" role="status">
                     Чтобы продолжить, сохраните ключ API — без него облачная модель не ответит.

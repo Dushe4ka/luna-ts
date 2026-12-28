@@ -1,0 +1,84 @@
+/** @jsxImportSource react */
+import { expect, test } from "bun:test";
+import type { LunaClient } from "@luna/client";
+import { act, fireEvent, render } from "@testing-library/react";
+import { Wizard } from "../../src/renderer/src/views/Wizard.tsx";
+import type { LunaBridge } from "../../src/shared/bridge.ts";
+import { withDom } from "./setup.ts";
+
+withDom();
+for (const theme of ["light", "dark"])
+  test(`мастер · планировщик без проверки провайдера · ${theme}`, async () => {
+    const calls: string[] = [];
+    const client = {
+      getSettings: async () => ({
+        provider: "office",
+        model: null,
+        providers: [
+          { name: "office", kind: "custom", base_url: "https://office.test/v1", has_key: true },
+        ],
+        offline: true,
+      }),
+      providerModels: async () => {
+        calls.push("discovery");
+        return [];
+      },
+      createPersonalSession: async () => {
+        calls.push("session");
+        return { id: "s", workdir: "/fixture" };
+      },
+      planner: async () => {
+        calls.push("planner");
+        return { tasks: [], history: [] };
+      },
+      channels: async () => ({ state: "closed", projects: [] }),
+    } as unknown as LunaClient;
+    const view = render(
+      <div data-theme={theme}>
+        <Wizard
+          client={client}
+          bridge={{ platform: "darwin" } as LunaBridge}
+          onDone={() => calls.push("chat")}
+        />
+      </div>,
+    );
+    const label = "Открыть планировщик без модели";
+    const button = await view.findByRole("button", { name: label });
+    if (theme === "light") {
+      // Дождаться отложенного поиска моделей ProviderForm.
+      await act(async () => {
+        await Bun.sleep(550);
+      });
+      expect(calls).toEqual([]);
+    }
+    fireEvent.click(button);
+    await view.findByRole("region", { name: "Планировщик" });
+    expect(document.activeElement === view.getByRole("searchbox")).toBe(true);
+    expect(calls).toEqual(["session", "planner"]);
+    fireEvent.click(view.getByRole("button", { name: "К чату" }));
+    expect(document.activeElement === view.getByRole("button", { name: label })).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: label }));
+    await view.findByRole("region", { name: "Планировщик" });
+    expect(calls).toEqual(["session", "planner", "planner"]);
+  });
+
+test("отключение и сбой создания сессии оставляют доступный повтор без вывода деталей", async () => {
+  const client = {
+    getSettings: async () => ({ provider: "openai", model: null, providers: [], offline: false }),
+    createPersonalSession: async () => {
+      throw Error("private-response");
+    },
+  } as unknown as LunaClient;
+  const bridge = { platform: "darwin" } as LunaBridge;
+  const label = "Открыть планировщик без модели";
+  const onDone = () => {
+    throw Error("chat");
+  };
+  const view = render(<Wizard client={null} bridge={bridge} onDone={onDone} />);
+  expect(view.getByRole("button", { name: label }).hasAttribute("disabled")).toBe(true);
+  view.rerender(<Wizard client={client} bridge={bridge} onDone={onDone} />);
+  fireEvent.click(view.getByRole("button", { name: label }));
+  expect((await view.findByRole("alert")).textContent).toContain("Не удалось открыть планировщик");
+  expect(view.container.textContent).not.toContain("private-response");
+  expect(view.getByRole("button", { name: label }).hasAttribute("disabled")).toBe(false);
+});

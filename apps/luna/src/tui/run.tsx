@@ -33,11 +33,12 @@ import type { CliRenderer, CliRendererConfig } from "@opentui/core";
 import type { ReactNode } from "react";
 import { ACCESS_FLAG_ERROR, flagAccess, sessionAccess } from "../access.ts";
 import { launchModel, profile, ready, type Selection } from "../cli/setup-profile.ts";
-import { clientAt, interactiveServer, terminal } from "../cli/wizard.ts";
+import { clientAt, interactiveServer, terminal, wizard } from "../cli/wizard.ts";
 import {
   type CliDeps,
   chooseWorkspace,
   confirmFullAccess,
+  defaultConnect,
   ensureTrusted,
   errorText,
   keyWarning,
@@ -52,6 +53,7 @@ import { dbPath as appDbPath } from "../store.ts";
 import { detectDark } from "../ui/termbg.ts";
 import { resolveTheme } from "../ui/themes/index.ts";
 import type { ErrorFeed, LunaAppProps } from "./app.tsx";
+import type { Host } from "./management/host.ts";
 
 /** Подсказка без терминала. */
 export const NEEDS_TERMINAL = 'luna: the TUI needs a terminal; use luna run "…"';
@@ -62,6 +64,7 @@ const CLOSE_WAIT_MS = 2_000;
 /** Что получает рендерер: пропсы `LunaApp` без `onExit` (его ставит сам запуск). */
 export interface TuiLaunch {
   props: Omit<LunaAppProps, "onExit">;
+  planner?: PlannerBase;
 }
 
 /** Ошибка запуска с готовым текстом и кодом выхода. */
@@ -81,6 +84,8 @@ function parseTuiArgs(argv: string[]) {
     allowPositionals: false,
     strict: true,
     options: {
+      planner: { type: "boolean" },
+      "local-only": { type: "boolean" },
       resume: { type: "string" },
       continue: { type: "boolean", short: "c", default: false },
       provider: { type: "string" },
@@ -129,6 +134,20 @@ export async function runTui(
     deps.err(`${NEEDS_TERMINAL}\n`);
     return 2;
   }
+  if (values.planner || values["local-only"]) {
+    if (
+      !values.planner ||
+      values.continue ||
+      values.model !== undefined ||
+      values.provider !== undefined ||
+      values.access !== undefined ||
+      values.resume === ""
+    ) {
+      deps.err("usage: luna --planner [--local-only] [--resume ID]\n");
+      return 2;
+    }
+    return plannerEntry(deps, !!values["local-only"], values.resume);
+  }
   const dbPath = appDbPath(deps.env);
   const resume = values.continue || values.resume !== undefined;
   // Явный ID личного чата не даёт прав на папку, из которой запущен терминал.
@@ -150,6 +169,10 @@ export async function runTui(
         // Восстановление профиля тоже не требует доступа к проекту.
       }
       if (!user || !ready(user, deps.env)) {
+        if (!deps.ask) {
+          const choice = await plannerChoice(deps, user);
+          if (choice !== null) return choice;
+        }
         const result = await (await import("../cli/setup.ts")).configure(deps, user);
         if (!result) return 130;
         if (result.action === "save") return 0;
@@ -170,6 +193,10 @@ export async function runTui(
       config = resolveConfig(deps, { ...values, ...selected, access }, personal);
     } catch (err) {
       if (!(err instanceof TuiExit) || !automatic || selected || personal) throw err;
+      if (!deps.ask) {
+        const entry = await plannerChoice(deps);
+        if (entry !== null) return entry;
+      }
       const result = await (await import("../cli/setup.ts")).configure(deps);
       if (!result) return 130;
       if (result.action === "save") return 0;
@@ -422,6 +449,9 @@ export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promi
       import("./exit-keys.ts"),
     ]);
   const App = deps.App ?? LunaApp;
+  const ui = launch.planner ? await plannerUI() : null;
+  const { themeChoice, env, darkTerminal } = launch.props;
+  const theme = ui?.buildTuiTheme(resolveTheme(themeChoice, { env, darkTerminal }).theme);
   const err = deps.err ?? ((text: string) => void process.stderr.write(text));
   const { promise: exited, resolve: exit } = Promise.withResolvers<number>();
   let crash: unknown = null;
@@ -451,7 +481,11 @@ export async function launchTui(launch: TuiLaunch, deps: LaunchDeps = {}): Promi
     root = createRoot(renderer);
     root.render(
       <CrashGuard onCrash={onCrash}>
-        <App {...launch.props} errors={errors.feed} onExit={exit} />
+        {launch.planner && ui && theme ? (
+          <PlannerScreen ui={ui} theme={theme} base={launch.planner} onExit={exit} />
+        ) : (
+          <App {...launch.props} errors={errors.feed} onExit={exit} />
+        )}
       </CrashGuard>,
     );
     return await exited;
@@ -522,4 +556,259 @@ async function closedWithin(closed: Promise<void>, ms: number): Promise<void> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function plannerChoice(deps: CliDeps, config?: LunaConfig) {
+  const { SecretInterrupted } = await import("../cli/secret.ts");
+  const choice = await wizard(deps, config?.theme ?? "auto", config?.language ?? "", (ask) =>
+    ask({
+      title: "Первый запуск",
+      rows: [
+        ["model", "Настроить модель"],
+        ["planner", "Открыть планировщик без модели"],
+        ["local", "Только это устройство"],
+      ],
+      hint: "luna --planner · без модели\n--local-only · только на этом устройстве",
+    }),
+  ).catch((error) => {
+    if (error instanceof SecretInterrupted) return null;
+    throw error;
+  });
+  if (!choice) return 130;
+  return choice === "planner" || choice === "local" ? plannerEntry(deps, choice === "local") : null;
+}
+/** Отдельный экран до настройки модели. Не монтирует чат, опрос агентов и /state. */
+async function plannerEntry(deps: CliDeps, localOnly: boolean, resume?: string) {
+  const { openPlannerWithoutModel } = await import("../offline.ts");
+  const { planner } = await import("./management/planner.ts");
+  const { SecretInterrupted } = await import("../cli/secret.ts");
+  try {
+    const { env, environment } = openPlannerWithoutModel({ env: deps.env, localOnly });
+    const local = { ...deps, env };
+    const expectedPersonalDir = toAbsPath(personalDir(env));
+    if (!resume) {
+      if (homeOrRoot(expectedPersonalDir, env))
+        throw new TuiExit("Укажите отдельную папку для личных чатов.", 2);
+      if (
+        expectedPersonalDir !== join(toAbsPath(userStateDir(env)), "personal") &&
+        !(await ensureTrusted({ ...local, cwd: expectedPersonalDir }, appDbPath(env)))
+      )
+        return 1;
+    }
+    const server = await (deps.connect ?? defaultConnect)(env, (text) => deps.err(`${text}\n`));
+    const client = clientAt(local, server);
+    try {
+      let themeChoice = "auto";
+      try {
+        themeChoice = profile(env).theme;
+      } catch {
+        /* Устаревший провайдер не мешает работе с расписанием. */
+      }
+      const session = resume
+        ? (await client.listAllSessions()).find((row) => row.id === resume)
+        : await client.createPersonalSession({ expectedPersonalDir });
+      if (!session) throw new TuiExit("Чат недоступен. Проверьте ID.", 2);
+      const { id: sessionId, workdir } = session;
+      if (
+        homeOrRoot(toAbsPath(workdir), env) ||
+        (!resume && toAbsPath(workdir) !== expectedPersonalDir)
+      )
+        throw new TuiExit("Проверьте папку планировщика на сервере.", 1);
+      let notice = "";
+      const base = {
+        env,
+        client,
+        workdir,
+        sessionId,
+        withoutModel: true,
+        closed: true,
+        offline: !environment.telegram,
+        takeNotice: () => {
+          const text = notice;
+          notice = "";
+          return text;
+        },
+        notice: (text: string) => {
+          notice = text;
+        },
+        open: (_: string, id: string) => {
+          notice = `Чат · ${id}`;
+        },
+        secret: async () => false,
+        command: async () => {},
+        refresh: async () => {},
+        setOffline: () => {},
+        setChannels: () => {},
+      };
+      // Сценарный ввод CLI не требует загрузки нативного рендерера.
+      if (deps.ask) {
+        await wizard(local, themeChoice, "", async (ask) =>
+          planner({
+            ...base,
+            pick: (title, options, current) =>
+              ask({
+                title,
+                rows: options.map(([id, label]) => [id, label]),
+                ...(current ? { focus: current } : {}),
+              }),
+            input: (title, initial, hint) =>
+              ask({ title, input: "text", hint: hint ?? initial ?? "" }),
+            review: async (title, body, action) =>
+              !!action &&
+              (await ask({
+                title,
+                hint: body,
+                rows: [
+                  ["no", "Отмена"],
+                  ["yes", action],
+                ],
+              })) === "yes",
+          }),
+        );
+        return 0;
+      }
+      const darkTerminal = await (deps.detectDark?.() ?? detectDark({ env }));
+      return await (deps.tuiLaunch ?? launchTui)({
+        planner: base,
+        props: {
+          client,
+          sessionId,
+          workdir,
+          env,
+          provider: "",
+          model: null,
+          motion: false,
+          themeChoice,
+          darkTerminal,
+        },
+      });
+    } finally {
+      await client.close();
+    }
+  } catch (error) {
+    if (error instanceof SecretInterrupted) return 130;
+    deps.err(
+      error instanceof TuiExit
+        ? `${error.message}\n`
+        : "Планировщик недоступен. Проверьте профиль и политику локального сервера. При конфликте согласуйте его перезапуск.\n",
+    );
+    return error instanceof TuiExit ? error.code : 1;
+  }
+}
+
+async function plannerUI() {
+  const [
+    { useState, useEffect },
+    { ChoiceModal },
+    { FieldModal, ReviewModal },
+    { ModalLayer },
+    { ThemeContext, buildTuiTheme },
+    { planner },
+  ] = await Promise.all([
+    import("react"),
+    import("./modals/choice.tsx"),
+    import("./modals/management.tsx"),
+    import("./modals/layer.tsx"),
+    import("./theme.ts"),
+    import("./management/planner.ts"),
+  ]);
+  return {
+    useState,
+    useEffect,
+    ChoiceModal,
+    FieldModal,
+    ReviewModal,
+    ModalLayer,
+    ThemeContext,
+    buildTuiTheme,
+    planner,
+  };
+}
+type PlannerBase = Omit<Host, "pick" | "input" | "review"> & { takeNotice(): string };
+function PlannerScreen({
+  ui,
+  theme,
+  base,
+  onExit,
+}: {
+  ui: Awaited<ReturnType<typeof plannerUI>>;
+  theme: import("./theme.ts").TuiTheme;
+  base: PlannerBase;
+  onExit: LunaAppProps["onExit"];
+}) {
+  const {
+    useState,
+    useEffect,
+    ChoiceModal,
+    FieldModal,
+    ReviewModal,
+    ModalLayer,
+    ThemeContext,
+    planner,
+  } = ui;
+  const [modal, setModal] = useState<ReactNode>(null);
+  useEffect(() => {
+    let closed = false;
+    let cancel: (() => void) | undefined;
+    let key = 0;
+    function ask<T>(fallback: T, render: (done: (value: T) => void) => ReactNode): Promise<T> {
+      if (closed) return Promise.resolve(fallback);
+      return new Promise((resolve) => {
+        cancel = () => resolve(fallback);
+        const body = render((value) => {
+          cancel = undefined;
+          setModal(null);
+          resolve(value);
+        });
+        setModal(<ModalLayer key={++key}>{body}</ModalLayer>);
+      });
+    }
+    const host: Host = {
+      ...base,
+      pick: (title, options, current) => {
+        const notice = base.takeNotice();
+        const heading = notice ? `${notice}\n${title}` : title;
+
+        return ask<string | null>(null, (done) => (
+          <ChoiceModal
+            title={heading}
+            items={options.map(([value, label]) => ({ value, label }))}
+            {...(current ? { current } : {})}
+            onPick={done}
+          />
+        ));
+      },
+      input: (title, initial = "", hint = "") =>
+        ask<string | null>(null, (done) => (
+          <FieldModal title={title} initial={initial} hint={hint} onDone={done} />
+        )),
+      review: (title, body, action) =>
+        ask(false, (done) => (
+          <ReviewModal title={title} body={body} {...(action ? { action } : {})} onDone={done} />
+        )),
+    };
+    void planner(host)
+      .then(async () => {
+        const notice = base.takeNotice();
+        if (notice && !closed) await host.review("Планировщик", notice);
+        if (!closed) onExit?.(0);
+      })
+      .catch(async () => {
+        if (closed) return;
+        await host.review(
+          "Планировщик",
+          "Проверьте доступ к локальному серверу и откройте планировщик заново.",
+        );
+        if (!closed) onExit?.(1);
+      });
+    return () => {
+      closed = true;
+      cancel?.();
+    };
+  }, [onExit, base, planner, ChoiceModal, FieldModal, ModalLayer, ReviewModal]);
+  return (
+    <ThemeContext.Provider value={theme}>
+      {modal ?? <text fg={theme.color.text}>Планировщик…</text>}
+    </ThemeContext.Provider>
+  );
 }
