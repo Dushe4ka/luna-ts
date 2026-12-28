@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import {
+  AutomationStoreError,
   type EventLog,
   loadPricingCache,
   lookup,
@@ -23,6 +24,7 @@ import {
   scheduleLocal,
 } from "@luna/protocol";
 import type { Hono } from "hono";
+import { guardLegacyPublication } from "../../../../packages/core/src/store/automation-cutover.ts";
 import { safeReply } from "../channels/files.ts";
 import { ChannelRoutes } from "../channels/routes.ts";
 import { type LunaConfig, loadConfig } from "../config/config.ts";
@@ -31,6 +33,7 @@ import { ScheduleDeliveryError, type ScheduleTask } from "../extensions/schedule
 import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-management.ts";
 import type { ServerState } from "./app.ts";
 import type { PlannerAutomation } from "./automation/clock.ts";
+import { LegacyAutomation, LegacyGrant, projectLegacy } from "./automation/legacy.ts";
 import { eventBody } from "./events/conditions.ts";
 import { checkSource } from "./events/observe.ts";
 import { EventProblem } from "./events/types.ts";
@@ -1635,6 +1638,83 @@ function readable(state: ServerState, id: string) {
 }
 
 export function plannerRoutes(app: Hono, state: ServerState) {
+  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+    state.log.automationStore(guardLegacyPublication);
+    const root = "/sessions/:id/automations/legacy/:taskId";
+    app.get(`${root}/blockers`, (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      try {
+        const legacy = new LegacyAutomation(state.automations, c.req.param("id"));
+        return c.json(legacy.blockers(c.req.param("taskId"), Number(c.req.query("offset") ?? 0)));
+      } catch (e) {
+        if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);
+        throw e;
+      }
+    });
+    app.get(`${root}/projection`, (c) => {
+      const sid = c.req.param("id"),
+        task = state.log.planner().get(c.req.param("taskId"));
+      if (!task || task.sessionId !== sid || !state.automations || !readable(state, sid))
+        return c.json({ error: "not_found" }, 404);
+      try {
+        state.automations.require(sid);
+        const legacy = new LegacyAutomation(state.automations, sid);
+        const content = projectLegacy(task);
+        try {
+          return c.json({ content, revision: task.revision, remainder: legacy.inspect(task.id) });
+        } catch {
+          return c.json({ content, revision: task.revision, blocked: true });
+        }
+      } catch {
+        return c.json({ error: "not_found" }, 404);
+      }
+    });
+    for (const operation of ["baseline", "convert"] as const)
+      app.post(`${root}/${operation}`, async (c) => {
+        const body = await c.req.json().catch(() => null);
+        const grant = LegacyGrant.safeParse(body?.grant);
+        if (!grant.success || !Number.isSafeInteger(body?.revision))
+          return c.json({ error: "bad_request" }, 400);
+        const api = state.automations;
+        if (!api) return c.json({ error: "not_found" }, 404);
+        try {
+          const legacy = new LegacyAutomation(api, c.req.param("id"));
+          const id = c.req.param("taskId");
+          if (operation === "baseline")
+            return c.json({ baseline: await legacy.baseline(id, body.revision, grant.data) });
+          return c.json(await legacy.confirm(id, body.revision, grant.data));
+        } catch (error) {
+          if (error instanceof AutomationStoreError)
+            return c.json({ error: error.code }, error.status);
+          return c.json({ error: "schedule_conflict" }, 409);
+        }
+      });
+    app.post(`${root}/resolve`, async (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      const body = await c.req.json().catch(() => null);
+      if (
+        !Number.isSafeInteger(body?.revision) ||
+        !Number.isSafeInteger(body?.attempt) ||
+        body.attempt < 1 ||
+        typeof body.runId !== "string" ||
+        !["verified", "abandon"].includes(body.decision)
+      )
+        return c.json({ error: "bad_request" }, 400);
+      try {
+        new LegacyAutomation(state.automations, c.req.param("id")).resolve(
+          c.req.param("taskId"),
+          body.revision,
+          body.runId,
+          body.attempt,
+          body.decision,
+        );
+        return c.json({ ok: true });
+      } catch (e) {
+        if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);
+        throw e;
+      }
+    });
+  }
   state.planner.suggestions.register(app, state, session);
   app.get("/planner/count", (c) =>
     c.json({

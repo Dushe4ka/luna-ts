@@ -9,6 +9,8 @@ import {
   type TelegramDeliveryStatus,
 } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
+import { initCutoverSchema } from "./automation-cutover.ts";
+import type { EffectDecision } from "./automation-effects.ts";
 
 const HISTORY_LIMIT = 25;
 const SIGNAL_LIMIT = 256;
@@ -36,6 +38,7 @@ export function initPlannerSchema(db: Database): void {
   db.run(`CREATE INDEX IF NOT EXISTS planner_busy
     ON planner_tasks(sessionId) WHERE runId IS NOT NULL`);
 
+  initCutoverSchema(db);
   // Снимок не зависит от последующих правок или удаления расписания.
   db.run(`CREATE TABLE IF NOT EXISTS planner_runs(
     id TEXT PRIMARY KEY, taskId TEXT NOT NULL, sessionId TEXT NOT NULL,
@@ -68,6 +71,7 @@ export function initPlannerSchema(db: Database): void {
   db.run(
     `CREATE INDEX IF NOT EXISTS planner_revocable_runs ON planner_runs(taskId) WHERE ${REVOCABLE}`,
   );
+  db.run("CREATE INDEX IF NOT EXISTS planner_by_task ON planner_runs(taskId, at DESC, id)");
   db.run("CREATE INDEX IF NOT EXISTS planner_runs_by_session ON planner_runs(sessionId)");
   db.run("CREATE INDEX IF NOT EXISTS planner_history ON planner_runs(at)");
   db.run(`CREATE INDEX IF NOT EXISTS planner_running ON planner_runs(startedAt)
@@ -609,12 +613,40 @@ export class PlannerStore {
       .run(outcome, outcome, runId, attempt);
   }
 
+  /** Закрытие и повтор конкурируют за ту же попытку. NULL body блокирует и старые клиенты. */
+  resolveUnknown(
+    sessionId: string,
+    runId: string,
+    attempt: number,
+    decision: Exclude<EffectDecision, "retry">,
+    taskId?: string,
+  ): boolean {
+    if (decision !== "verified" && decision !== "abandon") return false;
+    return this.db
+      .transaction(() => {
+        const result = this.db
+          .query(`INSERT INTO planner_delivery_decisions(runId,attempt,sessionId,outcome,decision,actor,resolvedAt)
+      SELECT id,attempt,sessionId,telegram,?,sessionId,? FROM planner_runs
+      WHERE id=? AND attempt=? AND sessionId=? AND status='ok' AND telegram='unknown' AND (? IS NULL OR taskId=?)
+      ON CONFLICT DO NOTHING`)
+          .run(decision, Date.now(), runId, attempt, sessionId, taskId ?? null, taskId ?? null);
+        if (!result.changes) return false;
+        this.db
+          .query("UPDATE planner_runs SET body=NULL WHERE id=? AND attempt=?")
+          .run(runId, attempt);
+        return true;
+      })
+      .immediate();
+  }
+
   retryable(runId: string, attempt: number) {
     const row = this.db
       .query<{ taskId: string; recipient: string; body: string }, [string, number]>(
         `SELECT taskId, recipient, body FROM planner_runs
        WHERE id = ? AND status = 'ok' AND telegram IN ('unknown','failed')
-       AND attempt = ? AND recipient IS NOT NULL AND body IS NOT NULL`,
+       AND attempt = ? AND recipient IS NOT NULL AND body IS NOT NULL
+       AND NOT EXISTS(SELECT 1 FROM automation_cutovers WHERE taskId=planner_runs.taskId)
+       AND NOT EXISTS(SELECT 1 FROM planner_delivery_decisions d WHERE d.runId=planner_runs.id AND d.attempt=planner_runs.attempt)`,
       )
       .get(runId, attempt);
     if (!row) return null;
@@ -626,13 +658,31 @@ export class PlannerStore {
   }
 
   retry(runId: string, attempt: number): boolean {
-    return (
-      this.db
-        .query(`UPDATE planner_runs SET telegram = 'sending', pid = ?, attempt = attempt + 1
-      WHERE id = ? AND status = 'ok' AND telegram IN ('unknown','failed')
-      AND attempt = ? AND body IS NOT NULL`)
-        .run(process.pid, runId, attempt).changes === 1
-    );
+    return this.db
+      .transaction(() => {
+        const previous = this.db
+          .query<{ telegram: string; sessionId: string }, [string, number]>(
+            "SELECT telegram,sessionId FROM planner_runs WHERE id=? AND attempt=?",
+          )
+          .get(runId, attempt);
+        if (!previous) return false;
+        const result = this.db
+          .query(`UPDATE planner_runs SET telegram='sending', pid=?, attempt=attempt+1
+        WHERE id=? AND status='ok' AND telegram IN ('unknown','failed')
+          AND attempt=? AND body IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM automation_cutovers WHERE taskId=planner_runs.taskId)
+          AND NOT EXISTS(SELECT 1 FROM planner_delivery_decisions d WHERE d.runId=planner_runs.id AND d.attempt=planner_runs.attempt)`)
+          .run(process.pid, runId, attempt);
+        if (!result.changes) return false;
+        if (previous.telegram === "unknown") {
+          this.db
+            .query(`INSERT INTO planner_delivery_decisions(runId,attempt,sessionId,outcome,decision,actor,resolvedAt)
+          VALUES(?,?,?,'unknown','retry',?,?)`)
+            .run(runId, attempt, previous.sessionId, previous.sessionId, Date.now());
+        }
+        return true;
+      })
+      .immediate();
   }
 
   /** Отзыв касается и выполняющейся задачи. Пауза не превращает черновик в активируемый повтор. */
