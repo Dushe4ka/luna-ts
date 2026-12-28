@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { runArgv } from "@luna/core";
+import { type runArgv, userStateDir } from "@luna/core";
 import { runServerCommand } from "../src/cli/server.ts";
 import { readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
+import { resolveEnvironment } from "../src/server/automation/environment.ts";
 import { ensureRunning, stopServer } from "../src/server/run.ts";
 import { serviceCommand, serviceStatus } from "../src/service/index.ts";
 import { launchAgent, ServiceManager, systemdUnit, windowsTask } from "../src/service/manager.ts";
 import { managed, type Platform, readService, writeService } from "../src/service/state.ts";
+import { dbPath } from "../src/store.ts";
 import { cleanup, type Env, makeEnv } from "./support/server.ts";
 
 let tmp: string;
@@ -23,6 +25,15 @@ afterEach(() => cleanup(tmp));
 
 /** Подменяет все обращения к ОС, /health и проверку занятости. Только файлы во временном HOME. */
 function host(platform: Platform = "linux") {
+  function identity() {
+    const { profileFingerprint, policyFingerprint } = resolveEnvironment({ env });
+    return {
+      profileFingerprint,
+      policyFingerprint,
+      dbPath: dbPath(env),
+      stateDir: userStateDir(env),
+    };
+  }
   const calls: string[][] = [];
   const results: string[] = [];
   const killed: number[] = [];
@@ -56,7 +67,13 @@ function host(platform: Platform = "linux") {
     if (os.publishOn && argv.includes(os.publishOn)) {
       os.pid = 701;
       writeTokenFile(
-        { pid: os.pid, token: "fixture-sensitive", port: 4411, fingerprint: os.fingerprint },
+        {
+          pid: os.pid,
+          token: "fixture-sensitive",
+          port: 4411,
+          ...identity(),
+          fingerprint: os.fingerprint,
+        },
         env,
       );
     }
@@ -104,7 +121,13 @@ function host(platform: Platform = "linux") {
       if (!os.timeout) {
         os.pid = 500 + os.starts;
         writeTokenFile(
-          { pid: os.pid, token: "fixture-sensitive", port: 4411, fingerprint: os.fingerprint },
+          {
+            pid: os.pid,
+            token: "fixture-sensitive",
+            port: 4411,
+            ...identity(),
+            fingerprint: os.fingerprint,
+          },
           env,
         );
       }
@@ -266,7 +289,8 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
           throw Error("spawn");
         },
       };
-      expect((await ensureRunning(client)).pid).toBe(os.pid);
+      await expect(ensureRunning(client)).rejects.toMatchObject({ status: 409 });
+      expect((await ensureRunning({ ...client, fingerprint: opts.fingerprint })).pid).toBe(os.pid);
       expect(calls).toHaveLength(previous);
       expect(await command("stop")).toMatchObject({ exit: 0, running: false, mode: "stopped" });
       await expect(ensureRunning(client)).rejects.toThrow("service start");
@@ -333,7 +357,7 @@ test("передача старого 0.1.16 не прерывает задач�
         throw Error("spawn");
       },
     }),
-  ).rejects.toThrow("busy");
+  ).rejects.toMatchObject({ status: 409 });
   expect(readService(env)).toBeNull();
   expect(killed).toEqual([]);
   os.busy = false;
@@ -366,13 +390,13 @@ test("несовместимый сервер и подмена профиля �
   const { command, opts, os, killed } = host();
   await command("install");
   writeTokenFile({ pid: os.pid, port: 5555, token: "fixture-sensitive", fingerprint: 1 }, env);
-  await expect(ensureRunning({ ...opts, refuseBusyRestart: false })).rejects.toThrow(
-    "service install",
-  );
+  await expect(ensureRunning({ ...opts, refuseBusyRestart: false })).rejects.toMatchObject({
+    status: 409,
+  });
   expect(await command("status")).toMatchObject({ outdated: true });
   env.LUNA_DB = join(tmp, "other.db");
   expect(await command("status")).toMatchObject({ profileMismatch: true });
-  await expect(ensureRunning(opts)).rejects.toThrow("профиль");
+  await expect(ensureRunning(opts)).rejects.toMatchObject({ status: 409 });
   expect(killed).toEqual([]);
 });
 

@@ -312,6 +312,8 @@ test("RSS больше лимита D9.3, версия публикации, 304
       ["first", 0],
       ["new", 1],
       ["new", 0],
+      ["back", 1],
+      ["new", 1],
     ] as const) {
       reply(`<p>${html}</p>`, "text/html");
       expect((await poll(change)).items).toHaveLength(n);

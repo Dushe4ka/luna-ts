@@ -201,7 +201,14 @@ export function acceptObservation(
     return [];
   }
   const batchId = crypto.randomUUID();
-  const items = result.items.map((item) => automationItem(ref, item));
+  const items = result.items.map((event) => {
+    const item = automationItem(ref, event);
+    // An HTML snapshot describes a transition. Returning to an older body after
+    // a different page is a new transition, unlike replaying the same cursor.
+    if (ref.trigger.type === "web" && !(event as Publication).publicationId)
+      item.id = token(revision, item.id);
+    return item;
+  });
   log.transaction(() => {
     const size = 50;
     for (let offset = 0; offset < items.length; offset += size) {
