@@ -167,3 +167,6 @@ export function readableError(err: ProviderError, providerName: string): string 
       return `${providerName}: ${err.message}`;
   }
 }
+
+/** The caller owns every retry, including failed transports before the first event. */
+export const SINGLE_ATTEMPT: RetryPolicy = { ...DEFAULT_RETRY, attempts: 1, rateLimit: false };
