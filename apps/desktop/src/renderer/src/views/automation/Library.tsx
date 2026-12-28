@@ -4,6 +4,7 @@ import { type ReactElement, useState } from "react";
 import { Capacity } from "./Capacity.tsx";
 import { cardKey } from "./Catalog.tsx";
 import type { EditorTools } from "./Editor.tsx";
+import { PersonalBlocks } from "./PersonalBlocks.tsx";
 
 export interface ReviewProps {
   review: { title: string; changes: string[]; conflict?: boolean | undefined };
@@ -181,7 +182,8 @@ function Blocks({ draft, cards = [] }: Pick<EditorTools, "draft" | "cards">) {
     </details>
   );
 }
-export function Library({ store, draft, apply, conflict, cards = [] }: EditorTools) {
+export function Library(tools: EditorTools) {
+  const { store, draft, apply, conflict, cards = [] } = tools;
   const { permissions, settings, dependencies } = draft.content;
   const [selected, setSelected] = useState<string[]>([]);
   const [kind, setKind] = useState("read");
@@ -205,6 +207,7 @@ export function Library({ store, draft, apply, conflict, cards = [] }: EditorToo
   return (
     <section aria-label="Библиотека и доступ">
       <Capacity store={store} />
+      <PersonalBlocks key={JSON.stringify([draft.sessionId, draft.automationId])} {...tools} />
       <Blocks draft={draft} cards={cards} />
       <strong>Версии блоков</strong>
       {dependencies.length ? (
