@@ -101,6 +101,19 @@ test("strict matching, missing or duplicated ids and empty JSON are errors", asy
     await expect(infer(job, ctx)).rejects.toThrow();
   }
 });
+test("invalid output keeps usage with unknown pricing and never caches the rejected reply", async () => {
+  using db = new Database(":memory:");
+  const { ctx, provider } = setup(db, ['{"privateReply":', yes]);
+  ctx.route.info = { ...ctx.route.info, inputPrice: null, outputPrice: null };
+  await expect(infer(job, ctx)).rejects.toMatchObject({
+    message: "invalid_response",
+    usage: { input: 10, output: 5 },
+    cost: null,
+  });
+  expect((await infer(job, ctx)).rows[0]?.value).toBe(true);
+  expect(provider.requests).toHaveLength(2);
+});
+
 test("project, route change, revocation, cancellation and explicit diagnosis", async () => {
   using db = new Database(":memory:");
   const { provider, ctx } = setup(db, [yes, yes, yes]);

@@ -79,6 +79,16 @@ export interface TypedOutput {
   cost: number | null;
 }
 
+/** A completed response can be billable even when none of its content is usable. */
+export class InvalidModelResponse extends Error {
+  constructor(
+    readonly usage: Usage,
+    readonly cost: number | null,
+  ) {
+    super("invalid_response");
+  }
+}
+
 export function identity(ctx: RunContext) {
   const { grant, scope, environment } = ctx.access;
   return fingerprint(
@@ -285,17 +295,17 @@ export async function infer(job: ModelJob, ctx: RunContext): Promise<TypedOutput
     };
     const acc = new StreamAccumulator(provider.name);
     for await (const event of provider.stream(request)) acc.feed(event);
-    const message = acc.message();
-    const text = messageText(message);
-    if (
-      acc.stopReason !== "end" ||
-      toolCalls(message).length ||
-      !text.trim() ||
-      sensitiveEventText(text)
-    )
-      throw Error("invalid_response");
     usage = addUsage(usage, acc.usage);
     try {
+      const message = acc.message();
+      const text = messageText(message);
+      if (
+        acc.stopReason !== "end" ||
+        toolCalls(message).length ||
+        !text.trim() ||
+        sensitiveEventText(text)
+      )
+        throw Error();
       const rows: unknown = JSON.parse(text);
       if (!Array.isArray(rows) || rows.length !== batch.length) throw Error();
       for (const raw of rows) {
@@ -314,7 +324,7 @@ export async function infer(job: ModelJob, ctx: RunContext): Promise<TypedOutput
         result.set(id, { id, value, reason });
       }
     } catch {
-      throw Error("invalid_response");
+      throw new InvalidModelResponse(usage, cost(usage, route.info));
     }
     checkAccess(ctx, fingerprint(batch));
     for (const item of batch) {

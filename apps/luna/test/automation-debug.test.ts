@@ -7,6 +7,7 @@ import {
   AutomationStoreError,
   EventLog,
   FakeProvider,
+  type ScriptItem,
   toAbsPath,
 } from "@luna/core";
 import type { AutomationDraft, AutomationVersion } from "@luna/protocol";
@@ -279,11 +280,11 @@ test("закрытие журнала прекращает пробу даже �
   await expect(debug.preview({ action: "step", id: step.id }, ctx)).rejects.toThrow();
 });
 
-function previewServer() {
+function previewServer(
+  answer: ScriptItem = FakeProvider.text('[{"id":"preview","value":"done","reason":"ok"}]'),
+) {
   const { tmp, env } = makeEnv("debug-");
-  const fake = new FakeProvider([
-    FakeProvider.text('[{"id":"preview","value":"done","reason":"ok"}]'),
-  ]);
+  const fake = new FakeProvider([answer]);
   const app = makeApp(
     { ...env, LUNA_AUTOMATIONS_V1: "1", LUNA_PLUGIN_MODE: "online" },
     { wrap: () => fake },
@@ -560,16 +561,93 @@ test("опубликованная проба вызывает общую мод
   ).toHaveLength(1);
 });
 
-test("нулевой бюджет блока не допускает пробный запрос", async () => {
-  await using f = previewServer();
-  f.node.type = "model";
-  f.node.config = { prompt: "Проверь", limits: { block: { tokens: 0 } } };
+async function publishPreviewModel(f: ReturnType<typeof previewServer>) {
   const d = await f.save();
   await d.publish();
   const grant = f.state.log.automations().grant(f.sid, d.id, 1);
   const permitted = grant?.permissions.find((p) => p.kind === "model");
-  if (permitted?.kind !== "model") throw Error();
+  if (permitted?.kind !== "model") throw Error("missing model");
   const model = { nodeId: "send", name: permitted.resource, consent: true, fields: ["text"] };
+  const filter = { sessionId: f.sid, automationId: d.id, authorize: () => true };
+  return { d, model, filter };
+}
+
+for (const [kind, answer] of [
+  ["некорректный JSON", '{"privateReply":'],
+  ["чужой идентификатор", '[{"id":"other","value":"privateReply","reason":"ok"}]'],
+  ["пустой ответ", ""],
+] as const)
+  test(`оплаченная проба учитывает расход один раз при ошибке — ${kind}`, async () => {
+    await using f = previewServer(FakeProvider.text(answer));
+    f.node.type = "ai";
+    f.node.config = { prompt: "Проверь" };
+    const { d, model, filter } = await publishPreviewModel(f);
+    const { log } = f.state;
+    const response = await d.preview({ action: "run", input, model });
+    expect(response.status).toBe(422);
+    expect(await response.text()).not.toContain("privateReply");
+    expect(f.fake.requests).toHaveLength(1);
+    const charges = log.automationStore((db) =>
+      db
+        .query<{ usd: number; tokens: number; settled: number }, [string]>(
+          "SELECT usd,tokens,settled FROM automation_spend WHERE automation=?",
+        )
+        .all(d.id),
+    );
+    expect(charges).toEqual([{ usd: expect.any(Number), tokens: 15, settled: 1 }]);
+    const paid = charges[0]?.usd;
+    expect(paid).toBeGreaterThan(0);
+    const history = log.automationHistory();
+    expect(history.stats(filter)).toMatchObject({
+      previewCost: paid,
+      cost: 0,
+      tokens: 0,
+      runs: 0,
+      unknown: 0,
+    });
+    const { items } = history.records({ ...filter, preview: true });
+    expect(items).toMatchObject([
+      {
+        nodeId: "send",
+        status: "failed",
+        error: "invalid_response",
+        model: model.name,
+        tokens: 15,
+        cost: paid,
+      },
+    ]);
+    expect(items[0]?.input).toBeUndefined();
+    expect(items[0]?.output).toBeUndefined();
+    expect(JSON.stringify(items)).not.toContain("privateReply");
+    expect(history.records(filter).items).toHaveLength(0);
+  });
+
+test("некорректный ответ без usage оставляет резерв без подтверждённого расхода", async () => {
+  await using f = previewServer([
+    { type: "text_delta", text: "{" },
+    { type: "stop", reason: "end" },
+  ]);
+  f.node.type = "ai";
+  f.node.config = { prompt: "Проверь" };
+  const { d, model, filter } = await publishPreviewModel(f);
+  const { log } = f.state;
+  expect((await d.preview({ action: "run", input, model })).status).toBe(422);
+  expect(
+    log.automationStore((db) =>
+      db.query("SELECT settled FROM automation_spend WHERE automation=?").all(d.id),
+    ),
+  ).toEqual([{ settled: 0 }]);
+  expect(log.automationHistory().records({ ...filter, preview: true }).items).toHaveLength(0);
+});
+
+test("нулевой бюджет блока не допускает пробный запрос", async () => {
+  await using f = previewServer();
+  f.node.type = "model";
+  f.node.config = { prompt: "Проверь", limits: { block: { tokens: 0 } } };
+  const { d, model, filter } = await publishPreviewModel(f);
   expect((await d.preview({ action: "run", input, model })).ok).toBeFalse();
   expect(f.fake.requests).toHaveLength(0);
+  expect(f.state.log.automationHistory().records({ ...filter, preview: true }).items).toHaveLength(
+    0,
+  );
 });

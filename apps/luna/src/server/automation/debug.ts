@@ -33,6 +33,7 @@ import {
   requireCurrent,
 } from "./fixtures.ts";
 import { interruptedPath } from "./interrupted.ts";
+import { InvalidModelResponse, type TypedOutput } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
 
 const actions = [
@@ -452,30 +453,39 @@ export class AutomationDebug {
       });
       if (choice.fields.some((key) => !Object.hasOwn(selected.fields, key)))
         invalid("missing_field");
+      const record = (charge: Pick<TypedOutput, "usage" | "cost">, error?: "invalid_response") => {
+        requireCurrent(ctx, s.digest);
+        history.appendRecord({
+          ...run,
+          stepId: step.stepId,
+          nodeId: node.nodeId,
+          at: ctx.now(),
+          attempt: 1,
+          ...(error ? { status: "failed", error } : { status: "succeeded" }),
+          mode: "minimal",
+          preview: true,
+          model: choice.name,
+          cost: charge.cost,
+          tokens: totalTokens(charge.usage),
+        });
+      };
       // Bind the explicit choice before resolution and isolate the live cache.
-      const result = await ctx.model.run(
-        { run, step: { ...lease.step, input: selected } },
-        { ...node, config: { ...node.config, model: choice.name, cache: false } },
-        selected.fields,
-        ctx.content,
-        s.controller.signal,
-        () => !s.closed && ctx.active() && binding(ctx) === s.digest,
-      );
+      const result = await ctx.model
+        .run(
+          { run, step: { ...lease.step, input: selected } },
+          { ...node, config: { ...node.config, model: choice.name, cache: false } },
+          selected.fields,
+          ctx.content,
+          s.controller.signal,
+          () => !s.closed && ctx.active() && binding(ctx) === s.digest,
+        )
+        .catch((error: unknown) => {
+          if (error instanceof InvalidModelResponse && totalTokens(error.usage) > 0)
+            record(error, "invalid_response");
+          throw error;
+        });
       if (result.ticket || result.model !== choice.name) invalid("model_denied");
-      requireCurrent(ctx, s.digest);
-      history.appendRecord({
-        ...run,
-        stepId: step.stepId,
-        nodeId: node.nodeId,
-        at: ctx.now(),
-        attempt: 1,
-        status: "succeeded",
-        mode: "minimal",
-        preview: true,
-        model: choice.name,
-        cost: result.cost,
-        tokens: totalTokens(result.usage),
-      });
+      record(result);
       value = result.value;
       simulated = false;
     }
