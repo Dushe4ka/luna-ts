@@ -446,6 +446,7 @@ async function runMenu(
 ) {
   const run = await api.runDetails(id, runId);
   const { version, status } = run;
+  const uncertain = run.active.filter((s) => s.status === "uncertain");
   const body = [
     clean(runId),
     `v${version} · ${statusName(status)}`,
@@ -454,12 +455,21 @@ async function runMenu(
     `Ошибки · ${run.failed} · Пропуски · ${run.skipped}`,
     ...(run.finishedAt === null ? [] : [`Длительность · ${run.finishedAt - run.startedAt} мс`]),
     ...run.active.map((s) => clean(`${s.nodeId} · ${statusName(s.status)}`)),
-    ...(status === "uncertain" ? ["Проверьте результат у получателя перед повтором."] : []),
+    ...(uncertain.length
+      ? ["Проверьте результат у получателя. Сверка не повторяет действие."]
+      : []),
   ].join("\n");
   const options: Option[] = [
     ["details", "Сводка"],
     ["steps", "Шаги и результаты"],
   ];
+  if (
+    uncertain.length &&
+    version === currentVersion &&
+    run.finishedAt === null &&
+    status !== "paused"
+  )
+    options.push(["resolve", "Сверить исход"]);
   if (status === "paused") options.push(["resume", controls.resume], ["step", controls.step]);
   if (["ready", "running", "waiting"].includes(status)) options.push(["pause", controls.pause]);
   if (["ready", "running", "paused", "waiting"].includes(status))
@@ -470,6 +480,43 @@ async function runMenu(
   if (!key) return;
   if (key === "details") {
     await h.review("Запуск", body);
+    return;
+  }
+  if (key === "resolve") {
+    const selected = await h.pick(
+      "Сверить исход шага",
+      uncertain.map((s) => [s.stepId, clean(`№${s.attempt} · ${short(s.stepId)} · ${s.nodeId}`)]),
+    );
+    const step = uncertain.find((s) => s.stepId === selected);
+    if (!step) return;
+    const decision = await h.pick("Результат у получателя", [
+      ["verified", "Доставлено, я проверил"],
+      ["abandon", "Завершить без повтора"],
+    ]);
+    if (decision !== "verified" && decision !== "abandon") return;
+    const verified = decision === "verified";
+    const confirmed = await h.review(
+      verified ? "Подтвердить доставку?" : "Завершить без повтора?",
+      [
+        clean(`Запуск ${runId} · v${version}`),
+        clean(`Шаг ${step.nodeId} · попытка ${step.attempt}`),
+        clean(step.stepId),
+        verified
+          ? "Если вы проверили доставку, отметьте шаг как выполненный."
+          : "Шаг будет пропущен. Исход останется неподтверждённым.",
+        "Повторной отправки не будет.",
+      ].join("\n"),
+      verified ? "Подтвердить" : "Завершить",
+    );
+    if (!confirmed) return;
+    await api.control(id, runId, {
+      action: "resolve",
+      version,
+      stepId: step.stepId,
+      attempt: step.attempt,
+      decision,
+    });
+    h.notice(verified ? "Доставка подтверждена." : "Исход не подтверждён. Шаг пропущен.");
     return;
   }
   if (key === "steps" || key === "retry") {
