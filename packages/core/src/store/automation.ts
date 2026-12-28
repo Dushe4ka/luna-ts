@@ -210,6 +210,10 @@ export class AutomationStore {
     private readonly now: () => number = Date.now,
   ) {}
 
+  hasPublished() {
+    return !!this.db.query("SELECT 1 FROM automation_versions LIMIT 1").get();
+  }
+
   list(sessionId: string, page: Page & { search?: string } = {}): AutomationDefinition[] {
     return this.db
       .query<AutomationDefinition, [string, string, number, number]>(`${DEFINITION}

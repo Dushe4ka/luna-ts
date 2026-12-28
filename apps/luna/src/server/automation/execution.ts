@@ -119,6 +119,7 @@ export class AutomationExecution {
   private readonly groups: AutomationGroups;
   private readonly clock: AutomationClock;
   private plans = new Map<string, { content: AutomationVersion; plan: CompiledAutomation }>();
+  private attached = false;
   private queued = false;
   private stopped = false;
 
@@ -163,6 +164,8 @@ export class AutomationExecution {
     return this.groups.hasOpen(a, v) || automationInbox(this.state.log).advancesPending(a, v);
   }
   start() {
+    if (this.attached || this.stopped) return;
+    this.attached = true;
     this.state.planner.setAutomationClock(this.state, {
       clock: this.clock,
       active: () => this.active.size,
@@ -181,6 +184,7 @@ export class AutomationExecution {
     this.plans.clear();
   }
   arm() {
+    if (!this.attached) return this.start();
     this.state.planner.arm(this.state);
   }
   private allowed(run: AutomationRunSpec) {

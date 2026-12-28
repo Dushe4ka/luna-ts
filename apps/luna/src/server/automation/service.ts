@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   type AutomationDefinition,
@@ -71,8 +70,7 @@ function visible({
   };
 }
 export class AutomationService {
-  readonly events: AutomationEvents;
-  readonly execution: AutomationExecution;
+  private runtime?: { events: AutomationEvents; execution: AutomationExecution };
   readonly catalog = automationCatalog([
     {
       type: "model",
@@ -84,19 +82,41 @@ export class AutomationService {
     },
   ]);
   private store;
-  constructor(
-    readonly state: ServerState,
-    db: Database,
-  ) {
+  constructor(readonly state: ServerState) {
     this.store = state.log.automations();
-    this.events = new AutomationEvents(db);
-    this.execution = new AutomationExecution(
-      state,
-      db,
-      this.events,
-      (id) => automationSession(state, id),
-      this.catalog,
-    );
+  }
+  // Empty profiles need no workers. Existing versions must resume even with all clients closed.
+  start() {
+    if (this.store.hasPublished()) this.execution.start();
+  }
+  async stop() {
+    await this.runtime?.execution.stop();
+  }
+  private initialize() {
+    if (this.runtime) return this.runtime;
+    const { state } = this;
+    return state.log.automationStore((db) => {
+      const runtime = state.log.transaction(() => {
+        const events = new AutomationEvents(db);
+        const execution = new AutomationExecution(
+          state,
+          db,
+          events,
+          (id) => automationSession(state, id),
+          this.catalog,
+        );
+        return { events, execution };
+      });
+      // An outer transaction can still roll back the tables.
+      if (!db.inTransaction) this.runtime = runtime;
+      return runtime;
+    });
+  }
+  get events() {
+    return this.initialize().events;
+  }
+  get execution() {
+    return this.initialize().execution;
   }
   require(id: string) {
     const info = automationSession(this.state, id);
@@ -145,6 +165,7 @@ export class AutomationService {
     const ctx = context(this.require(id));
     if (draftId && !cmd.automationId) throw new AutomationStoreError(422, "missing_automation");
     const { automationId, ...data } = cmd;
+    const events = this.events;
     return this.state.log.transaction(() => {
       const draft = this.store.draft({
         ...data,
@@ -153,7 +174,7 @@ export class AutomationService {
         ...(automationId ? { automationId } : {}),
         ...(draftId ? { draftId } : {}),
       });
-      this.events.append(id, draft.automationId, "draft");
+      events.append(id, draft.automationId, "draft");
       return draft;
     });
   }
@@ -200,6 +221,7 @@ export class AutomationService {
   publish(id: string, draftId: string, cmd: AutomationPublish) {
     const info = this.require(id),
       ctx = context(info);
+    this.initialize();
     const { automationId, requestId, expectedRevision, baseVersion, expectedDraftRevision } = cmd;
     const input = {
       ...ctx,

@@ -323,7 +323,7 @@ export class Planner implements PlannerChannels {
   configureCapacity(state: ServerState, config: Limits) {
     this.gate.configure(config);
     this.arm(state);
-    state.automations?.execution.wakeReady();
+    if (this.automation) state.automations?.execution.wakeReady();
   }
   private freeSlots() {
     return this.automation
@@ -1297,7 +1297,7 @@ export class Planner implements PlannerChannels {
       })
       .finally(() => {
         this.pending.delete(job);
-        state.automations?.execution.wakeReady();
+        if (this.automation) state.automations?.execution.wakeReady();
         const viewed = this.viewedChecks.delete(task.id);
         if (quiet && !viewed && !manual) this.arm(state);
         else this.changed(state, task.sessionId);
@@ -1546,7 +1546,7 @@ export class Planner implements PlannerChannels {
       await job;
     } finally {
       this.pending.delete(job);
-      state.automations?.execution.wakeReady();
+      if (this.automation) state.automations?.execution.wakeReady();
       this.changed(state);
     }
   }

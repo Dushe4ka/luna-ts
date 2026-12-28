@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, jest, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 import { AutomationWaits } from "@luna/core";
 import { shutdown } from "../src/server/app.ts";
 import { adjust, admit, capacity, readLimits } from "../src/server/automation/capacity.ts";
@@ -81,12 +81,39 @@ test("отказ поздней миграции отменяет все изм�
         )
         .all();
     db.run("CREATE TABLE automation_manual(runId TEXT PRIMARY KEY)");
-    expect(() => automationRoutes(app, app.state)).toThrow(/sessionId/);
+    const service = automationRoutes(app, app.state);
+    expect(() => service.execution).toThrow(/sessionId/);
     expect(tables()).toEqual([]);
     db.run("DROP TABLE automation_manual");
-    app.state.automations = automationRoutes(app, app.state);
+    app.state.automations = service;
+    expect(service.execution).toBeDefined();
     expect(tables()).toEqual([{ name: "automation_events" }, { name: "automation_polls" }]);
   } finally {
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+test("обычный планировщик без схем не создаёт исполнителя и не опрашивает пустые таблицы", async () => {
+  const { tmp, env } = makeEnv("automation-idle-");
+  const poll = spyOn(AutomationClock.prototype, "dispatchDue");
+  const next = spyOn(AutomationClock.prototype, "nextWake");
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+  try {
+    const { planner, log } = app.state;
+    planner.start(app.state);
+    for (let i = 0; i < 10; i++) planner.tick(app.state, Date.now() + i);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(poll).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(
+      log.automationStore((db) =>
+        db.query("SELECT name FROM sqlite_schema WHERE name='automation_polls'").get(),
+      ),
+    ).toBeNull();
+  } finally {
+    poll.mockRestore();
+    next.mockRestore();
     await shutdown(app);
     cleanup(tmp);
   }

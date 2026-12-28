@@ -286,7 +286,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   plannerRoutes(app, state);
   if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
     state.automations = automationRoutes(app, state);
-    state.automations.execution.start();
+    state.automations.start();
   }
   profileRoutes(app, state);
   materialRoutes(app, state);
@@ -372,7 +372,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
   state.messageQueue.stop();
   state.channels.stop();
-  await state.automations?.execution.stop();
+  await state.automations?.stop();
   state.planner.stop();
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
