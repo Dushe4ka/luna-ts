@@ -15,7 +15,7 @@ import { type ReactElement, type ReactNode, useEffect, useRef, useState } from "
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Catalog } from "./Catalog.tsx";
 import { Graph, type Layout, title } from "./Graph.tsx";
-import { Inspector } from "./Inspector.tsx";
+import { Inspector, watchedPath } from "./Inspector.tsx";
 import { differences } from "./Library.tsx";
 import "./editor.css";
 
@@ -227,7 +227,7 @@ export function resources(draft: Draft) {
         add(
           "Чтение из события",
           source && source.config.event !== "deleted" && !Object.keys(inputs).length
-            ? `${String(source.config.folder ?? ".")}/${String(source.config.pattern ?? "*")}`
+            ? watchedPath(source)
             : undefined,
         );
       }
@@ -241,7 +241,7 @@ export function resources(draft: Draft) {
     if (type === "file" || type === "table")
       add(
         type === "file" ? "Наблюдать файлы в папке" : "Наблюдать таблицы в папке",
-        config.folder ?? ".",
+        watchedPath(node),
       );
     if (type === "web" || type === "rss")
       add(type === "web" ? "Проверять страницу" : "Читать RSS", config.url);

@@ -40,6 +40,7 @@ def setup_screen(binary: Path, home: Path, mode: str, width: int) -> None:
             os.close(slave)
             slave = -1
             data = bytearray()
+            chose_model = False
             cancelled = False
             deadline = time.monotonic() + 12
             try:
@@ -55,7 +56,11 @@ def setup_screen(binary: Path, home: Path, mode: str, width: int) -> None:
                     data.extend(chunk)
                     if len(data) > 1024 * 1024:
                         raise RuntimeError("Unexpected first-launch output")
-                    if not cancelled and b"TUI" in data and b"Esc" in data:
+                    # First launch offers the local planner before model setup.
+                    if not chose_model and b"--planner" in data and b"Esc" in data:
+                        chose_model = True
+                        os.write(master, b"\r")
+                    elif not cancelled and b"TUI" in data and b"Esc" in data:
                         cancelled = True
                         os.write(master, b"\x1b")
                 if not cancelled or proc.wait(timeout=3) != 130:

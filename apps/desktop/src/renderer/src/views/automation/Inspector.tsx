@@ -10,6 +10,11 @@ import { useEffect, useRef, useState } from "react";
 import { cardKey } from "./Catalog.tsx";
 import { portNames, title } from "./Graph.tsx";
 
+export function watchedPath({ config, type }: AutomationNode) {
+  const mask = config.pattern ?? (type === "table" ? "*.csv" : "*");
+  return `${String(config.folder ?? ".")}/${String(mask)}${config.recursive === true ? " · включая подпапки" : ""}`;
+}
+
 function ports(node: AutomationNode, card: AutomationCard | undefined) {
   const ids = new Set(card?.ports);
   const dynamic =
@@ -331,8 +336,7 @@ export function Inspector({
                 value={file.nodeId}
                 key={file.nodeId}
               >
-                Из события · {title(file, cards)} · {String(file.config.folder ?? ".")}/
-                {String(file.config.pattern ?? "*")}
+                Из события · {title(file, cards)} · {watchedPath(file)}
               </option>
             ))}
           </select>
@@ -367,6 +371,22 @@ export function Inspector({
           {node.inputs[key] && <small>Подстановка входа имеет приоритет.</small>}
         </label>
       ))}
+      {(node.type === "file" || node.type === "table") && (
+        <label className="ae-row">
+          <input
+            type="checkbox"
+            style={{ width: "auto" }}
+            checked={node.config.recursive === true}
+            onChange={(event) =>
+              change({
+                ...node,
+                config: { ...node.config, recursive: event.currentTarget.checked },
+              })
+            }
+          />
+          Включить подпапки
+        </label>
+      )}
       {node.type === "loop" && node.config.kind === "repeat" && (
         <label>
           Число повторов

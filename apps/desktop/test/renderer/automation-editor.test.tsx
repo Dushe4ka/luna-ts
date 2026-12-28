@@ -550,5 +550,8 @@ test("чтение из наблюдаемой папки не требует п
   expect(review.complete).toBe(true);
   expect(review.lines.join(" ")).toContain("inbox/*.txt");
   expect(review.lines.join(" ")).not.toContain("old.txt");
+  expect(review.lines.join(" ")).not.toContain("включая подпапки");
+  file.config.recursive = true;
+  expect(resources(copy).lines.join(" ")).toContain("включая подпапки");
   ui.unmount();
 });
