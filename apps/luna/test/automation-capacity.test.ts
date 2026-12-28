@@ -156,8 +156,20 @@ test("резерв для напоминания работает до перв�
     expect(planner.automationSlots(0)).toBe(0);
     const agent = planner.create(state, rt, { ...inputs, kind: "agent" }, "manual");
     const notice = planner.create(state, rt, { ...inputs, kind: "reminder" }, "manual");
+    const received: string[] = [];
+    const unsubscribe = state.manager.subscribe(rt.id, (event) => {
+      if (event.event === "text_delta") received.push(event.text);
+    });
     planner.tick(state, notice.nextAt ?? 0);
     await planner.settled();
+    unsubscribe();
+    expect(received).toEqual([inputs.text]);
+    expect(
+      state.log
+        .planner()
+        .list()
+        .history.filter((row) => row.taskId === notice.id),
+    ).toMatchObject([{ status: "ok" }]);
     expect(state.log.planner().get(agent.id)?.nextAt).toEqual(agent.nextAt);
     expect(state.log.planner().get(notice.id)?.nextAt).toBeGreaterThan(notice.nextAt ?? 0);
     expect(built).not.toContain("s");
