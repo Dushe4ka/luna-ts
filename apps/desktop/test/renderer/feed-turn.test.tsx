@@ -233,3 +233,10 @@ test("фрагмент с привязанной цитатой сохраняе
     restored.container.querySelectorAll("[data-enter], [data-leave], [data-live]"),
   ).toHaveLength(0);
 });
+
+test("доставка после готового ответа видна без раскрытия предыдущих шагов", () => {
+  const page = render(
+    feed([...history, { kind: "notice", id: "summary", level: "info", text: "Сводка готова" }]),
+  );
+  expect(page.queryByText("Сводка готова")).not.toBeNull();
+});

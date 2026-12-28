@@ -116,17 +116,21 @@ function workSteps(rows: Row[], live: boolean) {
   const last = rows.findLast((row) => row.kind === "tools" || row.item.kind === "assistant");
   if (!last || (!live && last.kind === "tools")) return;
   const steps = new Map<Row, number>();
+  let afterAnswer = false;
   let count = 0;
   for (const row of rows) {
     if (row.kind === "tools") {
       if (row.items.some((tool) => tool.status === "failed")) continue;
     } else {
-      if (row === last) continue;
+      if (row === last) {
+        afterAnswer = true;
+        continue;
+      }
       const { item } = row;
       if (item.kind === "assistant" && item.citations?.length) continue;
       if (item.kind === "notice") {
         if (item.level === "error" || cancellationText(item)) return;
-        if (item.level === "warn") continue;
+        if (item.level === "warn" || afterAnswer) continue;
       }
     }
     steps.set(row, count + 1);

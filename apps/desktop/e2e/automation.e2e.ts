@@ -93,6 +93,15 @@ test("D9.4 · правка общего черновика в Desktop и еди�
       await expect.poll(() => api.runs(id)).toMatchObject([{ status: "ok", version: 1 }]);
       expect(await api.versions(id)).toHaveLength(1);
       await button("К чату").click();
+      await expect
+        .poll(
+          async () =>
+            (await client.history(chat.id as string, env.site)).filter(
+              (i) => i.role === "notice" && i.text === text,
+            ).length,
+        )
+        .toBe(1);
+
       await expect(page.getByText(text, { exact: true })).toHaveCount(1);
       expect(env.fake.requests()).toBe(requests);
     } finally {
