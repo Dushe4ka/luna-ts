@@ -1,9 +1,19 @@
 import type { Database } from "bun:sqlite";
 import type { AutomationUpdate } from "@luna/protocol";
 
+function heartbeat(tick: () => void) {
+  const timer = setInterval(tick, 15_000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 export class AutomationEvents {
-  private listeners = new Map<string, Set<() => void>>();
-  constructor(private db: Database) {
+  private listeners = new Map<string, Set<(checkOnly?: boolean) => void>>();
+  private stopHeartbeat: (() => void) | undefined;
+  constructor(
+    private db: Database,
+    private schedule: (tick: () => void) => () => void = heartbeat,
+  ) {
     db.run(
       `CREATE TABLE IF NOT EXISTS automation_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, sessionId TEXT NOT NULL, automationId TEXT NOT NULL, kind TEXT NOT NULL)`,
     );
@@ -45,7 +55,6 @@ export class AutomationEvents {
         let closed = false;
         const stop = () => {
           if (!closed) {
-            closed = true;
             cleanup();
             controller.close();
           }
@@ -56,9 +65,22 @@ export class AutomationEvents {
             encoder.encode(`id: ${e.seq}\nevent: automation\ndata: ${JSON.stringify(e)}\n\n`),
           );
         };
-        const flush = () => {
+        const flush = (checkOnly = false) => {
           if (closed) return;
-          if (!canRead() || (controller.desiredSize ?? 0) < -256) {
+          let allowed = false;
+          try {
+            allowed = canRead();
+          } catch {
+            // Журнал мог закрыться раньше HTTP-потока.
+          }
+          if (!allowed) {
+            // Не читаем журнал после отзыва. Клиент перепроверит снимок даже при том же seq.
+            send({ seq: after, automationId: "all", kind: "reset" });
+            stop();
+            return;
+          }
+          if (checkOnly) return;
+          if ((controller.desiredSize ?? 0) < -256) {
             stop();
             return;
           }
@@ -77,14 +99,24 @@ export class AutomationEvents {
         this.listeners.set(sessionId, group);
         group.add(flush);
         cleanup = () => {
+          closed = true;
           group.delete(flush);
           if (!group.size) this.listeners.delete(sessionId);
+          if (!this.listeners.size) {
+            this.stopHeartbeat?.();
+            this.stopHeartbeat = undefined;
+          }
           signal.removeEventListener("abort", stop);
         };
         if (signal.aborted) {
           stop();
           return;
         }
+        this.stopHeartbeat ??= this.schedule(() => {
+          for (const listeners of this.listeners.values()) {
+            for (const check of listeners) check(true);
+          }
+        });
         signal.addEventListener("abort", stop, { once: true });
         controller.enqueue(encoder.encode(": ready\n\n"));
         flush();
