@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { copyFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalPath, EventLog, FakeProvider, toAbsPath } from "@luna/core";
 import { AutomationVersion, type ScheduledTask, scheduleLocal } from "@luna/protocol";
@@ -606,4 +606,62 @@ test("переход не теряет фильтр содержимого, ес
   const grant = save(t);
   expect(() => legacy.convert(id, 1, grant)).toThrow("legacy_file_content");
   expect(app.state.log.planner().get(id)).toEqual(t);
+});
+
+test("восстановление копии D9.3 отдельно от D9.4 сохраняет владельца и квитанции в каждом профиле", async () => {
+  const { log, planner } = app.state,
+    store = log.planner();
+  const t = task({
+    nextAt: null,
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "build" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    },
+  });
+  store.create(t);
+  const signal = { name: "build", text: "ok", id: "42" };
+  expect(planner.emitEvent(app.state, sid, signal)).toBe(1);
+  expect(() => legacy.inspect(id)).toThrow("legacy_busy");
+  const current = store.get(id);
+  if (!current) throw Error("task");
+  const run = store.claim(current, null, due);
+  if (!run) throw Error("claim");
+  expect(store.ackSignals(id, run.id, [signal.id], due)).toBe(true);
+  store.finish(run.id, "ok", "");
+  const ready = store.get(id);
+  if (!ready) throw Error("task");
+
+  const snapshot = join(root.tmp, "before.db");
+  log.automationStore((db) => db.query("VACUUM INTO ?").run(snapshot));
+  const ref = legacy.convert(id, ready.revision, save(ready));
+  const after = { ...signal, id: "43" };
+  expect(planner.emitEvent(app.state, sid, after)).toBe(1);
+
+  const restore = makeEnv("cutover-restore-");
+  try {
+    copyFileSync(snapshot, String(restore.env.LUNA_DB));
+    const restored = makeApp({ ...restore.env, LUNA_AUTOMATIONS_V1: "0" });
+    try {
+      const state = restored.state;
+      expect(state.log.planner().get(id)).toEqual(ready);
+      expect(state.automations).toBeUndefined();
+      expect(state.planner.emitEvent(state, sid, signal)).toBe(0);
+      expect(state.planner.emitEvent(state, sid, after)).toBe(1);
+    } finally {
+      await shutdown(restored);
+    }
+  } finally {
+    cleanup(restore.tmp);
+  }
+  expect(store.count()).toBe(0);
+  expect(
+    service
+      .list(sid)
+      .items.filter((x) => x.state === "active")
+      .map((x) => x.automationId),
+  ).toEqual([ref.automationId]);
+  expect(planner.emitEvent(app.state, sid, signal)).toBe(0);
+  expect(planner.emitEvent(app.state, sid, after)).toBe(0);
 });
