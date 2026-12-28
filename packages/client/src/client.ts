@@ -95,6 +95,7 @@ import {
   type TurnEvent,
   type WireDecision,
 } from "@luna/protocol";
+import { AutomationsClient, automationError, readAutomationEvents } from "./automations.ts";
 import {
   decode,
   failureName,
@@ -242,7 +243,10 @@ interface Call {
   done(): void;
 }
 
-type RequestSpec = { query?: Record<string, string> } & ({ file: Blob } | { body?: JsonObject });
+type RequestSpec = {
+  query?: Record<string, string>;
+  mapError?: (error: ServerError, text: string) => ServerError;
+} & ({ file: Blob } | { body?: JsonObject });
 
 function materialFields(options: MaterialSendOptions): JsonObject {
   return {
@@ -414,6 +418,22 @@ export class LunaClient {
   /** Версия сервера и протокола. */
   health(): Promise<JsonObject> {
     return this.json("GET", "/health");
+  }
+
+  /** Изолированные команды и поток автоматизаций одного чата. */
+  automations(sessionId: string): AutomationsClient {
+    return new AutomationsClient(sessionId, {
+      request: (method, path, spec, signal) =>
+        this.json(method, path, { ...spec, mapError: automationError }, REQUEST_TIMEOUT_MS, signal),
+      stream: (path, after, signal) =>
+        this.openStream(
+          "GET",
+          path,
+          { query: { after: String(after) } },
+          signal,
+          readAutomationEvents,
+        ),
+    });
   }
 
   /** Сессии проекта, новые первыми. */
@@ -1399,7 +1419,10 @@ export class LunaClient {
       } catch (err) {
         throw this.failure("cannot reach the Luna server", err, call);
       }
-      if (response.status >= 400) throw httpError(response, text);
+      if (response.status >= 400) {
+        const error = httpError(response, text);
+        throw spec.mapError?.(error, text) ?? error;
+      }
       return { text, status: response.status };
     } finally {
       call.done();

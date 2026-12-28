@@ -1,0 +1,299 @@
+import { expect, test } from "bun:test";
+import { LunaClient, ServerError } from "@luna/client";
+
+const sessionId = "s/1";
+const automationId = "a?1";
+const draftId = "d#1";
+const root = "/sessions/s%2F1/automations";
+const review = { automationId, baseVersion: 0, expectedRevision: 1, expectedDraftRevision: 1 };
+const publish = { ...review, requestId: "publish-once", confirmed: true } as const;
+const content = {
+  schemaVersion: 1 as const,
+  settings: {},
+  permissions: [],
+  dependencies: [],
+  graph: { nodes: [], edges: [] },
+};
+const draft = {
+  automationId,
+  sessionId,
+  draftId,
+  baseVersion: 0,
+  revision: 1,
+  definitionRevision: 1,
+  title: "Сводка",
+  content,
+  updatedAt: 2,
+};
+const definition = {
+  automationId,
+  sessionId,
+  title: draft.title,
+  state: "draft" as const,
+  currentVersion: 0,
+  revision: 1,
+  draftId,
+  createdAt: 1,
+  updatedAt: 2,
+};
+const version = {
+  automationId,
+  sessionId,
+  version: 1,
+  revision: 2,
+  title: draft.title,
+  grantId: "g",
+  createdAt: 3,
+};
+const snapshot = { items: [definition], seq: 4 };
+const validation = {
+  valid: false,
+  issues: [{ code: "missing", nodeId: "a", field: "x" }],
+  steps: [],
+  requirements: [],
+};
+
+function setup(...replies: unknown[]) {
+  const requests: {
+    path: string;
+    method: string | undefined;
+    body: unknown;
+    auth: string | null;
+  }[] = [];
+  const client = new LunaClient({
+    baseUrl: "http://luna.test/",
+    token: "mock",
+    async fetch(url, init) {
+      requests.push({
+        path: url.slice("http://luna.test".length),
+        method: init.method,
+        body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
+        auth: new Headers(init.headers).get("authorization"),
+      });
+      const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
+      return reply instanceof Response ? reply : Response.json(reply);
+    },
+  });
+  return { client, api: client.automations(sessionId), requests };
+}
+
+test("потеря ответа публикации, повтор события и старый сервер", async () => {
+  const frame =
+    'event: automation\r\ndata: {"automationId":"a?1","kind":"published","seq":5}\r\n\r\n';
+  const { api, requests } = setup(
+    new Error("private"),
+    version,
+    new Response(`: ready\n\nevent: future\ndata: text\n\n${frame}${frame}`),
+    new Response("Not Found", { status: 404 }),
+  );
+  await expect(api.publish(draftId, publish)).rejects.toThrow(ServerError);
+  expect(requests).toHaveLength(1);
+  expect(await api.publish(draftId, publish)).toEqual(version);
+  const events = await Array.fromAsync(api.events(4));
+  const oldServerEnabled = await api.available();
+  const writes = requests.filter((r) => r.method === "POST");
+  const requestsWithNewKey = writes.filter(
+    (r) => (r.body as typeof publish).requestId !== publish.requestId,
+  ).length;
+  const appliedTwice = events.length > 1;
+  expect([requestsWithNewKey, appliedTwice, oldServerEnabled]).toEqual([0, false, false]);
+  expect(events).toEqual([{ automationId, kind: "published", seq: 5 }]);
+  expect(writes.map((r) => r.body)).toEqual([publish, publish]);
+  expect(requests.map((r) => r.path)).toEqual([
+    `${root}/drafts/d%231/publish`,
+    `${root}/drafts/d%231/publish`,
+    `${root}/events?after=4`,
+    root,
+  ]);
+  expect(requests.every((r) => r.auth === "Bearer mock")).toBe(true);
+});
+
+test("снимок, каталог, детали, версии и история проверяют контекст и кодируют сегменты", async () => {
+  const card = {
+    type: "manual",
+    version: 1,
+    title: "Вручную",
+    category: "start",
+    trigger: true,
+    ports: ["out"],
+    requires: [],
+  };
+  const run = {
+    runId: "r",
+    automationId,
+    version: 1,
+    status: "running",
+    startedAt: 4,
+    finishedAt: null,
+  };
+  const details = { definition, draft, published: null };
+  const { api, requests } = setup(
+    snapshot,
+    { items: [card] },
+    details,
+    { versions: [version] },
+    { runs: [run] },
+    snapshot,
+  );
+  expect(await api.snapshot()).toEqual(snapshot);
+  expect(await api.catalog()).toEqual([card]);
+  expect(await api.details(automationId)).toEqual(details);
+  expect(await api.versions(automationId)).toEqual([version]);
+  expect(await api.runs(automationId)).toEqual([run]);
+  await api.snapshot({ search: "a b", offset: 50 });
+  expect(requests.map((r) => [r.method, r.path])).toEqual(
+    ["", "/catalog", "/a%3F1", "/a%3F1/versions", "/a%3F1/runs", "?search=a+b&offset=50"].map(
+      (p) => ["GET", root + p],
+    ),
+  );
+});
+
+test("создание, правка, проверка, проба и действия не теряют ревизии и ключи", async () => {
+  const create = {
+    title: draft.title,
+    requestId: "c",
+    baseVersion: 0,
+    expectedRevision: 0,
+    expectedDraftRevision: 0,
+    content,
+  };
+  const edit = { ...create, ...review, requestId: "e" };
+  const run = { action: "run", requestId: "r", expectedRevision: 2 } as const;
+  const rollback = {
+    action: "rollback",
+    requestId: "b",
+    expectedRevision: 2,
+    fromVersion: 1,
+  } as const;
+  const { api, requests } = setup(
+    draft,
+    { ...draft, revision: 2 },
+    validation,
+    validation,
+    { ok: true, runId: "r1" },
+    draft,
+    { ok: true },
+  );
+  expect(await api.createDraft(create)).toEqual(draft);
+  expect((await api.updateDraft(draftId, edit)).revision).toBe(2);
+  expect(await api.validate(draftId, review)).toEqual(validation);
+  expect(await api.preview(draftId, review)).toEqual(validation);
+  expect(await api.action(automationId, run)).toEqual({ ok: true, runId: "r1" });
+  expect(await api.action(automationId, rollback)).toEqual(draft);
+  const pause = { ...run, action: "pause", requestId: "p" } as const;
+  expect(await api.action(automationId, pause)).toEqual({ ok: true });
+  expect(requests.map((r) => [r.method, r.path.slice(root.length), r.body])).toEqual([
+    ["POST", "/drafts", create],
+    ["PATCH", "/drafts/d%231", edit],
+    ["POST", "/drafts/d%231/validate", review],
+    ["POST", "/drafts/d%231/preview", review],
+    ["POST", "/a%3F1/actions", run],
+    ["POST", "/a%3F1/actions", rollback],
+    ["POST", "/a%3F1/actions", pause],
+  ]);
+});
+
+test("409 и 422 сохраняют машинные данные, но не текст сервера. Нет повтора устаревшей команды", async () => {
+  const { api, requests } = setup(
+    Response.json({ error: "changed", detail: "private" }, { status: 409 }),
+    Response.json(
+      { error: "invalid_graph", nodeId: "n", field: "port", detail: "private" },
+      { status: 422 },
+    ),
+    new Response("private", { status: 502 }),
+    new Response("{private"),
+  );
+  const errors = [];
+  for (let i = 0; i < 4; i++) {
+    const e = await api.publish(draftId, publish).catch((error) => error);
+    expect(e).toBeInstanceOf(ServerError);
+    expect(String(e) + JSON.stringify(e)).not.toContain("private");
+    errors.push(e);
+  }
+  expect(errors[0]).toMatchObject({ status: 409, code: "changed" });
+  expect(errors[1]).toMatchObject({
+    status: 422,
+    code: "invalid_graph",
+    nodeId: "n",
+    field: "port",
+  });
+  expect(requests).toHaveLength(4);
+});
+
+test("строгая граница перед fetch и при ответе, включая чужую сессию и откат", async () => {
+  const { api, requests } = setup(
+    { ...snapshot, items: [{ ...definition, sessionId: "other" }] },
+    { definition, draft: { ...draft, automationId: "other" }, published: null },
+    {
+      runs: [
+        {
+          runId: "r",
+          automationId: "other",
+          version: 1,
+          status: "done",
+          startedAt: 1,
+          finishedAt: 2,
+        },
+      ],
+    },
+    { ...version, sessionId: "other" },
+    { ok: true },
+    draft,
+    { ok: true, runId: null },
+    { items: [{}] },
+  );
+  await expect(api.details("..")).rejects.toThrow(ServerError);
+  await expect(api.snapshot({ offset: -1 })).rejects.toThrow(ServerError);
+  await expect(api.publish(draftId, { ...publish, requestId: "" })).rejects.toThrow(ServerError);
+  await expect(api.validate(draftId, { ...review, expectedDraftRevision: -1 })).rejects.toThrow(
+    ServerError,
+  );
+  await expect(
+    api.publish(draftId, { ...publish, owner: "other" } as typeof publish),
+  ).rejects.toThrow(ServerError);
+  await expect(api.events(-1).next()).rejects.toThrow(ServerError);
+  expect(requests).toHaveLength(0);
+  const cmd = { expectedRevision: 2, requestId: "r" };
+  await expect(api.snapshot()).rejects.toThrow(ServerError);
+  await expect(api.details(automationId)).rejects.toThrow(ServerError);
+  await expect(api.runs(automationId)).rejects.toThrow(ServerError);
+  await expect(api.publish(draftId, publish)).rejects.toThrow(ServerError);
+  await expect(
+    api.action(automationId, { ...cmd, action: "rollback", fromVersion: 1 }),
+  ).rejects.toThrow(ServerError);
+  await expect(api.action(automationId, { ...cmd, action: "pause" })).rejects.toThrow(ServerError);
+  await expect(api.action(automationId, { ...cmd, action: "run" })).rejects.toThrow(ServerError);
+  await expect(api.catalog()).rejects.toThrow(ServerError);
+});
+
+test("SSE допускает reset меньшего номера, отвергает оборванный кадр и поддерживает отмену", async () => {
+  const { api, client, requests } = setup(
+    new Response('event: automation\ndata: {"automationId":"all","kind":"reset","seq":0}\n\n'),
+    new Response("event: automation\ndata: {private"),
+  );
+  expect(await Array.fromAsync(api.events(99))).toEqual([
+    { automationId: "all", kind: "reset", seq: 0 },
+  ]);
+  await expect(api.events().next()).rejects.toThrow(ServerError);
+  expect(await Array.fromAsync(api.events(0, AbortSignal.abort()))).toEqual([]);
+  await expect(api.catalog(AbortSignal.abort())).rejects.toThrow(ServerError);
+  await client.close();
+  await expect(api.snapshot()).rejects.toThrow(ServerError);
+  expect(requests).toHaveLength(2);
+});
+
+test("доступность определяется маршрутом автоматизаций, недоступный чат и выключенная функция дают 404", async () => {
+  const client = new LunaClient({
+    baseUrl: "http://luna.test",
+    token: "test",
+    fetch: async (url) => {
+      const path = new URL(url).pathname;
+      if (path === "/health") return Response.json({ ok: true, protocol: 1, version: "1.0" });
+      if (path === root) return Response.json(snapshot);
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  expect(await client.automations(sessionId).available()).toBe(true);
+  expect(await client.automations("unavailable").available()).toBe(false);
+});
