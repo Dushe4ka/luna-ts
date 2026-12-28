@@ -8,6 +8,7 @@ import {
   AutomationRunner,
   type AutomationRunSpec,
   AutomationRuns,
+  type AutomationStep,
   AutomationStoreError,
   AutomationWaits,
   type AutomationWindow,
@@ -399,13 +400,69 @@ export class AutomationExecution {
         committed?.();
       } catch {
         this.state.log.transaction(() => {
-          this.runner.commitStep(lease, { status: "failed" });
+          this.failure(lease, "step_failed");
           this.settle(lease);
         });
       }
       this.events.append(lease.run.sessionId, lease.run.automationId, "run");
     }
     this.kick();
+  }
+  /** Account for paths cut short before a join or collection without executing intervening nodes. */
+  private interrupted(lease: AutomationLease, reason: "filtered" | "failed") {
+    const { run, step } = lease;
+    const nodes = this.state.log.automations().version(run.sessionId, run.automationId, run.version)
+      ?.content.graph;
+    if (!nodes) return [];
+    const stack = Array.isArray(step.state) ? step.state : [];
+    const inFork = stack.some(
+      (f) => f && typeof f === "object" && "kind" in f && f.kind === "fork",
+    );
+    const paths = new Set([step.nodeId]);
+    const next: AutomationStep[] = [];
+    for (const id of paths) {
+      const node = nodes.nodes.find((n) => n.nodeId === id);
+      if (!node) continue;
+      if (id !== step.nodeId && node.type === "join" && inFork) {
+        next.push({
+          nodeId: id,
+          stepId: token(step.stepId, id, reason),
+          input: step.input,
+          branch: reason,
+          state: stack,
+        });
+        continue;
+      }
+      if (id !== step.nodeId && node.type === "collect") {
+        const group = this.groups.acceptMember(
+          {
+            automationId: run.automationId,
+            version: run.version,
+            scope: run.sessionId,
+            recipient: "chat",
+            key: "null",
+            runId: run.runId,
+            policy: windowFor(node),
+            nodeId: id,
+            strict: node.config.strict === true,
+          },
+          step.input,
+          Date.now(),
+          reason === "failed" ? "failed" : "skipped",
+          step.stepId,
+        );
+        if (group.due !== null) this.waits.enqueue({ id: group.id, kind: "group", at: group.due });
+        continue;
+      }
+      for (const edge of nodes.edges)
+        if (edge.from.nodeId === id && edge.from.port !== "error") paths.add(edge.to.nodeId);
+    }
+    return next;
+  }
+  private failure(lease: AutomationLease, code: string) {
+    if (!this.runner.isCurrent(lease)) return;
+    const next = this.interrupted(lease, "failed");
+    this.runner.commitStep(lease, { status: "failed", result: { code }, next });
   }
   private settle(lease: AutomationLease) {
     if (this.runs.run(lease.runId)?.finishedAt == null) return;
@@ -487,8 +544,7 @@ export class AutomationExecution {
         }
         const done =
           out.status === "succeeded" ? this.execute(lease, prepared, out.result) : undefined;
-        if (out.status !== "succeeded")
-          this.runner.commitStep(lease, { status: "failed", result: { code: out.failure.code } });
+        if (out.status !== "succeeded") this.failure(lease, out.failure.code);
         this.settle(lease);
         return done;
       });
@@ -561,6 +617,8 @@ export class AutomationExecution {
       return;
     }
     const route = this.control.route(lease, node, plan, inputs, value, "out");
+    if (route.skip && !route.next.length && node.type === "filter")
+      (route.next as AutomationStep[]).push(...this.interrupted(lease, "filtered"));
     const text = inputs.text ?? node.config.text;
     const notify = node.type === "notify";
     if (notify && (typeof text !== "string" || !text.trim() || text.length > 16384))

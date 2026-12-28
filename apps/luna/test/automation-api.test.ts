@@ -375,3 +375,54 @@ test("a folder is observed on shared deadlines, only a stable new file fires", a
   await tick();
   expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
 });
+test("strict collection holds a partial group when a required value is missing", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      {
+        ...block("check", "if"),
+        inputs: { condition: { kind: "field", nodeId: "start", field: "pass" } },
+      },
+      block("batch", "collect", { strict: true }),
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "check"), edge("check", "batch", "yes"), edge("batch", "message")],
+  });
+  const res = await request(`/${id}/actions`, {
+    action: "run",
+    expectedRevision: 2,
+    requestId: "one",
+    items: Array.from({ length: 10 }, (_, n) => ({
+      id: String(n),
+      fields: n === 8 ? {} : { pass: true },
+    })),
+  });
+  expect(res.status).toBe(200);
+  for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+  const get = (sql: string) => app.state.log.automationStore((db) => db.query(sql).all());
+  expect(get("SELECT count,state,failed FROM automation_groups")).toEqual([
+    { count: 9, state: "hold", failed: 1 },
+  ]);
+  expect(get("SELECT * FROM events WHERE type='luna_notice'")).toHaveLength(0);
+});
+test("a filtered branch cannot leave its sibling waiting for join", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("fork", "parallel", { branches: ["a", "b"] }),
+      { ...block("a", "filter"), inputs: { condition: { kind: "literal", value: false } } },
+      block("b", "transform"),
+      block("merge", "join"),
+      content.graph.nodes[1],
+    ],
+    edges: [
+      edge("start", "fork"),
+      edge("fork", "a", "a"),
+      edge("fork", "b", "b"),
+      edge("a", "merge"),
+      edge("b", "merge"),
+      edge("merge", "message"),
+    ],
+  });
+  expect(await countNotices(id)).toHaveLength(1);
+});

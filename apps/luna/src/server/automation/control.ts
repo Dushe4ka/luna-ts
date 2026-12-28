@@ -57,7 +57,15 @@ export class AutomationControl {
     const join: JoinState = row
       ? JSON.parse(row.body)
       : openJoin(mode === "first" || mode === "each" ? mode : "all", fork.active, fork.active);
-    const result = joinArrival(join, fork.branch, { value: lease.step.input.fields });
+    const result = joinArrival(
+      join,
+      fork.branch,
+      lease.step.branch === "filtered"
+        ? { skipped: true }
+        : lease.step.branch === "failed"
+          ? { error: "branch_failed" }
+          : { value: lease.step.input.fields },
+    );
     this.db.run("INSERT OR REPLACE INTO automation_join VALUES(?,?,?)", [
       runId,
       id,
@@ -143,6 +151,10 @@ export class AutomationControl {
     if (node.type === "join" && top?.kind === "fork") {
       const arrival = this.arrive(lease, node, top);
       if (!arrival) return { next: [], joinPending: true, skip: false, value: null };
+      if (!arrival.values.length) {
+        if (arrival.failed.length) throw Error("all_branches_failed");
+        return { next: [], joinPending: false, skip: true, value: null };
+      }
       frames.pop();
       abort = arrival.abort;
       value = { values: arrival.values, failed: arrival.failed };

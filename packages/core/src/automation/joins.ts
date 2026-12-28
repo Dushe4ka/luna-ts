@@ -1,6 +1,6 @@
 import type { AutomationValue } from "@luna/protocol";
 
-type Arrival = { value: AutomationValue } | { error: string };
+type Arrival = { value: AutomationValue } | { error: string } | { skipped: true };
 export interface JoinState {
   mode: "all" | "first" | "each";
   active: string[];
@@ -45,7 +45,7 @@ export function joinArrival(state: JoinState, branch: string, result: Arrival) {
     const entry = arrived.get(id);
     if (!entry) cancel.push(id);
     else if ("error" in entry) failed.push(id);
-    else values.push(entry.value);
+    else if ("value" in entry) values.push(entry.value);
   }
   return { continuation: state.mode === "each" ? branch : "joined", values, failed, cancel };
 }
