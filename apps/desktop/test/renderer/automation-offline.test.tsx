@@ -160,3 +160,49 @@ test("перезапуск мастера возвращает сессию пл
   expect(created).toEqual(["/first", "/other", "/first"]);
   expect(checked).toEqual(["planner-1", "planner-1", "planner-1"]);
 });
+
+test("смена личной папки при создании не сохраняет ID под прежним путём", async () => {
+  const oldDir = "/before-change";
+  const newDir = "/after-change";
+  let dir = oldDir;
+  const requests: (string | undefined)[] = [];
+  const client = {
+    getSettings: async () => ({
+      provider: "openai",
+      model: null,
+      providers: [],
+      offline: true,
+      personal_dir: dir,
+    }),
+    createPersonalSession: async ({
+      expectedPersonalDir,
+    }: {
+      expectedPersonalDir?: string;
+    } = {}) => {
+      requests.push(expectedPersonalDir);
+      dir = newDir;
+      if (expectedPersonalDir && expectedPersonalDir !== dir)
+        throw new ServerError("private-response", { status: 409, code: "personal_dir_changed" });
+      return { id: "new-session", workdir: dir };
+    },
+    planner: async () => ({ tasks: [], history: [] }),
+    channels: async () => ({ state: "closed", projects: [] }),
+  } as unknown as LunaClient;
+  const view = render(
+    <Wizard client={client} bridge={{ platform: "darwin" } as LunaBridge} onDone={() => {}} />,
+  );
+  const open = await view.findByRole("button", { name: "Открыть планировщик без модели" });
+  await act(async () => {
+    fireEvent.click(open);
+  });
+  expect(requests).toEqual([oldDir]);
+  expect(window.localStorage.getItem(`luna.planner.session:${oldDir}`)).toBeNull();
+  expect(view.queryByRole("region", { name: "Планировщик" })).toBeNull();
+  expect(view.getByRole("alert").textContent).toContain("Личная папка изменилась");
+  expect(view.getByRole("alert").textContent).not.toContain("private-response");
+  fireEvent.click(open);
+  await view.findByRole("region", { name: "Планировщик" });
+  expect(requests).toEqual([oldDir, newDir]);
+  expect(window.localStorage.getItem(`luna.planner.session:${oldDir}`)).toBeNull();
+  expect(window.localStorage.getItem(`luna.planner.session:${newDir}`)).toBe("new-session");
+});

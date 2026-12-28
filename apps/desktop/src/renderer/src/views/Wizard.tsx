@@ -50,7 +50,7 @@ async function openPersonalPlanner(client: LunaClient, dir: string) {
       if (!(error instanceof ServerError && error.status === 404)) throw error;
     }
   }
-  const created = await client.createPersonalSession();
+  const created = await client.createPersonalSession({ expectedPersonalDir: dir });
   window.localStorage.setItem(key, created.id);
   return created.id;
 }
@@ -136,7 +136,8 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
     setBusy(true);
     setOutcome(null);
     try {
-      const dir = (settings ?? (await client.getSettings())).personal_dir ?? null;
+      // Папка могла смениться в другом окне, в том числе после отказа при создании.
+      const dir = (await client.getSettings()).personal_dir ?? null;
       const id = dir
         ? await openPersonalPlanner(client, dir)
         : lastSession.current?.dir === dir
@@ -145,10 +146,13 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
       setConfigureModel(false);
       lastSession.current = { dir, id };
       setPlannerSession(id);
-    } catch {
+    } catch (error) {
       setOutcome({
         kind: "error",
-        text: "Не удалось открыть планировщик. Проверьте локальный сервер Luna.",
+        text:
+          error instanceof ServerError && error.code === "personal_dir_changed"
+            ? "Личная папка изменилась. Откройте планировщик ещё раз."
+            : "Не удалось открыть планировщик. Проверьте локальный сервер Luna.",
       });
     } finally {
       setBusy(false);
