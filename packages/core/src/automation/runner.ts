@@ -6,6 +6,7 @@ import type {
   AutomationValue,
 } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
+import { historyFor } from "../store/automation-history.ts";
 import type { AutomationRuns } from "../store/automation-runs.ts";
 
 export interface RunSpec {
@@ -193,7 +194,15 @@ export class AutomationRunner {
   }
 
   cancel(runId: string): boolean {
-    if (!this.runs.write((tx) => tx.cancel(runId, this.options.now()))) return false;
+    if (
+      !this.runs.write((tx) => {
+        if (!tx.cancel(runId, this.options.now())) return false;
+        const run = this.runs.run(runId);
+        if (run) historyFor(this.runs)?.finished(run);
+        return true;
+      })
+    )
+      return false;
     // Сигнал может синхронно вызвать обработчик. Посылаем его после COMMIT.
     if (!this.runs.inTransaction) this.runs.signals.cancel(runId);
     else {
@@ -336,6 +345,16 @@ export class AutomationRunner {
         if (step.effectKey === null) return false;
         tx.uncertain(step, now);
       } else tx.finish(step, outcome, now);
+      const history = historyFor(this.runs);
+      const run = history && this.runs.run(step.runId);
+      if (run)
+        history.committed(
+          run,
+          step,
+          outcome,
+          now,
+          Math.max(0, now - lease.expiresAt + this.leaseMs),
+        );
       return true;
     });
     if (accepted) this.runs.signals.release(lease);

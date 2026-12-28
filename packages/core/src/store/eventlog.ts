@@ -5,6 +5,7 @@ import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { AutomationStore } from "./automation.ts";
+import { AutomationHistory } from "./automation-history.ts";
 import { initAutomationSchema } from "./automation-schema.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { ChannelStore } from "./channel.ts";
@@ -218,12 +219,20 @@ export class EventLog {
     return this.schedules;
   }
 
+  private history?: AutomationHistory;
+
+  automationHistory(): AutomationHistory {
+    this.history ??= new AutomationHistory(this.db);
+    return this.history;
+  }
+
   automations(): AutomationStore {
     return this.automationDefinitions;
   }
 
   /** Хранилища автоматизаций участвуют в общей транзакции и не закрывают соединение. */
   automationStore<T>(factory: (db: Database) => T): T {
+    this.automationHistory();
     return factory(this.db);
   }
 
