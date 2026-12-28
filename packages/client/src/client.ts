@@ -423,8 +423,13 @@ export class LunaClient {
   /** Изолированные команды и поток автоматизаций одного чата. */
   automations(sessionId: string): AutomationsClient {
     return new AutomationsClient(sessionId, {
-      request: (method, path, spec, signal) =>
-        this.json(method, path, { ...spec, mapError: automationError }, REQUEST_TIMEOUT_MS, signal),
+      request: async (method, path, { array, ...spec }, signal) => {
+        const request = { ...spec, mapError: automationError };
+        if (!array) return this.json(method, path, request, REQUEST_TIMEOUT_MS, signal);
+        // Сравнение блоков возвращает массив полей на верхнем уровне.
+        const { text } = await this.requestText(method, path, request, REQUEST_TIMEOUT_MS, signal);
+        return { items: JSON.parse(text) };
+      },
       stream: (path, after, signal) =>
         this.openStream(
           "GET",

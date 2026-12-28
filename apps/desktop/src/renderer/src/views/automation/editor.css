@@ -298,3 +298,37 @@
 .dialog:has(.ae-review) .dialog__actions button {
   min-height: 44px;
 }
+
+.ae .ae-trial-options {
+  display: grid;
+  min-inline-size: 0;
+  margin: var(--space-2) 0;
+  padding: var(--space-2) 0;
+  gap: var(--space-2);
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.ae-trial-options legend {
+  color: var(--text-2);
+  padding-right: var(--space-2);
+}
+.ae-trial-options p {
+  margin: 0;
+}
+.ae .ae-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  padding-inline: var(--space-2);
+  cursor: pointer;
+}
+.ae .ae-check input {
+  flex: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  width: 18px;
+  height: 18px;
+}

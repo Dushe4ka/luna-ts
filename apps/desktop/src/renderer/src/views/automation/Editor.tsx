@@ -449,9 +449,15 @@ export function AutomationEditor({
     opened.current?.id === selectedId &&
     opened.current?.sessionId === sessionId;
   const ready = useRef<string | null>(null);
-  const key = JSON.stringify([sessionId, selectedId, draftId]);
+  // Назначение серверного ID после POST не открывает новый редактор.
+  // Пока загружается карточка, оставляем на месте ввод, выделение и стек отмены.
+  const created = useRef<{ sessionId: string; id: string } | null>(null);
+  const adopted =
+    !draftId && created.current?.sessionId === sessionId && created.current.id === selectedId;
+  const key = JSON.stringify([sessionId, adopted ? null : selectedId, draftId]);
   const waiting =
-    (draftId && !same && details?.draft?.draftId !== draftId) || (selectedId && !details);
+    (draftId && !same && details?.draft?.draftId !== draftId) ||
+    (selectedId && !details && !adopted);
   useEffect(() => {
     if (enabled && !waiting) ready.current = key;
   }, [enabled, waiting, key]);
@@ -490,6 +496,10 @@ export function AutomationEditor({
       reconnecting={reconnecting}
       store={store}
       initial={initial}
+      onCreated={(id) => {
+        created.current = { sessionId, id };
+        return store.select(id);
+      }}
       renderTools={renderTools}
       close={onClose}
       error={error}
@@ -524,12 +534,14 @@ function Workspace({
   store,
   renderTools,
   initial,
+  onCreated,
   close,
   error,
 }: {
   store: AutomationsStore;
   reconnecting: boolean;
   initial: Draft;
+  onCreated: (id: string) => Promise<void>;
   renderTools: EditorProps["renderTools"];
   close: (() => void) | undefined;
   error: string | null;
@@ -659,6 +671,7 @@ function Workspace({
       );
       setSaved(result);
       setFrame({ ...frame, draft: result });
+      if (!saved.automationId) await onCreated(result.automationId);
       setStatus("Черновик сохранён");
     } catch {
       setStatus("Черновик не сохранён. Проверьте параметры и версию.");

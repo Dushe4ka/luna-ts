@@ -200,6 +200,136 @@ const actions = {
   cancel: "Остановить запуск",
   retry: "Повторить с новым входом",
 };
+function retryInput(step: AutomationHistoryStep) {
+  const data = step.replay;
+  if (!data?.digest || data.expiresAt <= Date.now()) return;
+  const n = Number(data.version);
+  const version =
+    Number.isSafeInteger(n) && n >= 0 && String(n) === data.version ? n : data.version;
+  // Отправляем только сохранённый вход. Сервер проверяет исходную версию и
+  // контрольную сумму. Никогда не подменяем отказ командой replaceStep.
+  return AutomationItem.safeParse({ id: data.ref, fields: step.input, version }).data;
+}
+
+function RetrySelection({
+  store,
+  run,
+  onChoose,
+  disabled,
+}: {
+  store: AutomationsStore;
+  run: AutomationRunDetails;
+  onChoose: (items: AutomationItem[]) => void;
+  disabled: boolean;
+}) {
+  const { details } = useAutomations(store);
+  const [selected, setSelected] = useState<string[]>([]);
+  const read = useCallback(
+    async (api: AutomationsClient, id: string, signal: AbortSignal) => {
+      const rows: AutomationHistoryStep[] = [];
+      let before: number | undefined;
+      do {
+        const page = await api.runDetails(
+          id,
+          run.runId,
+          { status: "failed", limit: 100, ...(before ? { before } : {}) },
+          signal,
+        );
+        if (
+          page.version !== run.version ||
+          page.status !== run.status ||
+          (before && page.next && page.next >= before)
+        )
+          throw Error();
+        rows.push(...page.items.filter((s) => s.status === "failed"));
+        before = page.next;
+      } while (before && rows.length < 500);
+      return { rows, more: !!before };
+    },
+    [run.runId, run.status, run.version],
+  );
+  const { data, error, refresh } = useInspection(store, read);
+  if (error)
+    return (
+      <p role="alert">
+        Не удалось получить список ошибок.{" "}
+        <button type="button" onClick={refresh}>
+          Обновить список
+        </button>
+      </p>
+    );
+  if (!data) return <p role="status">Проверяю неуспешные объекты…</p>;
+  const types = new Set(
+    details?.published?.graph.nodes.filter((n) => repeatable.has(n.type)).map((n) => n.nodeId),
+  );
+  const seen = new Set<string>();
+  const duplicate = new Set<string>();
+  for (const row of data.rows) {
+    const id = row.replay?.ref;
+    if (!id) continue;
+    if (seen.has(id)) duplicate.add(id);
+    seen.add(id);
+  }
+  const options = data.rows.flatMap((s) => {
+    if (!types.has(s.nodeId)) return [];
+    const item = retryInput(s);
+    return item && !duplicate.has(item.id) ? [{ item, nodeId: s.nodeId }] : [];
+  });
+  const chosen = options.filter((o) => selected.includes(o.item.id)).map((o) => o.item);
+  const all = chosen.length === options.length;
+  return (
+    <fieldset disabled={disabled} style={{ minWidth: 0, border: 0, padding: 0 }}>
+      <legend>Неуспешные объекты</legend>
+      {data.more && <p>Показаны последние 500 ошибок.</p>}
+      {options.length < data.rows.length && (
+        <small>
+          Часть шагов нельзя повторить. Проверьте тип шага и доступность исходного входа.
+        </small>
+      )}
+      {!options.length ? (
+        <p>Нет доступных объектов для повтора.</p>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => setSelected(all ? [] : options.map((o) => o.item.id))}
+          >
+            {all ? "Снять выбор" : `Выбрать все · ${options.length}`}
+          </button>
+          <div style={{ maxHeight: "15rem", overflow: "auto" }}>
+            {options.map(({ item, nodeId }) => (
+              <label key={item.id} className="ae-check">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(item.id)}
+                  onChange={(e) =>
+                    setSelected(
+                      e.currentTarget.checked
+                        ? [...selected, item.id]
+                        : selected.filter((id) => id !== item.id),
+                    )
+                  }
+                />
+                <span>
+                  {item.id} · {nodeId}
+                </span>
+              </label>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={!chosen.length}
+            onClick={() => onChoose(chosen)}
+          >
+            Повторить {chosen.length}
+          </button>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 function RunControls({
   store,
   run,
@@ -215,9 +345,12 @@ function RunControls({
   const [pending, setPending] = useState<AutomationControlCommand>();
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
+  const [choosing, setChoosing] = useState(false);
   const [target, setTarget] = useState("");
   const lock = useRef(false);
   const { runId, automationId, version } = run;
+  if (details?.definition.state === "archived" || details?.definition.state === "attention")
+    return null;
   const live = run.finishedAt === null && run.status !== "uncertain";
   const failed = run.items.filter(
     (i) =>
@@ -227,7 +360,8 @@ function RunControls({
   const retry =
     (run.status === "failed" || run.status === "partial") &&
     details?.definition.currentVersion === version &&
-    failed.length > 0;
+    !!details.published &&
+    run.failed > 0;
   function replacement() {
     try {
       return AutomationItem.safeParse(JSON.parse(text)).data;
@@ -253,7 +387,11 @@ function RunControls({
       void store.sync();
       refresh();
     } catch {
-      setMessage("Действие не подтверждено. Обновите журнал и проверьте состояние перед повтором.");
+      setMessage(
+        pending.action === "retry"
+          ? "Сервер не подтвердил повтор. Проверьте исходные данные, версию и предыдущие попытки."
+          : "Действие не подтверждено. Обновите журнал и проверьте состояние перед повтором.",
+      );
     } finally {
       lock.current = false;
       setBusy(false);
@@ -283,6 +421,26 @@ function RunControls({
         </div>
       )}
       {retry && (
+        <>
+          <button
+            type="button"
+            disabled={busy}
+            aria-expanded={choosing}
+            onClick={() => setChoosing(!choosing)}
+          >
+            {choosing ? "Скрыть выбор" : "Выбрать объекты для повтора"}
+          </button>
+          {choosing && (
+            <RetrySelection
+              store={store}
+              run={run}
+              disabled={busy}
+              onChoose={(items) => setPending({ version, action: "retry", items })}
+            />
+          )}
+        </>
+      )}
+      {retry && failed.length > 0 && (
         <details>
           <summary>Повторить неудачный шаг</summary>
           <small>
@@ -320,8 +478,16 @@ function RunControls({
       )}
       {pending && (
         <ConfirmDialog
-          title={`${actions[pending.action]}?`}
-          confirmLabel={actions[pending.action]}
+          title={
+            pending.action === "retry" && !pending.replaceStep
+              ? `Повторить объекты · ${pending.items.length}?`
+              : `${actions[pending.action]}?`
+          }
+          confirmLabel={
+            pending.action === "retry" && !pending.replaceStep
+              ? "Подтвердить повтор"
+              : actions[pending.action]
+          }
           confirmDisabled={busy}
           onCancel={() => {
             if (!busy) setPending(undefined);
@@ -340,11 +506,16 @@ function RunControls({
                   модели.
                 </p>
               )}
-              {pending.action === "retry" && (
-                <p>
-                  Шаг {target} · Новый объект {input?.id}
-                </p>
-              )}
+              {pending.action === "retry" &&
+                (pending.replaceStep ? (
+                  <p>
+                    Шаг {pending.replaceStep} · Новый объект {pending.items[0]?.id}
+                  </p>
+                ) : (
+                  <p style={{ overflowWrap: "anywhere", maxHeight: "10rem", overflow: "auto" }}>
+                    Объекты · {pending.items.map((i) => i.id).join(", ")}
+                  </p>
+                ))}
             </>
           }
         />

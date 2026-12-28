@@ -16,6 +16,8 @@ import {
   AutomationValidation,
   AutomationValue,
   AutomationVersionRef,
+  BlockDraft,
+  BlockRef,
   parseSse,
 } from "@luna/protocol";
 import { decode, type JsonObject, ServerError } from "./sse.ts";
@@ -46,7 +48,7 @@ interface Transport {
   request(
     method: "GET" | "POST" | "PATCH",
     path: string,
-    spec: { query?: Record<string, string>; body?: JsonObject },
+    spec: { query?: Record<string, string>; body?: JsonObject; array?: boolean },
     signal?: AbortSignal,
   ): Promise<JsonObject>;
   stream(path: string, after: Seq, signal?: AbortSignal): AsyncIterable<AutomationUpdate>;
@@ -131,6 +133,17 @@ export async function* readAutomationEvents(body: ReadableStream<Uint8Array>, st
     if (message.event !== "automation") continue;
     yield checked(AutomationUpdate, decode(message.data, "automation event", status));
   }
+}
+
+export type AutomationPauseTarget = Pick<
+  AutomationActionRequest,
+  "expectedRevision" | "requestId"
+> & { automationId: string };
+export interface AutomationApproval {
+  stepId: string;
+  reviewId: string;
+  revision: number;
+  decision: "approve" | "reject";
 }
 
 const cards = AutomationCard.array();
@@ -334,6 +347,118 @@ export class AutomationsClient {
     return checked(cards, data.items);
   }
 
+  async refreshCatalog(input: { confirmed: true; type: string }, signal?: AbortSignal) {
+    if (input.confirmed !== true) invalid();
+    const body = { confirmed: true, type: checked(AutomationId, input.type) };
+    const data = await this.request("POST", `${this.root}/catalog/refresh`, { body }, signal);
+    return checked(cards, data.items);
+  }
+
+  async library(signal?: AbortSignal) {
+    const data = await this.request("GET", `${this.root}/library`, {}, signal);
+    return checked(base.pick({}).extend({ ref: BlockRef, draft: BlockDraft }).array(), data.items);
+  }
+
+  async publishBlock(
+    input: { draft: BlockDraft; previous?: BlockRef; confirmed: true },
+    signal?: AbortSignal,
+  ) {
+    if (input.confirmed !== true) invalid();
+    const previous = input.previous === undefined ? undefined : checked(BlockRef, input.previous);
+    const body = {
+      confirmed: true,
+      draft: checked(BlockDraft, input.draft),
+      ...(previous ? { previous } : {}),
+    };
+    const result = checked(
+      BlockRef,
+      await this.request("POST", `${this.root}/library/publish`, { body }, signal),
+    );
+    if (
+      (previous && result.blockId !== previous.blockId) ||
+      result.version !== (previous?.version ?? 0) + 1
+    )
+      invalid();
+    return result;
+  }
+
+  async compareBlocks(from: BlockRef, to: BlockRef, signal?: AbortSignal) {
+    const body = { from: checked(BlockRef, from), to: checked(BlockRef, to) };
+    if (body.from.blockId !== body.to.blockId) invalid();
+    const data = await this.request(
+      "POST",
+      `${this.root}/library/compare`,
+      { body, array: true },
+      signal,
+    );
+    return checked(BlockDraft.keyof().array(), data.items);
+  }
+
+  async blockUsages(ref: BlockRef, signal?: AbortSignal) {
+    const data = await this.request(
+      "POST",
+      `${this.root}/library/usages`,
+      { body: { ref: checked(BlockRef, ref) } },
+      signal,
+    );
+    return checked(AutomationId.array(), data.items);
+  }
+
+  async rollbackBlock(input: { ref: BlockRef; confirmed: true }, signal?: AbortSignal) {
+    if (input.confirmed !== true) invalid();
+    const body = { confirmed: true, ref: checked(BlockRef, input.ref) };
+    return checked(
+      BlockDraft,
+      await this.request("POST", `${this.root}/library/rollback`, { body }, signal),
+    );
+  }
+
+  async resolveApproval(runId: string, input: AutomationApproval, signal?: AbortSignal) {
+    const { stepId, reviewId, revision, decision } = input;
+    if (decision !== "approve" && decision !== "reject") invalid();
+    const body = {
+      stepId: checked(AutomationId, stepId),
+      reviewId: checked(AutomationId, reviewId),
+      revision: checked(count, revision),
+      decision,
+    };
+    const result = await this.request(
+      "POST",
+      `${this.root}/approvals/${segment(runId)}`,
+      { body },
+      signal,
+    );
+    if (result.ok !== true || result.runId !== runId) invalid();
+    return { ok: true as const, runId };
+  }
+
+  /** Только явно выбранные версии. При ошибке прекращаем запись без автоповтора. */
+  async pauseAll(
+    input: { confirmed: true; items: readonly AutomationPauseTarget[] },
+    signal?: AbortSignal,
+  ) {
+    if (input.confirmed !== true || !input.items.length) invalid();
+    const commands = input.items.map(({ automationId, expectedRevision, requestId }) => {
+      segment(automationId);
+      return {
+        automationId,
+        expectedRevision: checked(count, expectedRevision),
+        requestId: checked(AutomationId, requestId),
+      };
+    });
+    if (
+      new Set(commands.map((c) => c.automationId)).size !== commands.length ||
+      new Set(commands.map((c) => c.requestId)).size !== commands.length
+    )
+      invalid();
+    const paused: string[] = [];
+    for (const { automationId, ...request } of commands) {
+      await this.action(automationId, { ...request, action: "pause" }, signal);
+      paused.push(automationId);
+    }
+    return { paused };
+  }
+
   private scoped<T extends { sessionId: string; automationId: string }>(item: T, id?: string): T {
     if (item.sessionId !== this.sessionId || (id !== undefined && item.automationId !== id))
       invalid();
@@ -443,12 +568,23 @@ export class AutomationsClient {
     if (command.draftRevision !== undefined) checked(count.positive(), command.draftRevision);
     if (command.input) checked(AutomationItem, command.input);
     if (
-      command.model &&
-      (command.model.consent !== true ||
-        !command.model.fields.length ||
-        command.model.fields.length > 64)
+      (command.model || command.read) &&
+      (command.draftRevision !== undefined || command.version === 0)
     )
       invalid();
+    if (command.read) {
+      if (command.id || !command.source) invalid();
+      checked(AutomationId, command.source);
+      checked(AutomationId, command.read.ref);
+      checked(AutomationId, command.read.version);
+    }
+    if (command.model) {
+      const { consent, fields, name, nodeId } = command.model;
+      checked(AutomationId, name);
+      checked(AutomationId, nodeId);
+      checked(AutomationId.array().min(1).max(64), fields);
+      if (consent !== true || new Set(fields).size !== fields.length) invalid();
+    }
     if ([command.input, command.sample, command.read].filter(Boolean).length > 1) invalid();
     const result = checked(
       trial,

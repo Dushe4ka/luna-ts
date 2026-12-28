@@ -54,7 +54,7 @@ const run = {
   startedAt: 1,
   finishedAt: 10,
 };
-async function fixture() {
+async function fixture(published = draft.content, state = "active") {
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const writes: string[] = [];
   const bodies: string[] = [];
@@ -73,7 +73,7 @@ async function fixture() {
         revision: current.version,
         currentVersion: current.version,
         draftId: current.version > 2 ? null : "d",
-        state: "active",
+        state,
         createdAt: 0,
         updatedAt: 0,
       };
@@ -125,9 +125,71 @@ async function fixture() {
           items: [],
           active: [],
         });
+      if (p.endsWith("/runs/batch/control")) {
+        bodies.push(String(init.body));
+        return Response.json({ runId: "child", parentRunId: "batch", version: 2, status: "ready" });
+      }
+      if (p.endsWith("/runs/batch")) {
+        const query = new URL(url).searchParams;
+        queries.push(query);
+        const items = [1, 2, 3, 4].map((seq) => ({
+          seq,
+          sessionId: "s",
+          automationId: "a",
+          version: 2,
+          runId: "batch",
+          at: 1,
+          source: "start",
+          nodeId: "end",
+          stepId: `step${seq}`,
+          attempt: 1,
+          preview: false,
+          status: seq === 4 ? "succeeded" : "failed",
+          input: { price: seq },
+          replay: {
+            ref: `object${seq}`,
+            version: "1",
+            digest: "a".repeat(64),
+            expiresAt: Date.now() + 100000,
+          },
+        }));
+        return Response.json({
+          ...run,
+          ...counts,
+          status: "partial",
+          failed: 3,
+          skipped: 0,
+          version: 2,
+          runId: "batch",
+          active: [],
+          ...(query.get("status") === "failed"
+            ? { items: items.slice(0, 3) }
+            : { items: items.slice(2), next: 3 }),
+        });
+      }
       if (p.endsWith("/history")) {
         const query = new URL(url).searchParams;
         queries.push(query);
+        if (query.get("source") === "start") {
+          return Response.json({
+            items: [2, 3].map((version) => ({
+              seq: version,
+              sessionId: "s",
+              automationId: "a",
+              version,
+              runId: "obs",
+              at: 1,
+              source: "start",
+              nodeId: "start",
+              stepId: `file${version}`,
+              attempt: 1,
+              preview: false,
+              status: "succeeded",
+              input: { text: "x" },
+              replay: { ref: `file${version}`, version: "rev", expiresAt: Date.now() + 100000 },
+            })),
+          });
+        }
         if (query.has("before"))
           return Response.json({
             items: [
@@ -208,12 +270,20 @@ async function fixture() {
         return Response.json({ seq: current.version, items: [definition] });
       if (p.endsWith("/catalog")) return Response.json({ items: [] });
       if (p.endsWith("/runs"))
-        return Response.json({ runs: [run, { ...run, runId: "skip", status: "skipped" }] });
+        return Response.json({
+          runs: [
+            run,
+            { ...run, runId: "skip", status: "skipped" },
+            ...(current.version === 3
+              ? [{ ...run, version: 3, runId: "obs", status: "running", finishedAt: null }]
+              : []),
+          ],
+        });
       if (p.endsWith("/a"))
         return Response.json({
           definition,
           draft: definition.draftId ? draft : null,
-          published: draft.content,
+          published,
         });
       throw Error("unexpected request");
     },
@@ -619,6 +689,140 @@ test("предустановки нагрузки сервера не отпра
     await ui.findByText("Лимит сервера сохранён");
     expect(JSON.parse(bodies.at(-1) ?? "{}")).toEqual({ automation_capacity: { mode: value } });
   }
+  ui.unmount();
+  store.dispose();
+});
+
+test("97/100 — выбор неуспешных объектов вне страницы и единый подтверждённый повтор", async () => {
+  const { store, bodies, queries } = await fixture();
+  const ui = render(<RunDetails store={store} runId="batch" version={2} />);
+  fireEvent.click(await ui.findByRole("button", { name: "Выбрать объекты для повтора" }));
+  await ui.findByLabelText(/object1/);
+  expect(queries.at(-1)?.get("status")).toBe("failed");
+  expect(ui.queryByLabelText(/object4/)).toBeNull();
+  fireEvent.click(ui.getByText("Выбрать все · 3"));
+  fireEvent.click(ui.getByLabelText(/object2/));
+  expect(ui.getByText("Повторить 2")).toBeTruthy();
+  fireEvent.click(ui.getByLabelText(/object2/));
+  fireEvent.click(ui.getByText("Повторить 3"));
+  expect(bodies).toHaveLength(0);
+  fireEvent.click(ui.getByText("Подтвердить повтор"));
+  await ui.findByText(/Новый запуск · child/);
+  expect(bodies.map((b) => JSON.parse(b))).toEqual([
+    {
+      version: 2,
+      action: "retry",
+      items: [1, 2, 3].map((seq) => ({ id: `object${seq}`, fields: { price: seq }, version: 1 })),
+    },
+  ]);
+  ui.unmount();
+  store.dispose();
+});
+
+function liveContent() {
+  const content = structuredClone(draft.content);
+  const [start, end] = content.graph.nodes;
+  if (!start || !end) throw Error();
+  start.type = "file";
+  start.config = { pattern: "*.txt" };
+  end.type = "model";
+  end.config = { model: "demo", prompt: "Проверь" };
+  return content;
+}
+test("чтение в пробе только для выбранного наблюдения опубликованной версии", async () => {
+  const { store, bodies, current } = await fixture(liveContent());
+  current.version = 3;
+  await store.sync();
+  const ui = render(
+    <AutomationEditor store={store} draftId={null} renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByText("Проба"));
+  fireEvent.change(ui.getByLabelText("Вход пробы"), { target: { value: "read" } });
+  await ui.findByRole("option", { name: /file3/ });
+  expect(ui.queryByRole("option", { name: /file2/ })).toBeNull();
+  expect(ui.getByText("Шаг").hasAttribute("disabled")).toBeTrue();
+  fireEvent.change(ui.getByLabelText("Объект источника"), { target: { value: "file3" } });
+  fireEvent.click(ui.getByText("Шаг"));
+  await ui.findByText(/Пауза перед шагом end/);
+  expect(JSON.parse(bodies[0] ?? "{}")).toEqual({
+    action: "step",
+    source: "start",
+    version: 3,
+    read: { ref: "file3", version: "rev" },
+    breakpoints: [],
+  });
+  ui.unmount();
+  store.dispose();
+});
+
+test("согласие на расход модели относится к выбранным полям и одной команде", async () => {
+  const { store, bodies, current } = await fixture(liveContent());
+  current.version = 3;
+  await store.sync();
+  const ui = render(
+    <AutomationEditor store={store} draftId={null} renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByText("Проба"));
+  fireEvent.input(ui.getByLabelText("Поля примера в JSON без секретов"), {
+    target: { value: '{"text":"ok","other":"skip"}' },
+  });
+  fireEvent.change(ui.getByLabelText("Вызов модели"), { target: { value: "end" } });
+  fireEvent.click(ui.getByLabelText("text"));
+  expect(ui.getByText("Пройти схему").hasAttribute("disabled")).toBeTrue();
+  const agree = () => fireEvent.click(ui.getByLabelText(/Разрешаю передать/));
+  agree();
+  fireEvent.click(ui.getByLabelText("other"));
+  expect(ui.getByText("Пройти схему").hasAttribute("disabled")).toBeTrue();
+  fireEvent.click(ui.getByLabelText("other"));
+  agree();
+  fireEvent.click(ui.getByText("Пройти схему"));
+  await ui.findByText(/Пауза перед шагом end/);
+  expect(JSON.parse(bodies[0] ?? "{}").model).toEqual({
+    nodeId: "end",
+    name: "demo",
+    consent: true,
+    fields: ["text"],
+  });
+  expect(ui.getByText("Продолжить").hasAttribute("disabled")).toBeTrue();
+  fireEvent.change(ui.getByLabelText("Вызов модели"), { target: { value: "" } });
+  fireEvent.click(ui.getByText("Продолжить"));
+  await act(async () => {});
+  expect(JSON.parse(bodies[1] ?? "{}").model).toBeUndefined();
+  ui.unmount();
+  store.dispose();
+});
+
+test("по архивному запуску остаётся только просмотр", async () => {
+  const { store, bodies } = await fixture(draft.content, "archived");
+  const ui = render(<RunDetails store={store} runId="batch" version={2} />);
+  await ui.findByLabelText("Версия запуска");
+  expect(ui.queryByText("Выбрать объекты для повтора")).toBeNull();
+  expect(ui.queryByText("Повторить неудачный шаг")).toBeNull();
+  expect(bodies).toEqual([]);
+  ui.unmount();
+  store.dispose();
+});
+
+test("при выборе опубликованной версии недоступна цель, которая есть лишь в черновике", async () => {
+  const content = liveContent();
+  if (!content.graph.nodes[1] || !content.graph.edges[0]) throw Error();
+  content.graph.nodes[1].nodeId = "new";
+  content.graph.edges[0].to.nodeId = "new";
+  const { store, bodies } = await fixture(content);
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Настроить Итог" }));
+  fireEvent.click(ui.getByText("Проба"));
+  expect(ui.queryByLabelText("Вызов модели")).toBeNull();
+  fireEvent.change(ui.getByLabelText("Версия для пробы"), { target: { value: "live" } });
+  expect(ui.getByText("Один блок").hasAttribute("disabled")).toBeTrue();
+  fireEvent.click(ui.getByText("Шаг"));
+  await ui.findByText(/Пауза перед шагом/);
+  const cmd = JSON.parse(bodies[0] ?? "{}");
+  expect(cmd.version).toBe(2);
+  expect(cmd.draftRevision).toBeUndefined();
+  expect(cmd.model).toBeUndefined();
   ui.unmount();
   store.dispose();
 });

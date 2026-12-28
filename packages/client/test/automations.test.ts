@@ -396,3 +396,130 @@ test("чужие шаги, неправильный курсор и подмен
   await expect(api.runHistory(automationId, { before: 0 })).rejects.toThrow();
   expect(requests.length).toBe(2);
 });
+
+const block = {
+  name: "Сводка",
+  description: "Подвести итог",
+  category: "Текст",
+  icon: "",
+  scope: "project",
+  favorite: false,
+  inputs: [],
+  outputs: [],
+  dependencies: [],
+  source: { kind: "description" },
+} as const;
+const ref = { blockId: "b", version: 1, digest: "a".repeat(64) };
+test("библиотека проверяет ревизии, сравнение с ответом-массивом и создание копии", async () => {
+  const next = { ...ref, version: 2, digest: "b".repeat(64) };
+  const draft = { ...block, inputs: [], outputs: [], dependencies: [] };
+  const { api, requests } = setup(
+    { items: [{ ref, draft }] },
+    next,
+    ["description", "source"],
+    { items: [automationId] },
+    draft,
+    { items: [] },
+  );
+  expect(await api.library()).toEqual([{ ref, draft }]);
+  expect(await api.publishBlock({ confirmed: true, draft, previous: ref })).toEqual(next);
+  expect(await api.compareBlocks(ref, next)).toEqual(["description", "source"]);
+  expect(await api.blockUsages(ref)).toEqual([automationId]);
+  expect(await api.rollbackBlock({ confirmed: true, ref })).toEqual(draft);
+  expect(await api.refreshCatalog({ confirmed: true, type: "tool" })).toEqual([]);
+  expect(requests.map((r) => [r.method, r.path.slice(root.length), r.body])).toEqual([
+    ["GET", "/library", undefined],
+    ["POST", "/library/publish", { confirmed: true, draft, previous: ref }],
+    ["POST", "/library/compare", { from: ref, to: next }],
+    ["POST", "/library/usages", { ref }],
+    ["POST", "/library/rollback", { confirmed: true, ref }],
+    ["POST", "/catalog/refresh", { confirmed: true, type: "tool" }],
+  ]);
+});
+test("SDK отклоняет чужой блок, неизвестные поля сравнения и не выдаёт разрешение без решения", async () => {
+  const { api, requests } = setup(
+    { ...ref, version: 2, blockId: "other" },
+    ["private"],
+    { ok: true, runId: "wrong" },
+    { ok: true, runId: "r?" },
+  );
+  const input = { stepId: "step", reviewId: "rev", revision: 2, decision: "reject" } as const;
+  await expect(
+    api.publishBlock({
+      draft: { ...block, inputs: [], outputs: [], dependencies: [] },
+      previous: ref,
+      confirmed: true,
+    }),
+  ).rejects.toThrow(ServerError);
+  await expect(api.compareBlocks(ref, ref)).rejects.toThrow(ServerError);
+  await expect(api.resolveApproval("r?", { ...input, revision: -1 })).rejects.toThrow(ServerError);
+  await expect(api.resolveApproval("r?", input)).rejects.toThrow(ServerError);
+  expect(await api.resolveApproval("r?", input)).toEqual({ ok: true, runId: "r?" });
+  expect(requests).toHaveLength(4);
+  expect(requests.at(-1)).toMatchObject({
+    method: "POST",
+    path: `${root}/approvals/r%3F`,
+    body: input,
+  });
+});
+test("массовая пауза ограничена подтверждённым списком, проверяет все ревизии до записи", async () => {
+  const items = [
+    { automationId, requestId: "p1", expectedRevision: 1 },
+    { automationId: "b", requestId: "p2", expectedRevision: 3 },
+  ];
+  const { api, requests } = setup({ ok: true }, { ok: true });
+  await expect(api.pauseAll({ confirmed: true, items: [...items, ...items] })).rejects.toThrow(
+    ServerError,
+  );
+  await expect(
+    api.pauseAll({
+      confirmed: true,
+      items: [...items, { automationId: "c", requestId: "p", expectedRevision: -1 }],
+    }),
+  ).rejects.toThrow(ServerError);
+  expect(requests).toHaveLength(0);
+  expect(await api.pauseAll({ confirmed: true, items })).toEqual({ paused: [automationId, "b"] });
+  expect(requests.map((r) => [r.path, r.body])).toEqual(
+    [
+      ["a%3F1", 1, "p1"],
+      ["b", 3, "p2"],
+    ].map(([id, expectedRevision, requestId]) => [
+      `${root}/${id}/actions`,
+      { action: "pause", expectedRevision, requestId },
+    ]),
+  );
+});
+
+test("согласие и разрешённое чтение относятся только к опубликованной версии", async () => {
+  const { api, requests } = setup();
+  const model = { nodeId: "step", name: "model", fields: ["text"], consent: true } as const;
+  const cmd = { action: "run" as const, version: 1, source: "start" };
+  await expect(
+    api.debug(automationId, { ...cmd, model: { ...model, fields: ["text"] }, draftRevision: 3 }),
+  ).rejects.toThrow();
+  await expect(
+    api.debug(automationId, { ...cmd, read: { ref: "x", version: "1" }, draftRevision: 1 }),
+  ).rejects.toThrow();
+  await expect(
+    api.debug(automationId, { ...cmd, model: { ...model, fields: ["text", "text"] } }),
+  ).rejects.toThrow();
+  await expect(
+    api.debug(automationId, { ...cmd, read: { ref: "", version: "1" } }),
+  ).rejects.toThrow();
+  expect(requests).toHaveLength(0);
+});
+
+test("после конфликта массовой паузы оставшиеся команды не отправляются", async () => {
+  const { api, requests } = setup(
+    { ok: true },
+    Response.json({ error: "changed" }, { status: 409 }),
+    { ok: true },
+  );
+  const items = ["one", "two", "three"].map((id) => ({
+    automationId: id,
+    expectedRevision: 1,
+    requestId: id,
+  }));
+  await expect(api.pauseAll({ confirmed: true, items })).rejects.toThrow(ServerError);
+  expect(requests.map((r) => r.path)).toEqual([`${root}/one/actions`, `${root}/two/actions`]);
+});

@@ -43,6 +43,7 @@ const draft: AutomationDraft = {
 function fixture(off = false, current = draft) {
   const paths: string[] = [];
   const publications: unknown[] = [];
+  const created = { revision: 1, title: "Новый сценарий" };
   const writes: AutomationSave[] = [];
   const definition = {
     automationId: "a",
@@ -91,6 +92,29 @@ function fixture(off = false, current = draft) {
           createdAt: 1,
         });
       }
+      if (path.endsWith("/new")) {
+        const saved = writes[0];
+        return Response.json({
+          definition: {
+            ...definition,
+            automationId: "new",
+            draftId: "fresh",
+            currentVersion: 0,
+            revision: 1,
+            state: "draft",
+          },
+          draft: {
+            ...draft,
+            ...created,
+            content: saved?.content,
+            automationId: "new",
+            draftId: "fresh",
+            baseVersion: 0,
+            definitionRevision: 1,
+          },
+          published: null,
+        });
+      }
       if (path.endsWith("/drafts")) {
         const body = JSON.parse(String(init.body));
         writes.push(body);
@@ -115,6 +139,7 @@ function fixture(off = false, current = draft) {
   });
   return {
     publications,
+    created,
     client,
     store: new AutomationsStore({ client, sessionId: "s" }),
     paths,
@@ -455,5 +480,36 @@ test("динамический путь нельзя подтвердить по
   expect(v.getByText("Опубликовать").hasAttribute("disabled")).toBe(true);
   expect(publications).toHaveLength(0);
   v.unmount();
+  store.dispose();
+});
+
+test("первое сохранение выбирает карточку, сохраняет отмену и замечает чужую правку", async () => {
+  const { store, created, writes } = fixture();
+  await store.sync();
+  const ui = render(<AutomationEditor store={store} draftId={null} />);
+  fireEvent.click(await ui.findByText("Добавить первый блок"));
+  fireEvent.click(await ui.findByRole("button", { name: "Добавить Через" }));
+  const title = ui.getByLabelText("Название сценария") as HTMLInputElement;
+  fireEvent.input(title, { target: { value: "Мой заголовок" } });
+  fireEvent.click(ui.getByText("Сохранить черновик"));
+  await ui.findByText("Черновик сохранён");
+  expect(store.getSnapshot().selectedId).toBe("new");
+  expect(store.getSnapshot().details?.draft?.draftId).toBe("fresh");
+  expect(ui.getByLabelText("Название сценария")).toBe(title);
+  fireEvent.click(ui.getByText("Отменить"));
+  expect(title.value).toBe("Новый сценарий");
+  fireEvent.click(ui.getByText("Повторить"));
+  fireEvent.input(title, { target: { value: "Локальная правка" } });
+  created.title = "Из другого окна";
+  created.revision++;
+  await act(async () => store.sync());
+  expect(title.value).toBe("Локальная правка");
+  expect(ui.getByText("Сохранить черновик").hasAttribute("disabled")).toBe(true);
+  expect(writes).toHaveLength(1);
+  fireEvent.click(ui.getByText("Загрузить версию сервера"));
+  expect(title.value).toBe(created.title);
+  fireEvent.click(ui.getByText("Отменить"));
+  expect(title.value).toBe("Локальная правка");
+  ui.unmount();
   store.dispose();
 });
