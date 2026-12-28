@@ -1,3 +1,6 @@
+export * from "./automation/catalog.ts";
+export * from "./automation/collect.ts";
+export * from "./automation/compile.ts";
 export * from "./background.ts";
 export * from "./compaction.ts";
 export * from "./context.ts";
@@ -44,6 +47,7 @@ export * from "./sandbox.ts";
 export * from "./session.ts";
 export * from "./skills.ts";
 export * from "./sources.ts";
+export * from "./store/automation-groups.ts";
 export * from "./store/canvas.ts";
 export * from "./store/channel.ts";
 export * from "./store/context.ts";
