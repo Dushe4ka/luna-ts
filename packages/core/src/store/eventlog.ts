@@ -145,7 +145,7 @@ export class EventLog {
   private readonly path: string;
   private readonly canvases: CanvasStore;
   private readonly schedules: PlannerStore;
-  private readonly automationDefinitions: AutomationStore;
+  private automationDefinitions?: AutomationStore;
   private materials: MaterialStore | null = null;
   private ocr?: OcrStore;
   private readonly forkListeners = new Set<(id: string) => void>();
@@ -153,6 +153,7 @@ export class EventLog {
   constructor(path: string) {
     this.path = path === ":memory:" ? path : resolve(path);
     if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
+    let existingAutomations = false;
     // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
     this.db = openSqlite(this.path, {
       wal: true,
@@ -161,8 +162,15 @@ export class EventLog {
         initMaterialSchema(db);
         initCanvasSchema(db);
         initPlannerSchema(db);
-        initAutomationSchema(db);
-        guardLegacyPublication(db);
+        // Migrate existing profiles before serving. A fresh profile pays for the
+        // graph schema only when it first uses the workflow API.
+        existingAutomations = !!db
+          .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='automation_definitions'")
+          .get();
+        if (existingAutomations) {
+          initAutomationSchema(db);
+          guardLegacyPublication(db);
+        }
       },
       after: (db) => {
         migrate(db);
@@ -173,7 +181,7 @@ export class EventLog {
     });
     this.canvases = new CanvasStore(this.db);
     this.schedules = new PlannerStore(this.db);
-    this.automationDefinitions = new AutomationStore(this.db);
+    if (existingAutomations) this.automationDefinitions = new AutomationStore(this.db);
   }
 
   pluginOperation(sessionId: string, fingerprint: string) {
@@ -228,16 +236,31 @@ export class EventLog {
   private history?: AutomationHistory;
 
   automationHistory(): AutomationHistory {
-    this.history ??= new AutomationHistory(this.db);
-    return this.history;
+    if (this.history) return this.history;
+    this.automations();
+    const history = new AutomationHistory(this.db);
+    if (!this.db.inTransaction) this.history = history;
+    return history;
+  }
+
+  hasPublishedAutomations() {
+    return this.automationDefinitions?.hasPublished() ?? false;
   }
 
   automations(): AutomationStore {
-    return this.automationDefinitions;
+    if (this.automationDefinitions) return this.automationDefinitions;
+    this.transaction(() => {
+      initAutomationSchema(this.db);
+      guardLegacyPublication(this.db);
+    });
+    const store = new AutomationStore(this.db);
+    if (!this.db.inTransaction) this.automationDefinitions = store;
+    return store;
   }
 
   /** Схемы исполнителя и истории создаются в одной транзакции при первом обращении. */
   initializeAutomation<T>(factory: (db: Database) => T) {
+    this.automations();
     const { runtime, history } = this.transaction(() => {
       const runtime = factory(this.db);
       return { runtime, history: this.history ?? new AutomationHistory(this.db) };

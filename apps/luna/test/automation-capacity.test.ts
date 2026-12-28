@@ -117,7 +117,7 @@ test("обычный планировщик без схем не создаёт 
       expect(
         db
           .query(
-            "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_history')",
+            "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_history','automation_definitions','automation_versions')",
           )
           .all(),
       ).toEqual([]);

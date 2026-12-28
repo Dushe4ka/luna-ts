@@ -81,13 +81,13 @@ export class AutomationService {
       requires: ["model"],
     },
   ]);
-  private store;
-  constructor(readonly state: ServerState) {
-    this.store = state.log.automations();
+  constructor(readonly state: ServerState) {}
+  private get store() {
+    return this.state.log.automations();
   }
   // Empty profiles need no workers. Existing versions must resume even with all clients closed.
   start() {
-    if (this.store.hasPublished()) this.execution.start();
+    if (this.state.log.hasPublishedAutomations()) this.execution.start();
   }
   async stop() {
     await this.runtime?.execution.stop();
