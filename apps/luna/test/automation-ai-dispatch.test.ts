@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeProvider, GatedProvider, type ScriptItem } from "@luna/core";
-import { type AutomationDraft, messageText, ProfileCatalog } from "@luna/protocol";
+import {
+  type AutomationDraft,
+  type AutomationNode,
+  BlockRef,
+  messageText,
+  ProfileCatalog,
+} from "@luna/protocol";
 import { shutdown } from "../src/server/app.ts";
 import { cleanup, makeApp, makeEnv, seed, until } from "./support/server.ts";
 
@@ -32,10 +38,9 @@ function fixture(
     });
   }
   let automationId = "";
-  async function publish(settings = config, suffix = "") {
-    const graph = {
-      nodes: [
-        { nodeId: "start", type: "manual", version: 1, inputs: {}, config: {} },
+  function publish(settings = config, suffix = "") {
+    return publishSteps(
+      [
         {
           nodeId: "ai_step",
           type,
@@ -43,16 +48,29 @@ function fixture(
           inputs: { data: { kind: "field", nodeId: "start", field: "query" } },
           config: { prompt: "Сделай вывод", ...settings },
         },
-        {
-          nodeId: "end",
-          type: "notify",
-          version: 1,
-          inputs: { text: { kind: "field", nodeId: "ai_step", field: "text" } },
-          config: { target: "chat" },
-        },
       ],
-      edges: [edge("start", "ai_step"), edge("ai_step", "end")],
-    };
+      suffix,
+    );
+  }
+  async function publishSteps(steps: AutomationNode[], suffix = "") {
+    const last = steps.at(-1);
+    if (!last) throw Error("missing steps");
+    const nodes = [
+      { nodeId: "start", type: "manual", version: 1, inputs: {}, config: {} },
+      ...steps,
+      {
+        nodeId: "end",
+        type: "notify",
+        version: 1,
+        inputs: { text: { kind: "field", nodeId: last.nodeId, field: "text" } },
+        config: { target: "chat" },
+      },
+    ];
+    const edges = nodes.flatMap((node, i) => {
+      const next = nodes[i + 1];
+      return next ? [edge(node.nodeId, next.nodeId)] : [];
+    });
+    const graph = { nodes, edges };
     const saved = await request("/drafts", {
       requestId: `draft${suffix}`,
       baseVersion: 0,
@@ -101,6 +119,9 @@ function fixture(
   }
   return {
     publish,
+    publishSteps,
+    request,
+    published: () => app.state.automations?.get(id, automationId).published,
     run,
     app,
     id,
@@ -364,9 +385,7 @@ for (const [type, memory] of [
     expect((await f.publish()).status).toBe(422);
     expect(f.fake.requests).toHaveLength(0);
   });
-test("chat physical attempt counts against published connection limit", async () => {
-  await using f = fixture("ai", { limits: { minute: 1 } }, [reply]);
-  expect((await f.publish()).status).toBe(200);
+async function chatRequest(f: ReturnType<typeof fixture>) {
   const rt = await f.app.state.runtimes.get(f.id, f.tmp);
   const gate = rt.modelAccess?.gate;
   if (!gate) throw Error();
@@ -383,11 +402,120 @@ test("chat physical attempt counts against published connection limit", async ()
     model: "chat",
   })) {
   }
+}
+test("chat physical attempt counts against published connection limit", async () => {
+  await using f = fixture("ai", { limits: { minute: 1 } }, [reply]);
+  expect((await f.publish()).status).toBe(200);
+  await chatRequest(f);
   await f.run();
   expect(f.fake.requests).toHaveLength(0);
   expect(
     f.app.state.log.automationStore((db) => db.query("SELECT reason FROM automation_waits").get()),
   ).toMatchObject({ reason: "budget" });
+});
+async function reusableAI(f: ReturnType<typeof fixture>, limits: { minute: number; hour: number }) {
+  const inner = {
+    nodeId: "inner",
+    type: "ai",
+    version: 1,
+    inputs: {},
+    config: { prompt: "Проверь", limits },
+  };
+  const response = await f.request("/library/publish", {
+    confirmed: true,
+    draft: {
+      name: "Проверка",
+      icon: "note",
+      description: "",
+      category: "Мои",
+      scope: "project",
+      favorite: false,
+      dependencies: [],
+      inputs: [{ name: "in", nodeId: "inner", port: "in" }],
+      outputs: [
+        { name: "out", nodeId: "inner", port: "out" },
+        { name: "text", nodeId: "inner", port: "text" },
+      ],
+      source: { kind: "graph", graph: { nodes: [inner], edges: [] } },
+    },
+  });
+  expect(response.status).toBe(200);
+  const ref = BlockRef.parse(await response.json());
+  const node = {
+    nodeId: "call",
+    type: `block.${ref.blockId}.${ref.digest}`,
+    version: ref.version,
+    inputs: {},
+    config: {},
+  };
+  return { node, ref };
+}
+test("a pinned AI block shares its minute window with chat and stays pinned in the published graph", async () => {
+  await using f = fixture("ai", {}, [reply]);
+  const { node, ref } = await reusableAI(f, { minute: 1, hour: 10 });
+  expect((await f.publishSteps([node])).status).toBe(200);
+  expect(f.published()?.dependencies).toEqual([ref]);
+  expect(f.published()?.graph.nodes.map((n) => n.type)).toEqual(["manual", node.type, "notify"]);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(f.notices()).toEqual(["Проверено"]);
+  await expect(chatRequest(f)).rejects.toThrow("minute");
+});
+test("direct agent and nested model share the strictest limit for each window", async () => {
+  await using f = fixture("ai", {}, [FakeProvider.text("first"), reply]);
+  const { node } = await reusableAI(f, { minute: 8, hour: 3 });
+  const agent = {
+    nodeId: "lead",
+    type: "agent",
+    version: 1,
+    inputs: {},
+    config: { prompt: "Начни", limits: { minute: 2, hour: 7 } },
+  };
+  expect((await f.publishSteps([agent, node])).status).toBe(200);
+  expect(await f.run()).toMatchObject([{ status: "ok" }]);
+  expect(f.fake.requests).toHaveLength(2);
+  await expect(chatRequest(f)).rejects.toThrow("minute");
+  // Move both settled calls out of the minute window, keeping them in the hour.
+  f.app.state.log.automationStore((db) => db.run("UPDATE automation_spend SET stamp=stamp-61000"));
+  await chatRequest(f);
+  await expect(chatRequest(f)).rejects.toThrow("hour");
+});
+test("an open chat consumes the nested quota even when the first AI node has no limit", async () => {
+  await using f = fixture("ai", {}, [reply, reply]);
+  await chatRequest(f);
+  const { node } = await reusableAI(f, { minute: 5, hour: 1 });
+  const first = {
+    nodeId: "first",
+    type: "ai",
+    version: 1,
+    inputs: {},
+    config: { prompt: "Начни" },
+  };
+  expect((await f.publishSteps([first, node])).status).toBe(200);
+  await chatRequest(f);
+  expect(await f.run()).toMatchObject([{ status: "waiting" }]);
+  expect(f.fake.requests).toHaveLength(0);
+  expect(f.notices()).toEqual([]);
+});
+test("a preceding service permission cannot redirect the model quota away from chat", async () => {
+  await using f = fixture("ai", {}, []);
+  const service = {
+    nodeId: "source",
+    type: "request",
+    version: 1,
+    inputs: {},
+    config: { url: "https://example.test/report" },
+  };
+  const model = {
+    nodeId: "answer",
+    type: "model",
+    version: 1,
+    inputs: {},
+    config: { prompt: "Проверь", limits: { hour: 1 } },
+  };
+  // Only publish this graph. The service is never executed.
+  expect((await f.publishSteps([service, model])).status).toBe(200);
+  await chatRequest(f);
+  await expect(chatRequest(f)).rejects.toThrow("hour");
 });
 for (const permitted of [true, false])
   test(`only approved read_file path reaches model ${permitted}`, async () => {

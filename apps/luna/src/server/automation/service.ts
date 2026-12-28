@@ -224,6 +224,7 @@ export class AutomationService {
         throw new AutomationStoreError(422, "invalid_graph");
       if (baseVersion && this.execution.pending(automationId, baseVersion))
         throw new AutomationStoreError(409, "batch_pending");
+      const plan = expand(this.state, id, d.content);
       const mode = parseAccess(info.meta.access);
       const ref = this.store.publish(input, {
         ...ctx,
@@ -232,9 +233,9 @@ export class AutomationService {
         version: baseVersion + 1,
         revision: expectedRevision + 1,
         mode: mode === "full" || mode === "auto" ? mode : "ask",
-        permissions: this.execution.permissions(expand(this.state, id, d.content), info),
+        permissions: this.execution.permissions(plan, info),
       });
-      this.execution.schedule(id, automationId, ref.version, d.content);
+      this.execution.schedule(id, automationId, ref.version, plan);
       this.events.append(id, automationId, "published");
       return ref;
     });

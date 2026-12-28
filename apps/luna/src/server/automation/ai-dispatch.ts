@@ -451,12 +451,18 @@ export class AIDispatch {
     if (!node) return;
     const caps = ceilings(node, content, null);
     if (!caps.minute && !caps.hour) return;
+    // All AI nodes are pinned to the session route. Other blocks may have
+    // unrelated connection grants before the model in the expanded plan.
+    const info = this.state.log.info(sessionId);
     const grant = this.state.log.automations().grant(sessionId, id, v);
-    const connection = grant?.permissions.find((p) => p.kind === "connection");
-    if (connection?.kind !== "connection") invalid();
+    if (!info || !grant) invalid();
+    const { connection, revision } = this.resolveForPublication(info, node, content);
+    for (const resource of [connection.id, revision])
+      if (!grant.permissions.some((p) => p.kind === "connection" && p.resource === resource))
+        invalid();
     this.db
       .query("INSERT INTO automation_ai_rates VALUES(?,?,?,?)")
-      .run(id, connection.resource, caps.minute ?? null, caps.hour ?? null);
+      .run(id, connection.id, caps.minute ?? null, caps.hour ?? null);
   }
   private rates(connection: string) {
     const row = this.db
@@ -486,12 +492,19 @@ export class AIDispatch {
     this.meters.clear();
     this.cache.clear();
   }
-  permissions(info: SessionInfo, node: AutomationNode, version: AutomationVersion) {
+  private resolveForPublication(
+    info: SessionInfo,
+    node: AutomationNode,
+    version: AutomationVersion,
+  ) {
     try {
-      return resolve(this.state, info, node, version).permissions;
+      return resolve(this.state, info, node, version);
     } catch {
       invalid();
     }
+  }
+  permissions(info: SessionInfo, node: AutomationNode, version: AutomationVersion) {
+    return this.resolveForPublication(info, node, version).permissions;
   }
   check(node: AutomationNode) {
     parse(node);
