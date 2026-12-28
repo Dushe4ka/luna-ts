@@ -48,6 +48,7 @@ import {
 } from "../state/projects.ts";
 import { useSidebars } from "../state/sidebars.ts";
 import { branchLinks } from "../state/threads.ts";
+import type { RuleField } from "./planner/EventView.tsx";
 
 /** Что получает лента открытой задачи. */
 export interface TaskSlot {
@@ -141,7 +142,11 @@ export function Workshop({
   const compact = useMediaQuery(NARROW_QUERY);
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
-  const [planner, setPlanner] = useState<{ initialTaskId?: string; error?: string } | null>(null);
+  const [planner, setPlanner] = useState<{
+    initialTaskId?: string;
+    initialField?: RuleField;
+    error?: string;
+  } | null>(null);
   const plannerOpen = planner !== null;
   const chat = useRef<HTMLElement>(null);
   const focusChat = useRef(false);
@@ -210,17 +215,29 @@ export function Workshop({
     dragging: sidebarDragging,
   } = useSidebars(!!opened, compact);
   const showPlanner = useCallback(
-    (initialTaskId?: string) => {
+    (initialTaskId?: string, initialField?: RuleField) => {
       setPreview(null);
       setInfoOpen(false);
-      setPlanner(initialTaskId ? { initialTaskId } : {});
+      setPlanner({
+        ...(initialTaskId && { initialTaskId }),
+        ...(initialField && { initialField }),
+      });
     },
     [setPreview],
   );
   useEffect(() => {
     const open = (event: Event) => {
-      const id = (event as CustomEvent<unknown>).detail;
-      if (typeof id === "string" && id.trim()) showPlanner(id);
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (typeof detail === "string" && detail.trim()) showPlanner(detail);
+      else if (
+        detail &&
+        typeof detail === "object" &&
+        "id" in detail &&
+        typeof detail.id === "string" &&
+        "field" in detail &&
+        (detail.field === "source" || detail.field === "condition" || detail.field === "text")
+      )
+        showPlanner(detail.id, detail.field);
     };
     window.addEventListener("luna-open-planner", open);
     return () => window.removeEventListener("luna-open-planner", open);
@@ -827,6 +844,7 @@ export function Workshop({
                       client={client}
                       sessionId={openedId}
                       initialTaskId={planner.initialTaskId}
+                      initialField={planner.initialField}
                       onClose={returnToChat}
                       onOpenChat={openScheduledChat}
                       onAsk={opened || projects.creating ? returnToChat : startChat}

@@ -167,13 +167,14 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     ...(opts.unattendedMs !== undefined ? { unattendedMs: opts.unattendedMs } : {}),
   });
   const planner = new Planner(log);
+  const build: SessionBuild = async (runtime) => {
+    runtime.scheduleTask = (input, turnId, delayMs) =>
+      planner.create(state, runtime, input, "chat", turnId, delayMs);
+    runtime.scheduleManagement = planner.management(state, runtime.session, () => runtime);
+    return opts.build(runtime);
+  };
   const runtimes = new RuntimeRegistry(
-    async (runtime) => {
-      runtime.scheduleTask = (input, turnId, delayMs) =>
-        planner.create(state, runtime, input, "chat", turnId, delayMs);
-      runtime.scheduleManagement = planner.management(state, runtime.session, () => runtime);
-      return opts.build(runtime);
-    },
+    Object.assign(build, opts.build.modelAccess ? { modelAccess: opts.build.modelAccess } : {}),
     {
       log,
       manager,

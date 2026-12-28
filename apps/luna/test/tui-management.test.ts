@@ -736,6 +736,230 @@ describe("Планировщик TUI", () => {
     const { expectedBinding: _, ...input } = body;
     return { ...task, ...input };
   };
+  test("D9.3 · сигнал сохраняется после подтверждения без пробы и без запроса интервала", async () => {
+    const { h, calls, screens } = harness(
+      [
+        "new",
+        "reminder",
+        "Релиз",
+        "Вышла версия",
+        "event",
+        "signal",
+        "Release",
+        "always",
+        "save",
+        "yes",
+      ],
+      server,
+    );
+    await runManagement(h, "/planner");
+    expect(calls.map((c) => c.path)).toEqual(["/planner", "/sessions/1/schedules"]);
+    expect(calls[1]?.body).toMatchObject({
+      kind: "reminder",
+      delivery: "local",
+      notify: true,
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "Release" },
+        intervalSeconds: 60,
+        condition: { type: "always" },
+      },
+    });
+    expect(screens.find((s) => s.includes("Вышла версия"))).toContain("Release");
+    expect(screens.join(" ")).not.toContain("Интервал проверки");
+  });
+  test("D9.3 · смысловая проба с предупреждением, без запуска задачи и уведомлений", async () => {
+    const url = "https://example.com/posts";
+    const text = "Вышла модель, исключи слухи";
+    const { h, calls, screens } = harness(
+      [
+        "new",
+        "reminder",
+        "Релиз",
+        "Новая модель",
+        "event",
+        "web",
+        url,
+        "posts",
+        "900",
+        "semantic",
+        "а".repeat(513),
+        text,
+        "preview",
+        "save",
+        "no",
+        null,
+      ],
+      (path, body) =>
+        path.endsWith("/preview")
+          ? { status: "match", detail: "Есть совпадение", examples: ["Релиз состоялся"] }
+          : server(path, body),
+    );
+    await runManagement(h, "/planner");
+    expect(calls.map((c) => c.path)).toEqual(["/planner", "/sessions/1/schedules/preview"]);
+    expect(calls[1]?.body).toEqual({
+      type: "event",
+      source: { type: "web", url, mode: "posts" },
+      condition: { type: "semantic", text },
+      intervalSeconds: 900,
+    });
+    const before = screens.slice(0, screens.indexOf("Проба с моделью")).join(" ");
+    for (const part of [
+      "до 512",
+      "фрагменты новых данных",
+      "без истории и инструментов",
+      "только при наличии данных",
+      text,
+    ])
+      expect(before).toContain(part);
+    expect(screens.join(" ")).toContain("Релиз состоялся");
+    const review = screens[screens.indexOf("Сохранить расписание?") + 1];
+    expect(review).toContain("Один запрос");
+    expect(review).not.toContain("без модели");
+  });
+  test("D9.3 · в закрытой сети смысловое условие файла меняется без проверки и смены источника", async () => {
+    const source = {
+      type: "file",
+      folder: "inbox",
+      pattern: "*.txt",
+      event: "created",
+      recursive: true,
+    };
+    const old = {
+      type: "event",
+      source,
+      intervalSeconds: 30,
+      condition: { type: "semantic", text: "Изменился план" },
+    };
+    const text = "Поставки отложены";
+    const { h, calls, screens } = harness(
+      ["0", "edit", "condition", "semantic", text, "save", "yes"],
+      (path) =>
+        path === "/planner" ? { tasks: [{ ...task, rule: old }], history: [] } : { ok: true },
+    );
+    await runManagement({ ...h, closed: true, offline: true }, "/planner");
+    expect(calls.map((c) => c.path)).toEqual(["/planner", "/planner/t"]);
+    expect(calls[1]?.body).toMatchObject({
+      revision: 3,
+      action: "edit",
+      input: { rule: { ...old, condition: { type: "semantic", text } } },
+    });
+    expect(screens.join(" ")).toContain("только при совпадении");
+    expect(screens.join(" ")).not.toMatch(/Публичный сайт|Telegram|Интервал проверки/);
+  });
+  test("D9.3 · в офлайне смысловое условие сигнала даёт только пример API", async () => {
+    const { h, calls, screens } = harness(
+      [
+        "new",
+        "agent",
+        "Сборки",
+        "Проверь отчёт",
+        "event",
+        "signal",
+        "Build",
+        "semantic",
+        "Сборка провалилась",
+        "preview",
+        null,
+      ],
+      (path, body) =>
+        path.endsWith("/preview")
+          ? {
+              status: "empty",
+              detail: "Передайте сигнал",
+              examples: ["POST /sessions/1/schedules/emit"],
+            }
+          : server(path, body),
+    );
+    await runManagement({ ...h, offline: true }, "/planner");
+    expect(screens).toContain("Пример запроса API");
+    expect(screens.join(" ")).toContain("POST /sessions/1/schedules/emit");
+    expect(screens.join(" ")).not.toMatch(
+      /Проба с моделью|Публичный сайт|Нет событий для проверки/,
+    );
+    expect(calls.map((c) => c.path)).toEqual(["/planner", "/sessions/1/schedules/preview"]);
+  });
+  test("D9.3 · только явная проба CSV в чате исходной задачи, отмена ничего не сохраняет", async () => {
+    const { h, calls, screens } = harness(
+      [
+        "0",
+        "edit",
+        "when",
+        "event",
+        "file",
+        ".",
+        "*.csv",
+        "written",
+        "tree",
+        "15",
+        "csv",
+        "10,5",
+        "preview",
+        "save",
+        "no",
+        null,
+      ],
+      (path) =>
+        path === "/planner"
+          ? { tasks: [{ ...task, sessionId: "another" }], history: [] }
+          : { status: "match", detail: "Есть совпадение", examples: ["Москва · 15%"] },
+    );
+    await runManagement(h, "/planner");
+    expect(calls.map((c) => c.path)).toEqual(["/planner", "/sessions/another/schedules/preview"]);
+    expect(calls[1]?.body).toEqual({
+      type: "event",
+      source: { type: "file", folder: ".", pattern: "*.csv", event: "written", recursive: true },
+      intervalSeconds: 15,
+      condition: { type: "csv", threshold: 10.5 },
+    });
+    expect(screens.join(" ")).toContain("Москва · 15%");
+  });
+  test("D9.3 · подтверждение сайта показывает страницу и получателя, правка сохраняет правило", async () => {
+    const url = "https://example.com/posts";
+    const rule = {
+      type: "event",
+      source: { type: "web", url, mode: "posts" },
+      intervalSeconds: 180,
+      condition: { type: "contains", text: "Луна" },
+    };
+    const { h, calls, screens } = harness(
+      ["0", "edit", "text", "Опиши пост", "save", "yes"],
+      (path, body) =>
+        path === "/planner"
+          ? { tasks: [{ ...scheduled, rule }], history: [] }
+          : path.endsWith("/t")
+            ? { ok: true }
+            : server(path, body),
+    );
+    await runManagement(h, "/planner");
+    const review = screens.find((s) => s.includes("Опиши пост"));
+    for (const part of [url, "180 с", "Луна", "@owner"]) expect(review).toContain(part);
+    expect(calls.some((c) => c.path.endsWith("/preview"))).toBe(false);
+    expect(calls.at(-1)?.body).toMatchObject({
+      revision: 3,
+      action: "edit",
+      input: { rule, expectedBinding: "first", notify: false, delivery: "both" },
+    });
+  });
+  test("D9.3 · создание правила для страницы и отказ от непубличного адреса без пробы", async () => {
+    const start = ["new", "agent", "Обзор", "Опиши разницу", "event", "web"];
+    const url = "https://example.com/updates";
+    const good = harness(
+      [...start, url, "change", "60", "any", "Луна, Марс", "save", "yes"],
+      server,
+    );
+    await runManagement(good.h, "/planner");
+    expect(good.calls.at(-1)?.body.rule).toEqual({
+      type: "event",
+      source: { type: "web", url, mode: "change" },
+      intervalSeconds: 60,
+      condition: { type: "any", text: "Луна, Марс" },
+    });
+    const bad = harness([...start, "https://localhost/"], server);
+    await runManagement(bad.h, "/planner");
+    expect(bad.calls).toHaveLength(1);
+    expect(bad.screens).toContain("Проверьте адрес");
+  });
   test("по умолчанию только локально, даже с активной привязкой", async () => {
     const { h, calls } = harness([...create, "save", "yes"], server);
     await runManagement(h, "/planner");

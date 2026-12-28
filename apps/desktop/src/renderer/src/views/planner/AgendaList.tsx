@@ -2,11 +2,22 @@
 import type { PlannerData, ScheduledTask } from "@luna/protocol";
 import { useMemo } from "react";
 import { Icon } from "../../components/Icon.tsx";
-import { agenda, clock, dayLabel, type Entry, type Tab, tabs } from "./agenda.ts";
+import {
+  agenda,
+  clock,
+  dayLabel,
+  type Entry,
+  eventStatus,
+  type Tab,
+  tabs,
+  webEvent,
+} from "./agenda.ts";
 import { type Recipient, recipientLabel, runDelivery } from "./delivery.ts";
+import { EventHint, type WebAccess } from "./EventView.tsx";
 
 const paths = {
   pause: "M8 5v14m8-14v14",
+  event: "M14 2 4 14h7l-1 8 10-12h-7l1-8Z",
   play: "M6 4v16l14-8z",
   next: "m9 5 7 7-7 7",
   repeat: "m16 2 4 4-4 4M20 6H9a5 5 0 0 0-5 5m4 11-4-4 4-4m-4 4h11a5 5 0 0 0 5-5",
@@ -37,11 +48,9 @@ function mark(item: Entry["item"]) {
     if (item.status === "running") return <PlanIcon name="play" />;
     return <Icon name="alert" />;
   }
-  return (
-    <PlanIcon
-      name={item.state === "paused" ? "pause" : item.rule.type === "once" ? "timer" : "repeat"}
-    />
-  );
+  if (item.state === "paused") return <PlanIcon name="pause" />;
+  if (item.rule.type === "event") return <PlanIcon name="event" />;
+  return <PlanIcon name={item.rule.type === "once" ? "timer" : "repeat"} />;
 }
 
 type Props = {
@@ -50,6 +59,7 @@ type Props = {
   query: string;
   recipient: Recipient;
   visible: boolean;
+  webAccess: WebAccess;
   now: number;
   selected: string | undefined;
   busy: boolean;
@@ -65,6 +75,7 @@ export function AgendaList({
   query,
   recipient,
   visible,
+  webAccess,
   now,
   selected,
   busy,
@@ -122,6 +133,11 @@ export function AgendaList({
             {rows.map(({ item, at, label }) => {
               const task = "state" in item ? item : null;
               const paused = task?.state === "paused";
+              const resumeHint =
+                paused && task.rule.type === "event" && task.rule.condition.type === "semantic"
+                  ? `resume-event-${task.id}`
+                  : undefined;
+              const access = task && webEvent(task.rule) ? webAccess : "allowed";
               const toggle = `${paused ? "Возобновить" : "Приостановить"} · ${item.title}`;
               const tone = "status" in item ? item.status : paused ? "paused" : item.rule.type;
               return (
@@ -139,25 +155,40 @@ export function AgendaList({
                           visible,
                         )}
                         {task?.deliveryIssue === "revoked" && " · Выберите получателя"}
+                        {access === "blocked" && " · Веб недоступен"}
                       </small>
+                      {resumeHint && task?.rule.type === "event" && (
+                        <EventHint
+                          rule={task.rule}
+                          reminder={task.kind === "reminder"}
+                          id={resumeHint}
+                        />
+                      )}
                     </span>
                     <span className="planner-time">
-                      {at !== null
-                        ? clock(at)
-                        : paused
-                          ? "На паузе"
-                          : task?.state === "draft"
-                            ? "Черновик"
-                            : ""}
+                      {task?.rule.type === "event"
+                        ? eventStatus(task)
+                        : at !== null
+                          ? clock(at)
+                          : paused
+                            ? "На паузе"
+                            : task?.state === "draft"
+                              ? "Черновик"
+                              : ""}
                     </span>
                   </button>
                   {task && (paused || task.state === "active") && (
                     <button
                       type="button"
-                      disabled={busy || task.running || (paused && !!task.deliveryIssue)}
+                      disabled={
+                        busy ||
+                        task.running ||
+                        (paused && (!!task.deliveryIssue || access !== "allowed"))
+                      }
                       className="planner-button"
                       title={toggle}
                       aria-label={toggle}
+                      aria-describedby={resumeHint}
                       onClick={() => onToggle(task)}
                     >
                       <PlanIcon name={paused ? "play" : "pause"} />
@@ -192,9 +223,11 @@ export function AgendaList({
               <Icon name="calendar" />
               {tab === "history"
                 ? "Здесь появятся результаты запусков."
-                : tab === "paused"
-                  ? "Нет задач на паузе."
-                  : "В этом разделе пока нет задач."}
+                : tab === "event"
+                  ? "Создайте задачу, чтобы реагировать на изменения файлов или сигналы."
+                  : tab === "paused"
+                    ? "Нет задач на паузе."
+                    : "В этом разделе пока нет задач."}
             </>
           )}
         </div>

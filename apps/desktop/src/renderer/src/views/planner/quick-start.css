@@ -1,0 +1,175 @@
+.quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 var(--space-1);
+}
+.quick-links .planner-button {
+  padding-inline: var(--space-1);
+  color: var(--accent);
+  font-size: var(--fs-13);
+}
+.planner-form .quick-phrase {
+  font-size: var(--fs-16);
+  font-weight: 580;
+  gap: var(--space-2);
+}
+.quick-phrase textarea {
+  font-size: var(--fs-14);
+  font-weight: 400;
+  line-height: 1.55;
+}
+.quick-examples {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+.planner-form h3 {
+  font-weight: 590;
+  font-size: var(--fs-14);
+}
+.quick-examples button,
+.quick-fold summary {
+  color: var(--text);
+  background: none;
+  text-align: left;
+  border: 0;
+  border-radius: var(--radius-s);
+  min-height: 44px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  cursor: pointer;
+  padding: var(--space-2) var(--space-1);
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.quick-examples button {
+  font-size: var(--fs-14);
+  padding-block: var(--space-3);
+}
+.quick-fold summary {
+  grid-template-columns: 7.8em minmax(0, 1fr) auto;
+  gap: var(--space-2);
+}
+.quick-rule span,
+.quick-fold summary span {
+  color: var(--text-2);
+}
+.quick-examples button span {
+  display: grid;
+  gap: 3px;
+}
+:where(.quick-examples button) > svg:first-child {
+  color: var(--accent);
+}
+.quick-fold summary::-webkit-details-marker {
+  display: none;
+}
+.quick-fold summary > svg,
+.quick-examples button > svg:last-child {
+  color: var(--text-2);
+  transform: rotate(180deg);
+}
+.quick-fold[open] > summary svg {
+  transform: rotate(-90deg);
+}
+.planner-form :is(.quick-links, .planner-actions) button,
+.planner-form .btn--primary {
+  min-height: 44px;
+}
+.quick-fold summary:focus-visible,
+.quick-examples button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.quick-fold summary:hover,
+.quick-examples button:enabled:hover {
+  background-color: var(--surface);
+}
+.quick-fold > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  padding-block: var(--space-2) var(--space-3);
+}
+.quick-fold {
+  border-bottom: 1px solid var(--border);
+}
+.quick-fold summary strong {
+  font-weight: 500;
+  white-space: pre-wrap;
+}
+.quick-fold summary strong,
+.quick-recap,
+.quick-rule {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.quick-fold:first-of-type:has(+ .planner-muted) summary strong {
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.quick-rule {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-3);
+  background: none;
+  text-align: left;
+  color: var(--text);
+  border: 0;
+  cursor: pointer;
+  min-height: 44px;
+  border-inline-start: 2px solid var(--accent);
+}
+.quick-rule:hover {
+  background: var(--surface);
+}
+.quick-rule span::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-start: var(--space-2);
+  border-top: 1px solid currentColor;
+  border-right: 1px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+@container planner (max-width: 370px) {
+  .quick-fold summary {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+  .quick-fold summary svg {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+}
+
+.planner-form:not([data-screen="manual"]) {
+  scroll-padding-block-end: 68px;
+  padding-block-end: 0;
+}
+.planner-form:not([data-screen="manual"]) > fieldset > .planner-actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg-2);
+  padding-block: var(--space-2);
+  box-shadow: 0 -8px 12px var(--bg-2);
+}
+.planner-form[data-screen="review"] > fieldset {
+  row-gap: var(--space-2);
+}
+.planner-form[data-screen="review"] .quick-links {
+  gap: 0;
+}
+.planner-form[data-screen="review"] .quick-links .planner-button {
+  font-size: var(--fs-12);
+}
+@media (max-height: 420px) {
+  .planner-form:not([data-screen="manual"]) > fieldset > .planner-actions {
+    position: static;
+  }
+}

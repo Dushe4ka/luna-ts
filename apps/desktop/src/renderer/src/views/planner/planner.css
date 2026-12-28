@@ -228,7 +228,8 @@
   background: var(--surface);
 }
 .planner-row[data-selected="true"]::before,
-.planner-week .planner-button[aria-pressed="true"] {
+.planner-week .planner-button[aria-pressed="true"],
+.event-sources .planner-button[aria-pressed="true"] {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .planner-open {
@@ -254,7 +255,7 @@
 .planner [data-tone="paused"] {
   color: var(--text-2);
 }
-.planner :is([data-tone="once"], [data-tone="running"]),
+.planner :is([data-tone="once"], [data-tone="event"], [data-tone="running"]),
 .planner-chat {
   color: var(--accent);
 }
@@ -377,7 +378,7 @@
   gap: var(--space-1);
   min-width: 0;
 }
-.planner-form :is(input:not([type="checkbox"]), textarea, select) {
+.planner-form :is(input:not([type="checkbox"], [type="radio"]), textarea, select) {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-s);
@@ -417,9 +418,31 @@
   min-width: 30px;
   padding: 0;
 }
-.planner-week .planner-button[aria-pressed="true"] {
+.planner-week .planner-button[aria-pressed="true"],
+.event-sources .planner-button[aria-pressed="true"] {
   color: var(--accent);
   border-color: var(--accent);
+}
+.event-sources {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.event-sources legend {
+  padding: 0 0 var(--space-1);
+}
+.event-sources .planner-button {
+  flex: 1;
+  border: 1px solid var(--border);
+  min-height: 44px;
+}
+.event-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr));
+  gap: var(--space-2);
+}
+.planner-form :is(input, select, textarea)[aria-invalid="true"] {
+  border-color: var(--danger);
 }
 @container planner (max-width: 770px) {
   .planner-list:has(+ .planner-panel) {
@@ -435,7 +458,7 @@
     margin-inline: auto;
   }
 }
-@container agenda (max-width: 600px) {
+@container agenda (max-width: 680px) {
   .planner-desk {
     padding: var(--space-5) var(--space-4);
   }
@@ -469,7 +492,7 @@
     font-size: var(--fs-13);
   }
 }
-@container agenda (max-width: 490px) {
+@container agenda (max-width: 570px) {
   .planner-list .planner-bar {
     flex-wrap: wrap;
   }
@@ -483,7 +506,7 @@
   }
   .planner-tabs {
     display: grid;
-    grid-template-columns: 1fr 1fr 44px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 2px var(--space-2);
     border: none;
   }
@@ -493,12 +516,23 @@
     padding: var(--space-1) 0;
   }
   .planner-tabs button:last-child {
-    grid-area: 1 / 3 / 3 / 4;
-    width: 44px;
+    margin-left: 0;
+  }
+  .planner-tabs button:last-child span {
+    display: inline;
+  }
+  .planner-time {
+    max-width: 32%;
+    overflow-wrap: anywhere;
   }
   .planner-tabs button[aria-pressed="true"] {
     background: color-mix(in srgb, var(--accent) 12%, transparent);
     box-shadow: none;
+  }
+}
+@container agenda (max-width: 422px) {
+  .planner-tabs {
+    grid-template-columns: 1fr 1fr;
   }
 }
 @container agenda (max-width: 350px) {
@@ -519,7 +553,7 @@
     min-width: 44px;
     min-height: 44px;
   }
-  .planner-form :is(input:not([type="checkbox"]), textarea, select),
+  .planner-form :is(input:not([type="checkbox"], [type="radio"]), textarea, select),
   .planner-search input {
     min-height: 44px;
     font-size: var(--fs-16);

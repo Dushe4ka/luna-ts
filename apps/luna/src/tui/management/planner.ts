@@ -11,7 +11,15 @@ import {
   scheduleTime,
 } from "@luna/protocol";
 import { ACCESS_LABELS } from "../../access.ts";
+import { eventDetails, semanticNotice } from "../../extensions/schedule-event.ts";
 import { type Host, type Option, UserIssue } from "./host.ts";
+import {
+  editCondition,
+  eventHint,
+  eventInput,
+  previewEvent,
+  previewLabel,
+} from "./planner-event.ts";
 
 const deliveryNames = {
   local: "В чат Luna",
@@ -48,20 +56,31 @@ function routeName(h: Host, route: ScheduleDelivery = "local", account?: string)
 }
 
 function when({ rule, zone }: ScheduleInput): string {
+  if (rule.type === "event") return eventDetails(rule);
   if (rule.type === "cron") return `cron · ${rule.cron} · ${zone}`;
   const date = rule.type === "once" ? rule.date : rule.days.map((day) => days[day]).join(", ");
   return `${date} ${scheduleTime(rule, zone)} · ${zone}`;
 }
 
 function summary(h: Host, task: ScheduleInput, account?: string): string {
+  const notice = semanticNotice(task);
+  const reminder = task.kind === "reminder";
+  const action = reminder
+    ? task.rule.type === "event"
+      ? "Напоминание со сводкой события"
+      : "Напоминание"
+    : "Задача агенту";
   return [
     task.title,
+    ...(notice ? [notice] : []),
     when(task),
     `Куда · ${routeName(h, task.delivery, account)}`,
-    task.miss === "once" ? "При пропуске выполнить один раз" : "Пропустить опоздавший запуск",
-    task.kind === "reminder"
-      ? "Напоминание без модели"
-      : "Задача агенту · возможна плата за запуск",
+    ...(task.rule.type === "event"
+      ? []
+      : [
+          task.miss === "once" ? "При пропуске выполнить один раз" : "Пропустить опоздавший запуск",
+        ]),
+    notice ? action : action + (reminder ? " без модели" : " · возможна плата за запуск"),
     "",
     task.text,
   ].join("\n");
@@ -74,10 +93,12 @@ async function ruleInput(h: Host, previous?: ScheduleRule): Promise<ScheduleRule
       ["once", "Один раз"],
       ["repeat", "По дням недели"],
       ["cron", "Выражение cron"],
+      ["event", "По событию"],
     ],
     previous?.type,
   );
   if (!type) return null;
+  if (type === "event") return eventInput(h, previous?.type === type ? previous : undefined);
   if (type === "cron") {
     const cron = await h.input(
       "Расписание cron",
@@ -86,7 +107,10 @@ async function ruleInput(h: Host, previous?: ScheduleRule): Promise<ScheduleRule
     );
     return cron ? { type, cron } : null;
   }
-  const old = previous?.type === type && previous?.type !== "cron" ? previous : undefined;
+  const old =
+    previous?.type === type && (previous.type === "once" || previous.type === "repeat")
+      ? previous
+      : undefined;
   const date =
     type === "once"
       ? await h.input("Дата · ГГГГ-ММ-ДД", old?.type === "once" ? old.date : "")
@@ -157,7 +181,7 @@ async function edit(h: Host, task?: ScheduledTask) {
     draft = { title, text, rule, zone, miss, notify, delivery, kind };
   } else {
     const kind = await h.pick("Создать в текущем чате", [
-      ["reminder", "Напоминание без модели"],
+      ["reminder", "Напоминание"],
       ["agent", "Задача агенту"],
     ]);
     if (kind !== "agent" && kind !== "reminder") return;
@@ -180,19 +204,38 @@ async function edit(h: Host, task?: ScheduledTask) {
   }
   let shown: ChannelStatus | null = null;
   for (;;) {
-    const action = await h.pick(`Расписание · ${draft.title}`, [
-      ["save", "Проверить и сохранить"],
-      ["when", `Когда · ${when(draft)}`],
-      ["zone", `Часовой пояс · ${draft.zone}`],
-      ["delivery", `Куда · ${routeName(h, draft.delivery, shown?.account)}`],
-      [
+    const event = draft.rule.type === "event" ? draft.rule : undefined;
+    const options: Option[] = [
+      ["save", event ? "Сохранить расписание" : "Проверить и сохранить"],
+      ["when", event ? "Изменить событие или расписание" : `Когда · ${when(draft)}`],
+    ];
+    const blockedWeb = event?.source.type === "web" && (h.closed || h.offline);
+    if (event) {
+      if (!blockedWeb) {
+        options.push(["preview", previewLabel(event)], ["condition", "Изменить условие"]);
+      }
+    } else options.push(["zone", `Часовой пояс · ${draft.zone}`]);
+    options.push(["delivery", `Куда · ${routeName(h, draft.delivery, shown?.account)}`]);
+    if (!event)
+      options.push([
         "miss",
         draft.miss === "skip" ? "При опоздании пропустить" : "При опоздании выполнить один раз",
-      ],
+      ]);
+    const heading = `Расписание · ${draft.title}`;
+    const title = event
+      ? [heading, blockedWeb ? "Доступ к сайтам отключён." : eventHint(event), eventDetails(event)]
+          .filter(Boolean)
+          .join("\n")
+      : heading;
+    const action = await h.pick(title, [
+      ...options,
       ["title", "Изменить название"],
       ["text", "Изменить текст"],
     ]);
     if (!action) return;
+    if (action === "preview" && event) await previewEvent(h, task?.sessionId ?? h.sessionId, event);
+    if (action === "condition" && event)
+      draft.rule = (await editCondition(h, event, event.condition)) ?? event;
     if (action === "when") draft.rule = (await ruleInput(h, draft.rule)) ?? draft.rule;
     if (action === "zone")
       draft.zone =
@@ -207,7 +250,9 @@ async function edit(h: Host, task?: ScheduledTask) {
     if (!parsed.success) {
       await h.review(
         "Проверьте поля",
-        "Укажите название, текст, день и время. Для напоминания выберите получателя.",
+        event
+          ? "Проверьте название, текст и получателя уведомления."
+          : "Укажите название, текст, день и время. Для напоминания выберите получателя.",
       );
       continue;
     }
@@ -379,6 +424,9 @@ export async function planner(h: Host) {
             ? "В работе"
             : stateNames[task.state],
         task.title,
+        ...(task.rule.type === "event" && task.rule.condition.type === "semantic"
+          ? ["По смыслу"]
+          : []),
         routeName(h, task.delivery),
         task.project,
       ].join(" · "),

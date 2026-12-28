@@ -14,13 +14,94 @@
   color: var(--text-2);
   font-size: var(--fs-13);
 }
+.chat-schedule--compact {
+  /* В узкой ленте отдаём часть отступа под аватар времени и статусу паузы. */
+  margin-inline-start: clamp(0px, 100% - 268px, calc(var(--space-8) + var(--space-4)));
+  margin-block: calc(-1 * var(--space-3)) 0;
+  min-width: 0;
+}
+.chat-schedule__line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+}
+.disclosure.chat-schedule__link {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  margin-inline-start: calc(-1 * var(--space-2));
+  padding: 0 var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--fs-13);
+  font-weight: 510;
+  font-variant-numeric: tabular-nums;
+  scroll-margin-block: var(--space-8);
+}
+.chat-schedule__link[data-paused],
+.chat-schedule__line [role="status"] {
+  color: var(--warning);
+}
+.chat-schedule__link:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.chat-schedule__link:active {
+  background: color-mix(in srgb, currentColor 15%, transparent);
+}
+.chat-schedule__link svg {
+  flex: none;
+}
+.chat-schedule__link span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-schedule__link::before {
+  order: 1;
+  transform: rotate(45deg);
+}
+.chat-schedule__link[aria-expanded="true"]::before {
+  transform: rotate(225deg);
+}
+.chat-schedule__panel,
+.chat-schedule--event {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: minmax(0, 1fr);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-l);
+  padding: var(--space-4);
+}
+.chat-schedule__panel {
+  max-width: 350px;
+  padding: var(--space-3);
+  background: var(--bg-2);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-1);
+}
+.chat-schedule--event > header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--fs-16);
+}
 .chat-schedule [role="alert"] {
   color: var(--danger);
 }
 .chat-schedule__actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-1);
+}
+.chat-schedule__actions > [role="alert"] {
+  flex: 1 1 100%;
+  margin-top: var(--space-2);
 }
 .chat-schedule__actions .btn {
   padding-inline: var(--space-2);
@@ -28,7 +109,7 @@
   min-width: 44px;
   max-width: 100%;
 }
-.chat-schedule__actions > .btn:first-child {
+.chat-schedule__actions > .btn:first-child:not(.btn--ghost) {
   color: var(--accent);
 }
 .chat-schedule__actions svg {
@@ -53,13 +134,42 @@
 }
 .chat-schedule__quick label {
   display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-1);
   font-size: var(--fs-13);
+}
+.chat-schedule__panel .chat-schedule__quick label {
+  flex: 1 1 125px;
+}
+.chat-schedule__panel .chat-schedule__quick label:first-child {
+  flex-basis: 170px;
+}
+.chat-schedule__panel .chat-schedule__actions {
+  width: 100%;
+}
+.chat-schedule__panel .btn--primary {
+  margin-inline-start: auto;
+}
+.chat-schedule__panel .chat-schedule__quick :is(select, input) {
+  background: var(--bg);
 }
 .chat-schedule__quick small {
   flex-basis: 100%;
 }
+.chat-schedule--event > header small {
+  color: var(--accent);
+}
+.chat-schedule--event .chat-schedule__actions {
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.chat-schedule--event .chat-schedule__buttons {
+  gap: var(--space-2);
+}
 .chat-schedule__quick :is(select, input) {
+  min-width: 0;
+  max-width: 100%;
   font: inherit;
   color: var(--text);
   border-radius: var(--radius-s);

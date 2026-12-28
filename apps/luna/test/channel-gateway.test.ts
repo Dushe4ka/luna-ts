@@ -2256,6 +2256,329 @@ for (const [control, project] of [
   }, 10000);
 }
 
+test("D9.3 · Telegram подтверждает смысловой критерий и получает сводку за одну проверку", async () => {
+  const criterion = "Сборка готова к публикации, исключи тестовые";
+  const summary = "Готова стабильная сборка.";
+  const model = new FakeProvider([
+    FakeProvider.text(JSON.stringify([[0, true, "build-ready", summary]])),
+  ]);
+  const { pair, telegram, click, client, state, provider, sent } = setup(
+    [
+      FakeProvider.call("schedule_task", {
+        kind: "reminder",
+        type: "event",
+        source: "signal",
+        signal_name: "Build",
+        task_title: "Сборка",
+        text: "Новый выпуск",
+        condition: "semantic",
+        condition_text: criterion,
+      }),
+      FakeProvider.text("Подтвердите правило."),
+    ],
+    false,
+    model,
+  );
+  await pair({ projectMode: "selected", control: "limited" });
+  const draft = await telegram("Сообщи здесь о стабильной сборке по сигналу Build. Метка чата X37");
+  await state.channels.settled();
+  const [task] = (await client.planner()).tasks;
+  if (!task) throw Error("Нет черновика");
+  expect(task).toMatchObject({
+    state: "draft",
+    kind: "reminder",
+    delivery: "telegram",
+    rule: { condition: { type: "semantic", text: criterion } },
+  });
+  expect(provider.requests[0]?.system).toContain("condition=semantic");
+  for (const text of [
+    criterion,
+    "фрагменты новых данных",
+    "без истории и инструментов",
+    "Один запрос",
+  ])
+    expect(draft.text).toContain(text);
+  expect(JSON.stringify(draft.reply_markup)).not.toContain(criterion);
+  expect(model.requests).toHaveLength(0);
+  expect((await telegram("/planner")).text).toContain(criterion);
+  await click(draft, "Подтвердить");
+  expect((await client.planner()).tasks[0]?.state).toBe("active");
+  expect((await telegram("/planner")).text).toContain("без истории и инструментов");
+  expect(model.requests).toHaveLength(0);
+  const count = sent.length;
+  expect(
+    await client.emitEvent(task.sessionId, {
+      name: "Build",
+      id: "a1",
+      text: "Релиз готов для всех пользователей",
+    }),
+  ).toBe(1);
+  state.planner.tick(state, Date.now());
+  await state.planner.settled();
+  expect(model.requests).toHaveLength(1);
+  expect(model.requests[0]?.tools).toEqual([]);
+  expect(model.requests[0]?.messages).toHaveLength(1);
+  const content = JSON.stringify(model.requests[0]?.messages);
+  expect(content).toContain(criterion);
+  expect(content).not.toMatch(/X37|Новый выпуск/);
+  expect(provider.requests).toHaveLength(2);
+  expect(sent.slice(count)).toHaveLength(1);
+  expect(sent.at(-1)?.text).toContain(summary);
+  expect(sent.at(-1)?.text).not.toContain(criterion);
+}, 10000);
+
+test("D9.3 · общий чат подтверждает длинный смысловой черновик из ответа Telegram", async () => {
+  const text = "Проверь сборку. ".repeat(185).trim();
+  const { telegram, click, client, state, local } = await trustedProject([
+    FakeProvider.call("schedule_task", {
+      kind: "agent",
+      type: "event",
+      source: "signal",
+      signal_name: "Build",
+      task_title: "Сборка",
+      text,
+      condition: "semantic",
+      condition_text: "Вышла стабильная версия",
+    }),
+    FakeProvider.text("Проверьте правило."),
+  ]);
+  const draft = await telegram("Проверяй стабильные сборки по сигналу Build");
+  await state.channels.settled();
+  expect(draft.text.length).toBeGreaterThan(3180);
+  expect(draft.text.length).toBeLessThanOrEqual(3400);
+  expect(draft.text).toContain(text);
+  expect(draft.text).toContain("без истории и инструментов");
+  expect((await client.planner()).tasks[0]?.state).toBe("draft");
+  expect((await click(draft, "Подтвердить")).text).toContain("подтверждено");
+  expect((await client.planner()).tasks[0]).toMatchObject({ state: "active", revision: 2, text });
+  expect(local.requests).toHaveLength(2);
+}, 10000);
+
+test("D9.3 · Telegram меняет смысловой фильтр по просьбе в общем чате с разовым разрешением", async () => {
+  let id = "";
+  const criterion = "Изменились условия возврата, исключи новости";
+  const { chat, telegram, click, state, client } = await trustedProject([
+    FakeProvider.call("list_schedules", {}, "list"),
+    FakeProvider.call(
+      "change_schedule",
+      {
+        get id() {
+          return id;
+        },
+        revision: 1,
+        action: "edit",
+        condition: "semantic",
+        condition_text: criterion,
+      },
+      "edit",
+    ),
+    FakeProvider.text("Условие изменено."),
+  ]);
+  const task = await client.createSchedule(chat.id, {
+    kind: "reminder",
+    title: "Возвраты",
+    text: "Условия обновились",
+    notify: true,
+    zone: "UTC",
+    miss: "skip",
+    delivery: "local",
+    rule: {
+      type: "event",
+      intervalSeconds: 60,
+      source: { type: "signal", name: "Policy" },
+      condition: { type: "contains", text: "возврат" },
+    },
+  });
+  id = task.id;
+  const review = await telegram("Проверь возвраты по смыслу и исключи новости");
+  for (const part of [
+    "возврат",
+    criterion,
+    "Модель чата",
+    "без истории и инструментов",
+    "Чат Luna",
+  ])
+    expect(review.text).toContain(part);
+  expect(state.log.planner().get(id)?.rule).toEqual(task.rule);
+  await click(review, "Разрешить один раз");
+  await state.channels.settled();
+  expect(state.log.planner().get(id)).toMatchObject({
+    revision: 2,
+    delivery: "local",
+    kind: "reminder",
+    rule: { ...task.rule, condition: { type: "semantic", text: criterion } },
+  });
+}, 10000);
+
+test("D9.3 · Telegram не раскрывает чувствительный фильтр и не даёт подтвердить его по id", async () => {
+  const { pair, telegram, client, state } = setup([
+    FakeProvider.call("schedule_task", {
+      kind: "reminder",
+      type: "event",
+      source: "signal",
+      signal_name: "Статус",
+      condition: "contains",
+      condition_text: "пароль=пример",
+      task_title: "Состояние",
+      text: "Состояние изменилось",
+    }),
+    FakeProvider.text("Создан черновик. Фильтр «пароль=пример»."),
+  ]);
+  await pair({ projectMode: "selected" });
+  const prompt = await telegram("Сообщи о событии Статус с фильтром");
+  await state.channels.settled();
+  const [task] = (await client.planner()).tasks;
+  if (!task) throw Error("Нет черновика");
+  const overview = await telegram("/planner");
+  expect(JSON.stringify([prompt, overview])).not.toMatch(/пароль=пример|\/confirm /);
+  expect(prompt.text).toContain("в Luna на компьютере");
+  expect((await telegram("/status")).text).not.toContain("пароль=пример");
+  await telegram(`/confirm ${task.id}.${task.revision}`);
+  expect((await client.planner()).tasks[0]?.state).toBe("draft");
+}, 10000);
+
+test("D9.3 · Telegram сохраняет буквальные имена сигналов и маски файлов в подтверждении", async () => {
+  const { pair, telegram, client, state, path } = setup([
+    ...[
+      { source: "signal", signal_name: "_failed_" },
+      { source: "file", folder: ".", pattern: "*report*" },
+    ].map((source) =>
+      FakeProvider.call(
+        "schedule_task",
+        {
+          kind: "reminder",
+          type: "event",
+          task_title: source.source,
+          text: "Проверить",
+          ...source,
+        },
+        source.source,
+      ),
+    ),
+    FakeProvider.text("Подтвердите правила."),
+  ]);
+  const binding = await pair({ projectMode: "selected" });
+  await client.channel({
+    action: "projects",
+    binding,
+    projects: [{ path, access: "edit", chats: false }],
+  });
+  await telegram("/project 1");
+  const prompt = await telegram("Следи за сигналом _failed_ и файлами *report*");
+  await state.channels.settled();
+  expect(prompt.text).toContain("_failed_");
+  expect(prompt.text).toContain("*report*");
+  expect(
+    prompt.reply_markup?.inline_keyboard
+      .flat()
+      .filter((b) => b.callback_data.startsWith("/confirm ")),
+  ).toHaveLength(2);
+}, 10000);
+
+test("D9.3 · длинные URL в ограниченном Telegram сохраняют управление каждым черновиком", async () => {
+  const urls = [1, 2].map((i) => `https://example.com/${"b".repeat(1750)}/${i}`);
+  const { pair, telegram, click, client, state } = setup([
+    ...urls.map((url, i) =>
+      FakeProvider.call(
+        "schedule_task",
+        {
+          kind: "reminder",
+          type: "event",
+          source: "web",
+          url,
+          task_title: `Лента ${i}`,
+          text: "Новости",
+        },
+        `feed-${i}`,
+      ),
+    ),
+    FakeProvider.text("Подтвердите правила."),
+  ]);
+  await pair({ projectMode: "selected", control: "limited" });
+  await telegram("Следи за двумя лентами");
+  await state.channels.settled();
+  const tasks = (await client.planner()).tasks;
+  expect(tasks).toHaveLength(2);
+  const first = await telegram("/planner");
+  const second = await click(first, "Далее");
+  for (const page of [first, second]) {
+    const matches = urls.filter((url) => page.text.includes(url));
+    expect(matches).toHaveLength(1);
+    const title = `Лента ${urls.indexOf(matches[0] ?? "")}`;
+    const task = tasks.find((t) => t.title === title);
+    expect(page.text).toContain(title);
+    const buttons = page.reply_markup?.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(buttons?.filter((b) => b.startsWith("/confirm "))).toEqual([`/confirm ${task?.id}.1`]);
+  }
+  expect(second.text).not.toBe(first.text);
+  const back = await click(second, "Назад");
+  expect(back.text).toBe(first.text);
+  await click(await click(back, "Далее"), "Подтвердить");
+  const active = (await client.planner()).tasks.find((task) => task.state === "active");
+  if (!active) throw Error("Задача второй страницы не подтверждена");
+  expect(second.text).toContain(active.title);
+  const overview = await telegram("/planner");
+  const paused = await click(await click(overview, "Далее"), "Пауза");
+  expect(paused.text).toContain(active.title);
+  expect(paused.text).toContain("на паузе");
+  expect((await click(paused, "Возобновить")).text).toContain("включено");
+}, 10000);
+
+test("D9.3 · Telegram показывает событие до подтверждения и доставляет только точный сигнал", async () => {
+  const { pair, telegram, click, client, state, provider, sent } = setup([
+    FakeProvider.call("schedule_task", {
+      kind: "reminder",
+      type: "event",
+      source: "signal",
+      signal_name: "Build OK",
+      condition: "all",
+      condition_text: "РЕЛИЗ, Linux",
+      task_title: "Сборка",
+      text: "Сборка готова!",
+    }),
+    FakeProvider.text("Подтвердите расписание."),
+  ]);
+  const binding = await pair({ projectMode: "selected" });
+  const prompt = await telegram("Сообщи о событии Build OK для релиза Linux");
+  await state.channels.settled();
+  expect(prompt.text).toContain("Build OK");
+  expect(prompt.text).toContain("РЕЛИЗ, Linux");
+  expect(prompt.text).toContain("Сборка готова!");
+  expect(provider.requests[0]?.system).toContain("source=signal");
+  const [task] = (await client.planner()).tasks;
+  if (!task) throw Error("Нет черновика");
+  expect(task).toMatchObject({
+    state: "draft",
+    nextAt: null,
+    delivery: "telegram",
+    binding: { id: binding },
+    rule: { type: "event", source: { type: "signal", name: "Build OK" }, intervalSeconds: 60 },
+  });
+  const emit = (name: string, id: string) =>
+    client.emitEvent(task.sessionId, { name, id, text: "Релиз linux готов" });
+  expect(await emit("Build OK", "draft")).toBe(0);
+  await click(prompt, "Подтвердить");
+  expect((await client.planner()).tasks[0]?.state).toBe("active");
+  expect(await emit("build ok", "other")).toBe(0);
+  const overview = await telegram("/planner");
+  expect(overview.text).toContain("Build OK");
+  const paused = await click(overview, "Пауза");
+  expect((await client.planner()).tasks[0]?.state).toBe("paused");
+  expect(await emit("Build OK", "paused")).toBe(0);
+  await click(paused, "Возобновить");
+  expect((await client.planner()).tasks[0]).toMatchObject({
+    state: "active",
+    binding: { id: binding },
+    rule: task.rule,
+  });
+  expect(await emit("Build OK", "first")).toBe(1);
+  state.planner.tick(state, Date.now());
+  await state.planner.settled();
+  expect(sent.at(-1)?.text).toContain("Сборка готова!");
+  expect(sent.at(-1)?.text).toContain("Релиз linux готов");
+  expect(provider.requests).toHaveLength(2);
+}, 10000);
+
 for (const kind of ["reminder", "agent"] as const) {
   test(`D9.2 · ${kind === "agent" ? "поручение" : "повторное напоминание"} требует подтверждения`, async () => {
     const { pair, telegram, client, state, click, calls, path } = setup([

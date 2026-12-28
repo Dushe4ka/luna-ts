@@ -144,6 +144,8 @@ export interface TurnInput {
   background?: boolean;
   /** Служебное поручение от локального таймера, вне реплик человека. */
   scheduled?: boolean;
+  /** Синхронно подтвердить событие планировщика в транзакции turn_started. @internal */
+  acceptEvent?: () => void;
   text: string;
   /** Принимать уточнения до последнего доступного шага, даже при ответе без инструментов. */
   steering?: { canSend: boolean; pending: boolean };
@@ -442,7 +444,7 @@ export class Agent implements CompactionHost {
       cancel.removeEventListener("abort", onCancel);
       signal?.removeEventListener("abort", onCaller);
       try {
-        if (!st.terminated) {
+        if (!st.terminated && st.turnId !== undefined) {
           ac.abort();
           await this.abandon(session, st);
         }
@@ -579,17 +581,26 @@ export class Agent implements CompactionHost {
           citedFiles: new Set<string>(),
         }
       : undefined;
-    st.turnId = turnId;
     const started = {
       turn_id: turnId,
       ...(input.scheduled ? { scheduled: true } : {}),
       ...(this.opts.author ? { author: this.opts.author } : {}),
     };
-    session.append("turn_started", {
+    const record = {
       ...started,
       ...(sources && { sourceLinks: true }),
       ...(input.background && { background: true }),
-    });
+    };
+    const { acceptEvent } = input;
+    if (acceptEvent) {
+      signal.throwIfAborted();
+      session.log.transaction(() => {
+        session.append("turn_started", record);
+        acceptEvent();
+      });
+    } else session.append("turn_started", record);
+    // До фиксации старта нечего отменять или закрывать в журнале /undo.
+    st.turnId = turnId;
     yield { event: "turn_started", ...started };
     if (undo !== null) {
       try {

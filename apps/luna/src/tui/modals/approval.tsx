@@ -20,6 +20,7 @@ import { literal } from "../text.ts";
 import { useTheme } from "../theme.ts";
 import { type DecisionButton, DecisionRow, handleButtonKey } from "./buttons.tsx";
 import { useModalKeys } from "./layer.tsx";
+import { ReviewModal } from "./management.tsx";
 
 /** Подсказка поля правки и отказ на пустую команду — дословно Python. */
 export const EDIT_HINT = "Enter — выполнить изменённую команду · Esc — назад";
@@ -79,10 +80,27 @@ function estimateRows(body: string, width: number): number {
 }
 
 /** Модалка подтверждения; `onDecide` получает решение в форме провода. */
-export function ApprovalModal(props: {
+interface ApprovalProps {
   request: ApprovalRequest;
   onDecide(d: WireDecision): void;
-}): ReactNode {
+}
+
+export function ApprovalModal(props: ApprovalProps): ReactNode {
+  // Только сервер видит итоговое условие, источник и адресата частичной правки.
+  if (props.request.name === "change_schedule") {
+    return (
+      <ReviewModal
+        title="Изменение расписания"
+        body={props.request.description}
+        action="Разрешить"
+        onDone={(yes) => props.onDecide(yes ? { type: "approve" } : { type: "reject" })}
+      />
+    );
+  }
+  return <ToolApproval {...props} />;
+}
+
+function ToolApproval(props: ApprovalProps): ReactNode {
   const { color } = useTheme();
   const { width: columns, height } = useTerminalDimensions();
   const { request } = props;

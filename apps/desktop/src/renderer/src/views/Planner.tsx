@@ -1,15 +1,16 @@
 /** @jsxImportSource react */
 import { type LunaClient, ServerError } from "@luna/client";
-import type { PlannerData, ScheduledTask } from "@luna/protocol";
+import { type PlannerData, type ScheduledTask, scheduleLocal } from "@luna/protocol";
 import { readable } from "@luna/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../components/Icon.tsx";
 import { useChannel } from "../state/channel.ts";
 import { AgendaList } from "./planner/AgendaList.tsx";
-import type { Tab } from "./planner/agenda.ts";
+import { type Tab, webEvent } from "./planner/agenda.ts";
 import { Details, Result } from "./planner/Details.tsx";
 import { destinations, external, type Recipient, telegramAccount } from "./planner/delivery.ts";
 import { Editor } from "./planner/Editor.tsx";
+import { type RuleField, useEventWeb } from "./planner/EventView.tsx";
 import "./planner/planner.css";
 
 type Props = {
@@ -19,12 +20,13 @@ type Props = {
   onOpenChat: (sessionId: string) => void;
   onAsk: () => void;
   initialTaskId?: string | undefined;
+  initialField?: RuleField | undefined;
 };
 
 // Редактор и подтверждение удаления удерживают именно ту ревизию, которую видел человек.
 type Panel =
-  | { kind: "task" | "run"; id: string }
-  | { kind: "edit"; task: ScheduledTask | null }
+  | { kind: "task" | "run"; id: string; field?: RuleField | undefined }
+  | { kind: "edit"; task: ScheduledTask | null; event?: boolean; field?: RuleField | undefined }
   | { kind: "delete"; task: ScheduledTask };
 
 const changed = "luna-planner-change";
@@ -74,7 +76,15 @@ function usePlanner(client: LunaClient) {
   return { data, now, failed, refresh, rememberCreated };
 }
 
-export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initialTaskId }: Props) {
+export function Planner({
+  client,
+  sessionId,
+  onClose,
+  onOpenChat,
+  onAsk,
+  initialTaskId,
+  initialField,
+}: Props) {
   const { data, now, failed, refresh, rememberCreated } = usePlanner(client);
   const channel = useChannel(client);
   const [filter, setFilter] = useState<Recipient>("all");
@@ -96,6 +106,9 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
   const linked = run && data?.tasks.find((item) => item.id === run.taskId);
   const status = channel.failed ? undefined : channel.status;
+  const webTask =
+    task && webEvent(task.rule) ? task : data?.tasks.find((row) => webEvent(row.rule));
+  const webAccess = useEventWeb(client, webTask?.sessionId, status, channel.checking);
   const retryAccount = telegramAccount(linked, status);
   const editing = panel?.kind === "edit";
   const panelTitle = editing
@@ -120,9 +133,17 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
       setFilter("all");
       setTab("all");
       setQuery("");
-      show({ kind: "task", id: initialTaskId });
+      show({ kind: "task", id: initialTaskId, field: initialField });
     }
-  }, [initialTaskId, show]);
+  }, [initialTaskId, initialField, show]);
+
+  // Из чата приходит только адрес поля. Редактируем актуальную ревизию из планировщика.
+  useEffect(() => {
+    if (panel?.kind !== "task" || !panel.field || !task) return;
+    if (task.rule.type === "event" && !task.running && task.state !== "done")
+      show({ kind: "edit", task, field: panel.field });
+    else show({ kind: "task", id: task.id });
+  }, [panel, task, show]);
 
   useEffect(() => {
     if (panel) {
@@ -296,7 +317,7 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                 type="button"
                 className="btn btn--primary"
                 disabled={busy}
-                onClick={() => show({ kind: "edit", task: null })}
+                onClick={() => show({ kind: "edit", task: null, event: tab === "event" })}
                 aria-label="Новая задача"
                 title="Создать задачу вручную"
               >
@@ -317,6 +338,7 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                 query={query}
                 recipient={recipient}
                 visible={channel.visible}
+                webAccess={webAccess}
                 now={now}
                 selected={selected ?? undefined}
                 busy={busy || editing}
@@ -383,20 +405,28 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
               client={client}
               sessionId={sessionId}
               task={panel.task}
+              startWithEvent={!!panel.event}
+              focusField={panel.field}
               channel={status}
               checking={channel.checking}
               busy={busy}
               now={now}
               error={error}
               cancel={back}
-              save={(input, resolveSession) =>
+              save={(input, resolveSession, delayMs) =>
                 void mutate(async () => {
                   const original = panel.task;
                   if (original && original.state !== "done") {
                     await client.changeSchedule(original.id, original.revision, "edit", input);
                     show({ kind: "task", id: original.id });
                   } else {
-                    const created = await client.createSchedule(await resolveSession(), input);
+                    const session = await resolveSession();
+                    // Отсчитываем относительный срок после подтверждения, даже при создании нового чата.
+                    if (delayMs && input.rule.type === "once") {
+                      const atMs = Date.now() + delayMs;
+                      input.rule = { type: "once", atMs, ...scheduleLocal(atMs, input.zone, true) };
+                    }
+                    const created = await client.createSchedule(session, input);
                     rememberCreated(created);
                     show({ kind: "task", id: created.id });
                   }
@@ -440,8 +470,11 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
             />
           ) : task ? (
             <Details
+              key={task.id}
+              client={client}
               task={task}
               visible={channel.visible}
+              webAccess={webAccess}
               recipient={telegramAccount(task, status)}
               now={now}
               busy={busy || (channel.checking && external(task.delivery))}
@@ -454,7 +487,7 @@ export function Planner({ client, sessionId, onClose, onOpenChat, onAsk, initial
                   : null
               }
               change={(action) => change(task, action)}
-              edit={() => show({ kind: "edit", task })}
+              edit={(field) => show({ kind: "edit", task, field })}
               remove={() => show({ kind: "delete", task })}
             />
           ) : (

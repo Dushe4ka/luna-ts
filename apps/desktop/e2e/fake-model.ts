@@ -316,6 +316,65 @@ function decide(body: Json): Reply {
   if (tools.includes("ping")) return { tool: "ping", args: {} };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (!tools.length && said.startsWith("{") && said.includes("По утрам в будни D9.3")) {
+    if (messages.filter((m) => m.role !== "system" && m.role !== "developer").length !== 1)
+      return { text: "Передана история." };
+    return {
+      text: JSON.stringify({
+        kind: "reminder",
+        title: "Встреча",
+        text: "Пора на встречу",
+        rule: { type: "repeat", days: [1, 2, 3, 4, 5], time: "08:45" },
+        delivery: "local",
+      }),
+    };
+  }
+  if (!tools.length && said.startsWith("{") && said.includes("Проверка релиза Nova")) {
+    if (
+      messages.filter((m) => m.role !== "system" && m.role !== "developer").length !== 1 ||
+      !said.includes("Опубликованы веса Nova")
+    )
+      return { text: "Отсутствует текст источника или передана история." };
+    return { text: JSON.stringify([[0, true, "nova-release", "Вышла новая модель Nova."]]) };
+  }
+  if (said.includes("Только релизы D9.3")) {
+    if (last?.role === "tool") return { text: "Можно проверить условие на примере." };
+    return {
+      tool: "schedule_task",
+      args: {
+        kind: "reminder",
+        type: "event",
+        source: "file",
+        folder: ".",
+        pattern: "*.txt",
+        file_event: "created",
+        interval_seconds: 10,
+        condition: "semantic",
+        condition_text: "Проверка релиза Nova. Учитывай только состоявшийся выпуск.",
+        task_title: "Выход модели",
+        text: "Доступна новая модель.",
+      },
+    };
+  }
+  if (said.includes("Контроль продаж D9.3")) {
+    if (last?.role === "tool") return { text: "Проверьте правило на примере." };
+    return {
+      tool: "schedule_task",
+      args: {
+        kind: "reminder",
+        type: "event",
+        source: "file",
+        folder: ".",
+        pattern: "*.csv",
+        file_event: "written",
+        interval_seconds: 10,
+        condition: "csv",
+        threshold: 10,
+        task_title: "Контроль продаж",
+        text: "Продажи отстают от плана.",
+      },
+    };
+  }
   if (said.includes("Напомни через 2 секунды")) {
     if (last?.role === "tool") return { text: "Подтвердите напоминание." };
     return {

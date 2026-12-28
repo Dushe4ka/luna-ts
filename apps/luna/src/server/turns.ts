@@ -448,6 +448,7 @@ async function start(
   origin: "message" | "background",
   scheduled?: ScheduledTask,
   queueGuard?: () => boolean,
+  accept?: () => void,
 ): Promise<Response | { launched: Promise<Launched> }> {
   const error = trustError(state.trustCheck, body.workdir);
   if (error !== null) return error;
@@ -524,6 +525,7 @@ async function start(
       scheduled,
       undefined,
       queueGuard,
+      accept,
     ),
   );
   if (
@@ -574,6 +576,7 @@ function deliverReminder(
   runtime: SessionRuntime,
   task: ScheduledTask,
   body: string,
+  accept?: () => void,
 ): Launched {
   const { session } = runtime;
   const turnId = randomUUID();
@@ -594,6 +597,7 @@ function deliverReminder(
       const started = { turn_id: turnId, author };
       const done = { usage: emptyUsage(), cost: 0, stop_reason: "end_turn" };
       current.log.transaction(() => {
+        accept?.();
         if (!current.title) current.log.setTitle(current.id, label);
         current.append("turn_started", { ...started, scheduled: true });
         current.append("assistant", {
@@ -623,6 +627,7 @@ export async function runScheduled(
   task: ScheduledTask,
   workdir: string,
   timeout: number,
+  accept?: () => void,
 ): Promise<PlannerResult> {
   const id = task.sessionId;
   // Не строим локальный bundle даже при прямом вызове или старой записи без origin.
@@ -635,7 +640,16 @@ export async function runScheduled(
     return { status: "skipped", detail: "Для задачи Telegram нужен ограниченный агент." };
   const active = state.manager.get(id);
   if (active && active.finished === null) await state.manager.wait(id);
-  const checked = await start(state, { workdir, content: task.text }, id, null, "background", task);
+  const checked = await start(
+    state,
+    { workdir, content: task.text },
+    id,
+    null,
+    "background",
+    task,
+    undefined,
+    accept,
+  );
   const started = checked instanceof Response ? checked : await checked.launched;
   if (started instanceof Response) {
     if (started.status === 409)
@@ -681,6 +695,7 @@ async function launch(
   scheduled?: ScheduledTask,
   channel?: ChannelLaunch,
   queueGuard?: () => boolean,
+  accept?: () => void,
 ): Promise<Launched> {
   const deps = state.turnDeps;
   const store = state.materials;
@@ -736,7 +751,7 @@ async function launch(
     if (scheduled && !state.planner.canStart(state, runtime, scheduled))
       return Response.json({ error: "schedule_conflict" }, { status: 409 });
     if (scheduled?.kind === "reminder")
-      return deliverReminder(state, runtime, scheduled, scheduled.text);
+      return deliverReminder(state, runtime, scheduled, scheduled.text, accept);
     preparing.set(runtime, preparation);
     runtime.beginTurn({ deferRecipients: true });
     if (runtime.extensionsPending && runtime.currentBundle) await runtime.rebuild();
@@ -749,7 +764,9 @@ async function launch(
     }
     let content = body.content;
     // Не раскрывать @путь, закреплённые файлы и диагностику в ходе без доступа к диску.
+    // Имена файлов и заголовки из событий не могут сами раскрыть @файл или выбрать профиль.
     const literal =
+      scheduled?.rule.type === "event" ||
       body.literal_summary === true ||
       (channel && (channel.personal || !bundle.agent.tool("read_file")));
     if (bundle.assignments) {
@@ -942,7 +959,16 @@ async function launch(
     if (queueGuard && !queueGuard()) throw new LunaError("queue_changed");
     if (channel?.plannerContext && !runtime.state.plan && (channel.personal || !channel.readOnly))
       releasePlanner = state.planner.channelTurn(channel.plannerContext);
-    const info = state.manager.start(submitted, runtime.session, prepared.text, {
+    // В очереди менеджера ход ещё может быть отменён без вызова агента.
+    const runnable: RunnableAgent = accept
+      ? {
+          run(session, input, signal) {
+            signal?.throwIfAborted();
+            return submitted.run(session, { ...input, acceptEvent: accept }, signal);
+          },
+        }
+      : submitted;
+    const info = state.manager.start(runnable, runtime.session, prepared.text, {
       images: [...prepared.images, ...images],
       label,
       origin,

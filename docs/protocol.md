@@ -176,6 +176,27 @@ The authenticated local client uses `GET /channels` and `POST /channels`. The se
 - `GET /planner` lists tasks and runs. Use `POST /sessions/{id}/schedules` to create a schedule and `POST /planner/{id}` to change it. [Delivery](../packages/protocol/src/planner.ts) supports `local`, `telegram`, `both` and `journal`. When selecting Telegram send the reviewed binding ID in `expectedBinding`. A new binding never inherits the previous recipient's grants.
 - `POST /planner/runs/{id}/retry` accepts the current `attempt` number. It retries delivery of the stored result only. A revoked address prevents delivery.
 
+### Event rules (D9.3)
+
+Use the existing authenticated local planner routes with `rule.type = "event"`. The same rule powers the chat card, the desktop planner and the TUI. The server persists the observation cursor. Local scripts can call `luna emit --session CHAT_ID --name "сборка" --id build-425 --text "готово" --json` with a running server instead of managing the local server token. A preview never advances it.
+
+```json
+{
+  "type": "event",
+  "source": { "type": "signal", "name": "сборка" },
+  "condition": { "type": "contains", "text": "готово" },
+  "intervalSeconds": 60
+}
+```
+
+- `POST /sessions/{id}/schedules/suggest` accepts `{"phrase":"…","zone":"Europe/Moscow"}` for an existing session. The phrase is limited to 1,000 characters. An explicit request uses the configured model once with the phrase and local clock context. It has no tools or conversation history. Token usage is recorded. The response is a validated schedule proposal without a recipient binding. The caller must show it for review, resolve any external recipient separately and submit the ordinary create request. No schedule is created by suggestion. An unparseable result returns 422, a conflicting or busy request returns 409 and the server deadline is 60 seconds.
+- `POST /sessions/{id}/schedules/preview` accepts the rule directly and returns `{status, detail, examples}`. Status is `match`, `skip`, `empty` or `error`. The examples array holds at most five entries. Signal previews show the local endpoint and sample JSON without sending anything.
+- `condition: {"type":"semantic","text":"New model released, exclude rumours"}` accepts 1–512 characters. This mode may bill the chat's model for a preview with examples or a batch of up to five new items. It sends the criterion and excerpts in an isolated request with no tools or conversation history. Local rules retain their previous behavior. In offline mode use files or signals with a permitted local or internal model. External sources and Telegram remain subject to network policy.
+- Model errors and incomplete decisions leave observations unacknowledged for retry. Only matches can trigger delivery or start the scheduled agent. A reminder reuses the classifier's summary. A preview never dispatches actions or delivers messages. Its token usage still counts towards the session.
+- `POST /sessions/{id}/schedules/emit` accepts `{"name":"сборка","id":"build-425","text":"готово"}` and returns `{"accepted":1}` if one active rule accepted the event. Use the local server's existing Bearer authentication. Keep the API on loopback. Do not expose a public webhook or put credentials in event text.
+- Names are exact and case-sensitive. Give each occurrence a unique ID and reuse it when retrying the same occurrence. The server deduplicates recent IDs per rule. A count of zero can indicate no active matching rule, a duplicate or a full inbox (256 pending per rule). Acceptance precedes condition evaluation and delivery. Signal rules have no polling timer. Set `intervalSeconds` to 60 for this source.
+- File sources use `{type:"file", folder:".", pattern:"*", recursive:false, event:"written"}` with `created`, `changed`, `written` (created or changed) or `deleted`. Set the interval to 10–86400 seconds. Web sources use `{type:"web", url:"https://example.com/feed.xml", mode:"posts"}` with `posts` or `change` at 60–604800 seconds. Use `{type:"always"}`, `{type:"contains",text:"…"}`, comma-separated `any` or `all`, or `{type:"csv",threshold:10}` for a readable sales file.
+
 ### `GET /sessions`
 
 Lists the conversations of one project, most recently updated first:

@@ -117,6 +117,7 @@ async function setup(
     fireEvent.change(ui.getByLabelText(label), { target: { value } });
   async function create() {
     await click("Новая задача");
+    await click("Вручную");
     fireEvent.input(ui.getByLabelText("Название"), { target: { value: "Ежедневный отчёт" } });
     fireEvent.input(ui.getByLabelText("Что сделать"), { target: { value: "Подготовь отчёт" } });
   }
@@ -386,6 +387,7 @@ test("отозванное напоминание нельзя запустит�
   const chat = render(
     <ChatSchedule task={paused} client={client} visible recipient={connected.account} />,
   );
+  fireEvent.click(chat.getByRole("button", { name: /На паузе/ }));
   expect(chat.getByText("Возобновить")).toHaveProperty("disabled", true);
   expect(client.changeSchedule).not.toHaveBeenCalled();
 });

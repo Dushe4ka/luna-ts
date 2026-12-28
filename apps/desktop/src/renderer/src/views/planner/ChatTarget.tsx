@@ -5,23 +5,32 @@ import { useEffect, useState } from "react";
 import { accessLabel } from "../../lib/access.ts";
 import { displayTitle } from "../../state/pending-titles.ts";
 
-export type Target = { sessionId?: string; workdir: string | null };
+import { Fold } from "./QuickStart.tsx";
+
+export type Target = { sessionId?: string; policySessionId?: string; workdir: string | null };
 
 type Project = Pick<ProjectRow, "workdir" | "kind" | "name">;
-type Catalog = { projects: Project[]; sessions: SessionStatusRow[] };
+export type ChatSelection = { folder: string; chat: string };
+type Catalog = { projects: Project[]; sessions: SessionStatusRow[]; initial: ChatSelection };
 
 export function ChatTarget({
   client,
   sessionId,
+  compact,
+  selection,
+  select,
   onChange,
 }: {
+  compact: boolean;
+  selection: ChatSelection | null;
+  select: (value: ChatSelection) => void;
   client: LunaClient;
   sessionId: string | null;
   onChange: (target: Target | null) => void;
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
-  const [folder, setFolder] = useState("");
-  const [chat, setChat] = useState("");
+  const folder = selection?.folder ?? catalog?.initial.folder ?? "";
+  const chat = selection?.chat ?? catalog?.initial.chat ?? "";
   const [description, setDescription] = useState("");
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -46,9 +55,14 @@ export function ChatTarget({
         const project =
           projects.find((row) => row.workdir === root) ??
           projects.find((row) => row.kind === "personal");
-        setCatalog({ projects, sessions });
-        setFolder(project?.workdir ?? "");
-        setChat(project?.workdir === root && current ? current.id : "");
+        setCatalog({
+          projects,
+          sessions,
+          initial: {
+            folder: project?.workdir ?? "",
+            chat: project?.workdir === root && current ? current.id : "",
+          },
+        });
       },
       () => {
         if (!ignore) setError("Не удалось получить список чатов.");
@@ -63,15 +77,29 @@ export function ChatTarget({
   const sessions =
     catalog?.sessions.filter((row) => (row.projectRoot ?? row.workdir) === folder) ?? [];
   const selected = sessions.find((row) => row.id === chat);
+  // Режим сети общий. Для нового чата проверяем его через уже доступный каталог.
+  const policySessionId =
+    sessions.find((row) => row.id === sessionId)?.id ??
+    sessions[0]?.id ??
+    sessionId ??
+    catalog?.sessions[0]?.id;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: повтор проверки выбранного чата.
   useEffect(() => {
-    if (!project) return;
+    if (!catalog) return;
+    if (!project || (chat && !selected)) {
+      onChange(null);
+      setError("Выберите доступный проект и чат.");
+      return;
+    }
     let ignore = false;
     setError("");
     if (!selected) {
       setDescription(`Основной · ${accessLabel("ask")}`);
-      onChange({ workdir: project.kind === "personal" ? null : project.workdir });
+      onChange({
+        workdir: project.kind === "personal" ? null : project.workdir,
+        ...(policySessionId && { policySessionId }),
+      });
       return;
     }
     setDescription("Проверяю профиль чата…");
@@ -103,47 +131,52 @@ export function ChatTarget({
     return () => {
       ignore = true;
     };
-  }, [project, selected, client, onChange, retry]);
+  }, [catalog, chat, project, selected, policySessionId, client, onChange, retry]);
 
   return (
     <>
       {catalog && (
         <>
-          <label>
-            Проект
-            <select
-              value={folder}
-              onChange={(event) => {
-                onChange(null);
-                setFolder(event.target.value);
-                setChat("");
-              }}
-            >
-              {catalog.projects.map((row) => (
-                <option key={row.workdir} value={row.workdir} title={row.workdir}>
-                  {row.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Чат
-            <select
-              value={chat}
-              onChange={(event) => {
-                onChange(null);
-                setChat(event.target.value);
-              }}
-            >
-              <option value="">Новый чат</option>
-              {sessions.map((row) => (
-                <option key={row.id} value={row.id}>
-                  {displayTitle(row)}
-                  {row.id === sessionId ? " (текущий)" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
+          <Fold
+            plain={!compact}
+            title="Чат"
+            value={`${project?.name ?? ""} · ${selected ? displayTitle(selected) : "Новый чат"}`}
+          >
+            <label>
+              Проект
+              <select
+                value={folder}
+                onChange={(event) => {
+                  onChange(null);
+                  select({ folder: event.target.value, chat: "" });
+                }}
+              >
+                {catalog.projects.map((row) => (
+                  <option key={row.workdir} value={row.workdir} title={row.workdir}>
+                    {row.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Чат
+              <select
+                value={chat}
+                onChange={(event) => {
+                  onChange(null);
+                  select({ folder, chat: event.target.value });
+                }}
+              >
+                <option value="">Новый чат</option>
+                {sessions.map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {displayTitle(row)}
+                    {row.id === sessionId ? " (текущий)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </Fold>
           {description && <p className="planner-muted">Профиль и доступ · {description}</p>}
         </>
       )}

@@ -5,6 +5,7 @@ export * from "./commands.ts";
 export * from "./csv.ts";
 export * from "./decision.ts";
 export * from "./desktop.ts";
+export * from "./event-rule.ts";
 export * from "./events.ts";
 export * from "./extensions.ts";
 export * from "./messages.ts";

@@ -6,6 +6,7 @@ import { decideFromChannel } from "../server/channel-decisions.ts";
 import type { ChatScope } from "./agent.ts";
 import { decisionText } from "./answers.ts";
 import { sensitiveText } from "./attachment.ts";
+import { visibleSchedule } from "./channel-planner.ts";
 import { clearCommandTickets } from "./command-confirmation.ts";
 import { confirmCommand } from "./commands.ts";
 import type { ChannelContext } from "./context.ts";
@@ -315,8 +316,9 @@ export class ChannelWork {
             ((!request.description.trim() || request.description.endsWith("…")) &&
               description === `${request.name} · ${request.description}`) ||
             description.length > 900 ||
-            sensitiveText(description) ||
-            safeReply(description) !== description
+            (request.name === "change_schedule"
+              ? !visibleSchedule(description)
+              : sensitiveText(description) || safeReply(description) !== description)
           ) {
             calls.delete(request.call_id);
             continue;

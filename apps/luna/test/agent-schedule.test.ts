@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ACCESS_LEVELS, FakeProvider, newToolState, sanitizeSchema } from "@luna/core";
 import { resultText } from "@luna/protocol";
+import { scheduleInput } from "../src/extensions/schedule.ts";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
 import { makeSessionBuild, type SessionRuntime } from "../src/server/runtime.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
@@ -32,8 +33,12 @@ afterEach(async () => {
   cleanup(tmp);
 });
 
-async function turn(origin = "message") {
-  provider = new FakeProvider([FakeProvider.call(name, repeat), FakeProvider.text("готово")]);
+async function turn(
+  origin = "message",
+  args: Record<string, unknown> = repeat,
+  prompt = "По будням в 9 присылай сводку.",
+) {
+  provider = new FakeProvider([FakeProvider.call(name, args), FakeProvider.text("готово")]);
   const { agent } = await rt.bundle();
   const { manager } = app.state;
   const approvals: string[] = [];
@@ -48,7 +53,7 @@ async function turn(origin = "message") {
     }
   });
   try {
-    manager.start(agent, rt.session, "По будням в 9 присылай сводку.", { origin });
+    manager.start(agent, rt.session, prompt, { origin });
     await manager.wait(rt.id);
   } finally {
     unsubscribe();
@@ -62,6 +67,330 @@ async function turn(origin = "message") {
   if (!result) throw new Error("missing tool result");
   return { turnId, error: result.is_error, text: resultText(result) };
 }
+
+test("D9.3 · по просьбе о новых публикациях в чате остаётся черновик без проверки сайта", async () => {
+  rt.setAccess("ask");
+  const url = "https://example.com/blog";
+  const preview = spyOn(app.state.planner, "previewEvent").mockRejectedValue(
+    new Error("unexpected preview"),
+  );
+  try {
+    const { error, text, turnId } = await turn(
+      "message",
+      {
+        ...base,
+        kind: "reminder",
+        text: "Новая публикация!",
+        type: "event",
+        source: "web",
+        url,
+        web_mode: "posts",
+        interval_seconds: 300,
+        condition: "contains",
+        condition_text: "космос",
+      },
+      `Когда на сайте ${url} появится пост про космос, сообщи мне.`,
+    );
+    expect(error).toBe(false);
+    const rule = {
+      type: "event",
+      source: { type: "web", url, mode: "posts" },
+      intervalSeconds: 300,
+      condition: { type: "contains", text: "космос" },
+    };
+    expect(JSON.parse(text)).toMatchObject({
+      rule,
+      kind: "reminder",
+      state: "draft",
+      nextAt: null,
+    });
+    expect(tasks()).toMatchObject([
+      { rule, turnId, state: "draft", notify: true, delivery: "local" },
+    ]);
+    expect(preview).not.toHaveBeenCalled();
+    const request = provider.requests[0];
+    for (const hint of [
+      "type=event",
+      "web_mode=posts",
+      "source=file",
+      "source=signal",
+      "condition=csv",
+      "https://",
+      "without a model",
+    ])
+      expect(request?.system).toContain(hint);
+    expect(
+      request?.tools
+        .map((t) => t.name)
+        .filter((name) => /schedule|event/.test(name))
+        .sort(),
+    ).toEqual(["change_schedule", "list_schedules", "schedule_task"]);
+    for (const tool of ["schedule_task", "change_schedule"]) {
+      const schema = request?.tools.find((t) => t.name === tool)?.parameters;
+      expect(schema).toMatchObject({
+        type: "object",
+        additionalProperties: false,
+        required:
+          tool === "schedule_task" ? ["task_title", "text", "type"] : ["id", "revision", "action"],
+      });
+      expect(sanitizeSchema(schema)).toMatchObject({
+        properties: {
+          type: { enum: ["once", "repeat", "cron", "event"] },
+          source: { enum: ["file", "web", "signal"] },
+          condition: { enum: ["always", "contains", "any", "all", "csv", "semantic"] },
+          interval_seconds: { type: "integer" },
+          recursive: { type: "boolean" },
+          signal_name: { type: "string" },
+          threshold: { type: "number" },
+        },
+      });
+      expect(JSON.stringify(schema)).not.toMatch(/oneOf|anyOf|\$ref|binding|preview|emitEvent/);
+    }
+  } finally {
+    preview.mockRestore();
+  }
+});
+
+test("D9.3 · пример OpenAI есть в промпте, адрес и смысловой критерий задаёт сама модель", async () => {
+  rt.setAccess("ask");
+  const url = "https://openai.com/news/rss.xml";
+  const criterion = "Вышла новая модель OpenAI, исключи слухи";
+  const prompt = "Когда выйдет новая модель OpenAI, сообщи в Telegram";
+  const args = {
+    task_title: "Модели OpenAI",
+    text: "Новый релиз",
+    type: "event",
+    source: "web",
+    kind: "reminder",
+    delivery: "telegram",
+    condition: "semantic",
+    condition_text: criterion,
+  };
+  expect(() => scheduleInput(args, Date.now())).toThrow("public https://");
+  app.state.planner.setDelivery({
+    resolve: () => ({ id: "pair", version: 1 }),
+    async send() {
+      throw Error("unexpected delivery");
+    },
+  });
+  const { error, text } = await turn("message", { ...args, url }, prompt);
+  expect(error).toBe(false);
+  const system = provider.requests[0]?.system;
+  for (const hint of [
+    url,
+    "condition=semantic",
+    "kind=reminder",
+    "delivery=telegram",
+    "never invent sources",
+    "no chat history or tools",
+  ])
+    expect(system).toContain(hint);
+  expect(provider.requests).toHaveLength(2);
+  const rule = {
+    type: "event",
+    source: { type: "web", url, mode: "posts" },
+    intervalSeconds: 900,
+    condition: { type: "semantic", text: criterion },
+  };
+  expect(tasks()).toMatchObject([{ state: "draft", kind: "reminder", delivery: "telegram", rule }]);
+  expect(JSON.parse(text).rule).toEqual(rule);
+  expect(JSON.parse(text).message).toContain("без истории и инструментов");
+  expect(text).not.toContain("pair");
+});
+
+test("D9.3 · полный доступ сразу включает смысловое напоминание и сообщает о модели", async () => {
+  rt.setAccess("full");
+  const { text, error } = await turn(
+    "message",
+    {
+      task_title: "Сборка",
+      text: "Готов выпуск",
+      kind: "reminder",
+      type: "event",
+      source: "signal",
+      signal_name: "Build",
+      condition: "semantic",
+      condition_text: "Готов стабильный выпуск",
+    },
+    "Сообщи о стабильном выпуске по сигналу Build",
+  );
+  expect(error).toBe(false);
+  expect(tasks()).toMatchObject([{ state: "active", kind: "reminder", delivery: "local" }]);
+  expect(provider.requests).toHaveLength(2);
+  expect(provider.requests[0]?.system).toContain("no chat history or tools");
+  const message = JSON.parse(text).message;
+  expect(message).toContain("фрагменты новых данных без истории и инструментов");
+  expect(message).toContain("Один запрос на проверку и сводку");
+  const finish = app.state.manager.events(rt.id).find((e) => e.event === "tool_finished");
+  expect(finish?.detail).toBe(message);
+});
+
+test("D9.3 · смысловое условие сохраняется одной фразой на всех источниках", () => {
+  const semantic = { ...base, type: "event", condition: "semantic", kind: "agent" };
+  const criterion = "Я".repeat(512);
+  for (const source of [
+    { source: "web", url: "https://example.com/releases", web_mode: "change" },
+    { source: "web", url: "https://example.com/feed", web_mode: "posts" },
+    { source: "file", folder: ".", file_event: "written" },
+    { source: "signal", signal_name: "Сборка" },
+  ]) {
+    const input = (condition_text?: string) =>
+      scheduleInput({ ...semantic, ...source, condition_text }, Date.now());
+    expect(input(`  ${criterion}  `).rule).toMatchObject({
+      source: { type: source.source },
+      condition: { type: "semantic", text: criterion },
+    });
+    for (const invalid of [undefined, "", "  ", "а\nб", `${criterion}я`])
+      expect(() => input(invalid)).toThrow();
+  }
+});
+
+test("D9.3 · произвольное расширение, все файлы и CSV с порогом 0", async () => {
+  const invoke = await direct();
+  const args = { type: "event", kind: "agent", source: "file", folder: ".", interval_seconds: 10 };
+  for (const event of ["created", "changed", "deleted", "written"] as const) {
+    expect((await invoke({ ...args, file_event: event })).isError).toBe(false);
+    expect(tasks()[0]?.rule).toEqual({
+      type: "event",
+      intervalSeconds: 10,
+      condition: { type: "always" },
+      source: { type: "file", folder: ".", pattern: "*", event, recursive: false },
+    });
+  }
+  expect(
+    (await invoke({ ...args, folder: "models", pattern: "*.blend", recursive: true })).isError,
+  ).toBe(false);
+  expect(tasks()[0]).toMatchObject({
+    kind: "agent",
+    rule: { source: { folder: "models", pattern: "*.blend", event: "written", recursive: true } },
+  });
+  expect(
+    (await invoke({ ...args, pattern: "*.csv", condition: "csv", threshold: 0 })).isError,
+  ).toBe(false);
+  expect(tasks()[0]?.rule).toMatchObject({ condition: { type: "csv", threshold: 0 } });
+  expect(provider.requests).toHaveLength(0);
+});
+
+test("D9.3 · созданное в чате поручение получает имя нового файла только после подтверждения", async () => {
+  rt.setAccess("ask");
+  const text = "Проверь имя макета по правилам проекта.";
+  provider = new FakeProvider([
+    FakeProvider.call(name, {
+      task_title: "Макет",
+      text,
+      type: "event",
+      kind: "agent",
+      source: "file",
+      folder: ".",
+      pattern: "*.blend",
+      file_event: "created",
+      interval_seconds: 10,
+    }),
+    FakeProvider.text("Подтвердите правило."),
+    FakeProvider.text("Имя проверено."),
+  ]);
+  const { state } = app;
+  const { agent } = await rt.bundle();
+  state.manager.start(agent, rt.session, "Когда появится файл .blend, проверь имя.", {
+    origin: "message",
+  });
+  await state.manager.wait(rt.id);
+  await Promise.all(state.finishing);
+  const [draft] = tasks();
+  if (!draft) throw Error("Нет черновика");
+  const tick = async (now: number) => {
+    state.planner.tick(state, now);
+    await state.planner.settled();
+  };
+  await tick(Date.now());
+  expect(draft.state).toBe("draft");
+  expect(state.log.planner().list().history).toHaveLength(0);
+  await state.planner.change(state, draft.id, { action: "approve", revision: draft.revision });
+  const start = Date.now();
+  await tick(start);
+  expect(provider.requests).toHaveLength(2);
+  writeFileSync(join(rt.workdir, "moon.blend"), new Uint8Array([0, 1, 255]));
+  await tick(start + 10000);
+  await tick(start + 20000);
+  expect(provider.requests).toHaveLength(3);
+  const request = JSON.stringify(provider.requests[2]?.messages.at(-1));
+  expect(request).toContain("moon.blend");
+  expect(request).toContain(text);
+  expect(tasks()[0]?.text).toBe(text);
+});
+
+test("D9.3 · пустые строки в неиспользуемых полях не меняют тип расписания", async () => {
+  const invoke = await direct();
+  const empty = { folder: "", pattern: "", url: "", signal_name: "", condition_text: "" };
+  expect((await invoke({ ...repeat, ...empty })).isError).toBe(false);
+  expect(tasks()[0]?.rule.type).toBe("repeat");
+  expect((await invoke({ ...empty, type: "event", source: "file", folder: "." })).isError).toBe(
+    false,
+  );
+  expect(tasks()[0]?.rule).toMatchObject({
+    source: { type: "file", folder: ".", pattern: "*" },
+    condition: { type: "always" },
+  });
+});
+
+test("D9.3 · не смешивает источники, фильтры и время, не принимает служебные поля", async () => {
+  const invoke = await direct();
+  const signal = { type: "event", source: "signal", signal_name: "релиз" };
+  const file = { type: "event", source: "file", folder: "." };
+  const web = { type: "event", source: "web", url: "https://example.com" };
+  for (const args of [
+    { type: "event" },
+    { ...signal, signal_name: "" },
+    { ...signal, interval_seconds: 61 },
+    { ...signal, interval_seconds: 0 },
+    { ...signal, folder: "." },
+    { ...signal, time: "12:00" },
+    { ...signal, in_seconds: 5 },
+    { ...signal, miss: "skip" },
+    { ...signal, condition: "any", condition_text: "луна, ,марс" },
+    { ...signal, condition: "all" },
+    { ...signal, condition_text: "x" },
+    { ...signal, condition: "csv", threshold: 10 },
+    { ...signal, binding: "x" },
+    { ...signal, preview: true },
+    { ...signal, expectedBinding: "x" },
+    { ...file, url: web.url },
+    { ...file, folder: "../inbox" },
+    { ...file, pattern: "dir/*.csv" },
+    { ...file, interval_seconds: 9 },
+    { ...file, interval_seconds: 86401 },
+    { ...file, threshold: 0 },
+    { ...file, condition: "csv", threshold: 10, file_event: "deleted" },
+    { ...web, interval_seconds: 59 },
+    { ...web, interval_seconds: 604801 },
+    { ...web, interval_seconds: 60.5 },
+    { ...web, recursive: true },
+    { ...repeat, source: "web" },
+    { ...repeat, threshold: 0 },
+  ])
+    expect((await invoke(args)).isError).toBe(true);
+  expect(tasks()).toEqual([]);
+});
+
+test("D9.3 · только публичный https:// без учётных данных и секретных параметров", () => {
+  const rule = (url: string) =>
+    scheduleInput({ ...base, type: "event", source: "web", url }, Date.now()).rule;
+  for (const url of [
+    "http://example.com",
+    "https://user:pass@example.com",
+    "https://localhost/feed",
+    "https://127.0.0.1",
+    "https://[::1]/",
+    "https://192.168.0.1",
+    "https://host.local/",
+    "https://example.com/feed?token=private",
+    "https://example.com/feed?api_key=private",
+    "https://example.com/feed?session=private",
+  ])
+    expect(() => rule(url)).toThrow("public https://");
+  const url = "https://example.com/feed?topic=music";
+  expect(rule(url)).toMatchObject({ source: { type: "web", mode: "posts", url } });
+});
 
 for (const access of ACCESS_LEVELS) {
   test(`schedule_task · ${access} — один вызов без второго подтверждения, карточка привязана к ходу`, async () => {
