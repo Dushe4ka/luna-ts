@@ -115,6 +115,7 @@ test("снимок, каталог, детали, версии и история
     version: 1,
     title: "Вручную",
     category: "start",
+    parameters: { type: "object", properties: { text: { type: "string" } } },
     trigger: true,
     ports: ["out"],
     requires: [],

@@ -65,8 +65,11 @@ export {
   AutomationStoreError,
   type Publish as AutomationPublication,
 } from "./store/automation.ts";
+export { AutomationBlocks, blockDigest } from "./store/automation-blocks.ts";
+export { AutomationCutover, guardLegacyPublication } from "./store/automation-cutover.ts";
 export * from "./store/automation-effects.ts";
 export * from "./store/automation-groups.ts";
+export { AutomationInbox, type SourceRef, sourceFingerprint } from "./store/automation-inbox.ts";
 export { AutomationRuns } from "./store/automation-runs.ts";
 export { AutomationWaits } from "./store/automation-waits.ts";
 export * from "./store/canvas.ts";

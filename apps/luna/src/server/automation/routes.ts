@@ -1,15 +1,18 @@
 import { AutomationStoreError } from "@luna/core";
 import {
   AutomationActionRequest,
+  AutomationId,
   AutomationPublish,
   AutomationReview,
   AutomationSave,
+  BlockDraft,
+  BlockRef,
 } from "@luna/protocol";
 import type { Hono } from "hono";
 import type { ServerState } from "../app.ts";
-import { dynamicCards } from "./catalog.ts";
+import { dynamicCards, refreshActions } from "./catalog.ts";
 import { automationDebugRoutes } from "./debug-routes.ts";
-import { blockLibrary, libraryCards } from "./library.ts";
+import { blockLibrary } from "./library.ts";
 import { AutomationService, automationSession } from "./service.ts";
 
 export function automationRoutes(app: Hono, state: ServerState) {
@@ -33,12 +36,9 @@ export function automationRoutes(app: Hono, state: ServerState) {
         if (!key)
           return c.json(api.list(id, c.req.query("search"), Number(c.req.query("offset") ?? 0)));
         if (key === "catalog") {
-          const actions = dynamicCards(state, id).map((c) => ({
-            ...c,
-            unavailable: c.unavailable ?? "Подключение исполнителя ещё не готово",
-          }));
+          const actions = dynamicCards(state, id);
           return c.json({
-            items: [...api.cards(), ...actions, ...libraryCards(blockLibrary(state, id))],
+            items: [...api.cards(), ...actions],
           });
         }
         if (key === "library" && !other) return c.json({ items: blockLibrary(state, id).list() });
@@ -61,6 +61,58 @@ export function automationRoutes(app: Hono, state: ServerState) {
       if (c.req.method === "POST" || c.req.method === "PATCH") {
         const raw: unknown = await c.req.json();
         const post = c.req.method === "POST";
+        if (post && key === "catalog" && other === "refresh" && !verb) {
+          if (
+            !raw ||
+            typeof raw !== "object" ||
+            !("confirmed" in raw) ||
+            raw.confirmed !== true ||
+            !("type" in raw)
+          )
+            return c.json({ error: "confirmation_required" }, 422);
+          return c.json({
+            items: await refreshActions(state, id, AutomationId.parse(raw.type), c.req.raw.signal),
+          });
+        }
+        if (post && key === "library" && other && !verb) {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw))
+            return c.json({ error: "invalid_request" }, 422);
+          const data = raw as Record<string, unknown>;
+          const lib = blockLibrary(state, id);
+          if (other === "publish") {
+            if (data.confirmed !== true) return c.json({ error: "confirmation_required" }, 422);
+            return c.json(
+              lib.publish(
+                BlockDraft.parse(data.draft),
+                data.previous === undefined ? undefined : BlockRef.parse(data.previous),
+              ),
+            );
+          }
+          if (other === "compare")
+            return c.json(lib.compare(BlockRef.parse(data.from), BlockRef.parse(data.to)));
+          if (other === "usages") return c.json({ items: lib.usages(BlockRef.parse(data.ref)) });
+          if (other === "rollback" && data.confirmed === true)
+            return c.json(lib.rollback(BlockRef.parse(data.ref)));
+        }
+        if (post && key === "approvals" && other && !verb) {
+          if (!raw || typeof raw !== "object") return c.json({ error: "invalid_request" }, 422);
+          const data = raw as Record<string, unknown>;
+          if (
+            (data.decision !== "approve" && data.decision !== "reject") ||
+            typeof data.revision !== "number" ||
+            !Number.isSafeInteger(data.revision)
+          )
+            return c.json({ error: "invalid_request" }, 422);
+          return c.json(
+            await api.resolveAIApproval(
+              id,
+              other,
+              AutomationId.parse(data.stepId),
+              { reviewId: AutomationId.parse(data.reviewId), revision: data.revision },
+              data.decision,
+            ),
+          );
+        }
         if (key === "drafts" && !verb && post === !other)
           return c.json(api.save(id, AutomationSave.parse(raw), other));
         if (key === "drafts" && other && post) {

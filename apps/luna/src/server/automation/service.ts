@@ -26,6 +26,7 @@ import { trustError } from "../trust.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationEvents } from "./events.ts";
 import { AutomationExecution } from "./execution.ts";
+import { expand, pinBlocks } from "./expand.ts";
 
 export function automationSession(state: ServerState, id: string) {
   const info = state.log.info(id);
@@ -147,7 +148,7 @@ export class AutomationService {
     return this.state.log.transaction(() => {
       const draft = this.store.draft({
         ...data,
-        content: { ...data.content, graph: stabilizeGraph(data.content.graph) },
+        content: pinBlocks({ ...data.content, graph: stabilizeGraph(data.content.graph) }),
         ...ctx,
         ...(automationId ? { automationId } : {}),
         ...(draftId ? { draftId } : {}),
@@ -169,7 +170,19 @@ export class AutomationService {
     return d;
   }
   validation(version: AutomationVersion, info?: SessionInfo): AutomationValidation {
-    const compiled = compileAutomation(version.graph, this.catalog);
+    if (info) {
+      try {
+        version = expand(this.state, info.id, version);
+      } catch {
+        return {
+          valid: false,
+          issues: [{ code: "unavailable_block" }],
+          steps: [],
+          requirements: [],
+        };
+      }
+    }
+    const compiled = compileAutomation(version.graph, this.execution.catalogFor(version, info?.id));
     if (Array.isArray(compiled))
       return { valid: false, issues: compiled, steps: [], requirements: [] };
     const issues = this.execution.check(version, info);
@@ -219,7 +232,7 @@ export class AutomationService {
         version: baseVersion + 1,
         revision: expectedRevision + 1,
         mode: mode === "full" || mode === "auto" ? mode : "ask",
-        permissions: this.execution.permissions(d.content, info),
+        permissions: this.execution.permissions(expand(this.state, id, d.content), info),
       });
       this.execution.schedule(id, automationId, ref.version, d.content);
       this.events.append(id, automationId, "published");

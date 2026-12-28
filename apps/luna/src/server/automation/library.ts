@@ -183,12 +183,14 @@ export function libraryCards(lib: AutomationBlocks): AutomationCard[] {
       trigger: false,
       ports: draft.outputs.length ? draft.outputs.map((p) => p.name) : ["out"],
       requires: [],
-      unavailable:
-        draft.source.kind === "description"
-          ? "Сначала создайте схему по описанию"
-          : draft.source.kind === "code"
-            ? "Требуется проверенная изоляция"
-            : "Требуется исполнитель вложенной схемы",
+      ...(draft.source.kind === "graph"
+        ? {}
+        : {
+            unavailable:
+              draft.source.kind === "description"
+                ? "Сначала создайте схему по описанию"
+                : "Требуется проверенная изоляция",
+          }),
     });
   }
   return cards;

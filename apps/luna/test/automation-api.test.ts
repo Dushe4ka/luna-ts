@@ -565,3 +565,79 @@ test("legacy runs endpoint hides expired history and obsolete grants", async () 
   );
   expect(await runs()).toHaveLength(0);
 });
+test("a reusable block runs its published snapshot after the library changes", async () => {
+  const draft = {
+    name: "Текст",
+    icon: "note",
+    description: "repeatable",
+    category: "Мои",
+    scope: "project",
+    favorite: false,
+    dependencies: [],
+    inputs: [{ name: "in", nodeId: "format", port: "in" }],
+    outputs: [{ name: "out", nodeId: "format", port: "out" }],
+    source: {
+      kind: "graph",
+      graph: { nodes: [block("format", "template", { text: "first" })], edges: [] },
+    },
+  };
+  const saved = await request("/library/publish", { draft, confirmed: true });
+  expect(saved.status).toBe(200);
+  const ref = (await saved.json()) as { blockId: string; digest: string; version: number };
+  const key = `block.${ref.blockId}.${ref.digest}`;
+  const cards = await client.automations(session).catalog();
+  expect(cards.filter((c) => c.type === key)).toHaveLength(1);
+  expect(cards.find((c) => c.type === key)?.unavailable).toBeUndefined();
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("format", key),
+      {
+        ...block("finish", "notify", { target: "chat" }),
+        inputs: { text: { kind: "field", nodeId: "format", field: "text" } },
+      },
+    ],
+    edges: [edge("start", "format"), edge("format", "finish")],
+  });
+  draft.source.graph.nodes = [block("format", "template", { text: "second" })];
+  expect(
+    (await request("/library/publish", { draft, previous: ref, confirmed: true })).status,
+  ).toBe(200);
+  const notices = await countNotices(id);
+  expect(JSON.stringify(notices)).toContain("first");
+  expect(JSON.stringify(notices)).not.toContain("second");
+});
+
+test("service blocks are registered but an unbound connection cannot publish or send", async () => {
+  const cards = await client.automations(session).catalog();
+  for (const name of ["request", "email", "calendar"])
+    expect(cards.find((c) => c.type === name)).toMatchObject({ type: name, requires: ["network"] });
+  expect(cards.find((c) => c.type === "request")?.unavailable).toBeUndefined();
+  const graph = {
+    nodes: [
+      content.graph.nodes[0],
+      block("external", "request", { ref: { id: "none", revision: "old" } }),
+    ],
+    edges: [edge("start", "external")],
+  };
+  const response = await request("/drafts", { ...create, content: { ...content, graph } });
+  const draft = (await response.json()) as {
+    draftId: string;
+    automationId: string;
+    revision: number;
+    definitionRevision: number;
+  };
+  const result = await request(`/drafts/${draft.draftId}/validate`, {
+    automationId: draft.automationId,
+    expectedDraftRevision: draft.revision,
+    expectedRevision: draft.definitionRevision,
+    baseVersion: 0,
+  });
+  expect(await result.json()).toMatchObject({
+    valid: false,
+    issues: [{ nodeId: "external", code: "unavailable_block" }],
+  });
+  expect((await request("/catalog/refresh", { type: "missing", confirmed: true })).status).toBe(
+    422,
+  );
+});

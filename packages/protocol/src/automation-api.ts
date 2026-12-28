@@ -78,6 +78,7 @@ export const AutomationCard = z.strictObject({
   trigger: z.boolean(),
   ports: z.array(z.string()),
   requires: z.array(z.string()),
+  parameters: z.record(z.string(), z.unknown()).optional(),
   unavailable: z.string().optional(),
 });
 export type AutomationCard = z.infer<typeof AutomationCard>;
