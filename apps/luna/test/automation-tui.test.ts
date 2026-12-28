@@ -36,7 +36,7 @@ function item(automationId: string) {
   };
 }
 function fixture(
-  answers: string[],
+  answers: (string | null)[],
   fetch: NonNullable<ConstructorParameters<typeof LunaClient>[0]["fetch"]>,
 ) {
   const screens: string[] = [];
@@ -449,4 +449,51 @@ test("проба до выбранного шага, выход освобожд
     { action: "until", version: 3, target: "start" },
     { action: "exit", version: 3, id: "trial" },
   ]);
+});
+
+test("конфликт только в параметрах показывает значения сервера и свои до создания копии", async () => {
+  let writes = 0;
+  const { host, screens } = fixture(
+    ["id:second", "edit", "node:0", "config", '{"threshold":300}', "save", "no", null, "yes"],
+    async (url) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith("/automations")) return Response.json({ seq: 1, items: [item("second")] });
+      if (path.includes("/drafts")) {
+        if (path.endsWith("/drafts")) throw new Error("unexpected fork");
+        writes++;
+        return Response.json({ error: "changed" }, { status: 409 });
+      }
+      const version = {
+        ...content,
+        graph: {
+          ...content.graph,
+          nodes: content.graph.nodes.map((n) => ({
+            ...n,
+            config: { threshold: writes ? 200 : 100 },
+          })),
+        },
+      };
+      return Response.json({
+        definition: { ...item("second"), draftId: "d" },
+        draft: {
+          draftId: "d",
+          automationId: "second",
+          sessionId: "s",
+          revision: 1 + writes,
+          definitionRevision: 4,
+          baseVersion: 3,
+          title: "Сводка",
+          content: version,
+          updatedAt: 1,
+        },
+        published: version,
+      });
+    },
+  );
+  await automationMenu(host, "s");
+  const body = screens[screens.indexOf("Черновик изменился") + 1];
+  expect(body).toMatch(/− .*"threshold":200/);
+  expect(body).toMatch(/\+ .*"threshold":300/);
+  expect(body).not.toContain('"threshold":100');
+  expect(writes).toBe(1);
 });

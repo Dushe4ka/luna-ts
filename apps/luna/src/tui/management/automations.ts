@@ -64,8 +64,13 @@ function describe(d: AutomationDetails) {
       ...(published ? [json(published)] : []),
     ].join("\n");
   lines.push(`Черновик r${draft.revision} · ${clean(draft.title)}`, tree(draft.content));
+  return [...lines, ...changes(published, draft.content)].join("\n");
+}
+
+function changes(published: AutomationVersion | null, next: AutomationVersion) {
+  const lines: string[] = [];
   const previous = new Map(published?.graph.nodes.map((n) => [n.nodeId, n]));
-  for (const n of draft.content.graph.nodes) {
+  for (const n of next.graph.nodes) {
     const old = previous.get(n.nodeId);
     if (!old || json(old) !== json(n))
       lines.push(...(old ? [`− ${json(old)}`] : []), `+ ${json(n)}`);
@@ -73,15 +78,15 @@ function describe(d: AutomationDetails) {
   }
   for (const n of previous.values()) lines.push(`− ${json(n)}`);
   for (const [label, before, after] of [
-    ["Связи", published?.graph.edges, draft.content.graph.edges],
-    ["Настройки", published?.settings, draft.content.settings],
-    ["Права и получатели", published?.permissions, draft.content.permissions],
-    ["Зависимости", published?.dependencies, draft.content.dependencies],
+    ["Связи", published?.graph.edges, next.graph.edges],
+    ["Настройки", published?.settings, next.settings],
+    ["Права и получатели", published?.permissions, next.permissions],
+    ["Зависимости", published?.dependencies, next.dependencies],
   ] as const) {
     if (json(before ?? null) !== json(after))
       lines.push(label, ...(before ? [`− ${json(before)}`] : []), `+ ${json(after)}`);
   }
-  return lines.join("\n");
+  return lines;
 }
 
 async function editJson(h: UI, label: string, initial: unknown) {
@@ -162,10 +167,12 @@ async function saveDraft(h: UI, api: AutomationsClient, input: AutomationSave, d
         const fork = await h.review(
           "Черновик изменился",
           [
-            describe(latest),
-            "Ваш вариант",
-            clean(input.title),
+            latest.draft
+              ? `На сервере (−) · черновик r${latest.draft.revision} · ${clean(latest.draft.title)}`
+              : `На сервере (−) · v${latest.definition.currentVersion} · ${clean(latest.definition.title)}`,
+            `Ваш вариант (+) · ${clean(input.title)}`,
             tree(input.content),
+            ...changes(latest.draft?.content ?? latest.published, input.content),
             "Сохранить свой вариант отдельным сценарием? Опубликованная версия не изменится.",
           ].join("\n"),
           "Создать копию",
