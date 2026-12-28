@@ -1,0 +1,300 @@
+.ae-launch {
+  margin-block: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: var(--space-3);
+}
+.ae-launch button {
+  min-height: 44px;
+  overflow-wrap: anywhere;
+}
+.ae,
+.ae-shell,
+.ae-work {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.ae {
+  overflow: auto;
+  font-family: var(--font);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  accent-color: var(--accent);
+}
+.ae .ae-shell {
+  flex-direction: column;
+  padding: 0;
+  border: none;
+}
+.ae-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.ae-shell > :is(.ae-row, [role="status"]) {
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--border);
+}
+.ae header {
+  background: var(--bg-2);
+}
+.ae header input {
+  flex: 1 1 160px;
+  font-weight: 600;
+}
+.ae :is(button, input, textarea, select, summary) {
+  min-width: 44px;
+  max-width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  font: inherit;
+  border-radius: var(--radius-s);
+}
+.ae :is(input, textarea, select) {
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  width: 100%;
+}
+.ae textarea {
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+.ae :is(button, summary) {
+  cursor: pointer;
+}
+.ae button:not(.btn) {
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ae button:disabled {
+  color: var(--text-2);
+  cursor: not-allowed;
+}
+.ae :focus-visible,
+.ae-launch button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  scroll-margin: var(--space-3);
+}
+.ae small {
+  display: block;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.ae [role="alert"] {
+  color: var(--danger);
+}
+.ae-canvas,
+.ae-empty,
+.ae-list {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+.ae-canvas,
+.ae-empty {
+  background:
+    radial-gradient(circle, color-mix(in srgb, var(--text-2) 20%, transparent) 1px, transparent 1px)
+    0 0 / 23px 23px;
+}
+.ae-empty {
+  display: grid;
+  gap: var(--space-2);
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+}
+.ae-board {
+  position: relative;
+  margin: auto;
+}
+.ae-board svg {
+  pointer-events: none;
+  color: color-mix(in srgb, var(--accent) 65%, var(--bg));
+  fill: currentColor;
+}
+.ae-board path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+.ae button.ae-link {
+  position: absolute;
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  border-color: var(--border);
+  color: var(--accent);
+  font-size: var(--fs-20);
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+.ae button.ae-node {
+  display: grid;
+  align-content: center;
+  text-align: left;
+  width: 184px;
+  height: 96px;
+  border-radius: var(--radius-l);
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-1);
+  border-color: var(--border);
+}
+.ae-canvas .ae-node {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.ae-canvas .ae-node:active {
+  cursor: grabbing;
+}
+.ae .ae-node[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+.ae-node > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ae-node strong {
+  font-size: var(--fs-16);
+}
+.ae-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: clamp(304px, 28%, 356px);
+  padding: var(--space-4);
+  background: var(--bg-2);
+  border-inline-start: 1px solid var(--border);
+  overflow: auto;
+}
+.ae-pane > * {
+  flex: none;
+}
+.ae-pane .ae-row {
+  justify-content: space-between;
+}
+.ae-pane :where(.ae-row) button:first-child {
+  flex: 1;
+}
+.ae-pane fieldset {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  min-inline-size: 0;
+}
+.ae-pane legend {
+  color: var(--text-2);
+  padding-right: var(--space-2);
+}
+.ae-pane label {
+  display: grid;
+  gap: var(--space-1);
+}
+.ae-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: start;
+}
+.ae-option button:first-child {
+  text-align: left;
+}
+.ae-option button:last-child {
+  font-size: var(--fs-16);
+}
+.ae-list {
+  padding: var(--space-4);
+}
+.ae-list details {
+  border-bottom: 1px solid var(--border);
+  padding-block: var(--space-2);
+}
+.ae-list pre {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+}
+.ae button:where(:not(.btn)):is(:hover:enabled, [aria-pressed="true"]),
+.ae summary:hover {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-2));
+  color: var(--accent);
+}
+
+.ae-compact {
+  display: none;
+}
+.ae-link small {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container planner (max-width: 740px) {
+  .ae-work {
+    flex-direction: column;
+    min-height: 440px;
+  }
+  .ae-pane {
+    width: 100%;
+    max-height: 58%;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
+  .ae-wide {
+    display: none;
+  }
+  .ae-compact {
+    display: inline;
+    font-size: var(--fs-20);
+  }
+  .ae header {
+    gap: var(--space-1);
+  }
+  .ae header input {
+    flex-basis: 45%;
+  }
+  .ae header button {
+    padding-inline: var(--space-2);
+  }
+  .ae header .btn {
+    flex: auto;
+  }
+
+  .ae small {
+    font-size: var(--fs-14);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ae * {
+    transition: none;
+    animation: none;
+    scroll-behavior: auto;
+  }
+}
+.ae-review {
+  overflow-wrap: anywhere;
+
+  color: var(--text);
+}
+.ae-review :is(ol, ul) {
+  padding-inline-start: var(--space-5);
+}
+.ae-review li {
+  white-space: pre-wrap;
+  margin-block: var(--space-1);
+}
+.ae-review [role="alert"] {
+  color: var(--danger);
+}
+
+.dialog:has(.ae-review) .dialog__actions button {
+  min-height: 44px;
+}

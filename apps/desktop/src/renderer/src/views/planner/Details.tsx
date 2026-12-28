@@ -50,6 +50,7 @@ function NextEventCheck({ at, now }: { at: number; now: number }) {
 }
 
 export function Details({
+  openWorkflow,
   client,
   task,
   visible,
@@ -63,6 +64,7 @@ export function Details({
   onOpenChat,
   edit,
 }: {
+  openWorkflow?: (() => void) | undefined;
   client: LunaClient;
   task: ScheduledTask;
   recipient: string | undefined;
@@ -219,6 +221,11 @@ export function Details({
             </button>
           </>
         )}
+      {openWorkflow && (
+        <button className="btn" type="button" disabled={busy} onClick={openWorkflow}>
+          Открыть схему
+        </button>
+      )}
       <div className="planner-actions">
         {state === "draft" ? (
           <button

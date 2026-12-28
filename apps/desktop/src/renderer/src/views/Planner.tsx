@@ -1,10 +1,11 @@
 /** @jsxImportSource react */
 import { type LunaClient, ServerError } from "@luna/client";
 import { type PlannerData, type ScheduledTask, scheduleLocal } from "@luna/protocol";
-import { readable } from "@luna/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { AutomationsStore, readable } from "@luna/react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "../components/Icon.tsx";
 import { useChannel } from "../state/channel.ts";
+import { AutomationEditor, type EditorProps } from "./automation/Editor.tsx";
 import { AgendaList } from "./planner/AgendaList.tsx";
 import { type Tab, webEvent } from "./planner/agenda.ts";
 import { Details, Result } from "./planner/Details.tsx";
@@ -14,6 +15,7 @@ import { type RuleField, useEventWeb } from "./planner/EventView.tsx";
 import "./planner/planner.css";
 
 type Props = {
+  renderAutomationTools?: EditorProps["renderTools"];
   client: LunaClient;
   sessionId: string | null;
   onClose: () => void;
@@ -29,6 +31,8 @@ type Panel =
   | { kind: "edit"; task: ScheduledTask | null; event?: boolean; field?: RuleField | undefined }
   | { kind: "delete"; task: ScheduledTask };
 
+const noSubscription = () => () => {};
+const noSnapshot = () => null;
 const changed = "luna-planner-change";
 
 function usePlanner(client: LunaClient) {
@@ -77,6 +81,7 @@ function usePlanner(client: LunaClient) {
 }
 
 export function Planner({
+  renderAutomationTools,
   client,
   sessionId,
   onClose,
@@ -102,6 +107,32 @@ export function Planner({
 
   const selected = panel && ("id" in panel ? panel.id : panel.task?.id);
   const task = data?.tasks.find((item) => item.id === selected);
+  const scope = task?.sessionId ?? sessionId;
+  // Сервер D9.4 сообщает о доступности самим списком (404 при выключенном флаге).
+  const store = useMemo(
+    () =>
+      scope && typeof client.automations === "function"
+        ? new AutomationsStore({ client, sessionId: scope })
+        : null,
+    [client, scope],
+  );
+  const view = useSyncExternalStore(
+    store?.subscribe ?? noSubscription,
+    store?.getSnapshot ?? noSnapshot,
+  );
+  const [opened, setOpened] = useState<{ store: AutomationsStore; draftId: string | null } | null>(
+    null,
+  );
+  const workflows = view?.enabled
+    ? view.snapshot?.items.filter((a) => a.state !== "archived")
+    : undefined;
+  const linkedWorkflow = workflows?.find((a) => a.automationId === task?.id);
+  function openWorkflow(item?: NonNullable<typeof linkedWorkflow>) {
+    if (!store) return;
+    void store.select(item?.automationId ?? null);
+    setOpened({ store, draftId: item?.draftId ?? null });
+  }
+  const inEditor = !!opened && opened.store === store && view?.enabled;
   const run =
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
   const linked = run && data?.tasks.find((item) => item.id === run.taskId);
@@ -165,6 +196,7 @@ export function Planner({
     search.current?.focus();
   }, []);
   useEffect(() => {
+    if (inEditor) return;
     function keydown(event: KeyboardEvent) {
       if (
         event.defaultPrevented ||
@@ -197,7 +229,7 @@ export function Planner({
     }
     document.addEventListener("keydown", keydown, true);
     return () => document.removeEventListener("keydown", keydown, true);
-  }, [panel, back, clear]);
+  }, [panel, back, clear, inEditor]);
 
   async function mutate(operation: () => Promise<void>) {
     if (busy) return;
@@ -231,6 +263,21 @@ export function Planner({
       }
     });
   }
+
+  if (inEditor && opened && store)
+    return (
+      <section className="planner" aria-label="Планировщик">
+        <AutomationEditor
+          store={store}
+          draftId={opened.draftId}
+          renderTools={renderAutomationTools}
+          onClose={() => {
+            setOpened(null);
+            void store.select(null);
+          }}
+        />
+      </section>
+    );
 
   const loadError = failed && (
     <p className="planner-error" role="alert">
@@ -325,6 +372,37 @@ export function Planner({
                 <span>Новая задача</span>
               </button>
             </div>
+            {workflows && !editing && (
+              <section className="planner-actions ae-launch" aria-label="Автоматизации">
+                <button
+                  type="button"
+                  className="planner-button"
+                  disabled={busy}
+                  onClick={() => openWorkflow()}
+                >
+                  <Icon name="plus" />
+                  Новый сценарий
+                </button>
+                {workflows
+                  .filter(
+                    (w) =>
+                      !data?.tasks.some(
+                        (t) => t.id === w.automationId && t.sessionId === w.sessionId,
+                      ) && w.title.toLowerCase().includes(query.trim().toLowerCase()),
+                  )
+                  .map((w) => (
+                    <button
+                      type="button"
+                      className="planner-button"
+                      disabled={busy}
+                      key={w.automationId}
+                      onClick={() => openWorkflow(w)}
+                    >
+                      {w.title} · {w.draftId ? "Черновик" : "Схема"}
+                    </button>
+                  ))}
+              </section>
+            )}
             {!panel && (
               <>
                 {loadError}
@@ -470,6 +548,7 @@ export function Planner({
             />
           ) : task ? (
             <Details
+              openWorkflow={linkedWorkflow ? () => openWorkflow(linkedWorkflow) : undefined}
               key={task.id}
               client={client}
               task={task}

@@ -1,0 +1,459 @@
+/** @jsxImportSource react */
+import { expect, test } from "bun:test";
+import { LunaClient } from "@luna/client";
+import type { AutomationDraft, AutomationSave } from "@luna/protocol";
+import { AutomationsStore } from "@luna/react";
+import { act, fireEvent, render } from "@testing-library/react";
+import { automationCatalog } from "../../../../packages/core/src/automation/catalog.ts";
+import { AutomationEditor, applyEdit } from "../../src/renderer/src/views/automation/Editor.tsx";
+import { Planner } from "../../src/renderer/src/views/Planner.tsx";
+import { withDom } from "./setup.ts";
+
+withDom();
+
+const draft: AutomationDraft = {
+  automationId: "a",
+  draftId: "d",
+  sessionId: "s",
+  title: "Отчёт",
+  revision: 3,
+  definitionRevision: 4,
+  baseVersion: 1,
+  updatedAt: 0,
+  content: {
+    schemaVersion: 1,
+    settings: { zone: "UTC" },
+    dependencies: [],
+    permissions: [],
+    graph: {
+      nodes: [
+        { nodeId: "start", type: "manual", version: 1, config: {}, inputs: {} },
+        {
+          nodeId: "end",
+          type: "log",
+          version: 1,
+          config: { extra: { nested: [1, 2] } },
+          inputs: { text: { kind: "literal", value: "ok" } },
+        },
+      ],
+      edges: [{ from: { nodeId: "start", port: "out" }, to: { nodeId: "end", port: "in" } }],
+    },
+  },
+};
+function fixture(off = false, current = draft) {
+  const paths: string[] = [];
+  const publications: unknown[] = [];
+  const writes: AutomationSave[] = [];
+  const definition = {
+    automationId: "a",
+    sessionId: "s",
+    title: draft.title,
+    revision: 4,
+    currentVersion: 1,
+    draftId: "d",
+    state: "active",
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  const client = new LunaClient({
+    baseUrl: "http://fake.test",
+    token: "fake",
+    fetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      paths.push(path);
+      if (path === "/health") return Response.json({ ok: true, automationsV1: true });
+      if (path.endsWith("/events")) return new Response(new ReadableStream());
+      if (path.endsWith("/catalog"))
+        return Response.json({
+          items: [...automationCatalog().values()].map((c) => ({ ...c, trigger: !!c.trigger })),
+        });
+      if (path.endsWith("/automations") && off)
+        return Response.json({ error: "not_found" }, { status: 404 });
+      if (path.endsWith("/automations")) return Response.json({ seq: 1, items: [definition] });
+      if (path.endsWith("/runs")) return Response.json({ runs: [] });
+      if (path.endsWith("/versions")) return Response.json({ versions: [] });
+      if (path.endsWith("/validate"))
+        return Response.json({
+          valid: true,
+          issues: [],
+          steps: current.content.graph.nodes.map((n) => n.nodeId),
+          requirements: ["read", "write", "network"],
+        });
+      if (path.endsWith("/publish")) {
+        publications.push(JSON.parse(String(init.body)));
+        return Response.json({
+          automationId: "a",
+          sessionId: "s",
+          title: current.title,
+          revision: 5,
+          version: 2,
+          grantId: "g",
+          createdAt: 1,
+        });
+      }
+      if (path.endsWith("/drafts")) {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        return Response.json({
+          ...draft,
+          automationId: "new",
+          draftId: "fresh",
+          title: body.title,
+          content: body.content,
+          revision: 1,
+          definitionRevision: 1,
+          baseVersion: 0,
+        });
+      }
+      if (path.endsWith("/drafts/d")) {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        return Response.json({ ...draft, content: body.content, revision: 4 });
+      }
+      return Response.json({ definition, draft: current, published: null });
+    },
+  });
+  return {
+    publications,
+    client,
+    store: new AutomationsStore({ client, sessionId: "s" }),
+    paths,
+    writes,
+  };
+}
+
+test("вставка между шагами, ветка с клавиатуры, конструктор сохраняет поля и связи", async () => {
+  const { store, paths, writes } = fixture();
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  const click = (name: string) => fireEvent.click(v.getByRole("button", { name }));
+  fireEvent.click(await v.findByRole("button", { name: "Вставить между start и end" }));
+  const search = await v.findByRole("searchbox");
+  const before = paths.length;
+  fireEvent.input(search, { target: { value: "   " } });
+  fireEvent.input(search, { target: { value: "условие" } });
+  expect(v.queryByRole("button", { name: "Добавить Подождать" })).toBeNull();
+  const connectionStartsOnSearch = paths.length - before;
+  click("Добавить Если");
+  expect(document.activeElement === v.getByLabelText("Название шага")).toBe(true);
+  const port = v.getByRole("button", { name: "Добавить в ветку Нет" });
+  port.focus();
+  fireEvent.keyDown(port, { key: "Enter" });
+  click("Добавить Подождать");
+  click("Конструктор");
+  click("Схема");
+  click("Сохранить черновик");
+  await v.findByText("Черновик сохранён");
+  const save = writes[0];
+  if (!save) throw new Error("Нет записи");
+  expect(save).toMatchObject({ expectedRevision: 4, expectedDraftRevision: 3, baseVersion: 1 });
+  const { nodes, edges } = save.content.graph;
+  const branch = nodes.find((n) => n.type === "if")?.nodeId;
+  const wait = nodes.find((n) => n.type === "wait")?.nodeId;
+  const lostEdges = [
+    ["start", "out", branch],
+    [branch, "yes", "end"],
+    [branch, "no", wait],
+  ].filter(
+    ([a, p, b]) =>
+      !edges.some((e) => e.from.nodeId === a && e.from.port === p && e.to.nodeId === b),
+  ).length;
+  const lostFields = Number(
+    JSON.stringify(nodes.find((n) => n.nodeId === "end")) !==
+      JSON.stringify(draft.content.graph.nodes[1]),
+  );
+  expect([lostEdges, lostFields, connectionStartsOnSearch]).toEqual([0, 0, 0]);
+  v.unmount();
+  store.dispose();
+});
+
+test("неверный индекс вставки не меняет граф", () => {
+  expect(
+    applyEdit(draft, {
+      kind: "insert",
+      node: { type: "log", version: 1, inputs: {}, config: {}, nodeId: "new" },
+      edge: 2,
+    }),
+  ).toBe(draft);
+});
+
+for (const off of [true, false])
+  test(`Planner проверяет список, 404 скрывает редактор · ${off}`, async () => {
+    const { client, paths, writes } = fixture(off);
+    client.planner = async () => ({ tasks: [], history: [] });
+    const v = render(
+      <Planner
+        client={client}
+        sessionId="s"
+        onClose={() => {}}
+        onAsk={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+    await act(async () => {});
+    expect(paths).toContain("/sessions/s/automations");
+    const open = v.queryByRole("button", { name: "Новый сценарий" });
+    if (off) {
+      expect(open).toBeNull();
+      expect(paths.some((p) => p.endsWith("/catalog"))).toBe(false);
+      return;
+    }
+    if (!open) throw new Error("Нет редактора");
+    fireEvent.click(open);
+    fireEvent.click(await v.findByText("Добавить первый блок"));
+    const search = await v.findByRole("searchbox");
+    fireEvent.input(search, { target: { value: "   " } });
+    for (const name of ["Каждые", "Через", "По расписанию"])
+      expect(v.getByRole("button", { name: `Добавить ${name}` }).hasAttribute("disabled")).toBe(
+        false,
+      );
+    fireEvent.click(v.getByRole("button", { name: "Избранное · Через" }));
+    fireEvent.change(v.getByLabelText("Категория"), { target: { value: "stars" } });
+    expect(v.queryByRole("button", { name: "Добавить Каждые" })).toBeNull();
+    fireEvent.click(v.getByRole("button", { name: "Добавить Через" }));
+    expect((v.getByLabelText("Время в секундах") as HTMLInputElement).value).toBe("60");
+    fireEvent.click(v.getByText("Отменить"));
+    expect(v.getByText("Добавить первый блок")).toBeTruthy();
+    fireEvent.click(v.getByText("Повторить"));
+    const seconds = v.getByLabelText("Время в секундах");
+    fireEvent.input(seconds, { target: { value: "-1" } });
+    fireEvent.click(v.getByText("Сохранить черновик"));
+    expect(writes).toHaveLength(0);
+    expect(v.getByText(/Проверьте время запуска/)).toBeTruthy();
+    fireEvent.input(seconds, { target: { value: "120" } });
+    fireEvent.click(v.getByText("Сохранить черновик"));
+    await v.findByText("Черновик сохранён");
+    expect(writes[0]).toMatchObject({
+      expectedRevision: 0,
+      expectedDraftRevision: 0,
+      baseVersion: 0,
+    });
+    expect(writes[0]?.content.graph.nodes[0]?.config.seconds).toBe(120);
+    fireEvent.click(v.getByText("Добавить источник"));
+    fireEvent.change(v.getByLabelText("Категория"), { target: { value: "recent" } });
+    expect(v.getByRole("button", { name: "Добавить Через" })).toBeTruthy();
+    expect(v.queryByRole("button", { name: "Добавить Каждые" })).toBeNull();
+  });
+
+test("связи не дублируются, цикл отклоняется, вставка сохраняет оба порта", () => {
+  const edge = { from: { nodeId: "start", port: "out" }, to: { nodeId: "end", port: "in" } };
+  expect(applyEdit(draft, { kind: "connect", edge })).toBe(draft);
+  expect(applyEdit(draft, { kind: "connect", edge: { from: edge.to, to: edge.from } })).toBe(draft);
+  const copy = structuredClone(draft);
+  copy.content.graph.edges = [
+    { from: { nodeId: "start", port: "special" }, to: { nodeId: "end", port: "custom" } },
+  ];
+  const next = applyEdit(copy, {
+    kind: "insert",
+    edge: 0,
+    node: { type: "log", version: 1, nodeId: "middle", config: {}, inputs: {} },
+  });
+  expect(next.content.graph.edges.map((e) => [e.from.port, e.to.port])).toEqual([
+    ["special", "in"],
+    ["out", "custom"],
+  ]);
+  expect(copy.content.graph.nodes).toHaveLength(2);
+});
+
+test("положение сохраняется вне схемы, вложенный граф и привязки проходят через конструктор", async () => {
+  const current = structuredClone(draft);
+  const end = current.content.graph.nodes.at(-1);
+  if (!end) throw new Error("Нет шага");
+  end.config.body = JSON.parse(JSON.stringify(draft.content.graph));
+  const { store, writes } = fixture(false, current);
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  const button = (name: string) => v.getByRole("button", { name });
+  const last = await v.findByRole("button", { name: "Настроить Записать в журнал" });
+  const x = Number.parseInt(last.parentElement?.style.left ?? "", 10);
+  fireEvent.keyDown(last, { key: "ArrowRight" });
+  expect(last.parentElement?.style.left).toBe(`${x + 16}px`);
+  expect(localStorage.getItem('luna.layout.["s","a"]')).toContain(`"x":${x + 16}`);
+  fireEvent.click(last);
+  fireEvent.change(v.getByLabelText("Подстановка"), { target: { value: "field" } });
+  fireEvent.input(v.getByLabelText("Поле"), { target: { value: "amount" } });
+  fireEvent.click(button("Применить вход"));
+  fireEvent.click(button("Открыть вложенные блоки"));
+  fireEvent.click(button("Настроить Записать в журнал"));
+  fireEvent.change(v.getByLabelText("Подстановка"), { target: { value: "expression" } });
+  fireEvent.input(v.getByLabelText("Выражение"), { target: { value: "{{start.amount > 5}}" } });
+  fireEvent.click(button("Применить вход"));
+  fireEvent.click(button("К родительскому блоку"));
+  fireEvent.click(button("Конструктор"));
+  fireEvent.click(button("Сохранить черновик"));
+  await v.findByText("Черновик сохранён");
+  expect(writes[0]?.content.graph.nodes.at(-1)).toMatchObject({
+    inputs: { text: { kind: "field", nodeId: "start", field: "amount" } },
+    config: {
+      body: {
+        nodes: [
+          draft.content.graph.nodes[0],
+          { inputs: { text: { kind: "expression", text: "{{start.amount > 5}}" } } },
+        ],
+      },
+    },
+  });
+  expect(JSON.stringify(writes)).not.toContain("positions");
+  v.unmount();
+  store.dispose();
+});
+
+test("новая редакция с сервера не затирает локальные правки", async () => {
+  const current = structuredClone(draft);
+  const { store } = fixture(false, current);
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  await v.findByRole("button", { name: "Настроить Вручную" });
+  const title = v.getByLabelText("Название сценария") as HTMLInputElement;
+  fireEvent.input(title, { target: { value: "Моя версия" } });
+  current.revision++;
+  current.title = "Из диалога";
+  await act(async () => store.sync());
+  expect(title.value).toBe("Моя версия");
+  fireEvent.click(v.getByText("Загрузить версию сервера"));
+  expect(title.value).toBe("Из диалога");
+  v.unmount();
+  store.dispose();
+});
+
+test("публикация показывает все ресурсы до согласия и закрепляет проверенную ревизию", async () => {
+  const current = structuredClone(draft);
+  current.content.permissions = [{ kind: "tool", resource: "sales.export" }];
+  const configs: Record<string, Record<string, string>> = {
+    read: { path: "input/a.txt" },
+    write: { path: "out/b.txt" },
+    csv: { path: "out/c.csv" },
+    move: { path: "in/file", to: "archive/file" },
+    file: { folder: "docs" },
+    table: { folder: "tables" },
+    web: { url: "https://example.test/report" },
+    rss: { url: "https://example.test/feed" },
+    notify: { target: "chat", text: "Отчёт" },
+  };
+  for (const [type, config] of Object.entries(configs))
+    current.content.graph.nodes.push({ type, nodeId: type, version: 1, inputs: {}, config });
+  const { store, publications } = fixture(false, current);
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  const review = await v.findByText("Проверить и опубликовать");
+  fireEvent.click(review);
+  const dialog = await v.findByRole("alertdialog");
+  for (const value of [
+    "sales.export",
+    "input/a.txt",
+    "out/b.txt",
+    "out/c.csv",
+    "in/file",
+    "archive/file",
+    "docs",
+    "tables",
+    "https://example.test/report",
+    "https://example.test/feed",
+    "чат",
+  ])
+    expect(dialog.textContent).toContain(value);
+  fireEvent.click(v.getByText("Отмена"));
+  expect(publications).toHaveLength(0);
+  fireEvent.click(review);
+  fireEvent.click(await v.findByText("Опубликовать"));
+  await act(async () => {});
+  expect(publications).toHaveLength(1);
+  expect(publications[0]).toMatchObject({
+    confirmed: true,
+    expectedRevision: 4,
+    expectedDraftRevision: 3,
+    baseVersion: 1,
+    automationId: "a",
+  });
+  v.unmount();
+  store.dispose();
+});
+
+test("цикл, параллельные ветки, условие и уведомление используют поля исполнителя", async () => {
+  const { store, writes } = fixture();
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  const click = (name: string) => fireEvent.click(v.getByRole("button", { name }));
+  fireEvent.click(await v.findByRole("button", { name: "Настроить Вручную" }));
+  await v.findByRole("button", { name: "Добавить в ветку Далее" });
+  for (const [port, block] of [
+    ["Далее", "Цикл"],
+    ["Тело цикла", "Параллельно"],
+    ["a", "Если"],
+    ["Да", "Уведомить"],
+  ]) {
+    click(`Добавить в ветку ${port}`);
+    click(`Добавить ${block}`);
+    if (block === "Цикл")
+      fireEvent.input(v.getByLabelText("Число повторов"), { target: { value: "3" } });
+    if (block === "Если") {
+      fireEvent.input(v.getByLabelText("Выражение"), { target: { value: "{{true}}" } });
+      click("Применить вход");
+    }
+  }
+  fireEvent.input(v.getByLabelText("Сообщение в чат"), { target: { value: "Итог" } });
+  click("Сохранить черновик");
+  await v.findByText("Черновик сохранён");
+  const node = (type: string) => writes[0]?.content.graph.nodes.find((n) => n.type === type);
+  expect(node("loop")?.config).toMatchObject({ kind: "repeat", count: 3 });
+  expect(node("parallel")?.config.branches).toEqual(["a", "b"]);
+  expect(node("if")?.inputs.condition).toMatchObject({ kind: "expression", text: "{{true}}" });
+  expect(node("notify")?.config).toMatchObject({ text: "Итог", target: "chat" });
+  v.unmount();
+  store.dispose();
+});
+
+test("дополнительная панель получает выделение, правка идёт в общую отмену, публикации нет", async () => {
+  const { store, publications } = fixture();
+  await store.sync();
+  await store.select("a");
+  const v = render(
+    <AutomationEditor
+      store={store}
+      draftId="d"
+      renderTools={({ selectedId, apply }) =>
+        selectedId && (
+          <button type="button" onClick={() => apply({ kind: "remove", id: selectedId })}>
+            Убрать {selectedId}
+          </button>
+        )
+      }
+    />,
+  );
+  fireEvent.click(await v.findByRole("button", { name: "Настроить Записать в журнал" }));
+  fireEvent.click(v.getByText("Убрать end"));
+  expect(v.queryByRole("button", { name: "Настроить Записать в журнал" })).toBeNull();
+  fireEvent.click(v.getByRole("button", { name: "Отменить" }));
+  expect(v.getByRole("button", { name: "Настроить Записать в журнал" })).toBeTruthy();
+  expect(publications).toHaveLength(0);
+  v.unmount();
+  store.dispose();
+});
+
+test("динамический путь нельзя подтвердить под видом статического", async () => {
+  const current = structuredClone(draft);
+  current.content.graph.nodes.push({
+    nodeId: "write",
+    type: "write",
+    version: 1,
+    config: { path: "old.txt" },
+    inputs: { path: { kind: "field", nodeId: "start", field: "path" } },
+  });
+  const { store, publications } = fixture(false, current);
+  await store.sync();
+  await store.select("a");
+  const v = render(<AutomationEditor store={store} draftId="d" />);
+  fireEvent.click(await v.findByText("Проверить и опубликовать"));
+  const dialog = await v.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("ресурс не определён");
+  expect(dialog.textContent).not.toContain("old.txt");
+  expect(v.getByText("Опубликовать").hasAttribute("disabled")).toBe(true);
+  expect(publications).toHaveLength(0);
+  v.unmount();
+  store.dispose();
+});
