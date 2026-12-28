@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { LunaClient } from "@luna/client";
+import { type AutomationSave, LunaClient } from "@luna/client";
 import { testRender } from "@opentui/react/test-utils";
 import { act, createElement } from "react";
 import { shutdown } from "../src/server/app.ts";
@@ -497,3 +497,61 @@ test("конфликт только в параметрах показывает
   expect(body).not.toContain('"threshold":100');
   expect(writes).toBe(1);
 });
+
+for (const retry of [true, false])
+  test(`обрыв чтения после 409 · ${retry ? "повтор только чтения" : "возврат к правкам"}`, async () => {
+    const writes: AutomationSave[] = [];
+    let reads = 0;
+    const { host, screens } = fixture(
+      [
+        "id:second",
+        "edit",
+        "node:0",
+        "config",
+        '{"threshold":300}',
+        "save",
+        ...(retry ? ["yes"] : ["no", "name", "Моя сводка", "save"]),
+        "yes",
+      ],
+      async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/automations"))
+          return Response.json({ seq: 1, items: [item("second")] });
+        if (path.endsWith("/drafts")) {
+          const body: AutomationSave = JSON.parse(String(init.body));
+          writes.push(body);
+          if (body.automationId) return Response.json({ error: "changed" }, { status: 409 });
+          return Response.json({
+            sessionId: "s",
+            automationId: "copy",
+            draftId: "d",
+            revision: 1,
+            definitionRevision: 1,
+            baseVersion: 0,
+            updatedAt: 1,
+            title: body.title,
+            content: body.content,
+          });
+        }
+        if (path.endsWith("/copy"))
+          return Response.json({ definition: item("copy"), draft: null, published: content });
+        if (++reads === 2) throw Error("private-transport-detail");
+        return Response.json({
+          definition: { ...item("second"), revision: reads === 1 ? 4 : 5 },
+          draft: null,
+          published: content,
+        });
+      },
+    );
+    await automationMenu(host, "s");
+    expect(reads).toBe(3);
+    expect(writes.map((w) => w.automationId)).toEqual(
+      retry ? ["second", undefined] : ["second", "second", undefined],
+    );
+    const copy = writes.at(-1);
+    expect(copy?.title).toBe(retry ? "Сводка" : "Моя сводка");
+    expect(copy?.content.graph.nodes[0]?.config).toEqual({ threshold: 300 });
+    expect(copy?.expectedRevision).toBe(0);
+    expect(screens[screens.indexOf("Черновик изменился") + 1]).toContain('"threshold":300');
+    expect(screens.join(" ")).not.toContain("private-transport-detail");
+  });

@@ -155,6 +155,23 @@ async function editNode(h: UI, v: AutomationVersion, n: AutomationNode) {
   }
 }
 
+// После конфликта повторяем только чтение. Отмена оставляет правки в редакторе.
+async function readConflict(h: UI, api: AutomationsClient, id: string) {
+  for (;;) {
+    try {
+      return await api.details(id);
+    } catch (error) {
+      if (!(error instanceof AutomationError)) throw error;
+      const retry = await h.review(
+        "Не удалось сравнить версии",
+        `${error.message} Ваши правки остались в редакторе.`,
+        "Повторить чтение",
+      );
+      if (!retry) return;
+    }
+  }
+}
+
 /** Сбой транспорта не закрывает редактор. Подтверждение публикации не переносится. */
 async function saveDraft(h: UI, api: AutomationsClient, input: AutomationSave, draftId?: string) {
   for (;;) {
@@ -163,7 +180,8 @@ async function saveDraft(h: UI, api: AutomationsClient, input: AutomationSave, d
     } catch (error) {
       if (!(error instanceof AutomationError)) throw error;
       if (error.status === 409 && input.automationId) {
-        const latest = await api.details(input.automationId);
+        const latest = await readConflict(h, api, input.automationId);
+        if (!latest) return;
         const fork = await h.review(
           "Черновик изменился",
           [
