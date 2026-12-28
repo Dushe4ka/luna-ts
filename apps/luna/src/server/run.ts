@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
   type DetachedOptions,
   defaultLspPool,
@@ -46,7 +46,7 @@ import {
   tokenPath,
   writeTokenFile,
 } from "./auth.ts";
-import { resolveEnvironment } from "./automation/environment.ts";
+import { type AutomationEnvironment, resolveEnvironment } from "./automation/environment.ts";
 import { makeSessionBuild } from "./runtime.ts";
 import { makeTrustCheck } from "./trust.ts";
 
@@ -60,7 +60,7 @@ export const TOKEN_ENV = "LUNA_SERVER_TOKEN";
 
 /** Сколько ждать файла токена нового сервера (Python — 5 секунд). */
 const SPAWN_TIMEOUT_MS = 5000;
-/** Сколько `stopServer` (и перезапуск устаревшего сервера) ждёт выхода остановленного. */
+/** Сколько `stopServer` ждёт выхода остановленного сервера. */
 const STOP_TIMEOUT_MS = 5000;
 
 /**
@@ -453,9 +453,18 @@ export class ServerConflictError extends ServiceError {
   }
 }
 
-function verifyServer(data: TokenFile, env: Env, fingerprint: number): ServerInfo {
+function verifyServer(
+  data: TokenFile,
+  env: Env,
+  fingerprint: number,
+  requested: AutomationEnvironment,
+): ServerInfo {
+  // За время проверки /health или запуска могли смениться и политика, и владелец.
   const expected = resolveEnvironment({ env });
   if (
+    !isDeepStrictEqual(data, readTokenFile(env)) ||
+    requested.profileFingerprint !== expected.profileFingerprint ||
+    requested.policyFingerprint !== expected.policyFingerprint ||
     data.fingerprint !== fingerprint ||
     data.dbPath !== dbPath(env) ||
     data.stateDir !== userStateDir(env) ||
@@ -477,6 +486,7 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const kill = opts.kill ?? defaultKill;
   const service = readService(env);
   const fingerprint = (opts.fingerprint ?? codeFingerprint)();
+  const requested = resolveEnvironment({ env });
   if (managed(service)) {
     if (service.mode === "stopped")
       throw new ServiceError("Служба остановлена. Выполните luna service start.");
@@ -485,12 +495,12 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
     const { currentService } = await import("../service/index.ts");
     const server = await currentService(opts);
     if (!compatible(service, server.fingerprint)) throw new ServerConflictError();
-    return { ...verifyServer(server, env, fingerprint), managed: true };
+    return { ...verifyServer(server, env, fingerprint, requested), managed: true };
   }
   const existing = readTokenFile(env);
   if (existing !== null && isAlive(existing.pid)) {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
-      return verifyServer(existing, env, fingerprint);
+      return verifyServer(existing, env, fingerprint, requested);
     }
     // не наш (pid достался чужому процессу) — не трогаем, запускаем свой
   }
@@ -500,7 +510,9 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   if (!release)
     throw new LunaError("Сервер Luna уже запускается или не отвечает. Повторите позже.");
   try {
-    if (existing !== null && readTokenFile(env)?.token === existing.token) {
+    const current = readTokenFile(env);
+    if (current !== null && !isDeepStrictEqual(existing, current)) throw new ServerConflictError();
+    if (current !== null) {
       // Устарел (мёртв или только что остановлен): удалить, чтобы раннее чтение ниже не вернуло
       // данные сервера, которого больше нет.
       rmSync(tokenPath(env), { force: true });
@@ -543,7 +555,8 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const deadline = Date.now() + (opts.timeoutMs ?? SPAWN_TIMEOUT_MS);
   for (;;) {
     const data = readTokenFile(env);
-    if (data !== null && data.token === token) return verifyServer(data, env, fingerprint);
+    if (data !== null && data.token === token)
+      return verifyServer(data, env, fingerprint, requested);
     const failed = failure as Error | null;
     if (failed !== null) {
       throw new LunaError(`Luna server failed to start: ${failed.message} (log: ${log})`);

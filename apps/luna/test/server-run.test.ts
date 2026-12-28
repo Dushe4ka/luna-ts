@@ -19,7 +19,14 @@ import {
   userConfigDir,
   userStateDir,
 } from "@luna/core";
-import { keyFingerprint, readTokenFile, tokenPath, writeTokenFile } from "../src/server/auth.ts";
+import {
+  keyFingerprint,
+  readTokenFile,
+  type TokenFile,
+  tokenPath,
+  writeTokenFile,
+} from "../src/server/auth.ts";
+import { resolveEnvironment } from "../src/server/automation/environment.ts";
 import {
   DEV_BUNFIG,
   defaultIsAlive,
@@ -59,6 +66,22 @@ const quiet = () => {};
 const NEW_PORT = 5555;
 const url = (port: number) => `http://127.0.0.1:${port}`;
 
+function identity(fingerprint: number) {
+  const { profileFingerprint, policyFingerprint } = resolveEnvironment({ env });
+  return {
+    fingerprint,
+    profileFingerprint,
+    policyFingerprint,
+    dbPath: dbPath(env),
+    stateDir: userStateDir(env),
+  };
+}
+
+const fixtureFingerprint = () => 7;
+function startedServer(token: string) {
+  return { port: NEW_PORT, token, pid: 4242, ...identity(fixtureFingerprint()) };
+}
+
 /** Подмена `spawnDetached` (Python `_FakePopen`): записывает файл токена как настоящий сервер. */
 function fakeLaunch(captured: { argv?: readonly string[]; opts?: DetachedOptions }) {
   return (argv: readonly string[], opts: DetachedOptions) => {
@@ -67,14 +90,15 @@ function fakeLaunch(captured: { argv?: readonly string[]; opts?: DetachedOptions
     // как `spawnDetached`: журнал открыт (0600) до запуска
     closeSync(openPrivateLog(opts.logPath));
     const token = opts.env[TOKEN_ENV] as string;
-    writeTokenFile({ port: NEW_PORT, token, pid: 4242 }, env);
+    writeTokenFile(startedServer(token), env);
     return { pid: 4242 };
   };
 }
 
 describe("ensureRunning", () => {
   test("reuses a live server without spawning", async () => {
-    writeTokenFile({ port: 12345, token: "existing", pid: 999, fingerprint: 1.0 }, env);
+    const existing = { port: 12345, token: "existing", pid: 999, ...identity(1) };
+    writeTokenFile(existing, env);
     const spawnCalls: string[] = [];
 
     const result = await ensureRunning({
@@ -88,71 +112,82 @@ describe("ensureRunning", () => {
       fingerprint: () => 1.0,
     });
 
-    expect(result).toEqual({
-      port: 12345,
-      token: "existing",
-      pid: 999,
-      fingerprint: 1.0,
-      url: url(12345),
-    });
+    expect(result).toEqual({ ...existing, url: url(12345) });
     expect(spawnCalls).toEqual([]);
   });
 
-  test("restarts a live server whose code is stale", async () => {
-    // Живой сервер может работать на устаревшем коде: его нужно заменить, иначе правка
-    // молча не действует, пока старый процесс жив.
-    writeTokenFile({ port: 12345, token: "old", pid: 999, fingerprint: 1.0 }, env);
-    const spawnCalls: string[] = [];
-    const killCalls: number[] = [];
-    const warnings: string[] = [];
+  async function expectConflict(
+    existing: TokenFile,
+    isOurs: () => boolean | Promise<boolean> = () => true,
+    current = existing,
+  ) {
+    writeTokenFile(existing, env);
+    const calls: string[] = [];
+    await expect(
+      ensureRunning({
+        env,
+        fingerprint: fixtureFingerprint,
+        isAlive: () => true,
+        isOurs,
+        refuseBusyRestart: false,
+        kill: () => {
+          calls.push("kill");
+        },
+        spawn: () => {
+          calls.push("spawn");
+        },
+        timeoutMs: 0,
+      }),
+    ).rejects.toMatchObject({ name: "ServerConflictError", status: 409 });
+    expect(calls).toEqual([]);
+    expect(readTokenFile(env)).toEqual(current);
+  }
 
-    const result = await ensureRunning({
-      env,
-      onWarn: (m) => warnings.push(m),
-      isAlive: (pid) => !killCalls.includes(pid),
-      spawn: (token) => {
-        const port = NEW_PORT;
-        spawnCalls.push(token);
-        writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
-      },
-      fingerprint: () => 2.0, // код на диске отличается от записанного 1.0
-      kill: (pid) => {
-        killCalls.push(pid);
-      },
-      isOurs: () => true,
-    });
-
-    expect(killCalls).toEqual([999]);
-    expect(spawnCalls).toHaveLength(1);
-    expect(result.pid).toBe(4242);
-    expect(warnings).toEqual([
-      "Luna server code changed since it started — restarting the background server",
-    ]);
+  test("a live server with stale code requires a coordinated stop", async () => {
+    await expectConflict({ ...startedServer("old"), fingerprint: 1 });
   });
 
   test("never treats a missing fingerprint as a match", async () => {
-    writeTokenFile({ port: 12345, token: "old", pid: 999 }, env); // без отпечатка
-    const spawnCalls: string[] = [];
-    const killed: number[] = [];
+    const existing: TokenFile = startedServer("old");
+    delete existing.fingerprint;
+    await expectConflict(existing);
+  });
 
-    const result = await ensureRunning({
-      env,
-      onWarn: quiet,
-      isAlive: (pid) => !killed.includes(pid),
-      spawn: (token) => {
-        const port = NEW_PORT;
-        spawnCalls.push(token);
-        writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
-      },
-      fingerprint: () => 2.0,
-      kill: (pid) => {
-        killed.push(pid);
-      },
-      isOurs: () => true,
+  test("rejects a legacy token file even when the code and database match", async () => {
+    const legacy: TokenFile = startedServer("legacy");
+    delete legacy.profileFingerprint;
+    delete legacy.policyFingerprint;
+    await expectConflict(legacy);
+  });
+
+  test("localOnly refuses an online server with the same profile and code", async () => {
+    const online = startedServer("online");
+    env.LUNA_PLUGIN_MODE = "local";
+    await expectConflict(online);
+  });
+
+  for (const ours of [true, false]) {
+    test(`server changes during authentication (isOurs=${ours})`, async () => {
+      const first = startedServer("first");
+      const next = { ...startedServer("next"), pid: 4243, port: 5556 };
+      await expectConflict(
+        first,
+        async () => {
+          writeTokenFile(next, env);
+          return ours;
+        },
+        next,
+      );
     });
+  }
 
-    expect(spawnCalls).toHaveLength(1);
-    expect(result.pid).toBe(4242);
+  test("retains the requested local policy while authenticating", async () => {
+    const online = startedServer("online");
+    env.LUNA_PLUGIN_MODE = "local";
+    await expectConflict(online, () => {
+      delete env.LUNA_PLUGIN_MODE;
+      return true;
+    });
   });
 
   test("spawns when the token file is stale", async () => {
@@ -161,22 +196,21 @@ describe("ensureRunning", () => {
 
     const result = await ensureRunning({
       env,
+      fingerprint: fixtureFingerprint,
       onWarn: quiet,
       isAlive: () => false,
       spawn: (token) => {
-        const port = NEW_PORT;
         spawnCalls.push(token);
         // как настоящий фоновый процесс при старте
-        writeTokenFile({ port, token, pid: 4242 }, env);
+        writeTokenFile(startedServer(token), env);
       },
     });
 
     expect(spawnCalls).toHaveLength(1);
     const newToken = spawnCalls[0] as string;
-    const newPort = NEW_PORT;
-    expect(result).toEqual({ port: newPort, token: newToken, pid: 4242, url: url(newPort) });
+    expect(result).toEqual({ ...startedServer(newToken), url: url(NEW_PORT) });
     expect(result.token).not.toBe("stale");
-    expect(readTokenFile(env)).toEqual({ port: newPort, token: newToken, pid: 4242 });
+    expect(readTokenFile(env)).toEqual(startedServer(newToken));
   });
 
   test("deletes the stale token file before spawning", async () => {
@@ -186,12 +220,12 @@ describe("ensureRunning", () => {
 
     const result = await ensureRunning({
       env,
+      fingerprint: fixtureFingerprint,
       onWarn: quiet,
       isAlive: () => false,
       spawn: (token) => {
-        const port = NEW_PORT;
         seenAtSpawnTime.push(readTokenFile(env));
-        writeTokenFile({ port, token, pid: 4242 }, env);
+        writeTokenFile(startedServer(token), env);
       },
     });
 
@@ -208,19 +242,18 @@ describe("ensureRunning", () => {
 
     const result = await ensureRunning({
       env,
+      fingerprint: fixtureFingerprint,
       onWarn: quiet,
       isAlive: () => false,
       spawn: (token) => {
-        const port = NEW_PORT;
         spawnCalls.push(token);
-        pending.push(Bun.sleep(150).then(() => writeTokenFile({ port, token, pid: 4242 }, env)));
+        pending.push(Bun.sleep(150).then(() => writeTokenFile(startedServer(token), env)));
       },
     });
     await Promise.all(pending);
 
     const newToken = spawnCalls[0] as string;
-    const newPort = NEW_PORT;
-    expect(result).toEqual({ port: newPort, token: newToken, pid: 4242, url: url(newPort) });
+    expect(result).toEqual({ ...startedServer(newToken), url: url(NEW_PORT) });
     expect(result.port).not.toBe(12345);
   });
 
@@ -231,6 +264,7 @@ describe("ensureRunning", () => {
       env,
       onWarn: quiet,
       isAlive: () => false,
+      fingerprint: fixtureFingerprint,
       launch: fakeLaunch(captured),
     });
 
@@ -295,7 +329,7 @@ describe("ensureRunning", () => {
   test("a live pid that does not answer as ours is never reused or signalled", async () => {
     // Улучшение относительно Python: pid жив, отпечаток совпадает, но порт с токеном не
     // отвечает — запускаем свой сервер, чужой процесс не трогаем.
-    writeTokenFile({ port: 12345, token: "old", pid: 999, fingerprint: 1.0 }, env);
+    writeTokenFile({ port: 12345, token: "old", pid: 999, ...identity(fixtureFingerprint()) }, env);
     const killCalls: number[] = [];
     const warnings: string[] = [];
     const result = await ensureRunning({
@@ -303,8 +337,8 @@ describe("ensureRunning", () => {
       onWarn: (m) => warnings.push(m),
       isAlive: () => true,
       isOurs: () => false,
-      fingerprint: () => 1.0,
-      spawn: (token) => writeTokenFile({ port: NEW_PORT, token, pid: 4242 }, env),
+      fingerprint: fixtureFingerprint,
+      spawn: (token) => writeTokenFile(startedServer(token), env),
       kill: (pid) => {
         killCalls.push(pid);
       },
@@ -322,15 +356,12 @@ describe("ensureRunning", () => {
         onWarn: quiet,
         isAlive: (pid) => pid === 4242,
         isOurs: (data) => data.pid === 4242,
-        fingerprint: () => 7,
+        fingerprint: fixtureFingerprint,
         launch: (_argv, opts) => {
           const token = opts.env[TOKEN_ENV] as string;
           launches.push(token);
           // настоящий сервер пишет файл не сразу
-          setTimeout(
-            () => writeTokenFile({ port: NEW_PORT, token, pid: 4242, fingerprint: 7 }, env),
-            100,
-          );
+          setTimeout(() => writeTokenFile(startedServer(token), env), 100);
           return { pid: 4242 };
         },
       });
@@ -344,7 +375,13 @@ describe("ensureRunning", () => {
     // Сервер общий для всех проектов: его cwd — каталог настроек Luna, не папка проекта
     // (её могут удалить; в dev-режиме bun прочёл бы её `.env` и `bunfig.toml`).
     const captured: { argv?: readonly string[]; opts?: DetachedOptions } = {};
-    await ensureRunning({ env, onWarn: quiet, isAlive: () => false, launch: fakeLaunch(captured) });
+    await ensureRunning({
+      env,
+      onWarn: quiet,
+      isAlive: () => false,
+      fingerprint: fixtureFingerprint,
+      launch: fakeLaunch(captured),
+    });
     expect(captured.opts?.cwd).toBe(userConfigDir(env));
     expect(captured.opts?.cwd).not.toBe(process.cwd());
   });
@@ -353,7 +390,13 @@ describe("ensureRunning", () => {
     writeTokenFile({ port: 1, token: "secret", pid: 1 }, env);
     expect(statSync(tokenPath(env)).mode & 0o777).toBe(0o600);
     const captured: { argv?: readonly string[]; opts?: DetachedOptions } = {};
-    await ensureRunning({ env, onWarn: quiet, isAlive: () => false, launch: fakeLaunch(captured) });
+    await ensureRunning({
+      env,
+      onWarn: quiet,
+      isAlive: () => false,
+      fingerprint: fixtureFingerprint,
+      launch: fakeLaunch(captured),
+    });
     expect(statSync(logPath(env)).mode & 0o777).toBe(0o600);
   });
 
@@ -364,6 +407,7 @@ describe("ensureRunning", () => {
       env,
       onWarn: quiet,
       isAlive: () => false,
+      fingerprint: fixtureFingerprint,
       launch: fakeLaunch(captured),
     });
     const argv = captured.argv ?? [];
@@ -376,18 +420,15 @@ describe("ensureRunning", () => {
 
   test("never kills a pid that is not our server", async () => {
     // После перезагрузки `server.json` остаётся, а его pid может быть редактором пользователя.
-    writeTokenFile({ port: 12345, token: "old", pid: 999, fingerprint: 1.0 }, env);
+    writeTokenFile({ port: 12345, token: "old", pid: 999, ...identity(1) }, env);
     const killCalls: number[] = [];
 
     const result = await ensureRunning({
       env,
       onWarn: quiet,
       isAlive: () => true, // pid существует — но это чужой процесс
-      spawn: (token) => {
-        const port = NEW_PORT;
-        writeTokenFile({ port, token, pid: 4242, fingerprint: 2.0 }, env);
-      },
-      fingerprint: () => 2.0,
+      spawn: (token) => writeTokenFile(startedServer(token), env),
+      fingerprint: fixtureFingerprint,
       kill: (pid) => {
         killCalls.push(pid);
       },
@@ -431,12 +472,16 @@ describe("luna serve", () => {
     expect(readTokenFile(env)?.token).toBe("manual");
   });
 
-  test("records its pid and the code fingerprint", async () => {
+  test("records its pid and the code, profile and policy fingerprints", async () => {
     await runServe(["--port", "4321"], { env, err: quiet, ...fakeListen({}) });
-    const data = readTokenFile(env);
-    expect(data?.pid).toBe(process.pid);
-    expect(typeof data?.fingerprint).toBe("number");
-    expect(data?.port).toBe(4321);
+    const { profileFingerprint, policyFingerprint } = resolveEnvironment({ env });
+    expect(readTokenFile(env)).toMatchObject({
+      pid: process.pid,
+      port: 4321,
+      fingerprint: expect.any(Number),
+      profileFingerprint,
+      policyFingerprint,
+    });
   });
 
   test("records fingerprints of provider keys, never the keys", async () => {
