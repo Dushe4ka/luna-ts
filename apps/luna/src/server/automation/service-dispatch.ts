@@ -31,6 +31,7 @@ import { actionSources, catalog, refreshActions, resolveAction, sourceKey } from
 import type { ResourceRef } from "./connections.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import type { Connection } from "./environment.ts";
+import { classifyFailure, type Failure } from "./failures.ts";
 import { fingerprint } from "./model-cache.ts";
 import { AutomationReviews, type Grant } from "./review.ts";
 import { invokeService } from "./services.ts";
@@ -40,6 +41,11 @@ export const serviceTypes = new Set(["request", "email", "calendar"]);
 type Approval = { ticket: Ticket; decision: Decision; wake: () => boolean };
 type Result = { value: AutomationValue; ticket?: never } | { ticket: Ticket; value?: never };
 type Transport = (url: string, init: RequestInit) => Promise<Response>;
+export class ServiceReadFailure extends Error {
+  constructor(readonly failure: Failure) {
+    super(failure.code);
+  }
+}
 export class ServiceUncertain extends Error {
   constructor() {
     super("service_uncertain");
@@ -53,9 +59,26 @@ function object(v: unknown): v is Record<string, unknown> {
 }
 function parse(node: AutomationNode) {
   const { config: c, type } = node;
-  if (node.version !== 1 || !serviceTypes.has(type) || Object.keys(c).length !== 1) invalid();
+  if (node.version !== 1 || !serviceTypes.has(type)) invalid();
+  const keys = Object.keys(c);
+  if (type !== "request" && keys.length !== 1) invalid();
   if (type === "request") {
-    if (Object.keys(node.inputs).length) invalid();
+    if (
+      Object.keys(node.inputs).length ||
+      keys.filter((k) => k !== "onError" && k !== "timeoutMs").length !== 1
+    )
+      invalid();
+    if (
+      c.onError !== undefined &&
+      (typeof c.onError !== "string" ||
+        !["smart", "retry", "stop", "skip", "branch", "ask", "ai"].includes(c.onError))
+    )
+      invalid();
+    if (
+      c.timeoutMs !== undefined &&
+      (typeof c.timeoutMs !== "number" || !Number.isSafeInteger(c.timeoutMs) || c.timeoutMs <= 0)
+    )
+      invalid();
     if (typeof c.url === "string") return { url: sourceUrl(c.url).href };
     const r: unknown = c.ref;
     if (
@@ -259,7 +282,17 @@ export class ServiceDispatch {
           transport,
         },
       );
-      if (out.status !== "succeeded" || !live()) invalid();
+      if (!live()) invalid();
+      if (out.status === "read_error")
+        throw new ServiceReadFailure(
+          classifyFailure(out, {
+            input: step.input,
+            nodeId: step.nodeId,
+            attempt: step.attempt,
+            safe: true,
+          }),
+        );
+      if (out.status !== "succeeded") invalid();
       return { value: out.value };
     }
     if (!source || !binding || !parameters || sensitiveEventText(JSON.stringify(inputs))) invalid();

@@ -1,4 +1,4 @@
-import { directFetch } from "@luna/core";
+import { directFetch, parseRetryAfter } from "@luna/core";
 import { AutomationValue } from "@luna/protocol";
 import { sensitiveEventText } from "../events/sensitive.ts";
 import { MAX_PAGE_BYTES } from "../events/web-http.ts";
@@ -14,6 +14,32 @@ interface RunContext extends ResourceContext {
   transport?: (url: string, init: RequestInit) => Promise<Response>;
   method?: (step: Step, signal: AbortSignal) => Promise<AutomationValue>;
 }
+// Only known transport failures are safe to retry. Never forward response or exception text.
+function readError(error: unknown) {
+  if (error instanceof Error && error.name === "TimeoutError") return "transient";
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? error.code
+      : error instanceof Error
+        ? error.message
+        : undefined;
+  if (typeof code !== "string") return;
+  if (["ENETDOWN", "ENETUNREACH", "EHOSTUNREACH", "network"].includes(code)) return "offline";
+  if (
+    [
+      "timeout",
+      "ETIMEDOUT",
+      "ECONNRESET",
+      "EAGAIN",
+      "ECONNREFUSED",
+      "EPIPE",
+      "EAI_AGAIN",
+      "ConnectionClosed",
+    ].includes(code)
+  )
+    return "transient";
+}
+
 async function readBody(response: Response, signal: AbortSignal) {
   const reader = response.body?.getReader();
   if (!reader) return "";
@@ -64,16 +90,28 @@ export async function invokeService(step: Step, ctx: RunContext) {
       credentials: "omit",
       signal,
     });
-    if (signal.aborted || !current() || response.redirected || response.status !== 200) {
-      await response.body?.cancel();
-      return !current() || (response.status >= 300 && response.status < 400) ? denied : unavailable;
+    const deniedRoute = !current() || response.redirected;
+    if (signal.aborted || deniedRoute || response.status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      const { status } = response;
+      if (deniedRoute || (status >= 300 && status < 400)) return denied;
+      signal.throwIfAborted();
+      if ([408, 429, 500, 502, 503, 504].includes(status))
+        return {
+          status: "read_error",
+          code: "transient",
+          retryAfter: parseRetryAfter(response.headers.get("retry-after")),
+        } as const;
+      return unavailable;
     }
     const body = await readBody(response, signal);
     if (signal.aborted || !current() || sensitiveEventText(body)) return denied;
     const value = step.kind === "request" ? AutomationValue.parse(JSON.parse(body)) : body;
     if (sensitiveEventText(JSON.stringify(value))) return denied;
     return { status: "succeeded", value } as const;
-  } catch {
-    return unavailable;
+  } catch (error) {
+    if (ctx.signal.aborted || step.kind === "calendar" || step.kind === "email") return unavailable;
+    const code = readError(signal.aborted ? signal.reason : error);
+    return code ? ({ status: "read_error", code } as const) : unavailable;
   }
 }

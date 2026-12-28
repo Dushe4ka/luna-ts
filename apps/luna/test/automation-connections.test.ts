@@ -1,7 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AutomationLease, PathLocks, Session, toAbsPath, Workspace } from "@luna/core";
+import {
+  type AutomationLease,
+  AutomationRunner,
+  PathLocks,
+  Session,
+  toAbsPath,
+  Workspace,
+} from "@luna/core";
 import { AutomationNode, type AutomationVersion } from "@luna/protocol";
 import { type ServerState, shutdown } from "../src/server/app.ts";
 import { actionSources, sourceKey } from "../src/server/automation/catalog.ts";
@@ -59,6 +66,20 @@ test("no public transport, only the registered intranet service and a local oper
       status: "unavailable",
     });
     expect(calls).toEqual([service.url]);
+    const timeout = async () => {
+      throw Error("timeout");
+    };
+    expect(await invokeService(job, { ...ctx, transport: timeout })).toMatchObject({
+      status: "read_error",
+      code: "transient",
+    });
+    expect(await invokeService({ ...job, kind: "email" }, { ...ctx, method: timeout })).toEqual({
+      status: "unavailable",
+    });
+    for (const response of [new Response("bad json"), new Response(null, { status: 403 })])
+      expect(await invokeService(job, { ...ctx, transport: async () => response })).toEqual({
+        status: "unavailable",
+      });
     const redirect: string[] = [];
     expect(
       await invokeService(job, {
@@ -256,8 +277,11 @@ for (const [type, method] of [
       await run(args, yes);
       expect(woken).toBe(1);
       await expect(run(args, yes)).rejects.toThrow();
-      if (method === "echo_fail") await expect(run()).rejects.toBeInstanceOf(ServiceUncertain);
-      else
+      expect(woken).toBe(1);
+      if (method === "echo_fail") {
+        await expect(run()).rejects.toBeInstanceOf(ServiceUncertain);
+        await expect(run()).rejects.toBeInstanceOf(ServiceUncertain);
+      } else
         expect(await run()).toEqual({
           value: type === "email" ? "Проверка" : { answer: 42, word: "мир" },
         });
@@ -423,3 +447,84 @@ test("отмена чтения не возвращает успех", async () 
     cleanup(tmp);
   }
 });
+
+for (const mode of ["smart", "retry", "stop", "deadline"] as const) {
+  test(`GET: ${mode} учитывает Retry-After, сброс соединения и предел попыток`, async () => {
+    const { tmp, env } = makeEnv();
+    const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+    const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+      { address: "93.184.216.34", family: 4, ttl: 0 },
+    ]);
+    const send = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "30" } }))
+      .mockRejectedValueOnce(Object.assign(Error("private"), { code: "ECONNRESET" }))
+      .mockResolvedValue(new Response(null, { status: 429 }));
+    try {
+      const session = Session.create(app.state.log, toAbsPath(tmp));
+      const node = AutomationNode.parse({
+        nodeId: "get",
+        type: "request",
+        version: 1,
+        inputs: {},
+        config: {
+          url: "https://example.test/report",
+          ...(mode === "deadline"
+            ? { timeoutMs: 10000 }
+            : mode === "smart"
+              ? {}
+              : { onError: mode }),
+        },
+      });
+      const { api, ref, version } = scenario(app.state, session, node);
+      const execution = api.execution;
+      const { runs } = execution;
+      const { runId } = execution.manual(session.id, ref.automationId, ref.version, version, {
+        action: "run",
+        requestId: "start",
+        expectedRevision: ref.revision,
+      });
+      const attempts = mode === "stop" || mode === "deadline" ? 1 : 3;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        for (let i = 0; i < 100; i++) {
+          const run = runs.run(runId);
+          if (run?.status === "waiting" || run?.finishedAt != null) break;
+          await Bun.sleep(10);
+        }
+        expect(send).toHaveBeenCalledTimes(attempt);
+        if (attempt === attempts) {
+          expect(runs.run(runId)?.status).toBe("failed");
+          break;
+        }
+        expect(runs.run(runId)?.status).toBe("waiting");
+        const row = app.state.log.automationStore((db) =>
+          db
+            .query<{ stepId: string }, [string]>(
+              "SELECT stepId FROM automation_steps WHERE runId=? AND status='waiting'",
+            )
+            .get(runId),
+        );
+        const wait = runs.wait(runId, row?.stepId ?? "");
+        if (!wait?.wakeAt) throw Error("missing retry");
+        expect(wait.reason).toBe("retry");
+        expect(runs.step(runId, wait.stepId)?.continuation?.data).toMatchObject({
+          code: "transient",
+          attempt,
+          strategy: "retry",
+        });
+        const now = wait.wakeAt;
+        if (attempt === 1) expect(now - Date.now()).toBeGreaterThan(29000);
+        const clock = new AutomationRunner(runs, {
+          now: () => now,
+          authorize: (run) => run.runId === runId,
+        });
+        expect(clock.wake(wait)).toBeTrue();
+        execution.wakeReady();
+      }
+    } finally {
+      await shutdown(app);
+      dns.mockRestore();
+      send.mockRestore();
+      cleanup(tmp);
+    }
+  });
+}
