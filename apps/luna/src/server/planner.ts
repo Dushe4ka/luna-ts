@@ -34,7 +34,12 @@ import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-
 import type { ServerState } from "./app.ts";
 import { CapacityGate, type Limits, readLimits } from "./automation/capacity.ts";
 import type { PlannerAutomation } from "./automation/clock.ts";
-import { LegacyAutomation, LegacyGrant, projectLegacy } from "./automation/legacy.ts";
+import {
+  LegacyAutomation,
+  LegacyGrant,
+  LegacyReverse,
+  projectLegacy,
+} from "./automation/legacy.ts";
 import { eventBody } from "./events/conditions.ts";
 import { checkSource } from "./events/observe.ts";
 import { EventProblem } from "./events/types.ts";
@@ -1684,6 +1689,19 @@ export function plannerRoutes(app: Hono, state: ServerState) {
         }
       } catch {
         return c.json({ error: "not_found" }, 404);
+      }
+    });
+    app.post(`${root}/reverse`, async (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      const cmd = LegacyReverse.safeParse(await c.req.json().catch(() => null));
+      if (!cmd.success) return c.json({ error: "bad_request" }, 400);
+      try {
+        const legacy = new LegacyAutomation(state.automations, c.req.param("id"));
+        return c.json(legacy.reverse(c.req.param("taskId"), cmd.data));
+      } catch (error) {
+        if (error instanceof AutomationStoreError)
+          return c.json({ error: error.code }, error.status);
+        return c.json({ error: "schedule_conflict" }, 409);
       }
     });
     for (const operation of ["baseline", "convert"] as const)

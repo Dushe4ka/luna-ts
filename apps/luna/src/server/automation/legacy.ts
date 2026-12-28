@@ -8,6 +8,7 @@ import {
   AutomationTrigger,
   AutomationVersion,
   EventRule,
+  nextSchedule,
   resolveReminder,
   type ScheduledTask,
 } from "@luna/protocol";
@@ -17,6 +18,12 @@ import { observe } from "../events/observe.ts";
 import { sourceUrl } from "../events/web-http.ts";
 import type { AutomationService } from "./service.ts";
 import { automationInbox, automationSource, decodeLegacyRemainder } from "./sources.ts";
+
+export const LegacyReverse = AutomationPublish.omit({
+  baseVersion: true,
+  expectedDraftRevision: true,
+});
+export type LegacyReverse = ReturnType<typeof LegacyReverse.parse>;
 
 export const LegacyGrant = AutomationPublish.extend({
   draftId: AutomationId,
@@ -370,6 +377,71 @@ export class LegacyAutomation {
 
   convert(id: string, revision: number, grant: LegacyGrant) {
     return this.commit(id, revision, grant);
+  }
+
+  reverse(id: string, input: LegacyReverse) {
+    const cmd = LegacyReverse.parse(input);
+    const { automationId, expectedRevision, requestId } = cmd;
+    const { service, sessionId } = this;
+    const { log, runtimes } = service.state;
+    const fingerprint = digest([id, cmd]);
+    let changed = false;
+    const result = log.transaction(() => {
+      const { definition, draft, published } = service.get(sessionId, automationId);
+      const receipt = this.cutover.reversed(sessionId, requestId, fingerprint);
+      if (receipt) return receipt;
+      if (
+        definition.state !== "paused" ||
+        definition.revision !== expectedRevision ||
+        draft ||
+        !published ||
+        runtimes.peek(sessionId)?.session.pendingApprovals().length
+      )
+        conflict();
+      const snapshot = this.cutover.history(sessionId, automationId);
+      if (!snapshot || snapshot.task.id !== id || snapshot.task.sessionId !== sessionId) conflict();
+      const { task } = snapshot;
+      if (
+        task.kind !== "reminder" ||
+        task.rule.type === "event" ||
+        task.origin === "telegram" ||
+        task.binding ||
+        task.deliveryIssue ||
+        (task.delivery ?? "local") !== "local" ||
+        task.draftDelayMs ||
+        snapshot.cursor !== null ||
+        snapshot.semanticSeen.length ||
+        snapshot.cancelled ||
+        snapshot.cancellation ||
+        definition.title !== task.title ||
+        !isDeepStrictEqual(published, projectLegacy(task))
+      )
+        conflict("legacy_unrepresentable");
+      automationInbox(log);
+      const { at, plan } = this.cutover.reverseSchedule(
+        task,
+        automationId,
+        definition.currentVersion,
+      );
+      if (
+        nextSchedule(task.rule, task.zone, Date.now()) !== at ||
+        plan.zone !== task.zone ||
+        plan.miss !== task.miss ||
+        !isDeepStrictEqual(plan.rule, task.rule.type === "once" ? null : task.rule)
+      )
+        conflict("legacy_schedule");
+      service.action(sessionId, automationId, {
+        action: "archive",
+        expectedRevision,
+        requestId: crypto.randomUUID(),
+      });
+      const ref = this.cutover.reverse(snapshot, automationId, requestId, fingerprint, at);
+      log.planner().create({ ...task, state: "paused", nextAt: at, revision: ref.revision });
+      changed = true;
+      return ref;
+    });
+    if (changed) service.state.status.publish({ event: "planner_changed" });
+    return result;
   }
 
   private commit(
