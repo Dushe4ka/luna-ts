@@ -1,6 +1,11 @@
 /** @jsxImportSource react */
 import type { LunaClient } from "@luna/client";
-import { type ScheduledTask, type ScheduleInput, scheduleTime } from "@luna/protocol";
+import {
+  type AutomationSave,
+  type ScheduledTask,
+  type ScheduleInput,
+  scheduleTime,
+} from "@luna/protocol";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useChannel } from "../state/channel.ts";
 import {
@@ -461,6 +466,41 @@ export function ChatSchedule({
       )}
     </section>
   );
+}
+
+/** Из завершённого хода переносим только вид параметров, без текста, путей и решений. */
+export function turnRecipe(file: boolean, requestId: string): AutomationSave {
+  return {
+    title: file ? "Обработка файла" : "Повторить поручение",
+    requestId,
+    baseVersion: 0,
+    expectedRevision: 0,
+    expectedDraftRevision: 0,
+    content: {
+      schemaVersion: 1,
+      settings: {},
+      dependencies: [],
+      permissions: [],
+      graph: {
+        nodes: [
+          { nodeId: "start", type: "manual", version: 1, config: {}, inputs: {} },
+          {
+            nodeId: "review",
+            type: "unresolved",
+            version: 1,
+            label: file ? "Выберите файл и шаги обработки" : "Уточните шаги поручения",
+            inputs: {},
+            config: { parameters: [file ? "file" : "input", "date"] },
+          },
+        ],
+        edges: [{ from: { nodeId: "start", port: "out" }, to: { nodeId: "review", port: "in" } }],
+      },
+    },
+  };
+}
+
+export function openAutomation(id: string) {
+  window.dispatchEvent(new CustomEvent("luna-open-planner", { detail: `automation:${id}` }));
 }
 
 function openDetails(task: ScheduledTask, field?: RuleField) {

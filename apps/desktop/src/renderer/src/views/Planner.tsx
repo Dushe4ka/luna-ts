@@ -2,17 +2,40 @@
 import { type LunaClient, ServerError } from "@luna/client";
 import { type PlannerData, type ScheduledTask, scheduleLocal } from "@luna/protocol";
 import { AutomationsStore, readable } from "@luna/react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Icon } from "../components/Icon.tsx";
 import { useChannel } from "../state/channel.ts";
-import { AutomationEditor, type EditorProps } from "./automation/Editor.tsx";
+import type { EditorProps } from "./automation/Editor.tsx";
 import { AgendaList } from "./planner/AgendaList.tsx";
 import { type Tab, webEvent } from "./planner/agenda.ts";
 import { Details, Result } from "./planner/Details.tsx";
 import { destinations, external, type Recipient, telegramAccount } from "./planner/delivery.ts";
 import { Editor } from "./planner/Editor.tsx";
 import { type RuleField, useEventWeb } from "./planner/EventView.tsx";
+import "./automation/editor.css";
 import "./planner/planner.css";
+
+// Просмотр расписания не требует загрузки редактора и панелей отладки.
+const AutomationEditor = lazy(async () => {
+  const [{ AutomationEditor: Editor }, { renderAutomationTools }] = await Promise.all([
+    import("./automation/Editor.tsx"),
+    import("./automation/Assistant.tsx"),
+  ]);
+  return {
+    default: (props: EditorProps) => (
+      <Editor {...props} renderTools={props.renderTools ?? renderAutomationTools} />
+    ),
+  };
+});
 
 type Props = {
   renderAutomationTools?: EditorProps["renderTools"];
@@ -132,6 +155,16 @@ export function Planner({
     void store.select(item?.automationId ?? null);
     setOpened({ store, draftId: item?.draftId ?? null });
   }
+  const requested = initialTaskId?.startsWith("automation:")
+    ? initialTaskId.slice("automation:".length)
+    : null;
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requested || handled.current === requested || !store || !view?.enabled) return;
+    handled.current = requested;
+    void store.select(requested);
+    setOpened({ store, draftId: null });
+  }, [requested, store, view?.enabled]);
   const inEditor = !!opened && opened.store === store && view?.enabled;
   const run =
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
@@ -160,13 +193,13 @@ export function Planner({
     setError("");
   }, []);
   useEffect(() => {
-    if (initialTaskId) {
+    if (initialTaskId && !requested) {
       setFilter("all");
       setTab("all");
       setQuery("");
       show({ kind: "task", id: initialTaskId, field: initialField });
     }
-  }, [initialTaskId, initialField, show]);
+  }, [initialTaskId, initialField, show, requested]);
 
   // Из чата приходит только адрес поля. Редактируем актуальную ревизию из планировщика.
   useEffect(() => {
@@ -267,15 +300,17 @@ export function Planner({
   if (inEditor && opened && store)
     return (
       <section className="planner" aria-label="Планировщик">
-        <AutomationEditor
-          store={store}
-          draftId={opened.draftId}
-          renderTools={renderAutomationTools}
-          onClose={() => {
-            setOpened(null);
-            void store.select(null);
-          }}
-        />
+        <Suspense fallback={<p role="status">Открываю схему…</p>}>
+          <AutomationEditor
+            store={store}
+            draftId={opened.draftId}
+            renderTools={renderAutomationTools}
+            onClose={() => {
+              setOpened(null);
+              void store.select(null);
+            }}
+          />
+        </Suspense>
       </section>
     );
 

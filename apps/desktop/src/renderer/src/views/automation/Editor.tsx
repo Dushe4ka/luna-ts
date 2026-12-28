@@ -16,11 +16,13 @@ import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Catalog } from "./Catalog.tsx";
 import { Graph, type Layout, title } from "./Graph.tsx";
 import { Inspector } from "./Inspector.tsx";
+import { differences } from "./Library.tsx";
 import "./editor.css";
 
 export type Draft = AutomationDraft;
 type Placement = { edge?: number; from?: AutomationEdge["from"]; out?: string };
 export type GraphEdit =
+  | { kind: "options"; options: Partial<Pick<Draft["content"], "permissions" | "settings">> }
   | ({ kind: "insert"; node: AutomationNode } & Placement)
   | { kind: "change"; node: AutomationNode }
   | { kind: "remove"; id: string }
@@ -38,6 +40,8 @@ function editGraph(graph: AutomationGraph, edit: GraphEdit): AutomationGraph {
   const { nodes, edges } = graph;
   const has = (id: string) => nodes.some((n) => n.nodeId === id);
   switch (edit.kind) {
+    case "options":
+      return graph;
     case "insert": {
       if (has(edit.node.nodeId) || nodes.length >= 256) return graph;
       const incoming = edit.edge === undefined ? undefined : edges[edit.edge];
@@ -100,6 +104,7 @@ function editGraph(graph: AutomationGraph, edit: GraphEdit): AutomationGraph {
 }
 
 export function applyEdit(draft: Draft, edit: GraphEdit): Draft {
+  if (edit.kind === "options") return { ...draft, content: { ...draft.content, ...edit.options } };
   const graph = editGraph(draft.content.graph, edit);
   return graph === draft.content.graph ? draft : { ...draft, content: { ...draft.content, graph } };
 }
@@ -108,7 +113,7 @@ function body(n: AutomationNode) {
   const parsed = AutomationGraph.safeParse(n.config.body);
   return parsed.success ? parsed.data : null;
 }
-function subgraph(root: AutomationGraph, path: string[]) {
+export function subgraph(root: AutomationGraph, path: readonly string[]) {
   let graph = root;
   for (const id of path) {
     const node = graph.nodes.find((n) => n.nodeId === id);
@@ -180,7 +185,7 @@ function timerError(n: AutomationNode) {
   );
 }
 
-function reviewOf(draft: Draft) {
+export function reviewOf(draft: Draft) {
   return {
     automationId: draft.automationId,
     expectedDraftRevision: draft.revision,
@@ -190,7 +195,7 @@ function reviewOf(draft: Draft) {
 }
 
 // Те же приоритеты, что в filePermissions. Динамический путь нельзя подтверждать как статический.
-function resources(draft: Draft) {
+export function resources(draft: Draft) {
   const lines = new Set<string>();
   let complete = true;
   for (const permission of draft.content.permissions) {
@@ -279,6 +284,9 @@ function Publication({
     }
   }
   const access = review && resources(review.candidate);
+  const publishedContent = store.getSnapshot().details?.published;
+  const changes =
+    review && publishedContent ? differences(publishedContent, review.candidate.content) : [];
   async function publish() {
     if (
       !review?.result.valid ||
@@ -340,6 +348,19 @@ function Publication({
                 {review.candidate.title} · версия {review.candidate.baseVersion + 1}
               </strong>
               <p>Сценарий станет активным и сможет выполнять эти действия в фоне.</p>
+              {changes.length > 0 && (
+                <details>
+                  <summary>Изменения относительно публикации · {changes.length}</summary>
+                  <ul>
+                    {changes.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {review.result.requirements.includes("model") && (
+                <p>Сценарий обращается к модели. Стоимость заранее неизвестна.</p>
+              )}
               <strong>Разрешения и ресурсы</strong>
               {review.result.requirements.length > 0 && (
                 <p>{review.result.requirements.join(" · ")}</p>
@@ -384,7 +405,12 @@ function Publication({
   );
 }
 
+const tabs = ["Редактор", "Запуски", "Статистика"] as const;
 export interface EditorTools {
+  tab?: (typeof tabs)[number];
+  cards?: AutomationCard[];
+  dirty?: boolean;
+  conflict?: boolean;
   store: AutomationsStore;
   draft: Draft;
   selectedId: string | null;
@@ -411,8 +437,19 @@ export function AutomationEditor({
   useEffect(() => {
     if (id && selectedId !== id) void store.select(id);
   }, [store, id, selectedId]);
+  // При публикации из другого окна draftId исчезает. Сохраняем локальную
+  // историю только для уже открытого сценария и показываем конфликт ревизий.
+  const opened = useRef<{ draftId: string; id: string; sessionId: string } | null>(null);
+  useEffect(() => {
+    if (draftId && selectedId && details?.draft?.draftId === draftId)
+      opened.current = { draftId, id: selectedId, sessionId };
+  }, [draftId, selectedId, details, sessionId]);
+  const same =
+    opened.current?.draftId === draftId &&
+    opened.current?.id === selectedId &&
+    opened.current?.sessionId === sessionId;
   if (!enabled) return <span hidden />;
-  if ((draftId && details?.draft?.draftId !== draftId) || (selectedId && !details)) {
+  if ((draftId && !same && details?.draft?.draftId !== draftId) || (selectedId && !details)) {
     return (
       <div role="status">
         {loading ? "Открываю черновик…" : (error ?? "Черновик недоступен")}
@@ -500,6 +537,7 @@ function Workspace({
   const scope = JSON.stringify(path);
   const [selected, setSelected] = useState("");
   const node = graph.nodes.find((n) => n.nodeId === selected);
+  const [tab, setTab] = useState<(typeof tabs)[number]>("Редактор");
   const [builder, setBuilder] = useState(false);
   const [place, setPlace] = useState<Placement | null>(null);
   const [cards, setCards] = useState<AutomationCard[] | null>(null);
@@ -544,7 +582,7 @@ function Workspace({
     setStatus("");
   }
   function apply(edit: GraphEdit) {
-    const root = nestedEdit(draft.content.graph, path, edit);
+    const root = edit.kind === "options" ? edit : nestedEdit(draft.content.graph, path, edit);
     const next = root ? applyEdit(draft, root) : draft;
     if (next === draft) {
       setStatus("Проверьте связь и ограничения размера схемы.");
@@ -627,57 +665,106 @@ function Workspace({
               К планировщику
             </button>
           )}
-          <input
-            aria-label="Название сценария"
-            maxLength={240}
-            value={draft.title}
-            onInput={(e) => record({ ...frame, draft: { ...draft, title: e.currentTarget.value } })}
-          />
-          <button type="button" aria-pressed={!builder} onClick={() => setBuilder(false)}>
-            Схема
-          </button>
-          <button type="button" aria-pressed={builder} onClick={() => setBuilder(true)}>
-            Конструктор
-          </button>
-          <button
-            type="button"
-            aria-label="Отменить"
-            title="Отменить"
-            disabled={!past.length}
-            onClick={() => travel(true)}
-          >
-            <span className="ae-wide">Отменить</span>
-            <span className="ae-compact">↶</span>
-          </button>
-          <button
-            type="button"
-            aria-label="Повторить"
-            title="Повторить"
-            disabled={!future.length}
-            onClick={() => travel(false)}
-          >
-            <span className="ae-wide">Повторить</span>
-            <span className="ae-compact">↷</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn--primary"
-            disabled={newer || !draft.title.trim() || !draft.content.graph.nodes.length}
-            onClick={save}
-          >
-            Сохранить черновик
-          </button>
-          <Publication
-            cards={cards ?? []}
-            store={store}
-            saved={saved}
-            blocked={dirty || newer}
-            close={close}
-            status={setStatus}
-            busy={setBusy}
-          />
+          {renderTools && (
+            <div role="tablist" aria-label="Автоматизация" className="ae-row">
+              {tabs.map((name, i) => (
+                <button
+                  type="button"
+                  key={name}
+                  role="tab"
+                  aria-selected={name === tab}
+                  tabIndex={name === tab ? 0 : -1}
+                  style={
+                    name === tab
+                      ? { borderBottomColor: "var(--accent)", fontWeight: 600 }
+                      : undefined
+                  }
+                  onClick={() => setTab(name)}
+                  onKeyDown={(e) => {
+                    const offset = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+                    const index =
+                      e.key === "Home"
+                        ? 0
+                        : e.key === "End"
+                          ? tabs.length - 1
+                          : offset
+                            ? (i + offset + tabs.length) % tabs.length
+                            : -1;
+                    const next = tabs[index];
+                    if (!next) return;
+                    e.preventDefault();
+                    setTab(next);
+                    e.currentTarget.parentElement?.querySelectorAll("button")[index]?.focus();
+                  }}
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+          )}
+          {tab === "Редактор" ? (
+            <>
+              <input
+                aria-label="Название сценария"
+                maxLength={240}
+                value={draft.title}
+                onInput={(e) =>
+                  record({ ...frame, draft: { ...draft, title: e.currentTarget.value } })
+                }
+              />
+              <button type="button" aria-pressed={!builder} onClick={() => setBuilder(false)}>
+                Схема
+              </button>
+              <button type="button" aria-pressed={builder} onClick={() => setBuilder(true)}>
+                Конструктор
+              </button>
+              <button
+                type="button"
+                aria-label="Отменить"
+                title="Отменить"
+                disabled={!past.length}
+                onClick={() => travel(true)}
+              >
+                <span className="ae-wide">Отменить</span>
+                <span className="ae-compact">↶</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Повторить"
+                title="Повторить"
+                disabled={!future.length}
+                onClick={() => travel(false)}
+              >
+                <span className="ae-wide">Повторить</span>
+                <span className="ae-compact">↷</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary"
+                disabled={newer || !draft.title.trim() || !draft.content.graph.nodes.length}
+                onClick={save}
+              >
+                Сохранить черновик
+              </button>
+              <Publication
+                cards={cards ?? []}
+                store={store}
+                saved={saved}
+                blocked={dirty || newer}
+                close={close}
+                status={setStatus}
+                busy={setBusy}
+              />
+            </>
+          ) : (
+            <strong>{draft.title}</strong>
+          )}
         </header>
         {renderTools?.({
+          tab,
+          cards: cards ?? [],
+          dirty,
+          conflict: newer,
           store,
           draft: { ...saved, content: draft.content, title: draft.title },
           selectedId: node?.nodeId ?? null,
@@ -729,94 +816,104 @@ function Workspace({
             )}
           </div>
         )}
-        <div className="ae-row">
-          {path.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setPath(path.slice(0, -1));
-                setSelected(path.at(-1) ?? "");
-                setPlace(null);
-              }}
-            >
-              К родительскому блоку
-            </button>
-          )}
-          {graph.nodes.length > 0 && (
-            <button type="button" onClick={() => setPlace({})}>
-              Добавить источник
-            </button>
-          )}
-          <small>
-            {dirty ? "Есть изменения" : "Черновик"}
-            <span className="ae-wide">
-              {" "}
-              · {builder ? "Раскройте шаг для настройки" : "Перемещайте блоки мышью или стрелками"}
-            </span>
-          </small>
-        </div>
-        <div className="ae-work">
-          <Graph
-            graph={graph}
-            cards={cards ?? []}
-            positions={positions[scope] ?? {}}
-            builder={builder}
-            selected={selected}
-            select={(id) => {
-              setSelected(id);
-              setPlace(null);
-            }}
-            insert={insert}
-            first={() => setPlace({})}
-            move={(id, p) =>
-              record({
-                ...frame,
-                positions: { ...positions, [scope]: { ...positions[scope], [id]: p } },
-              })
-            }
-          />
-          {place ? (
-            cards ? (
-              <Catalog
-                scope={draft.sessionId}
-                cards={cards}
-                source={!place.from && place.edge === undefined}
-                pick={pick}
-                close={() => setPlace(null)}
-              />
-            ) : (
-              <p role="status">Загрузка каталога…</p>
-            )
-          ) : (
-            node && (
-              <Inspector
-                key={scope + node.nodeId}
-                node={node}
+        {tab === "Редактор" && (
+          <>
+            <div className="ae-row">
+              {path.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPath(path.slice(0, -1));
+                    setSelected(path.at(-1) ?? "");
+                    setPlace(null);
+                  }}
+                >
+                  К родительскому блоку
+                </button>
+              )}
+              {graph.nodes.length > 0 && (
+                <button type="button" onClick={() => setPlace({})}>
+                  Добавить источник
+                </button>
+              )}
+              <small>
+                {dirty ? "Есть изменения" : "Черновик"}
+                <span className="ae-wide">
+                  {" "}
+                  ·{" "}
+                  {builder
+                    ? "Раскройте шаг для настройки"
+                    : "Перемещайте блоки мышью или стрелками"}
+                </span>
+              </small>
+            </div>
+            <div className="ae-work">
+              <Graph
                 graph={graph}
                 cards={cards ?? []}
-                change={(n) => apply({ kind: "change", node: n })}
-                append={(port) => setPlace({ from: { nodeId: node.nodeId, port } })}
-                connect={(port, to) =>
-                  apply({
-                    kind: "connect",
-                    edge: { from: { nodeId: node.nodeId, port }, to: { nodeId: to, port: "in" } },
+                positions={positions[scope] ?? {}}
+                builder={builder}
+                selected={selected}
+                select={(id) => {
+                  setSelected(id);
+                  setPlace(null);
+                }}
+                insert={insert}
+                first={() => setPlace({})}
+                move={(id, p) =>
+                  record({
+                    ...frame,
+                    positions: { ...positions, [scope]: { ...positions[scope], [id]: p } },
                   })
                 }
-                remove={() => apply({ kind: "remove", id: node.nodeId })}
-                disconnect={(index) => apply({ kind: "disconnect", index })}
-                insert={insert}
-                nested={
-                  path.length < 8 && body(node)
-                    ? () => {
-                        setPath([...path, node.nodeId]);
-                        setSelected("");
-                      }
-                    : undefined
-                }
               />
-            )
-          )}
-        </div>
+              {place ? (
+                cards ? (
+                  <Catalog
+                    scope={draft.sessionId}
+                    cards={cards}
+                    source={!place.from && place.edge === undefined}
+                    pick={pick}
+                    close={() => setPlace(null)}
+                  />
+                ) : (
+                  <p role="status">Загрузка каталога…</p>
+                )
+              ) : (
+                node && (
+                  <Inspector
+                    key={scope + node.nodeId}
+                    node={node}
+                    graph={graph}
+                    cards={cards ?? []}
+                    change={(n) => apply({ kind: "change", node: n })}
+                    append={(port) => setPlace({ from: { nodeId: node.nodeId, port } })}
+                    connect={(port, to) =>
+                      apply({
+                        kind: "connect",
+                        edge: {
+                          from: { nodeId: node.nodeId, port },
+                          to: { nodeId: to, port: "in" },
+                        },
+                      })
+                    }
+                    remove={() => apply({ kind: "remove", id: node.nodeId })}
+                    disconnect={(index) => apply({ kind: "disconnect", index })}
+                    insert={insert}
+                    nested={
+                      path.length < 8 && body(node)
+                        ? () => {
+                            setPath([...path, node.nodeId]);
+                            setSelected("");
+                          }
+                        : undefined
+                    }
+                  />
+                )
+              )}
+            </div>
+          </>
+        )}
       </fieldset>
     </section>
   );
