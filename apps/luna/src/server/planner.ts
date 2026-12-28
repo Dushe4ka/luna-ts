@@ -30,6 +30,7 @@ import { mergeProviders } from "../config/providers.ts";
 import { ScheduleDeliveryError, type ScheduleTask } from "../extensions/schedule.ts";
 import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-management.ts";
 import type { ServerState } from "./app.ts";
+import type { PlannerAutomation } from "./automation/clock.ts";
 import { eventBody } from "./events/conditions.ts";
 import { checkSource } from "./events/observe.ts";
 import { EventProblem } from "./events/types.ts";
@@ -289,11 +290,24 @@ export class Planner implements PlannerChannels {
   }
   private enabled = false;
   private missedThrough = -Infinity;
+  private automation?: PlannerAutomation | undefined;
+  private automationMissedThrough = -Infinity;
   private clockOrigin = 0;
   private stopped = false;
 
   constructor(log: EventLog) {
     this.store = log.planner();
+  }
+
+  /** Служба автоматизаций подключается только на сервере, владеющем очередью. */
+  setAutomationClock(state: ServerState, automation: PlannerAutomation | undefined) {
+    this.automation = automation;
+    this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
+    this.arm(state);
+  }
+
+  private freeSlots() {
+    return MAX_ACTIVE - this.pending.size - (this.automation?.active?.() ?? 0);
   }
 
   setDelivery(adapter: PlannerDelivery) {
@@ -589,7 +603,10 @@ export class Planner implements PlannerChannels {
     if (this.enabled || this.stopped) return;
     this.store.recoverAbandoned(processAlive);
     this.enabled = true;
+    // Отсчёт нужен и при старте без таймера, когда все слоты уже заняты.
+    this.clockOrigin = Date.now() - performance.now();
     this.missedThrough = Date.now() - GRACE_MS;
+    this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
     this.arm(state);
   }
 
@@ -620,24 +637,30 @@ export class Planner implements PlannerChannels {
     this.scheduleTimer(state, now, now + GRACE_MS);
   }
 
-  private arm(state: ServerState) {
+  /** Вызывать после фиксации изменений сроков или освобождения слотов. */
+  arm(state: ServerState) {
     clearTimeout(this.timer);
     this.timer = undefined;
     // Освобождение слота или чата само вызывает changed(). Опрос не нужен.
-    if (!this.enabled || this.stopped || this.pending.size >= MAX_ACTIVE) return;
+    if (!this.enabled || this.stopped) return;
+    const free = this.freeSlots();
+    const now = Date.now();
     // В ожидающем чате за поручением может стоять независимое напоминание.
-    const at =
-      this.waiting.size || this.executing.size
-        ? (this.ready(Number.MAX_SAFE_INTEGER, 1)[0]?.nextAt ?? null)
+    const legacy =
+      free <= 0 || this.waiting.size || this.executing.size
+        ? this.ready(Number.MAX_SAFE_INTEGER, Math.min(free, 1))[0]?.nextAt
         : this.store.nextDue();
-    if (at === null) return;
-    this.scheduleTimer(state, Date.now(), at);
+    const wake = this.automation?.clock.nextWake(now, Math.max(0, free));
+    const at = Math.min(legacy ?? Infinity, wake ?? Infinity);
+    if (Number.isFinite(at)) this.scheduleTimer(state, now, at);
   }
 
   private scheduleTimer(state: ServerState, now: number, at: number) {
     // Изменение очереди могло опередить /health после скачка часов.
     const origin = now - performance.now();
     if (Math.abs(origin - this.clockOrigin) >= GRACE_MS) this.missedThrough = now - GRACE_MS;
+    if (Math.abs(origin - this.clockOrigin) >= CLOCK_DRIFT_MS)
+      this.automationMissedThrough = now - CLOCK_DRIFT_MS;
     this.clockOrigin = origin;
     const delay = Math.max(0, Math.min(at - now, MAX_DELAY_MS));
     const timer = setTimeout(() => {
@@ -895,7 +918,7 @@ export class Planner implements PlannerChannels {
     const { action, input } = change;
     if ((action === "edit") !== !!input) throw new PlanError(STALE);
     if (action === "run") {
-      if (this.stopped || this.pending.size >= MAX_ACTIVE || state.runtimes.running(task.sessionId))
+      if (this.stopped || this.freeSlots() <= 0 || state.runtimes.running(task.sessionId))
         throw new PlanError("Чат или планировщик занят. Повторите запуск позже.");
       const info = session(state, task.sessionId);
       const runtime = chat ?? (await runtimeFor(state.runtimes, info.id, info.workdir));
@@ -903,7 +926,7 @@ export class Planner implements PlannerChannels {
       if (runtime instanceof Response || !this.canStart(state, runtime, task))
         throw new PlanError(CHANGED);
       if (
-        this.pending.size >= MAX_ACTIVE ||
+        this.freeSlots() <= 0 ||
         state.runtimes.running(task.sessionId) ||
         state.channels.waitForTurn(task.sessionId)
       )
@@ -1003,29 +1026,37 @@ export class Planner implements PlannerChannels {
   }
 
   private ready(now: number, slots: number) {
-    if (slots <= 0) return [];
-    const tasks = this.store.due(now, slots + this.waiting.size);
-    if (!this.waiting.size && !this.executing.size) return tasks;
+    // Один резерв для готового текста. Проверка события может вызвать модель.
+    const reserve = slots === 0 && !!this.automation;
+    if (!reserve && slots <= 0) return [];
+    const tasks = this.store.due(
+      now,
+      reserve ? Number.MAX_SAFE_INTEGER : slots + this.waiting.size,
+    );
+    if (!reserve && !this.waiting.size && !this.executing.size) return tasks;
     const ready: ScheduledTask[] = [];
     for (const task of tasks) {
-      if (!this.waiting.has(task.sessionId) || outsideTurn(task)) ready.push(task);
+      const allowed = !reserve || (task.kind === "reminder" && task.rule.type !== "event");
+      if (allowed && (!this.waiting.has(task.sessionId) || outsideTurn(task))) ready.push(task);
       else {
-        const reminder = this.nextReminder(task.sessionId, now);
+        const reminder = this.nextReminder(task.sessionId, now, reserve);
         if (reminder) ready.push(reminder);
       }
     }
     // Обычная выборка исключает занятые расписанием чаты. Только владелец
     // текущего запуска может добавить к нему доставку без нового хода.
     for (const id of this.executing.keys()) {
-      const reminder = this.nextReminder(id, now);
+      const reminder = this.nextReminder(id, now, reserve);
       if (reminder) ready.push(reminder);
     }
-    return ready.sort((a, b) => (a.nextAt ?? 0) - (b.nextAt ?? 0));
+    ready.sort((a, b) => (a.nextAt ?? 0) - (b.nextAt ?? 0));
+    return reserve ? ready.slice(0, 1) : ready;
   }
 
-  // due() возвращает только голову каждого чата. Заглядываем дальше лишь там,
-  // где уже ждём освобождения, сохраняя один таймер на весь планировщик.
-  private nextReminder(sessionId: string, now: number) {
+  // За занятой головой чата или тяжёлым поручением бывает независимое напоминание.
+  private nextReminder(sessionId: string, now: number, deliveryOnly = false) {
+    const allowNotice =
+      deliveryOnly && !this.waiting.has(sessionId) && !this.executing.has(sessionId);
     let first: ScheduledTask | undefined;
     for (const task of this.store.forSession(sessionId)) {
       if (
@@ -1034,7 +1065,8 @@ export class Planner implements PlannerChannels {
         task.nextAt !== null &&
         task.nextAt <= now &&
         task.nextAt < (first?.nextAt ?? Infinity) &&
-        outsideTurn(task)
+        (!deliveryOnly || task.rule.type !== "event") &&
+        (outsideTurn(task) || (allowNotice && task.kind === "reminder"))
       )
         first = task;
     }
@@ -1067,7 +1099,8 @@ export class Planner implements PlannerChannels {
         if (this.stopped) return;
         // За время ожидания шлюз мог начать следующий ход в том же чате.
         current = this.busy(state, sessionId);
-        if (!current && this.pending.size >= MAX_ACTIVE) current = Promise.race(this.pending);
+        if (!current && !this.automation && this.pending.size >= MAX_ACTIVE)
+          current = Promise.race(this.pending);
       }
       this.waiting.delete(sessionId);
       // При ручном tick часы теста могут опережать часы процесса.
@@ -1075,6 +1108,7 @@ export class Planner implements PlannerChannels {
       try {
         const task = this.store.get(id);
         if (
+          this.freeSlots() > 0 &&
           task?.revision === revision &&
           task.state === "active" &&
           task.nextAt !== null &&
@@ -1098,14 +1132,19 @@ export class Planner implements PlannerChannels {
     // или слота само по себе не означает пропуск. При откате часов сдвигаем границу назад.
     if (expected === undefined || now - expected >= GRACE_MS) this.missedThrough = now - GRACE_MS;
     else this.missedThrough = Math.min(this.missedThrough, now - GRACE_MS);
-    const due = this.ready(now, MAX_ACTIVE - this.pending.size);
-    if (!due.length) {
-      this.arm(state);
-      return;
-    }
+    const free = this.freeSlots();
+    const due = this.ready(now, free);
     for (const task of due) {
-      if (this.pending.size >= MAX_ACTIVE) break;
+      if (free > 0 && this.freeSlots() <= 0) break;
       if (task.nextAt !== null) this.startDue(state, task, now, task.nextAt <= this.missedThrough);
+    }
+    if (this.automation) {
+      if (expected === undefined || now - expected >= CLOCK_DRIFT_MS)
+        this.automationMissedThrough = now - CLOCK_DRIFT_MS;
+      else
+        this.automationMissedThrough = Math.min(this.automationMissedThrough, now - CLOCK_DRIFT_MS);
+      const { clock, accept } = this.automation;
+      clock.dispatchDue(now, Math.max(0, this.freeSlots()), accept, this.automationMissedThrough);
     }
     if (due.every((t) => t.rule.type === "event")) this.arm(state);
     else this.changed(state);
@@ -1130,7 +1169,7 @@ export class Planner implements PlannerChannels {
     const blocker = this.busy(state, task.sessionId);
     if (blocker && !outsideTurn(task)) {
       this.defer(state, task, now, overdue, blocker);
-      const reminder = this.nextReminder(task.sessionId, now);
+      const reminder = this.nextReminder(task.sessionId, now, this.freeSlots() <= 0);
       if (reminder?.nextAt != null)
         this.startDue(state, reminder, now, reminder.nextAt <= this.missedThrough);
       return;
@@ -1470,7 +1509,7 @@ export class Planner implements PlannerChannels {
     const task = saved && this.store.get(saved.taskId);
     if (
       this.stopped ||
-      this.pending.size >= MAX_ACTIVE ||
+      this.freeSlots() <= 0 ||
       !saved ||
       !task ||
       !toTelegram(task.delivery) ||
