@@ -34,7 +34,12 @@ export function createBudget(
   }: { now?: () => number; sleep?: Sleep; gate?: RateGate } = {},
 ) {
   const store = new AutomationBudgets(db);
-  function provider(base: Provider, req: SpendRequest, verify: () => void = () => {}): Provider {
+  function provider(
+    base: Provider,
+    req: SpendRequest,
+    verify: () => void = () => {},
+    pacedOnce = false,
+  ): Provider {
     const pace = base instanceof GatedProvider ? base.gate : gate;
     const raw = base instanceof GatedProvider ? base.inner : base;
     const once = raw.withRetry?.(SINGLE_ATTEMPT) ?? raw;
@@ -45,7 +50,7 @@ export function createBudget(
         async function* physical() {
           // Give a manual request arriving in the same dispatch cycle first refusal.
           if (req.automationId !== null) await Promise.resolve();
-          if (pace) await pace.acquire(signal);
+          if (pace && !pacedOnce) await pace.acquire(signal);
           signal.throwIfAborted();
           verify();
           const ticket = store.reserve(req, now());
@@ -68,7 +73,7 @@ export function createBudget(
             store.settle(ticket.id, complete && (usage.input || usage.output) ? usage : null);
           }
         }
-        yield* withRetries(physical, DEFAULT_RETRY, sleep, signal);
+        yield* withRetries(physical, pacedOnce ? SINGLE_ATTEMPT : DEFAULT_RETRY, sleep, signal);
       },
     };
   }
@@ -79,19 +84,24 @@ export function createBudget(
     ) => Pick<SpendRequest, "connection" | "limits"> | undefined,
   ) {
     if (!gate) throw Error("missing_gate");
-    const meter = (base: Provider, request: ModelRequest) => {
+    const meter = (base: Provider, request: ModelRequest, pacedOnce = false) => {
       const binding = resolve(base, request);
       if (!binding) return;
-      return provider(base, {
-        ...binding,
-        automationId: null,
-        runId: "",
-        nodeId: "",
-        attemptKey: "chat",
-        input: 0,
-        output: request.maxTokens ?? 1,
-        info: lookup(request.model),
-      });
+      return provider(
+        base,
+        {
+          ...binding,
+          automationId: null,
+          runId: "",
+          nodeId: "",
+          attemptKey: "chat",
+          input: 0,
+          output: request.maxTokens ?? 1,
+          info: lookup(request.model),
+        },
+        undefined,
+        pacedOnce,
+      );
     };
     gate.chatProvider = meter;
     return () => {

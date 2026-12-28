@@ -45,7 +45,9 @@ function waitOrAbort(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
  */
 export class RateGate {
   /** Optional server connection quota. Undefined preserves the legacy retry path. */
-  chatProvider?: ((base: Provider, request: ModelRequest) => Provider | undefined) | undefined;
+  chatProvider?:
+    | ((base: Provider, request: ModelRequest, pacedOnce?: boolean) => Provider | undefined)
+    | undefined;
 
   private targetRpm: number;
   private rate: number;

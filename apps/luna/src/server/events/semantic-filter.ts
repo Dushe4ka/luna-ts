@@ -81,6 +81,7 @@ export class SemanticFilter {
         if (recipient !== semanticRoute(runtime))
           throw new EventProblem("Настройки чата изменились. Повторите проверку.");
         const key = hash(
+          runtime.workdir,
           runtime.id,
           recipient,
           JSON.stringify(rule),
@@ -95,6 +96,8 @@ export class SemanticFilter {
         );
         signal.throwIfAborted();
         verify();
+        if (recipient !== semanticRoute(runtime))
+          throw new EventProblem("Настройки чата изменились. Повторите проверку.");
         // Повтор пробы, сбой диска или занятый чат не должны повторно тратить токены.
         if (this.cache.size >= 64) this.cache.delete(this.cache.keys().next().value ?? "");
         this.cache.set(key, { expires: Date.now() + 300_000, decisions: results });

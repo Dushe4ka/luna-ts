@@ -210,7 +210,8 @@ export async function classifyText(
     }
     signal.throwIfAborted();
     if (config.maxCost !== null) settled = runtime.reserveSemanticCost();
-    return await reply(once, request, session, info);
+    const metered = modelAccess.gate.chatProvider?.(once, request, true);
+    return await reply(metered ?? once, request, session, info);
   } catch (error) {
     // Полученный 429 действует на весь сервер, даже если эту проверку уже отменили.
     const limited =
