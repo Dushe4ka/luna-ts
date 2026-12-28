@@ -2,10 +2,11 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalPath, type FakeProvider } from "@luna/core";
-import { AutomationVersion } from "@luna/protocol";
+import { AutomationItem, AutomationVersion } from "@luna/protocol";
+import * as materials from "../src/materials/extract.ts";
 import { shutdown } from "../src/server/app.ts";
 import { acceptObservation, automationSource } from "../src/server/automation/sources.ts";
-import { filePermissions } from "../src/server/automation/workspace.ts";
+import { AutomationWorkspace, filePermissions } from "../src/server/automation/workspace.ts";
 import { version } from "../src/server/events/files-workspace.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
@@ -135,6 +136,19 @@ async function fixture(content = contracts()) {
         state,
         api,
         id: draft.automationId,
+        advance(ms: number) {
+          now += ms;
+        },
+        retry(runId: string, item: AutomationItem, replaceStep?: string) {
+          return app.request(
+            `/sessions/${session}/automations/${draft.automationId}/runs/${runId}/control`,
+            {
+              method: "POST",
+              headers: { Authorization: "Bearer t", "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "retry", version: 1, items: [item], replaceStep }),
+            },
+          );
+        },
         session,
         project,
         inbox,
@@ -287,5 +301,147 @@ test("недостижимый или удалённый источник отк
       return f.id;
     };
     await expect(publish()).rejects.toThrow("invalid_graph");
+  }
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function failedContract(f: Fixture, corrected = false) {
+  const { state, id, session, project, inbox } = f;
+  await f.tick();
+  const path = "inbox/bad.txt";
+  const abs = join(project, path);
+  writeFileSync(abs, corrected ? "\0" : "Сумма: 500000 ₽");
+  writeFileSync(join(inbox, "other.txt"), "Сумма: 2000000 ₽");
+  const ref = automationSource(state.log, session, id, "files");
+  const items = [path, "inbox/other.txt"].map((path) => ({
+    path,
+    label: path,
+    id: version(path, statSync(join(project, path))),
+  }));
+  const [batch] = acceptObservation(state.log, ref, 1, { items, cursor: "accepted" }, Date.now());
+  if (!batch) throw Error("Нет пакета");
+  const rules = join(project, ".luna", "permissions.toml");
+  mkdirSync(join(project, ".luna"), { recursive: true });
+  if (!corrected) writeFileSync(rules, 'deny = ["read_file:inbox/bad.txt"]\n');
+  f.api.execution.wakeReady();
+  await f.settle();
+  writeFileSync(rules, "");
+  const runId = batch.runId;
+  const [failed] = state.log.automationHistory().records(
+    {
+      sessionId: session,
+      automationId: id,
+      runId,
+      nodeId: "read",
+      status: "failed",
+      authorize: () => true,
+    },
+    Date.now(),
+  ).items;
+  if (!failed?.replay) throw Error("Нет ошибки чтения");
+  const item = AutomationItem.parse({
+    id: failed.replay.ref,
+    version: failed.replay.version,
+    fields: failed.input,
+  });
+  return { item, stepId: failed.stepId, runId, abs, path, rules };
+}
+
+for (const corrected of [false, true])
+  test(`повтор только своего принятого договора, замена версии = ${corrected}`, async () => {
+    await using f = await fixture();
+    const { item, stepId, runId, abs, path } = await failedContract(f, corrected);
+    if (corrected) {
+      writeFileSync(abs, "Сумма: 500000 ₽");
+      item.version = version(path, statSync(abs));
+    }
+    const result = await f.retry(runId, item, corrected ? stepId : undefined);
+    expect(result.status).toBe(200);
+    const child = (await result.json()) as { runId: string; parentRunId: string };
+    expect(child.parentRunId).toBe(runId);
+    await f.settle();
+    expect(f.api.execution.runs.run(child.runId)?.status).toBe("ok");
+    expect(
+      f.rows(
+        "SELECT stepId FROM automation_steps WHERE status='succeeded' AND json_extract(body,'$.nodeId')='read'",
+      ),
+    ).toHaveLength(2);
+    expect(f.rows("SELECT payload FROM events WHERE type='luna_notice'")).toHaveLength(1);
+    expect(f.providers.size).toBe(0);
+  });
+
+test("повтор не принимает чужой объект, иной путь, неподтверждённую версию или просроченный снимок", async () => {
+  await using f = await fixture();
+  const { item, runId, stepId } = await failedContract(f);
+  const [other] = f.state.log.automationHistory().records({
+    sessionId: f.session,
+    automationId: f.id,
+    runId,
+    nodeId: "read",
+    status: "succeeded",
+    authorize: () => true,
+  }).items;
+  if (!other?.replay) throw Error();
+  const altered = { ...item, fields: { ...item.fields, path: "inbox/other.txt" } };
+  expect((await f.retry(runId, altered)).status).toBe(409);
+  expect((await f.retry(runId, altered, stepId)).status).toBe(409);
+  expect((await f.retry(runId, { ...item, id: other.replay.ref }, stepId)).status).toBe(409);
+  expect((await f.retry(runId, { ...item, version: "another" })).status).toBe(409);
+  f.advance(14 * 86400000);
+  expect((await f.retry(runId, item, stepId)).status).toBe(409);
+  expect(f.rows("SELECT * FROM automation_retries")).toHaveLength(0);
+});
+
+for (const change of ["разрыв связи", "смена версии", "запрет проекта", "истечение срока"] as const)
+  test(`повтор отклоняется до чтения · ${change}`, async () => {
+    await using f = await fixture();
+    const { item, runId, abs, rules } = await failedContract(f);
+    const response = await f.retry(runId, item);
+    expect(response.status).toBe(200);
+    const child = (await response.json()) as { runId: string };
+    if (change === "истечение срока") f.advance(14 * 86400000);
+    if (change === "разрыв связи")
+      f.state.log.automationStore((db) =>
+        db.run("DELETE FROM automation_retries WHERE child=?", [child.runId]),
+      );
+    if (change === "смена версии") writeFileSync(abs, "Сумма: 4000000,50 ₽");
+    if (change === "запрет проекта") writeFileSync(rules, 'deny = ["read_file:inbox/bad.txt"]\n');
+    await f.settle();
+    expect(f.api.execution.runs.run(child.runId)?.status).toBe("failed");
+    expect(f.providers.size).toBe(0);
+  });
+
+test("отзыв grant при извлечении текста исключает выдачу результата повтора", async () => {
+  await using f = await fixture();
+  const { item, runId } = await failedContract(f);
+  const apply = spyOn(AutomationWorkspace.prototype, "apply");
+  const original = materials.extractSnapshot;
+  const extract = spyOn(materials, "extractSnapshot").mockImplementation(async (...args) => {
+    const segments = await original(...args);
+    f.state.log.automationStore((db) =>
+      db.run("DELETE FROM automation_grants WHERE sessionId=? AND automationId=?", [
+        f.session,
+        f.id,
+      ]),
+    );
+    return segments;
+  });
+  try {
+    const response = await f.retry(runId, item);
+    expect(response.status).toBe(200);
+    const child = (await response.json()) as { runId: string };
+    for (let i = 0; i < 10000 && !extract.mock.calls.length; i++)
+      await new Promise<void>((done) => setImmediate(done));
+    expect(extract).toHaveBeenCalledTimes(1);
+    const attempt = apply.mock.results[0];
+    if (attempt?.type !== "return") throw Error("Нет попытки чтения");
+    await expect(attempt.value).rejects.toThrow("Операция запрещена");
+    expect(f.state.log.automations().grant(f.session, f.id, 1)).toBeNull();
+    expect(f.api.execution.runs.run(child.runId)?.succeeded).toBe(0);
+    expect(f.rows("SELECT payload FROM events WHERE type='luna_notice'")).toHaveLength(1);
+  } finally {
+    apply.mockRestore();
+    extract.mockRestore();
   }
 });

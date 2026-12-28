@@ -36,6 +36,7 @@ import {
 import { interruptedPath } from "./interrupted.ts";
 import { InvalidModelResponse, type TypedOutput } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
+import { retryObservedFile } from "./workspace.ts";
 
 const actions = [
   "check",
@@ -624,20 +625,38 @@ export class AutomationDebug {
         runId = randomUUID();
         const steps = items.map((input) => {
           const record = failed.get(input.id);
-          if (
-            !record ||
-            record.version !== String(input.version) ||
-            record.digest !== fingerprint(input)
-          )
-            conflict("input_changed");
+          if (!record) conflict("input_changed");
           const node = ctx.content.graph.nodes.find((n) => n.nodeId === record.nodeId);
           if (
             !node ||
             (!pure.has(node.type) && !["manual", "read", "ocr", "ai"].includes(node.type))
           )
             conflict("unsafe_retry");
+          // У повтора чтения связываем шаг с подтверждённым входом, включая новую версию.
+          const observed = node.type === "read" && node.config.sourceId !== undefined;
+          if (observed) {
+            input = retryObservedFile(
+              log,
+              original,
+              record.stepId,
+              node,
+              input,
+              !!cmd.replaceStep,
+              ctx.now(),
+            ).input;
+          } else if (
+            record.version !== String(input.version) ||
+            record.digest !== fingerprint(input)
+          )
+            conflict("input_changed");
           if (!history.link(cmd.runId, record.stepId, runId)) conflict("already_retried");
-          return { nodeId: record.nodeId, stepId: fingerprint(cmd.runId, record.stepId), input };
+          return {
+            nodeId: record.nodeId,
+            stepId: observed
+              ? fingerprint(cmd.runId, record.stepId, input)
+              : fingerprint(cmd.runId, record.stepId),
+            input,
+          };
         });
         if (!runner.start({ ...original, runId }, steps)) conflict();
       } else if (!runner[cmd.action](runId)) conflict();

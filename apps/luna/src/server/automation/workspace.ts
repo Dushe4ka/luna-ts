@@ -2,21 +2,37 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
   type AutomationLease,
+  type AutomationRunSpec,
+  AutomationStoreError,
+  type EventLog,
   PathLocks,
   parseAccess,
   Rules,
+  sourceEntry,
   userConfigDir,
   Workspace,
 } from "@luna/core";
-import type { AutomationItem, AutomationNode, AutomationPermission } from "@luna/protocol";
+import {
+  AutomationItem,
+  type AutomationNode,
+  type AutomationPermission,
+  parseAcceptedItem,
+} from "@luna/protocol";
 import { isMain } from "../../profiles/capabilities.ts";
 import type { ServerState } from "../app.ts";
-import { allowedName } from "../events/files-workspace.ts";
+import {
+  allowedName,
+  version as currentVersion,
+  fileSelection,
+} from "../events/files-workspace.ts";
+import { verifyObservation } from "../events/observe.ts";
 import { authorize } from "./access.ts";
 import { LocalError } from "./failures.ts";
 import { readPreview } from "./fixtures.ts";
 import { runLocal } from "./local.ts";
+import { fingerprint } from "./model-cache.ts";
 import { sourcePolicy } from "./observe.ts";
+import { automationSource, observationRule } from "./sources.ts";
 
 export const fileActions = new Set(["read", "ocr", "move", "write", "csv"]);
 export const fileChanges = new Set(["move", "write", "csv"]);
@@ -50,6 +66,158 @@ export function filePermissions(node: AutomationNode): AutomationPermission[] {
       { kind: "write", resource: path("to") },
     ];
   return [{ kind: node.type === "read" || node.type === "ocr" ? "read" : "write", resource }];
+}
+
+/** В завершённом запуске остаются только ограниченные по времени записи истории.
+ * Восстанавливаем обе серверные записи и сверяем их с исходными отпечатками.
+ */
+export function retryObservedFile(
+  log: EventLog,
+  parent: AutomationRunSpec,
+  failedStep: string,
+  node: AutomationNode,
+  requested: AutomationItem,
+  replace: boolean,
+  now: number,
+) {
+  const { sessionId, automationId, version, runId, trigger, grantId, grantRevision } = parent;
+  const source = trigger.nodeId;
+  const invalid = (): never => {
+    throw new AutomationStoreError(409, "input_changed");
+  };
+  if (
+    trigger.type !== "file" ||
+    node.config.sourceId !== source ||
+    typeof requested.version !== "string"
+  )
+    return invalid();
+  const ref = automationSource(log, sessionId, automationId, source);
+  if (ref.version !== version || ref.grantId !== grantId || ref.grantRevision !== grantRevision)
+    return invalid();
+  const interval = log.automationStore((db) =>
+    db
+      .query<
+        { startedAt: number; finishedAt: number },
+        (string | number)[]
+      >(`SELECT r.startedAt,r.finishedAt FROM automation_inbox i
+        JOIN automation_inbox_batches b ON b.batchId=i.batchId AND b.sessionId=i.sessionId
+          AND b.automationId=i.automationId AND b.version=i.version
+        JOIN automation_runs r ON r.runId=b.batchId AND r.sessionId=b.sessionId
+          AND r.automationId=b.automationId AND r.version=b.version
+        WHERE i.batchId=?1 AND i.itemId=?2 AND i.sessionId=?3 AND i.automationId=?4 AND i.version=?5
+          AND r.grantId=?6 AND r.grantRevision=?7 AND r.status IN ('failed','partial')
+          AND b.state='drained' AND b.acceptedAt<=r.startedAt AND r.startedAt<=r.finishedAt AND r.finishedAt<=?8
+          AND json_extract(b.ref,'$.grantId')=?6 AND json_extract(b.ref,'$.grantRevision')=?7
+          AND json_extract(b.ref,'$.trigger.nodeId')=?9 AND json_extract(r.trigger,'$.nodeId')=?9
+          AND json_extract(b.ref,'$.generation')=?10 AND json_extract(b.ref,'$.fingerprint')=?11`)
+      .get(
+        runId,
+        requested.id,
+        sessionId,
+        automationId,
+        version,
+        grantId,
+        grantRevision,
+        now,
+        source,
+        ref.generation,
+        ref.fingerprint,
+      ),
+  );
+  const { startedAt, finishedAt } = interval ?? invalid();
+
+  const history = log.automationHistory();
+  function record(nodeId: string, stepId: string, status: string) {
+    let before: number | undefined;
+    do {
+      const page = history.records(
+        {
+          sessionId,
+          automationId,
+          runId,
+          source,
+          nodeId,
+          status,
+          from: startedAt,
+          to: finishedAt,
+          limit: 100,
+          ...(before ? { before } : {}),
+          authorize: (r) =>
+            r.version === version && r.grantId === grantId && r.grantRevision === grantRevision,
+        },
+        now,
+      );
+      const row = page.items.find((r) => r.stepId === stepId);
+      if (row?.replay?.ref === requested.id && row.replay.digest) return row;
+      before = page.next;
+    } while (before);
+    return invalid();
+  }
+  const original = record(source, requested.id, "succeeded");
+  const failed = record(node.nodeId, failedStep, "failed");
+  const fields = original.input;
+  if (
+    !fields ||
+    typeof fields !== "object" ||
+    !("file" in fields) ||
+    !original.replay ||
+    !failed.replay ||
+    original.replay.version !== failed.replay.version ||
+    original.at > failed.at
+  )
+    return invalid();
+  const accepted = parseAcceptedItem({
+    id: requested.id,
+    fields,
+    files: [fields.file],
+    type: "file",
+    sourceId: source,
+    status: "ready",
+    version: original.replay.version,
+  });
+  const input = parseAcceptedItem({ ...accepted, fields: failed.input });
+  const path = accepted.fields.path;
+  if (
+    typeof path !== "string" ||
+    accepted.fields.detached ||
+    accepted.fields.removed ||
+    fingerprint(accepted) !== original.replay.digest ||
+    fingerprint(input) !== failed.replay.digest ||
+    (!replace && requested.version !== input.version)
+  )
+    return invalid();
+
+  // В ответе истории клиенту переданы только id, версия и поля. Остальное выдаёт сервер.
+  const file = {
+    kind: "file" as const,
+    ref: `f_${fingerprint(sessionId, automationId, source, path, requested.version)}`,
+    version: requested.version,
+  };
+  const current: AutomationItem = {
+    ...accepted,
+    version: requested.version,
+    files: [file],
+    fields: { ...accepted.fields, file },
+  };
+  const next = {
+    ...input,
+    version: requested.version,
+    files: [file],
+    fields: { ...input.fields, file, [source]: current.fields },
+  };
+  const supplied = fingerprint(AutomationItem.parse(requested));
+  if (
+    supplied !== fingerprint(next) &&
+    supplied !== fingerprint({ ...input, version: requested.version }) &&
+    supplied !==
+      fingerprint({ id: requested.id, fields: input.fields, version: requested.version }) &&
+    !(
+      replace &&
+      supplied === fingerprint({ id: requested.id, fields: {}, version: requested.version })
+    )
+  )
+    return invalid();
+  return { input: next, accepted: current };
 }
 
 export class AutomationWorkspace {
@@ -137,6 +305,73 @@ export class AutomationWorkspace {
       typeof fileVersion !== "string"
     )
       throw new LocalError("denied");
+
+    const parent = log.automationHistory().parent(runId);
+    if (parent) {
+      const read = async () => {
+        const info = log.info(sessionId);
+        if (!info) throw new LocalError("denied");
+        const check = () => {
+          signal.throwIfAborted();
+          const link = log
+            .automationStore((db) =>
+              db
+                .query<{ stepId: string }, [string, string]>(
+                  "SELECT stepId FROM automation_retries WHERE parent=? AND child=?",
+                )
+                .all(parent, runId),
+            )
+            .find((r) => fingerprint(parent, r.stepId, step.input) === step.stepId);
+          if (
+            !link ||
+            !this.state.automations?.execution.runner.isCurrent(lease) ||
+            this.state.reviewing.has(info.workdir) ||
+            store.grant(sessionId, automationId, version)?.ownerId !== "local"
+          )
+            throw new LocalError("denied");
+          return retryObservedFile(
+            log,
+            { ...run, runId: parent },
+            link.stepId,
+            node,
+            step.input,
+            true,
+            Date.now(),
+          ).accepted;
+        };
+        const input = check();
+        const rule = observationRule(
+          log,
+          automationSource(log, sessionId, automationId, source.nodeId),
+        );
+        const path = input.fields.path;
+        if (rule.source.type !== "file" || typeof path !== "string") throw new LocalError("denied");
+        const runtime = await this.state.runtimes.get(sessionId, info.workdir);
+        const verify = () =>
+          verifyObservation(this.state, info, runtime, rule, {
+            cursor: "",
+            items: [{ id, label: "", path }],
+          });
+        verify();
+        const selected = await fileSelection(info.workdir, rule.source);
+        if (!selected.includes(path)) throw new LocalError("denied");
+        const entry = await sourceEntry(selected.workspace, path);
+        if (!entry.info.isFile() || currentVersion(path, entry.info) !== fileVersion)
+          throw new LocalError("denied");
+        verify();
+        check();
+        return input;
+      };
+      const resolve = () =>
+        read().catch(() => {
+          signal.throwIfAborted();
+          throw new LocalError("denied");
+        });
+      const input = await resolve();
+      const path = input.fields.path;
+      if (typeof path !== "string") throw new LocalError("denied");
+      return { input, path, permission: sourcePolicy(source, this.state).permission, resolve };
+    }
 
     // readPreview проверяет источник и его снимок. Дополнительно требуем именно
     // пакет текущего запуска, даже если тот же id известен другому запуску.
