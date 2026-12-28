@@ -17,7 +17,10 @@ import { blockLibrary } from "./library.ts";
 import { AutomationService, automationSession } from "./service.ts";
 
 export function automationRoutes(app: Hono, state: ServerState) {
-  const api = state.log.automationStore((db) => new AutomationService(state, db));
+  // One commit for runtime tables and indexes, before starting any workers.
+  const api = state.log.automationStore((db) =>
+    state.log.transaction(() => new AutomationService(state, db)),
+  );
   const debug = automationDebugRoutes(app, state, api);
   state.log.closed.addEventListener("abort", () => debug.stop(), { once: true });
   const root = "/sessions/:sessionId/automations";

@@ -4,6 +4,7 @@ import { AutomationWaits } from "@luna/core";
 import { shutdown } from "../src/server/app.ts";
 import { adjust, admit, capacity, readLimits } from "../src/server/automation/capacity.ts";
 import { AutomationClock } from "../src/server/automation/clock.ts";
+import { automationRoutes } from "../src/server/automation/routes.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 test("Тяжёлые операции делят слоты, доставка и восстановление доступны в резерве", async () => {
@@ -65,4 +66,28 @@ test("Устойчивое давление снижает только новы
   for (let i = 0; i < 15; i++) current = adjust(current, { cpu: 0.1 });
   expect(current.limit).toBe(5);
   expect(readLimits({})).toEqual({ mode: "balanced" });
+});
+
+test("отказ поздней миграции отменяет все изменения службы за одно открытие", async () => {
+  const { tmp, env } = makeEnv("automation-init-");
+  const app = makeApp(env);
+  try {
+    const { log } = app.state;
+    const db = log.automationStore((db) => db);
+    const tables = () =>
+      db
+        .query(
+          "SELECT name FROM sqlite_schema WHERE name IN ('automation_polls','automation_events') ORDER BY name",
+        )
+        .all();
+    db.run("CREATE TABLE automation_manual(runId TEXT PRIMARY KEY)");
+    expect(() => automationRoutes(app, app.state)).toThrow(/sessionId/);
+    expect(tables()).toEqual([]);
+    db.run("DROP TABLE automation_manual");
+    app.state.automations = automationRoutes(app, app.state);
+    expect(tables()).toEqual([{ name: "automation_events" }, { name: "automation_polls" }]);
+  } finally {
+    await shutdown(app);
+    cleanup(tmp);
+  }
 });
