@@ -42,18 +42,20 @@ function binding(records: EventRecord[], sessionId: string, sourceId: string) {
   return hidden ? undefined : found;
 }
 
-function readable(state: ServerState, info: SessionInfo, path: string | null) {
+export function projectReadPolicy(state: ServerState, info: SessionInfo) {
   const rules = Rules.load([
     join(userConfigDir(state.env), "config.toml"),
     join(info.workdir, ".luna", "permissions.toml"),
   ]);
   // Не создаём пробный файл в проекте ради перехода по ссылке.
   if (process.platform === "darwin" || process.platform === "win32") rules.foldCase = true;
-  const match =
-    path === null
-      ? rules.match("read_attachment", {})
-      : rules.match("read_file", { file_path: path });
-  return match !== "deny" && match !== "ask";
+  return (path: string | null) => {
+    const match =
+      path === null
+        ? rules.match("read_attachment", {})
+        : rules.match("read_file", { file_path: path });
+    return match !== "deny" && match !== "ask";
+  };
 }
 
 function sourceSession(state: ServerState, id: string) {
@@ -88,7 +90,7 @@ async function sourceReadGuard(state: ServerState, info: SessionInfo, path: stri
       if (
         current?.workdir !== workdir ||
         !trustedRoot(state, workdir) ||
-        !readable(state, current, path)
+        !projectReadPolicy(state, current)(path)
       )
         return false;
       if (!runtime) return !Object.hasOwn(current.meta, "leadProfile");

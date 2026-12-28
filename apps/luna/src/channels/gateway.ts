@@ -12,9 +12,9 @@ import {
   type Tool,
   Workspace,
 } from "@luna/core";
-import type { ChannelChange, ChannelStatus, ScheduledTask } from "@luna/protocol";
-import { scheduleTime, type TurnEvent } from "@luna/protocol";
+import type { ChannelChange, ChannelStatus, ScheduledTask, TurnEvent } from "@luna/protocol";
 import { userOffline } from "../config/config.ts";
+import { semanticNotice } from "../extensions/schedule-event.ts";
 import { resolvePluginPolicy } from "../plugins/policy.ts";
 import type { ServerState } from "../server/app.ts";
 import { decideFromChannel } from "../server/channel-decisions.ts";
@@ -32,7 +32,14 @@ import { ChatAccess } from "./access.ts";
 import { prepareRemoteInput, type RemoteModel, remoteAgent } from "./agent.ts";
 import { Answers, decisionText, literalAttachment, receiptOnly } from "./answers.ts";
 import { sensitiveText } from "./attachment.ts";
-import { plannerCommand } from "./channel-planner.ts";
+import {
+  plannerCommand,
+  scheduleDraft,
+  scheduleLabel,
+  schedulePages,
+  schedulePaging,
+  visibleSchedule,
+} from "./channel-planner.ts";
 import { channelCommand } from "./commands.ts";
 import type { ChannelContext } from "./context.ts";
 import { Downloads } from "./downloads.ts";
@@ -98,26 +105,6 @@ type Running = {
   cancelled: boolean;
   version: string;
 };
-function scheduleLabel(task: ScheduledTask) {
-  const { rule, zone } = task;
-  const time =
-    rule.type === "cron"
-      ? rule.cron
-      : rule.type === "once" && task.draftDelayMs
-        ? `через ${task.draftDelayMs / 1000} с`
-        : rule.type === "once"
-          ? `${rule.date} ${scheduleTime(rule, zone)}`
-          : `${rule.days.map((day) => ["вс", "пн", "вт", "ср", "чт", "пт", "сб"][day]).join(", ")} ${rule.time}`;
-  const where =
-    task.delivery === "both"
-      ? "Luna и Telegram"
-      : task.delivery === "local"
-        ? "Luna"
-        : task.delivery === "journal"
-          ? "Журнал"
-          : "Telegram";
-  return `${task.title} · ${time} (${zone}) · ${where}`;
-}
 const MAX_AGE = 15 * 60_000;
 export class Gateway {
   private readonly routes: ChannelRoutes;
@@ -1065,6 +1052,7 @@ export class Gateway {
       );
     }
     let tasks = this.tasks(binding, session, threadId);
+    let changedId: string | undefined;
     if (command === "/pause" || command === "/resume") {
       const task = tasks.find((t) => `${t.id}.${t.revision}` === arg);
       if (!task || !event.menuMessage || !this.visibleDraft(task)) {
@@ -1081,6 +1069,7 @@ export class Gateway {
           revision: task.revision,
           action: command === "/pause" ? "pause" : "resume",
         });
+      changedId = task.id;
       tasks = this.tasks(binding, session, threadId);
     }
     if (command === "/confirm") {
@@ -1099,12 +1088,29 @@ export class Gateway {
       if (event.singleButton) return { clear: true };
       return;
     }
-    const listed = tasks.slice(0, 30);
-    const lines = listed.map(
-      (t) =>
-        `${scheduleLabel(t)} · ${t.state === "active" ? "включено" : t.state === "draft" ? "черновик" : t.state === "paused" ? "на паузе" : "выполнено"}${t.state === "draft" && this.visibleDraft(t) ? `\n${t.text}` : ""}`,
-    );
-    const summary = lines.join("\n");
+    const states = { active: "включено", draft: "черновик", paused: "на паузе", done: "выполнено" };
+    const rows = tasks.map((task) => {
+      const text = [
+        `${scheduleLabel(task)} · ${states[task.state]}`,
+        semanticNotice(task),
+        task.state === "draft" && this.visibleDraft(task) && task.text,
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const safe = visibleSchedule(text);
+      return { task, safe, line: safe ? text : "Откройте задачу в Luna на компьютере." };
+    });
+    const pages = schedulePages(rows, 5);
+    const page = changedId
+      ? pages.findIndex((items) => items.some(({ task }) => task.id === changedId)) + 1
+      : Number(arg || 1);
+    const current = pages[page - 1];
+    if (!current)
+      return reply("Список устарел. Откройте расписания заново.", [
+        { label: "Расписания", data: "/planner" },
+      ]);
+    const listed = current.filter((row) => row.safe).map((row) => row.task);
+    const summary = current.map((row) => row.line).join("\n");
     return reply(
       summary || "В этом чате расписаний нет.",
       [
@@ -1125,6 +1131,7 @@ export class Gateway {
                 })),
             ]
           : []),
+        ...schedulePaging("/planner", page, pages.length),
         { label: "В работе", data: "/tasks", row: "actions" },
         { label: "Доставка", data: "/delivery", row: "actions" },
         { label: "‹ Меню", data: "/menu" },
@@ -1148,8 +1155,7 @@ export class Gateway {
     );
   }
   private visibleDraft(task: ScheduledTask) {
-    const prompt = `${scheduleLabel(task)}\n${task.text}`;
-    return safeReply(prompt) === prompt;
+    return visibleSchedule(scheduleDraft(task));
   }
   private actions(tasks: ScheduledTask[]) {
     return tasks
@@ -1176,9 +1182,10 @@ export class Gateway {
     )
       (run.indicator ?? this.typing).begin(run.binding, run);
   }
-  private ask(binding: string, session: Session, call: string, description: string, file: boolean) {
+  private ask(binding: string, session: Session, call: string, description: string, tool: string) {
     const run = this.active.get(session.id);
     const threadId = run?.threadId;
+    const file = tool === "send_file" || tool === "send_text_file";
     if (file && run) run.transfer = true;
     const token = randomUUID();
     const reject = (message: string) => {
@@ -1188,7 +1195,8 @@ export class Gateway {
       this.resumeTyping(session);
     };
     const content =
-      description.length > 3300 || sensitiveText(description)
+      description.length > 3300 ||
+      (tool === "change_schedule" ? !visibleSchedule(description) : sensitiveText(description))
         ? "Подробности действия доступны только на компьютере. Проверьте запрос в Luna или отклоните его здесь."
         : safeReply(description);
     this.pending.set(token, {
@@ -1377,10 +1385,21 @@ export class Gateway {
     const created = this.tasks(binding, id, run.threadId).filter((t) => t.turnId === event);
     if (!failed && !run.cancelled)
       text = reminderReply(created, this.state.manager.events(id)) ?? text;
-    const confirm = created.filter((t) => t.state === "draft");
+    const drafts = created.filter((t) => t.state === "draft");
+    // Ответ модели может повторить скрытый фильтр, в том числе из черновика за пределами первой пятёрки.
+    if (
+      !failed &&
+      !run.cancelled &&
+      drafts.some((t) => t.rule.type === "event" && !this.visibleDraft(t))
+    )
+      text = "";
+    const confirm = drafts.slice(0, 5);
     const preview = confirm
-      .slice(0, 5)
-      .map((t) => `\n${scheduleLabel(t)}\n${t.text}`)
+      .map((t) =>
+        this.visibleDraft(t)
+          ? `\n${scheduleDraft(t)}`
+          : "\nПроверьте и подтвердите расписание в Luna на компьютере.",
+      )
       .join("\n");
     const trusted = job.control === "full" || job.control === "ask" || job.control === "session";
     if (
@@ -1452,7 +1471,8 @@ export class Gateway {
         (!run.threadId || this.topicSession({ binding, threadId: run.threadId }) === id),
       undefined,
       () => (run.threadId || this.routes.isCurrent(binding, id) ? undefined : safeReply(late)),
-      { threadId: run.threadId, format: true },
+      // Markdown меняет буквальные маски и точные имена в подтверждаемом правиле.
+      { threadId: run.threadId, format: !confirm.some((t) => t.rule.type === "event") },
     );
     if (!this.stopped)
       this.store.mark(
@@ -1607,7 +1627,7 @@ export class Gateway {
                 shared && !["send_file", "send_text_file", "save_attachment"].includes(r.name)
                   ? decisionText(r)
                   : r.description,
-                r.name === "send_file" || r.name === "send_text_file",
+                r.name,
               );
           }
           gateway.resumeTyping(s);
@@ -1705,8 +1725,11 @@ export class Gateway {
           : undefined;
       if (!allowed()) throw Error("Access changed");
       const runner: RunnableAgent = {
-        async *run(s, input, signal) {
+        async *run(s, base, signal) {
           if (!allowed()) throw Error("Access changed");
+          signal?.throwIfAborted();
+          const acceptEvent = scheduled?.acceptEvent;
+          const input = acceptEvent ? { ...base, acceptEvent } : base;
           const submission = job
             ? {
                 turnId: job.event,

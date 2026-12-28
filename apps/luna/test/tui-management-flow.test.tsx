@@ -107,14 +107,14 @@ function client() {
     },
   });
 }
-async function frame(text: string) {
+async function frame(text: string, ready = () => true) {
   for (let i = 0; i < 120; i++) {
     await act(async () => {
       await Bun.sleep(12);
       await screen.renderOnce();
     });
     const value = screen.captureCharFrame();
-    if (value.includes(text)) return value;
+    if (value.includes(text) && ready()) return value;
   }
   throw Error(`Нет строки «${text}»\n${screen.captureCharFrame()}`);
 }
@@ -138,7 +138,12 @@ async function open(theme = "moonlight", width = 80) {
     </TreeSitterContext.Provider>,
     { width, height: 24, exitOnCtrlC: false },
   );
-  await frame("plan: off");
+  // Первый кадр уже содержит plan: off. До ответа /channels планировщик
+  // ещё считает сайты недоступными. В закрытой сети этого запроса нет.
+  await frame(
+    "plan: off",
+    () => env.LUNA_PLUGIN_MODE === "local" || requests.includes("/channels"),
+  );
 }
 async function start(options: MakeAppOptions = {}) {
   app = makeApp(env, options);
@@ -884,12 +889,155 @@ test("SSH · /approvals открывает живое разрешение др�
   expect(requests.filter((p) => p.endsWith("/approve"))).toEqual(["/sessions/job/approve"]);
 });
 
+test("D9.3 · 60×24 · сигнал в /planner, Enter по умолчанию отменяет сохранение", async () => {
+  app = makeApp(env);
+  seed(app.state.log, workdir, "Чат", "1");
+  await open("daymoon", 60);
+  await send("/planner");
+  await frame("Создать в этом чате");
+  await enter();
+  await frame("Напоминание");
+  await enter();
+  await frame("Название");
+  await send("Релиз");
+  await frame("Текст напоминания");
+  await send("Обновите сборку");
+  await frame("По событию");
+  await tab();
+  await tab();
+  await tab();
+  await enter();
+  const sources = await frame("Источник события");
+  await tab();
+  if (sources.includes("Публичный сайт")) await tab();
+  await enter();
+  await frame("Точное имя сигнала");
+  await send("BuildOK");
+  await frame("Каждое событие");
+  await enter();
+  await frame("Проверить условие");
+  await enter();
+  const review = await frame("Сохранить расписание?");
+  expect(review).toContain("BuildOK");
+  expect(review).toContain("Обновите сборку");
+  await enter();
+  await frame("Проверить условие");
+  expect(requests.some((p) => /\/(preview|schedules|messages)$/.test(p))).toBe(false);
+  await enter();
+  await frame("Сохранить расписание?");
+  await tab();
+  await enter();
+  await frame("Расписание сохранено");
+  expect(requests.filter((p) => /\/(preview|schedules|messages)$/.test(p))).toEqual([
+    "/sessions/1/schedules",
+  ]);
+});
+
+test("D9.3 · 36×12 · смысловая проба файла по кнопке без переписки и запуска поручения", async () => {
+  const provider = new FakeProvider([FakeProvider.text('[[0,true,"release","Вышел релиз."]]')]);
+  app = makeApp(env, { wrap: () => provider });
+  seed(app.state.log, workdir, "Приватная история", "1");
+  writeFileSync(join(workdir, "news.txt"), "Вышел новый релиз");
+  await client().createSchedule("1", {
+    title: "Релиз",
+    kind: "agent",
+    text: "Собери отчёт",
+    zone: "UTC",
+    miss: "skip",
+    notify: true,
+    rule: {
+      type: "event",
+      intervalSeconds: 60,
+      source: { type: "file", folder: ".", pattern: "*.txt", event: "created", recursive: false },
+      condition: { type: "semantic", text: "Новый релиз, исключи слухи" },
+    },
+  });
+  await open("daymoon", 60);
+  await send("/planner");
+  await frame("По смыслу");
+  for (let i = 0; i < 3; i++) await tab();
+  await enter();
+  await frame("Показать задание");
+  await tab();
+  await tab();
+  await enter();
+  await frame("Проба с моделью");
+  await key(() => screen.resize(36, 12));
+  const small = await frame("Проба с моделью");
+  expect(small).toContain("Модель чата");
+  expect(small).toContain("PgDn");
+  await tab();
+  await tab();
+  expect(provider.requests).toHaveLength(0);
+  await enter();
+  await frame("Условие выполнено");
+  expect(provider.requests).toHaveLength(1);
+  expect(provider.requests[0]?.tools).toEqual([]);
+  expect(JSON.stringify(provider.requests[0]?.messages)).not.toMatch(
+    /Приватная история|Собери отчёт/,
+  );
+  expect((await client().planner()).history).toHaveLength(0);
+  expect(requests.filter((p) => /\/(preview|messages)$/.test(p))).toEqual([
+    "/sessions/1/schedules/preview",
+  ]);
+});
+
+test("D9.3 · 60×24 · перед правкой из чата видны критерий и доступ модели, Enter отклоняет", async () => {
+  let id = "";
+  app = makeApp(env, {
+    default: [
+      FakeProvider.call("list_schedules", {}, "list"),
+      FakeProvider.call(
+        "change_schedule",
+        {
+          get id() {
+            return id;
+          },
+          revision: 1,
+          action: "edit",
+          text: "Пора проверить релиз",
+        },
+        "edit",
+      ),
+      FakeProvider.text("Оставила как было"),
+    ],
+  });
+  seed(app.state.log, workdir, "Чат", "1");
+  const runtime = await app.state.runtimes.get("1", workdir);
+  runtime.setAccess("ask");
+  const task = await client().createSchedule("1", {
+    title: "Релиз",
+    kind: "reminder",
+    text: "Проверить сборку",
+    zone: "UTC",
+    miss: "skip",
+    notify: true,
+    rule: {
+      type: "event",
+      intervalSeconds: 60,
+      source: { type: "signal", name: "BuildOK" },
+      condition: { type: "semantic", text: "Только стабильные версии" },
+    },
+  });
+  id = task.id;
+  await open("moonlight", 60);
+  await send("Измени текст напоминания");
+  const review = await frame("Изменение расписания");
+  expect(review).toContain("Модель чата");
+  expect(review).toContain("BuildOK");
+  expect(review).toContain("стабильные");
+  expect(review).not.toContain("Разрешить всегда");
+  await enter();
+  await frame("Оставила как было");
+  expect(app.state.log.planner().get(id)?.revision).toBe(1);
+});
+
 test("планировщик · поле ввода не отправляет текст в чат, Esc восстанавливает фокус", async () => {
   await start();
   await send("/planner");
   await frame("Создать в этом чате");
   await enter();
-  await frame("Напоминание без модели");
+  await frame("Напоминание");
   await enter();
   await frame("Название");
   await send("Проверить заявку");

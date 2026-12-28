@@ -2,7 +2,12 @@
 import { nextSchedule, type ScheduleRule } from "@luna/protocol";
 import { clock, dayLabel } from "./agenda.ts";
 
-export function preview(rule: ScheduleRule, zone: string, now: number, first?: number | null) {
+export function preview(
+  rule: Exclude<ScheduleRule, { type: "event" }>,
+  zone: string,
+  now: number,
+  first?: number | null,
+) {
   if (rule.type === "repeat" && !rule.days.length) return "Выберите хотя бы один день недели.";
   if (rule.type !== "cron" && !rule.time) return "Укажите время запуска.";
   if (rule.type === "once" && !rule.date) return "Укажите дату запуска.";

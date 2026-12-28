@@ -111,7 +111,7 @@ export interface CliDeps {
    */
   readSecret?: (prompt: string) => Promise<string>;
   /**
-   * Работающий локальный сервер для `luna sessions` (тесты); по умолчанию — `server.json` с
+   * Работающий локальный сервер для `luna sessions` и `luna emit` (тесты) по `server.json` с
    * живым pid. Сервер не запускается.
    */
   liveServer?: (env: Record<string, string | undefined>) => ServerAddress | null;
@@ -142,6 +142,9 @@ export { NOT_TRUSTED_MESSAGE };
 
 const YES = new Set(["y", "yes", "д", "да"]);
 
+export const EMIT_USAGE =
+  "luna emit --session <sessionId> --name <name> --id <eventId> [--text <text>] [--json]";
+
 const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model ID] [--access LEVEL]
        luna setup
        luna service {install,status,start,stop,uninstall}
@@ -149,6 +152,7 @@ const USAGE = `usage: luna [--resume ID | --continue] [--provider NAME] [--model
        luna init [--json] [--provider NAME] [--model ID] [--access LEVEL] [--yes] [--no-server]
        luna config {path,show,set,set-key,unset-key} ...
        luna sessions [{list,rm,prune} ...]
+       ${EMIT_USAGE}
        luna skills {list,add,remove} ...
        luna mcp {list,add,remove,test} ...
        luna agents [list]
@@ -263,6 +267,7 @@ const SUBCOMMANDS: Record<string, () => Promise<Subcommand>> = Object.assign(
     service: async () => (await import("./service/index.ts")).serviceCommand,
     config: async () => (await import("./cli/config.ts")).runConfig,
     sessions: async () => (await import("./cli/sessions.ts")).runSessions,
+    emit: async () => (await import("./cli/emit.ts")).runEmit,
     skills: async () => (await import("./cli/skills.ts")).runSkills,
     mcp: async () => (await import("./cli/mcp.ts")).runMcp,
     agents: async () => (await import("./cli/subagents.ts")).runAgents,

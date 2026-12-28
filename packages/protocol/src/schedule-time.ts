@@ -43,7 +43,10 @@ export function scheduleLocal(
 }
 
 /** Часы для карточек и правок, включая секунды старых точных напоминаний. */
-export function scheduleTime(rule: Exclude<ScheduleRule, { type: "cron" }>, zone: string): string {
+export function scheduleTime(
+  rule: Exclude<ScheduleRule, { type: "cron" | "event" }>,
+  zone: string,
+): string {
   if (rule.type !== "once" || rule.atMs === undefined) return rule.time;
   return scheduleLocal(rule.atMs, zone, true).time;
 }
@@ -109,7 +112,7 @@ function field(expr: string, name: string, low: number, high: number): number[] 
   return [...values].sort((a, b) => a - b);
 }
 
-function recurrence(rule: Exclude<ScheduleRule, { type: "once" }>): Recurrence {
+function recurrence(rule: Exclude<ScheduleRule, { type: "once" | "event" }>): Recurrence {
   if (rule.type === "repeat") {
     const { days } = rule;
     if (
@@ -176,6 +179,11 @@ function firstLocal({ hours, minutes, matches }: Recurrence, start: number, stop
 /** Первый запуск строго после after (Unix ms). */
 export function nextSchedule(rule: ScheduleRule, zone: string, after: number): number {
   checkInstant(after);
+  if (rule?.type === "event") {
+    const at = after + rule.intervalSeconds * 1000;
+    checkInstant(at);
+    return at;
+  }
   if (!rule || !["once", "repeat", "cron"].includes(rule.type)) {
     throw new Error("Укажите тип расписания.");
   }

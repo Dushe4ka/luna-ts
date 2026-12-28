@@ -241,7 +241,8 @@ export class Session {
 
   /** Токены всех запросов модели в этой сессии. */
   usage(): Usage {
-    let total = emptyUsage();
+    // Смысловые проверки не создают сообщений ассистента и не раздувают контекст.
+    let total = usageFrom(this.log.info(this.id)?.meta.semanticUsage);
     for (const r of this.records()) {
       if (r.type !== "assistant" || !r.payload.usage) continue;
       const u = usageFrom(r.payload.usage);
@@ -258,7 +259,9 @@ export class Session {
 
   /** USD, потраченные сессией и её субагентами / фоновыми задачами (ходы с известной ценой). */
   cost(): number {
-    let own = 0;
+    const filter = this.log.info(this.id)?.meta.semanticUsage;
+    const amount = filter && typeof filter === "object" && "cost" in filter ? filter.cost : 0;
+    let own = typeof amount === "number" && Number.isFinite(amount) && amount > 0 ? amount : 0;
     for (const r of this.records()) {
       if (r.type === "turn_done") own += Number(r.payload.cost || 0);
     }

@@ -1,4 +1,10 @@
-import type { PlannerData, ScheduledTask, ScheduleRule, ScheduleRun } from "@luna/protocol";
+import {
+  describeEvent,
+  type PlannerData,
+  type ScheduledTask,
+  type ScheduleRule,
+  type ScheduleRun,
+} from "@luna/protocol";
 import { matchesRecipient, type Recipient, runDelivery } from "./delivery.ts";
 
 export const week = [1, 2, 3, 4, 5, 6, 0];
@@ -20,7 +26,25 @@ export const results = {
   error: "Ошибка",
 };
 
+export function webEvent(rule: ScheduleRule) {
+  return rule.type === "event" && rule.source.type === "web";
+}
+
+export function eventStatus(task: ScheduledTask) {
+  if (task.running) return results.running;
+  if (task.state === "draft") return "Черновик";
+  if (task.state === "paused") return "На паузе";
+  if (task.state === "done") return "Завершено";
+  return task.rule.type === "event" && task.rule.source.type === "signal"
+    ? "Ожидает сигнала"
+    : "Активно";
+}
+
 export function frequency(rule: ScheduleRule): string {
+  if (rule.type === "event") {
+    const label = describeEvent(rule);
+    return rule.condition.type === "csv" ? label.replace(/(\d)\.(\d+%)$/, "$1,$2") : label;
+  }
   if (rule.type === "once") return "Один раз";
   if (rule.type === "cron") return `Cron · ${rule.cron}`;
   const selected = week.filter((day) => rule.days.includes(day));
@@ -72,6 +96,7 @@ export function dayLabel(at: number, now: number, timeZone?: string) {
 
 export const tabs = {
   all: "Все",
+  event: "События",
   repeat: "Периодические",
   once: "Отложенные",
   paused: "На паузе",
@@ -97,12 +122,13 @@ export function agenda(data: PlannerData, tab: Tab, query: string, recipient: Re
     const index = fold(fields.join(" "));
     return words.every((word) => index.includes(word));
   }
-  const counts = { all: 0, repeat: 0, once: 0, paused: 0 };
+  const counts = { all: 0, event: 0, repeat: 0, once: 0, paused: 0 };
   const rows: Entry[] = [];
   for (const task of data.tasks) {
     if (task.state === "done" || !matchesRecipient(recipient, task.delivery)) continue;
     const { rule, state } = task;
-    const at = state === "active" ? task.nextAt : null;
+    // У события nextAt — момент проверки источника, а не время запуска поручения.
+    const at = state === "active" && rule.type !== "event" ? task.nextAt : null;
     const label = frequency(rule);
     if (
       !matches(
@@ -111,23 +137,26 @@ export function agenda(data: PlannerData, tab: Tab, query: string, recipient: Re
         task.profile,
         task.text,
         label,
-        rule.type === "cron" ? rule.cron : rule.time,
+        "time" in rule ? rule.time : undefined,
+        rule.type === "event" && rule.source.type === "web" ? rule.source.url : undefined,
+        rule.type === "event" && rule.condition.type === "csv"
+          ? `${rule.condition.threshold}%`
+          : undefined,
         at === null ? undefined : clock(at),
       )
     )
       continue;
-    const group =
-      state === "draft"
-        ? null
-        : state === "paused"
-          ? "paused"
-          : rule.type === "once"
-            ? "once"
-            : "repeat";
+    const group = rule.type === "event" ? "event" : rule.type === "once" ? "once" : "repeat";
     counts.all++;
-    if (group) counts[group]++;
-    if (tab === "all" || tab === group)
-      rows.push({ item: task, at, label: task.running ? results.running : label });
+    if (state === "paused") counts.paused++;
+    const grouped = state === "active" || group === "event";
+    if (grouped) counts[group]++;
+    if (tab === "all" || (tab === "paused" && state === "paused") || (grouped && tab === group))
+      rows.push({
+        item: task,
+        at,
+        label: task.running && group !== "event" ? results.running : label,
+      });
   }
   if (tab === "history") {
     const tasks = new Map(data.tasks.map((task) => [task.id, task]));
@@ -150,6 +179,8 @@ export function agenda(data: PlannerData, tab: Tab, query: string, recipient: Re
   }
   function order(row: Entry) {
     if ("state" in row.item && row.item.state === "draft") return -Infinity;
+    if ("state" in row.item && row.item.state === "active" && row.item.rule.type === "event")
+      return -1;
     return row.at ?? Infinity;
   }
   rows.sort((a, b) => (tab === "history" ? order(b) - order(a) : order(a) - order(b)));
@@ -162,7 +193,9 @@ export function agenda(data: PlannerData, tab: Tab, query: string, recipient: Re
           ? "На паузе"
           : "state" in row.item && row.item.state === "draft"
             ? "Ждут подтверждения"
-            : "Без даты";
+            : "state" in row.item && row.item.rule.type === "event"
+              ? "По событию"
+              : "Без даты";
     const group = groups.get(key);
     if (group) group.push(row);
     else groups.set(key, [row]);

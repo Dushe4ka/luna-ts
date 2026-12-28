@@ -11,6 +11,12 @@ import {
 import { LunaError } from "../errors.ts";
 
 const HISTORY_LIMIT = 25;
+const SIGNAL_LIMIT = 256;
+const SEMANTIC_LIMIT = 128;
+const SIGNAL_SOURCE = "json_extract(spec,'$.rule.source.type') IS 'signal'";
+// ?1 — запуск, ?2 — процесс. Поздний ответ не может затронуть уже захваченную заново задачу.
+const EVENT_OWNER = `runId = ?1 AND id = (SELECT taskId FROM planner_runs
+  WHERE id = ?1 AND pid = ?2 AND status = 'running') AND json_extract(spec,'$.rule.type') = 'event'`;
 const REVOCABLE = "telegram IN ('pending','sending','unknown','failed')";
 const READY = "state = 'active' AND runId IS NULL AND nextAt IS NOT NULL";
 const SESSION_FREE = `NOT EXISTS (
@@ -67,11 +73,69 @@ export function initPlannerSchema(db: Database): void {
   db.run(`CREATE INDEX IF NOT EXISTS planner_running ON planner_runs(startedAt)
     WHERE status = 'running'`);
 
+  // В D9 NULL означал конец расписания. Для сигнала это ожидание следующего сообщения.
+  if (
+    !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='planner_signals'").get()
+  ) {
+    db.run("DROP TRIGGER IF EXISTS finish_planner_run");
+  }
+  db.run(`CREATE TABLE IF NOT EXISTS planner_event_cursors(
+    taskId TEXT PRIMARY KEY, cursor TEXT NOT NULL, pending TEXT) WITHOUT ROWID`);
+  // Ранние сборки D9.3 теряли уже проверенное событие даже при переименовании.
+  db.run("DROP TRIGGER IF EXISTS clear_pending_event");
+  db.run(`CREATE TRIGGER IF NOT EXISTS clear_changed_pending_event AFTER UPDATE OF spec ON planner_tasks
+    WHEN NEW.spec IS NOT OLD.spec
+      AND json_remove(NEW.spec,'$.title') IS NOT json_remove(OLD.spec,'$.title') BEGIN
+      UPDATE planner_event_cursors SET pending = NULL WHERE taskId = OLD.id;
+    END`);
+  db.run(`CREATE TABLE IF NOT EXISTS planner_signals(
+    seq INTEGER PRIMARY KEY, taskId TEXT NOT NULL, id TEXT NOT NULL, text TEXT,
+    receivedAt INTEGER NOT NULL, UNIQUE(taskId, id))`);
+  db.run("CREATE INDEX IF NOT EXISTS planner_signals_fifo ON planner_signals(taskId, seq)");
+  const clearEvents = `
+    DELETE FROM planner_event_cursors WHERE taskId = OLD.id;
+    DELETE FROM planner_signals WHERE taskId = OLD.id;`;
+  db.run(`CREATE TRIGGER IF NOT EXISTS delete_planner_events AFTER DELETE ON planner_tasks
+    BEGIN ${clearEvents} END`);
+  // Срок, рассчитанный по старой очереди, не должен будить новый источник сигналов.
+  db.run(`CREATE TRIGGER IF NOT EXISTS reset_planner_events AFTER UPDATE OF spec ON planner_tasks
+    WHEN json_extract(OLD.spec,'$.rule.source') IS NOT json_extract(NEW.spec,'$.rule.source')
+    BEGIN
+      ${clearEvents}
+      UPDATE planner_tasks SET nextAt = NULL
+        WHERE id = NEW.id AND ${SIGNAL_SOURCE} AND nextAt IS NOT NULL;
+    END`);
+
+  // Отдельные триггеры устанавливаются и поверх D9.3. Смена критерия не сбрасывает
+  // курсор источника и не удаляет сигналы, которые ещё ждут обработки.
+  db.run(`CREATE TABLE IF NOT EXISTS planner_semantic_seen(
+    seq INTEGER PRIMARY KEY, taskId TEXT NOT NULL, hash TEXT NOT NULL, UNIQUE(taskId, hash))`);
+  db.run("CREATE INDEX IF NOT EXISTS planner_semantic_fifo ON planner_semantic_seen(taskId, seq)");
+  db.run(`CREATE TRIGGER IF NOT EXISTS delete_planner_semantic AFTER DELETE ON planner_tasks
+    BEGIN DELETE FROM planner_semantic_seen WHERE taskId = OLD.id; END`);
+  db.run(`CREATE TRIGGER IF NOT EXISTS reset_planner_semantic AFTER UPDATE OF spec ON planner_tasks
+    WHEN json_extract(OLD.spec,'$.rule.source') IS NOT json_extract(NEW.spec,'$.rule.source')
+      OR json_extract(OLD.spec,'$.rule.condition') IS NOT json_extract(NEW.spec,'$.rule.condition')
+    BEGIN DELETE FROM planner_semantic_seen WHERE taskId = OLD.id; END`);
+
+  // Между claim и ack процесс мог упасть. Правка с тем же источником тоже может
+  // вернуть nextAt в NULL, пока принятый сигнал ещё ждёт обработки.
+  db.run(`CREATE TRIGGER IF NOT EXISTS wake_planner_signals AFTER UPDATE OF runId, spec ON planner_tasks
+    WHEN NEW.runId IS NULL AND NEW.nextAt IS NULL AND NEW.state = 'active'
+      AND json_extract(NEW.spec,'$.rule.source.type') = 'signal'
+      AND json_extract(OLD.spec,'$.rule.source') = json_extract(NEW.spec,'$.rule.source')
+      AND EXISTS (SELECT 1 FROM planner_signals WHERE taskId = NEW.id AND text IS NOT NULL)
+    BEGIN
+      UPDATE planner_tasks SET nextAt = (SELECT receivedAt FROM planner_signals
+        WHERE taskId = NEW.id AND text IS NOT NULL ORDER BY seq LIMIT 1)
+      WHERE id = NEW.id;
+    END`);
+
   // finish и recover освобождают только свой запуск, в той же операции записи.
   db.run(`CREATE TRIGGER IF NOT EXISTS finish_planner_run AFTER UPDATE OF status ON planner_runs
     WHEN OLD.status = 'running' AND NEW.status <> 'running' BEGIN
       UPDATE planner_tasks SET runId = NULL, revision = revision + 1,
-        state = CASE WHEN OLD.keepSchedule = 0 AND nextAt IS NULL
+        state = CASE WHEN OLD.keepSchedule = 0 AND nextAt IS NULL AND NOT (${SIGNAL_SOURCE})
           AND (state <> 'paused' OR json_extract(spec,'$.deliveryIssue') IS NULL) THEN 'done' ELSE state END
       WHERE id = OLD.taskId AND runId = OLD.id;
     END`);
@@ -176,14 +240,15 @@ export class PlannerStore {
          WHERE id = ? AND sessionId = ? AND revision = ? AND runId IS NULL`,
       )
       .run(JSON.stringify(spec), state, nextAt, id, sessionId, revision);
-    return result.changes === 1;
+    // Bun учитывает и строки, удалённые триггерами сброса источника и удаления задачи.
+    return result.changes > 0;
   }
 
   remove(id: string, revision: number): boolean {
     const result = this.db
       .query("DELETE FROM planner_tasks WHERE id = ? AND revision = ? AND runId IS NULL")
       .run(id, revision);
-    return result.changes === 1;
+    return result.changes > 0;
   }
 
   count(visible: (sessionId: string) => boolean = () => true, activeOnly = false): number {
@@ -278,11 +343,13 @@ export class PlannerStore {
         const nextAt = keepSchedule ? current.nextAt : (scheduled?.nextAt ?? null);
         const at = scheduled?.at ?? now;
         const id = crypto.randomUUID();
+        // Во время проверки запись защищает runId. Только finish меняет ревизию
+        // правила события, чтобы пустая проверка не мешала сохранить открытую форму.
         this.db
           .query(
-            "UPDATE planner_tasks SET runId = ?, nextAt = ?, revision = revision + 1 WHERE id = ?",
+            "UPDATE planner_tasks SET runId = ?, nextAt = ?, revision = revision + ? WHERE id = ?",
           )
-          .run(id, nextAt, task.id);
+          .run(id, nextAt, Number(current.rule.type !== "event"), task.id);
         const { sessionId, title, project, profile, binding, delivery } = current;
         const telegram =
           delivery === "both" || delivery === "telegram"
@@ -325,6 +392,185 @@ export class PlannerStore {
         });
       })
       .immediate();
+  }
+
+  eventCursor(taskId: string): string | undefined {
+    return this.eventRecord(taskId)?.cursor;
+  }
+
+  eventRecord(taskId: string) {
+    return this.db
+      .query<{ cursor: string; pending: string | null }, [string]>(
+        "SELECT cursor, pending FROM planner_event_cursors WHERE taskId = ?",
+      )
+      .get(taskId);
+  }
+
+  /** Между совпадением и фактическим запуском источник может измениться или исчезнуть. */
+  stageEvent(taskId: string, runId: string, pending: string): boolean {
+    const result = this.db
+      .query(
+        `INSERT INTO planner_event_cursors(taskId, cursor, pending)
+         SELECT id, '', ?4 FROM planner_tasks WHERE id = ?3 AND ${EVENT_OWNER}
+         ON CONFLICT(taskId) DO UPDATE SET pending = excluded.pending WHERE pending IS NULL`,
+      )
+      .run(runId, process.pid, taskId, pending);
+    return result.changes === 1;
+  }
+
+  checkpoint(taskId: string, runId: string, cursor: string): boolean {
+    const result = this.db
+      .query(
+        `INSERT INTO planner_event_cursors(taskId, cursor)
+         SELECT id, ?4 FROM planner_tasks WHERE id = ?3 AND ${EVENT_OWNER}
+         ON CONFLICT(taskId) DO UPDATE SET cursor = excluded.cursor, pending = NULL`,
+      )
+      .run(runId, process.pid, taskId, cursor);
+    return result.changes === 1;
+  }
+
+  semanticSeen(taskId: string): string[] {
+    return this.db
+      .query<{ hash: string }, [string]>(
+        "SELECT hash FROM planner_semantic_seen WHERE taskId = ? ORDER BY seq",
+      )
+      .all(taskId)
+      .map((row) => row.hash);
+  }
+
+  /** Повтор не меняет порядок вытеснения. Владельца проверяем и для пустой пачки. */
+  rememberSemantic(taskId: string, runId: string, hashes: string[]): boolean {
+    // В журнал попадают только SHA-256, даже если вызывающий код передал текст события.
+    if (!hashes.every((hash) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))) {
+      return false;
+    }
+    return this.db
+      .transaction(() => {
+        const owner = this.db
+          .query(
+            `SELECT 1 FROM planner_tasks WHERE id = ?3 AND ${EVENT_OWNER}
+             AND json_extract(spec,'$.rule.condition.type') = 'semantic'`,
+          )
+          .get(runId, process.pid, taskId);
+        if (!owner) return false;
+        if (!hashes.length) return true;
+        this.db
+          .query(
+            `INSERT INTO planner_semantic_seen(taskId, hash)
+             SELECT ?, value FROM json_each(?) ORDER BY key
+             ON CONFLICT(taskId, hash) DO NOTHING`,
+          )
+          .run(taskId, JSON.stringify(hashes));
+        this.db
+          .query(
+            `DELETE FROM planner_semantic_seen WHERE taskId = ?1 AND seq < (
+               SELECT seq FROM planner_semantic_seen WHERE taskId = ?1
+               ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
+          )
+          .run(taskId, SEMANTIC_LIMIT - 1);
+        return true;
+      })
+      .immediate();
+  }
+
+  /** Перенос проверки не должен отодвинуть сигнал, поступивший во время запуска. */
+  postposeEvent(taskId: string, runId: string, nextAt: number): void {
+    this.db
+      .query(
+        `UPDATE planner_tasks SET nextAt = ?4 WHERE id = ?3 AND ${EVENT_OWNER}
+         AND state = 'active' AND (NOT (${SIGNAL_SOURCE}) OR nextAt IS NULL OR nextAt > ?4)`,
+      )
+      .run(runId, process.pid, taskId, nextAt);
+  }
+
+  /** Освобождаем только ещё выполняющуюся проверку, сохраняя nextAt и ревизию. */
+  quiet(runId: string): void {
+    this.db
+      .transaction(() => {
+        const result = this.db
+          .query(`UPDATE planner_tasks SET runId = NULL WHERE ${EVENT_OWNER}`)
+          .run(runId, process.pid);
+        if (result.changes) this.db.query("DELETE FROM planner_runs WHERE id = ?").run(runId);
+      })
+      .immediate();
+  }
+
+  /** При переполнении отказываем новому событию, не теряя уже принятые. */
+  emitEvent(
+    taskId: string,
+    sessionId: string,
+    id: string,
+    text: string,
+    now: number,
+    name: string,
+  ): boolean {
+    return this.db
+      .transaction(() => {
+        const result = this.db
+          .query(
+            `INSERT INTO planner_signals(taskId, id, text, receivedAt)
+             SELECT id, ?3, ?4, ?5 FROM planner_tasks
+             WHERE id = ?1 AND sessionId = ?2 AND state = 'active'
+               AND json_extract(spec,'$.rule.type') = 'event' AND ${SIGNAL_SOURCE}
+               AND json_extract(spec,'$.rule.source.name') = ?6 COLLATE BINARY
+               AND (SELECT count(*) FROM planner_signals WHERE taskId = ?1 AND text IS NOT NULL) < ?7
+             ON CONFLICT(taskId, id) DO NOTHING`,
+          )
+          .run(taskId, sessionId, id, text, now, name, SIGNAL_LIMIT);
+        if (!result.changes) return false;
+        this.syncSignals(taskId, now);
+        return true;
+      })
+      .immediate();
+  }
+
+  eventSignals(taskId: string): Array<{ id: string; text: string }> {
+    return this.db
+      .query<{ id: string; text: string }, [string]>(
+        `SELECT id, text FROM planner_signals
+         WHERE taskId = ? AND text IS NOT NULL ORDER BY seq LIMIT 20`,
+      )
+      .all(taskId);
+  }
+
+  ackSignals(taskId: string, runId: string, ids: string[], now: number): boolean {
+    return this.db
+      .transaction(() => {
+        const owner = this.db
+          .query(
+            `SELECT 1 FROM planner_tasks WHERE id = ?3 AND ${EVENT_OWNER} AND ${SIGNAL_SOURCE}`,
+          )
+          .get(runId, process.pid, taskId);
+        if (!owner) return false;
+        this.db
+          .query(
+            `UPDATE planner_signals SET text = NULL
+             WHERE taskId = ? AND id IN (SELECT value FROM json_each(?))`,
+          )
+          .run(taskId, JSON.stringify(ids));
+        this.syncSignals(taskId, now);
+        return true;
+      })
+      .immediate();
+  }
+
+  /** Храним последние SIGNAL_LIMIT идентификаторов и все непрочитанные сообщения.
+   * Порядок задаёт seq, даже при переводе часов. */
+  private syncSignals(taskId: string, now: number): void {
+    this.db
+      .query(
+        `DELETE FROM planner_signals WHERE taskId = ?1 AND text IS NULL AND seq < (
+          SELECT seq FROM planner_signals WHERE taskId = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2)`,
+      )
+      .run(taskId, SIGNAL_LIMIT - 1);
+    this.db
+      .query(
+        `UPDATE planner_tasks SET nextAt = CASE WHEN EXISTS (
+           SELECT 1 FROM planner_signals WHERE taskId = ?1 AND text IS NOT NULL
+         ) THEN min(coalesce(nextAt, ?2), ?2) END
+         WHERE id = ?1 AND state = 'active'`,
+      )
+      .run(taskId, now);
   }
 
   /** Фиксируем результат и право на первую отправку одной записью до обращения к сети. */

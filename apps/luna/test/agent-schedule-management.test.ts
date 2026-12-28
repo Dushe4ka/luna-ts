@@ -243,6 +243,365 @@ test("правка из чата сохраняет прежнее правил�
   expect(store().get(task.id)?.miss).toBe("skip");
 });
 
+test("D9.3 · правка страницы и фильтра черновика показывает оба адреса и сохраняет доставку", async () => {
+  rt.setAccess("ask");
+  const url = "https://example.com/posts";
+  const replacement = "https://example.com/news";
+  const current = seed({
+    delivery: "local",
+    rule: {
+      type: "event",
+      source: { type: "web", url, mode: "posts" },
+      intervalSeconds: 900,
+      condition: { type: "any", text: "Луна, Марс" },
+    },
+  });
+  store().update({ ...current, state: "draft", nextAt: null });
+  const task = { ...current, revision: 2 };
+  const { errors, approvals, texts } = await chat(
+    [
+      list(),
+      change(task, "edit", {
+        url: replacement,
+        condition_text: "Луна, Земля",
+        interval_seconds: 600,
+      }),
+    ],
+    { prompt: "Следи за Луной и Землёй в новостях каждые 10 минут" },
+  );
+  expect(errors).toEqual([false, false]);
+  expect(approvals).toHaveLength(1);
+  for (const item of [url, replacement, "600 с", "Луна, Земля"])
+    expect(approvals[0]?.description).toContain(item);
+  expect(JSON.parse(texts[0] ?? "").tasks[0].rule).toEqual(task.rule);
+  expect(tasks()).toMatchObject([
+    {
+      id: task.id,
+      state: "draft",
+      nextAt: null,
+      revision: 3,
+      kind: "reminder",
+      notify: false,
+      delivery: "local",
+      rule: {
+        type: "event",
+        source: { type: "web", url: replacement, mode: "posts" },
+        intervalSeconds: 600,
+        condition: { type: "any", text: "Луна, Земля" },
+      },
+    },
+  ]);
+});
+
+test("D9.3 · переход на смысл, правка критерия, подтверждение и возврат к обычному фильтру", async () => {
+  rt.setAccess("ask");
+  const initial = seed({
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Релиз" },
+      intervalSeconds: 60,
+      condition: { type: "contains", text: "stable" },
+    },
+  });
+  store().update({ ...initial, state: "draft" });
+  const first = "Вышла версия, исключи слухи";
+  const second = "Вышла стабильная версия без регрессий";
+  const { errors, approvals, texts } = await chat([
+    list(),
+    change({ ...initial, revision: 2 }, "edit", { condition: "semantic", condition_text: first }),
+    list("again"),
+    change({ ...initial, revision: 3 }, "edit", { condition_text: second }, "criteria"),
+    list("updated"),
+    change({ ...initial, revision: 4 }, "approve", {}, "approve"),
+    list("active"),
+    change({ ...initial, revision: 5 }, "edit", { condition: "always" }, "remove"),
+  ]);
+  expect(errors).toEqual(Array(8).fill(false));
+  expect(approvals).toHaveLength(4);
+  for (const request of approvals.slice(0, 3)) {
+    expect(request.description).toContain("Модель чата");
+    expect(request.description).toContain("без истории и инструментов");
+    expect(request.description).toContain("сводку");
+    expect(request.description).toContain("Релиз");
+  }
+  expect(approvals[1]?.description).toContain(first);
+  expect(approvals[1]?.description).toContain(second);
+  expect(approvals[3]?.description).not.toContain("Модель чата");
+  expect(JSON.parse(texts[4] ?? "").tasks[0].rule.condition).toEqual({
+    type: "semantic",
+    text: second,
+  });
+  expect(tasks()).toMatchObject([
+    {
+      id: initial.id,
+      state: "active",
+      revision: 6,
+      kind: "reminder",
+      delivery: "local",
+      rule: { ...initial.rule, condition: { type: "always" } },
+    },
+  ]);
+});
+
+test("D9.3 · чувствительный критерий скрыт от модели, отказ от правки не меняет правило", async () => {
+  rt.setAccess("ask");
+  const task = seed({
+    kind: "agent",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Ошибки" },
+      intervalSeconds: 60,
+      condition: { type: "semantic", text: "токен=пример" },
+    },
+  });
+  const { texts, approvals } = await chat(
+    [list(), change(task, "edit", { text: "Собери отчёт" })],
+    {
+      decision: { type: "reject" },
+    },
+  );
+  expect(texts.join("")).not.toContain("токен=пример");
+  expect(JSON.parse(texts[0] ?? "").tasks[0].rule.condition).toEqual({
+    type: "semantic",
+    hidden: true,
+  });
+  expect(approvals[0]?.description).toContain("только при совпадении");
+  expect(store().get(task.id)).toEqual(task);
+});
+
+test("D9.3 · полный доступ сохраняет правку без вопроса и показывает предупреждение", async () => {
+  const task = seed({
+    kind: "agent",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Build" },
+      intervalSeconds: 60,
+      condition: { type: "always" },
+    },
+  });
+  const { texts, errors, approvals } = await chat(
+    [
+      list(),
+      change(task, "edit", { condition: "semantic", condition_text: "Вышла версия" }),
+      list("again"),
+      change({ ...task, revision: 2 }, "edit", { text: "Проверь сборку" }, "edit-text"),
+    ],
+    { prompt: "Проверяй сборку при выходе новой версии" },
+  );
+  expect(errors).toEqual([false, false, false, false]);
+  expect(approvals).toEqual([]);
+  expect(provider.requests).toHaveLength(5);
+  expect(tasks()).toMatchObject([{ state: "active", revision: 3, text: "Проверь сборку" }]);
+  const details = app.state.manager
+    .events(rt.id)
+    .flatMap((e) =>
+      e.event === "tool_finished" && e.name === "change_schedule" ? [e.detail] : [],
+    );
+  const messages = [texts[1], texts[3]].map((text) => JSON.parse(text ?? "").message);
+  for (const message of messages) {
+    expect(message).toContain("фрагменты новых данных без истории и инструментов");
+    expect(message).toContain("только при совпадении");
+  }
+  expect(details).toEqual(messages);
+});
+
+for (const [type, text] of [
+  ["contains", "токен,пример"],
+  ["any", "Ключ API: DEMO-VALUE"],
+  ["all", "API key: DEMO-VALUE"],
+] as const) {
+  test(`D9.3 · скрытый критерий не переносится в ${type} без нового текста`, async () => {
+    const task = seed({
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "Build" },
+        intervalSeconds: 60,
+        condition: { type: "semantic", text },
+      },
+    });
+    const { texts, errors } = await chat([
+      list(),
+      change(task, "edit", { condition: type }),
+      list("again"),
+      change(task, "edit", { condition: type, condition_text: "релиз" }, "replace"),
+    ]);
+    expect(texts.join("")).not.toContain(text);
+    expect(JSON.parse(texts[0] ?? "").tasks[0].rule.condition).toEqual({
+      type: "semantic",
+      hidden: true,
+    });
+    expect(errors).toEqual([false, true, false, false]);
+    expect(store().get(task.id)).toMatchObject({
+      revision: 2,
+      rule: { condition: { type, text: "релиз" } },
+    });
+  });
+}
+
+test("D9.3 · скрытый текст буквального фильтра не возвращается при включении баннера", async () => {
+  const task = seed({
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Build" },
+      intervalSeconds: 60,
+      condition: { type: "contains", text: "API key: DEMO-VALUE" },
+    },
+  });
+  const { texts, errors } = await chat([list(), change(task, "edit", { notify: true })]);
+  expect(errors).toEqual([false, false]);
+  expect(texts.join("")).not.toContain("DEMO-VALUE");
+  expect(JSON.parse(texts[1] ?? "").rule.condition).toEqual({ type: "contains", hidden: true });
+  expect(store().get(task.id)).toMatchObject({ notify: true, rule: task.rule });
+});
+
+test("D9.3 · правки CSV, смена источника на сигнал и возврат к расписанию по дням", async () => {
+  const task = seed({
+    rule: {
+      type: "event",
+      source: { type: "file", folder: ".", event: "written", pattern: "*.csv", recursive: true },
+      intervalSeconds: 10,
+      condition: { type: "csv", threshold: 25 },
+    },
+  });
+  const { errors, texts } = await chat([
+    list(),
+    change(task, "edit", { threshold: 0 }),
+    list("files"),
+    change({ ...task, revision: 2 }, "edit", { recursive: false }, "folder"),
+    list("again"),
+    change(
+      { ...task, revision: 3 },
+      "edit",
+      {
+        source: "signal",
+        signal_name: "Продажи",
+        condition: "always",
+      },
+      "signal",
+    ),
+    list("last"),
+    change({ ...task, revision: 4 }, "edit", { type: "repeat", time: "09:30", days: [1] }, "back"),
+  ]);
+  expect(errors).toEqual(Array(8).fill(false));
+  expect(JSON.parse(texts[3] ?? "").rule).toMatchObject({
+    source: { recursive: false, pattern: "*.csv" },
+    condition: { type: "csv", threshold: 0 },
+  });
+  expect(JSON.parse(texts[5] ?? "").rule).toEqual({
+    type: "event",
+    source: { type: "signal", name: "Продажи" },
+    intervalSeconds: 60,
+    condition: { type: "always" },
+  });
+  expect(tasks()).toMatchObject([
+    { id: task.id, revision: 5, rule: { type: "repeat", time: "09:30", days: [1] } },
+  ]);
+});
+
+test("D9.3 · пустые поля события не мешают паузе и не превращают пустую правку в действие", async () => {
+  rt.setAccess("ask");
+  const task = seed();
+  const empty = { folder: "", url: "", condition_text: "" };
+  const { errors, approvals } = await chat([
+    list(),
+    change(task, "edit", empty, "empty"),
+    change(task, "pause", empty, "pause"),
+  ]);
+  expect(errors).toEqual([false, true, false]);
+  expect(approvals).toHaveLength(1);
+  expect(tasks()).toMatchObject([{ state: "paused", revision: 2, rule: task.rule }]);
+});
+
+test("D9.3 · для события нет настройки пропусков, при возврате к календарю она доступна", async () => {
+  rt.setAccess("ask");
+  const task = seed({
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Сборка" },
+      intervalSeconds: 60,
+      condition: { type: "always" },
+    },
+  });
+  const { errors, approvals, texts } = await chat([
+    list(),
+    change(task, "edit", { miss: "skip" }, "skip"),
+    change(task, "edit", { type: "repeat", days: [1], time: "09:00", miss: "skip" }, "timed"),
+  ]);
+  expect(errors).toEqual([false, true, false]);
+  expect(JSON.parse(texts[0] ?? "").tasks[0].miss).toBeUndefined();
+  expect(approvals).toHaveLength(1);
+  expect(approvals[0]?.description).toContain("Пропускать при опоздании");
+  expect(tasks()).toMatchObject([{ revision: 2, rule: { type: "repeat" }, miss: "skip" }]);
+});
+
+test("D9.3 · подтверждение, пауза и возобновление сигнала требуют отдельных решений", async () => {
+  rt.setAccess("ask");
+  const task = seed({
+    kind: "agent",
+    text: "Подготовь отчёт",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "SalesDone" },
+      intervalSeconds: 60,
+      condition: { type: "all", text: "Рынок, ЮГ" },
+    },
+  });
+  store().update({ ...task, state: "draft" });
+  const draft = { ...task, revision: 2 };
+  const { errors, approvals } = await chat(
+    [
+      list(),
+      change(draft, "approve", { threshold: 0 }, "mixed"),
+      change(draft, "edit", { interval_seconds: 59 }, "bad"),
+      change(draft, "approve"),
+      list("active"),
+      change({ ...task, revision: 3 }, "pause", {}, "stop"),
+      list("paused"),
+      change({ ...task, revision: 4 }, "resume", {}, "continue"),
+    ],
+    { prompt: "Подтверди, приостанови и снова включи отслеживание SalesDone" },
+  );
+  expect(errors).toEqual([false, true, true, false, false, false, false, false]);
+  expect(approvals).toHaveLength(3);
+  for (const request of approvals) {
+    expect(request.description).toContain("SalesDone");
+    expect(request.description).toContain("Рынок, ЮГ");
+    expect(request.description).not.toContain("60 с");
+  }
+  expect(approvals[0]?.description).toContain(task.text);
+  expect(tasks()).toMatchObject([
+    { id: task.id, state: "active", revision: 5, nextAt: null, rule: task.rule },
+  ]);
+});
+
+test("D9.3 · нельзя подтвердить только что созданное событие в том же ходе", async () => {
+  rt.setAccess("ask");
+  // FakeProvider сериализует аргументы на шаге вызова, уже после списка.
+  const approval = {
+    get id() {
+      return tasks()[0]?.id;
+    },
+    revision: 1,
+    action: "approve",
+  };
+  const { errors, approvals } = await chat([
+    FakeProvider.call("schedule_task", {
+      type: "event",
+      source: "signal",
+      signal_name: "Поставка",
+      kind: "reminder",
+      task_title: "Поставка",
+      text: "Пришёл товар",
+    }),
+    list(),
+    FakeProvider.call("change_schedule", approval),
+  ]);
+  expect(approval.id).toBeTruthy();
+  expect(errors).toEqual([false, false, true]);
+  expect(approvals).toEqual([]);
+  expect(tasks()).toMatchObject([{ id: approval.id, state: "draft", nextAt: null }]);
+});
+
 test("смена периода на cron и вида на agent без второго расписания", async () => {
   const task = seed();
   const patch = {

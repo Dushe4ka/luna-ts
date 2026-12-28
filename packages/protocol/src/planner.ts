@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { EventRule } from "./event-rule.ts";
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const onceTime = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/);
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
 export const ScheduleRule = z.discriminatedUnion("type", [
+  EventRule,
   z.strictObject({
     type: z.literal("once"),
     date,
@@ -31,8 +33,9 @@ export const ScheduleBinding = z.strictObject({
 });
 export type ScheduleBinding = z.output<typeof ScheduleBinding>;
 
+const scheduleKind = z.enum(["agent", "reminder"]);
 const scheduleFields = z.strictObject({
-  kind: z.enum(["agent", "reminder"]).optional(),
+  kind: scheduleKind.optional(),
   title: z.string().trim().min(1).max(100),
   text: z.string().trim().min(1).max(4000),
   rule: ScheduleRule,
@@ -51,6 +54,27 @@ export const ScheduleInput = scheduleFields
     message: "Для напоминания нужен хотя бы один получатель.",
   });
 export type ScheduleInput = z.output<typeof ScheduleInput>;
+
+/** Разбор фразы не принимает параметры чата, назначения или запуска. */
+export const ScheduleSuggestionRequest = z.strictObject({
+  phrase: z.string().max(1000).trim().min(1),
+  zone: scheduleFields.shape.zone,
+});
+
+/** Только эти поля может предложить модель. */
+export const ScheduleSuggestionFields = z.strictObject({
+  kind: scheduleKind,
+  title: scheduleFields.shape.title,
+  text: scheduleFields.shape.text,
+  rule: ScheduleRule.refine((rule) => !("atMs" in rule)),
+  delivery: z.enum(["local", "telegram", "both"]).default("local"),
+});
+export const ScheduleSuggestion = ScheduleSuggestionFields.extend({
+  zone: scheduleFields.shape.zone,
+  miss: z.literal("skip"),
+  notify: z.literal(true),
+});
+
 /** Старые записи D9 и модели, пропустившие вид задачи. Явный выбор сохраняем дословно. */
 export function resolveReminder<T extends ScheduleInput>(task: T): T {
   if (task.kind) return task;

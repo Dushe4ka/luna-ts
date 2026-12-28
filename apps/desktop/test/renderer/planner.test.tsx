@@ -112,7 +112,7 @@ test("группировка и поиск по словам учитывают 
     history: [],
   };
   const list = agenda(data, "all", "АНАЛИТИК отчет 09:00 выгрузку");
-  expect(list.counts).toEqual({ all: 4, repeat: 1, once: 1, paused: 1 });
+  expect(list.counts).toEqual({ all: 4, event: 0, repeat: 1, once: 1, paused: 1 });
   expect([...list.groups.values()].flat().map((row) => row.item.id)).toEqual(["d", "e", "a", "b"]);
   expect(agenda(data, "repeat", "продажи").total).toBe(1);
   expect(agenda(data, "once", "").total).toBe(1);
@@ -229,6 +229,7 @@ test("во время запуска действия отключены, рез
 test("ручная задача сохраняется в существующем чате с его профилем, поясом и пропусками", async () => {
   const { client, view, click, input, select } = await setup();
   await click("Новая задача");
+  await click("Вручную");
   expect(client.state).toHaveBeenCalledWith("chat", "/demo");
   expect(view.getByText(/Аналитик · Автоправки \(старый режим\)/)).toBeTruthy();
   input("Название", "  Напоминание ");
@@ -268,6 +269,7 @@ test("сбой записи не теряет форму и не создаёт 
     new ServerError("409", { detail: "Проверьте время." }),
   );
   await click("Новая задача");
+  await click("Вручную");
   select("Проект", "");
   input("Название", "Напомнить");
   input("Что сделать", "Сводка");
@@ -353,6 +355,7 @@ test("локальный таймер не запрашивает данные, 
 test("новый чат проекта создаётся только при сохранении, с режимом «Запрашивать разрешение»", async () => {
   const { client, click, input, select, view } = await setup();
   await click("Новая задача");
+  await click("Вручную");
   select("Чат", "");
   input("Название", "Итоги");
   input("Что сделать", "Подготовь сводку.");
@@ -401,6 +404,7 @@ test("старое поручение открывается как агент, 
   expect((view.getByLabelText("Тип задачи") as HTMLSelectElement).value).toBe("agent");
   await click("Закрыть панель");
   await click("Новая задача");
+  await click("Вручную");
   select("Тип задачи", "reminder");
   input("Название", reminder.title);
   input("Текст напоминания", reminder.text);

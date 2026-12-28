@@ -71,7 +71,13 @@ const askOnly = new AsyncLocalStorage<SessionRuntime | null>();
 export const LIVE: ReadonlySet<string> = new Set(["queued", "running", "waiting"]);
 
 /** Собирает бандл агента сессии. */
-export type SessionBuild = (runtime: SessionRuntime) => Promise<AgentBundle>;
+export interface SessionBuild {
+  (runtime: SessionRuntime): Promise<AgentBundle>;
+  /** Общие лимиты и тестовая подмена для запросов без сборки агента. */
+  readonly modelAccess?: Pick<SessionBuildOptions, "providerFactory" | "slots"> & {
+    gate: RateGate;
+  };
+}
 
 /** Id сессии использован с другой папкой проекта, чем её собственная. */
 export class WorkdirMismatch extends LunaError {
@@ -85,10 +91,25 @@ export class SessionDeleting extends LunaError {
 
 export { relevel };
 
+/** Отмена одного клиента не прерывает общую загрузку или учёт расхода. */
+async function waitShared<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([pending, cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 /** Асинхронная блокировка без реентерабельности (Python `asyncio.Lock`). */
 export class AsyncLock {
   private tail: Promise<void> = Promise.resolve();
   private held = 0;
+
+  constructor(private readonly before?: () => Promise<void> | undefined) {}
 
   /** Занята ли блокировка (или ждёт ли её кто-то). */
   get locked(): boolean {
@@ -109,6 +130,8 @@ export class AsyncLock {
     });
     try {
       await previous;
+      const ready = this.before?.();
+      if (ready) await ready;
       return await fn();
     } finally {
       this.held -= 1;
@@ -222,7 +245,11 @@ export function slotProjectRoot(log: EventLog, info: SessionInfo): string | unde
 }
 
 export interface SessionRuntimeOptions {
+  /** Временный запрос без восстановления состояния исполнителей. */
+  modelOnly?: boolean;
   slotProjectRoot?: string | undefined;
+  /** Учитывает и ход, поставленный в очередь менеджера до входа в Agent.run. */
+  turnInProgress?: () => boolean;
   store: SessionStateStore;
   materialStore?: MaterialStore;
   build: SessionBuild;
@@ -252,9 +279,11 @@ export class SessionRuntime {
   readonly session: Session;
   readonly activity: ActivityTracker;
   readonly env: Env;
+  readonly modelAccess: SessionBuild["modelAccess"];
   readonly materialStore: MaterialStore | undefined;
-  /** Блокировка мутирующих команд сессии. */
-  readonly lock = new AsyncLock();
+  /** Через эту блокировку стартует и отдельный агент Telegram без бандла чата. */
+  readonly lock = new AsyncLock(() => this.semanticCost);
+  private semanticCost: Promise<void> | undefined;
   /**
    * Фоновые задачи сессии, общие для пересборок. Лимит по умолчанию (4), как Python
    * `SessionRuntime` (`BackgroundTasks()`): runtime создаётся до чтения конфига проекта, а
@@ -270,6 +299,7 @@ export class SessionRuntime {
   /** Запуск выдал `reload_requested`: пересобрать после этого хода. */
   reloadRequested = false;
   private readonly store: SessionStateStore;
+  private readonly turnInProgress: () => boolean;
   private readonly build: SessionBuild;
   private readonly materialsOf: () => string | null;
   private extensionVersion = 0;
@@ -331,8 +361,10 @@ export class SessionRuntime {
     this.state = state;
     this.session = session;
     this.slotProjectRoot = opts.slotProjectRoot;
-    this.activity = new ActivityTracker(session.id, session.log);
+    this.activity = new ActivityTracker(session.id, session.log, !opts.modelOnly);
     this.store = opts.store;
+    this.turnInProgress = opts.turnInProgress ?? (() => session.busy);
+    this.modelAccess = opts.build.modelAccess;
     this.build = async (runtime) => {
       // Изменение во время асинхронной сборки должно остаться до следующего хода.
       const version = this.extensionVersion;
@@ -953,6 +985,36 @@ export class SessionRuntime {
     return this.background.list().some((t) => t.status === "queued" || t.status === "running");
   }
 
+  /** До turn_done стоимость хода ещё не вошла в общий расход сессии. */
+  get hasPendingModelCost(): boolean {
+    return (
+      this.lock.locked ||
+      this.preparation?.signal.aborted === false ||
+      this.turnInProgress() ||
+      this.hasLiveTasks
+    );
+  }
+
+  get accountingSemanticCost(): boolean {
+    return !!this.semanticCost;
+  }
+
+  /** Только на время потока и записи расхода. Ожидание слота не резервирует бюджет. */
+  reserveSemanticCost(): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.semanticCost = promise;
+    return () => {
+      this.semanticCost = undefined;
+      resolve();
+    };
+  }
+
+  /** Отмена ожидающего хода не отменяет независимую проверку. */
+  async waitForSemanticCost(signal?: AbortSignal): Promise<void> {
+    const pending = this.semanticCost;
+    return pending && signal ? waitShared(pending, signal) : pending;
+  }
+
   /** После запуска: сохранить состояние и пересобрать агента, если просили. */
   async afterTurn(scheduled = false): Promise<void> {
     // Расписание не меняет настройки чата и не должно перезаписать изменившиеся права.
@@ -1025,6 +1087,7 @@ export class RuntimeRegistry {
   private readonly build: SessionBuild;
   private readonly capacity: number;
   private readonly items = new Map<string, SessionRuntime>();
+  private readonly modelOnly = new Map<string, SessionRuntime>();
   /** Runtime'ы, которые сейчас создаются (открытие журнала /undo асинхронно). */
   private readonly loading = new Map<string, { workdir: string; ready: Promise<SessionRuntime> }>();
   /** Состояние сессий в `luna.db` (общее с потоком статусов задач). */
@@ -1122,6 +1185,7 @@ export class RuntimeRegistry {
       runtime.lock.locked ||
       // идущая сборка: запрос ждёт этот бандл, его песочницу закрывать нельзя
       runtime.building ||
+      runtime.accountingSemanticCost ||
       runtime.hasLiveTasks ||
       runtime.session.pendingApprovals().length > 0
     );
@@ -1164,7 +1228,41 @@ export class RuntimeRegistry {
     }
   }
 
+  /** Для выгруженного чата не создаём сессию, не запускаем gcUndo и не вытесняем другие чаты. */
+  async withModelRuntime<T>(
+    info: SessionInfo,
+    run: (runtime: SessionRuntime) => Promise<T>,
+    signal?: AbortSignal,
+  ) {
+    signal?.throwIfAborted();
+    const { id, workdir } = info;
+    if (this.deleting.has(id) || this.modelOnly.has(id)) throw new SessionDeleting(id);
+    if (toAbsPath(workdir) !== workdir) throw new WorkdirMismatch(id);
+    const loaded = this.peek(id);
+    if (loaded) return run(loaded);
+    const pending = this.loading.get(id)?.ready;
+    if (pending) return run(await (signal ? waitShared(pending, signal) : pending));
+    const runtime = new SessionRuntime(this.store.load(id, workdir), Session.open(this.log, id), {
+      modelOnly: true,
+      store: this.store,
+      turnInProgress: () => this.running(id),
+      slotProjectRoot: slotProjectRoot(this.log, info),
+      build: this.build,
+      env: this.env,
+    });
+    this.modelOnly.set(id, runtime);
+    try {
+      return await run(runtime);
+    } finally {
+      this.modelOnly.delete(id);
+      await runtime.aclose();
+    }
+  }
+
   private async load(sessionId: string, resolved: AbsPath) {
+    // При max_cost открываемый чат должен увидеть расход уже начатого запроса.
+    const temporary = this.modelOnly.get(sessionId);
+    if (temporary?.accountingSemanticCost) await temporary.waitForSemanticCost();
     const state = this.store.load(sessionId, resolved);
     const stateDir = userStateDir(this.env);
     try {
@@ -1195,6 +1293,7 @@ export class RuntimeRegistry {
     }
     const runtime = new SessionRuntime(state, Session.open(this.log, sessionId, { undo }), {
       store: this.store,
+      turnInProgress: () => this.running(sessionId),
       slotProjectRoot: slotProjectRoot(this.log, info),
       ...(this.materialStore ? { materialStore: this.materialStore } : {}),
       build: this.build,
@@ -1301,10 +1400,11 @@ export function trackRecipients(agent: RunnableAgent, session: Session): (() => 
 
 /** Свой бандл агента на каждую сессию: её конфиг, флаг плана, хуки pipeline. */
 export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
-  const { env, providerFactory } = opts;
+  const { env, ...modelOptions } = opts;
+  const { providerFactory } = modelOptions;
   // один gate на процесс сервера: все сессии делят темп запросов к моделям
   const gate = opts.gate ?? new RateGate(null);
-  return async (runtime) => {
+  const build: SessionBuild = async (runtime) => {
     const profile = runtime.resolvedProfile();
     const config = profile?.config ?? runtime.config();
     const route = runtime.routeKey(config);
@@ -1378,8 +1478,19 @@ export function makeSessionBuild(opts: SessionBuildOptions): SessionBuild {
         () => runtime.pipelineConfig() as LunaConfig,
       ),
     });
+    // Уже собранный агент может стартовать напрямую через менеджер. Дожидаемся
+    // списания до входа в Agent.run, где ядро проверяет бюджет до захвата слота.
+    if (config.maxCost !== null) {
+      const run = bundle.agent.run.bind(bundle.agent);
+      bundle.agent.run = async function* (session, input, signal) {
+        while (runtime.accountingSemanticCost) await runtime.waitForSemanticCost(signal);
+        signal?.throwIfAborted();
+        yield* run(session, input, signal);
+      };
+    }
     if (main && ids)
       mainRecipients.set(bundle.agent, { route, ids, connections: main.connections });
     return bundle;
   };
+  return Object.assign(build, { modelAccess: { ...modelOptions, gate } });
 }

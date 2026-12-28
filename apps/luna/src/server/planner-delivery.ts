@@ -29,6 +29,8 @@ export interface PlannerTarget {
   /** Задача Telegram из общего локального чата. Повторная проверка по версии доступа к чатам. */
   shared?: boolean;
   runId: string;
+  /** Подтвердить событие только при фактическом старте агента в менеджере. */
+  acceptEvent?: () => void;
   signal: AbortSignal;
 }
 

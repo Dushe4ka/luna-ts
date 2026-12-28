@@ -1,9 +1,19 @@
 /** Локальные поручения. Только владелец сервера будит очередь. Часовой пояс закреплён при создании. */
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { type EventLog, processAlive, type Session, type SessionInfo } from "@luna/core";
 import {
+  type EventLog,
+  loadPricingCache,
+  lookup,
+  processAlive,
+  type Session,
+  type SessionInfo,
+  userConfigDir,
+} from "@luna/core";
+import {
+  EventRule,
   nextSchedule,
+  PlannerSignal,
   resolveReminder,
   type ScheduleBinding,
   ScheduleChange,
@@ -14,9 +24,16 @@ import {
 } from "@luna/protocol";
 import type { Hono } from "hono";
 import { safeReply } from "../channels/files.ts";
+import { ChannelRoutes } from "../channels/routes.ts";
+import { type LunaConfig, loadConfig } from "../config/config.ts";
+import { mergeProviders } from "../config/providers.ts";
 import { ScheduleDeliveryError, type ScheduleTask } from "../extensions/schedule.ts";
 import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-management.ts";
 import type { ServerState } from "./app.ts";
+import { eventBody } from "./events/conditions.ts";
+import { checkSource } from "./events/observe.ts";
+import { EventProblem } from "./events/types.ts";
+import { EventWatcher, problem } from "./events/watcher.ts";
 import { personalDir, personalKey } from "./personal.ts";
 import {
   type ChannelPlannerContext,
@@ -36,6 +53,7 @@ import {
   type TelegramSchedules,
   toTelegram,
 } from "./planner-delivery.ts";
+import { ScheduleSuggestions } from "./planner-suggestion.ts";
 import { isChatSession, runtimeFor, type SessionRuntime } from "./runtime.ts";
 import { sessionThread } from "./session-threads.ts";
 import { trustError } from "./trust.ts";
@@ -74,7 +92,9 @@ function readSchedule(turn: TelegramTurn | undefined, task: ScheduledTask) {
 }
 
 function deliveryError(error: unknown, fallback: string) {
-  return error instanceof PlanError || error instanceof ScheduleDeliveryError
+  return error instanceof PlanError ||
+    error instanceof ScheduleDeliveryError ||
+    error instanceof EventProblem
     ? error.message
     : fallback;
 }
@@ -101,6 +121,116 @@ function next(input: ScheduleInput, now: number) {
   }
 }
 
+function first(input: ScheduleInput, now: number) {
+  if (input.rule.type !== "event") return next(input, now);
+  return input.rule.source.type === "signal" ? null : now;
+}
+
+function validateEvent(state: ServerState, input: ScheduleInput, runtime: SessionRuntime) {
+  if (input.rule.type !== "event") return;
+  try {
+    checkSource(state, input.rule, runtime);
+  } catch (error) {
+    throw new ScheduleDeliveryError(problem(error));
+  }
+}
+
+function telegramProject(state: ServerState, info: SessionInfo) {
+  if (info.workdir === personalKey(state.env)) return false;
+  if (!remoteSession(info)) return true;
+  const source = info.meta.telegram;
+  return (
+    !!source && typeof source === "object" && "project" in source && source.project === info.workdir
+  );
+}
+
+/** Доступ с телефона к истории «Личного» не даёт права запускать его файловые задачи. */
+function localFileInPersonal(state: ServerState, info: SessionInfo, task: ScheduledTask) {
+  return (
+    task.origin !== "telegram" &&
+    task.rule.type === "event" &&
+    task.rule.source.type === "file" &&
+    !telegramProject(state, info)
+  );
+}
+
+/** Проверка по смыслу обращается только к основной модели, без ролей и субагентов. */
+function primaryRoute(runtime: SessionRuntime, config: LunaConfig) {
+  const spec = mergeProviders(config.customProviders)[config.provider];
+  if (!spec) throw new ScheduleDeliveryError("Проверьте настройки модели Telegram.");
+  const model = config.model || spec.defaultModel;
+  const key = runtime.routeKey({
+    ...config,
+    model,
+    roles: {},
+    subagentsModels: [],
+    customProviders: { [config.provider]: spec },
+  });
+  return { key, model };
+}
+
+/** Как в semantic-model, берём действующие цены и размеры окна для выбранной модели. */
+function samePricing(dir: string, model: string, chat: LunaConfig, user: LunaConfig) {
+  if (JSON.stringify(chat.pricing) === JSON.stringify(user.pricing)) return true;
+  const cache = loadPricingCache(dir);
+  const a = lookup(model, chat.pricing, cache, chat.provider);
+  const b = lookup(model, user.pricing, cache, user.provider);
+  return (
+    a.inputPrice === b.inputPrice &&
+    a.outputPrice === b.outputPrice &&
+    a.cacheReadPrice === b.cacheReadPrice &&
+    a.cacheWritePrice === b.cacheWritePrice &&
+    a.contextWindow === b.contextWindow &&
+    a.maxOutput === b.maxOutput
+  );
+}
+
+/** Повторяем выбор чата из Gateway.turn до наблюдения и после ожидания слота модели. */
+function checkTelegramEvent(
+  state: ServerState,
+  info: SessionInfo,
+  runtime: SessionRuntime,
+  rule: EventRule | "suggest",
+  binding: string,
+) {
+  const file = rule !== "suggest" && rule.source.type === "file";
+  const usesModel = rule === "suggest" || rule.condition.type === "semantic";
+  if (!file && !usesModel) return;
+  if (file && !telegramProject(state, info))
+    throw new ScheduleDeliveryError(
+      "В «Личном» Telegram нет доступа к файлам. Выберите разрешённый проект.",
+    );
+
+  const routes = new ChannelRoutes(state);
+  const scope = routes.scope(binding, info);
+  if (file && scope?.noFiles)
+    throw new ScheduleDeliveryError("У профиля нет доступа к файлам в Telegram.");
+  if ((scope?.shared || scope?.history) && routes.control(binding) !== "limited") return;
+  if (remoteSession(info) && runtime.binding())
+    throw new ScheduleDeliveryError("Профиль чата недоступен в ограниченном режиме Telegram.");
+  if (!usesModel) return;
+
+  // remoteAgent берёт модель из настроек пользователя. Проверка по смыслу работает
+  // через runtime чата, поэтому до отправки фрагментов сверяем оба маршрута.
+  const { env } = state;
+  const dir = userConfigDir(env);
+  const user = loadConfig({ env, cwd: dir });
+  const chat = runtime.config();
+  const route = primaryRoute(runtime, chat);
+  if (route.key !== primaryRoute(runtime, user).key)
+    throw new ScheduleDeliveryError(
+      "Модель чата отличается от настроек Telegram. Для проверки по смыслу выберите ту же модель и сервер, что в настройках пользователя.",
+    );
+  if (
+    chat.maxCost !== user.maxCost ||
+    chat.maxTokens !== user.maxTokens ||
+    !samePricing(dir, route.model, chat, user)
+  )
+    throw new ScheduleDeliveryError(
+      "Лимиты или цены модели в проекте отличаются от настроек Telegram. Для проверки по смыслу используйте пользовательские лимиты и цены.",
+    );
+}
+
 function identity(runtime: SessionRuntime) {
   const binding = runtime.binding();
   const config = runtime.config();
@@ -111,7 +241,15 @@ function identity(runtime: SessionRuntime) {
   };
 }
 
+function semantic(input: ScheduleInput) {
+  return input.rule.type === "event" && input.rule.condition.type === "semantic";
+}
+
 function sameContext(runtime: SessionRuntime, task: ScheduledTask) {
+  // Проверка по смыслу даже для напоминания передаёт данные модели.
+  // При смене получателя нельзя молча продолжить со старым разрешением.
+  if (task.origin === "telegram")
+    return !semantic(task) || task.reviewId === identity(runtime).reviewId;
   const context = identity(runtime);
   return task.reviewId === context.reviewId && task.access === context.access;
 }
@@ -127,7 +265,17 @@ function outsideTurn(task: ScheduledTask) {
 }
 
 export class Planner implements PlannerChannels {
+  readonly suggestions = new ScheduleSuggestions();
   private readonly store;
+  private readonly events = new EventWatcher();
+  private readonly viewedChecks = new Set<string>();
+
+  // Если клиент успел увидеть короткую фоновую проверку, обновим его по её окончании.
+  observeTasks(tasks: ScheduledTask[]) {
+    for (const task of tasks)
+      if (task.running && task.rule.type === "event") this.viewedChecks.add(task.id);
+    return tasks;
+  }
   private delivery?: PlannerDelivery;
   private readonly transfers = new Map<AbortController, PlannerBinding>();
   private timer?: ReturnType<typeof setTimeout> | undefined;
@@ -185,7 +333,9 @@ export class Planner implements PlannerChannels {
   channelAccess(ctx: ChannelPlannerContext, task: ScheduledTask) {
     try {
       if (this.stopped || ctx.state.planner !== this) return null;
-      return channelGrant(ctx, this.delivery, session(ctx.state, task.sessionId), task);
+      const info = session(ctx.state, task.sessionId);
+      if (localFileInPersonal(ctx.state, info, task)) return null;
+      return channelGrant(ctx, this.delivery, info, task);
     } catch {
       return null;
     }
@@ -228,9 +378,8 @@ export class Planner implements PlannerChannels {
       throw new PlanError(CHANGED);
     const delivery = ScheduleDelivery.safeParse(action);
     if (delivery.success) {
-      if (task.state === "done" || (local && !sameContext(runtime, task)))
-        throw new PlanError(CHANGED);
-      const route = this.route(state, info, { ...task, delivery: delivery.data }, task);
+      if (task.state === "done" || !sameContext(runtime, task)) throw new PlanError(CHANGED);
+      const route = this.route(state, info, runtime, { ...task, delivery: delivery.data }, task);
       if (route.binding) {
         if (route.binding.id !== ctx.binding) throw new PlanError(CHANGED);
         if (local) {
@@ -300,6 +449,7 @@ export class Planner implements PlannerChannels {
   private route(
     state: ServerState,
     info: SessionInfo,
+    runtime: SessionRuntime,
     input: ScheduleInput,
     previous?: ScheduledTask,
     grant?: ScheduleBinding,
@@ -307,7 +457,11 @@ export class Planner implements PlannerChannels {
     // При создании источник задаёт серверный инструмент, далее он закреплён за задачей.
     const native = remoteSession(info);
     const sharedLocal = !!grant && !!previous && previous.origin !== "telegram" && !native;
-    if (sharedLocal) this.address(state, info, undefined, grant);
+    if (sharedLocal) {
+      this.address(state, info, undefined, grant);
+      if (input.rule.type === "event")
+        checkTelegramEvent(state, info, runtime, input.rule, grant.id);
+    }
     const remote = native || (!!grant && !sharedLocal) || previous?.origin === "telegram";
     if (previous && remote !== (previous.origin === "telegram")) throw new PlanError(CHANGED);
     const delivery = input.delivery ?? previous?.delivery ?? (remote ? "telegram" : "local");
@@ -344,18 +498,9 @@ export class Planner implements PlannerChannels {
     if (input.expectedBinding !== undefined && input.expectedBinding !== binding.id)
       throw new ScheduleDeliveryError(NO_TARGET);
     delete input.expectedBinding;
-    const source = info.meta.telegram;
-    if (
-      remote &&
-      kind !== "reminder" &&
-      (!this.delivery?.run ||
-        info.workdir === personalKey(state.env) ||
-        (native &&
-          (!source ||
-            typeof source !== "object" ||
-            !("project" in source) ||
-            source.project === null)))
-    )
+    if (remote && input.rule.type === "event")
+      checkTelegramEvent(state, info, runtime, input.rule, binding.id);
+    if (remote && kind !== "reminder" && (!this.delivery?.run || !telegramProject(state, info)))
       throw new ScheduleDeliveryError(
         "Для поручения из Telegram нужен разрешённый проект и ограниченный агент.",
       );
@@ -542,11 +687,18 @@ export class Planner implements PlannerChannels {
     if (!fromChat && grant) throw new PlanError(CHANGED);
     const info = fromChat ? this.requireChat(state, runtime, grant) : session(state, runtime.id);
     const input = resolveReminder(ScheduleInput.parse(raw));
+    validateEvent(state, input, runtime);
     if (this.stopped || (!fromChat && !state.runtimes.store.matchesSchedule(runtime.state)))
       throw new PlanError(CHANGED);
     const remote = !!grant || remoteSession(info);
-    const context = remote ? { profile: "Telegram", access: "telegram" } : identity(runtime);
-    const route = this.route(state, info, input, undefined, grant);
+    const context = remote
+      ? {
+          profile: "Telegram",
+          access: "telegram",
+          ...(semantic(input) && { reviewId: identity(runtime).reviewId }),
+        }
+      : identity(runtime);
+    const route = this.route(state, info, runtime, input, undefined, grant);
     // Только доверенный шлюз передаёт тему, выбранную при создании задачи.
     if (remote && fromChat && threadId && route.binding) route.binding.threadId = threadId;
     // В чате бота возможны и ходы с компьютера. Для активации важен источник хода.
@@ -570,7 +722,7 @@ export class Planner implements PlannerChannels {
       id: randomUUID(),
       project: info.workdir === personalDir(state.env) ? "Личное" : basename(info.workdir),
       state: draft ? "draft" : "active",
-      nextAt: draft && delayMs ? null : next(input, now),
+      nextAt: draft && (delayMs || input.rule.type === "event") ? null : first(input, now),
       ...(draft && delayMs ? { draftDelayMs: delayMs } : {}),
       revision: 1,
       running: false,
@@ -610,10 +762,11 @@ export class Planner implements PlannerChannels {
       onListed: (task) => readSchedule(turn, task),
       reviewBinding: (task, input) => {
         const grant = turn?.grant;
-        const info = this.requireChat(state, runtime(), grant);
+        const rt = runtime();
+        const info = this.requireChat(state, rt, grant);
         if (task.sessionId !== info.id || !this.chatTaskAllowed(state, info, task, turn))
           throw new PlanError(STALE);
-        const binding = this.route(state, info, input, task, grant).binding;
+        const binding = this.route(state, info, rt, input, task, grant).binding;
         readSchedule(turn, task);
         return binding;
       },
@@ -630,7 +783,8 @@ export class Planner implements PlannerChannels {
     turn?: TelegramTurn,
   ) {
     if (!turn) return remoteSession(info) === (task.origin === "telegram");
-    if (task.deliveryIssue || task.sessionId !== info.id) return false;
+    if (task.deliveryIssue || task.sessionId !== info.id || localFileInPersonal(state, info, task))
+      return false;
     if (task.origin === "telegram") {
       if (task.binding?.threadId !== turn.threadId) return false;
       this.address(state, info, task, turn.grant);
@@ -756,7 +910,7 @@ export class Planner implements PlannerChannels {
         throw new PlanError(STALE);
       const run = this.store.claimNow(task, Date.now());
       if (!run) throw new PlanError(STALE);
-      this.launch(state, task, run.id);
+      this.launch(state, task, run.id, false, Date.now(), true);
     } else if (action === "delete") {
       if (!this.store.remove(id, change.revision)) throw new PlanError(STALE);
     } else {
@@ -774,12 +928,17 @@ export class Planner implements PlannerChannels {
         const info = session(state, task.sessionId);
         const runtime = chat ?? (await runtimeFor(state.runtimes, task.sessionId, info.workdir));
         if (runtime instanceof Response) throw new PlanError(STALE);
-        if (
-          !state.runtimes.store.matchesSchedule(runtime.state) ||
-          (task.origin !== "telegram" && !sameContext(runtime, task))
-        )
+        if (!state.runtimes.store.matchesSchedule(runtime.state) || !sameContext(runtime, task))
           throw new PlanError(CHANGED);
-        const route = this.route(state, info, input ?? task, task, input ? grant : undefined);
+        validateEvent(state, input ?? task, runtime);
+        const route = this.route(
+          state,
+          info,
+          runtime,
+          input ?? task,
+          task,
+          input ? grant : undefined,
+        );
         if (input) {
           if (
             review &&
@@ -797,6 +956,10 @@ export class Planner implements PlannerChannels {
             delete task.draftDelayMs;
           if (delayMs && task.state === "draft") task.draftDelayMs = delayMs;
           Object.assign(task, input);
+          if (task.origin === "telegram") {
+            if (semantic(input)) task.reviewId = identity(runtime).reviewId;
+            else delete task.reviewId;
+          }
         }
         task.delivery = route.delivery;
         if (route.binding) task.binding = route.binding;
@@ -820,10 +983,22 @@ export class Planner implements PlannerChannels {
         }
         if (action !== "edit") task.state = "active";
         task.nextAt =
-          task.state === "paused" || task.draftDelayMs ? null : (pendingOnce ?? next(task, now));
+          task.state === "paused" ||
+          task.draftDelayMs ||
+          (task.state === "draft" && task.rule.type === "event")
+            ? null
+            : (pendingOnce ?? first(task, now));
+        if (
+          task.state === "active" &&
+          task.rule.type === "event" &&
+          task.rule.source.type === "signal" &&
+          this.store.eventSignals(task.id).length
+        )
+          task.nextAt = now;
       }
       if (!this.store.update(task)) throw new PlanError(STALE);
     }
+    if (action !== "run") this.events.clear(id);
     this.changed(state);
   }
 
@@ -932,7 +1107,8 @@ export class Planner implements PlannerChannels {
       if (this.pending.size >= MAX_ACTIVE) break;
       if (task.nextAt !== null) this.startDue(state, task, now, task.nextAt <= this.missedThrough);
     }
-    this.changed(state);
+    if (due.every((t) => t.rule.type === "event")) this.arm(state);
+    else this.changed(state);
   }
 
   private startDue(state: ServerState, task: ScheduledTask, now: number, overdue: boolean) {
@@ -947,6 +1123,7 @@ export class Planner implements PlannerChannels {
           nextAt: target !== "revoked" && task.rule.type === "once" ? task.nextAt : null,
           ...(target === "revoked" && { deliveryIssue: "revoked" }),
         });
+        if (task.rule.type === "event") this.changed(state);
         return;
       }
     }
@@ -962,7 +1139,8 @@ export class Planner implements PlannerChannels {
     let invalid = false;
     if (task.rule.type !== "once") {
       try {
-        nextAt = next(task, now);
+        nextAt =
+          task.rule.type === "event" && task.rule.source.type === "signal" ? null : next(task, now);
       } catch {
         invalid = true;
       }
@@ -970,7 +1148,7 @@ export class Planner implements PlannerChannels {
     const duringRun = this.executing.get(task.sessionId);
     const run = this.store.claim(task, nextAt, now, duringRun);
     if (!run) return;
-    if (invalid || (overdue && task.miss === "skip")) {
+    if (invalid || (task.rule.type !== "event" && overdue && task.miss === "skip")) {
       this.store.finish(
         run.id,
         invalid ? "error" : "skipped",
@@ -979,17 +1157,89 @@ export class Planner implements PlannerChannels {
       return;
     }
     const background = outsideTurn(task) && state.runtimes.peek(task.sessionId)?.hasLiveTasks;
-    this.launch(state, task, run.id, !!blocker || !!duringRun || !!background);
+    this.launch(state, task, run.id, !!blocker || !!duringRun || !!background, now);
   }
 
-  private launch(state: ServerState, task: ScheduledTask, id: string, outside = false) {
-    const job = this.execute(state, task, id, outside)
+  private async checkEvent(
+    state: ServerState,
+    task: ScheduledTask,
+    runId: string,
+    outside: boolean,
+    now: number,
+    manual: boolean,
+  ) {
+    if (task.rule.type !== "event") return false;
+    let accept: () => void;
+    try {
+      const info = session(state, task.sessionId);
+      const runtime = await runtimeFor(state.runtimes, info.id, info.workdir);
+      if (runtime instanceof Response || !this.validContext(state, runtime, task))
+        throw new PlanError(CHANGED);
+      const { result, commit } = await this.events.poll(state, info, runtime, task, runId, now);
+      const matched = result.status === "match";
+      if (
+        !this.validContext(state, runtime, task) ||
+        state.reviewing.has(info.workdir) ||
+        (matched && !this.canStart(state, runtime, task))
+      )
+        throw new PlanError(CHANGED);
+      if (!matched) commit();
+      if (result.status === "empty" && !manual) {
+        this.store.quiet(runId);
+        return true;
+      }
+      if (!matched) {
+        this.store.finish(
+          runId,
+          result.status === "error" ? "error" : "skipped",
+          [result.detail, ...result.examples].join("\n").slice(0, 2048),
+        );
+        return false;
+      }
+      // task — снимок конкретного запуска. spec правила не меняется.
+      accept = () => {
+        if (!this.canStart(state, runtime, task) || state.reviewing.has(info.workdir))
+          throw new PlanError(CHANGED);
+        commit();
+      };
+      task.text = eventBody(task.text, task.kind, result);
+    } catch (error) {
+      const detail = deliveryError(error, problem(error));
+      if (this.events.backoff(state, task, runId, detail, now) && !manual) {
+        this.store.quiet(runId);
+        return true;
+      }
+      this.store.finish(runId, "error", detail);
+      return false;
+    }
+    await this.execute(state, task, runId, outside, accept, now);
+    return false;
+  }
+
+  private launch(
+    state: ServerState,
+    task: ScheduledTask,
+    id: string,
+    outside: boolean,
+    now: number,
+    manual = false,
+  ) {
+    let quiet = false;
+    const work =
+      task.rule.type === "event"
+        ? this.checkEvent(state, task, id, outside, now, manual).then((silent) => {
+            quiet = silent;
+          })
+        : this.execute(state, task, id, outside);
+    const job = work
       .catch(() => {
         console.warn("Luna: failed to record schedule result");
       })
       .finally(() => {
         this.pending.delete(job);
-        this.changed(state, task.sessionId);
+        const viewed = this.viewedChecks.delete(task.id);
+        if (quiet && !viewed && !manual) this.arm(state);
+        else this.changed(state, task.sessionId);
       });
     this.pending.add(job);
   }
@@ -1044,6 +1294,7 @@ export class Planner implements PlannerChannels {
     state: ServerState,
     task: ScheduledTask,
     runId: string,
+    accept?: () => void,
   ): Promise<PlannerResult> {
     const { sessionId } = task;
     const active = state.manager.get(sessionId);
@@ -1072,12 +1323,29 @@ export class Planner implements PlannerChannels {
         signal,
         task,
         timeoutMs: MAX_RUN_MS,
+        ...(accept && { acceptEvent: accept }),
         ...(sharedTask(info, task) ? { shared: true } : {}),
       }),
     );
   }
 
-  private async execute(state: ServerState, task: ScheduledTask, runId: string, outside: boolean) {
+  private async execute(
+    state: ServerState,
+    task: ScheduledTask,
+    runId: string,
+    outside: boolean,
+    accept?: () => void,
+    now = Date.now(),
+  ) {
+    // Фиксируем событие только после взятия блокировки и последней проверки доступа.
+    // Ошибка уже начавшегося задания не должна приводить к повторным действиям.
+    let accepted = false;
+    const commit =
+      accept &&
+      (() => {
+        accept();
+        accepted = true;
+      });
     // claim и резервирование выполняются синхронно до первого await.
     if (!outside) this.executing.set(task.sessionId, runId);
     let result: PlannerResult;
@@ -1096,14 +1364,20 @@ export class Planner implements PlannerChannels {
         // Отдельная запись видна в истории даже при отмене текущего хода.
         // Она не закрывает ход, не попадает в его ответ или в контекст модели.
         const notice = { level: "info", text: task.text };
-        runtime.session.append(LUNA_NOTICE, notice);
+        const append = () => runtime.session.append(LUNA_NOTICE, notice);
+        if (commit) {
+          state.log.transaction(() => {
+            commit();
+            append();
+          });
+        } else append();
         if (task.delivery !== "telegram") runtime.session.notify({ event: "notice", ...notice });
         result = { status: "ok", detail: "Напоминание сохранено в чате.", text: task.text };
       } else {
         result =
           task.origin === "telegram" && task.kind !== "reminder"
-            ? await this.restrictedRun(state, task, runId)
-            : await runScheduled(state, task, info.workdir, MAX_RUN_MS);
+            ? await this.restrictedRun(state, task, runId, commit)
+            : await runScheduled(state, task, info.workdir, MAX_RUN_MS, commit);
       }
     } catch (error) {
       result = {
@@ -1120,6 +1394,20 @@ export class Planner implements PlannerChannels {
         state.messageQueue.wake(task.sessionId);
         state.channels.sessionIdle(task.sessionId);
       }
+    }
+    // Сбой записи сообщения может откатить транзакцию после вызова commit().
+    if (commit && accepted && result.status === "error" && task.rule.type === "event") {
+      accepted =
+        task.rule.source.type === "signal"
+          ? !this.store.eventSignals(task.id).length
+          : !this.store.eventRecord(task.id)?.pending;
+    }
+    if (commit && !accepted && task.state === "active") {
+      if (result.status === "skipped") {
+        // Не опрашиваем сайт или диск раньше интервала, даже если чат был занят.
+        if (task.rule.type === "event" && task.rule.source.type === "signal")
+          this.store.postposeEvent(task.id, runId, now + 1000);
+      } else this.events.backoff(state, task, runId, result.detail, now);
     }
     const { status, detail, text } = result;
     if (status !== "ok" || !toTelegram(task.delivery)) {
@@ -1203,6 +1491,8 @@ export class Planner implements PlannerChannels {
 
   stop() {
     this.stopped = true;
+    this.suggestions.stop();
+    this.events.stop();
     this.waiting.clear();
     for (const controller of this.transfers.keys()) controller.abort();
     clearTimeout(this.timer);
@@ -1218,7 +1508,8 @@ export class Planner implements PlannerChannels {
     );
   }
 
-  private validContext(state: ServerState, runtime: SessionRuntime, task: ScheduledTask) {
+  /** Наблюдатель проверяет права независимо от занятости. Готовность к ходу проверяет canStart. */
+  validContext(state: ServerState, runtime: SessionRuntime, task: ScheduledTask) {
     if (task.sessionId !== runtime.id || this.manualChecks.get(task)?.() === false) return false;
     const info = session(state, runtime.id);
     const remote = task.origin === "telegram";
@@ -1228,16 +1519,62 @@ export class Planner implements PlannerChannels {
       remote !== (task.access === "telegram")
     )
       return false;
-    if (needsBinding(task)) this.route(state, info, task, task);
+    if (needsBinding(task)) this.route(state, info, runtime, task, task);
     return (
       !this.stopped &&
       state.runtimes.store.matchesSchedule(runtime.state) &&
       !runtime.state.plan &&
-      (remote || sameContext(runtime, task))
+      sameContext(runtime, task)
     );
   }
 
+  checkPreviewAccess(
+    state: ServerState,
+    info: SessionInfo,
+    runtime: SessionRuntime,
+    rule: EventRule | "suggest",
+  ) {
+    if (!remoteSession(info)) return;
+    if (rule !== "suggest") {
+      if (rule.source.type === "signal") return;
+      if (rule.source.type !== "file" && rule.condition.type !== "semantic") return;
+    }
+    const current = session(state, info.id);
+    if (!remoteSession(current) || current.workdir !== runtime.workdir)
+      throw new PlanError(CHANGED);
+    checkTelegramEvent(state, current, runtime, rule, this.address(state, current).id);
+  }
+
+  async previewEvent(state: ServerState, id: string, rule: EventRule, signal: AbortSignal) {
+    const info = session(state, id);
+    const runtime = await runtimeFor(state.runtimes, id, info.workdir);
+    if (this.stopped || runtime instanceof Response) throw new PlanError(CHANGED);
+    this.checkPreviewAccess(state, info, runtime, rule);
+    return this.events.preview(state, info, runtime, rule, signal);
+  }
+
+  emitEvent(state: ServerState, id: string, event: PlannerSignal) {
+    if (this.stopped) throw new PlanError(CHANGED);
+    session(state, id);
+    let accepted = 0;
+    const now = Date.now();
+    for (const task of this.store.forSession(id)) {
+      const { rule } = task;
+      if (
+        task.state === "active" &&
+        rule.type === "event" &&
+        rule.source.type === "signal" &&
+        rule.source.name === event.name &&
+        this.store.emitEvent(task.id, id, event.id, event.text, now, event.name)
+      )
+        accepted++;
+    }
+    if (accepted) this.arm(state);
+    return accepted;
+  }
+
   async settled() {
+    await this.suggestions.settled();
     while (this.pending.size || this.waiting.size)
       await Promise.allSettled([...this.pending, ...this.waiting.values()]);
   }
@@ -1253,6 +1590,7 @@ function readable(state: ServerState, id: string) {
 }
 
 export function plannerRoutes(app: Hono, state: ServerState) {
+  state.planner.suggestions.register(app, state, session);
   app.get("/planner/count", (c) =>
     c.json({
       count: state.log.planner().count((id) => readable(state, id), c.req.query("active") === "1"),
@@ -1267,6 +1605,7 @@ export function plannerRoutes(app: Hono, state: ServerState) {
     if (!filter.success) return c.json({ error: "bad_request" }, 400);
     const channel = filter.data;
     const snapshot = state.log.planner().list();
+    state.planner.observeTasks(snapshot.tasks);
     const visible = new Map<string, boolean>();
     function canRead({ sessionId }: { sessionId: string }) {
       if (!visible.has(sessionId)) {
@@ -1300,7 +1639,33 @@ export function plannerRoutes(app: Hono, state: ServerState) {
     } catch {
       return c.json({ error: "not_found" }, 404);
     }
-    return c.json({ tasks: state.log.planner().forSession(c.req.param("id")) });
+    return c.json({
+      tasks: state.planner.observeTasks(state.log.planner().forSession(c.req.param("id"))),
+    });
+  });
+  app.post("/sessions/:id/schedules/preview", async (c) => {
+    const parsed = EventRule.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "bad_request" }, 400);
+    try {
+      return c.json(
+        await state.planner.previewEvent(state, c.req.param("id"), parsed.data, c.req.raw.signal),
+      );
+    } catch (error) {
+      return c.json({
+        status: "error",
+        detail: deliveryError(error, problem(error)),
+        examples: [],
+      });
+    }
+  });
+  app.post("/sessions/:id/schedules/emit", async (c) => {
+    const parsed = PlannerSignal.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "bad_request" }, 400);
+    try {
+      return c.json({ accepted: state.planner.emitEvent(state, c.req.param("id"), parsed.data) });
+    } catch {
+      return c.json({ error: "schedule_conflict" }, 409);
+    }
   });
   app.post("/sessions/:id/schedules", async (c) => {
     const parsed = ScheduleInput.safeParse(await c.req.json().catch(() => null));

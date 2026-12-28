@@ -15,7 +15,9 @@ export class ActivityTracker {
   constructor(
     private readonly sessionId: string,
     private readonly log: EventLog,
+    recover = true,
   ) {
+    if (!recover) return;
     for (const row of log.activity(sessionId)) {
       // После аварийного выхода нет исполняющегося процесса, ожидающего отмены.
       const run: AgentRun = active(row) ? { ...row, status: "error", endedAt: Date.now() } : row;

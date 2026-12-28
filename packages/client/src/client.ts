@@ -23,6 +23,8 @@ import {
   type CommandInfo,
   type CommandResultWire,
   ConversationFork,
+  EventPreview,
+  EventRule,
   ExtensionChange,
   ExtensionList,
   ImportReview,
@@ -42,6 +44,7 @@ import {
   OcrStatus,
   type Permissions,
   PlannerData,
+  PlannerSignal,
   PluginAction,
   PluginChange,
   PluginInspect,
@@ -77,6 +80,8 @@ import {
   ScheduleChange,
   ScheduledTask,
   ScheduleInput,
+  ScheduleSuggestion,
+  ScheduleSuggestionRequest,
   ServiceRequest,
   ServiceState,
   SessionStatusRow,
@@ -768,6 +773,88 @@ export class LunaClient {
   async sessionSchedules(id: string): Promise<ScheduledTask[]> {
     const data = await this.json("GET", `/sessions/${seg(id)}/schedules`);
     return validated(PlannerData.shape.tasks, data.tasks, "session schedules");
+  }
+
+  /** Только по запросу пользователя. Даже при delivery=telegram/both получателя выбирают отдельно. */
+  async suggestSchedule(
+    id: string,
+    phrase: string,
+    zone: string,
+    signal?: AbortSignal,
+  ): Promise<ScheduleInput> {
+    const input = ScheduleSuggestionRequest.safeParse({ phrase, zone });
+    if (!input.success || !id.trim()) {
+      const detail = "Выберите чат, укажите часовой пояс и фразу до 1000 символов.";
+      throw new ServerError(detail, { code: "bad_request", detail });
+    }
+    try {
+      const data = await this.json(
+        "POST",
+        `/sessions/${seg(id)}/schedules/suggest`,
+        { body: input.data },
+        65_000,
+        signal,
+      );
+      const parsed = ScheduleSuggestion.safeParse(data);
+      if (parsed.success && parsed.data.zone === input.data.zone && !signal?.aborted)
+        return parsed.data;
+    } catch (error) {
+      if (
+        !signal?.aborted &&
+        error instanceof ServerError &&
+        error.status &&
+        error.status >= 400 &&
+        error.code
+      ) {
+        const detail =
+          error.detail ??
+          (error.status === 401
+            ? "Нет доступа к серверу Luna."
+            : "Сервер Luna не смог разобрать фразу.");
+        throw new ServerError(detail, { code: error.code, status: error.status, detail });
+      }
+    }
+    // Не передаём UI тело некорректного ответа или причину отмены.
+    const cancelled = signal?.aborted;
+    const detail = cancelled
+      ? "Разбор отменён."
+      : "Не удалось получить предложение от сервера Luna.";
+    throw new ServerError(detail, {
+      code: cancelled ? "schedule_cancelled" : "schedule_unavailable",
+      detail,
+    });
+  }
+
+  async previewEvent(id: string, rule: EventRule, signal?: AbortSignal): Promise<EventPreview> {
+    const body = validated(EventRule, rule, "event");
+    return validated(
+      EventPreview,
+      await this.json(
+        "POST",
+        `/sessions/${seg(id)}/schedules/preview`,
+        { body },
+        body.condition.type === "semantic" ? 85_000 : 30_000,
+        signal,
+      ),
+      "event preview",
+    );
+  }
+
+  async emitEvent(id: string, event: PlannerSignal): Promise<number> {
+    const body = validated(PlannerSignal, event, "signal");
+    const { status, text } = await this.requestText("POST", `/sessions/${seg(id)}/schedules/emit`, {
+      body,
+    });
+    if (status < 200 || status >= 300)
+      throw new ServerError("missing event receipt from the Luna server");
+    const data = decode(text, "event receipt", status);
+    if (
+      typeof data.accepted !== "number" ||
+      !Number.isSafeInteger(data.accepted) ||
+      data.accepted < 0
+    )
+      throw new ServerError("malformed event receipt from the Luna server");
+    return data.accepted;
   }
 
   async createSchedule(id: string, input: ScheduleInput): Promise<ScheduledTask> {

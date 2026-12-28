@@ -341,6 +341,159 @@ test("устаревшая кнопка не меняет задачу, удал
   expect(await command(remove)).toContain("устарел");
 });
 
+test("D9.3 · длинные адреса не обрезают страницы и кнопки общего списка", async () => {
+  const urls = [1, 2, 3].map((i) => `https://example.com/${"a".repeat(1750)}/${i}`);
+  for (const [index, url] of urls.entries())
+    await create(`Лента ${index + 1}`, {
+      rule: {
+        type: "event",
+        source: { type: "web", url, mode: "posts" },
+        intervalSeconds: 900,
+        condition: { type: "always" },
+      },
+    });
+  const seen = new Set<string>();
+  let page = await command("/pause");
+  for (let i = 1; i <= urls.length; i++) {
+    expect(page.length).toBeLessThanOrEqual(3400);
+    expect(page).toContain(`${i}/3`);
+    const matches = urls.filter((url) => page.includes(url));
+    expect(matches).toHaveLength(1);
+    for (const url of matches) seen.add(url);
+    const entries = buttons.filter((b) => b.row === "browse");
+    expect(entries).toHaveLength(1);
+    expect(page).toContain(entries[0]?.label ?? "");
+    if (i < urls.length) page = await command(button("Далее"));
+  }
+  expect(seen.size).toBe(3);
+  expect(await command(button("Назад"))).toContain("2/3");
+  const detail = await command(button("Лента"));
+  expect(detail).toContain("https://example.com/");
+  expect(button("Пауза")).toBeTruthy();
+});
+
+test("D9.3 · нумерация страницы не меняет проверку закрытого заголовка события", async () => {
+  await create("токен,пример", {
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Сборка готова" },
+      intervalSeconds: 60,
+      condition: { type: "always" },
+    },
+  });
+  const page = await command("/planner");
+  expect(page).toContain("Откройте задачу в Luna");
+  expect(page).not.toContain("пример");
+  expect(buttons.some((button) => button.row === "browse")).toBe(false);
+});
+
+test("D9.3 · у смыслового поручения до подтверждения видна передача данных, секреты скрыты", async () => {
+  const rule = {
+    type: "event",
+    source: { type: "signal", name: "Сборка" },
+    intervalSeconds: 60,
+    condition: { type: "semantic", text: "Пройдены все тесты" },
+  } as const;
+  const task = await create("Анализ", { kind: "agent", rule });
+  store().update({ ...task, state: "draft" });
+  for (const text of ["токен,пример", "пароль=пример", "пример\u202e", "/Users/пример/личное"]) {
+    await create("Скрыто", { rule: { ...rule, condition: { type: "semantic", text } } });
+  }
+  const list = await command("/planner");
+  expect(list).toContain("по смыслу");
+  expect(list).toContain(rule.condition.text);
+  expect(list).not.toMatch(/Скрыто|пример/);
+  expect(list).toContain("без истории и инструментов");
+  expect(buttons.filter((b) => b.row === "browse")).toHaveLength(1);
+  const review = await command(button(task.title));
+  expect(review.match(/Модель чата/g)).toHaveLength(1);
+  for (const part of [
+    "Модель чата",
+    "фрагменты новых данных",
+    "без истории и инструментов",
+    "только при совпадении",
+  ])
+    expect(review).toContain(part);
+  const approve = button("Подтвердить");
+  expect(approve).not.toContain(rule.condition.text);
+  allowed = false;
+  await command(approve);
+  expect(store().get(task.id)?.state).toBe("draft");
+  expect(sent).toHaveLength(0);
+});
+
+test("D9.3 · скрытый ключ API не попадает в список и кнопки Telegram", async () => {
+  for (const text of ["Ключ API: DEMO-VALUE", "API key: DEMO-VALUE"]) {
+    await create("Скрыто", {
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "Build" },
+        intervalSeconds: 60,
+        condition: { type: "semantic", text },
+      },
+    });
+  }
+  const page = await command("/planner");
+  expect(page.match(/Откройте задачу в Luna/g)).toHaveLength(2);
+  expect(page).not.toMatch(/Скрыто|DEMO-VALUE/);
+  expect(buttons.some((b) => b.row === "browse")).toBe(false);
+});
+
+test("D9.3 · Telegram учитывает заголовок карточки и не даёт подтвердить обрезанный текст", async () => {
+  const task = await create("Сборка", {
+    text: "x",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "Build" },
+      intervalSeconds: 60,
+      condition: { type: "semantic", text: "Готов выпуск" },
+    },
+  });
+  const draft = { ...task, state: "draft" as const };
+  expect(store().update(draft)).toBe(true);
+  const start = await detail(task.title);
+  const text = "я".repeat(3400 - start.length + 1);
+  expect(store().update({ ...draft, revision: 2, text })).toBe(true);
+  const full = await detail(task.title);
+  expect(full).toHaveLength(3400);
+  expect(full).toContain(text);
+  expect(button("Подтвердить")).toBeTruthy();
+  expect(store().update({ ...draft, revision: 3, text: `${text}я` })).toBe(true);
+  expect(await detail(task.title)).toContain("в Luna на компьютере");
+  expect(buttons.map((b) => b.data)).toEqual(["/planner"]);
+  expect(store().get(task.id)?.state).toBe("draft");
+});
+
+test("D9.3 · Telegram показывает фильтр файла, подтверждение привязано к теме и ревизии", async () => {
+  const task = await create("Макеты", {
+    rule: {
+      type: "event",
+      source: {
+        type: "file",
+        folder: "assets",
+        pattern: "*.psd",
+        event: "created",
+        recursive: true,
+      },
+      intervalSeconds: 120,
+      condition: { type: "any", text: "Обложка, титул" },
+    },
+  });
+  store().update({ ...task, state: "draft", nextAt: null });
+  const list = await command("/confirm");
+  expect(list).toContain("assets/**/*.psd");
+  expect(list).toContain("Обложка, титул");
+  expect(await command(button(task.title))).toContain("120 с");
+  const approve = button("Подтвердить");
+  expect(approve).not.toContain("assets");
+  expect(await command(approve, { threadId: 99 })).toContain("устарел");
+  expect(store().get(task.id)?.state).toBe("draft");
+  expect(await command(approve)).toContain("подтверждено");
+  expect(await command(approve)).toContain("устарел");
+  expect(store().get(task.id)).toMatchObject({ state: "active", revision: 3, rule: task.rule });
+  expect(sent).toEqual([]);
+});
+
 test("выбор Telegram сохраняет время, ручной запуск доставляет один раз и не дублирует баннер", async () => {
   const task = await create("Поставка");
   await detail(task.title);
