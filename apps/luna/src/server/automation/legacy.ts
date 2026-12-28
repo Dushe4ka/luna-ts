@@ -34,17 +34,57 @@ export function projectLegacy(input: ScheduledTask): AutomationVersion {
   const task = resolveReminder(input);
   const { rule, delivery = "local" } = task;
   const nodes: AutomationNode[] = [];
-  function add(nodeId: string, type: string, config: Record<string, unknown>) {
-    nodes.push(AutomationNode.parse({ nodeId, type, config, version: 1, inputs: {} }));
+  function add(
+    nodeId: string,
+    type: string,
+    config: Record<string, unknown>,
+    inputs: AutomationNode["inputs"] = {},
+  ) {
+    nodes.push(AutomationNode.parse({ nodeId, type, config, version: 1, inputs }));
   }
   if (rule.type === "event") {
     const { type, ...source } = rule.source;
     add("source", type, { ...source, intervalSeconds: rule.intervalSeconds });
-    if (rule.condition.type !== "always")
-      add("condition", rule.condition.type === "semantic" ? "semantic" : "filter", {
-        legacyCondition: rule.condition,
-      });
-    add("batch", "collect", { window: { kind: "batch" } });
+    const file = rule.source;
+    let textNode = "source";
+    if (
+      rule.condition.type !== "always" &&
+      file.type === "file" &&
+      file.event !== "deleted" &&
+      !file.recursive &&
+      !/[?*[]/.test(file.pattern)
+    ) {
+      const path =
+        file.folder === "." ? file.pattern : `${file.folder.replaceAll("\\", "/")}/${file.pattern}`;
+      add("document", "read", { path });
+      textNode = "document";
+    }
+    const text = { kind: "field" as const, nodeId: textNode, field: "text", default: "" };
+    if (rule.condition.type === "semantic") {
+      const label = type === "signal" ? "name" : type === "web" ? "title" : "path";
+      add(
+        "semantic",
+        "semantic",
+        { prompt: rule.condition.text },
+        {
+          label: { kind: "field", nodeId: "source", field: label },
+          text,
+        },
+      );
+      add(
+        "condition",
+        "filter",
+        {},
+        { condition: { kind: "field", nodeId: "semantic", field: "value" } },
+      );
+    } else if (rule.condition.type !== "always") {
+      add("condition", "filter", { condition: { event: rule } }, { text });
+    }
+    // Ошибка чтения или модели не должна привести к доставке пустой группы.
+    add("batch", "collect", {
+      window: { kind: "batch" },
+      ...(rule.condition.type !== "always" ? { strict: true } : {}),
+    });
   } else if (task.draftDelayMs) {
     add("source", "delay", { seconds: task.draftDelayMs / 1000, rule });
   } else add("source", "schedule", { rule });
@@ -384,6 +424,20 @@ export class LegacyAutomation {
           : source.type === "signal"
             ? source.config.name === old.config.name
             : sourceFingerprint(source) === sourceFingerprint(old));
+      // Наблюдатель передаёт ссылку без текста. Для маски или подкаталогов
+      // нельзя подменять проверку содержимого поиском только по имени.
+      if (
+        same &&
+        task.rule.type === "event" &&
+        task.rule.source.type === "file" &&
+        task.rule.source.event !== "deleted" &&
+        task.rule.condition.type !== "always"
+      ) {
+        const filterId = task.rule.condition.type === "semantic" ? "semantic" : "condition";
+        const text = nodes.find((n) => n.nodeId === filterId)?.inputs.text;
+        if (text?.kind === "field" && text.nodeId === source.nodeId && text.field === "text")
+          conflict("legacy_file_content");
+      }
       if (
         (cancel !== undefined &&
           (same || !remainder.blocked || cancel !== remainder.fingerprint)) ||

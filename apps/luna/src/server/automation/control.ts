@@ -13,6 +13,7 @@ import {
   selectPorts,
 } from "@luna/core";
 import type { AutomationItem, AutomationNode, AutomationValue } from "@luna/protocol";
+import { matchLegacyEvent } from "./legacy-condition.ts";
 
 type Frame =
   | { kind: "loop"; id: string; index: number; stop: boolean }
@@ -110,10 +111,14 @@ export class AutomationControl {
     const joinPending = false;
     let abort: { stepId: string; generation: number }[] = [];
     if (node.type === "if" || node.type === "filter") {
-      const ok = checkCondition(
-        (node.config.condition ?? inputs.condition) as AutomationCondition,
-        (key) => inputs[key] ?? null,
-      );
+      const condition = node.config.condition;
+      const ok =
+        node.type === "filter" && condition && typeof condition === "object" && "event" in condition
+          ? matchLegacyEvent(condition.event, step.input, inputs.text)
+          : checkCondition(
+              (condition ?? inputs.condition) as AutomationCondition,
+              (key) => inputs[key] ?? null,
+            );
       ports = [node.type === "if" ? (ok ? "yes" : "no") : ok ? "out" : "skip"];
     }
     const outgoing = plan.next.get(node.nodeId) ?? [];

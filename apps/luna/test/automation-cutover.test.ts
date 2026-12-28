@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalPath, EventLog, toAbsPath } from "@luna/core";
+import { canonicalPath, EventLog, FakeProvider, toAbsPath } from "@luna/core";
 import { AutomationVersion, type ScheduledTask, scheduleLocal } from "@luna/protocol";
 import { shutdown } from "../src/server/app.ts";
 import { LegacyAutomation, projectLegacy } from "../src/server/automation/legacy.ts";
@@ -13,7 +13,8 @@ import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 let root: ReturnType<typeof makeEnv>,
   app: ReturnType<typeof makeApp>,
   service: AutomationService,
-  legacy: LegacyAutomation;
+  legacy: LegacyAutomation,
+  fake: FakeProvider | undefined;
 const sid = "chat",
   id = "old",
   due = Date.UTC(2034, 2, 4, 9, 12, 13, 456);
@@ -41,7 +42,11 @@ function task(extra: Partial<ScheduledTask> = {}): ScheduledTask {
 }
 beforeEach(() => {
   root = makeEnv("cutover-");
-  app = makeApp({ ...root.env, LUNA_AUTOMATIONS_V1: "1" });
+  fake = undefined;
+  app = makeApp(
+    { ...root.env, LUNA_AUTOMATIONS_V1: "1" },
+    { wrap: (provider) => fake ?? provider },
+  );
   app.state.log.create(toAbsPath(canonicalPath(root.tmp)), { id: sid });
   if (!app.state.automations) throw Error("disabled");
   service = app.state.automations;
@@ -282,7 +287,7 @@ for (const decision of ["verified", "abandon"] as const)
     expect(legacy.convert(id, current.revision, grant).version).toBe(1);
   });
 
-test("подтверждение ровно в срок разового запуска сохраняет миллисекунды", () => {
+test("подтверждение ровно в срок разового запуска сохраняет миллисекунды", async () => {
   const { log } = app.state;
   log.planner().create(task());
   const grant = save(task());
@@ -294,6 +299,9 @@ test("подтверждение ровно в срок разового зап�
         db.query("SELECT at FROM automation_wakes WHERE kind='schedule'").get(),
       ),
     ).toEqual({ at: due });
+    app.state.planner.tick(app.state, due);
+    await drain();
+    expect(notices()).toHaveLength(1);
   } finally {
     now.mockRestore();
   }
@@ -368,7 +376,7 @@ test("повтор начался первым, закрытие прежней 
   expect(store.retry(run.id, 2)).toBe(false);
 });
 
-test("повторяющийся срок переносится без пересчёта от момента публикации", () => {
+test("повторяющийся срок переносится без пересчёта от момента публикации", async () => {
   const { log } = app.state,
     t = task({ rule: { type: "cron", cron: "0 9 * * *" } });
   log.planner().create(t);
@@ -376,6 +384,15 @@ test("повторяющийся срок переносится без пере
   legacy.convert(id, 1, grant);
   expect(log.automationStore((db) => db.query("SELECT at FROM automation_wakes").get())).toEqual({
     at: due,
+  });
+  app.state.planner.tick(app.state, due - 1);
+  await drain();
+  expect(notices()).toHaveLength(0);
+  app.state.planner.tick(app.state, due);
+  await drain();
+  expect(notices()).toHaveLength(1);
+  expect(log.automationStore((db) => db.query("SELECT at FROM automation_wakes").get())).toEqual({
+    at: Date.UTC(2034, 2, 5, 9),
   });
 });
 
@@ -452,4 +469,141 @@ test("без флага не открываются маршруты перех�
     await shutdown(disabled);
     cleanup(local.tmp);
   }
+});
+
+async function drain() {
+  for (let i = 0; i < 12; i++) await new Promise<void>((done) => setImmediate(done));
+}
+function notices() {
+  return app.state.log.records(sid).filter((r) => r.type === "luna_notice");
+}
+
+for (const [type, text, miss, hit] of [
+  ["contains", "счёт, готов", "счет готов", "СЧЕТ,   готов"],
+  ["all", "build,готов", "build", "ГОТОВ"],
+  ["any", "ошибка,сбой", "норма", "СБОЙ"],
+] as const)
+  test(`фильтр D9.3 ${type} пропускает только совпавший сигнал`, async () => {
+    const { planner, log } = app.state;
+    const t = task({
+      nextAt: null,
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "build" },
+        condition: { type, text },
+        intervalSeconds: 60,
+      },
+    });
+    log.planner().create(t);
+    const grant = save(t);
+    expect(service.validate(sid, grant.draftId, grant).valid).toBe(true);
+    legacy.convert(id, 1, grant);
+    for (const [eventId, body, count] of [
+      ["1", miss, 0],
+      ["2", hit, 1],
+    ] as const) {
+      expect(planner.emitEvent(app.state, sid, { id: eventId, name: "build", text: body })).toBe(1);
+      planner.tick(app.state, Date.now());
+      await drain();
+      expect(notices()).toHaveLength(count);
+    }
+    expect(
+      log.automationStore((db) =>
+        db
+          .query(
+            "SELECT status FROM automation_steps WHERE json_extract(body,'$.nodeId')='condition' ORDER BY seq",
+          )
+          .all(),
+      ),
+    ).toEqual([{ status: "skipped" }, { status: "succeeded" }]);
+  });
+test("semantic D9.3 передаёт данные модели и доставляет только при true", async () => {
+  const { log } = app.state;
+  const t = task({
+    nextAt: null,
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "build" },
+      condition: { type: "semantic", text: "Сборка завершена?" },
+      intervalSeconds: 60,
+    },
+  });
+  log.planner().create(t);
+  legacy.convert(id, 1, save(t));
+  for (const [eventId, text, value] of [
+    ["negative", "в процессе", false],
+    ["positive", "готово", true],
+  ] as const) {
+    const itemId = createHash("sha256")
+      .update(JSON.stringify(["build", eventId]))
+      .digest("hex");
+    fake = new FakeProvider([
+      FakeProvider.text(JSON.stringify([{ id: itemId, value, reason: "проверка" }])),
+    ]);
+    expect(app.state.planner.emitEvent(app.state, sid, { name: "build", id: eventId, text })).toBe(
+      1,
+    );
+    await finishRuns();
+    const request = JSON.stringify(fake.requests.at(-1));
+    expect(request).toContain("Сборка завершена?");
+    expect(request).toContain(text);
+    expect(notices()).toHaveLength(value ? 1 : 0);
+  }
+});
+
+test("CSV D9.3 сравнивает содержимое файла строго выше порога", async () => {
+  const t = task({
+    rule: {
+      type: "event",
+      source: {
+        type: "file",
+        folder: ".",
+        pattern: "sales.csv",
+        event: "written",
+        recursive: false,
+      },
+      condition: { type: "csv", threshold: 10 },
+      intervalSeconds: 10,
+    },
+  });
+  app.state.log.planner().create(t);
+  const ref = legacy.convert(id, 1, save(t));
+  for (const [actual, count] of [
+    [90, 0],
+    [89, 1],
+  ] as const) {
+    writeFileSync(join(root.tmp, "sales.csv"), `Город;План;Факт\nОмск;100;${actual}`);
+    service.action(sid, ref.automationId, {
+      action: "run",
+      requestId: `csv${actual}`,
+      expectedRevision: ref.revision,
+      items: [{ id: "item", fields: { path: "sales.csv" } }],
+    });
+    await finishRuns();
+    expect(notices()).toHaveLength(count);
+  }
+});
+
+async function finishRuns() {
+  await drain();
+  for (let i = 0; i < 100; i++) {
+    if (
+      !app.state.log.automationStore((db) =>
+        db.query("SELECT 1 FROM automation_runs WHERE finishedAt IS NULL").get(),
+      )
+    )
+      return;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  throw Error("Запуск не завершился");
+}
+
+test("переход не теряет фильтр содержимого, если маска не даёт права read на конкретный файл", () => {
+  const t = files();
+  if (t.rule.type !== "event") throw Error("event");
+  t.rule.condition = { type: "contains", text: "важно" };
+  app.state.log.planner().create(t);
+  const grant = save(t);
+  expect(() => legacy.convert(id, 1, grant)).toThrow("legacy_file_content");
+  expect(app.state.log.planner().get(id)).toEqual(t);
 });
