@@ -1,5 +1,5 @@
 /** Сравнение в двух отдельных процессах. Нужны только локальный тег и установленные зависимости. */
-import { execFileSync } from "node:child_process";
+
 import {
   copyFileSync,
   existsSync,
@@ -12,26 +12,51 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { toAbsPath } from "../../packages/core/src/platform/paths.ts";
+import { runArgv } from "../../packages/core/src/platform/process.ts";
 
 const root = resolve(import.meta.dir, "../..");
-const temp = mkdtempSync(join(tmpdir(), "luna-automations-"));
+export function p95(ms: readonly number[]): number {
+  if (ms.length < 20 || ms.some((x) => !Number.isFinite(x) || x < 0))
+    throw Error("Для p95 нужно ≥20 корректных задержек");
+  return [...ms].sort((a, b) => a - b)[Math.ceil(ms.length * 0.95) - 1] as number;
+}
+
+async function run(cwd: string, argv: string[], home: string, env: Record<string, string> = {}) {
+  const result = await runArgv(argv, {
+    cwd: toAbsPath(cwd),
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, "config"),
+      XDG_STATE_HOME: join(home, "state"),
+      LUNA_DB: join(home, "luna.db"),
+      ...env,
+    },
+    timeoutMs: 120000,
+    stderr: "separate",
+    maxOutput: 16 * 1024 * 1024,
+  });
+  if (result.exitCode !== 0 || result.truncated || result.timedOut)
+    throw Error(`${result.stderrText} ${result.output}`);
+  return result.output;
+}
 const baseline = "desktop-v0.1.18";
-function prepare(dir: string, base: boolean) {
+async function prepare(temp: string, dir: string, base: boolean) {
   mkdirSync(dir, { recursive: true });
   const paths = ["apps/luna", "packages", "package.json", "tsconfig.json"];
   if (base) {
     const archive = join(temp, "base.tar");
-    execFileSync("git", ["archive", "--format=tar", "-o", archive, baseline, ...paths], {
-      cwd: root,
-    });
-    execFileSync("tar", ["-xf", archive, "-C", dir]);
+    await run(root, ["git", "archive", "--format=tar", "-o", archive, baseline, ...paths], temp);
+    await run(root, ["tar", "-xf", archive, "-C", dir], temp);
   } else {
-    const files = execFileSync(
-      "git",
-      ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...paths],
-      { cwd: root, maxBuffer: 16 * 1024 * 1024 },
+    const files = (
+      await run(
+        root,
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...paths],
+        temp,
+      )
     )
-      .toString()
       .split("\0")
       .filter(Boolean);
     for (const file of files) {
@@ -130,34 +155,53 @@ console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,passiveCpuUs,w
 }finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);}
 });
 `;
-try {
-  for (const which of ["base", "candidate"]) {
-    const dir = join(temp, which);
-    prepare(dir, which === "base");
-    const test = join(dir, "apps/luna/test/measure.test.ts");
-    writeFileSync(test, fixture);
-    for (const waits of which === "base" ? ["empty", "0"] : ["empty", "0", "1"]) {
-      const times = process.argv.includes("--series") ? 3 : 1;
-      for (let series = 1; series <= times; series++) {
-        const out = execFileSync(process.execPath, ["test", test], {
-          cwd: dir,
-          encoding: "utf8",
-          env: {
-            WAITS: waits,
-            HOME: dir,
-            PATH: process.env.PATH,
-            CANDIDATE: which === "base" ? "0" : "1",
-          },
-        });
-        console.log(
-          which,
-          waits === "empty" ? "empty" : waits === "1" ? "workflows" : "reminders",
-          series,
-          out.trim(),
+// --latency [--series] измеряет серверные вызовы без сокета и UI.
+if (import.meta.main) {
+  const temp = mkdtempSync(join(tmpdir(), "luna-automations-"));
+  const latency = process.argv.includes("--latency");
+  const times = process.argv.includes("--series") ? 3 : 1;
+  try {
+    const versions = ["base", "candidate"];
+    for (const which of versions) {
+      const dir = join(temp, which);
+      await prepare(temp, dir, which === "base");
+      if (latency) {
+        mkdirSync(join(dir, "scripts/ci"), { recursive: true });
+        for (const name of ["automation-bench.ts", "automation-bench.test.ts"])
+          copyFileSync(join(import.meta.dir, name), join(dir, "scripts/ci", name));
+      } else writeFileSync(join(dir, "apps/luna/test/measure.test.ts"), fixture);
+    }
+    for (let series = 1; series <= times; series++) {
+      for (const which of series % 2 ? versions : [...versions].reverse()) {
+        const dir = join(temp, which);
+        const test = join(
+          dir,
+          latency ? "scripts/ci/automation-bench.test.ts" : "apps/luna/test/measure.test.ts",
         );
+        for (const waits of latency
+          ? ["latency"]
+          : which === "base"
+            ? ["empty", "0"]
+            : ["empty", "0", "1"]) {
+          const home = mkdtempSync(join(temp, "home-"));
+          const out = await run(dir, [process.execPath, "test", test], home, {
+            WAITS: waits,
+            CANDIDATE: which === "base" ? "0" : "1",
+            LUNA_BENCH_LATENCY: latency ? "1" : "0",
+          });
+          const lines = out.split("\n").filter((line) => line.startsWith("BENCH "));
+          if (lines.length !== (latency ? 3 : 1)) throw Error(`Неполная серия: ${out}`);
+          for (const line of lines)
+            console.log(
+              which,
+              waits === "0" ? "reminders" : waits === "1" ? "workflows" : waits,
+              series,
+              line,
+            );
+        }
       }
     }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
-} finally {
-  rmSync(temp, { recursive: true, force: true });
 }
