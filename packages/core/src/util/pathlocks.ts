@@ -2,6 +2,15 @@
 export class PathLocks {
   private readonly tails = new Map<string, Promise<void>>();
 
+  /** Те же ключи root:rel, что у инструментов агента. Оба пути переноса берём сразу. */
+  holdPaths<T>(root: string, paths: readonly string[], signal: AbortSignal, fn: () => Promise<T>) {
+    const keys = paths.map((path) => `${root}:${path.replaceAll("\\", "/")}`);
+    return this.hold(keys, async () => {
+      signal.throwIfAborted();
+      return fn();
+    });
+  }
+
   async hold<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
     const unique = [...new Set(keys)].sort();
     const previous = unique.map((k) => this.tails.get(k) ?? Promise.resolve());

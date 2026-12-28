@@ -87,7 +87,11 @@ export class OcrService {
     for (const job of this.jobs.values()) job.controller.abort();
     await Promise.allSettled([...this.jobs.values()].map((job) => job.done));
   }
-  private job<T>(id: string, request: Request, work: (signal: AbortSignal) => Promise<T>) {
+  private job<T>(
+    id: string,
+    request: Pick<Request, "signal">,
+    work: (signal: AbortSignal) => Promise<T>,
+  ) {
     if (this.stopping || this.changing || this.jobs.has(id) || (id && this.jobs.size >= 3))
       throw busy();
     const controller = new AbortController();
@@ -130,6 +134,48 @@ export class OcrService {
     const key = (revision: string, page: number) =>
       ocrCacheKey(revision, page, settings.languages, sha256);
     return { ...settings, sha256, key };
+  }
+
+  /** Только локальные байты из Workspace. Пробный запуск не заполняет кеш чата.
+   * Для PDF растеризацию предоставляет доверенный хост, как при выборе страницы. */
+  automation(
+    id: string,
+    renderPdf?: (bytes: Buffer, page: number, signal: AbortSignal) => Promise<Uint8Array>,
+  ) {
+    return (bytes: Buffer, format: "pdf" | "png" | "jpeg", page: number, signal: AbortSignal) =>
+      this.job(id, { signal }, async (activeSignal) => {
+        activeSignal.throwIfAborted();
+        const { languages, sha256 } = await this.active();
+        const type = format === "pdf" ? "application/pdf" : `image/${format}`;
+        if (
+          !Number.isSafeInteger(page) ||
+          page < 1 ||
+          page > (await countPages([bytes], type, activeSignal))
+        )
+          throw invalid();
+        const { createOcrProvider, OCR_MAX_PIXELS } = await import("../materials/ocr/provider.ts");
+        let png: Uint8Array;
+        if (format === "pdf") {
+          if (!renderPdf)
+            throw new OcrFailure("ocr_unavailable", "Нет локального обработчика страниц PDF.");
+          png = await renderPdf(bytes, page, activeSignal);
+        } else {
+          png = await new Bun.Image(bytes, { maxPixels: OCR_MAX_PIXELS }).png().bytes();
+        }
+        activeSignal.throwIfAborted();
+        const provider = createOcrProvider({
+          enabled: true,
+          packPath: this.pack.path,
+          trustedSha256: [sha256],
+        });
+        const { text, lowConfidence } = await provider.recognize(
+          { page, png },
+          languages,
+          activeSignal,
+        );
+        activeSignal.throwIfAborted();
+        return { text, lowConfidence };
+      });
   }
   pages(state: ServerState, id: string, source: OcrSource, request: Request) {
     return this.job(id, request, async (signal) => {
