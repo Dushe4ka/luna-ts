@@ -215,6 +215,114 @@ function Statistics({ store }: { store: EditorTools["store"] }) {
 }
 
 type Filters = Omit<AutomationHistoryFilter, "runId" | "preview">;
+function HeldSummaries({
+  store,
+  details,
+}: {
+  store: EditorTools["store"];
+  details: AutomationDetails;
+}) {
+  const { automationId: id, currentVersion: version } = details.definition;
+  const read = useCallback(
+    (api: AutomationsClient, id: string, signal: AbortSignal) => api.heldGroups(id, signal),
+    [],
+  );
+  const { data, error, refresh } = useInspection(store, read);
+  const [selected, choose] = useState<{ id: string; action: "partial" | "cancel" }>();
+  const [problem, setProblem] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+  const choice = data?.find((group) => group.id === selected?.id && group.version === version);
+  async function resolve() {
+    if (!choice || !selected || lock.current) return;
+    lock.current = true;
+    setBusy(true);
+    setProblem(false);
+    try {
+      await store.inspect(id, (api, signal) =>
+        api.resolveGroup(
+          id,
+          choice.id,
+          { action: selected.action, version, confirmed: true },
+          signal,
+        ),
+      );
+    } catch {
+      setProblem(true);
+    } finally {
+      lock.current = false;
+      setBusy(false);
+      choose(undefined);
+      refresh();
+    }
+  }
+  if (error)
+    return (
+      <button type="button" onClick={refresh}>
+        Не удалось загрузить сводки. Повторить
+      </button>
+    );
+  if (!data?.length && !problem) return null;
+  return (
+    <section aria-label="Сводки, ожидающие решения">
+      {problem && <p role="alert">Состояние могло измениться. Проверьте сводку перед повтором.</p>}
+      {data?.map((item) => {
+        const node = details.published?.graph.nodes.find((n) => n.nodeId === item.nodeId);
+        const total = item.count + item.failed;
+        return (
+          <div key={item.id}>
+            <strong>{node?.label ?? item.nodeId} · сводка приостановлена</strong>
+            <p>
+              {item.missingKey
+                ? "Не удалось определить группу для записи."
+                : item.failed
+                  ? `Не обработано записей — ${item.failed}.`
+                  : "Часть записей не удалось распределить по группам."}
+            </p>
+            <div className="ae-row">
+              {item.count > 0 && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => choose({ id: item.id, action: "partial" })}
+                >
+                  {item.failed
+                    ? `Продолжить с ${item.count} из ${total}`
+                    : `Продолжить с неполной сводкой · ${item.count}`}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => choose({ id: item.id, action: "cancel" })}
+              >
+                Отменить сводку
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {choice && selected && (
+        <ConfirmDialog
+          title={selected.action === "partial" ? "Продолжить обработку?" : "Отменить эту сводку?"}
+          message={
+            selected.action === "partial"
+              ? "Luna выполнит следующие действия только для обработанных записей."
+              : "Эта сводка не будет отправлена. Расписание сохранится."
+          }
+          confirmLabel={
+            selected.action === "partial" ? "Продолжить с неполными данными" : "Отменить сводку"
+          }
+          confirmDisabled={busy}
+          onConfirm={resolve}
+          onCancel={() => {
+            if (!busy) choose(undefined);
+          }}
+        />
+      )}
+    </section>
+  );
+}
 function Log({ tools, details }: { tools: EditorTools; details: AutomationDetails }) {
   const { store } = tools;
   const [filter, setFilter] = useState<Filters>({});
@@ -235,6 +343,16 @@ function Log({ tools, details }: { tools: EditorTools; details: AutomationDetail
   return (
     <>
       <Controls tools={tools} details={details} version={selected?.version} />
+      {details.definition.state === "active" &&
+        details.published?.graph.nodes.some(
+          (n) => n.type === "collect" || n.type.startsWith("block.") || n.type === "block",
+        ) && (
+          <HeldSummaries
+            store={store}
+            details={details}
+            key={`${details.definition.automationId}-${details.definition.currentVersion}`}
+          />
+        )}
       <form
         className="ae-row"
         onSubmit={(e) => {

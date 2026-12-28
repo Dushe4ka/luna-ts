@@ -79,7 +79,8 @@ const id="b";
 state.log.create(toAbsPath(canonicalPath(root.tmp)),{id});
 jest.useFakeTimers({now});
 try{
-for(let i=0;i<100;i++){
+const count=process.env.WAITS==="empty"?0:100;
+for(let i=0;i<count;i++){
 if(process.env.WAITS==="1"){
   const graph={nodes:[
     {nodeId:"start",type:"delay",config:{seconds:3600},version:1,inputs:{}},
@@ -108,7 +109,7 @@ await Bun.sleep(1000);
 const idle=process.cpuUsage(cpu);
 const passiveCpuUs=idle.user+idle.system;
 expect(built).toEqual([]);
-expect(timers).toBe(1);
+expect(timers).toBe(count ? 1 : 0);
 const t2=Bun.nanoseconds();
 state.planner.tick(state,due);
 const wakeMs=(Bun.nanoseconds()-t2)/1e6;
@@ -135,18 +136,26 @@ try {
     prepare(dir, which === "base");
     const test = join(dir, "apps/luna/test/measure.test.ts");
     writeFileSync(test, fixture);
-    for (const waits of which === "base" ? ["0"] : ["0", "1"]) {
-      const out = execFileSync(process.execPath, ["test", test], {
-        cwd: dir,
-        encoding: "utf8",
-        env: {
-          WAITS: waits,
-          HOME: dir,
-          PATH: process.env.PATH,
-          CANDIDATE: which === "base" ? "0" : "1",
-        },
-      });
-      console.log(which, waits === "1" ? "100 local workflows" : "100 reminders", out.trim());
+    for (const waits of which === "base" ? ["empty", "0"] : ["empty", "0", "1"]) {
+      const times = process.argv.includes("--series") ? 3 : 1;
+      for (let series = 1; series <= times; series++) {
+        const out = execFileSync(process.execPath, ["test", test], {
+          cwd: dir,
+          encoding: "utf8",
+          env: {
+            WAITS: waits,
+            HOME: dir,
+            PATH: process.env.PATH,
+            CANDIDATE: which === "base" ? "0" : "1",
+          },
+        });
+        console.log(
+          which,
+          waits === "empty" ? "empty" : waits === "1" ? "workflows" : "reminders",
+          series,
+          out.trim(),
+        );
+      }
     }
   }
 } finally {

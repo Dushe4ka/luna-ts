@@ -54,7 +54,7 @@ const run = {
   startedAt: 1,
   finishedAt: 10,
 };
-async function fixture(published = draft.content, state = "active") {
+async function fixture(published = draft.content, state = "active", held = false) {
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const writes: string[] = [];
   const bodies: string[] = [];
@@ -94,6 +94,27 @@ async function fixture(published = draft.content, state = "active") {
             ? JSON.parse(String(init.body)).automation_capacity
             : { mode: "balanced" },
         });
+      }
+      if (p.endsWith("/groups"))
+        return Response.json({
+          items: held
+            ? [
+                {
+                  id: "g",
+                  nodeId: "end",
+                  version: 2,
+                  count: 9,
+                  failed: 1,
+                  skipped: 0,
+                  missingKey: false,
+                },
+              ]
+            : [],
+        });
+      if (p.endsWith("/groups/g")) {
+        bodies.push(String(init.body));
+        held = false;
+        return Response.json({ ok: true });
       }
       if (p.endsWith("/stats"))
         return Response.json({
@@ -315,6 +336,26 @@ test("после смены версии открываем сбой и откл
   store.dispose();
 });
 
+test("строгая сводка ждёт отдельного подтверждения и исчезает после решения", async () => {
+  const content = structuredClone(draft.content);
+  if (content.graph.nodes[1]) content.graph.nodes[1].type = "collect";
+  const { store, bodies } = await fixture(content, "active", true);
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
+  fireEvent.click(await ui.findByRole("button", { name: "Продолжить с 9 из 10" }));
+  expect(bodies).toEqual([]);
+  await act(async () => {
+    fireEvent.click(await ui.findByRole("button", { name: "Продолжить с неполными данными" }));
+  });
+  expect(bodies.map((b) => JSON.parse(b))).toEqual([
+    { action: "partial", version: 2, confirmed: true },
+  ]);
+  expect(ui.queryByRole("button", { name: "Продолжить с 9 из 10" })).toBeNull();
+  ui.unmount();
+  store.dispose();
+});
 test("97/100, частичные отдельно, без подстановки цены", async () => {
   const { store } = await fixture();
   const ui = render(

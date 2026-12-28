@@ -4,6 +4,7 @@ import {
   AutomationCard,
   AutomationDetails,
   AutomationDraft,
+  AutomationGroupDecision,
   AutomationId,
   AutomationItem,
   AutomationPublish,
@@ -18,6 +19,7 @@ import {
   AutomationVersionRef,
   BlockDraft,
   BlockRef,
+  HeldAutomationGroup,
   parseSse,
 } from "@luna/protocol";
 import { decode, type JsonObject, ServerError } from "./sse.ts";
@@ -479,6 +481,25 @@ export class AutomationsClient {
     return checked(versions, data.versions).map((item) => this.scoped(item, id));
   }
 
+  async heldGroups(id: string, signal?: AbortSignal) {
+    const data = await this.request("GET", `${this.root}/${segment(id)}/groups`, {}, signal);
+    return checked(HeldAutomationGroup.array().max(50), data.items);
+  }
+  async resolveGroup(
+    id: string,
+    groupId: string,
+    input: AutomationGroupDecision,
+    signal?: AbortSignal,
+  ) {
+    const body = checked(AutomationGroupDecision, input);
+    const data = await this.request(
+      "POST",
+      `${this.root}/${segment(id)}/groups/${segment(groupId)}`,
+      { body },
+      signal,
+    );
+    if (data.ok !== true) invalid();
+  }
   async runs(id: string, signal?: AbortSignal): Promise<AutomationRunSummary[]> {
     const data = await this.request("GET", `${this.root}/${segment(id)}/runs`, {}, signal);
     const history = checked(runs, data.runs);
