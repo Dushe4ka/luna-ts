@@ -60,6 +60,7 @@ import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { ATTACHMENT_TEXT_LIMIT } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
+import { AUTOMATION_PROMPT, automationTools } from "../extensions/automations.ts";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { ScheduleDeliveryError, scheduleTool } from "../extensions/schedule.ts";
 import { scheduleManagementTools } from "../extensions/schedule-management.ts";
@@ -67,6 +68,7 @@ import { attachmentBudget } from "../materials/passages.ts";
 import { discardStaleSearchCursor } from "../materials/search.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
+import { channelAccess } from "./automation/suggestions.ts";
 import { approvalCall, approvalEvent } from "./channel-decisions.ts";
 import { ocrContext } from "./ocr-input.ts";
 import { personalKey, restorePersonal } from "./personal.ts";
@@ -342,9 +344,22 @@ function channelScope(channel: ChannelLaunch, agent: Agent): NonNullable<TurnInp
       if (!(err instanceof ScheduleDeliveryError)) throw err;
     }
   }
+  const ctx = channel.plannerContext;
+  const grant = ctx && main && extra.has("schedule_task") ? channelAccess(ctx) : null;
+  if (ctx && grant?.editable) {
+    for (const tool of automationTools(
+      { state, sessionId: runtime.id, allowed: channel.allowed, channel: ctx, grantKey: grant.key },
+      runtime.session,
+    ))
+      extra.set(tool.name, tool);
+  }
   return {
     allowed: channel.allowed,
-    appendSystem: channel.appendSystem,
+    appendSystem:
+      channel.appendSystem +
+      (extra.has("inspect_automation")
+        ? `${AUTOMATION_PROMPT} Use /automations for activation or manual run in Telegram.`
+        : ""),
     tools(base) {
       const tools = new Map<string, Tool>();
       for (const [name, tool] of base) {
@@ -761,6 +776,33 @@ async function launch(
     if (channel) {
       if (!channel.allowed()) throw new LunaError("access_changed");
       scope = channelScope(channel, bundle.agent);
+    } else if (
+      state.automations &&
+      origin === "message" &&
+      !scheduled &&
+      !runtime.state.plan &&
+      bundle.agent.tool("schedule_task")
+    ) {
+      const info = state.log.info(sessionId);
+      const profile = runtime.binding()?.record.ref;
+      if (
+        info &&
+        !remoteSession(info) &&
+        (!profile || (profile.scope === "builtin" && profile.id === "main"))
+      ) {
+        const allowed = () =>
+          !state.runtimes.deleting.has(sessionId) && !trustError(state.trustCheck, runtime.workdir);
+        const extra = automationTools({ state, sessionId, allowed }, runtime.session);
+        scope = {
+          allowed,
+          appendSystem: AUTOMATION_PROMPT,
+          tools(base) {
+            const tools = new Map(base);
+            for (const tool of extra) if (!tools.has(tool.name)) tools.set(tool.name, tool);
+            return tools;
+          },
+        };
+      }
     }
     let content = body.content;
     // Не раскрывать @путь, закреплённые файлы и диагностику в ходе без доступа к диску.
@@ -915,7 +957,13 @@ async function launch(
     );
     const submitted =
       submission === null
-        ? agent
+        ? scope
+          ? ({
+              run(session, input, signal) {
+                return agent.run(session, { ...input, scope }, signal);
+              },
+            } satisfies RunnableAgent)
+          : agent
         : ({
             run(session, input, signal) {
               if (channel && !channel.allowed()) throw new LunaError("access_changed");
