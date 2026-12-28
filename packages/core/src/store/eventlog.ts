@@ -4,6 +4,8 @@ import { dirname, resolve } from "node:path";
 import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { AutomationStore } from "./automation.ts";
+import { initAutomationSchema } from "./automation-schema.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { ChannelStore } from "./channel.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
@@ -139,6 +141,7 @@ export class EventLog {
   private readonly path: string;
   private readonly canvases: CanvasStore;
   private readonly schedules: PlannerStore;
+  private readonly automationDefinitions: AutomationStore;
   private materials: MaterialStore | null = null;
   private ocr?: OcrStore;
   private readonly forkListeners = new Set<(id: string) => void>();
@@ -154,6 +157,7 @@ export class EventLog {
         initMaterialSchema(db);
         initCanvasSchema(db);
         initPlannerSchema(db);
+        initAutomationSchema(db);
       },
       after: (db) => {
         migrate(db);
@@ -164,6 +168,7 @@ export class EventLog {
     });
     this.canvases = new CanvasStore(this.db);
     this.schedules = new PlannerStore(this.db);
+    this.automationDefinitions = new AutomationStore(this.db);
   }
 
   pluginOperation(sessionId: string, fingerprint: string) {
@@ -209,6 +214,15 @@ export class EventLog {
 
   planner(): PlannerStore {
     return this.schedules;
+  }
+
+  automations(): AutomationStore {
+    return this.automationDefinitions;
+  }
+
+  /** Хранилища автоматизаций участвуют в общей транзакции и не закрывают соединение. */
+  automationStore<T>(factory: (db: Database) => T): T {
+    return factory(this.db);
   }
 
   /** Материалы и журнал используют одно соединение для атомарной записи хода. */
