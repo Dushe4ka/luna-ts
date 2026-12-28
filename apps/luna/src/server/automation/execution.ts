@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   type AutomationCatalog,
+  AutomationEffects,
   AutomationGroups,
   type AutomationLease,
   AutomationRunner,
@@ -31,7 +32,9 @@ import { LUNA_NOTICE } from "../turns.ts";
 import { AutomationClock, type Wake } from "./clock.ts";
 import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
+import { Observations, sourcePolicy, watched } from "./observe.ts";
 import { automationInbox } from "./sources.ts";
+import { AutomationWorkspace, fileActions, fileChanges, filePermissions } from "./workspace.ts";
 
 function windowFor(node: AutomationNode): AutomationWindow {
   return AutomationGroupWindow.parse(node.config.window ?? { kind: "batch" });
@@ -79,6 +82,11 @@ export class AutomationExecution {
   readonly runs: AutomationRuns;
   readonly runner: AutomationRunner;
   private readonly waits: AutomationWaits;
+  private readonly observations: Observations;
+  private readonly workspace: AutomationWorkspace;
+  private readonly effects: AutomationEffects;
+  private readonly active = new Set<Promise<void>>();
+  private readonly shutdown = new AbortController();
   private readonly control: AutomationControl;
   private readonly groups: AutomationGroups;
   private readonly clock: AutomationClock;
@@ -96,6 +104,9 @@ export class AutomationExecution {
     this.runs = new AutomationRuns(db);
     this.groups = new AutomationGroups(db);
     this.control = new AutomationControl(db);
+    this.workspace = new AutomationWorkspace(state);
+    this.observations = new Observations(db, state, access);
+    this.effects = new AutomationEffects(db);
     this.runner = new AutomationRunner(this.runs, {
       now: Date.now,
       authorize: (run) => this.allowed(run),
@@ -126,8 +137,11 @@ export class AutomationExecution {
     });
     this.kick();
   }
-  stop() {
+  async stop() {
     this.stopped = true;
+    this.shutdown.abort();
+    this.observations.stop();
+    await Promise.allSettled(this.active);
     this.plans.clear();
   }
   arm() {
@@ -154,13 +168,19 @@ export class AutomationExecution {
     );
   }
   supported(type: string) {
-    return supported.has(type);
+    return supported.has(type) || fileActions.has(type) || watched.has(type);
   }
   check(version: AutomationVersion) {
     const issues: { nodeId: string; code: string }[] = [];
     for (const n of version.graph.nodes) {
       if (n.type === "signal" && (typeof n.config.name !== "string" || !n.config.name.trim()))
         issues.push({ nodeId: n.nodeId, code: "signal_name" });
+      try {
+        filePermissions(n);
+        if (watched.has(n.type)) sourcePolicy(n, this.state);
+      } catch {
+        issues.push({ nodeId: n.nodeId, code: "invalid_path" });
+      }
       if (!this.supported(n.type)) issues.push({ nodeId: n.nodeId, code: "unavailable_block" });
       if (
         n.type === "notify" &&
@@ -182,21 +202,27 @@ export class AutomationExecution {
     return issues;
   }
   permissions(version: AutomationVersion): AutomationPermission[] {
-    return version.graph.nodes.some((n) => n.type === "notify")
-      ? [{ kind: "notify", recipient: { kind: "recipient", ref: "chat" } }]
-      : [];
+    const permissions = version.graph.nodes.flatMap(filePermissions);
+    for (const node of version.graph.nodes)
+      if (watched.has(node.type)) permissions.push(sourcePolicy(node, this.state).permission);
+    if (version.graph.nodes.some((n) => n.type === "notify"))
+      permissions.push({ kind: "notify", recipient: { kind: "recipient", ref: "chat" } });
+    return permissions;
   }
   schedule(sessionId: string, id: string, version: number, content: AutomationVersion) {
     const previous = this.state.log.automations().version(sessionId, id, version - 1);
     if (previous) this.stateChanged(id, previous.content, "archived", false);
     const now = Date.now();
     for (const n of content.graph.nodes) {
-      if (!["schedule", "interval", "delay"].includes(n.type)) continue;
+      const observed = watched.has(n.type);
+      if (!observed && !["schedule", "interval", "delay"].includes(n.type)) continue;
       const key = JSON.stringify([sessionId, id, version, n.nodeId]);
       this.clock.schedule(
         {
           id: key,
-          rule: scheduleRule(n),
+          rule: observed
+            ? { type: "interval", seconds: sourcePolicy(n, this.state).seconds }
+            : scheduleRule(n),
           zone: content.settings.zone ?? "UTC",
           miss: content.settings.miss ?? "once",
         },
@@ -251,6 +277,10 @@ export class AutomationExecution {
         ?.content.graph.nodes.find((n) => n.nodeId === nodeId);
       if (!node || !this.access(sessionId)) {
         this.waits.pause(wake.id);
+        continue;
+      }
+      if (watched.has(node.type)) {
+        this.observations.enqueue(wake.id, wake.at);
         continue;
       }
       this.enqueue(sessionId, a, v, node, token(wake.id, wake.at), [
@@ -332,11 +362,37 @@ export class AutomationExecution {
   }
   private drain() {
     for (let i = 0; i < 16; i++) {
+      if (this.active.size >= 3) return;
+      const poll = this.observations.next();
+      if (poll) {
+        const job = poll.finally(() => {
+          this.active.delete(job);
+          if (!this.stopped) {
+            this.arm();
+            this.kick();
+          }
+        });
+        this.active.add(job);
+        continue;
+      }
       const lease = this.runner.claim(Date.now(), "server");
       if (!lease) return;
       try {
+        const prepared = this.prepare(lease);
+        if (fileActions.has(prepared.node.type)) {
+          const job = this.fileStep(lease, prepared).finally(() => {
+            this.active.delete(job);
+            if (!this.stopped) {
+              this.arm();
+              this.kick();
+            }
+          });
+          this.active.add(job);
+          this.arm();
+          continue;
+        }
         const committed = this.state.log.transaction(() => {
-          const notify = this.execute(lease);
+          const notify = this.execute(lease, prepared);
           this.settle(lease);
           return notify;
         });
@@ -388,7 +444,62 @@ export class AutomationExecution {
     this.plans.set(key, { content, plan });
     return { content, plan };
   }
-  private execute(lease: AutomationLease) {
+  private async fileStep(
+    lease: AutomationLease,
+    prepared: ReturnType<AutomationExecution["prepare"]>,
+  ) {
+    const { run, step } = lease;
+    const { node, inputs } = prepared;
+    const key = token(run.runId, step.stepId, step.attempt);
+    let receipt: ReturnType<AutomationEffects["begin"]>["receipt"] | undefined;
+    try {
+      if (fileChanges.has(node.type)) {
+        if (!this.runner.beginEffect(lease, key)) return;
+        const entry = this.effects.begin(key, run.sessionId, token(inputs, node.config), () =>
+          this.runner.isCurrent(lease),
+        );
+        if (!entry.fresh) {
+          this.runner.commitStep(lease, { status: "uncertain" });
+          return;
+        }
+        receipt = entry.receipt;
+      }
+      const out = await this.workspace.apply(
+        lease,
+        node,
+        inputs,
+        AbortSignal.any([lease.signal, this.shutdown.signal]),
+      );
+      const committed = this.state.log.transaction(() => {
+        if (receipt)
+          this.effects.finish(
+            receipt,
+            out.status === "succeeded"
+              ? "confirmed"
+              : out.status === "uncertain"
+                ? "unknown"
+                : "rejected",
+          );
+        if (!this.runner.isCurrent(lease)) return;
+        if (out.status === "uncertain") {
+          this.runner.commitStep(lease, { status: "uncertain" });
+          return;
+        }
+        const done =
+          out.status === "succeeded" ? this.execute(lease, prepared, out.result) : undefined;
+        if (out.status !== "succeeded")
+          this.runner.commitStep(lease, { status: "failed", result: { code: out.failure.code } });
+        this.settle(lease);
+        return done;
+      });
+      committed?.();
+    } catch {
+      if (receipt) this.effects.finish(receipt, "unknown");
+      this.runner.commitStep(lease, receipt ? { status: "uncertain" } : { status: "failed" });
+    }
+    this.events.append(run.sessionId, run.automationId, "run");
+  }
+  private prepare(lease: AutomationLease) {
     const { step, run } = lease,
       { content, plan } = this.load(run);
     const node = content.graph.nodes.find((n) => n.nodeId === step.nodeId);
@@ -400,6 +511,14 @@ export class AutomationExecution {
       { nodes: content.graph.nodes.filter((n) => allowed?.has(n.nodeId)) },
       plan.bindings.get(node.nodeId),
     );
+    return { node, inputs, plan };
+  }
+  private execute(
+    lease: AutomationLease,
+    { node, inputs, plan }: ReturnType<AutomationExecution["prepare"]>,
+    result?: AutomationValue,
+  ) {
+    const { run, step } = lease;
     if (node.type === "collect") {
       const now = Date.now();
       const policy = windowFor(node);
@@ -428,7 +547,7 @@ export class AutomationExecution {
       }
       return;
     }
-    let value: AutomationValue = inputs;
+    let value: AutomationValue = result ?? inputs;
     if (run.trigger.nodeId === node.nodeId) value = step.input.fields;
     if (node.type === "wait" && !step.continuation) {
       const wakeAt = Date.now() + seconds(node) * 1000;

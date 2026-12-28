@@ -372,7 +372,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
   state.messageQueue.stop();
   state.channels.stop();
-  state.automations?.execution.stop();
+  await state.automations?.execution.stop();
   state.planner.stop();
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной

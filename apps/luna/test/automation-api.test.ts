@@ -307,3 +307,71 @@ test("first successful branch cancels a sleeping sibling without waiting", async
     app.state.log.automationStore((db) => db.query("SELECT * FROM automation_waits").all()),
   ).toHaveLength(0);
 });
+
+test("offline local file is read, bound and written once, even across a duplicate request", async () => {
+  const { writeFileSync, readFileSync, existsSync } = await import("node:fs");
+  writeFileSync(`${tmp}/input.txt`, "Привет от Луны");
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("read", "read", { path: "input.txt" }),
+      {
+        ...block("save", "write", { path: "output.txt" }),
+        inputs: { text: { kind: "field", nodeId: "read", field: "text" } },
+      },
+    ],
+    edges: [edge("start", "read"), edge("read", "save")],
+  });
+  const path = `/${id}/actions`;
+  const req = { requestId: "one", expectedRevision: 2, action: "run" };
+  expect((await request(path, req)).status).toBe(200);
+  expect((await request(path, req)).status).toBe(200);
+  for (let t = 0; t < 100 && !existsSync(`${tmp}/output.txt`); t++) await Bun.sleep(5);
+  expect(readFileSync(`${tmp}/output.txt`, "utf8")).toBe("Привет от Луны");
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
+});
+
+test("a project deny added after publication applies to a manual run", async () => {
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+  const id = await activate({
+    nodes: [content.graph.nodes[0], block("w", "write", { path: "disabled.txt", text: "text" })],
+    edges: [edge("start", "w")],
+  });
+  mkdirSync(`${tmp}/.luna`, { recursive: true });
+  writeFileSync(`${tmp}/.luna/permissions.toml`, 'deny = ["write_file:disabled.txt"]');
+  await countNotices(id);
+  for (let n = 0; n < 100; n++) {
+    const { runs } = (await (await request(`/${id}/runs`)).json()) as {
+      runs: { status: string }[];
+    };
+    if (!["running", "ready"].includes(runs[0]?.status ?? "")) break;
+    await Bun.sleep(5);
+  }
+  expect(existsSync(`${tmp}/disabled.txt`)).toBe(false);
+});
+test("a folder is observed on shared deadlines, only a stable new file fires", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  mkdirSync(`${tmp}/box`, { recursive: true });
+  const id = await activate({
+    nodes: [
+      block("start", "file", { folder: "box", pattern: "*.txt", intervalSeconds: 10 }),
+      content.graph.nodes[1],
+    ],
+    edges: content.graph.edges,
+  });
+  const { state } = app;
+  const tick = async () => {
+    state.log.automationStore((db) =>
+      db.run("UPDATE automation_wakes SET at=? WHERE kind='schedule'", [Date.now() - 1]),
+    );
+    state.planner.wake(state);
+    for (let n = 0; n < 10; n++) await Bun.sleep(4);
+  };
+  state.planner.start(state);
+  await tick();
+  writeFileSync(`${tmp}/box/new.txt`, "Данные");
+  await tick();
+  await tick();
+  await tick();
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
+});
