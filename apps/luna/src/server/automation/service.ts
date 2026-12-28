@@ -23,6 +23,7 @@ import type { ServerState } from "../app.ts";
 import { isChatSession } from "../runtime.ts";
 import { sessionThread } from "../session-threads.ts";
 import { trustError } from "../trust.ts";
+import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationEvents } from "./events.ts";
 import { AutomationExecution } from "./execution.ts";
 
@@ -71,7 +72,16 @@ function visible({
 export class AutomationService {
   readonly events: AutomationEvents;
   readonly execution: AutomationExecution;
-  readonly catalog = automationCatalog();
+  readonly catalog = automationCatalog([
+    {
+      type: "model",
+      version: 1,
+      title: "Запрос к модели",
+      category: "Luna и ИИ",
+      ports: ["out"],
+      requires: ["model"],
+    },
+  ]);
   private store;
   constructor(
     readonly state: ServerState,
@@ -158,11 +168,11 @@ export class AutomationService {
       throw new AutomationStoreError(409, "changed");
     return d;
   }
-  validation(version: AutomationVersion): AutomationValidation {
+  validation(version: AutomationVersion, info?: SessionInfo): AutomationValidation {
     const compiled = compileAutomation(version.graph, this.catalog);
     if (Array.isArray(compiled))
       return { valid: false, issues: compiled, steps: [], requirements: [] };
-    const issues = this.execution.check(version);
+    const issues = this.execution.check(version, info);
     return {
       valid: !issues.length,
       issues,
@@ -172,7 +182,7 @@ export class AutomationService {
   }
   validate(id: string, draftId: string, cmd: AutomationReview, preview = false) {
     const draft = this.candidate(id, draftId, cmd),
-      result = this.validation(draft.content);
+      result = this.validation(draft.content, this.require(id));
     if (preview && !result.valid) throw new AutomationStoreError(422, "invalid_graph");
     return result;
   }
@@ -197,7 +207,7 @@ export class AutomationService {
       const previous = this.store.published(input);
       if (previous) return previous;
       const d = this.candidate(id, draftId, cmd);
-      if (!cmd.confirmed || !this.validation(d.content).valid)
+      if (!cmd.confirmed || !this.validation(d.content, info).valid)
         throw new AutomationStoreError(422, "invalid_graph");
       if (baseVersion && this.execution.pending(automationId, baseVersion))
         throw new AutomationStoreError(409, "batch_pending");
@@ -209,7 +219,7 @@ export class AutomationService {
         version: baseVersion + 1,
         revision: expectedRevision + 1,
         mode: mode === "full" || mode === "auto" ? mode : "ask",
-        permissions: this.execution.permissions(d.content),
+        permissions: this.execution.permissions(d.content, info),
       });
       this.execution.schedule(id, automationId, ref.version, d.content);
       this.events.append(id, automationId, "published");
@@ -217,6 +227,16 @@ export class AutomationService {
     });
     this.execution.arm();
     return result;
+  }
+  async resolveAIApproval(
+    id: string,
+    runId: string,
+    stepId: string,
+    ticket: Ticket,
+    decision: Decision,
+  ) {
+    this.require(id);
+    return this.execution.resolveAIApproval(id, runId, stepId, ticket, decision);
   }
   action(id: string, a: string, cmd: AutomationActionRequest) {
     const ctx = context(this.require(id));

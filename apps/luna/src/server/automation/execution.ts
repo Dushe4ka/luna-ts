@@ -30,7 +30,10 @@ import {
 } from "@luna/protocol";
 import type { ServerState } from "../app.ts";
 import { LUNA_NOTICE } from "../turns.ts";
+import { AIDispatch, aiTypes } from "./ai-dispatch.ts";
+import { BudgetDelay } from "./budgets.ts";
 import { AutomationClock, type Wake } from "./clock.ts";
+import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
@@ -83,6 +86,7 @@ export class AutomationExecution {
   readonly runs: AutomationRuns;
   readonly runner: AutomationRunner;
   private readonly waits: AutomationWaits;
+  private readonly ai: AIDispatch;
   private readonly observations: Observations;
   private readonly workspace: AutomationWorkspace;
   private readonly effects: AutomationEffects;
@@ -102,6 +106,7 @@ export class AutomationExecution {
     private access: (id: string) => SessionInfo | null,
     private catalog: AutomationCatalog,
   ) {
+    this.ai = new AIDispatch(state, db);
     this.runs = new AutomationRuns(db);
     this.groups = new AutomationGroups(db);
     this.control = new AutomationControl(db);
@@ -132,6 +137,7 @@ export class AutomationExecution {
   start() {
     this.state.planner.setAutomationClock(this.state, {
       clock: this.clock,
+      active: () => this.active.size,
       accept: (batch) => {
         this.accept(batch);
       },
@@ -143,6 +149,7 @@ export class AutomationExecution {
     this.shutdown.abort();
     this.observations.stop();
     await Promise.allSettled(this.active);
+    this.ai.stop();
     this.plans.clear();
   }
   arm() {
@@ -169,11 +176,19 @@ export class AutomationExecution {
     );
   }
   supported(type: string) {
-    return supported.has(type) || fileActions.has(type) || watched.has(type);
+    return aiTypes.has(type) || supported.has(type) || fileActions.has(type) || watched.has(type);
   }
-  check(version: AutomationVersion) {
+  check(version: AutomationVersion, info?: SessionInfo) {
     const issues: { nodeId: string; code: string }[] = [];
     for (const n of version.graph.nodes) {
+      if (aiTypes.has(n.type)) {
+        try {
+          if (info) this.ai.permissions(info, n, version);
+          else this.ai.check(n);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "invalid_ai_config" });
+        }
+      }
       if (n.type === "signal" && (typeof n.config.name !== "string" || !n.config.name.trim()))
         issues.push({ nodeId: n.nodeId, code: "signal_name" });
       try {
@@ -202,8 +217,13 @@ export class AutomationExecution {
     }
     return issues;
   }
-  permissions(version: AutomationVersion): AutomationPermission[] {
+  permissions(version: AutomationVersion, info?: SessionInfo): AutomationPermission[] {
     const permissions = version.graph.nodes.flatMap(filePermissions);
+    for (const node of version.graph.nodes)
+      if (aiTypes.has(node.type)) {
+        if (!info) throw new AutomationStoreError(422, "missing_ai_session");
+        permissions.push(...this.ai.permissions(info, node, version));
+      }
     for (const node of version.graph.nodes)
       if (watched.has(node.type)) permissions.push(sourcePolicy(node, this.state).permission);
     if (version.graph.nodes.some((n) => n.type === "notify"))
@@ -211,6 +231,7 @@ export class AutomationExecution {
     return permissions;
   }
   schedule(sessionId: string, id: string, version: number, content: AutomationVersion) {
+    this.ai.published(id, sessionId, version, content);
     const previous = this.state.log.automations().version(sessionId, id, version - 1);
     if (previous) this.stateChanged(id, previous.content, "archived", false);
     const now = Date.now();
@@ -363,7 +384,7 @@ export class AutomationExecution {
   }
   private drain() {
     for (let i = 0; i < 16; i++) {
-      if (this.active.size >= 3) return;
+      if (this.state.planner.automationSlots(this.active.size) <= 0) return;
       const poll = this.observations.next();
       if (poll) {
         const job = poll.finally(() => {
@@ -380,14 +401,17 @@ export class AutomationExecution {
       if (!lease) return;
       try {
         const prepared = this.prepare(lease);
-        if (fileActions.has(prepared.node.type)) {
-          const job = this.fileStep(lease, prepared).finally(() => {
-            this.active.delete(job);
-            if (!this.stopped) {
-              this.arm();
-              this.kick();
-            }
-          });
+        const ai = aiTypes.has(prepared.node.type);
+        if (ai || fileActions.has(prepared.node.type)) {
+          const job = (ai ? this.aiStep(lease, prepared) : this.fileStep(lease, prepared)).finally(
+            () => {
+              this.active.delete(job);
+              if (!this.stopped) {
+                this.arm();
+                this.kick();
+              }
+            },
+          );
           this.active.add(job);
           this.arm();
           continue;
@@ -500,6 +524,111 @@ export class AutomationExecution {
     if (this.plans.size >= 32) this.plans.delete(this.plans.keys().next().value ?? "");
     this.plans.set(key, { content, plan });
     return { content, plan };
+  }
+  async resolveAIApproval(
+    sessionId: string,
+    runId: string,
+    stepId: string,
+    ticket: Ticket,
+    decision: Decision,
+  ) {
+    const run = this.runs.run(runId);
+    const step = this.runs.step(runId, stepId);
+    const wait = this.runs.wait(runId, stepId);
+    const data = step?.continuation?.data;
+    if (
+      !run ||
+      run.sessionId !== sessionId ||
+      !step ||
+      !wait ||
+      wait.reason !== "approval" ||
+      step.status !== "waiting" ||
+      !data ||
+      typeof data !== "object" ||
+      !("reviewId" in data) ||
+      data.reviewId !== ticket.reviewId ||
+      data.revision !== ticket.revision
+    )
+      throw new AutomationStoreError(409, "approval_changed");
+    const { content } = this.load(run);
+    const node = content.graph.nodes.find((n) => n.nodeId === step.nodeId);
+    if (!node || !["agent", "team"].includes(node.type))
+      throw new AutomationStoreError(409, "approval_changed");
+    const current = () =>
+      !this.stopped &&
+      this.allowed(run) &&
+      this.runs.wait(runId, stepId)?.generation === wait.generation;
+    try {
+      await this.ai.run({ run, step }, node, {}, content, this.shutdown.signal, current, {
+        ticket,
+        decision,
+        wake: () => this.runner.wake(wait),
+      });
+    } catch {
+      throw new AutomationStoreError(409, "approval_changed");
+    }
+    this.events.append(sessionId, run.automationId, "run");
+    this.kick();
+    return { ok: true, runId };
+  }
+  private async aiStep(
+    lease: AutomationLease,
+    prepared: ReturnType<AutomationExecution["prepare"]>,
+  ) {
+    const { run } = lease;
+    const current = () => this.runner.isCurrent(lease);
+    const renewal = new AbortController();
+    const signal = AbortSignal.any([lease.signal, this.shutdown.signal, renewal.signal]);
+    const timer = setInterval(() => {
+      try {
+        if (!this.runner.renew(lease)) renewal.abort();
+        else this.arm();
+      } catch {
+        renewal.abort();
+      }
+    }, 10000);
+    try {
+      const out = await this.ai.run(
+        lease,
+        prepared.node,
+        prepared.inputs,
+        this.load(run).content,
+        signal,
+        current,
+      );
+      const committed = this.state.log.transaction(() => {
+        if (signal.aborted || !current()) return;
+        if (out.ticket) {
+          this.runner.commitStep(lease, {
+            status: "waiting",
+            reason: "approval",
+            continuation: { data: { ...out.ticket } },
+          });
+          return;
+        }
+        const done = this.execute(lease, prepared, out);
+        this.settle(lease);
+        return done;
+      });
+      committed?.();
+    } catch (error) {
+      if (!signal.aborted && current())
+        this.state.log.transaction(() => {
+          if (error instanceof BudgetDelay) {
+            const { until, reason } = error.delay;
+            this.runner.commitStep(lease, {
+              status: "waiting",
+              reason: "budget",
+              ...(until !== null ? { wakeAt: until } : {}),
+              continuation: { data: { reason } },
+            });
+          } else this.failure(lease, "ai_unavailable");
+          this.settle(lease);
+        });
+    } finally {
+      clearInterval(timer);
+      this.events.append(run.sessionId, run.automationId, "run");
+    }
   }
   private async fileStep(
     lease: AutomationLease,
