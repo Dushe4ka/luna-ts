@@ -565,6 +565,7 @@ function Workspace({
   }));
   const { draft, positions } = frame;
   const [saved, setSaved] = useState(initial);
+  const pendingSave = useRef<{ body: string; requestId: string } | null>(null);
   const [past, setPast] = useState<Frame[]>([]);
   const [future, setFuture] = useState<Frame[]>([]);
   const [path, setPath] = useState<string[]>([]);
@@ -667,8 +668,7 @@ function Workspace({
     }
     setBusy(true);
     setStatus("Сохраняю черновик…");
-    const input: AutomationSave = {
-      requestId: crypto.randomUUID(),
+    const payload = {
       ...(saved.automationId ? { automationId: saved.automationId } : {}),
       expectedRevision: saved.definitionRevision,
       expectedDraftRevision: saved.revision,
@@ -677,11 +677,18 @@ function Workspace({
       content: draft.content,
     };
     try {
+      // После потери ответа сервер узнаёт повтор по ключу и неизменному телу.
+      const body = JSON.stringify([saved.draftId, payload]);
+      if (pendingSave.current?.body !== body) {
+        pendingSave.current = { body, requestId: crypto.randomUUID() };
+      }
+      const input: AutomationSave = { ...payload, requestId: pendingSave.current.requestId };
       const result = await store.command((api, signal) =>
         saved.draftId
           ? api.updateDraft(saved.draftId, input, signal)
           : api.createDraft(input, signal),
       );
+      pendingSave.current = null;
       setSaved(result);
       setFrame({ ...frame, draft: result });
       if (!saved.automationId) await onCreated(result.automationId);

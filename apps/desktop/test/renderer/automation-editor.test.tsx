@@ -45,7 +45,7 @@ const draft: AutomationDraft = {
     },
   },
 };
-function fixture(off = false, current = draft) {
+function fixture(off = false, current = draft, lostReplies = 0) {
   const paths: string[] = [];
   const publications: unknown[] = [];
   const created = { revision: 1, title: "Новый сценарий" };
@@ -123,6 +123,7 @@ function fixture(off = false, current = draft) {
       if (path.endsWith("/drafts")) {
         const body = JSON.parse(String(init.body));
         writes.push(body);
+        if (writes.length <= lostReplies) throw new TypeError("Ответ потерян");
         return Response.json({
           ...draft,
           automationId: "new",
@@ -137,6 +138,7 @@ function fixture(off = false, current = draft) {
       if (path.endsWith("/drafts/d")) {
         const body = JSON.parse(String(init.body));
         writes.push(body);
+        if (writes.length <= lostReplies) throw new TypeError("Ответ потерян");
         return Response.json({ ...draft, content: body.content, revision: 4 });
       }
       return Response.json({ definition, draft: current, published: null });
@@ -486,6 +488,66 @@ test("динамический путь нельзя подтвердить по
   expect(publications).toHaveLength(0);
   v.unmount();
   store.dispose();
+});
+
+for (const draftId of [null, "d"]) {
+  test(`потеря ответа при ${draftId ? "обновлении" : "создании"} сохраняет requestId для повтора`, async () => {
+    // Ответ обновления тоже имеет ревизию 4. После успеха меняется только ключ.
+    const { store, writes } = fixture(false, { ...draft, revision: 4 }, 1);
+    await store.sync();
+    if (draftId) await store.select("a");
+    const ui = render(<AutomationEditor store={store} draftId={draftId} />);
+    try {
+      if (!draftId) {
+        fireEvent.click(await ui.findByText("Добавить первый блок"));
+        fireEvent.click(await ui.findByRole("button", { name: "Добавить Через" }));
+      }
+      const save = () => fireEvent.click(ui.getByRole("button", { name: "Сохранить черновик" }));
+      save();
+      await ui.findByText(/Черновик не сохранён/);
+      fireEvent.click(ui.getByRole("button", { name: "Конструктор" }));
+      save();
+      await ui.findByText("Черновик сохранён");
+      expect(writes).toHaveLength(2);
+      expect(writes[0]?.requestId).toBeTruthy();
+      expect(writes[1]).toEqual(writes[0]);
+      if (draftId) {
+        save();
+        await ui.findByText("Черновик сохранён");
+        expect(writes).toHaveLength(3);
+        const [, retry, next] = writes;
+        if (!retry || !next) throw new Error("Нет повторной записи");
+        expect(next.requestId).not.toBe(retry.requestId);
+        expect(next).toEqual({ ...retry, requestId: next.requestId });
+      }
+    } finally {
+      ui.unmount();
+      store.dispose();
+    }
+  });
+}
+
+test("правка после потери ответа заменяет ключ, возврат к прошлому телу не оживляет его", async () => {
+  const { store, writes } = fixture(false, draft, 2);
+  await store.sync();
+  await store.select("a");
+  const ui = render(<AutomationEditor store={store} draftId="d" />);
+  try {
+    const save = () => fireEvent.click(ui.getByRole("button", { name: "Сохранить черновик" }));
+    save();
+    await ui.findByText(/Черновик не сохранён/);
+    fireEvent.input(ui.getByLabelText("Название сценария"), { target: { value: "Правка" } });
+    save();
+    await ui.findByText(/Черновик не сохранён/);
+    fireEvent.click(ui.getByRole("button", { name: "Отменить" }));
+    save();
+    await ui.findByText("Черновик сохранён");
+    expect(writes.map((body) => body.title)).toEqual([draft.title, "Правка", draft.title]);
+    expect(new Set(writes.map((body) => body.requestId)).size).toBe(3);
+  } finally {
+    ui.unmount();
+    store.dispose();
+  }
 });
 
 test("первое сохранение выбирает карточку, сохраняет отмену и замечает чужую правку", async () => {
