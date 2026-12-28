@@ -158,6 +158,15 @@ export class AutomationGroups {
             row.id,
           ],
         );
+        // Нельзя ждать ещё одной ошибки ради заполнения счётчика.
+        if (
+          ref.strict &&
+          ref.key === "missing" &&
+          status === "failed" &&
+          ref.policy.kind === "count"
+        ) {
+          this.db.run("UPDATE automation_groups SET state='hold',due=NULL WHERE id=?", [row.id]);
+        }
         return view(this.get(row.id));
       })
       .immediate();

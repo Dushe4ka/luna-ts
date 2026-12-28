@@ -117,3 +117,17 @@ for (const policy of [
     store.finish(held.id, "partial");
     expect(store.closeDue(start + 60001).map((c) => c.id)).toEqual([held.id]);
   });
+
+test("a missing key stays resolvable without waiting for a second failure", () => {
+  const s = open(),
+    config = { ...ref, strict: true, policy: { kind: "count", n: 2 } as const };
+  const missing = s.acceptMember({ ...config, key: "missing" }, result(0), 0, "failed");
+  s.acceptMember(config, result(1), 1);
+  const other = s.acceptMember(config, result(2), 2);
+  expect(s.closeDue(2)).toEqual([]);
+  const held = s.held("a", 1, "s");
+  expect(held.map((row) => row.id)).toEqual([missing.id, other.id]);
+  s.finish(missing.id, "cancel");
+  s.finish(other.id, "partial");
+  expect(s.closeDue(3).map((row) => row.id)).toEqual([other.id]);
+});
