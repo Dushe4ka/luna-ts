@@ -276,10 +276,13 @@ export function Inspector({
     field.current?.focus();
   }, []);
   const fields: [string, string][] = [];
-  if (["read", "write", "move", "csv"].includes(node.type))
+  const files = sources.filter((n) => n.type === "file" && n.config.event !== "deleted");
+  const observed = node.type === "read" && node.config.sourceId !== undefined;
+  if (!observed && ["read", "write", "move", "csv"].includes(node.type))
     fields.push(["path", node.type === "move" ? "Исходный файл" : "Путь к файлу"]);
   if (node.type === "move") fields.push(["to", "Куда переместить"]);
-  if (["file", "table"].includes(node.type)) fields.push(["folder", "Папка"]);
+  if (["file", "table"].includes(node.type))
+    fields.push(["folder", "Папка"], ["pattern", "Маска файлов"]);
   if (["web", "rss"].includes(node.type)) fields.push(["url", "URL"]);
   const rule = node.config.rule;
   return (
@@ -298,6 +301,60 @@ export function Inspector({
           onInput={(e) => change({ ...node, label: e.currentTarget.value })}
         />
       </label>
+      {node.type === "read" && (files.length > 0 || observed) && (
+        <label>
+          Откуда взять файл
+          <select
+            value={String(node.config.sourceId ?? "")}
+            onChange={(event) => {
+              const id = event.currentTarget.value;
+              const config = { ...node.config };
+              if (id) {
+                if (Object.keys(node.inputs).length) return;
+                delete config.path;
+                delete config.expectedVersion;
+                delete config.file;
+                config.sourceId = id;
+              } else delete config.sourceId;
+              change({ ...node, config });
+            }}
+          >
+            <option value="">Указать путь</option>
+            {observed && !files.some((file) => file.nodeId === node.config.sourceId) && (
+              <option disabled value={String(node.config.sourceId)}>
+                Источник недоступен
+              </option>
+            )}
+            {files.map((file) => (
+              <option
+                disabled={!!Object.keys(node.inputs).length}
+                value={file.nodeId}
+                key={file.nodeId}
+              >
+                Из события · {title(file, cards)} · {String(file.config.folder ?? ".")}/
+                {String(file.config.pattern ?? "*")}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {node.type === "read" && (
+        <label>
+          Что прочитать
+          <select
+            value={String(node.config.extract ?? "")}
+            onChange={(event) => {
+              const config = { ...node.config };
+              if (event.currentTarget.value === "amount") config.extract = "amount";
+              else delete config.extract;
+              change({ ...node, config });
+            }}
+          >
+            <option value="">Текст документа</option>
+            <option value="amount">Сумму в рублях</option>
+          </select>
+        </label>
+      )}
       {fields.map(([key, label]) => (
         <label key={key}>
           {label}
@@ -450,7 +507,7 @@ export function Inspector({
             ),
         )}
       </fieldset>
-      <Binding node={node} sources={sources} change={change} />
+      {!observed && <Binding node={node} sources={sources} change={change} />}
       <Parameters node={node} change={change} />
       <button type="button" onClick={remove}>
         Удалить шаг

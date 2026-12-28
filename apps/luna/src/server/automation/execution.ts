@@ -223,7 +223,7 @@ export class AutomationExecution {
       watched.has(type)
     );
   }
-  check(version: AutomationVersion, info?: SessionInfo) {
+  check(version: AutomationVersion, info?: SessionInfo, plan?: CompiledAutomation) {
     const issues: { nodeId: string; code: string }[] = [];
     for (const n of version.graph.nodes) {
       if (isExtension(n.type) || serviceTypes.has(n.type)) {
@@ -246,6 +246,15 @@ export class AutomationExecution {
       if (n.type === "signal" && (typeof n.config.name !== "string" || !n.config.name.trim()))
         issues.push({ nodeId: n.nodeId, code: "signal_name" });
       try {
+        if (n.type === "read" && n.config.sourceId !== undefined) {
+          const source = version.graph.nodes.find((node) => node.nodeId === n.config.sourceId);
+          if (
+            source?.type !== "file" ||
+            source.config.event === "deleted" ||
+            !plan?.available.get(n.nodeId)?.has(source.nodeId)
+          )
+            throw Error("invalid_source");
+        }
         filePermissions(n);
         if (watched.has(n.type)) sourcePolicy(n, this.state);
       } catch {
@@ -736,7 +745,8 @@ export class AutomationExecution {
     if (!original) throw Error("missing_version");
     const content = expand(this.state, run.sessionId, original);
     const plan = compileAutomation(content.graph, this.catalogFor(content, run.sessionId));
-    if (Array.isArray(plan) || this.check(content).length) throw new Error("invalid_graph");
+    if (Array.isArray(plan) || this.check(content, undefined, plan).length)
+      throw new Error("invalid_graph");
     if (this.plans.size >= 32) this.plans.delete(this.plans.keys().next().value ?? "");
     this.plans.set(key, { content, plan });
     return { content, plan };

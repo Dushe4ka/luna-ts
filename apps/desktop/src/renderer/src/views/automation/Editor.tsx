@@ -218,7 +218,20 @@ export function resources(draft: Draft) {
       if (inputs.file) return undefined;
       return binding?.kind === "literal" ? binding.value : binding ? undefined : config[key];
     }
-    if (type === "read") add("Чтение", path("path"));
+    if (type === "read") {
+      if (config.sourceId === undefined) add("Чтение", path("path"));
+      else {
+        const source = draft.content.graph.nodes.find(
+          (n) => n.nodeId === config.sourceId && n.type === "file",
+        );
+        add(
+          "Чтение из события",
+          source && source.config.event !== "deleted" && !Object.keys(inputs).length
+            ? `${String(source.config.folder ?? ".")}/${String(source.config.pattern ?? "*")}`
+            : undefined,
+        );
+      }
+    }
     if (type === "write") add("Запись", path("path"));
     if (type === "csv") add("Добавление строки CSV", path("path"));
     if (type === "move") {

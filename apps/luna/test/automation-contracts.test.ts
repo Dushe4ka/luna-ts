@@ -273,3 +273,19 @@ test("после приёма снимка повторно проверяет �
   ).toEqual([{ name: "valid.txt" }]);
   expect(f.providers.size).toBe(0);
 });
+
+test("недостижимый или удалённый источник отклоняется при публикации до чтения", async () => {
+  for (const deleted of [false, true]) {
+    const content = contracts();
+    const file = content.graph.nodes.find((n) => n.type === "file");
+    const read = content.graph.nodes.find((n) => n.type === "read");
+    if (!file || !read) throw Error();
+    if (deleted) file.config.event = "deleted";
+    else read.config.sourceId = "orphan";
+    const publish = async () => {
+      await using f = await fixture(content);
+      return f.id;
+    };
+    await expect(publish()).rejects.toThrow("invalid_graph");
+  }
+});

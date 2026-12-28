@@ -185,7 +185,7 @@ export class AutomationService {
     const compiled = compileAutomation(version.graph, this.execution.catalogFor(version, info?.id));
     if (Array.isArray(compiled))
       return { valid: false, issues: compiled, steps: [], requirements: [] };
-    const issues = this.execution.check(version, info);
+    const issues = this.execution.check(version, info, compiled);
     return {
       valid: !issues.length,
       issues,

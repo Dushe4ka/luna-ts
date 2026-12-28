@@ -5,7 +5,12 @@ import type { AutomationDraft, AutomationSave } from "@luna/protocol";
 import { AutomationsStore } from "@luna/react";
 import { act, fireEvent, render } from "@testing-library/react";
 import { automationCatalog } from "../../../../packages/core/src/automation/catalog.ts";
-import { AutomationEditor, applyEdit } from "../../src/renderer/src/views/automation/Editor.tsx";
+import {
+  AutomationEditor,
+  applyEdit,
+  resources,
+} from "../../src/renderer/src/views/automation/Editor.tsx";
+import { Inspector } from "../../src/renderer/src/views/automation/Inspector.tsx";
 import { Planner } from "../../src/renderer/src/views/Planner.tsx";
 import { withDom } from "./setup.ts";
 
@@ -512,4 +517,38 @@ test("первое сохранение выбирает карточку, со�
   expect(title.value).toBe("Локальная правка");
   ui.unmount();
   store.dispose();
+});
+
+test("чтение из наблюдаемой папки не требует пути и показывает маску при публикации", () => {
+  const copy = structuredClone(draft);
+  const { graph } = copy.content;
+  const file = graph.nodes[0],
+    read = graph.nodes[1];
+  if (!file || !read) throw Error();
+  file.type = "file";
+  file.config = { folder: "inbox", pattern: "*.txt" };
+  read.type = "read";
+  read.inputs = {};
+  read.config = { path: "old.txt" };
+  const noop = () => {};
+  const ui = render(
+    <Inspector
+      node={read}
+      graph={graph}
+      cards={[]}
+      change={(value) => Object.assign(read, value)}
+      append={noop}
+      connect={noop}
+      remove={noop}
+      disconnect={noop}
+      insert={noop}
+    />,
+  );
+  fireEvent.change(ui.getByLabelText("Откуда взять файл"), { target: { value: file.nodeId } });
+  expect(read.config).toEqual({ sourceId: file.nodeId });
+  const review = resources(copy);
+  expect(review.complete).toBe(true);
+  expect(review.lines.join(" ")).toContain("inbox/*.txt");
+  expect(review.lines.join(" ")).not.toContain("old.txt");
+  ui.unmount();
 });
