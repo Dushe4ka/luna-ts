@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { canonicalPath, userStateDir } from "@luna/core";
+import { canonicalPath, EventLog, toAbsPath, userStateDir } from "@luna/core";
 import type { AutomationGrant } from "@luna/protocol";
 import { Gateway } from "../src/channels/gateway.ts";
 import { configPath } from "../src/config/config.ts";
@@ -373,6 +373,105 @@ test("отзыв аннулирует ожидания и решения, зак
   for (const set of [samples, deliveries, active]) expect([...set]).toEqual(["g2"]);
   expect(reviews.consume(once, ctx, write)).toBe("deny");
   expect(() => reviews.approve(pending, actor)).toThrow();
+});
+
+test("откат внешней транзакции сохраняет билет и не отменяет активное действие", async () => {
+  using db = new Database(":memory:");
+  const ctx = access();
+  const reviews = new AutomationReviews(
+    db,
+    () => ({ ctx, effect: write }),
+    () => 1,
+  );
+  const ticket = reviews.issue(ctx, write, actor, 10);
+  const cancelled: string[] = [];
+  const rollback = db.transaction(() => {
+    reviews.revoke(ctx.grant.id, {
+      hideSamples: () => {},
+      cancelDeliveries: () => {},
+      cancelActive: (id) => cancelled.push(id),
+    });
+    throw new Error("rollback");
+  });
+  expect(() => rollback.immediate()).toThrow("rollback");
+  await Promise.resolve();
+  expect(cancelled).toEqual([]);
+  expect(reviews.approve(ticket, actor).grantId).toBe(ctx.grant.id);
+});
+
+test("отмена активного действия привязана к фиксации конкретного отзыва", async () => {
+  using db = new Database(":memory:");
+  const ctx = access();
+  const reviews = new AutomationReviews(
+    db,
+    () => ({ ctx, effect: write }),
+    () => 1,
+  );
+  const ticket = reviews.issue(ctx, write, actor, 10);
+  const cancelled: string[] = [];
+  const revoke = (label: string) =>
+    reviews.revoke(ctx.grant.id, {
+      hideSamples: () => expect(db.inTransaction).toBeTrue(),
+      cancelDeliveries: () => expect(db.inTransaction).toBeTrue(),
+      cancelActive: (id) => cancelled.push(`${label}:${id}:${db.inTransaction}`),
+    });
+  db.transaction(() => {
+    const retry = db.transaction(() => {
+      revoke("rollback");
+      throw new Error("retry");
+    });
+    expect(() => retry.immediate()).toThrow("retry");
+    revoke("commit");
+    expect(cancelled).toEqual([]);
+    expect(() => reviews.approve(ticket, actor)).toThrow();
+  }).immediate();
+  await Promise.resolve();
+  expect(cancelled).toEqual(["commit:g1:false"]);
+  expect(() => reviews.approve(ticket, actor)).toThrow();
+});
+
+test("активное действие без билета отменяется после явного COMMIT, даже через такт", async () => {
+  using db = new Database(":memory:");
+  const reviews = new AutomationReviews(db, () => null);
+  const cancelled: string[] = [];
+  const done = Promise.withResolvers<void>();
+  db.run("BEGIN IMMEDIATE");
+  reviews.revoke("active", {
+    hideSamples: () => {},
+    cancelDeliveries: () => {},
+    cancelActive: (id) => {
+      cancelled.push(id);
+      done.resolve();
+    },
+  });
+  await Promise.resolve();
+  expect(cancelled).toEqual([]);
+  db.run("COMMIT");
+  await done.promise;
+  expect(cancelled).toEqual(["active"]);
+});
+
+test("удаление сессии очищает ожидающий билет ещё до публикации гранта", () => {
+  const log = new EventLog(":memory:");
+  try {
+    const ctx = access();
+    const effect = { ...write, review: "publish" as const };
+    const db = log.automationStore((db) => db);
+    const reviews = new AutomationReviews(
+      db,
+      () => ({ ctx, effect }),
+      () => 1,
+    );
+    log.create(toAbsPath(tmp), { id: actor.sessionId });
+    const ticket = reviews.issue(ctx, effect, actor, 10);
+    expect(log.delete(actor.sessionId)).toBeTrue();
+    expect(
+      db.query("SELECT 1 FROM automation_reviews WHERE review_id=?").get(ticket.reviewId),
+    ).toBeNull();
+    expect(() => reviews.approve(ticket, actor)).toThrow();
+  } finally {
+    log.close();
+  }
 });
 
 test("до старта каналов и анализа localOnly блокирует даже сохранённый сервер без вызова транспорта", async () => {

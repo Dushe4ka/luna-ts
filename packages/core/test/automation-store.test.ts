@@ -236,6 +236,46 @@ test("session scope covers reads, commands and receipts, deletion also clears op
   expect(store.getDraft("other", other.draftId)).toEqual(other);
 });
 
+test("deletion cleans legacy reviews by grant, preserves other sessions and supports rollback", () => {
+  const path = file();
+  // Первая схема 04 связывала подтверждение с сессией только через грант.
+  const old = new Database(path, { create: true });
+  old.run(`CREATE TABLE automation_reviews (
+    review_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL DEFAULT 1,
+    grant_id TEXT NOT NULL, call_key TEXT NOT NULL, operation TEXT NOT NULL, actor TEXT NOT NULL,
+    expires_at INTEGER NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(grant_id,call_key))`);
+  old.close();
+  const log = open(path);
+  const store = log.automations();
+  const first = publishInput(start(log), "first");
+  const grantId = store.publish(first, grant(first)).grantId;
+  log.create(toAbsPath(tmpdir()), { id: "other" });
+  const second = {
+    ...publishInput(store.draft({ ...create, sessionId: "other" }), "second"),
+    sessionId: "other",
+  };
+  const otherId = store.publish(second, { ...grant(second), sessionId: "other" }).grantId;
+  const db = log.automationStore((db) => db);
+  const add = db.query(`INSERT INTO automation_reviews
+    (review_id,grant_id,call_key,operation,actor,expires_at,revision,status)
+    VALUES (?,?,?,'op','actor',4000000000000,1,?)`);
+  add.run("a", grantId, "1", "pending");
+  add.run("b", grantId, "2", "approved");
+  add.run("c", otherId, "1", "pending");
+  const reviews = () =>
+    db.query("SELECT review_id FROM automation_reviews ORDER BY review_id").values();
+  expect(() =>
+    log.transaction(() => {
+      log.delete("chat");
+      expect(reviews()).toEqual([["c"]]);
+      throw new Error("rollback");
+    }),
+  ).toThrow("rollback");
+  expect(reviews()).toEqual([["a"], ["b"], ["c"]]);
+  expect(log.delete("chat")).toBeTrue();
+  expect(reviews()).toEqual([["c"]]);
+});
+
 test("opening a 0.1.18 journal twice preserves session, event and D9.3 schedule", () => {
   const path = file();
   const db = new Database(path, { create: true });

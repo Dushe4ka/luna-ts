@@ -14,6 +14,8 @@ import { initPlannerSchema, PlannerStore } from "./planner.ts";
 import { makeTitle } from "./sessions.ts";
 import { openSqlite } from "./sqlite.ts";
 
+export { initAutomationReviewSchema } from "./automation-schema.ts";
+
 export const EVENT_SCHEMA_VERSION = 1;
 
 export type RecordType =

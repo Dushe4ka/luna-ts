@@ -5,6 +5,32 @@ import type { Database } from "bun:sqlite";
 const UNKNOWN_FORMAT = "formatVersion <> 1";
 const UNKNOWN = "json_extract(content, '$.schemaVersion') IS NOT 1";
 
+/** Журнал и отдельное соединение проверок используют одну схему билетов. */
+export function initAutomationReviewSchema(db: Database): void {
+  db.run(`CREATE TABLE IF NOT EXISTS automation_reviews (
+    review_id TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    grant_id TEXT NOT NULL,
+    session_id TEXT,
+    call_key TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','consumed','revoked')),
+    UNIQUE(grant_id,call_key)
+  )`);
+  db.run("CREATE INDEX IF NOT EXISTS automation_reviews_expiry ON automation_reviews(expires_at)");
+  db.run(`CREATE INDEX IF NOT EXISTS automation_reviews_unknown_v1
+    ON automation_reviews(schema_version) WHERE schema_version <> 1`);
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(automation_reviews)").all();
+  if (!columns.some(({ name }) => name === "session_id")) {
+    db.run("ALTER TABLE automation_reviews ADD COLUMN session_id TEXT");
+  }
+  db.run(`CREATE INDEX IF NOT EXISTS automation_reviews_session
+    ON automation_reviews(session_id) WHERE session_id IS NOT NULL`);
+}
+
 /** Выполняется при открытии EventLog под общей блокировкой BEGIN IMMEDIATE. */
 export function initAutomationSchema(db: Database): void {
   db.run(`CREATE TABLE IF NOT EXISTS automation_definitions(
@@ -49,6 +75,14 @@ export function initAutomationSchema(db: Database): void {
     "CREATE INDEX IF NOT EXISTS automation_requests_history ON automation_requests(createdAt)",
   );
 
+  initAutomationReviewSchema(db);
+  // До удаления грантов ещё можно определить сессию билетов прежнего формата.
+  db.run(`CREATE TRIGGER IF NOT EXISTS delete_session_automation_reviews BEFORE DELETE ON sessions BEGIN
+    DELETE FROM automation_reviews WHERE session_id = OLD.id;
+    DELETE FROM automation_reviews WHERE session_id IS NULL AND grant_id IN (
+      SELECT grantId FROM automation_grants WHERE sessionId = OLD.id
+    );
+  END`);
   db.run(`CREATE TRIGGER IF NOT EXISTS delete_session_automations AFTER DELETE ON sessions BEGIN
     DELETE FROM automation_requests WHERE sessionId = OLD.id;
     DELETE FROM automation_grants WHERE sessionId = OLD.id;

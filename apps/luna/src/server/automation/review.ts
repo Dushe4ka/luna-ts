@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
+import { initAutomationReviewSchema } from "@luna/core";
 import type { AutomationPermission } from "@luna/protocol";
 import { sameBinding } from "../planner-delivery.ts";
 import {
@@ -39,6 +40,7 @@ export interface Revocation {
   /** Обе записи в БД выполняются в транзакции отзыва. */
   hideSamples(grantId: string): void;
   cancelDeliveries(grantId: string): void;
+  /** Только после фиксации внешней транзакции. */
   cancelActive(grantId: string): void;
 }
 
@@ -132,25 +134,10 @@ export class AutomationReviews {
     private readonly lookup: (reviewId: string) => ReviewOperation | null,
     private readonly now: () => number = Date.now,
   ) {
-    db.run(`CREATE TABLE IF NOT EXISTS automation_reviews (
-      review_id TEXT PRIMARY KEY,
-      schema_version INTEGER NOT NULL DEFAULT 1,
-      grant_id TEXT NOT NULL,
-      call_key TEXT NOT NULL,
-      operation TEXT NOT NULL,
-      actor TEXT NOT NULL,
-      expires_at INTEGER NOT NULL,
-      revision INTEGER NOT NULL,
-      status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','consumed','revoked')),
-      UNIQUE(grant_id,call_key)
-    )`);
-    db.run(
-      "CREATE INDEX IF NOT EXISTS automation_reviews_expiry ON automation_reviews(expires_at)",
-    );
-    db.run(`CREATE INDEX IF NOT EXISTS automation_reviews_unknown_v1
-      ON automation_reviews(schema_version) WHERE schema_version <> 1`);
+    initAutomationReviewSchema(db);
     if (db.query("SELECT 1 FROM automation_reviews WHERE schema_version <> 1 LIMIT 1").get())
       throw new Error("Неизвестный формат подтверждений автоматизаций.");
+    db.run("CREATE TEMP TABLE IF NOT EXISTS automation_cancellations(id TEXT PRIMARY KEY)");
   }
 
   /** Создание вместе с ожидающим шагом в одной транзакции вызывающей стороны. */
@@ -164,11 +151,12 @@ export class AutomationReviews {
     const reviewId = randomUUID();
     const result = this.db
       .query(`INSERT INTO automation_reviews
-      (review_id,grant_id,call_key,operation,actor,expires_at,revision,status)
-      VALUES (?,?,?,?,?,?,1,'pending') ON CONFLICT(grant_id,call_key) DO NOTHING`)
+      (review_id,grant_id,session_id,call_key,operation,actor,expires_at,revision,status)
+      VALUES (?,?,?,?,?,?,?,1,'pending') ON CONFLICT(grant_id,call_key) DO NOTHING`)
       .run(
         reviewId,
         ctx.grant.id,
+        ctx.grant.sessionId,
         hash([effect.operationId]),
         operationKey(ctx, effect),
         actorKey(ctx, actor),
@@ -238,6 +226,7 @@ export class AutomationReviews {
   }
 
   revoke(grantId: string, hooks: Revocation): void {
+    const deferred = this.db.inTransaction ? randomUUID() : null;
     this.db
       .transaction(() => {
         this.db
@@ -246,8 +235,37 @@ export class AutomationReviews {
           .run(grantId);
         hooks.cancelDeliveries(grantId);
         hooks.hideSamples(grantId);
+        if (deferred)
+          this.db.run("INSERT INTO temp.automation_cancellations VALUES (?)", [deferred]);
       })
       .immediate();
-    hooks.cancelActive(grantId);
+    if (!deferred) {
+      hooks.cancelActive(grantId);
+      return;
+    }
+    // Вложенная transaction освобождает лишь SAVEPOINT. После выхода из синхронной
+    // внешней transaction останется метка именно этой попытки, только если был COMMIT.
+    queueMicrotask(() => this.cancelAfterCommit(deferred, () => hooks.cancelActive(grantId)));
+  }
+
+  private cancelAfterCommit(id: string, cancel: () => void): void {
+    try {
+      // Явный BEGIN в отличие от db.transaction может пережить текущий такт.
+      if (this.db.inTransaction) {
+        setTimeout(() => this.cancelAfterCommit(id, cancel), 10).unref();
+        return;
+      }
+      const removed = this.db.query("DELETE FROM temp.automation_cancellations WHERE id=?").run(id);
+      if (!removed.changes) return;
+    } catch (error) {
+      // Соединение могли закрыть либо откатить вместе с созданием временной таблицы.
+      if (
+        error instanceof Error &&
+        /Database has closed|no such table: temp\.automation_cancellations/.test(error.message)
+      )
+        return;
+      throw error;
+    }
+    cancel();
   }
 }
