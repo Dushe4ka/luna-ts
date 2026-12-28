@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { expect, test } from "bun:test";
-import type { LunaClient } from "@luna/client";
+import { type LunaClient, ServerError } from "@luna/client";
 import { act, fireEvent, render } from "@testing-library/react";
 import { Wizard } from "../../src/renderer/src/views/Wizard.tsx";
 import type { LunaBridge } from "../../src/shared/bridge.ts";
@@ -81,4 +81,82 @@ test("отключение и сбой создания сессии остав�
   expect((await view.findByRole("alert")).textContent).toContain("Не удалось открыть планировщик");
   expect(view.container.textContent).not.toContain("private-response");
   expect(view.getByRole("button", { name: label }).hasAttribute("disabled")).toBe(false);
+});
+
+test("перезапуск мастера возвращает сессию планировщика только своей личной папки", async () => {
+  let dir = "/first";
+  const created: string[] = [];
+  const checked: string[] = [];
+  let status = 200;
+  const client = {
+    getSettings: async () => ({
+      provider: "openai",
+      model: null,
+      providers: [],
+      offline: true,
+      personal_dir: dir,
+    }),
+    createPersonalSession: async () => {
+      created.push(dir);
+      return { id: `planner-${created.length}`, workdir: dir };
+    },
+    sessionSchedules: async (id: string) => {
+      checked.push(id);
+      if (status !== 200) throw new ServerError("private-response", { status });
+      return [];
+    },
+    automations: (sessionId: string) => ({
+      sessionId,
+      snapshot: async () => ({
+        seq: 1,
+        items:
+          sessionId === "planner-1"
+            ? [
+                {
+                  sessionId,
+                  automationId: "a",
+                  title: "Первая сводка",
+                  draftId: "draft",
+                  state: "draft",
+                },
+              ]
+            : [],
+      }),
+      // EOF сбрасывает список до повторного подключения.
+      async *events(_seq: number, signal: AbortSignal) {
+        if (!signal.aborted)
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+      },
+    }),
+    planner: async () => ({ tasks: [], history: [] }),
+    channels: async () => ({ state: "closed", projects: [] }),
+  } as unknown as LunaClient;
+  const open = async () => {
+    const view = render(
+      <Wizard client={client} bridge={{ platform: "darwin" } as LunaBridge} onDone={() => {}} />,
+    );
+    fireEvent.click(await view.findByRole("button", { name: "Открыть планировщик без модели" }));
+    if (status === 503) await view.findByRole("alert");
+    else {
+      await view.findByRole("button", { name: "Новый сценарий" });
+      if (dir === "/first" && status !== 404) await view.findByText(/Первая сводка/);
+      else expect(view.queryByText(/Первая сводка/)).toBeNull();
+    }
+    view.unmount();
+  };
+  await open();
+  dir = "/other";
+  await open();
+  dir = "/first";
+  status = 503;
+  await open();
+  status = 200;
+  await open();
+  expect(created).toEqual(["/first", "/other"]);
+  status = 404;
+  await open();
+  expect(created).toEqual(["/first", "/other", "/first"]);
+  expect(checked).toEqual(["planner-1", "planner-1", "planner-1"]);
 });

@@ -12,7 +12,7 @@ import { type Platform, serviceEnvironment, writeService } from "../src/service/
 import { dbPath } from "../src/store.ts";
 import { runTui } from "../src/tui/run.tsx";
 import { VERSION } from "../src/version.ts";
-import { cleanup, makeEnv } from "./support/server.ts";
+import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 for (const legacy of [false, true])
   test(`планировщик без агента, localOnly, прежний сервер модели ${legacy}`, async () => {
@@ -264,6 +264,77 @@ test("повторный вход по ID не создаёт новую сес�
     );
     expect(code).toBe(0);
     expect(paths).toEqual(["GET /sessions"]);
+  } finally {
+    cleanup(tmp);
+  }
+});
+
+test("после перезапуска виден первый черновик без сообщений и без --resume", async () => {
+  const { tmp, env } = makeEnv();
+  env.LUNA_AUTOMATIONS_V1 = "1";
+  const built: string[] = [];
+  const sessions: string[] = [];
+  const titles: string[] = [];
+  const paths: string[] = [];
+  try {
+    for (const pass of [0, 1]) {
+      const app = makeApp({ ...env, LUNA_PLUGIN_MODE: "local" }, { built });
+      try {
+        const errors: string[] = [];
+        const code = await runTui(
+          ["--planner", "--local-only"],
+          {
+            env: { ...env },
+            cwd: tmp,
+            isTty: true,
+            err: (t) => errors.push(t),
+            out: () => {},
+            connect: async () => ({ url: "http://localhost", token: "t" }),
+            detectDark: async () => false,
+            fetch: async (url, init) => {
+              paths.push(new URL(url).pathname);
+              return app.fetch(new Request(url, init));
+            },
+            tuiLaunch: async ({ props }) => {
+              sessions.push(props.sessionId);
+              const api = props.client.automations(props.sessionId);
+              if (!pass)
+                await api.createDraft({
+                  requestId: crypto.randomUUID(),
+                  title: "Первая сводка",
+                  baseVersion: 0,
+                  expectedRevision: 0,
+                  expectedDraftRevision: 0,
+                  content: {
+                    schemaVersion: 1,
+                    graph: {
+                      nodes: [
+                        { nodeId: "start", type: "manual", version: 1, inputs: {}, config: {} },
+                      ],
+                      edges: [],
+                    },
+                    settings: {},
+                    dependencies: [],
+                    permissions: [],
+                  },
+                });
+              titles.push(...(await api.snapshot()).items.map((item) => item.title));
+              return 0;
+            },
+          },
+          "usage",
+        );
+        expect(errors).toEqual([]);
+        expect(code).toBe(0);
+      } finally {
+        await shutdown(app);
+      }
+    }
+    expect(titles).toEqual(["Первая сводка", "Первая сводка"]);
+    expect(sessions[1]).toBe(sessions[0]);
+    expect(paths.filter((p) => p === "/sessions")).toHaveLength(1);
+    expect(paths.some((p) => /messages|state|providers/.test(p))).toBe(false);
+    expect(built).toEqual([]);
   } finally {
     cleanup(tmp);
   }

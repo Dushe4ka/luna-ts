@@ -15,6 +15,7 @@
  * OpenTUI и React грузятся только при показе мастера или в `launchTui`,
  * а `luna --version` не грузит этот модуль вовсе.
  */
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { ServerError } from "@luna/client";
@@ -23,11 +24,13 @@ import {
   conversations,
   EventLog,
   ProjectIndex,
+  readTextBounded,
   type SessionInfo,
   toAbsPath,
   userConfigDir,
   userStateDir,
   Workspace,
+  withFileLockAsync,
 } from "@luna/core";
 import type { CliRenderer, CliRendererConfig } from "@opentui/core";
 import type { ReactNode } from "react";
@@ -46,6 +49,7 @@ import {
   type ServerAddress,
 } from "../cli.ts";
 import { type LunaConfig, loadConfig } from "../config/config.ts";
+import { writePrivate } from "../config/files.ts";
 import { mergeProviders } from "../config/providers.ts";
 import { homeOrRoot, personalDir } from "../server/personal.ts";
 import { CANCEL_SIGNALS, SIGNAL_EXIT } from "../signals.ts";
@@ -577,6 +581,38 @@ async function plannerChoice(deps: CliDeps, config?: LunaConfig) {
   if (!choice) return 130;
   return choice === "planner" || choice === "local" ? plannerEntry(deps, choice === "local") : null;
 }
+// Сессии без реплик не попадают в список чатов, даже если уже есть черновики.
+async function plannerSession(
+  client: ReturnType<typeof clientAt>,
+  env: CliDeps["env"],
+  profileId: string,
+  expectedPersonalDir: string,
+) {
+  const key = createHash("sha256")
+    .update(JSON.stringify([profileId, expectedPersonalDir]))
+    .digest("hex");
+  const path = join(userStateDir(env), "planner", key);
+  return withFileLockAsync(`${path}.lock`, async () => {
+    let id: string | undefined;
+    try {
+      id = readTextBounded(path, 256).trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+      try {
+        await client.sessionSchedules(id);
+        return { id, workdir: expectedPersonalDir };
+      } catch (error) {
+        if (!(error instanceof ServerError && error.status === 404)) throw error;
+      }
+    }
+    const created = await client.createPersonalSession({ expectedPersonalDir });
+    if (toAbsPath(created.workdir) === expectedPersonalDir) writePrivate(path, created.id);
+    return created;
+  });
+}
+
 /** Отдельный экран до настройки модели. Не монтирует чат, опрос агентов и /state. */
 async function plannerEntry(deps: CliDeps, localOnly: boolean, resume?: string) {
   const { openPlannerWithoutModel } = await import("../offline.ts");
@@ -606,7 +642,7 @@ async function plannerEntry(deps: CliDeps, localOnly: boolean, resume?: string) 
       }
       const session = resume
         ? (await client.listAllSessions()).find((row) => row.id === resume)
-        : await client.createPersonalSession({ expectedPersonalDir });
+        : await plannerSession(client, env, environment.profileFingerprint, expectedPersonalDir);
       if (!session) throw new TuiExit("Чат недоступен. Проверьте ID.", 2);
       const { id: sessionId, workdir } = session;
       if (

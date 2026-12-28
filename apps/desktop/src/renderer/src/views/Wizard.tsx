@@ -2,7 +2,7 @@
 // Мастер первого запуска (спека «Мастер первого запуска»): модель → «Работать без интернета?»
 // → «Открыть папку» или «Начать в Личном». Показывается вместо «Мастерской», пока модель не
 // настроена; сам Esc его не закрывает.
-import type { LunaClient } from "@luna/client";
+import { type LunaClient, ServerError } from "@luna/client";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { needsWizard, type StartTarget } from "../state/firstRun.ts";
@@ -38,6 +38,23 @@ interface WizardProps {
   onDone: (target: StartTarget) => void;
 }
 
+// Чат с черновиками без реплик отсутствует в общем списке сессий.
+async function openPersonalPlanner(client: LunaClient, dir: string) {
+  const key = `luna.planner.session:${dir}`;
+  const id = window.localStorage.getItem(key);
+  if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+    try {
+      await client.sessionSchedules(id);
+      return id;
+    } catch (error) {
+      if (!(error instanceof ServerError && error.status === 404)) throw error;
+    }
+  }
+  const created = await client.createPersonalSession();
+  window.localStorage.setItem(key, created.id);
+  return created.id;
+}
+
 export function Wizard({ client, bridge, onDone }: WizardProps) {
   const { settings, error, patch } = useSettings(client);
   const [step, setStep] = useState<0 | 1 | 2>(0);
@@ -47,7 +64,7 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const [configureModel, setConfigureModel] = useState(false);
   const plannerRoot = useRef<HTMLDivElement>(null);
   const plannerButton = useRef<HTMLButtonElement>(null);
-  const lastSession = useRef<string | null>(null);
+  const lastSession = useRef<{ dir: string | null; id: string } | null>(null);
   const [busy, setBusy] = useState(false);
   // «Сохранить и продолжить» нажато: шаг сменится, как только модель окажется настроенной
   // (ключ сохраняется отдельно, и настройки перечитываются уже после ответа на сохранение)
@@ -119,10 +136,14 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
     setBusy(true);
     setOutcome(null);
     try {
-      // Создание личной сессии выделяет запись журнала. Ход модели не начинается.
-      const id = lastSession.current ?? (await client.createPersonalSession()).id;
+      const dir = (settings ?? (await client.getSettings())).personal_dir ?? null;
+      const id = dir
+        ? await openPersonalPlanner(client, dir)
+        : lastSession.current?.dir === dir
+          ? lastSession.current.id
+          : (await client.createPersonalSession()).id;
       setConfigureModel(false);
-      lastSession.current = id;
+      lastSession.current = { dir, id };
       setPlannerSession(id);
     } catch {
       setOutcome({
