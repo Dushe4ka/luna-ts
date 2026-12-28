@@ -350,6 +350,7 @@ function HeldSummaries({
 function Log({ tools, details }: { tools: EditorTools; details: AutomationDetails }) {
   const { store } = tools;
   const [filter, setFilter] = useState<Filters>({});
+  const [notice, setNotice] = useState<{ message: string; error: boolean }>();
   const [id, setId] = useState("");
   const [pages, setPages] = useState<number[]>([]);
   const before = pages.at(-1);
@@ -361,11 +362,13 @@ function Log({ tools, details }: { tools: EditorTools; details: AutomationDetail
   const { data, error, refresh } = useInspection(store, read);
   const selected = data?.items.find((r) => r.runId === id);
   function go(path: number[]) {
+    setNotice(undefined);
     setId("");
     setPages(path);
   }
   return (
     <>
+      {notice && <p role={notice.error ? "alert" : "status"}>{notice.message}</p>}
       <Controls tools={tools} details={details} version={selected?.version} />
       {details.definition.state === "active" &&
         details.published?.graph.nodes.some(
@@ -465,7 +468,10 @@ function Log({ tools, details }: { tools: EditorTools; details: AutomationDetail
                   width: "100%",
                   borderBottomColor: "var(--border)",
                 }}
-                onClick={() => setId(r.runId)}
+                onClick={() => {
+                  setNotice(undefined);
+                  setId(r.runId);
+                }}
               >
                 {status(r.status)} · версия {r.version}
                 <small>
@@ -477,7 +483,15 @@ function Log({ tools, details }: { tools: EditorTools; details: AutomationDetail
             <Pages before={pages} next={data.next} go={go} />
           </div>
           {selected && (
-            <RunDetails store={store} runId={selected.runId} version={selected.version} />
+            <RunDetails
+              store={store}
+              runId={selected.runId}
+              version={selected.version}
+              onResolution={(message, error) => {
+                setNotice({ message, error });
+                refresh();
+              }}
+            />
           )}
         </div>
       )}

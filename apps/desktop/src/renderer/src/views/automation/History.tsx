@@ -2,6 +2,7 @@
 import type {
   AutomationControlCommand,
   AutomationHistoryStep,
+  AutomationResolutionCommand,
   AutomationRunDetails,
   AutomationStats,
   AutomationsClient,
@@ -330,7 +331,14 @@ function RetrySelection({
   );
 }
 
+const resolutions = {
+  verified: "Доставлено, я проверил",
+  abandon: "Завершить без повтора",
+} as const;
+
 function RunControls({
+  uncertain,
+  onResolution,
   store,
   run,
   refresh,
@@ -340,9 +348,11 @@ function RunControls({
   run: AutomationRunDetails;
   refresh: () => void;
   setMessage: (value: string) => void;
+  uncertain: AutomationRunDetails["active"];
+  onResolution: (message: string, error: boolean) => void;
 }) {
   const { details } = useAutomations(store);
-  const [pending, setPending] = useState<AutomationControlCommand>();
+  const [pending, setPending] = useState<AutomationControlCommand | AutomationResolutionCommand>();
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
   const [choosing, setChoosing] = useState(false);
@@ -351,13 +361,14 @@ function RunControls({
   const { runId, automationId, version } = run;
   if (details?.definition.state === "archived" || details?.definition.state === "attention")
     return null;
-  const live = run.finishedAt === null && run.status !== "uncertain";
+  const live = run.finishedAt === null && run.status !== "uncertain" && !uncertain.length;
   const failed = run.items.filter(
     (i) =>
       i.status === "failed" &&
       details?.published?.graph.nodes.some((n) => n.nodeId === i.nodeId && repeatable.has(n.type)),
   );
   const retry =
+    !uncertain.length &&
     (run.status === "failed" || run.status === "partial") &&
     details?.definition.currentVersion === version &&
     !!details.published &&
@@ -379,6 +390,16 @@ function RunControls({
       const result = await store.inspect(automationId, (api, signal) =>
         api.control(automationId, runId, pending, signal),
       );
+      if (pending.action === "resolve") {
+        onResolution(
+          pending.decision === "verified"
+            ? "Решение сохранено. Доставка подтверждена."
+            : "Решение сохранено. Шаг пропущен, доставка не подтверждена.",
+          false,
+        );
+        void store.sync();
+        return;
+      }
       setMessage(
         result.parentRunId
           ? `Новый запуск · ${result.runId}`
@@ -387,6 +408,10 @@ function RunControls({
       void store.sync();
       refresh();
     } catch {
+      if (pending.action === "resolve") {
+        onResolution("Не удалось подтвердить решение. Проверьте состояние шага в журнале.", true);
+        return;
+      }
       setMessage(
         pending.action === "retry"
           ? "Сервер не подтвердил повтор. Проверьте исходные данные, версию и предыдущие попытки."
@@ -407,6 +432,32 @@ function RunControls({
   }
   return (
     <>
+      {uncertain.map(({ stepId, nodeId, attempt }) => (
+        <fieldset
+          key={stepId}
+          style={{ minWidth: 0, border: 0, margin: 0, padding: 0, overflowWrap: "anywhere" }}
+        >
+          <legend>
+            Блок {nodeId} · Шаг {stepId} · Попытка {attempt}
+          </legend>
+          <p>Результат неизвестен. Проверьте доставку у получателя. Повторной отправки не будет.</p>
+          <div className="ae-row">
+            {(["verified", "abandon"] as const).map((decision) => (
+              <button
+                key={decision}
+                type="button"
+                style={{ minHeight: 44, whiteSpace: "normal" }}
+                disabled={busy}
+                onClick={() =>
+                  setPending({ action: "resolve", version, stepId, attempt, decision })
+                }
+              >
+                {resolutions[decision]}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      ))}
       {live && (
         <div className="ae-row">
           {run.status === "paused" ? (
@@ -476,7 +527,33 @@ function RunControls({
           </button>
         </details>
       )}
-      {pending && (
+      {pending?.action === "resolve" && (
+        <ConfirmDialog
+          title={
+            pending.decision === "verified" ? "Подтвердить доставку?" : "Завершить без повтора?"
+          }
+          message={
+            <div style={{ overflowWrap: "anywhere" }}>
+              <p>
+                Запуск {runId} · версия {version} · Шаг {pending.stepId} · Попытка {pending.attempt}
+              </p>
+              <p>
+                {pending.decision === "verified"
+                  ? "Вы проверили результат у получателя. Luna отметит шаг как выполненный."
+                  : "Luna пропустит шаг. Доставка останется неподтверждённой."}{" "}
+                Повторной отправки не будет.
+              </p>
+            </div>
+          }
+          confirmLabel="Подтвердить"
+          confirmDisabled={busy}
+          onCancel={() => {
+            if (!busy) setPending(undefined);
+          }}
+          onConfirm={submit}
+        />
+      )}
+      {pending && pending.action !== "resolve" && (
         <ConfirmDialog
           title={
             pending.action === "retry" && !pending.replaceStep
@@ -528,13 +605,15 @@ export interface RunProps {
   store: AutomationsStore;
   runId: string;
   version?: number | undefined;
+  onResolution?: (message: string, error: boolean) => void;
 }
-export function RunDetails({ store, runId, version }: RunProps): ReactElement {
-  return <Details key={runId} store={store} runId={runId} version={version} />;
+export function RunDetails(props: RunProps): ReactElement {
+  return <Details key={props.runId} {...props} />;
 }
-function Details({ store, runId, version }: RunProps) {
+function Details({ store, runId, version, onResolution }: RunProps) {
   const { runs, selectedId, details } = useAutomations(store);
   const [message, setMessage] = useState("");
+  const [problem, setProblem] = useState(false);
   const [pages, setPages] = useState<number[]>([]);
   const before = pages.at(-1);
   const read = useCallback(
@@ -555,6 +634,15 @@ function Details({ store, runId, version }: RunProps) {
       </div>
     );
   if (!run) return <p role="status">Читаю данные запуска…</p>;
+  const available =
+    run.finishedAt === null &&
+    run.status !== "paused" &&
+    details?.definition.currentVersion === run.version &&
+    details.definition.state !== "archived" &&
+    details.definition.state !== "attention";
+  const uncertain = available
+    ? run.active.filter((s) => s.status === "uncertain" && s.attempt > 0)
+    : [];
   return (
     <section
       aria-label="Подробности запуска"
@@ -579,25 +667,36 @@ function Details({ store, runId, version }: RunProps) {
       <p>
         Успешно {run.succeeded}/{run.total} · Ошибок {run.failed} · Пропущено {run.skipped}
       </p>
-      {run.status === "uncertain" && (
-        <p role="alert">Проверьте результат у получателя перед повтором.</p>
+      {run.status === "uncertain" && !uncertain.length && (
+        <p role="alert">Проверьте результат у получателя. Сверка для этого запуска недоступна.</p>
       )}
       {run.status === "skipped" && !run.items.length && (
         <p>Причина пропуска не сохранена в сводке.</p>
       )}
-      {message && <p role="status">{message}</p>}
+      {message && <p role={problem ? "alert" : "status"}>{message}</p>}
       <RunControls
-        key={JSON.stringify([run.version, run.status, before])}
+        uncertain={uncertain}
+        key={JSON.stringify([run.version, run.status, before, available])}
         store={store}
         run={run}
         refresh={refresh}
         setMessage={setMessage}
+        onResolution={
+          onResolution ??
+          ((value, error) => {
+            setMessage(value);
+            setProblem(error);
+            refresh();
+          })
+        }
       />
-      {run.active.map((s) => (
-        <p key={s.stepId}>
-          {s.nodeId} · {status(s.status)} · Попытка {s.attempt}
-        </p>
-      ))}
+      {run.active
+        .filter((s) => !uncertain.includes(s))
+        .map((s) => (
+          <p key={s.stepId}>
+            {s.nodeId} · {status(s.status)} · Попытка {s.attempt}
+          </p>
+        ))}
       {run.items.map((item) => (
         <Step key={item.seq} item={item} />
       ))}
