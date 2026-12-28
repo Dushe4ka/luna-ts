@@ -9,6 +9,7 @@ export interface Wake {
 }
 
 export interface WakePlan {
+  localDelivery?: boolean;
   rule:
     | Exclude<ScheduleRule, { type: "once" | "event" }>
     | { type: "interval"; seconds: number }
@@ -24,7 +25,8 @@ interface Row extends Wake {
   remaining: number | null;
 }
 
-const INDEPENDENT = "kind IN ('lease','delivery')";
+const INDEPENDENT =
+  "(kind IN ('lease','delivery') OR (kind='schedule' AND json_extract(plan,'$.localDelivery')=1))";
 const ACTIVE = "paused = 0";
 
 /** Очередь EventLog. Тело шага, разрешения и результаты остаются в хранилищах владельцев. */
@@ -41,7 +43,7 @@ export class AutomationWaits {
         throw new Error("Неизвестная версия очереди пробуждений.");
       db.run(`CREATE INDEX IF NOT EXISTS automation_wake_due
         ON automation_wakes(at,id,kind) WHERE ${ACTIVE}`);
-      db.run(`CREATE INDEX IF NOT EXISTS automation_wake_independent
+      db.run(`CREATE INDEX IF NOT EXISTS automation_wake_independent_v2
         ON automation_wakes(at,id,kind) WHERE ${ACTIVE} AND ${INDEPENDENT}`);
       db.run(`CREATE INDEX IF NOT EXISTS automation_wake_ready
         ON automation_wakes((through IS NOT NULL),at,id,kind) WHERE ${ACTIVE}`);

@@ -89,12 +89,16 @@ jest.useRealTimers();
 const t=Bun.nanoseconds();
 for(let i=0;i<100;i++) state.planner.tick(state,now+500);
 const idle100TicksMs=(Bun.nanoseconds()-t)/1e6;
+const cpu=process.cpuUsage();
+await Bun.sleep(1000);
+const idle=process.cpuUsage(cpu);
+const passiveCpuUs=idle.user+idle.system;
 expect(built).toEqual([]);
 expect(timers).toBe(1);
 const t2=Bun.nanoseconds();
 state.planner.tick(state,due);
 const wakeMs=(Bun.nanoseconds()-t2)/1e6;
-console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,wakeMs,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
+console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
 }finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);}
 });
 `;

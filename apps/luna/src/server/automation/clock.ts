@@ -12,6 +12,7 @@ export interface WakeSchedule extends Pick<AutomationSettings, "miss" | "zone"> 
   id: string;
   rule: Exclude<ScheduleRule, { type: "event" }> | { type: "delay" | "interval"; seconds: number };
   queueLimit?: number;
+  localDelivery?: boolean;
 }
 
 /** Служба принимает сроки в общей транзакции. Запуск внешней работы — только после commit. */
@@ -45,7 +46,13 @@ export class AutomationClock {
     const { id, rule, zone = "UTC", miss = "once", queueLimit = BATCH } = input;
     if (!Number.isSafeInteger(queueLimit) || queueLimit < 1)
       throw new Error("Укажите положительный предел очереди.");
-    const plan: WakePlan = { rule: null, zone, miss, queueLimit };
+    const plan: WakePlan = {
+      rule: null,
+      zone,
+      miss,
+      queueLimit,
+      ...(input.localDelivery ? { localDelivery: true } : {}),
+    };
     let at: number;
     if (rule.type === "interval" || rule.type === "delay") {
       at = nextInterval(confirmedAt, rule.seconds);
@@ -121,7 +128,7 @@ export class AutomationClock {
         }
         if (skip) continue;
         batch.push(wake);
-        if (wake.kind !== "lease" && wake.kind !== "delivery") free--;
+        if (!plan?.localDelivery && wake.kind !== "lease" && wake.kind !== "delivery") free--;
       }
       if (batch.length) accept?.(batch);
       return batch;

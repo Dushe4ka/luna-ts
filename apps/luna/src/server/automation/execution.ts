@@ -32,13 +32,19 @@ import type { ServerState } from "../app.ts";
 import { LUNA_NOTICE } from "../turns.ts";
 import { AIDispatch, aiTypes } from "./ai-dispatch.ts";
 import { BudgetDelay } from "./budgets.ts";
+import { extensionDefinitions } from "./catalog.ts";
 import { AutomationClock, type Wake } from "./clock.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
+import { expand } from "./expand.ts";
+import { ExtensionDispatch, isExtension } from "./extension-dispatch.ts";
+import { diagnoseFailure, failureRoute } from "./failure-routing.ts";
+import { classifyFailure, type Failure } from "./failures.ts";
 import { interruptedPath } from "./interrupted.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
 import { recordChanges } from "./origin.ts";
+import { ServiceDispatch, ServiceUncertain, serviceTypes } from "./service-dispatch.ts";
 import { automationInbox } from "./sources.ts";
 import { AutomationWorkspace, fileActions, fileChanges, filePermissions } from "./workspace.ts";
 
@@ -84,11 +90,20 @@ function scheduleRule(node: AutomationNode) {
   return parsed.data;
 }
 
+const deliveryNodes = new Set(["manual", "schedule", "interval", "delay", "notify"]);
+function localDelivery(content: AutomationVersion) {
+  return content.graph.nodes.every(
+    (n) =>
+      deliveryNodes.has(n.type) && (n.type !== "notify" || (n.config.target ?? "chat") === "chat"),
+  );
+}
 export class AutomationExecution {
   readonly runs: AutomationRuns;
   readonly runner: AutomationRunner;
   private readonly waits: AutomationWaits;
-  private readonly ai: AIDispatch;
+  readonly ai: AIDispatch;
+  private readonly extensions: ExtensionDispatch;
+  private readonly services: ServiceDispatch;
   private readonly observations: Observations;
   private readonly workspace: AutomationWorkspace;
   private readonly effects: AutomationEffects;
@@ -109,6 +124,8 @@ export class AutomationExecution {
     private catalog: AutomationCatalog,
   ) {
     this.ai = new AIDispatch(state, db);
+    this.extensions = new ExtensionDispatch(state, db, this.ai);
+    this.services = new ServiceDispatch(state, db);
     this.runs = new AutomationRuns(db);
     this.groups = new AutomationGroups(db);
     this.control = new AutomationControl(db);
@@ -117,6 +134,9 @@ export class AutomationExecution {
     this.effects = new AutomationEffects(db);
     this.runner = new AutomationRunner(this.runs, {
       now: Date.now,
+      get maxRuns() {
+        return state.planner.automationSlots(0);
+      },
       authorize: (run) => this.allowed(run),
     });
     this.waits = new AutomationWaits(db);
@@ -177,12 +197,38 @@ export class AutomationExecution {
       grant.projectId === def.projectId
     );
   }
+  catalogFor(content: AutomationVersion, sid?: string) {
+    if (!sid || !content.graph.nodes.some((n) => isExtension(n.type))) return this.catalog;
+    const all = new Map(this.catalog);
+    for (const def of extensionDefinitions(this.state, sid))
+      all.set(`${def.type}@${def.version}`, def);
+    return all;
+  }
+  private executor(type: string) {
+    return isExtension(type) ? this.extensions : serviceTypes.has(type) ? this.services : this.ai;
+  }
   supported(type: string) {
-    return aiTypes.has(type) || supported.has(type) || fileActions.has(type) || watched.has(type);
+    return (
+      isExtension(type) ||
+      serviceTypes.has(type) ||
+      aiTypes.has(type) ||
+      supported.has(type) ||
+      fileActions.has(type) ||
+      watched.has(type)
+    );
   }
   check(version: AutomationVersion, info?: SessionInfo) {
     const issues: { nodeId: string; code: string }[] = [];
     for (const n of version.graph.nodes) {
+      if (isExtension(n.type) || serviceTypes.has(n.type)) {
+        const dispatcher = this.executor(n.type);
+        try {
+          if (info) dispatcher.permissions(info, n, version);
+          else dispatcher.check(n);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "unavailable_block" });
+        }
+      }
       if (aiTypes.has(n.type)) {
         try {
           if (info) this.ai.permissions(info, n, version);
@@ -222,9 +268,9 @@ export class AutomationExecution {
   permissions(version: AutomationVersion, info?: SessionInfo): AutomationPermission[] {
     const permissions = version.graph.nodes.flatMap(filePermissions);
     for (const node of version.graph.nodes)
-      if (aiTypes.has(node.type)) {
+      if (aiTypes.has(node.type) || isExtension(node.type) || serviceTypes.has(node.type)) {
         if (!info) throw new AutomationStoreError(422, "missing_ai_session");
-        permissions.push(...this.ai.permissions(info, node, version));
+        permissions.push(...this.executor(node.type).permissions(info, node, version));
       }
     for (const node of version.graph.nodes)
       if (watched.has(node.type)) permissions.push(sourcePolicy(node, this.state).permission);
@@ -237,6 +283,7 @@ export class AutomationExecution {
     const previous = this.state.log.automations().version(sessionId, id, version - 1);
     if (previous) this.stateChanged(id, previous.content, "archived", false);
     const now = Date.now();
+    const direct = localDelivery(content);
     for (const n of content.graph.nodes) {
       const observed = watched.has(n.type);
       if (!observed && !["schedule", "interval", "delay"].includes(n.type)) continue;
@@ -249,6 +296,7 @@ export class AutomationExecution {
             : scheduleRule(n),
           zone: content.settings.zone ?? "UTC",
           miss: content.settings.miss ?? "once",
+          localDelivery: direct,
         },
         now,
       );
@@ -356,7 +404,9 @@ export class AutomationExecution {
     const grant = this.state.log.automations().grant(sessionId, a, v);
     if (!grant) throw new AutomationStoreError(409, "grant_revoked");
     const trigger = AutomationTrigger.parse({ nodeId: node.nodeId, type: node.type });
+    const definition = this.state.log.automations().version(sessionId, a, v);
     const run = {
+      localDelivery: !!definition && localDelivery(definition.content),
       runId,
       automationId: a,
       sessionId,
@@ -386,8 +436,8 @@ export class AutomationExecution {
   }
   private drain() {
     for (let i = 0; i < 16; i++) {
-      if (this.state.planner.automationSlots(this.active.size) <= 0) return;
-      const poll = this.observations.next();
+      const deliveryOnly = this.state.planner.automationSlots(this.active.size) <= 0;
+      const poll = !deliveryOnly && this.observations.next();
       if (poll) {
         const job = poll.finally(() => {
           this.active.delete(job);
@@ -399,11 +449,14 @@ export class AutomationExecution {
         this.active.add(job);
         continue;
       }
-      const lease = this.runner.claim(Date.now(), "server");
+      const lease = this.runner.claim(Date.now(), "server", deliveryOnly);
       if (!lease) return;
       try {
         const prepared = this.prepare(lease);
-        const ai = aiTypes.has(prepared.node.type);
+        const ai =
+          aiTypes.has(prepared.node.type) ||
+          isExtension(prepared.node.type) ||
+          serviceTypes.has(prepared.node.type);
         if (
           ai ||
           fileActions.has(prepared.node.type) ||
@@ -441,9 +494,7 @@ export class AutomationExecution {
   /** Account for paths cut short before a join or collection without executing intervening nodes. */
   private interrupted(lease: AutomationLease, reason: "filtered" | "failed") {
     const { run, step } = lease;
-    const nodes = this.state.log.automations().version(run.sessionId, run.automationId, run.version)
-      ?.content.graph;
-    if (!nodes) return [];
+    const nodes = this.load(run).content.graph;
     return interruptedPath(lease, nodes, reason, (node, id) => {
       let key = "null";
       if (node.inputs.key) {
@@ -482,13 +533,142 @@ export class AutomationExecution {
       if (group.due !== null) this.waits.enqueue({ id: group.id, kind: "group", at: group.due });
     });
   }
-  private failure(lease: AutomationLease, code: string) {
+  private failure(lease: AutomationLease, cause: string | Failure) {
     if (!this.runner.isCurrent(lease)) return;
+    const { run, step } = lease;
+    if (this.runs.step(run.runId, step.stepId)?.effectKey) {
+      this.runner.commitStep(lease, { status: "uncertain" });
+      return;
+    }
+    const { content, plan } = this.load(run);
+    const { transition, data, frames, edges, assistant } = failureRoute(
+      lease,
+      cause,
+      content,
+      plan,
+      this.runs.run(run.runId)?.startedAt ?? Date.now(),
+    );
+    switch (transition.kind) {
+      case "reconcile":
+        // No registered effect key: still forbid automatic replay.
+        this.runner.commitStep(lease, {
+          status: "waiting",
+          reason: "reconcile",
+          continuation: { data },
+        });
+        return;
+      case "cancelled":
+        this.runner.cancel(run.runId);
+        return;
+      case "retry":
+      case "wait":
+        this.runner.commitStep(lease, {
+          status: "waiting",
+          reason: "retry",
+          wakeAt: Date.now() + transition.delayMs,
+          continuation: { data },
+        });
+        this.arm();
+        return;
+      case "ai":
+        if (assistant) {
+          this.diagnose(lease, assistant, content, transition, data);
+          return;
+        }
+        this.askFailure(lease, data);
+        return;
+      case "ask":
+        this.askFailure(lease, data);
+        return;
+      case "branch": {
+        const active = edges.map((e) => token(e));
+        if ((this.runs.run(run.runId)?.total ?? 0) + active.length > 10000) break;
+        const next = edges.map((edge, i) => {
+          const branch = token(edge);
+          const state = [{ kind: "error" }, ...frames];
+          if (active.length > 1) state.push({ kind: "fork", id: step.stepId, branch, active });
+          return {
+            nodeId: edge.to.nodeId,
+            stepId: token(step.stepId, branch, i),
+            branch: "error",
+            state,
+            ...(step.iterationPath ? { iterationPath: step.iterationPath } : {}),
+            input: { ...step.input, fields: { ...step.input.fields, error: data } },
+          };
+        });
+        this.runner.commitStep(lease, { status: "failed", result: data, next });
+        return;
+      }
+      case "skip":
+        this.runner.commitStep(lease, {
+          status: "skipped",
+          result: data,
+          next: this.interrupted(lease, "filtered"),
+        });
+        return;
+      case "stop":
+        if (this.runner.commitStep(lease, { status: "failed", result: data }))
+          this.runner.cancel(run.runId);
+        return;
+    }
     const next = this.interrupted(lease, "failed");
-    this.runner.commitStep(lease, { status: "failed", result: { code }, next });
+    this.runner.commitStep(lease, { status: "failed", result: data, next });
+  }
+  private askFailure(lease: AutomationLease, data: AutomationValue) {
+    this.runner.commitStep(lease, { status: "waiting", reason: "ask", continuation: { data } });
+  }
+  private diagnose(
+    lease: AutomationLease,
+    node: AutomationNode,
+    content: AutomationVersion,
+    transition: ReturnType<typeof failureRoute>["transition"],
+    data: AutomationItem["fields"],
+  ) {
+    const renewal = new AbortController();
+    const signal = AbortSignal.any([lease.signal, this.shutdown.signal, renewal.signal]);
+    const current = () => !signal.aborted && this.runner.isCurrent(lease);
+    // Start only after the failure transaction has returned.
+    const job = Promise.resolve()
+      .then(async () => {
+        if (!current()) return;
+        const timer = setInterval(() => {
+          try {
+            if (!this.runner.renew(lease)) renewal.abort();
+            else this.arm();
+          } catch {
+            renewal.abort();
+          }
+        }, 10000);
+        try {
+          const proposal = await diagnoseFailure(
+            this.ai,
+            lease,
+            node,
+            content,
+            transition,
+            signal,
+            current,
+          ).catch(() => undefined);
+          if (current()) {
+            this.askFailure(lease, { ...data, ...proposal });
+            this.events.append(lease.run.sessionId, lease.run.automationId, "run");
+          }
+        } finally {
+          clearInterval(timer);
+        }
+      })
+      .finally(() => {
+        this.active.delete(job);
+        if (!this.stopped) {
+          this.arm();
+          this.kick();
+        }
+      });
+    this.active.add(job);
   }
   private settle(lease: AutomationLease) {
-    if (this.runs.run(lease.runId)?.finishedAt == null) return;
+    const done = this.runs.run(lease.runId);
+    if (done?.finishedAt == null || done.status === "cancelled") return;
     this.groups.sealRun(lease.runId);
     this.collectDue();
   }
@@ -496,7 +676,7 @@ export class AutomationExecution {
     for (const group of this.groups.closeDue(Date.now())) {
       const { ref, id, count, skipped, failed } = group;
       const origin = this.runs.run(ref.runId);
-      if (!origin || !this.allowed(origin)) continue;
+      if (!origin || origin.status === "cancelled" || !this.allowed(origin)) continue;
       const plan = this.load(origin).plan;
       const continuation = (plan.next.get(ref.nodeId) ?? []).map((edge) => ({
         nodeId: edge.to.nodeId,
@@ -514,11 +694,12 @@ export class AutomationExecution {
     const key = token(run.automationId, run.version);
     const prev = this.plans.get(key);
     if (prev) return prev;
-    const content = this.state.log
+    const original = this.state.log
       .automations()
       .version(run.sessionId, run.automationId, run.version)?.content;
-    if (!content) throw new Error("missing_version");
-    const plan = compileAutomation(content.graph, this.catalog);
+    if (!original) throw Error("missing_version");
+    const content = expand(this.state, run.sessionId, original);
+    const plan = compileAutomation(content.graph, this.catalogFor(content, run.sessionId));
     if (Array.isArray(plan) || this.check(content).length) throw new Error("invalid_graph");
     if (this.plans.size >= 32) this.plans.delete(this.plans.keys().next().value ?? "");
     this.plans.set(key, { content, plan });
@@ -551,18 +732,41 @@ export class AutomationExecution {
       throw new AutomationStoreError(409, "approval_changed");
     const { content } = this.load(run);
     const node = content.graph.nodes.find((n) => n.nodeId === step.nodeId);
-    if (!node || !["agent", "team"].includes(node.type))
+    if (
+      !node ||
+      !(
+        ["agent", "team"].includes(node.type) ||
+        isExtension(node.type) ||
+        serviceTypes.has(node.type)
+      )
+    )
       throw new AutomationStoreError(409, "approval_changed");
     const current = () =>
       !this.stopped &&
       this.allowed(run) &&
       this.runs.wait(runId, stepId)?.generation === wait.generation;
     try {
-      await this.ai.run({ run, step }, node, {}, content, this.shutdown.signal, current, {
-        ticket,
-        decision,
-        wake: () => this.runner.wake(wait),
-      });
+      const plan = this.load(run).plan;
+      const allowed = plan.available.get(node.nodeId);
+      const inputs = resolveInputs(
+        node.inputs,
+        step.input,
+        { nodes: content.graph.nodes.filter((n) => allowed?.has(n.nodeId)) },
+        plan.bindings.get(node.nodeId),
+      );
+      await this.executor(node.type).run(
+        { run, step },
+        node,
+        inputs,
+        content,
+        this.shutdown.signal,
+        current,
+        {
+          ticket,
+          decision,
+          wake: () => this.runner.wake(wait),
+        },
+      );
     } catch {
       throw new AutomationStoreError(409, "approval_changed");
     }
@@ -587,7 +791,7 @@ export class AutomationExecution {
       }
     }, 10000);
     try {
-      const out = await this.ai.run(
+      const out = await this.executor(prepared.node.type).run(
         lease,
         prepared.node,
         prepared.inputs,
@@ -621,7 +825,16 @@ export class AutomationExecution {
               ...(until !== null ? { wakeAt: until } : {}),
               continuation: { data: { reason } },
             });
-          } else this.failure(lease, "ai_unavailable");
+          } else if (
+            error instanceof ServiceUncertain ||
+            (error instanceof AutomationStoreError && error.code === "extension_uncertain")
+          ) {
+            this.runner.commitStep(lease, { status: "uncertain" });
+          } else
+            this.failure(
+              lease,
+              aiTypes.has(prepared.node.type) ? "ai_unavailable" : "service_unavailable",
+            );
           this.settle(lease);
         });
     } finally {
@@ -635,7 +848,7 @@ export class AutomationExecution {
   ) {
     const { run, step } = lease;
     const { node, inputs } = prepared;
-    const key = token(run.runId, step.stepId, step.attempt);
+    const key = token(run.runId, step.stepId);
     let receipt: ReturnType<AutomationEffects["begin"]>["receipt"] | undefined;
     try {
       if (fileChanges.has(node.type)) {
@@ -658,30 +871,47 @@ export class AutomationExecution {
       const committed = this.state.log.transaction(() => {
         if (out.status === "succeeded")
           recordChanges(this.state.log, run.sessionId, run.runId, run.automationId, out.changes);
-        if (receipt)
+        const unknown =
+          out.status === "uncertain" ||
+          (out.status !== "succeeded" && out.failure.code === "unknown_effect");
+        const settled =
+          !receipt ||
           this.effects.finish(
             receipt,
-            out.status === "succeeded"
-              ? "confirmed"
-              : out.status === "uncertain"
-                ? "unknown"
-                : "rejected",
+            out.status === "succeeded" ? "confirmed" : unknown ? "unknown" : "rejected",
           );
         if (!this.runner.isCurrent(lease)) return;
-        if (out.status === "uncertain") {
+        if (!settled || (receipt && unknown)) {
           this.runner.commitStep(lease, { status: "uncertain" });
           return;
         }
         const done =
           out.status === "succeeded" ? this.execute(lease, prepared, out.result) : undefined;
-        if (out.status !== "succeeded") this.failure(lease, out.failure.code);
+        if (out.status !== "succeeded") {
+          if (receipt && !this.runner.checkpoint(lease, { data: null }, key)) {
+            this.runner.commitStep(lease, { status: "uncertain" });
+            return;
+          }
+          this.failure(lease, unknown ? { ...out.failure, code: "unknown_effect" } : out.failure);
+        }
         this.settle(lease);
         return done;
       });
       committed?.();
-    } catch {
-      if (receipt) this.effects.finish(receipt, "unknown");
-      this.runner.commitStep(lease, receipt ? { status: "uncertain" } : { status: "failed" });
+    } catch (error) {
+      this.state.log.transaction(() => {
+        if (receipt) this.effects.finish(receipt, "unknown");
+        this.failure(
+          lease,
+          classifyFailure(error, {
+            input: step.input,
+            nodeId: step.nodeId,
+            attempt: step.attempt,
+            safe: !fileChanges.has(node.type),
+          }),
+        );
+        this.settle(lease);
+      });
     }
     this.events.append(run.sessionId, run.automationId, "run");
   }
@@ -773,8 +1003,10 @@ export class AutomationExecution {
         for (const sibling of route.abort ?? [])
           this.runs.signals.release({ runId: run.runId, ...sibling })?.abort();
         if (route.abort?.length) this.arm();
-        if (notify)
+        if (notify) {
           this.state.runtimes.peek(run.sessionId)?.session.notify({ event: "notice", ...notice });
+          this.state.status.publish({ event: "planner_changed", finished: run.sessionId });
+        }
       };
   }
   history(sessionId: string, id: string) {

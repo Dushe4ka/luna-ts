@@ -17,6 +17,8 @@ export interface RunSpec {
   grantId: string;
   grantRevision: number;
   trigger: AutomationTrigger;
+  /** Server classification of an immutable, chat-only workflow at creation time. */
+  localDelivery?: boolean;
 }
 
 export interface RunState extends RunSpec {
@@ -157,7 +159,7 @@ export class AutomationRunner {
     );
   }
 
-  claim(now: number, worker: string): Lease | null {
+  claim(now: number, worker: string, deliveryOnly = false): Lease | null {
     if (this.runs.storageBlocked || this.runs.inTransaction) return null;
     const expiresAt = now + this.leaseMs;
     if (!Number.isSafeInteger(now) || !Number.isSafeInteger(expiresAt) || !worker) {
@@ -165,7 +167,7 @@ export class AutomationRunner {
     }
     const lease = this.runs.write((tx) => {
       for (;;) {
-        const step = tx.ready(this.options.maxRuns ?? 3);
+        const step = tx.ready(this.options.maxRuns ?? 3, deliveryOnly);
         if (!step) return null;
         const run = this.runs.run(step.runId);
         if (!run) return null;

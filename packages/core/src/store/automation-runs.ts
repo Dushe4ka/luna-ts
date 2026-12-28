@@ -14,6 +14,7 @@ import type {
 import { LunaError } from "../errors.ts";
 
 const schema = `
+CREATE TABLE IF NOT EXISTS automation_local_delivery(runId TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS automation_runs(
   schemaVersion INTEGER NOT NULL DEFAULT 1,
   runId TEXT PRIMARY KEY, automationId TEXT NOT NULL, sessionId TEXT NOT NULL,
@@ -26,6 +27,8 @@ CREATE INDEX IF NOT EXISTS automation_run_history ON automation_runs(automationI
 CREATE INDEX IF NOT EXISTS automation_runs_unknown ON automation_runs(runId) WHERE schemaVersion!=1;
 CREATE INDEX IF NOT EXISTS automation_run_session ON automation_runs(sessionId);
 CREATE INDEX IF NOT EXISTS automation_active_runs ON automation_runs(status) WHERE status='running';
+CREATE TRIGGER IF NOT EXISTS automation_local_cleanup AFTER DELETE ON automation_runs
+BEGIN DELETE FROM automation_local_delivery WHERE runId=OLD.runId; END;
 CREATE TABLE IF NOT EXISTS automation_steps(
   seq INTEGER PRIMARY KEY, runId TEXT NOT NULL, stepId TEXT NOT NULL, body TEXT NOT NULL,
   status TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, attempt INTEGER NOT NULL DEFAULT 1,
@@ -227,6 +230,8 @@ class RunTransaction {
       ],
     );
     if (!added.changes) return false;
+    if (run.localDelivery)
+      this.db.run("INSERT INTO automation_local_delivery VALUES(?)", [run.runId]);
     this.append(run.runId, steps);
     return true;
   }
@@ -239,7 +244,15 @@ class RunTransaction {
     }
   }
 
-  ready(maxRuns: number): StepState | null {
+  ready(maxRuns: number, deliveryOnly = false): StepState | null {
+    if (deliveryOnly) {
+      const row = this.db
+        .query<StepRow, []>(`SELECT s.* FROM automation_steps s
+        JOIN automation_local_delivery d ON d.runId=s.runId JOIN automation_runs r ON r.runId=s.runId
+        WHERE s.status='ready' AND r.status IN ('ready','running') ORDER BY s.seq LIMIT 1`)
+        .get();
+      return row && decode(row);
+    }
     // Все ветви одного запуска занимают один слот. Проверка и бронь — под BEGIN IMMEDIATE.
     const row = this.db
       .query<StepRow, [number]>(`SELECT s.* FROM automation_steps s

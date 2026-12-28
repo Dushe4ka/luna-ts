@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { LunaClient } from "@luna/client";
 import { cleanup, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
 
@@ -231,6 +231,23 @@ const block = (nodeId: string, type: string, config: unknown = {}) => ({
   config,
   inputs: {},
   version: 1,
+});
+test("a local reminder still fires with no heavy slot available", async () => {
+  const slots = spyOn(app.state.planner, "automationSlots").mockReturnValue(0);
+  try {
+    await activate({
+      nodes: [block("start", "delay", { seconds: 2 }), content.graph.nodes[1]],
+      edges: content.graph.edges,
+    });
+    app.state.planner.tick(app.state, Date.now() + 2100);
+    for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+    const notices = app.state.log.automationStore((db) =>
+      db.query("SELECT payload FROM events WHERE type='luna_notice'").all(),
+    );
+    expect(notices).toHaveLength(1);
+  } finally {
+    slots.mockRestore();
+  }
 });
 async function countNotices(id: string) {
   const res = await request(`/${id}/actions`, {
@@ -483,6 +500,34 @@ test("invalid calculate input fails instead of reaching delivery", async () => {
   expect(await (await request(`/${id}/runs`)).json()).toMatchObject({
     runs: [{ status: "failed" }],
   });
+});
+test("an absent grouping key keeps all strict batches of that node on hold", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      {
+        ...block("batch", "collect", { strict: true }),
+        inputs: { key: { kind: "field", nodeId: "start", field: "city" } },
+      },
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "batch"), edge("batch", "message")],
+  });
+  const res = await request(`/${id}/actions`, {
+    action: "run",
+    expectedRevision: 2,
+    requestId: "missing-key",
+    items: [
+      { id: "1", fields: { city: "A" } },
+      { id: "2", fields: {} },
+      { id: "3", fields: { city: "B" } },
+    ],
+  });
+  expect(res.status).toBe(200);
+  for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+  const get = (sql: string) => app.state.log.automationStore((db) => db.query(sql).all());
+  expect(get("SELECT * FROM events WHERE type='luna_notice'")).toHaveLength(0);
+  expect(get("SELECT state FROM automation_groups WHERE state='hold' AND count=1")).toHaveLength(2);
 });
 test("strict keyed collection holds a partial group when a required value is missing", async () => {
   const id = await activate({

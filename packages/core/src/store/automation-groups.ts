@@ -46,6 +46,9 @@ export class AutomationGroups {
  bucket TEXT NOT NULL, identity TEXT NOT NULL, groupId TEXT NOT NULL, accepted INTEGER NOT NULL, status TEXT NOT NULL,
  payload TEXT NOT NULL, PRIMARY KEY(bucket,identity))`);
     db.run(
+      "CREATE INDEX IF NOT EXISTS automation_open_by_run ON automation_groups(json_extract(spec,'$.runId')) WHERE state='open'",
+    );
+    db.run(
       "CREATE INDEX IF NOT EXISTS automation_group_members ON automation_members(groupId,accepted,identity)",
     );
   }
@@ -139,6 +142,17 @@ export class AutomationGroups {
   }
   /** A batch ends only when all branches (including filtered ones) have settled. */
   sealRun(runId: string) {
+    // Без ключа нельзя установить, какая часть строгой сводки неполна.
+    // Ограничиваем задержку одним запуском, узлом и окном сбора.
+    this.db
+      .query(`UPDATE automation_groups SET state='hold',due=NULL,expected=total
+      WHERE state='open' AND json_extract(spec,'$.runId')=?1
+      AND json_extract(spec,'$.strict')=1 AND json_extract(spec,'$.policy.kind')='batch'
+      AND json_extract(spec,'$.nodeId') IN (
+        SELECT json_extract(spec,'$.nodeId') FROM automation_groups
+        WHERE state='open' AND failed>0 AND json_extract(spec,'$.runId')=?1
+        AND json_extract(spec,'$.key')='missing' AND json_extract(spec,'$.policy.kind')='batch')`)
+      .run(runId);
     this.db
       .query(`UPDATE automation_groups SET expected=total, due=0
       WHERE state='open' AND json_extract(spec,'$.runId')=?

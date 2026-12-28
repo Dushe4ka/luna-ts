@@ -28,7 +28,7 @@ export function interruptedPath(
       });
       continue;
     }
-    if (id !== step.nodeId && node.type === "collect") {
+    if (node.type === "collect") {
       collect?.(node, id);
       continue;
     }
