@@ -21,7 +21,7 @@ const signal = { name: "build", id: "build 42", text: "done" };
 
 beforeEach(async () => {
   root = makeEnv("luna-08-");
-  app = makeApp(root.env);
+  app = makeApp({ ...root.env, LUNA_AUTOMATIONS_V1: "1" });
   mkdirSync(join(root.tmp, "box"));
   await app.state.runtimes.get(scope.sessionId, canonicalPath(root.tmp));
   inbox = app.state.log.automationStore((db) => new AutomationInbox(db));
