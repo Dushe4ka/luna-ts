@@ -24,7 +24,7 @@ import { readBinding } from "../../profiles/binding.ts";
 import type { ServerState } from "../app.ts";
 import type { AccessContext, EffectRequest } from "./access.ts";
 import type { AIDispatch } from "./ai-dispatch.ts";
-import { initMethodCache, resolveAction, sourceKey } from "./catalog.ts";
+import { resolveAction, sourceKey } from "./catalog.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationReviews, type Grant } from "./review.ts";
 import { callBound, withExtension } from "./tools.ts";
@@ -64,7 +64,6 @@ export class ExtensionDispatch {
     private db: Database,
     private ai: AIDispatch,
   ) {
-    initMethodCache(db);
     this.effects = new AutomationEffects(db);
     db.run(`CREATE TABLE IF NOT EXISTS automation_extension_reviews(
  operation TEXT PRIMARY KEY, review TEXT UNIQUE REFERENCES automation_reviews(review_id) ON DELETE CASCADE, digest TEXT NOT NULL,params TEXT NOT NULL)`);

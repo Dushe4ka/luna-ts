@@ -570,6 +570,13 @@ test("после перезапуска схема восстанавливае�
         mcpServers: { echo: { command: process.execPath, args: [echoFile, `--pid-file=${pid}`] } },
       }),
     );
+    // Отменённое первое чтение каталога не должно помечать таблицу созданной.
+    expect(() =>
+      app.state.log.transaction(() => {
+        actionSources(app.state, id);
+        throw Error("cancel");
+      }),
+    ).toThrow("cancel");
     const source = actionSources(app.state, id).find((s) => s.name === "echo");
     if (!source) throw Error();
     const cards = await refreshActions(

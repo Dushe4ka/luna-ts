@@ -53,7 +53,7 @@ function put(key: string, entry: MethodSet) {
 
 /** В журнал попадает только форма метода и отпечатки. Адрес, ключи и процессы не сохраняются. */
 const initialized = new WeakSet<Database>();
-export function initMethodCache(db: Database) {
+function initMethodCache(db: Database) {
   if (initialized.has(db)) return;
   db.run(`CREATE TABLE IF NOT EXISTS automation_methods(
  source TEXT PRIMARY KEY, sessionId TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -82,7 +82,8 @@ export function initMethodCache(db: Database) {
       /* Повреждённый кеш требует явного обновления. */
     }
   }
-  initialized.add(db);
+  // An enclosing transaction can still roll back creation of automation_methods.
+  if (!db.inTransaction) initialized.add(db);
 }
 
 function persistMethods(state: ServerState, source: ActionSource) {
@@ -202,6 +203,8 @@ export function extensionSnapshot(state: ServerState, sessionId: string) {
 export function actionSources(state: ServerState, sessionId: string): ActionSource[] {
   const snapshot = extensionSnapshot(state, sessionId);
   if (!snapshot) return [];
+  // A saved draft can be opened before the first workflow starts a worker.
+  state.log.automationStore(initMethodCache);
   const { info, context, index, bound, resolved, plugins } = snapshot;
   const profile = mcpRevision({
     installation: state.environment.profileFingerprint,
@@ -328,7 +331,6 @@ export async function refreshActions(
       (type === `action.${sourceKey(s)}` || catalog({ sources: [s] }).some((c) => c.type === type)),
   );
   if (!source) throw new AutomationStoreError(422, "extension_unavailable");
-  state.log.automationStore(initMethodCache);
   try {
     const { withExtension } = await import("./tools.ts");
     await withExtension(

@@ -138,7 +138,7 @@ test("резерв для напоминания работает до перв�
   const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" }, { built });
   const { state } = app;
   const { planner } = state;
-  const blocked = spyOn(planner, "automationSlots").mockReturnValue(0);
+  planner.configureCapacity(state, { mode: "eco" });
   try {
     const rt = await state.runtimes.get("s", tmp);
     const inputs = {
@@ -150,17 +150,19 @@ test("резерв для напоминания работает до перв�
       notify: false,
       delivery: "local" as const,
     };
+    const other = await state.runtimes.get("other", tmp);
+    const active = planner.create(state, other, { ...inputs, kind: "agent" }, "manual");
+    planner.tick(state, active.nextAt ?? 0);
+    expect(planner.automationSlots(0)).toBe(0);
     const agent = planner.create(state, rt, { ...inputs, kind: "agent" }, "manual");
     const notice = planner.create(state, rt, { ...inputs, kind: "reminder" }, "manual");
-    const before = built.length;
     planner.tick(state, notice.nextAt ?? 0);
     await planner.settled();
     expect(state.log.planner().get(agent.id)?.nextAt).toEqual(agent.nextAt);
     expect(state.log.planner().get(notice.id)?.nextAt).toBeGreaterThan(notice.nextAt ?? 0);
-    expect(built.length).toBe(before);
-    expect(blocked).toHaveBeenCalled();
+    expect(built).not.toContain("s");
+    expect(planner.automationSlots(0)).toBe(1);
   } finally {
-    blocked.mockRestore();
     await shutdown(app);
     cleanup(tmp);
   }
