@@ -173,7 +173,10 @@ export class AutomationRunner {
           (!step.continuation || validContinuation(step.continuation, false)) &&
           this.options.authorize(run, step)
         ) {
-          return tx.acquire(run, step, worker, expiresAt);
+          const acquired = tx.acquire(run, step, worker, expiresAt);
+          // Pause dispatch in the same transaction. This lease alone remains valid.
+          if (historyFor(this.runs)?.single(run.runId)) tx.pause(run.runId);
+          return acquired;
         }
         tx.pause(step.runId);
       }
@@ -185,11 +188,30 @@ export class AutomationRunner {
     return this.runs.write((tx) => tx.pause(runId));
   }
 
+  step(runId: string): boolean {
+    const history = historyFor(this.runs);
+    if (!history || this.runs.storageBlocked) return false;
+    return this.runs.write((tx) => {
+      const run = this.runs.run(runId);
+      if (
+        run?.status !== "paused" ||
+        !this.options.authorize(run, null) ||
+        !history.armSingle(runId)
+      )
+        return false;
+      if (tx.resume(runId, this.options.now(), this.options.maxRuns ?? 3)) return true;
+      history.disarm(runId);
+      return false;
+    });
+  }
+
   resume(runId: string): boolean {
     return this.runs.write((tx) => {
       const run = this.runs.run(runId);
       if (run?.status !== "paused" || !this.options.authorize(run, null)) return false;
-      return tx.resume(runId, this.options.now(), this.options.maxRuns ?? 3);
+      if (!tx.resume(runId, this.options.now(), this.options.maxRuns ?? 3)) return false;
+      historyFor(this.runs)?.disarm(runId);
+      return true;
     });
   }
 
@@ -198,6 +220,7 @@ export class AutomationRunner {
       !this.runs.write((tx) => {
         if (!tx.cancel(runId, this.options.now())) return false;
         const run = this.runs.run(runId);
+        historyFor(this.runs)?.disarm(runId);
         if (run) historyFor(this.runs)?.finished(run);
         return true;
       })
@@ -262,7 +285,12 @@ export class AutomationRunner {
     )
       return null;
     const run = this.runs.run(step.runId);
-    if (!run || (run.status !== "running" && !(finishing && run.status === "paused"))) return null;
+    if (
+      !run ||
+      (run.status !== "running" &&
+        !((finishing || historyFor(this.runs)?.single(run.runId)) && run.status === "paused"))
+    )
+      return null;
     return this.options.authorize(run, step) ? step : null;
   }
 
@@ -300,7 +328,10 @@ export class AutomationRunner {
         !this.options.authorize(run, step)
       )
         return false;
-      tx.finish(step, outcome, this.options.now());
+      const now = this.options.now();
+      tx.finish(step, outcome, now);
+      const updated = this.runs.run(step.runId);
+      if (updated) historyFor(this.runs)?.committed(updated, step, outcome, now, 0);
       return true;
     });
   }
@@ -346,6 +377,7 @@ export class AutomationRunner {
         tx.uncertain(step, now);
       } else tx.finish(step, outcome, now);
       const history = historyFor(this.runs);
+      history?.disarm(step.runId);
       const run = history && this.runs.run(step.runId);
       if (run)
         history.committed(
@@ -363,7 +395,11 @@ export class AutomationRunner {
 
   recover(now: number): Recovery {
     if (!Number.isSafeInteger(now)) throw new LunaError("Некорректное время восстановления");
-    const expired = this.runs.write((tx) => tx.expire(now));
+    const expired = this.runs.write((tx) => {
+      const rows = tx.expire(now);
+      for (const ref of rows) historyFor(this.runs)?.disarm(ref.runId);
+      return rows;
+    });
     for (const ref of expired) this.runs.signals.release(ref)?.abort();
     const uncertain = expired.filter((ref) => ref.status === "uncertain").length;
     return { requeued: expired.length - uncertain, uncertain };

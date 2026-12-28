@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import type { AutomationSettings, AutomationValue } from "@luna/protocol";
 import { redactAutomation } from "../automation/redact.ts";
 import type { Outcome, RunSpec, RunState, StepState } from "../automation/runner.ts";
@@ -26,7 +27,7 @@ export interface StepRecord extends RunSpec {
   tokens?: number;
   cost?: number | null;
   preview?: boolean;
-  replay?: { ref: string; version: string; expiresAt: number };
+  replay?: { ref: string; version: string; expiresAt: number; digest?: string };
 }
 export interface StatsFilter {
   sessionId: string;
@@ -67,6 +68,16 @@ export function historyFor(runs: AutomationRuns) {
 }
 
 const schema = `
+CREATE TABLE IF NOT EXISTS automation_cost_seen(runId TEXT NOT NULL,spend TEXT NOT NULL,PRIMARY KEY(runId,spend));
+CREATE TRIGGER IF NOT EXISTS cost_seen_cleanup AFTER DELETE ON automation_runs BEGIN
+ DELETE FROM automation_cost_seen WHERE runId=OLD.runId; END;
+CREATE TABLE IF NOT EXISTS automation_retries(parent TEXT NOT NULL,stepId TEXT NOT NULL,child TEXT NOT NULL,PRIMARY KEY(parent,stepId));
+CREATE INDEX IF NOT EXISTS automation_retry_children ON automation_retries(child);
+CREATE TRIGGER IF NOT EXISTS retry_cleanup AFTER DELETE ON automation_runs BEGIN
+ DELETE FROM automation_retries WHERE parent=OLD.runId OR child=OLD.runId; END;
+CREATE TABLE IF NOT EXISTS automation_single_step(runId TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS single_step_cleanup AFTER DELETE ON automation_runs BEGIN
+ DELETE FROM automation_single_step WHERE runId=OLD.runId; END;
 CREATE TABLE IF NOT EXISTS automation_history(
  seq INTEGER PRIMARY KEY AUTOINCREMENT,sessionId TEXT NOT NULL,automationId TEXT NOT NULL,
  version INTEGER NOT NULL,grantId TEXT NOT NULL,grantRevision INTEGER NOT NULL,runId TEXT NOT NULL,
@@ -99,6 +110,38 @@ export class AutomationHistory {
     const runs = new AutomationRuns(db);
     db.transaction(() => db.run(schema)).immediate();
     histories.set(runs.signals, this);
+  }
+  parent(runId: string) {
+    return this.db
+      .query<{ parent: string }, [string]>(
+        "SELECT parent FROM automation_retries WHERE child=? LIMIT 1",
+      )
+      .get(runId)?.parent;
+  }
+  link(parent: string, stepId: string, child: string) {
+    return (
+      this.db.run("INSERT OR IGNORE INTO automation_retries VALUES(?,?,?)", [parent, stepId, child])
+        .changes === 1
+    );
+  }
+  clean(value: unknown) {
+    return redactAutomation(value);
+  }
+  single(runId: string) {
+    return !!this.db.query("SELECT 1 FROM automation_single_step WHERE runId=?").get(runId);
+  }
+  armSingle(runId: string) {
+    return (
+      this.db.run(
+        `INSERT OR IGNORE INTO automation_single_step SELECT ?1 WHERE
+      EXISTS(SELECT 1 FROM automation_steps WHERE runId=?1 AND status='ready') AND
+      NOT EXISTS(SELECT 1 FROM automation_steps WHERE runId=?1 AND status='running')`,
+        [runId],
+      ).changes === 1
+    );
+  }
+  disarm(runId: string) {
+    this.db.run("DELETE FROM automation_single_step WHERE runId=?", [runId]);
   }
   bytes() {
     return (
@@ -202,6 +245,32 @@ export class AutomationHistory {
       })
       .immediate();
   }
+  /** Account for settled physical calls once even when the same node loops. */
+  private usage(run: RunSpec, nodeId: string) {
+    if (
+      !this.db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_spend'")
+        .get()
+    )
+      return {};
+    const calls = this.db
+      .query<
+        { id: string; tokens: number; usd: number | null },
+        [string, string, string]
+      >(`SELECT id,tokens,usd FROM automation_spend
+    WHERE automation=? AND run=? AND node=? AND settled=1
+    AND NOT EXISTS(SELECT 1 FROM automation_cost_seen WHERE runId=run AND spend=id)`)
+      .all(run.automationId, run.runId, nodeId);
+    if (!calls.length) return {};
+    let tokens = 0,
+      cost: number | null = 0;
+    for (const call of calls) {
+      this.db.run("INSERT INTO automation_cost_seen VALUES(?,?)", [run.runId, call.id]);
+      tokens += call.tokens;
+      cost = cost === null || call.usd === null ? null : cost + call.usd;
+    }
+    return { tokens, cost };
+  }
   /** Called inside the lease transaction, after the state transition. */
   committed(run: RunState, step: StepState, outcome: Outcome, at: number, durationMs: number) {
     const mode =
@@ -212,6 +281,7 @@ export class AutomationHistory {
         .get(run.sessionId, run.automationId, run.version)?.mode ?? "balanced";
     this.appendRecord({
       ...run,
+      ...this.usage(run, step.nodeId),
       stepId: step.stepId,
       nodeId: step.nodeId,
       status: outcome.status,
@@ -224,6 +294,9 @@ export class AutomationHistory {
         ? {
             replay: {
               ref: step.input.id,
+              digest: createHash("sha256")
+                .update(JSON.stringify([step.input]))
+                .digest("hex"),
               version: String(step.input.version),
               expiresAt: at + 14 * day,
             },
@@ -231,7 +304,17 @@ export class AutomationHistory {
         : {}),
       output: "result" in outcome ? outcome.result : undefined,
       ...(step.branch ? { branch: step.branch } : {}),
-      ...(outcome.status === "failed" ? { error: "step_failed" } : {}),
+      ...(outcome.status === "failed"
+        ? {
+            error:
+              outcome.result &&
+              typeof outcome.result === "object" &&
+              "code" in outcome.result &&
+              typeof outcome.result.code === "string"
+                ? outcome.result.code
+                : "step_failed",
+          }
+        : {}),
     });
     if (run.finishedAt !== null) this.finished(run);
   }
@@ -258,6 +341,7 @@ export class AutomationHistory {
       WHERE runId=? AND status IN ('failed','succeeded','skipped','cancelled')`,
       [run.runId],
     );
+    this.db.run("DELETE FROM automation_cost_seen WHERE runId=?", [run.runId]);
     this.prune(run.finishedAt);
   }
   prune(now: number, limit = this.limit): PruneResult {
@@ -300,6 +384,64 @@ export class AutomationHistory {
         if (f.authorize(row)) yield row;
       }
       if (batch.length < 128) return;
+    }
+  }
+  /** Page live and historical runs without exposing their trigger input or grants. */
+  runs(f: Filter, now = Date.now()) {
+    type Summary = Pick<
+      RunState,
+      | "runId"
+      | "version"
+      | "automationId"
+      | "startedAt"
+      | "finishedAt"
+      | "status"
+      | "total"
+      | "succeeded"
+      | "failed"
+      | "skipped"
+    > & { source: string; seq: number };
+    const items: Summary[] = [];
+    const limit = Math.min(100, Math.max(1, f.limit ?? 50));
+    let before = f.before ?? Number.MAX_SAFE_INTEGER;
+    const query = this.db.query<
+      Summary & Scope,
+      (string | number)[]
+    >(`SELECT rowid seq,sessionId,automationId,grantId,grantRevision,runId,version,startedAt,finishedAt,status,total,succeeded,failed,skipped,json_extract(trigger,'$.nodeId') source
+      FROM automation_runs r WHERE sessionId=?1 AND automationId=?2 AND rowid<?3
+      AND startedAt BETWEEN ?4 AND ?5 AND (finishedAt IS NULL OR finishedAt>?6)
+      AND (?7='' OR status=?7) AND (?8='' OR json_extract(trigger,'$.nodeId')=?8)
+      AND (?9='' OR EXISTS(SELECT 1 FROM automation_steps WHERE runId=r.runId AND json_extract(body,'$.nodeId')=?9))
+      ORDER BY rowid DESC LIMIT 128`);
+    while (true) {
+      const batch = query.all(
+        f.sessionId,
+        f.automationId,
+        before,
+        f.from ?? 0,
+        f.to ?? now,
+        now - 90 * day,
+        f.status ?? "",
+        f.source ?? "",
+        f.nodeId ?? "",
+      );
+      for (const row of batch) {
+        before = row.seq;
+        if (!f.authorize(row)) continue;
+        const { grantId, grantRevision, sessionId, ...summary } = row;
+        if (
+          f.search &&
+          !JSON.stringify(summary).toLowerCase().includes(f.search.toLowerCase()) &&
+          !this.records(
+            { ...f, runId: row.runId, status: "", before: Number.MAX_SAFE_INTEGER, limit: 1 },
+            now,
+          ).items.length
+        )
+          continue;
+        if (items.length === limit) return { items, next: items.at(-1)?.seq };
+        items.push(summary);
+      }
+      if (batch.length < 128) return { items, next: undefined };
     }
   }
   records(f: Filter, now = Date.now()) {

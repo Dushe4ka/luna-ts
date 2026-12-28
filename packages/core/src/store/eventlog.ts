@@ -219,6 +219,10 @@ export class EventLog {
     return this.schedules;
   }
 
+  private readonly lifetime = new AbortController();
+  get closed(): AbortSignal {
+    return this.lifetime.signal;
+  }
   private history?: AutomationHistory;
 
   automationHistory(): AutomationHistory {
@@ -732,6 +736,7 @@ export class EventLog {
   }
 
   close(): void {
+    this.lifetime.abort();
     if (this.path === ":memory:") this.materials?.closeMemory();
     this.db.close();
   }
