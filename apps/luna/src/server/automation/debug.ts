@@ -20,10 +20,19 @@ import {
   type AutomationValue,
   totalTokens,
 } from "@luna/protocol";
+import type { ServerState } from "../app.ts";
+import { aiTypes } from "./ai-dispatch.ts";
+import { extensionDefinitions } from "./catalog.ts";
 import { AutomationControl } from "./control.ts";
-import { binding, type DebugAccess, Fixtures, requireCurrent } from "./fixtures.ts";
+import { expand } from "./expand.ts";
+import {
+  binding,
+  type DebugAccess,
+  Fixtures,
+  type PreviewSource,
+  requireCurrent,
+} from "./fixtures.ts";
 import { interruptedPath } from "./interrupted.ts";
-import { infer } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
 
 const actions = [
@@ -146,6 +155,7 @@ export interface PreviewRun {
   next?: string;
 }
 interface Options {
+  state?: ServerState;
   log: EventLog;
   runs: AutomationRuns;
   runner: AutomationRunner;
@@ -189,6 +199,7 @@ class Sandbox {
     readonly plan: CompiledAutomation,
     readonly trigger: AutomationTrigger,
     first: AutomationStep,
+    readonly origin?: PreviewSource,
   ) {
     this.queue.push(first);
   }
@@ -229,6 +240,19 @@ export class AutomationDebug {
     this.previews.delete(s.id);
     s.close();
   }
+  private async read(ctx: DebugAccess, origin: PreviewSource) {
+    if (!ctx.read) invalid("read_denied");
+    const { source, ref, version } = origin;
+    const input = AutomationItem.parse(await ctx.read(source, ref, version));
+    if (
+      input.id !== ref ||
+      input.version === undefined ||
+      String(input.version) !== version ||
+      input.sourceId !== source
+    )
+      conflict();
+    return input;
+  }
   private async create(
     req: PreviewRequest,
     ctx: DebugAccess,
@@ -241,8 +265,15 @@ export class AutomationDebug {
     const trigger = AutomationTrigger.parse({ nodeId: source, type: node?.type });
     if ([req.input, req.sample, req.read].filter(Boolean).length > 1) invalid();
     let input = req.input ?? { id: "example", fields: {} };
+    let origin: PreviewSource | undefined;
     if (req.sample) {
-      const fields = this.fixtures.read(ctx, req.sample);
+      const sample = this.fixtures.read(ctx, req.sample);
+      origin = sample.origin;
+      if (origin) {
+        if (origin.source !== source) invalid("read_denied");
+        await this.read(ctx, origin);
+      }
+      const fields = sample.value;
       input = {
         id: "sample",
         fields:
@@ -252,21 +283,16 @@ export class AutomationDebug {
       };
     }
     if (req.read) {
-      if (!ctx.read || !req.source) invalid("read_denied");
-      input = AutomationItem.parse(await ctx.read(source, req.read.ref, req.read.version));
-      if (
-        input.id !== req.read.ref ||
-        String(input.version) !== req.read.version ||
-        input.sourceId !== source
-      )
-        conflict();
+      if (!req.source) invalid("read_denied");
+      origin = { source, ...req.read };
+      input = await this.read(ctx, origin);
     }
     requireCurrent(ctx, digest);
     if (this.stopped) conflict("stopped");
     if (this.previews.size >= 16) conflict("preview_limit");
     const nodeId = req.action === "block" ? req.target : source;
     if (!nodeId) invalid();
-    const s = new Sandbox(digest, plan, trigger, { nodeId, stepId: "1", input });
+    const s = new Sandbox(digest, plan, trigger, { nodeId, stepId: "1", input }, origin);
     this.previews.set(s.id, s);
     s.timer = setTimeout(() => this.discard(s), 30 * 60000).unref();
     return s;
@@ -274,13 +300,32 @@ export class AutomationDebug {
   async preview(request: PreviewRequest, ctx: DebugAccess): Promise<PreviewRun> {
     if (this.stopped) conflict("stopped");
     const req = structuredClone(parsePreview(request));
+    const { state } = this.opts;
+    if (state) ctx = { ...ctx, content: expand(state, ctx.sessionId, ctx.content) };
     const digest = binding(ctx);
     requireCurrent(ctx, digest);
     const graph = ctx.content.graph;
-    const plan = compileAutomation(graph, automationCatalog());
+    const extra =
+      state && graph.nodes.some((n) => n.type.startsWith("action."))
+        ? extensionDefinitions(state, ctx.sessionId)
+        : [];
+    const plan = compileAutomation(graph, automationCatalog(extra));
     if (Array.isArray(plan)) invalid("invalid_graph");
     if (req.action === "check") return { id: "check", status: "checked", steps: [] };
+    if (req.id && (req.read || req.source || req.input || req.sample)) invalid();
     const nodes = new Map(graph.nodes.map((n) => [n.nodeId, n]));
+    if (req.model) {
+      const target = nodes.get(req.model.nodeId);
+      if (
+        !ctx.model ||
+        !target ||
+        !aiTypes.has(target.type) ||
+        target.type === "agent" ||
+        target.type === "team" ||
+        (target.config.model !== undefined && target.config.model !== req.model.name)
+      )
+        invalid("model_denied");
+    }
     if ((req.target && !nodes.has(req.target)) || req.breakpoints?.some((id) => !nodes.has(id)))
       invalid("missing_node");
     if (["pin", "unpin", "until", "block"].includes(req.action) && !req.target) invalid();
@@ -290,7 +335,12 @@ export class AutomationDebug {
     requireCurrent(ctx, digest);
     if (req.action === "cancel" || req.action === "exit") {
       this.discard(s);
-      return s.view();
+      return s.origin ? { ...s.view(), steps: [] } : s.view();
+    }
+    if (req.id && s.origin) {
+      await this.read(ctx, s.origin);
+      requireCurrent(ctx, digest);
+      if (s.closed) conflict("stopped");
     }
     if (req.action === "pause") {
       s.paused = true;
@@ -302,7 +352,7 @@ export class AutomationDebug {
       if (req.action === "pin") {
         const step = s.steps.findLast((t) => t.nodeId === target);
         if (!step) invalid("missing_sample");
-        this.fixtures.save(ctx, target, step.value, s.id);
+        this.fixtures.save(ctx, target, step.value, s.id, s.origin);
       } else this.fixtures.remove(ctx, target);
       return s.view();
     }
@@ -387,43 +437,30 @@ export class AutomationDebug {
     const history = this.opts.log.automationHistory();
     const choice = req.model;
     if (choice?.nodeId === node.nodeId) {
-      if (node.type !== "ai" || !ctx.model) invalid("model_denied");
-      const model = ctx.model(node.nodeId, choice.name);
-      const grant = model.access.grant;
-      if (
-        model.route.model !== choice.name ||
-        grant.id !== grantId ||
-        grant.sessionId !== sessionId ||
-        grant.automationId !== automationId ||
-        grant.version !== version ||
-        grant.revision !== grantRevision
-      )
-        conflict();
+      if (!ctx.model) invalid("model_denied");
       const fields = Object.fromEntries(
         choice.fields.map((key) => {
           if (!Object.hasOwn(step.input.fields, key)) invalid("missing_field");
           return [key, step.input.fields[key]];
         }),
       );
-      const result = await infer(
-        {
-          kind: "request",
-          instruction: String(node.config.instruction ?? "Обработай выбранные поля"),
-          items: [
-            { id: step.input.id, version: step.input.version ?? 1, value: history.clean(fields) },
-          ],
-        },
-        {
-          ...model,
-          runId: s.id,
-          nodeId: node.nodeId,
-          stepId: step.stepId,
-          itemId: step.input.id,
-          preview: true,
-          signal: AbortSignal.any([s.controller.signal, model.signal]),
-          active: () => !s.closed && ctx.active() && model.active() && binding(ctx) === s.digest,
-        },
+      const selected = AutomationItem.parse({
+        id: step.input.id,
+        version: step.input.version ?? 1,
+        fields: history.clean(fields),
+      });
+      if (choice.fields.some((key) => !Object.hasOwn(selected.fields, key)))
+        invalid("missing_field");
+      // Bind the explicit choice before resolution and isolate the live cache.
+      const result = await ctx.model.run(
+        { run, step: { ...lease.step, input: selected } },
+        { ...node, config: { ...node.config, model: choice.name, cache: false } },
+        selected.fields,
+        ctx.content,
+        s.controller.signal,
+        () => !s.closed && ctx.active() && binding(ctx) === s.digest,
       );
+      if (result.ticket || result.model !== choice.name) invalid("model_denied");
       requireCurrent(ctx, s.digest);
       history.appendRecord({
         ...run,
@@ -438,7 +475,7 @@ export class AutomationDebug {
         cost: result.cost,
         tokens: totalTokens(result.usage),
       });
-      value = result.rows[0]?.value ?? null;
+      value = result.value;
       simulated = false;
     }
     if (s.closed) conflict();

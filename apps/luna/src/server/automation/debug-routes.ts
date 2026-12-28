@@ -1,12 +1,14 @@
 import { AutomationStoreError, type EventLog } from "@luna/core";
 import type { Context, Hono } from "hono";
+import type { ServerState } from "../app.ts";
 import { AutomationDebug, parseCommand, parsePreview } from "./debug.ts";
-import type { DebugAccess } from "./fixtures.ts";
+import { type DebugAccess, readPreview } from "./fixtures.ts";
 import type { AutomationService } from "./service.ts";
 
 interface Service {
   get: AutomationService["get"];
-  execution: Pick<AutomationService["execution"], "runner" | "runs" | "wakeReady" | "arm">;
+  execution: Pick<AutomationService["execution"], "runner" | "runs" | "wakeReady" | "arm"> &
+    Partial<Pick<AutomationService["execution"], "ai">>;
   events: Pick<AutomationService["events"], "append">;
 }
 type Adapters = (scope: DebugAccess) => Pick<DebugAccess, "read" | "model">;
@@ -25,11 +27,12 @@ function integer(raw: string | undefined, otherwise: number) {
 /** Mount before the wildcard in automationRoutes. Call stop() at server shutdown. */
 export function automationDebugRoutes(
   app: Hono,
-  state: { log: EventLog; automations?: Service },
+  state: ServerState | { log: EventLog; automations?: Service },
   api?: Service,
   adapters?: Adapters,
 ) {
   const { log } = state;
+  const server = "runtimes" in state ? state : undefined;
   const history = log.automationHistory();
   const root = "/sessions/:sessionId/automations/:automationId";
   let debug: AutomationDebug | undefined;
@@ -118,6 +121,7 @@ export function automationDebugRoutes(
       }
       debug ??= new AutomationDebug({
         log,
+        ...(server ? { state: server } : {}),
         runs: execution.runs,
         runner: execution.runner,
         changed: ({ sessionId, automationId }) => {
@@ -153,7 +157,7 @@ export function automationDebugRoutes(
         content,
         now: Date.now,
         active: () => {
-          if (stopped) return false;
+          if (stopped || log.closed.aborted) return false;
           const latest = service.get(sessionId, automationId);
           return (
             latest.definition.revision === definition.revision &&
@@ -172,7 +176,18 @@ export function automationDebugRoutes(
       delete request.version;
       delete request.draftRevision;
       const req = parsePreview(request);
-      const access = !useDraft && (req.model || req.read) ? adapters?.(scope) : undefined;
+      const access =
+        !server && !useDraft && (req.model || req.read) ? adapters?.(scope) : undefined;
+      if (server && grant && !useDraft && definition.state === "active") {
+        if (
+          req.model &&
+          execution.ai &&
+          grant.ownerId === "local" &&
+          grant.permissions.some((p) => p.kind === "model" && p.resource === req.model?.name)
+        )
+          scope.model = execution.ai;
+        scope.read = (source, ref, version) => readPreview(server, scope, source, ref, version);
+      }
       return c.json(await debug.preview(req, { ...scope, ...access }));
     } catch (e) {
       if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);

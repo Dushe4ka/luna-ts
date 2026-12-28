@@ -1,21 +1,25 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   AutomationRunner,
   AutomationRuns,
   AutomationStoreError,
   EventLog,
   FakeProvider,
-  lookup,
   toAbsPath,
 } from "@luna/core";
-import type { AutomationVersion } from "@luna/protocol";
+import type { AutomationDraft, AutomationVersion } from "@luna/protocol";
 import { Hono } from "hono";
+import { shutdown } from "../src/server/app.ts";
 import { createBudget } from "../src/server/automation/budgets.ts";
+import { extensionDefinitions } from "../src/server/automation/catalog.ts";
 import { AutomationDebug } from "../src/server/automation/debug.ts";
 import { automationDebugRoutes } from "../src/server/automation/debug-routes.ts";
-import { resolveEnvironment } from "../src/server/automation/environment.ts";
-import type { RunContext } from "../src/server/automation/model.ts";
-import { ModelCache } from "../src/server/automation/model-cache.ts";
+import { blockLibrary, pack } from "../src/server/automation/library.ts";
+import { automationInbox, automationSource } from "../src/server/automation/sources.ts";
+import { version as fileVersion } from "../src/server/events/files-workspace.ts";
+import { cleanup, makeApp, makeEnv, seed } from "./support/server.ts";
 
 const run = {
   sessionId: "s",
@@ -43,8 +47,8 @@ const input = { id: "x", version: 1, fields: { text: "ok", secret: "LEAK" } };
 let log: EventLog;
 let debug: AutomationDebug;
 afterEach(() => {
-  debug.stop();
-  log.close();
+  debug?.stop();
+  log?.close();
 });
 function setup() {
   log = new EventLog(":memory:");
@@ -120,93 +124,6 @@ test("живая аренда, ровно один шаг, отмена и от�
   revoke();
   expect(() => control("resume")).toThrow();
 });
-test("модель только с согласием, выбранными полями и отдельным расходом", async () => {
-  const { ctx, db } = setup();
-  const ai = ctx.content.graph.nodes.at(-1);
-  if (!ai) throw Error();
-  ai.type = "ai";
-  const provider = new FakeProvider([
-    FakeProvider.text('[{"id":"x","value":"ok","reason":"yes"}]'),
-  ]);
-  const scope = {
-    origin: "local",
-    profileId: "main",
-    connection: {
-      id: "c",
-      revision: "1",
-      network: "local",
-      purpose: "model",
-      url: "http://localhost:1234",
-    },
-  } as const;
-  const grant: RunContext["access"]["grant"] = {
-    id: "g",
-    revision: 1,
-    version: 1,
-    sessionId: "s",
-    automationId: "a",
-    ownerId: "o",
-    projectId: "p",
-    mode: "full",
-    permissions: [
-      { kind: "connection", resource: "c" },
-      { kind: "profile", resource: "main" },
-      { kind: "model", resource: "fake" },
-    ],
-  };
-  const model: RunContext = {
-    access: {
-      grant,
-      scope,
-      current: { ...grant, ...scope },
-      environment: resolveEnvironment({ env: {} }),
-      policy: () => ({
-        admin: "allow",
-        owner: "allow",
-        project: "allow",
-        profile: "allow",
-        node: "allow",
-        tool: "allow",
-      }),
-    },
-    runId: "r",
-    nodeId: "send",
-    stepId: "s",
-    itemId: "x",
-    signal: new AbortController().signal,
-    active: () => true,
-    budget: createBudget(db),
-    cache: new ModelCache(),
-    route: {
-      provider,
-      model: "fake",
-      revision: "1",
-      info: { ...lookup("fake"), inputPrice: 1, outputPrice: 2 },
-      maxTokens: 128,
-    },
-    limits: {},
-  };
-  const access = { ...ctx, model: () => model };
-  await debug.preview({ action: "run", input }, access);
-  expect(provider.requests).toHaveLength(0);
-  await debug.preview(
-    {
-      action: "run",
-      input,
-      model: { nodeId: "send", name: "fake", consent: true, fields: ["text"] },
-    },
-    access,
-  );
-  expect(provider.requests).toHaveLength(1);
-  expect(JSON.stringify(provider.requests)).not.toContain("LEAK");
-  expect(
-    log
-      .automationHistory()
-      .records({ sessionId: "s", automationId: "a", preview: true, authorize: () => true }, 2)
-      .items[0]?.model,
-  ).toBe("fake");
-});
-
 test("повторяет выбранную ошибку ровно один раз, проверяет версию, сохраняет связь", () => {
   const { ctx, runner, runs } = setup();
   runner.start(run, [
@@ -360,4 +277,241 @@ test("закрытие журнала прекращает пробу даже �
   const step = await debug.preview({ action: "step" }, ctx);
   log.close();
   await expect(debug.preview({ action: "step", id: step.id }, ctx)).rejects.toThrow();
+});
+
+function previewServer() {
+  const { tmp, env } = makeEnv("debug-");
+  const fake = new FakeProvider([FakeProvider.text('[{"id":"x","value":"done","reason":"ok"}]')]);
+  const app = makeApp(
+    { ...env, LUNA_AUTOMATIONS_V1: "1", LUNA_PLUGIN_MODE: "online" },
+    { wrap: () => fake },
+  );
+  const state = app.state;
+  const sid = seed(state.log, tmp, "private history");
+  const post = (path: string, body: unknown) =>
+    app.request(`/sessions/${sid}/automations/${path}`, {
+      method: "POST",
+      headers: { Authorization: "Bearer t", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const graph = structuredClone(content.graph);
+  const [start, node] = graph.nodes;
+  if (!start || !node) throw Error();
+  node.config = { target: "chat", text: "demo" };
+  async function save() {
+    const res = await post("drafts", {
+      title: "test",
+      requestId: "draft",
+      baseVersion: 0,
+      expectedRevision: 0,
+      expectedDraftRevision: 0,
+      content: { ...content, graph },
+    });
+    expect(res.status).toBe(200);
+    const d = (await res.json()) as AutomationDraft;
+    const id = d.automationId;
+    return {
+      id,
+      preview: (body: object, draft = false) =>
+        post(`${id}/debug`, {
+          ...body,
+          ...(draft ? { version: 0, draftRevision: d.revision } : { version: 1 }),
+        }),
+      async publish() {
+        const published = await post(`drafts/${d.draftId}/publish`, {
+          requestId: "publish",
+          baseVersion: 0,
+          expectedRevision: d.definitionRevision,
+          expectedDraftRevision: d.revision,
+          automationId: id,
+          confirmed: true,
+        });
+        expect(published.status).toBe(200);
+      },
+    };
+  }
+  return {
+    tmp,
+    state,
+    sid,
+    save,
+    fake,
+    graph,
+    start,
+    node,
+    async [Symbol.asyncDispose]() {
+      await shutdown(app);
+      cleanup(tmp);
+    },
+  };
+}
+test("проба раскрывает библиотечный блок в черновике и публикации", async () => {
+  await using f = previewServer();
+  const { node, graph } = f;
+  node.type = "template";
+  node.config = { text: "demo" };
+  const lib = blockLibrary(f.state, f.sid);
+  for (const name of ["inner", "outer"]) {
+    const ref = lib.publish(
+      pack({
+        graph,
+        selection: ["send"],
+        name,
+        category: "Demo",
+        scope: "project",
+        icon: "note",
+        description: "text",
+        favorite: false,
+      }),
+    );
+    node.type = "block";
+    node.config = { ...ref };
+  }
+  const d = await f.save();
+  for (const draft of [true, false]) {
+    if (!draft) await d.publish();
+    const res = await d.preview({ action: "run" }, draft);
+    expect(await res.json()).toMatchObject({
+      steps: [{ nodeId: "start" }, { nodeId: expect.stringMatching(/^i_/) }],
+    });
+  }
+});
+test("проба компилирует доступное расширение и только имитирует вызов", async () => {
+  await using f = previewServer();
+  const dir = join(f.tmp, ".luna", "skills", "demo");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\nTest");
+  const action = extensionDefinitions(f.state, f.sid)[0];
+  if (!action) throw Error("no action");
+  f.node.type = action.type;
+  f.node.config = {};
+  const d = await f.save();
+  expect(await (await d.preview({ action: "run" }, true)).json()).toMatchObject({
+    steps: [{ nodeId: "start" }, { nodeId: "send", simulated: true }],
+  });
+  expect(f.fake.requests).toHaveLength(0);
+});
+test("чтение только принятой версии своего файла внутри маски без продвижения курсора", async () => {
+  await using f = previewServer();
+  f.start.type = "file";
+  f.start.config = { pattern: "*.txt" };
+  const d = await f.save();
+  await d.publish();
+  const ref = automationSource(f.state.log, f.sid, d.id, "start");
+  const inbox = automationInbox(f.state.log);
+  const items = ["hello.txt", "outside.csv"].map((path) => {
+    writeFileSync(join(f.tmp, path), "test");
+    return { id: path, version: fileVersion(path, statSync(join(f.tmp, path))), fields: { path } };
+  });
+  inbox.acceptPage(ref, {
+    batchId: "batch",
+    page: 0,
+    items,
+    cursor: "one",
+    last: true,
+    now: Date.now(),
+  });
+  const pending = await d.preview({
+    action: "step",
+    source: "start",
+    read: { ref: "hello.txt", version: items[0]?.version },
+  });
+  expect(await pending.json()).toMatchObject({ steps: [{ value: { path: "hello.txt" } }] });
+  expect(inbox.pending(ref)?.batchId).toBe("batch");
+  inbox.drain("batch");
+  expect(f.state.automations?.execution.runner.pause("batch")).toBeTrue();
+  const before = inbox.position(ref);
+  const read = (item: (typeof items)[number], version = item.version) =>
+    d.preview({ action: "run", source: "start", read: { ref: item.id, version } });
+  const [first, other] = items;
+  if (!first || !other) throw Error();
+  expect(await (await read(first)).json()).toMatchObject({
+    steps: [{ value: { path: "hello.txt" } }, { simulated: true }],
+  });
+  expect((await read(other)).ok).toBeFalse();
+  expect((await read(first, "stale")).ok).toBeFalse();
+  const step = await d.preview({
+    action: "step",
+    source: "start",
+    read: { ref: first.id, version: first.version },
+  });
+  const { id } = (await step.json()) as { id: string };
+  expect((await d.preview({ action: "pin", id, target: "start" })).ok).toBeTrue();
+  expect((await d.preview({ action: "step", sample: "start" })).ok).toBeTrue();
+  mkdirSync(join(f.tmp, ".luna"), { recursive: true });
+  const permissions = join(f.tmp, ".luna", "permissions.toml");
+  writeFileSync(permissions, 'deny = ["read_file:hello.txt"]\n');
+  expect((await read(first)).ok).toBeFalse();
+  expect((await d.preview({ action: "step", sample: "start" })).ok).toBeFalse();
+  writeFileSync(permissions, "");
+  expect((await read(first)).ok).toBeTrue();
+  writeFileSync(join(f.tmp, "hello.txt"), "different");
+  expect((await d.preview({ action: "resume", id })).ok).toBeFalse();
+  expect((await d.preview({ action: "step", sample: "start" })).ok).toBeFalse();
+  expect((await read(first)).ok).toBeFalse();
+  expect(inbox.position(ref)).toEqual(before);
+  expect(f.state.log.records(f.sid).filter((r) => r.type === "luna_notice")).toHaveLength(0);
+});
+test("опубликованная проба вызывает общую модель только с явным выбором и списанием", async () => {
+  await using f = previewServer();
+  f.node.type = "ai";
+  f.node.config = { prompt: "Проверь", cache: true };
+  const d = await f.save();
+  const model = { nodeId: "send", name: "wrong", consent: true, fields: ["text"] };
+  const req = {
+    action: "run",
+    input: { ...input, fields: { text: "selected", other: "omitted" } },
+    model,
+  };
+  expect((await d.preview(req, true)).ok).toBeFalse();
+  await d.publish();
+  expect((await d.preview(req)).ok).toBeFalse();
+  const grant = f.state.log.automations().grant(f.sid, d.id, 1);
+  const permitted = grant?.permissions.find((p) => p.kind === "model");
+  if (permitted?.kind !== "model") throw Error("missing model");
+  model.name = permitted.resource;
+  for (const change of [{ consent: false }, { fields: ["missing"] }, { nodeId: "unknown" }])
+    expect((await d.preview({ ...req, model: { ...model, ...change } })).ok).toBeFalse();
+  expect((await d.preview({ ...req, action: "check" })).ok).toBeTrue();
+  expect((await d.preview({ action: "run" })).ok).toBeTrue();
+  expect(f.fake.requests).toHaveLength(0);
+  expect(await (await d.preview(req)).json()).toMatchObject({
+    steps: [{ nodeId: "start" }, { simulated: false, value: "done" }],
+  });
+  f.state.log.automationStore((db) =>
+    db.run("DELETE FROM automation_grants WHERE automationId=?", [d.id]),
+  );
+  expect((await d.preview(req)).ok).toBeFalse();
+  expect(f.fake.requests).toHaveLength(1);
+  expect(f.fake.requests.flatMap((r) => r.tools)).toEqual([]);
+  expect(
+    f.state.log
+      .automationHistory()
+      .records(
+        { sessionId: f.sid, automationId: d.id, preview: true, authorize: () => true },
+        Date.now(),
+      ).items[0]?.model,
+  ).toBe(model.name);
+  const sent = JSON.stringify(f.fake.requests);
+  expect(sent).toContain("selected");
+  expect(sent).not.toMatch(/omitted|private history/);
+  expect(
+    f.state.log.automationStore((db) =>
+      db.query("SELECT * FROM automation_spend WHERE automation=? AND settled=1").all(d.id),
+    ),
+  ).toHaveLength(1);
+});
+
+test("нулевой бюджет блока не допускает пробный запрос", async () => {
+  await using f = previewServer();
+  f.node.type = "model";
+  f.node.config = { prompt: "Проверь", limits: { block: { tokens: 0 } } };
+  const d = await f.save();
+  await d.publish();
+  const grant = f.state.log.automations().grant(f.sid, d.id, 1);
+  const permitted = grant?.permissions.find((p) => p.kind === "model");
+  if (permitted?.kind !== "model") throw Error();
+  const model = { nodeId: "send", name: permitted.resource, consent: true, fields: ["text"] };
+  expect((await d.preview({ action: "run", input, model })).ok).toBeFalse();
+  expect(f.fake.requests).toHaveLength(0);
 });
