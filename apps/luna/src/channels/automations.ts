@@ -478,6 +478,7 @@ export function subscriptions(ctx: ChannelPlannerContext) {
           definition?.state !== "active" ||
           definition.currentVersion !== row.version ||
           !published ||
+          !state.log.automations().grant(sessionId, row.automation, row.version) ||
           !card(published)
         )
           return [];
@@ -487,9 +488,28 @@ export function subscriptions(ctx: ChannelPlannerContext) {
         return [];
       }
     });
-  if (targets.length) return { owner, targets };
+  return { owner, targets };
 }
 export type Subscriptions = NonNullable<ReturnType<typeof subscriptions>>;
+
+/** Чат выбирается при приёме. Каждая схема требует той же подписки до фиксации. */
+export function remainingRecipients(ctx: ChannelPlannerContext, expected: Subscriptions) {
+  const current = subscriptions(ctx);
+  if (current?.owner !== expected.owner) return;
+  const live = new Map(current.targets.map((row) => [row.automation, row]));
+  const targets = expected.targets.filter((row) => {
+    const actual = live.get(row.automation);
+    return (
+      actual?.revision === row.revision &&
+      actual.version === row.version &&
+      actual.node === row.node &&
+      actual.mode === row.mode
+    );
+  });
+  const chat = expected.targets.some((row) => row.mode === "chat");
+  if (chat || targets.length) return { chat, targets };
+}
+
 /** Внешняя транзакция включает задание чата и закрытие группы. */
 export function acceptChannelInput(
   ctx: ChannelPlannerContext,
@@ -497,8 +517,9 @@ export function acceptChannelInput(
   event: TelegramEvent,
   ids: string[],
 ) {
+  const recipients = remainingRecipients(ctx, expected);
   if (
-    JSON.stringify(subscriptions(ctx)) !== JSON.stringify(expected) ||
+    !recipients ||
     event.callback ||
     event.text.trim().startsWith("/") ||
     event.binding !== ctx.binding ||
@@ -507,7 +528,7 @@ export function acceptChannelInput(
     throw Error("access_changed");
   const { sessionId, state } = ctx;
   const inbox = automationInbox(state.log);
-  for (const row of expected.targets) {
+  for (const row of recipients.targets) {
     const ref = automationSource(state.log, sessionId, row.automation, row.node);
     const id = createHash("sha256")
       .update(JSON.stringify([expected.owner, row.automation, event.id]))
@@ -535,5 +556,6 @@ export function acceptChannelInput(
     inbox.drain(id);
     state.automations?.events.append(sessionId, row.automation, "run");
   }
-  state.automations?.execution.wakeReady();
+  if (recipients.targets.length) state.automations?.execution.wakeReady();
+  return recipients.chat;
 }

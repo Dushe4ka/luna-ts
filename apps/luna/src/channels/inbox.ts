@@ -21,7 +21,12 @@ import { MaterialParserError } from "../materials/process.ts";
 import type { ServerState } from "../server/app.ts";
 import type { ChannelPlannerContext } from "../server/planner-delivery.ts";
 import type { ChatScope } from "./agent.ts";
-import { acceptChannelInput, type Subscriptions, subscriptions } from "./automations.ts";
+import {
+  acceptChannelInput,
+  remainingRecipients,
+  type Subscriptions,
+  subscriptions,
+} from "./automations.ts";
 import { safeName, TelegramPolicy } from "./files.ts";
 import type { Telegram, TelegramEvent } from "./telegram.ts";
 import { INCOMING_LIMIT, type TelegramAttachment, TelegramError } from "./telegram-api.ts";
@@ -125,7 +130,7 @@ export class Inbox {
       if (!first) continue;
       const event: TelegramEvent = JSON.parse(first.payload);
       const target = resolve(event, row.session);
-      if (!target?.channel || JSON.stringify(subscriptions(target.channel)) !== row.targets) {
+      if (!target?.channel || target.sessionId !== row.session) {
         store.finishBatch(row.batch);
         continue;
       }
@@ -139,6 +144,10 @@ export class Inbox {
     if (!row || !target.channel) return;
     const channel = target.channel;
     const expected: Subscriptions = JSON.parse(row.targets);
+    if (channel.sessionId !== row.session || target.sessionId !== row.session) {
+      store.finishBatch(batchId);
+      return;
+    }
     const parts = store
       .batchParts(batchId)
       .map(({ payload }): TelegramEvent => JSON.parse(payload));
@@ -176,7 +185,7 @@ export class Inbox {
     const current = () =>
       target.allowed() &&
       store.pendingBatches(binding).some((b) => b.batch === batchId) &&
-      JSON.stringify(subscriptions(channel)) === row.targets;
+      !!remainingRecipients(channel, expected);
     const batch: Batch = {
       key,
       binding,
@@ -207,8 +216,8 @@ export class Inbox {
     return this.state.log.transaction(() => {
       if (batchId && !this.state.log.channels().batchParts(batchId).length)
         throw Error("stale_batch");
-      acceptChannelInput(channel, expected, event, ids);
-      if (expected.targets.some((t) => t.mode === "chat") && target.submit(event, ids) !== true)
+      const chat = acceptChannelInput(channel, expected, event, ids);
+      if (chat && target.submit(event, ids) !== true)
         throw new TelegramError("Не удалось принять задание чата.");
       if (batchId) this.state.log.channels().finishBatch(batchId);
       return true;
@@ -300,20 +309,26 @@ export class Inbox {
       const store = this.state.log.channels();
       if (store.receivedPart(binding, id)) return true;
       const expected = subscriptions(target.channel);
-      if (expected) {
-        const groupKey = JSON.stringify([id.split(":")[0], expected, attachment?.albumId ?? id]);
+      if (expected && (expected.targets.length || attachment?.albumId)) {
+        const groupKey = JSON.stringify([
+          id.split(":")[0],
+          expected.owner,
+          attachment?.albumId ?? id,
+        ]);
         const batchId = store.receivePart(
           binding,
           id,
           target.sessionId,
           groupKey,
-          JSON.stringify(expected),
+          expected.targets.length ? JSON.stringify(expected) : undefined,
           JSON.stringify(event),
           Date.now(),
           attachment?.albumId ? ALBUM_MS : 0,
         );
-        if (batchId) this.scheduleGroup(batchId, binding, target);
-        return true;
+        if (batchId) {
+          this.scheduleGroup(batchId, binding, target);
+          return true;
+        }
       }
     }
     const receipt = JSON.stringify([binding, id]);

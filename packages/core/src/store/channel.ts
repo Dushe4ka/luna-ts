@@ -84,7 +84,7 @@ export class ChannelStore {
     event: string,
     session: string,
     groupKey: string,
-    targets: string,
+    targets: string | undefined,
     payload: string,
     now: number,
     delay: number,
@@ -97,11 +97,21 @@ export class ChannelStore {
             "SELECT batch FROM channel_batches WHERE groupKey=? AND due>?",
           )
           .get(groupKey, now);
+        // После отписки продолжаем уже принятый альбом с исходными назначениями.
         const batch = previous?.batch ?? crypto.randomUUID();
-        this.db.run(
-          "INSERT INTO channel_batches VALUES(?,?,?,?,?,?) ON CONFLICT(batch) DO UPDATE SET due=excluded.due",
-          [batch, binding, session, groupKey, targets, now + delay],
-        );
+        if (previous) {
+          this.db.run("UPDATE channel_batches SET due=? WHERE batch=?", [now + delay, batch]);
+        } else {
+          if (!targets) return;
+          this.db.run("INSERT INTO channel_batches VALUES(?,?,?,?,?,?)", [
+            batch,
+            binding,
+            session,
+            groupKey,
+            targets,
+            now + delay,
+          ]);
+        }
         this.db.run("INSERT INTO channel_parts VALUES(?,?,?,?,?)", [
           binding,
           event,

@@ -9,6 +9,7 @@ import { ChannelRoutes } from "../src/channels/routes.ts";
 import { privateMessage } from "../src/channels/telegram-api.ts";
 import { TelegramStore } from "../src/channels/telegram-store.ts";
 import { createApp, shutdown } from "../src/server/app.ts";
+import { channelAccess, reviewOf } from "../src/server/automation/suggestions.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { cleanup, makeApp, makeEnv, until } from "./support/server.ts";
 
@@ -18,10 +19,9 @@ afterAll(async () => {
   await shutdown(app);
   cleanup(tmp);
 });
-test("fake Telegram channel uses shared service and rejects stale and revoked buttons", async () => {
+async function channelFixture(binding: string, name: string) {
   const { state } = app;
-  const binding = "a".repeat(48),
-    root = toAbsPath(tmp);
+  const root = toAbsPath(tmp);
   const routes = new ChannelRoutes(state);
   routes.init(binding);
   routes.configure(binding, [{ path: root, access: "edit", chats: true }]);
@@ -32,7 +32,7 @@ test("fake Telegram channel uses shared service and rejects stale and revoked bu
     historyVersion: (address: { version: string }) =>
       routes.grants(binding).find((g) => g.version === address.version)?.chatVersion,
   });
-  const { id: sessionId } = await state.runtimes.get("shared", root);
+  const { id: sessionId } = await state.runtimes.get(name, root);
   const scopeFor = (id: string) => {
     const info = state.log.info(id);
     return info ? routes.scope(binding, info) : null;
@@ -60,6 +60,123 @@ test("fake Telegram channel uses shared service and rejects stale and revoked bu
       edges: [{ from: { nodeId: "start" }, to: { nodeId: "out" } }],
     },
   });
+  return { state, binding, routes, scope, scopeFor, sessionId, api, content };
+}
+
+for (const stage of ["recovery", "download", "chat", "only"] as const) {
+  test(`Telegram album keeps independent recipients during ${stage}`, async () => {
+    const fixture = await channelFixture(
+      { recovery: "c", download: "d", chat: "e", only: "f" }[stage].repeat(48),
+      stage,
+    );
+    const { state, binding, scope, sessionId, api, content } = fixture;
+    const channel = { ...fixture, control: "ask" as const, allowed: () => true };
+    const access = channelAccess(channel);
+    if (!access?.editable) throw Error("fixture");
+    const owner = JSON.stringify([sessionId, binding, access.key, null]);
+    const store = state.log.channels();
+    content.graph.nodes[0] = {
+      nodeId: "start",
+      type: "signal",
+      version: 1,
+      config: { name: "telegram" },
+      inputs: {},
+    };
+    function publish(title: string) {
+      const d = api.save(sessionId, {
+        title,
+        content,
+        expectedRevision: 0,
+        baseVersion: 0,
+        expectedDraftRevision: 0,
+        requestId: crypto.randomUUID(),
+      });
+      api.publish(sessionId, d.draftId, {
+        ...reviewOf(d),
+        confirmed: true,
+        requestId: crypto.randomUUID(),
+      });
+      return d.automationId;
+    }
+    const first = publish("Первая"),
+      other = publish("Вторая"),
+      later = publish("Новая");
+    const subscribe = (id: string, mode: "chat" | "only" | "off") =>
+      store.setWorkflowSubscription(owner, sessionId, id, 1, mode);
+    const last = stage === "chat" || stage === "only";
+    subscribe(first, stage === "only" ? "only" : "chat");
+    if (!last) subscribe(other, "only");
+    const change = () => {
+      subscribe(first, "off");
+      if (stage === "download") subscribe(first, "chat");
+      subscribe(later, "only");
+    };
+    const chat: string[][] = [];
+    const target = {
+      sessionId,
+      scope,
+      channel,
+      allowed: channel.allowed,
+      reply: (s: string) => {
+        throw Error(s);
+      },
+      submit: (e: { id: string }, ids: string[]) => {
+        const accepted = store.enqueue(binding, e.id, sessionId, Date.now(), "chat");
+        if (accepted) chat.push(ids);
+        return accepted;
+      },
+    };
+    let downloads = 0;
+    const bot = {
+      verifiedBinding: () => binding,
+      download: async () => {
+        if (++downloads === 1 && stage === "download") change();
+        return Buffer.from("abc");
+      },
+    };
+    const parts = ["11", "12"].map((fileId) => ({
+      binding,
+      id: `41:${fileId}`,
+      text: "Документ",
+      at: Date.now(),
+      attachment: {
+        kind: "document" as const,
+        fileId,
+        albumId: "album",
+        name: "data.txt",
+        size: 3,
+      },
+    }));
+    let inbox = new Inbox(state, bot);
+    for (const [index, part] of parts.entries()) {
+      if (last && index === 1) subscribe(first, "off");
+      expect(inbox.handle(part, target)).toBe(true);
+    }
+    if (stage === "recovery") {
+      inbox.suspend();
+      change();
+      inbox = new Inbox(state, bot);
+      inbox.recover(binding, () => target);
+    }
+    await inbox.settled();
+    for (const part of parts) expect(inbox.handle(part, target)).toBe(true);
+    await inbox.settled();
+    expect([first, other, later].map((id) => api.execution.history(sessionId, id).length)).toEqual([
+      0,
+      last ? 0 : 1,
+      0,
+    ]);
+    expect(chat.map((ids) => ids.length)).toEqual(stage === "only" ? [] : [2]);
+    expect(downloads).toBe(stage === "only" ? 0 : 2);
+    expect(store.pendingBatches(binding)).toHaveLength(0);
+  });
+}
+
+test("fake Telegram channel uses shared service and rejects stale and revoked buttons", async () => {
+  const { state, binding, routes, scope, scopeFor, sessionId, api, content } = await channelFixture(
+    "a".repeat(48),
+    "shared",
+  );
   const d = api.save(sessionId, {
     content,
     title: "Сводка",
