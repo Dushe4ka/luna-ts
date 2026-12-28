@@ -131,7 +131,9 @@ function checked(value: unknown): AutomationVersion {
 
 // Порядок ключей JSON не входит в тело команды. Порядок узлов и элементов массивов важен.
 function fingerprint(input: Command): string {
-  const json = JSON.stringify(input, (_, value) => {
+  // Server-issued expiry changes between retries. The consumed ticket ID is stable.
+  const data = "ticketExpiresAt" in input ? { ...input, ticketExpiresAt: undefined } : input;
+  const json = JSON.stringify(data, (_, value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(
       Object.keys(value)

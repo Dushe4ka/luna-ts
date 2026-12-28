@@ -1,0 +1,227 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { LunaClient } from "@luna/client";
+import { cleanup, makeApp, makeEnv, type Served, serve } from "./support/server.ts";
+
+let tmp: string,
+  server: Served,
+  session: string,
+  client: LunaClient,
+  app: ReturnType<typeof makeApp>;
+beforeEach(async () => {
+  const config = makeEnv("automation-api-");
+  tmp = config.tmp;
+  app = makeApp({ ...config.env, LUNA_AUTOMATIONS_V1: "1" });
+  server = serve(app);
+  client = new LunaClient({ baseUrl: server.base, token: "t" });
+  session = await client.createSession(tmp);
+});
+afterEach(async () => {
+  await server.close();
+  cleanup(tmp);
+});
+function request(path: string, body?: unknown, id = session, method = body ? "POST" : "GET") {
+  return fetch(`${server.base}/sessions/${id}/automations${path}`, {
+    method,
+    headers: { Authorization: "Bearer t", "Content-Type": "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+}
+const content = {
+  schemaVersion: 1,
+  settings: {},
+  permissions: [],
+  dependencies: [],
+  graph: {
+    nodes: [
+      { nodeId: "start", type: "manual", version: 1, config: {}, inputs: {} },
+      {
+        nodeId: "message",
+        type: "notify",
+        version: 1,
+        config: { target: "chat", text: "Проверка" },
+        inputs: {},
+      },
+    ],
+    edges: [{ from: { nodeId: "start", port: "out" }, to: { nodeId: "message", port: "in" } }],
+  },
+};
+const create = {
+  title: "Локальная проверка",
+  content,
+  requestId: "create",
+  baseVersion: 0,
+  expectedRevision: 0,
+  expectedDraftRevision: 0,
+};
+
+test("two clients publish, repeat and run once, cannot see another chat or fake an owner", async () => {
+  const created = await request("/drafts", create);
+  expect(created.status).toBe(200);
+  const draft = (await created.json()) as {
+    draftId: string;
+    automationId: string;
+    revision: number;
+    definitionRevision: number;
+  };
+  const { draftId, automationId } = draft;
+  const target = `/drafts/${draftId}`;
+  const command = {
+    automationId,
+    expectedRevision: draft.definitionRevision,
+    baseVersion: 0,
+    expectedDraftRevision: draft.revision,
+  };
+  const preview = await request(`${target}/preview`, command);
+  expect(preview.status).toBe(200);
+  expect(await (await request(`/${automationId}/runs`)).json()).toMatchObject({ runs: [] });
+  const confirmation = { ...command, requestId: "publish", confirmed: true };
+  const publish = await request(`${target}/publish`, confirmation);
+  const repeat = await request(`${target}/publish`, confirmation);
+  expect(await repeat.json()).toEqual(await publish.json());
+  const stale = await request(`${target}/publish`, { ...confirmation, requestId: "other" });
+  const invalid = await request("/drafts", { ...create, ownerId: "somebody" });
+  expect([publish.status, stale.status, invalid.status]).toEqual([200, 409, 422]);
+  const id2 = await client.createSession(tmp);
+  expect((await request(`/${automationId}`, undefined, id2)).status).toBe(404);
+  const input = { action: "run", requestId: "run", expectedRevision: 2 };
+  const action = `/${automationId}/actions`;
+  const run = await request(action, input);
+  expect(run.status).toBe(200);
+  expect(await (await request(action, input)).json()).toEqual(await run.json());
+  const runs = (await (await request(`/${automationId}/runs`)).json()) as { runs: unknown[] };
+  expect(runs.runs).toHaveLength(1);
+});
+test("draft can be incomplete, preview never runs arbitrary code, unconfirmed publication is rejected", async () => {
+  const unsafe = {
+    ...content,
+    graph: { nodes: [{ ...content.graph.nodes[0], type: "code" }], edges: [] },
+  };
+  const response = await request("/drafts", { ...create, content: unsafe });
+  expect(response.status).toBe(200);
+  const d = (await response.json()) as {
+    draftId: string;
+    automationId: string;
+    revision: number;
+    definitionRevision: number;
+  };
+  const path = `/drafts/${d.draftId}`;
+  const cmd = {
+    automationId: d.automationId,
+    expectedRevision: d.definitionRevision,
+    baseVersion: 0,
+    expectedDraftRevision: d.revision,
+  };
+  expect((await request(`${path}/preview`, cmd)).status).toBe(422);
+  expect((await request(`${path}/publish`, { ...cmd, requestId: "p" })).status).toBe(422);
+});
+
+test("a real local trigger reaches a single persisted notice offline, without a model", async () => {
+  const saved = (await (await request("/drafts", create)).json()) as {
+    draftId: string;
+    automationId: string;
+    revision: number;
+    definitionRevision: number;
+  };
+  const response = await request(`/drafts/${saved.draftId}/publish`, {
+    automationId: saved.automationId,
+    requestId: "p",
+    expectedRevision: saved.definitionRevision,
+    baseVersion: 0,
+    expectedDraftRevision: saved.revision,
+    confirmed: true,
+  });
+  expect(response.status).toBe(200);
+  const action = `/${saved.automationId}/actions`;
+  const body = { action: "run", requestId: "only", expectedRevision: 2 };
+  expect((await request(action, body)).status).toBe(200);
+  expect((await request(action, body)).status).toBe(200);
+  for (let i = 0; i < 5; i++) await new Promise<void>((done) => setImmediate(done));
+  const history = await (await request(`/${saved.automationId}/runs`)).json();
+  expect(history).toMatchObject({ runs: [{ status: "ok" }] });
+  const notices = app.state.log.automationStore((db) =>
+    db.query("SELECT payload FROM events WHERE session_id=? AND type='luna_notice'").all(session),
+  );
+  expect(notices).toHaveLength(1);
+  expect(JSON.stringify(notices)).toContain("Проверка");
+});
+
+test("catalog, list and resource paths reject malformed pagination and extra components", async () => {
+  expect(await (await request("")).json()).toEqual({ items: [], seq: 0 });
+  expect((await request("?offset=-1")).status).toBe(422);
+  expect((await request("/catalog/invalid")).status).toBe(404);
+  expect((await request("/drafts/bad/publish/extra", {})).status).toBe(404);
+});
+
+async function activate(graph: unknown) {
+  const response = await request("/drafts", { ...create, content: { ...content, graph } });
+  expect(response.status).toBe(200);
+  const d = (await response.json()) as {
+    automationId: string;
+    draftId: string;
+    revision: number;
+    definitionRevision: number;
+  };
+  const cmd = {
+    automationId: d.automationId,
+    expectedDraftRevision: d.revision,
+    expectedRevision: d.definitionRevision,
+    baseVersion: 0,
+  };
+  const review = await (await request(`/drafts/${d.draftId}/validate`, cmd)).json();
+  expect(review).toMatchObject({ issues: [], valid: true });
+  const pub = await request(`/drafts/${d.draftId}/publish`, {
+    ...cmd,
+    requestId: "publish",
+    confirmed: true,
+  });
+  expect(pub.status).toBe(200);
+  return d.automationId;
+}
+const edge = (a: string, b: string, port = "out") => ({
+  from: { nodeId: a, port },
+  to: { nodeId: b, port: "in" },
+});
+test("ten inputs, one filtered, one batch continuation, one chat notice", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      {
+        nodeId: "select",
+        type: "if",
+        version: 1,
+        config: {},
+        inputs: { condition: { kind: "field", nodeId: "start", field: "pass" } },
+      },
+      { nodeId: "batch", type: "collect", version: 1, config: {}, inputs: {} },
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "select"), edge("select", "batch", "yes"), edge("batch", "message")],
+  });
+  const res = await request(`/${id}/actions`, {
+    action: "run",
+    expectedRevision: 2,
+    requestId: "one",
+    items: Array.from({ length: 10 }, (_, n) => ({ id: String(n), fields: { pass: n !== 3 } })),
+  });
+  expect(res.status).toBe(200);
+  for (let i = 0; i < 10; i++) await new Promise<void>((done) => setImmediate(done));
+  const read = (sql: string) => app.state.log.automationStore((db) => db.query(sql).all());
+  expect(read("SELECT count,state FROM automation_groups")).toEqual([{ count: 9, state: "sent" }]);
+  expect(read("SELECT payload FROM events WHERE type='luna_notice'")).toHaveLength(1);
+});
+
+test("planner emits the same local signal twice, only one run executes", async () => {
+  const id = await activate({
+    nodes: [
+      { ...content.graph.nodes[0], type: "signal", config: { name: "build" } },
+      content.graph.nodes[1],
+    ],
+    edges: content.graph.edges,
+  });
+  const { state } = app;
+  const event = { name: "build", id: "revision 4", text: "done" };
+  expect(state.planner.emitEvent(state, session, event)).toBe(1);
+  expect(state.planner.emitEvent(state, session, event)).toBe(0);
+  for (let i = 0; i < 3; i++) await new Promise<void>((done) => setImmediate(done));
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
+});

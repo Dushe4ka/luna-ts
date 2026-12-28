@@ -1,6 +1,19 @@
 export * from "./automation/catalog.ts";
 export * from "./automation/collect.ts";
 export * from "./automation/compile.ts";
+export {
+  bind as bindAutomation,
+  evaluate as evaluateAutomation,
+  resolveInputs,
+} from "./automation/expressions.ts";
+export * from "./automation/flow.ts";
+export * from "./automation/joins.ts";
+export {
+  AutomationRunner,
+  type Lease as AutomationLease,
+  type RunSpec as AutomationRunSpec,
+  type Step as AutomationStep,
+} from "./automation/runner.ts";
 export * from "./background.ts";
 export * from "./compaction.ts";
 export * from "./context.ts";
@@ -47,8 +60,15 @@ export * from "./sandbox.ts";
 export * from "./session.ts";
 export * from "./skills.ts";
 export * from "./sources.ts";
+export {
+  AutomationStore,
+  AutomationStoreError,
+  type Publish as AutomationPublication,
+} from "./store/automation.ts";
 export * from "./store/automation-effects.ts";
 export * from "./store/automation-groups.ts";
+export { AutomationRuns } from "./store/automation-runs.ts";
+export { AutomationWaits } from "./store/automation-waits.ts";
 export * from "./store/canvas.ts";
 export * from "./store/channel.ts";
 export * from "./store/context.ts";

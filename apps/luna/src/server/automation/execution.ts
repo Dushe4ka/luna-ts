@@ -1,0 +1,480 @@
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import {
+  type AutomationCatalog,
+  AutomationGroups,
+  type AutomationLease,
+  AutomationRunner,
+  type AutomationRunSpec,
+  AutomationRuns,
+  type AutomationStep,
+  AutomationStoreError,
+  AutomationWaits,
+  type AutomationWindow,
+  type CompiledAutomation,
+  compileAutomation,
+  resolveInputs,
+  type SessionInfo,
+} from "@luna/core";
+import {
+  type AutomationActionRequest,
+  AutomationGroupWindow,
+  type AutomationItem,
+  type AutomationNode,
+  type AutomationPermission,
+  AutomationTrigger,
+  type AutomationValue,
+  type AutomationVersion,
+  ScheduleRule,
+} from "@luna/protocol";
+import type { ServerState } from "../app.ts";
+import { LUNA_NOTICE } from "../turns.ts";
+import { AutomationClock, type Wake } from "./clock.ts";
+import type { AutomationEvents } from "./events.ts";
+import { automationInbox } from "./sources.ts";
+
+function windowFor(node: AutomationNode): AutomationWindow {
+  return AutomationGroupWindow.parse(node.config.window ?? { kind: "batch" });
+}
+const supported = new Set([
+  "collect",
+  "signal",
+  "manual",
+  "delay",
+  "interval",
+  "schedule",
+  "notify",
+  "if",
+  "filter",
+  "transform",
+  "template",
+  "log",
+  "calculate",
+  "wait",
+]);
+const token = (...parts: unknown[]) =>
+  createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+function seconds(node: AutomationNode) {
+  const v = node.config.seconds;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0 || v > 315360000)
+    throw new AutomationStoreError(422, "invalid_seconds");
+  return v;
+}
+function scheduleRule(node: AutomationNode) {
+  if (node.type === "interval" || node.type === "delay")
+    return { type: node.type, seconds: seconds(node) } as const;
+  const parsed = ScheduleRule.safeParse(node.config.rule);
+  if (!parsed.success || parsed.data.type === "event")
+    throw new AutomationStoreError(422, "invalid_schedule");
+  return parsed.data;
+}
+
+export class AutomationExecution {
+  readonly runs: AutomationRuns;
+  readonly runner: AutomationRunner;
+  private readonly waits: AutomationWaits;
+  private readonly groups: AutomationGroups;
+  private readonly clock: AutomationClock;
+  private plans = new Map<string, { content: AutomationVersion; plan: CompiledAutomation }>();
+  private queued = false;
+  private stopped = false;
+
+  constructor(
+    private state: ServerState,
+    private db: Database,
+    private events: AutomationEvents,
+    private access: (id: string) => SessionInfo | null,
+    private catalog: AutomationCatalog,
+  ) {
+    this.runs = new AutomationRuns(db);
+    this.groups = new AutomationGroups(db);
+    this.runner = new AutomationRunner(this.runs, {
+      now: Date.now,
+      authorize: (run) => this.allowed(run),
+    });
+    this.waits = new AutomationWaits(db);
+    this.clock = new AutomationClock(this.waits, {
+      steps: this.runs,
+      nextExpiry: () => this.runs.nextExpiry(),
+      recover: (now) => {
+        this.runner.recover(now);
+        this.kick();
+      },
+    });
+    db.run(
+      "CREATE TABLE IF NOT EXISTS automation_manual(runId TEXT PRIMARY KEY,sessionId TEXT NOT NULL,digest TEXT NOT NULL)",
+    );
+    db.run("CREATE INDEX IF NOT EXISTS automation_manual_owner ON automation_manual(sessionId)");
+  }
+  pending(a: string, v: number) {
+    return this.groups.hasOpen(a, v) || automationInbox(this.state.log).advancesPending(a, v);
+  }
+  start() {
+    this.state.planner.setAutomationClock(this.state, {
+      clock: this.clock,
+      accept: (batch) => {
+        this.accept(batch);
+      },
+    });
+    this.kick();
+  }
+  stop() {
+    this.stopped = true;
+    this.plans.clear();
+  }
+  arm() {
+    this.state.planner.arm(this.state);
+  }
+  private allowed(run: AutomationRunSpec) {
+    const store = this.state.log.automations();
+    const info = this.access(run.sessionId);
+    if (!info) return false;
+    const def = store.get(run.sessionId, run.automationId);
+    if (
+      !def ||
+      def.state === "archived" ||
+      def.state === "attention" ||
+      def.projectId !== createHash("sha256").update(info.workdir).digest("hex")
+    )
+      return false;
+    const grant = store.grant(run.sessionId, run.automationId, run.version);
+    return (
+      grant?.id === run.grantId &&
+      grant.revision === run.grantRevision &&
+      grant.ownerId === def.ownerId &&
+      grant.projectId === def.projectId
+    );
+  }
+  supported(type: string) {
+    return supported.has(type);
+  }
+  check(version: AutomationVersion) {
+    const issues: { nodeId: string; code: string }[] = [];
+    for (const n of version.graph.nodes) {
+      if (n.type === "signal" && (typeof n.config.name !== "string" || !n.config.name.trim()))
+        issues.push({ nodeId: n.nodeId, code: "signal_name" });
+      if (!this.supported(n.type)) issues.push({ nodeId: n.nodeId, code: "unavailable_block" });
+      if (
+        n.type === "notify" &&
+        ((n.config.target ?? "chat") !== "chat" ||
+          n.config.recipient !== undefined ||
+          (!n.inputs.text && typeof n.config.text !== "string"))
+      )
+        issues.push({ nodeId: n.nodeId, code: "invalid_notification" });
+      if ((n.type === "if" || n.type === "filter") && !n.inputs.condition)
+        issues.push({ nodeId: n.nodeId, code: "invalid_condition" });
+      try {
+        if (["delay", "interval", "wait"].includes(n.type)) seconds(n);
+        if (n.type === "schedule") scheduleRule(n);
+        if (n.type === "collect") windowFor(n);
+      } catch {
+        issues.push({ nodeId: n.nodeId, code: "invalid_schedule" });
+      }
+    }
+    return issues;
+  }
+  permissions(version: AutomationVersion): AutomationPermission[] {
+    return version.graph.nodes.some((n) => n.type === "notify")
+      ? [{ kind: "notify", recipient: { kind: "recipient", ref: "chat" } }]
+      : [];
+  }
+  schedule(sessionId: string, id: string, version: number, content: AutomationVersion) {
+    const previous = this.state.log.automations().version(sessionId, id, version - 1);
+    if (previous) this.stateChanged(id, previous.content, "archived", false);
+    const now = Date.now();
+    for (const n of content.graph.nodes) {
+      if (!["schedule", "interval", "delay"].includes(n.type)) continue;
+      const key = JSON.stringify([sessionId, id, version, n.nodeId]);
+      this.clock.schedule(
+        {
+          id: key,
+          rule: scheduleRule(n),
+          zone: content.settings.zone ?? "UTC",
+          miss: content.settings.miss ?? "once",
+        },
+        now,
+      );
+      if (this.state.log.automations().get(sessionId, id)?.state === "paused")
+        this.waits.pause(key);
+    }
+  }
+  stateChanged(
+    id: string,
+    _content: AutomationVersion,
+    state: "active" | "paused" | "archived",
+    cancel = true,
+  ) {
+    for (const { id: key } of this.db
+      .query<{ id: string }, [string]>(
+        "SELECT id FROM automation_wakes WHERE kind='schedule' AND json_valid(id) AND json_extract(id,'$[1]')=?",
+      )
+      .all(id)) {
+      if (state === "archived") this.waits.cancel(key, "schedule");
+      else if (state === "active") this.waits.resume(key, Date.now());
+      else this.waits.pause(key);
+    }
+    if (state === "archived" && cancel) {
+      for (const row of this.db
+        .query<{ runId: string }, [string]>(
+          "SELECT runId FROM automation_runs WHERE automationId=? AND finishedAt IS NULL",
+        )
+        .all(id))
+        this.runner.cancel(row.runId);
+    }
+  }
+  private accept(batch: readonly Wake[]) {
+    for (const wake of batch) {
+      if (wake.kind === "group") {
+        this.collectDue();
+        continue;
+      }
+      if (wake.kind === "wait" || wake.kind === "retry") {
+        const ref = JSON.parse(wake.id);
+        if (!this.runner.wake(ref)) this.runner.pause(ref.runId);
+        continue;
+      }
+      if (wake.kind !== "schedule") continue;
+      const [sessionId, a, v, nodeId]: [string, string, number, string] = JSON.parse(wake.id);
+      const store = this.state.log.automations();
+      const def = store.get(sessionId, a);
+      if (def?.state !== "active" || def.currentVersion !== v) continue;
+      const node = store
+        .version(sessionId, a, v)
+        ?.content.graph.nodes.find((n) => n.nodeId === nodeId);
+      if (!node || !this.access(sessionId)) {
+        this.waits.pause(wake.id);
+        continue;
+      }
+      this.enqueue(sessionId, a, v, node, token(wake.id, wake.at), [
+        { id: "scheduled", fields: { at: wake.at } },
+      ]);
+    }
+    this.kick();
+  }
+  manual(
+    sessionId: string,
+    a: string,
+    v: number,
+    content: AutomationVersion,
+    cmd: AutomationActionRequest,
+  ) {
+    const node =
+      content.graph.nodes.find((n) => n.type === "manual") ??
+      content.graph.nodes.find(
+        (n) => AutomationTrigger.safeParse({ nodeId: n.nodeId, type: n.type }).success,
+      );
+    if (!node) throw new AutomationStoreError(422, "missing_trigger");
+    const runId = token(sessionId, a, cmd.requestId),
+      fingerprint = token(cmd);
+    this.state.log.transaction(() => {
+      const existing = this.db
+        .query<{ digest: string }, [string]>("SELECT digest FROM automation_manual WHERE runId=?")
+        .get(runId);
+      if (existing) {
+        if (existing.digest !== fingerprint) throw new AutomationStoreError(409, "request_reused");
+        return;
+      }
+      this.db.run("INSERT INTO automation_manual VALUES(?,?,?)", [runId, sessionId, fingerprint]);
+      const items = cmd.items ?? [{ id: "manual", fields: {} }];
+      if (!items.length || new Set(items.map((t) => t.id)).size !== items.length)
+        throw new AutomationStoreError(422, "invalid_items");
+      this.enqueue(sessionId, a, v, node, runId, items);
+    });
+    this.kick();
+    return { ok: true, runId };
+  }
+  private enqueue(
+    sessionId: string,
+    a: string,
+    v: number,
+    node: AutomationNode,
+    runId: string,
+    items: AutomationItem[],
+  ) {
+    const grant = this.state.log.automations().grant(sessionId, a, v);
+    if (!grant) throw new AutomationStoreError(409, "grant_revoked");
+    const trigger = AutomationTrigger.parse({ nodeId: node.nodeId, type: node.type });
+    const run = {
+      runId,
+      automationId: a,
+      sessionId,
+      version: v,
+      trigger,
+      grantId: grant.id,
+      grantRevision: grant.revision,
+    };
+    const steps = items.map((input) => ({
+      nodeId: node.nodeId,
+      stepId: token(node.nodeId, input.id),
+      input,
+    }));
+    if (!this.runner.start(run, steps)) throw new AutomationStoreError(409, "run_denied");
+    this.events.append(sessionId, a, "run");
+  }
+  wakeReady() {
+    this.kick();
+  }
+  private kick() {
+    if (this.queued || this.stopped) return;
+    this.queued = true;
+    setImmediate(() => {
+      this.queued = false;
+      if (!this.stopped) this.drain();
+    });
+  }
+  private drain() {
+    for (let i = 0; i < 16; i++) {
+      const lease = this.runner.claim(Date.now(), "server");
+      if (!lease) return;
+      try {
+        const committed = this.state.log.transaction(() => {
+          const notify = this.execute(lease);
+          this.settle(lease);
+          return notify;
+        });
+        committed?.();
+      } catch {
+        this.state.log.transaction(() => {
+          this.runner.commitStep(lease, { status: "failed" });
+          this.settle(lease);
+        });
+      }
+      this.events.append(lease.run.sessionId, lease.run.automationId, "run");
+    }
+    this.kick();
+  }
+  private settle(lease: AutomationLease) {
+    if (this.runs.run(lease.runId)?.finishedAt == null) return;
+    this.groups.sealRun(lease.runId);
+    this.collectDue();
+  }
+  private collectDue() {
+    for (const group of this.groups.closeDue(Date.now())) {
+      const { ref, id, count, skipped, failed } = group;
+      const origin = this.runs.run(ref.runId);
+      if (!origin || !this.allowed(origin)) continue;
+      const plan = this.load(origin).plan;
+      const continuation = (plan.next.get(ref.nodeId) ?? []).map((edge) => ({
+        nodeId: edge.to.nodeId,
+        stepId: token(id, edge),
+        input: { id, fields: { [ref.nodeId]: { count, skipped, failed, groupId: id } } },
+      }));
+      if (
+        !continuation.length ||
+        this.runner.start({ ...origin, runId: token("group", id) }, continuation)
+      )
+        this.groups.acknowledge(id);
+    }
+  }
+  private load(run: AutomationRunSpec) {
+    const key = token(run.automationId, run.version);
+    const prev = this.plans.get(key);
+    if (prev) return prev;
+    const content = this.state.log
+      .automations()
+      .version(run.sessionId, run.automationId, run.version)?.content;
+    if (!content) throw new Error("missing_version");
+    const plan = compileAutomation(content.graph, this.catalog);
+    if (Array.isArray(plan) || this.check(content).length) throw new Error("invalid_graph");
+    if (this.plans.size >= 32) this.plans.delete(this.plans.keys().next().value ?? "");
+    this.plans.set(key, { content, plan });
+    return { content, plan };
+  }
+  private execute(lease: AutomationLease) {
+    const { step, run } = lease,
+      { content, plan } = this.load(run);
+    const node = content.graph.nodes.find((n) => n.nodeId === step.nodeId);
+    if (!node) throw new Error("missing_step");
+    const allowed = plan.available.get(step.nodeId);
+    const inputs = resolveInputs(
+      node.inputs,
+      step.input,
+      { nodes: content.graph.nodes.filter((n) => allowed?.has(n.nodeId)) },
+      plan.bindings.get(node.nodeId),
+    );
+    if (node.type === "collect") {
+      const now = Date.now();
+      const policy = windowFor(node);
+      const group = this.groups.acceptMember(
+        {
+          automationId: run.automationId,
+          version: run.version,
+          nodeId: node.nodeId,
+          scope: run.sessionId,
+          recipient: "chat",
+          key: JSON.stringify(inputs.key ?? null),
+          runId: run.runId,
+          policy,
+          strict: node.config.strict === true,
+        },
+        step.input,
+        now,
+        "ok",
+        step.stepId,
+      );
+      if (!this.runner.commitStep(lease, { status: "succeeded", result: { groupId: group.id } }))
+        throw new Error("expired_lease");
+      if (group.due !== null) {
+        this.waits.enqueue({ id: group.id, kind: "group", at: group.due });
+        this.arm();
+      }
+      return;
+    }
+    let value: AutomationValue = inputs;
+    let port = "out";
+    if (run.trigger.nodeId === node.nodeId) value = step.input.fields;
+    if (node.type === "if" || node.type === "filter") {
+      if (typeof inputs.condition !== "boolean") throw new Error("invalid_condition");
+      port =
+        node.type === "if" ? (inputs.condition ? "yes" : "no") : inputs.condition ? "out" : "skip";
+    }
+    if (node.type === "wait" && !step.continuation) {
+      const wakeAt = Date.now() + seconds(node) * 1000;
+      this.runner.commitStep(lease, {
+        status: "waiting",
+        reason: "delay",
+        wakeAt,
+        continuation: { data: null },
+      });
+      this.arm();
+      return;
+    }
+    const next: AutomationStep[] = [];
+    for (const edge of plan.next.get(step.nodeId) ?? []) {
+      if (edge.from.port !== port) continue;
+      const nodeId = edge.to.nodeId;
+      next.push({
+        nodeId,
+        stepId: token(step.stepId, port, nodeId, edge.to.port),
+        input: { ...step.input, fields: { ...step.input.fields, [node.nodeId]: value } },
+      });
+    }
+    const text = inputs.text ?? node.config.text;
+    const notify = node.type === "notify";
+    if (notify && (typeof text !== "string" || !text.trim() || text.length > 16384))
+      throw new Error("invalid_notification");
+    const notice = { level: "info", text: typeof text === "string" ? text : "" };
+    const committed = this.state.log.transaction(() => {
+      if (
+        !this.runner.commitStep(lease, {
+          status: port === "skip" ? "skipped" : "succeeded",
+          result: value,
+          next,
+        })
+      )
+        return false;
+      if (notify) this.state.log.append(run.sessionId, LUNA_NOTICE, notice);
+      return true;
+    });
+    if (committed && notify)
+      return () =>
+        this.state.runtimes.peek(run.sessionId)?.session.notify({ event: "notice", ...notice });
+  }
+  history(sessionId: string, id: string) {
+    return this.db
+      .query(
+        "SELECT runId,automationId,version,status,startedAt,finishedAt FROM automation_runs WHERE sessionId=? AND automationId=? ORDER BY startedAt DESC,runId DESC LIMIT 50",
+      )
+      .all(sessionId, id);
+  }
+}

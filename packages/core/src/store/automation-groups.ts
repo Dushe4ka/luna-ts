@@ -37,6 +37,9 @@ export class AutomationGroups {
     );
     db.run("CREATE INDEX IF NOT EXISTS automation_group_due ON automation_groups(state,due)");
     db.run(
+      "CREATE INDEX IF NOT EXISTS automation_group_run ON automation_groups(json_extract(spec,'$.runId')) WHERE state='open'",
+    );
+    db.run(
       "CREATE INDEX IF NOT EXISTS automation_group_version ON automation_groups(automationId,version,state)",
     );
     db.run(`CREATE TABLE IF NOT EXISTS automation_members(
@@ -133,6 +136,14 @@ export class AutomationGroups {
         return view(this.get(row.id));
       })
       .immediate();
+  }
+  /** A batch ends only when all branches (including filtered ones) have settled. */
+  sealRun(runId: string) {
+    this.db
+      .query(`UPDATE automation_groups SET expected=total, due=0
+      WHERE state='open' AND json_extract(spec,'$.runId')=?
+      AND json_extract(spec,'$.policy.kind')='batch' AND expected IS NULL`)
+      .run(runId);
   }
   seal(id: string, expected: number) {
     if (!Number.isSafeInteger(expected) || expected < 0) throw new Error("invalid_expected");

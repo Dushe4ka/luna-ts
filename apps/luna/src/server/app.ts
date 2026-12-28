@@ -26,6 +26,8 @@ import { restrictToLocalOnly } from "../plugins/policy.ts";
 import * as reviewGit from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import { type AutomationEnvironment, resolveEnvironment } from "./automation/environment.ts";
+import { automationRoutes } from "./automation/routes.ts";
+import type { AutomationService } from "./automation/service.ts";
 import { canvasRoutes } from "./canvas.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
@@ -73,6 +75,7 @@ export interface ServerState {
   readonly materialJobs: MaterialJobs;
   readonly ocr: OcrService;
   readonly planner: Planner;
+  automations?: AutomationService;
   readonly channels: Gateway;
   readonly messageQueue: ChatQueue;
   readonly manager: AgentManager;
@@ -281,6 +284,10 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   extensionRoutes(app, state);
   pluginRoutes(app, state);
   plannerRoutes(app, state);
+  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+    state.automations = automationRoutes(app, state);
+    state.automations.execution.start();
+  }
   profileRoutes(app, state);
   materialRoutes(app, state);
   sourceRoutes(app, state);
@@ -365,6 +372,7 @@ export async function shutdown(app: LunaApp): Promise<void> {
   const { state } = app;
   state.messageQueue.stop();
   state.channels.stop();
+  state.automations?.execution.stop();
   state.planner.stop();
   await stopBackground();
   // до отмены запусков: прерванная остановкой работа не должна выглядеть успешной
