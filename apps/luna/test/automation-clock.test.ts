@@ -370,3 +370,47 @@ test("неизвестный формат записи останавливае�
     schemaVersion: 2,
   });
 });
+test("skip keeps today's exact interval boundary after sleeping through earlier ticks", () => {
+  clock.schedule({ id: "work", rule: { type: "interval", seconds: 10 }, miss: "skip" }, start);
+  expect(clock.dispatchDue(start + 30000, 1)).toEqual([
+    { id: "work", kind: "schedule", at: start + 30000 },
+  ]);
+  expect(clock.nextWake(start + 30000)).toBe(start + 40000);
+});
+test("retry wake persists with only the runner checkpoint, no second wake row", () => {
+  const runs = new AutomationRuns(db);
+  const runner = new AutomationRunner(runs, { now: Date.now, authorize: () => true });
+  runner.start(
+    {
+      runId: "retry",
+      sessionId: "chat",
+      automationId: "r",
+      version: 1,
+      grantId: "g",
+      grantRevision: 1,
+      trigger: { type: "manual", nodeId: "t" },
+    },
+    [{ stepId: "a", nodeId: "read", input: { id: "i", fields: {} } }],
+  );
+  const lease = runner.claim(start, "w");
+  if (!lease) throw Error("lease");
+  runner.commitStep(lease, {
+    status: "waiting",
+    reason: "retry",
+    wakeAt: start + 1000,
+    continuation: { data: null },
+  });
+  clock = new AutomationClock(waits, {
+    nextExpiry: () => runs.nextExpiry(),
+    recover: (now) => runner.recover(now),
+    steps: runs,
+  });
+  expect(clock.nextWake(start)).toBe(start + 1000);
+  expect(clock.nextWake(start, 0)).toBeNull();
+  jest.setSystemTime(start + 1000);
+  const batch = clock.dispatchDue(start + 1000, 1, (entries) => {
+    for (const w of entries) expect(runner.wake(JSON.parse(w.id))).toBe(true);
+  });
+  expect(batch[0]?.kind).toBe("retry");
+  expect(clock.nextWake(start + 1000)).toBeNull();
+});

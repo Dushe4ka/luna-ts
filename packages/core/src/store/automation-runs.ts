@@ -395,7 +395,7 @@ class RunTransaction {
         ? outcome.next((id) => this.runs.step(step.runId, id))
         : (outcome.next ?? []);
     if (next.length) this.append(step.runId, next);
-    else
+    else if (typeof outcome.next !== "function")
       this.db.run("UPDATE automation_steps SET leaf=1 WHERE runId=? AND stepId=?", [
         step.runId,
         step.stepId,

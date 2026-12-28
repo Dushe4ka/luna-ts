@@ -157,7 +157,7 @@ export class AutomationRunner {
   }
 
   claim(now: number, worker: string): Lease | null {
-    if (this.runs.storageBlocked) return null;
+    if (this.runs.storageBlocked || this.runs.inTransaction) return null;
     const expiresAt = now + this.leaseMs;
     if (!Number.isSafeInteger(now) || !Number.isSafeInteger(expiresAt) || !worker) {
       throw new LunaError("Некорректные параметры аренды");

@@ -580,3 +580,17 @@ test("ожидание таймера принимает продолжение 
   expect(runner.wake(lease)).toBe(true);
   expect(claim(runner).step.continuation).toEqual({ schemaVersion: 1, data: null });
 });
+test("an uncommitted transaction cannot hand out a lease", () => {
+  const { db, runner } = open();
+  runner.start(run, [step("first")]);
+  expect(db.transaction(() => runner.claim(now, "same"))()).toBeNull();
+  expect(claim(runner, "same").stepId).toBe("first");
+});
+test("early branch waiting for a join does not count as a successful leaf", () => {
+  const { runs, runner } = open();
+  runner.start(run, [step("a"), step("b")]);
+  runner.commitStep(claim(runner), { status: "succeeded", next: () => [] });
+  runner.commitStep(claim(runner), { status: "succeeded", next: () => [step("join")] });
+  runner.commitStep(claim(runner), { status: "failed" });
+  expect(runs.run(run.runId)?.status).toBe("failed");
+});

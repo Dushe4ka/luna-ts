@@ -1,4 +1,4 @@
-import type { AutomationWaits } from "@luna/core";
+import type { AutomationRuns, AutomationWaits } from "@luna/core";
 import { type AutomationSettings, nextInterval, nextSchedule, ScheduleRule } from "@luna/protocol";
 
 type StoredWake = NonNullable<ReturnType<AutomationWaits["due"]>>;
@@ -23,6 +23,7 @@ export interface PlannerAutomation {
 
 /** Действующие аренды шагов уже хранятся у исполнителя, включая продление и новое поколение. */
 export interface StepLeases {
+  steps?: Pick<AutomationRuns, "due">;
   nextExpiry(): number | null;
   recover(now: number): void;
 }
@@ -59,10 +60,17 @@ export class AutomationClock {
     return at;
   }
 
+  private nextStep(free: number) {
+    return free > 0
+      ? (this.leases?.steps?.due(Number.MAX_SAFE_INTEGER, 1)[0]?.wakeAt ?? Infinity)
+      : Infinity;
+  }
+
   nextWake(now: number, free = 1): number | null {
     const at = Math.min(
       this.waits.nextAt(free > 0) ?? Infinity,
       this.leases?.nextExpiry() ?? Infinity,
+      this.nextStep(free),
     );
     return Number.isFinite(at) ? Math.max(now, at) : null;
   }
@@ -76,10 +84,19 @@ export class AutomationClock {
     // recover самостоятельно фиксирует состояние и лишь затем отменяет прежнего исполнителя.
     if (this.leases && (this.leases.nextExpiry() ?? Infinity) <= now) this.leases.recover(now);
     const at = this.waits.nextAt(free > 0);
-    if (at === null || at > now) return [];
+    if ((at === null || at > now) && this.nextStep(free) > now) return [];
     return this.waits.write(() => {
       const batch: Wake[] = [];
-      for (let i = 0; i < BATCH; i++) {
+      const steps = free > 0 ? this.leases?.steps?.due(now, Math.min(free, BATCH)) : [];
+      for (const { reason, wakeAt, stepId, runId, generation } of steps ?? []) {
+        batch.push({
+          kind: reason === "retry" ? "retry" : "wait",
+          at: wakeAt ?? now,
+          id: JSON.stringify({ runId, stepId, generation }),
+        });
+        free--;
+      }
+      for (let i = batch.length; i < BATCH; i++) {
         const row = this.waits.due(now, free > 0, now - SECOND);
         if (!row) break;
         const { wake, plan } = row;
@@ -93,7 +110,11 @@ export class AutomationClock {
           // Когда лимит исчерпан, перескакиваем через весь остаток за один расчёт.
           const through = plan.miss === "queue" ? (row.through ?? now) : now;
           const left = (row.remaining ?? plan.queueLimit) - 1;
-          const after = plan.miss === "queue" && left > 0 ? wake.at : through;
+          const after = skip
+            ? Math.min(interrupted, now)
+            : plan.miss === "queue" && left > 0
+              ? wake.at
+              : through;
           const next = following(plan.rule, plan.zone, wake.at, after);
           const pending = next <= through;
           this.waits.advance(wake.id, next, pending ? through : null, pending ? left : null);
