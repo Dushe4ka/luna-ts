@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { AutomationItem, AutomationValue } from "@luna/protocol";
+import type { AutomationInputs, AutomationItem, AutomationValue } from "@luna/protocol";
 import {
   bind,
   type Expr,
@@ -352,4 +352,80 @@ test("field and list lookups ignore inherited values and never invoke accessors"
   Object.defineProperty(rows, "0", { get: () => ++reads });
   expect(() => evaluate(expression("{{analysis.rows[0]}}"), item({ rows }))).toThrow("type");
   expect(reads).toBe(0);
+});
+
+test("serialized references take priority over recycled names even without a compiled plan", () => {
+  const renamed = {
+    nodes: [
+      { ...source, label: "renamed" },
+      { nodeId: "other", label: "analysis" },
+    ],
+  };
+  const data = { id: "i", fields: { "step-7": { amount: 1 }, other: { amount: 2 } } };
+  const inputs = JSON.parse(
+    JSON.stringify({
+      score: {
+        kind: "expression",
+        text: "{{analysis.amount}}",
+        refs: [{ name: "analysis", nodeId: "step-7" }],
+      },
+      title: {
+        kind: "expression",
+        text: '{{analysis.amount}} / {{["other"].amount}}',
+        refs: [{ name: "analysis", nodeId: "step-7" }],
+      },
+    }),
+  );
+  expect(resolveInputs(inputs, data, renamed)).toEqual({ score: 1, title: "1 / 2" });
+  expect(resolveInputs(inputs, data)).toEqual({ score: 1, title: "1 / 2" });
+  expect(() =>
+    resolveInputs(inputs, data, { nodes: [{ nodeId: "other", label: "analysis" }] }),
+  ).toThrow("missing");
+});
+
+test("zoned dates compare by instant including equality, plain strings keep text ordering", () => {
+  const typed: Scope = {
+    nodes: [
+      {
+        ...source,
+        outputs: { start: { type: "date" }, end: { type: "date" }, same: { type: "date" } },
+      },
+    ],
+  };
+  const data = item({
+    start: "2026-12-01T02:00:00+03:00",
+    end: "2026-12-01T00:00:00Z",
+    same: "2026-11-30T23:00:00Z",
+  });
+  for (const code of [
+    "start < analysis.end",
+    "end > analysis.start",
+    "same == analysis.start",
+    "start <= analysis.same",
+    "same >= analysis.start",
+    "end != analysis.start",
+  ]) {
+    expect(evaluate(expression(`{{analysis.${code}}}`, typed), data)).toBe(true);
+  }
+  expect(evaluate(expression('{{analysis.start < "2026-12-01T00:00:00Z"}}', typed), data)).toBe(
+    true,
+  );
+  expect(evaluate(expression("{{analysis.start < analysis.end}}"), data)).toBe(true);
+  expect(evaluate(expression('{{"10" < "2"}}'), data)).toBe(true);
+  expect(() => evaluate(expression('{{analysis.start < "yesterday"}}', typed), data)).toThrow(
+    "type",
+  );
+});
+
+test("a persisted alias cannot override a reserved name or explicit ID", () => {
+  expect(
+    bind("{{constructor.amount}}", scope, [{ name: "constructor", nodeId: source.nodeId }]),
+  ).toMatchObject({ code: "syntax" });
+  const nodes = [{ nodeId: "a" }, { nodeId: "b" }];
+  const inputs: AutomationInputs = {
+    x: { kind: "expression", text: '{{["a"].n + a.n}}', refs: [{ name: "a", nodeId: "b" }] },
+  };
+  expect(
+    resolveInputs(inputs, { id: "i", fields: { a: { n: 1 }, b: { n: 2 } } }, { nodes }),
+  ).toEqual({ x: 3 });
 });

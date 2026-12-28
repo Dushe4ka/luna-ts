@@ -67,6 +67,21 @@ export function timestamp(value: Value): number {
   return time;
 }
 
+/** У дат сравниваем моменты времени. Без описания порта распознаём пару ISO-дат. */
+export function comparisonTimes(
+  a: string,
+  b: string,
+  leftType?: AutomationPort["type"],
+  rightType?: AutomationPort["type"],
+): [number, number] | undefined {
+  const date = leftType === "date" || rightType === "date";
+  if (!date && (leftType === "string" || rightType === "string")) return;
+  const left = timestamp(a),
+    right = timestamp(b);
+  if (Number.isFinite(left) && Number.isFinite(right)) return [left, right];
+  if (date) fail("type");
+}
+
 function opaque(value: Record<string, Value>): boolean {
   const tag = own(value, "kind");
   if (tag === "file") {

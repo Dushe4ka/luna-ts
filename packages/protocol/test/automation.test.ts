@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  AutomationAcceptedItem,
   AutomationBlockDescriptor,
   AutomationError,
   AutomationGrant,
@@ -8,6 +9,7 @@ import {
   AutomationParseError,
   AutomationRun,
   type AutomationVersion,
+  parseAcceptedItem,
   parseVersion,
   ScheduleInput,
 } from "../src/index.ts";
@@ -342,5 +344,55 @@ test("malformed property names cannot inject payload into a diagnostic path", ()
     const error = rejected({ ...draft, settings: { [key]: true } });
     expect(error.code).toBe("unknown_field");
     expect(error.field).toBe("settings");
+  }
+});
+
+test("accepted items require provenance, version, type and state while steps can stay minimal", () => {
+  const step = { id: "contract-1", fields: { amount: 0 } };
+  expect(AutomationItem.parse(step)).toEqual(step);
+  expect(AutomationAcceptedItem.safeParse(step).success).toBe(false);
+  const full: AutomationAcceptedItem = {
+    ...step,
+    sourceId: "files",
+    version: 0,
+    type: "contract",
+    status: "ready",
+    files: [file],
+  };
+  expect(parseAcceptedItem(full)).toEqual(full);
+  for (const key of ["sourceId", "version", "type", "status"]) {
+    expect(() => parseAcceptedItem({ ...full, [key]: undefined })).toThrow(
+      expect.objectContaining({
+        code: "invalid_item",
+        field: key,
+      }),
+    );
+  }
+  expect(
+    AutomationAcceptedItem.safeParse({ ...full, files: [{ ...file, path: "private" }] }).success,
+  ).toBe(false);
+  expect(() => parseAcceptedItem({ ...full, sourceId: "private value" })).toThrow(/^invalid_item$/);
+});
+
+test("version serialization preserves strict expression references and accepts legacy text", () => {
+  const original = { kind: "expression", text: "Договор {{analysis.amount}}" } as const;
+  const ref = { name: "analysis", nodeId: "files" };
+  function content(refs: unknown) {
+    const n = { ...draft.graph.nodes[2], inputs: { title: { ...original, refs } } };
+    return { ...draft, graph: { ...draft.graph, nodes: [draft.graph.nodes[0], n], edges: [edge] } };
+  }
+  const roundTrip = (refs: unknown) =>
+    parseVersion(JSON.parse(JSON.stringify(content(refs)))).graph.nodes[1]?.inputs.title;
+  expect(roundTrip([ref])).toEqual({ ...original, refs: [ref] });
+  expect(roundTrip(undefined)).toEqual(original);
+  for (const invalid of [
+    null,
+    {},
+    [ref, ref],
+    [{ ...ref, nodeId: "bad id" }],
+    [{ ...ref, name: "a.b" }],
+    [{ ...ref, code: "bad" }],
+  ]) {
+    expect(rejected(content(invalid)).nodeId).toBe("read");
   }
 });

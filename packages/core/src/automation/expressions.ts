@@ -1,4 +1,6 @@
 import type {
+  AutomationExpressionRef,
+  AutomationInputBinding,
   AutomationItem,
   AutomationNode,
   AutomationPort,
@@ -10,6 +12,7 @@ import {
   bool,
   checked,
   checkKey,
+  comparisonTimes,
   type Diagnostic,
   fail,
   finite,
@@ -71,9 +74,13 @@ function output(source: Source, field: string | undefined): AutomationPort | und
   return port;
 }
 
-function lookup(scope: Scope, name: string, byId: boolean): Source {
+function candidates(scope: Scope, name: string, byId: boolean) {
   checkKey(name);
-  const matches = scope.nodes.filter((n) => n.nodeId === name || (!byId && n.label === name));
+  return scope.nodes.filter((n) => n.nodeId === name || (!byId && n.label === name));
+}
+
+function lookup(scope: Scope, name: string, byId: boolean): Source {
+  const matches = candidates(scope, name, byId);
   if (matches.length > 1) fail("ambiguous");
   const source = matches[0];
   if (!source) fail("missing");
@@ -81,7 +88,17 @@ function lookup(scope: Scope, name: string, byId: boolean): Source {
   return source;
 }
 
-function parse(text: string, scope: Scope): Expr {
+function parse(text: string, scope: Scope, refs: readonly AutomationExpressionRef[] = []): Expr {
+  const pinned = new Map(refs.map(({ name, nodeId }) => [name, nodeId]));
+  if (pinned.size !== refs.length) fail("ambiguous");
+  return parseText(text, (name, byId) => {
+    // Потерянный ID нельзя молча заменить новым обладателем прежней подписи.
+    const target = byId ? undefined : pinned.get(name);
+    return lookup(scope, target ?? name, byId || target !== undefined);
+  });
+}
+
+function parseText(text: string, resolve: (name: string, byId: boolean) => Source): Expr {
   stringValue(text);
   // Лексер останавливается на }} вне строк. Внешний текст не проходит через лексер.
   const tokens =
@@ -126,7 +143,8 @@ function parse(text: string, scope: Scope): Expr {
       checkKey(key);
       path.push(key);
     }
-    const source = lookup(scope, id, byId);
+    checkKey(id);
+    const source = resolve(id, byId);
     const port = output(source, path[0]);
     const ref: Field = { kind: "field", nodeId: source.nodeId, path };
     if (port) ref.port = { ...port };
@@ -240,13 +258,42 @@ function checkTree(expr: Expr): number {
 }
 
 /** Выражения в {{…}}, остальные символы остаются текстом. ["id"] выбирает узел явно. */
-export function bind(text: string, scope: Scope): Expr | Diagnostic {
+export function bind(
+  text: string,
+  scope: Scope,
+  refs?: readonly AutomationExpressionRef[],
+): Expr | Diagnostic {
   try {
-    return parse(text, scope);
+    return parse(text, scope, refs);
   } catch (e) {
     if (e instanceof AutomationExpressionError) return { code: e.code };
     throw e;
   }
+}
+
+type ExpressionBinding = Extract<AutomationInputBinding, { kind: "expression" }>;
+
+/** Сохраняем только имена, прочитанные парсером, включая выражения в шаблонах. */
+export function stabilizeExpression(binding: ExpressionBinding, scope: Scope): ExpressionBinding {
+  const pinned = new Map(binding.refs?.map(({ name, nodeId }) => [name, nodeId]));
+  const used = new Map<string, string>();
+  try {
+    parseText(binding.text, (name, byId) => {
+      if (byId) return { nodeId: name };
+      const matches = candidates(scope, name, false);
+      const id = pinned.get(name) ?? (matches.length === 1 ? matches[0]?.nodeId : undefined);
+      // Отсутствующее или неоднозначное имя не мешает сохранить остальные привязки.
+      if (id !== undefined) used.set(name, id);
+      return { nodeId: id ?? name };
+    });
+  } catch (error) {
+    // Неполный черновик можно сохранить. Диагностику вернёт компилятор.
+    if (error instanceof AutomationExpressionError) return binding;
+    throw error;
+  }
+  const updated: ExpressionBinding = { kind: "expression", text: binding.text };
+  if (used.size) updated.refs = Array.from(used, ([name, nodeId]) => ({ name, nodeId }));
+  return updated;
 }
 
 function binary(op: Operator, a: Value, b: Value): Value {
@@ -344,7 +391,19 @@ function compute(expr: Expr, item: AutomationItem, scope?: Scope): Value {
         }
         if (op === "&&") return bool(run(left)) && bool(run(right));
         if (op === "||") return bool(run(left)) || bool(run(right));
-        return binary(op, run(left), run(right));
+        const a = run(left),
+          b = run(right);
+        if (
+          typeof a === "string" &&
+          typeof b === "string" &&
+          ["==", "!=", "<", "<=", ">", ">="].includes(op)
+        ) {
+          const leftType = left.kind === "field" ? left.port?.type : undefined;
+          const rightType = right.kind === "field" ? right.port?.type : undefined;
+          const times = comparisonTimes(a, b, leftType, rightType);
+          if (times) return binary(op, times[0], times[1]);
+        }
+        return binary(op, a, b);
       }
       case "call":
         return call(node.name, node.args.map(run), spend);
@@ -432,6 +491,7 @@ export function resolveInputs(
           parse(
             binding.text,
             scope ?? { nodes: Object.keys(item.fields).map((nodeId) => ({ nodeId })) },
+            binding.refs,
           );
         value = compute(expr, item, bound ? scope : undefined);
         break;

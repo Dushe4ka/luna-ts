@@ -60,6 +60,21 @@ const dictionary = z
 export const AutomationConfig = dictionary.pipe(z.record(AutomationId, AutomationValue));
 export type AutomationConfig = z.output<typeof AutomationConfig>;
 
+/** Сохранённое имя из текста разрешается только по ID, независимо от новых подписей. */
+export const AutomationExpressionRef = z.strictObject({
+  name: z
+    .string()
+    .max(65536)
+    .regex(/^[\p{L}_][\p{L}\p{M}\d_]*$/u),
+  nodeId: AutomationId,
+});
+export type AutomationExpressionRef = z.output<typeof AutomationExpressionRef>;
+
+const expressionRefs = z
+  .array(AutomationExpressionRef)
+  .max(1024)
+  .refine((refs) => new Set(refs.map((ref) => ref.name)).size === refs.length);
+
 export const AutomationInputBinding = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("auto") }),
   z.strictObject({ kind: z.literal("literal"), value: AutomationValue }),
@@ -69,7 +84,11 @@ export const AutomationInputBinding = z.discriminatedUnion("kind", [
     field: AutomationId,
     default: AutomationValue.optional(),
   }),
-  z.strictObject({ kind: z.literal("expression"), text: z.string().min(1) }),
+  z.strictObject({
+    kind: z.literal("expression"),
+    text: z.string().min(1),
+    refs: expressionRefs.optional(),
+  }),
 ]);
 export type AutomationInputBinding = z.output<typeof AutomationInputBinding>;
 
@@ -98,6 +117,15 @@ export const AutomationItem = z.strictObject({
   status: AutomationStepStatus.optional(),
 });
 export type AutomationItem = z.output<typeof AutomationItem>;
+
+/** На границе приёма источник обязан указать происхождение и состояние объекта. */
+export const AutomationAcceptedItem = AutomationItem.required({
+  sourceId: true,
+  version: true,
+  type: true,
+  status: true,
+});
+export type AutomationAcceptedItem = z.output<typeof AutomationAcceptedItem>;
 
 export const AutomationPort = z.strictObject({
   type: z.enum([

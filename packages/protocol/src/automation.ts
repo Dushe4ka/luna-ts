@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AutomationAcceptedItem,
   AutomationConfig,
   AutomationId,
   AutomationInputs,
@@ -148,6 +149,7 @@ export const AutomationRun = z.discriminatedUnion("status", [
 export type AutomationRun = z.output<typeof AutomationRun>;
 
 export const AutomationParseCode = z.enum([
+  "invalid_item",
   "invalid_version",
   "unsupported_version",
   "invalid_port",
@@ -233,6 +235,14 @@ function nodeAt(raw: unknown, path: PropertyKey[]): string | undefined {
   if (current && typeof current === "object" && "nodeId" in current) {
     return AutomationId.safeParse(current.nodeId).data;
   }
+}
+
+/** Принимает полный объект. В ошибку не переносим содержимое и имена полей данных. */
+export function parseAcceptedItem(raw: unknown): AutomationAcceptedItem {
+  const parsed = AutomationAcceptedItem.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  const field = parsed.error.issues[0]?.path[0];
+  throw new AutomationParseError("invalid_item", typeof field === "string" ? field : "$");
 }
 
 /** Проверяет формат. Доступность именованных портов проверяет компилятор по каталогу. */
