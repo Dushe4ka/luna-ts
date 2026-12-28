@@ -37,6 +37,7 @@ import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
+import { recordChanges } from "./origin.ts";
 import { automationInbox } from "./sources.ts";
 import { AutomationWorkspace, fileActions, fileChanges, filePermissions } from "./workspace.ts";
 
@@ -402,7 +403,11 @@ export class AutomationExecution {
       try {
         const prepared = this.prepare(lease);
         const ai = aiTypes.has(prepared.node.type);
-        if (ai || fileActions.has(prepared.node.type)) {
+        if (
+          ai ||
+          fileActions.has(prepared.node.type) ||
+          ["template", "calculate", "transform", "log"].includes(prepared.node.type)
+        ) {
           const job = (ai ? this.aiStep(lease, prepared) : this.fileStep(lease, prepared)).finally(
             () => {
               this.active.delete(job);
@@ -657,6 +662,8 @@ export class AutomationExecution {
         AbortSignal.any([lease.signal, this.shutdown.signal]),
       );
       const committed = this.state.log.transaction(() => {
+        if (out.status === "succeeded")
+          recordChanges(this.state.log, run.sessionId, run.runId, run.automationId, out.changes);
         if (receipt)
           this.effects.finish(
             receipt,

@@ -16,6 +16,8 @@ import { sensitiveEventText } from "../events/sensitive.ts";
 import { type EventItem, EventProblem, type Observation } from "../events/types.ts";
 import { type Publication, webRemainder } from "../events/web.ts";
 
+import { externalChanges } from "./origin.ts";
+
 const stores = new WeakMap<EventLog, AutomationInbox>();
 export function automationInbox(log: EventLog) {
   let store = stores.get(log);
@@ -196,12 +198,13 @@ export function acceptObservation(
   now: number,
 ) {
   const inbox = automationInbox(log);
-  if (!result.items.length) {
+  const batchId = crypto.randomUUID();
+  const visible = externalChanges(log, ref.sessionId, ref.automationId, batchId, result.items);
+  if (!visible.length) {
     inbox.checkpoint(ref, revision, result.cursor);
     return [];
   }
-  const batchId = crypto.randomUUID();
-  const items = result.items.map((event) => {
+  const items = visible.map((event) => {
     const item = automationItem(ref, event);
     // An HTML snapshot describes a transition. Returning to an older body after
     // a different page is a new transition, unlike replaying the same cursor.

@@ -7,10 +7,15 @@ import {
 } from "@luna/protocol";
 import type { Hono } from "hono";
 import type { ServerState } from "../app.ts";
+import { dynamicCards } from "./catalog.ts";
+import { automationDebugRoutes } from "./debug-routes.ts";
+import { blockLibrary, libraryCards } from "./library.ts";
 import { AutomationService, automationSession } from "./service.ts";
 
 export function automationRoutes(app: Hono, state: ServerState) {
   const api = state.log.automationStore((db) => new AutomationService(state, db));
+  const debug = automationDebugRoutes(app, state, api);
+  state.log.closed.addEventListener("abort", () => debug.stop(), { once: true });
   const root = "/sessions/:sessionId/automations";
   app.all(`${root}/*`, async (c) => {
     const id = c.req.param("sessionId");
@@ -27,7 +32,16 @@ export function automationRoutes(app: Hono, state: ServerState) {
       if (c.req.method === "GET") {
         if (!key)
           return c.json(api.list(id, c.req.query("search"), Number(c.req.query("offset") ?? 0)));
-        if (key === "catalog") return c.json({ items: api.cards() });
+        if (key === "catalog") {
+          const actions = dynamicCards(state, id).map((c) => ({
+            ...c,
+            unavailable: c.unavailable ?? "Подключение исполнителя ещё не готово",
+          }));
+          return c.json({
+            items: [...api.cards(), ...actions, ...libraryCards(blockLibrary(state, id))],
+          });
+        }
+        if (key === "library" && !other) return c.json({ items: blockLibrary(state, id).list() });
         if (key === "events") {
           const seq = Number(c.req.query("after") ?? 0);
           if (!Number.isSafeInteger(seq) || seq < 0)

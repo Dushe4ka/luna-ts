@@ -426,3 +426,61 @@ test("a filtered branch cannot leave its sibling waiting for join", async () => 
   });
   expect(await countNotices(id)).toHaveLength(1);
 });
+test("client loads catalog, current version, per-step history and stats without a provider", async () => {
+  const api = client.automations(session);
+  expect(await api.available()).toBeTrue();
+  expect((await api.catalog()).some((c) => c.type === "interval")).toBeTrue();
+  const id = await activate(content.graph);
+  expect((await api.details(id)).definition.title).toEqual(create.title);
+  expect((await api.versions(id)).length).toBe(1);
+  const result = await api.action(id, { action: "run", expectedRevision: 2, requestId: "one" });
+  expect(result.ok).toBeTrue();
+  await new Promise<void>((done) => setImmediate(done));
+  expect(await api.runs(id)).toMatchObject([{ status: "ok" }]);
+  const records = await request(`/${id}/history`);
+  expect(records.status).toBe(200);
+  expect(((await records.json()) as { items: unknown[] }).items).toHaveLength(2);
+  expect(await (await request(`/${id}/stats`)).json()).toMatchObject({ runs: 1 });
+});
+
+test("saving into a watched folder does not trigger the same rule again", async () => {
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+  mkdirSync(`${tmp}/box`);
+  const id = await activate({
+    nodes: [
+      block("start", "file", { folder: "box", pattern: "*.txt", intervalSeconds: 10 }),
+      block("save", "write", { path: "box/out.txt", text: "generated" }),
+    ],
+    edges: [edge("start", "save")],
+  });
+  const { state } = app;
+  const tick = async () => {
+    state.log.automationStore((db) =>
+      db.run("UPDATE automation_wakes SET at=? WHERE kind='schedule'", [Date.now() - 1]),
+    );
+    state.planner.wake(state);
+    await Bun.sleep(55);
+  };
+  state.planner.start(state);
+  await tick();
+  writeFileSync(`${tmp}/box/source.txt`, "data");
+  for (let i = 0; i < 6; i++) await tick();
+  expect(existsSync(`${tmp}/box/out.txt`)).toBe(true);
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
+});
+
+test("invalid calculate input fails instead of reaching delivery", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("numbers", "calculate", { value: "not numeric" }),
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "numbers"), edge("numbers", "message")],
+  });
+  await countNotices(id);
+  await Bun.sleep(50);
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({
+    runs: [{ status: "failed" }],
+  });
+});

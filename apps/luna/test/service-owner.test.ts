@@ -99,7 +99,7 @@ test("install --auto до TUI и server ensure из Desktop подключают
     expect(
       await runServerCommand(["ensure", "--json"], desktop, {
         run,
-        fingerprint: () => -7,
+        fingerprint: codeFingerprint,
         kill: () => {
           throw Error("unexpected kill");
         },
@@ -121,57 +121,59 @@ test("install --auto до TUI и server ensure из Desktop подключают
   }
 });
 
-test("единственный владелец восстанавливает каналы перед D9 и держит lock до завершения", async () => {
-  const argv = register();
-  const order: string[] = [];
-  const channels = spyOn(Gateway.prototype, "start").mockImplementation(() => {
-    order.push("channels");
-  });
-  const planner = spyOn(Planner.prototype, "start").mockImplementation(() => {
-    order.push("planner");
-  });
-  const wait = Promise.withResolvers<void>();
-  const closing = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  const errors: string[] = [];
-  const serviceEnv: Env = { LUNA_SERVER_TOKEN: "fixture-ignored" };
-  const serve = () =>
-    runServe(argv, {
-      env: serviceEnv,
-      err: (s) => errors.push(s),
-      listen: () => ({
-        port: 5001,
-        stop: async (force) => {
-          if (force) {
-            closing.resolve();
-            await finish.promise;
-          }
-        },
-      }),
-      wait: () => wait.promise,
+for (const local of [true, false])
+  test(`единственный владелец выбирает каналы перед D9 и держит lock до завершения (local=${local})`, async () => {
+    if (!local) delete env.LUNA_PLUGIN_MODE;
+    const argv = register();
+    const order: string[] = [];
+    const channels = spyOn(Gateway.prototype, "start").mockImplementation(() => {
+      order.push("channels");
     });
-  const first = serve();
-  try {
-    expect(order).toEqual(["channels", "planner"]);
-    expect(await serve()).toBe(1);
-    expect(serviceEnv.LUNA_PLUGIN_MODE).toBe("local");
-    expect(serviceEnv.LUNA_DB).toBe(env.LUNA_DB);
-    expect(readTokenFile(env)?.token).not.toBe("fixture-ignored");
-    expect(readTokenFile(env)?.dbPath).toBe(env.LUNA_DB);
-    wait.resolve();
-    await closing.promise;
-    expect(await serve()).toBe(1);
-    expect(errors.join("")).toContain("already running");
-    expect(order).toEqual(["channels", "planner"]);
-  } finally {
-    finish.resolve();
-    wait.resolve();
-    channels.mockRestore();
-    planner.mockRestore();
-    expect(await first).toBe(0);
-  }
-  expect(existsSync(join(userConfigDir(env), "server.owner.lock"))).toBe(false);
-});
+    const planner = spyOn(Planner.prototype, "start").mockImplementation(() => {
+      order.push("planner");
+    });
+    const wait = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const errors: string[] = [];
+    const serviceEnv: Env = { LUNA_SERVER_TOKEN: "fixture-ignored" };
+    const serve = () =>
+      runServe(argv, {
+        env: serviceEnv,
+        err: (s) => errors.push(s),
+        listen: () => ({
+          port: 5001,
+          stop: async (force) => {
+            if (force) {
+              closing.resolve();
+              await finish.promise;
+            }
+          },
+        }),
+        wait: () => wait.promise,
+      });
+    const first = serve();
+    try {
+      expect(order).toEqual(local ? ["planner"] : ["channels", "planner"]);
+      expect(await serve()).toBe(1);
+      expect(serviceEnv.LUNA_PLUGIN_MODE).toBe(env.LUNA_PLUGIN_MODE);
+      expect(serviceEnv.LUNA_DB).toBe(env.LUNA_DB);
+      expect(readTokenFile(env)?.token).not.toBe("fixture-ignored");
+      expect(readTokenFile(env)?.dbPath).toBe(env.LUNA_DB);
+      wait.resolve();
+      await closing.promise;
+      expect(await serve()).toBe(1);
+      expect(errors.join("")).toContain("already running");
+      expect(order).toEqual(local ? ["planner"] : ["channels", "planner"]);
+    } finally {
+      finish.resolve();
+      wait.resolve();
+      channels.mockRestore();
+      planner.mockRestore();
+      expect(await first).toBe(0);
+    }
+    expect(existsSync(join(userConfigDir(env), "server.owner.lock"))).toBe(false);
+  });
 
 test("после stop даже запоздалый запуск из ОС не поднимает второй процесс", async () => {
   const args = register("stopped");
