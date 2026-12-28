@@ -594,3 +594,20 @@ test("early branch waiting for a join does not count as a successful leaf", () =
   runner.commitStep(claim(runner), { status: "failed" });
   expect(runs.run(run.runId)?.status).toBe("failed");
 });
+test("reverting an outer cancellation keeps the lease current and usable", async () => {
+  const { db, runner } = open();
+  runner.start(run, [step("a")]);
+  const lease = claim(runner);
+  expect(() =>
+    db.transaction(() => {
+      runner.cancel(run.runId);
+      throw Error("rollback");
+    })(),
+  ).toThrow("rollback");
+  await Promise.resolve();
+  expect(lease.signal.aborted).toBeFalse();
+  expect(runner.isCurrent(lease)).toBeTrue();
+  db.transaction(() => runner.cancel(run.runId))();
+  await Promise.resolve();
+  expect(lease.signal.aborted).toBeTrue();
+});

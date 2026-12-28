@@ -29,6 +29,7 @@ export class AutomationEffects {
       .get(key);
   }
   begin(key: string, sessionId: string, digest: string, current: () => boolean) {
+    if (this.db.inTransaction) throw new Error("uncommitted_effect");
     return this.db
       .transaction(() => {
         if (!current()) throw new Error("revoked");

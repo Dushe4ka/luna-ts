@@ -89,3 +89,13 @@ test("acknowledgement arriving after revocation cannot become confirmed", async 
   expect((await attempt).state).toBe("unknown");
   expect(deliveries).toEqual(["chat"]);
 });
+test("do not send while an outer transaction could rewind the receipt", async () => {
+  const { service, deliveries } = setup();
+  const db = databases[0];
+  if (!db) throw Error("db");
+  const request = db.transaction(() => service.submit(effect))();
+  await expect(request).rejects.toThrow("uncommitted_effect");
+  expect(deliveries).toEqual([]);
+  await service.submit(effect);
+  expect(deliveries).toHaveLength(1);
+});

@@ -195,7 +195,21 @@ export class AutomationRunner {
   cancel(runId: string): boolean {
     if (!this.runs.write((tx) => tx.cancel(runId, this.options.now()))) return false;
     // Сигнал может синхронно вызвать обработчик. Посылаем его после COMMIT.
-    this.runs.signals.cancel(runId);
+    if (!this.runs.inTransaction) this.runs.signals.cancel(runId);
+    else {
+      const afterCommit = () => {
+        try {
+          if (this.runs.inTransaction) {
+            setTimeout(afterCommit, 10).unref();
+            return;
+          }
+          if (this.runs.run(runId)?.status === "cancelled") this.runs.signals.cancel(runId);
+        } catch {
+          /* The connection has already been closed. */
+        }
+      };
+      queueMicrotask(afterCommit);
+    }
     return true;
   }
 
