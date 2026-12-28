@@ -32,11 +32,12 @@ function setup(
   access: "read" | "edit" = "edit",
   chats = true,
   control: ChannelContext["control"] = "ask",
+  mode: "local" | "online" = "local",
 ) {
   const { tmp, env } = makeEnv("tg-commands-");
   const built: string[] = [];
   const app = makeApp(
-    { ...env, LUNA_PLUGIN_MODE: "local", LUNA_PROVIDER: "ollama", LUNA_MODEL: "local-choice" },
+    { ...env, LUNA_PLUGIN_MODE: mode, LUNA_PROVIDER: "ollama", LUNA_MODEL: "local-choice" },
     { built },
   );
   close.push(async () => {
@@ -867,10 +868,10 @@ test("Telegram · новый адресат профиля подтвержда�
 });
 
 test("Telegram · подтверждение прежнего маршрута старого чата сверяет учётку заново", async () => {
-  const f = setup();
+  // The host policy is fixed at startup. This fixture needs a provider-capable host.
+  const f = setup("edit", true, "ask", "online");
   const { ask, answer } = commandReview(f);
   const env = f.state.env;
-  delete env.LUNA_PLUGIN_MODE;
   env.LUNA_PROVIDER = "anthropic";
   env.LUNA_MODEL = "local-choice";
   env.ANTHROPIC_API_KEY = "MOCK_ACCOUNT_FIRST";
