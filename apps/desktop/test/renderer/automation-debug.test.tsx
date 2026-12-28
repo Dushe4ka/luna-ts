@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { LunaClient } from "@luna/client";
 import type { AutomationDraft } from "@luna/protocol";
 import { AutomationsStore } from "@luna/react";
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import { Bubble } from "../../src/renderer/src/components/Bubble.tsx";
 import { MessageActionsContext } from "../../src/renderer/src/components/MessageActions.tsx";
 import { useMessageActions } from "../../src/renderer/src/components/useMessageActions.ts";
@@ -54,7 +54,7 @@ const run = {
   startedAt: 1,
   finishedAt: 10,
 };
-async function fixture(published = draft.content, state = "active", held = false) {
+async function fixture(published = draft.content, state = "active", held: string[] = []) {
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   const writes: string[] = [];
   const bodies: string[] = [];
@@ -97,23 +97,19 @@ async function fixture(published = draft.content, state = "active", held = false
       }
       if (p.endsWith("/groups"))
         return Response.json({
-          items: held
-            ? [
-                {
-                  id: "g",
-                  nodeId: "end",
-                  version: 2,
-                  count: 9,
-                  failed: 1,
-                  skipped: 0,
-                  missingKey: false,
-                },
-              ]
-            : [],
+          items: held.map((id) => ({
+            id,
+            nodeId: "end",
+            version: 2,
+            count: 9,
+            failed: 1,
+            skipped: 0,
+            missingKey: false,
+          })),
         });
-      if (p.endsWith("/groups/g")) {
+      if (held.some((id) => p.endsWith(`/groups/${id}`))) {
         bodies.push(String(init.body));
-        held = false;
+        held = held.filter((id) => !p.endsWith(`/groups/${id}`));
         return Response.json({ ok: true });
       }
       if (p.endsWith("/stats"))
@@ -339,13 +335,14 @@ test("после смены версии открываем сбой и откл
 test("строгая сводка ждёт отдельного подтверждения и исчезает после решения", async () => {
   const content = structuredClone(draft.content);
   if (content.graph.nodes[1]) content.graph.nodes[1].type = "collect";
-  const { store, bodies } = await fixture(content, "active", true);
+  const { store, bodies } = await fixture(content, "active", ["g"]);
   const ui = render(
     <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
   );
   fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
   fireEvent.click(await ui.findByRole("button", { name: "Продолжить с 9 из 10" }));
   expect(bodies).toEqual([]);
+  expect(ui.getByRole("alertdialog").textContent).toContain("Итог · группа g");
   await act(async () => {
     fireEvent.click(await ui.findByRole("button", { name: "Продолжить с неполными данными" }));
   });
@@ -356,6 +353,67 @@ test("строгая сводка ждёт отдельного подтверж
   ui.unmount();
   store.dispose();
 });
+test("две сводки одного блока различимы в списке и при отмене второй группы", async () => {
+  const content = structuredClone(draft.content);
+  if (content.graph.nodes[1]) content.graph.nodes[1].type = "collect";
+  const first = "11223344-ace1-4000-8000-00000000aaaa";
+  const second = "11223344-ace1-4000-8000-00000000bbbb";
+  const { store, bodies, writes } = await fixture(content, "active", [first, second]);
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
+  const list = await ui.findByRole("region", { name: "Сводки, ожидающие решения" });
+  const firstLabel = "Итог · группа 11223344…aaaa";
+  const secondLabel = "Итог · группа 11223344…bbbb";
+  expect(list.textContent).toContain(firstLabel);
+  expect(list.textContent).toContain(secondLabel);
+  expect(list.textContent).not.toContain(first);
+  expect(list.textContent).not.toContain(second);
+  const row = within(list).getByRole("group", { name: secondLabel });
+  fireEvent.click(within(row).getByRole("button", { name: "Отменить сводку" }));
+  const dialog = ui.getByRole("alertdialog");
+  expect(dialog.textContent).toContain(secondLabel);
+  expect(dialog.textContent).not.toContain(firstLabel);
+  expect(dialog.textContent).not.toContain(second);
+  expect(
+    document.activeElement === within(dialog).getByRole("button", { name: "Назад" }),
+  ).toBeTrue();
+  expect(writes).toEqual([]);
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole("button", { name: "Отменить сводку" }));
+  });
+  expect(writes).toEqual([`/sessions/s/automations/a/groups/${second}`]);
+  expect(bodies.map((b) => JSON.parse(b))).toEqual([
+    { action: "cancel", version: 2, confirmed: true },
+  ]);
+  expect(ui.getAllByRole("button", { name: "Отменить сводку" })).toHaveLength(1);
+  ui.unmount();
+  store.dispose();
+});
+
+test("совпавшие сокращения групп различаются и при продолжении сводки", async () => {
+  const content = structuredClone(draft.content);
+  if (content.graph.nodes[1]) content.graph.nodes[1].type = "collect";
+  const { store, writes } = await fixture(content, "active", [
+    "11223344-ace1-4000-8000-00000000aaaa",
+    "11223344-ace2-4000-8000-00000000aaaa",
+  ]);
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("tab", { name: "Запуски" }));
+  const label = "Итог · группа 11223344…aaaa №2";
+  const row = await ui.findByRole("group", { name: label });
+  fireEvent.click(within(row).getByRole("button", { name: "Продолжить с 9 из 10" }));
+  const dialog = ui.getByRole("alertdialog");
+  expect(dialog.textContent).toContain(label);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+  expect(writes).toEqual([]);
+  ui.unmount();
+  store.dispose();
+});
+
 test("97/100, частичные отдельно, без подстановки цены", async () => {
   const { store } = await fixture();
   const ui = render(
@@ -840,6 +898,67 @@ test("по архивному запуску остаётся только пр�
   expect(ui.queryByText("Выбрать объекты для повтора")).toBeNull();
   expect(ui.queryByText("Повторить неудачный шаг")).toBeNull();
   expect(bodies).toEqual([]);
+  ui.unmount();
+  store.dispose();
+});
+
+test("совпавший ID журнала и модели не переносит цель пробы между версиями", async () => {
+  const { store, bodies } = await fixture(liveContent());
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Настроить Итог" }));
+  fireEvent.click(ui.getByText("Проба"));
+  const version = ui.getByLabelText("Версия для пробы");
+  const button = (name: string) => ui.getByRole("button", { name });
+  expect(button("Один блок").hasAttribute("disabled")).toBeFalse();
+  fireEvent.change(version, { target: { value: "live" } });
+  for (const action of ["Один блок", "До шага"]) {
+    expect(button(action).hasAttribute("disabled")).toBeTrue();
+    fireEvent.click(button(action));
+  }
+  expect(bodies).toEqual([]);
+  const target = ui.getByLabelText("Блок опубликованной версии") as HTMLSelectElement;
+  expect(target.value).toBe("");
+  expect(within(target).getByRole("option", { name: /Итог.*model.*end/ })).toBeTruthy();
+  fireEvent.change(target, { target: { value: "end" } });
+  fireEvent.click(button("Один блок"));
+  await ui.findByText(/Пауза перед шагом/);
+  expect(bodies).toHaveLength(1);
+  const cmd = JSON.parse(bodies[0] ?? "{}");
+  expect(cmd).toMatchObject({ version: 2, action: "block", target: "end" });
+  expect(cmd.draftRevision).toBeUndefined();
+  expect(cmd.model).toBeUndefined();
+  fireEvent.change(version, { target: { value: "draft" } });
+  expect(button("Один блок").hasAttribute("disabled")).toBeFalse();
+  fireEvent.change(version, { target: { value: "live" } });
+  expect(button("Один блок").hasAttribute("disabled")).toBeTrue();
+  ui.unmount();
+  store.dispose();
+});
+
+test("закрепление пробы требует выбора блока именно в опубликованной версии", async () => {
+  const { store, bodies } = await fixture();
+  const ui = render(
+    <AutomationEditor store={store} draftId="d" renderTools={renderAutomationTools} />,
+  );
+  fireEvent.click(ui.getByRole("button", { name: "Настроить manual" }));
+  fireEvent.click(ui.getByText("Проба"));
+  fireEvent.change(ui.getByLabelText("Версия для пробы"), { target: { value: "live" } });
+  fireEvent.click(ui.getByText("Шаг"));
+  await ui.findByText(/Пауза перед шагом/);
+  const pin = ui.getByText("Закрепить выход выбранного шага");
+  expect(pin.hasAttribute("disabled")).toBeTrue();
+  expect(ui.getByText("Снять закрепление").hasAttribute("disabled")).toBeTrue();
+  fireEvent.change(ui.getByLabelText("Блок опубликованной версии"), { target: { value: "start" } });
+  fireEvent.click(pin);
+  await ui.findByText(/Результат шага закреплён/);
+  expect(JSON.parse(bodies[1] ?? "{}")).toEqual({
+    version: 2,
+    action: "pin",
+    id: "test",
+    target: "start",
+  });
   ui.unmount();
   store.dispose();
 });

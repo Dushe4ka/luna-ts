@@ -79,11 +79,7 @@ export function Debugger(tools: EditorTools) {
         ])}
         {...tools}
         draft={draft}
-        selectedId={
-          draft.content.graph.nodes.some((n) => n.nodeId === tools.selectedId)
-            ? tools.selectedId
-            : null
-        }
+        separateTarget={draft.draftId !== local.draftId}
         live={!!active && !draft.draftId && draft.baseVersion === details.definition.currentVersion}
       />
     </>
@@ -94,10 +90,15 @@ function ServerTrial({
   draft,
   store,
   cards = [],
-  selectedId,
+  selectedId: editorTarget,
+  separateTarget,
   live,
-}: EditorTools & { live: boolean }) {
+}: EditorTools & { live: boolean; separateTarget: boolean }) {
   const nodes = draft.content.graph.nodes;
+  // Выделение на схеме принадлежит открытой в редакторе версии.
+  const [publishedTarget, setPublishedTarget] = useState("");
+  const target = separateTarget ? publishedTarget : editorTarget;
+  const selectedId = nodes.find((n) => n.nodeId === target)?.nodeId;
   const sources = nodes.filter(
     (n) => AutomationTrigger.safeParse({ type: n.type, nodeId: n.nodeId }).success,
   );
@@ -304,7 +305,17 @@ function ServerTrial({
           вашего согласия.
         </small>
       )}
-      <div className="ae-row">
+      <div
+        className="ae-row"
+        style={
+          separateTarget
+            ? {
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 12rem), 1fr))",
+              }
+            : undefined
+        }
+      >
         {!trial && (
           <>
             <label>
@@ -342,6 +353,27 @@ function ServerTrial({
               </select>
             </label>
           </>
+        )}
+        {separateTarget && (
+          <label>
+            Блок опубликованной версии
+            <select
+              value={publishedTarget}
+              disabled={busy}
+              onChange={(e) => {
+                setPublishedTarget(e.currentTarget.value);
+                setConsent(false);
+              }}
+            >
+              <option value="">Выберите блок</option>
+              {nodes.map((n) => (
+                <option key={n.nodeId} value={n.nodeId}>
+                  {n.label && `${n.label} · `}
+                  {n.type} · {n.nodeId}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
         <label>
           Точка остановки

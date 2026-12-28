@@ -215,6 +215,11 @@ function Statistics({ store }: { store: EditorTools["store"] }) {
 }
 
 type Filters = Omit<AutomationHistoryFilter, "runId" | "preview">;
+
+function groupCode(id: string) {
+  return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
+}
+
 function HeldSummaries({
   store,
   details,
@@ -232,7 +237,15 @@ function HeldSummaries({
   const [problem, setProblem] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
-  const choice = data?.find((group) => group.id === selected?.id && group.version === version);
+  const groups = data?.filter((item) => item.version === version);
+  const rows = groups?.map((item) => {
+    const node = details.published?.graph.nodes.find((n) => n.nodeId === item.nodeId);
+    const code = groupCode(item.id);
+    const matches = groups.filter((g) => groupCode(g.id) === code);
+    const suffix = matches.length > 1 ? ` №${matches.indexOf(item) + 1}` : "";
+    return { ...item, label: `${node?.label || item.nodeId} · группа ${code}${suffix}` };
+  });
+  const choice = rows?.find((group) => group.id === selected?.id);
   async function resolve() {
     if (!choice || !selected || lock.current) return;
     lock.current = true;
@@ -262,21 +275,26 @@ function HeldSummaries({
         Не удалось загрузить сводки. Повторить
       </button>
     );
-  if (!data?.length && !problem) return null;
+  if (!rows?.length && !problem) return null;
   return (
-    <section aria-label="Сводки, ожидающие решения">
+    <section
+      aria-label="Сводки, ожидающие решения"
+      style={{ display: "grid", gap: "var(--space-3)" }}
+    >
       {problem && <p role="alert">Состояние могло измениться. Проверьте сводку перед повтором.</p>}
-      {data?.map((item) => {
-        const node = details.published?.graph.nodes.find((n) => n.nodeId === item.nodeId);
+      {rows?.map((item) => {
         const total = item.count + item.failed;
         return (
-          <div key={item.id}>
-            <strong>{node?.label ?? item.nodeId} · сводка приостановлена</strong>
+          <fieldset key={item.id} style={{ minWidth: 0, margin: 0, padding: 0, border: 0 }}>
+            <legend>
+              <strong>{item.label}</strong>
+            </legend>
             <p>
+              Сводка на паузе.{" "}
               {item.missingKey
                 ? "Не удалось определить группу для записи."
                 : item.failed
-                  ? `Не обработано записей — ${item.failed}.`
+                  ? `Записей с ошибкой — ${item.failed}.`
                   : "Часть записей не удалось распределить по группам."}
             </p>
             <div className="ae-row">
@@ -299,20 +317,26 @@ function HeldSummaries({
                 Отменить сводку
               </button>
             </div>
-          </div>
+          </fieldset>
         );
       })}
       {choice && selected && (
         <ConfirmDialog
           title={selected.action === "partial" ? "Продолжить обработку?" : "Отменить эту сводку?"}
           message={
-            selected.action === "partial"
-              ? "Luna выполнит следующие действия только для обработанных записей."
-              : "Эта сводка не будет отправлена. Расписание сохранится."
+            <>
+              <strong style={{ overflowWrap: "anywhere" }}>{choice.label}</strong>
+              <p>
+                {selected.action === "partial"
+                  ? "Luna выполнит следующие действия только для обработанных записей."
+                  : "Эта сводка не будет отправлена. Расписание сохранится."}
+              </p>
+            </>
           }
           confirmLabel={
             selected.action === "partial" ? "Продолжить с неполными данными" : "Отменить сводку"
           }
+          cancelLabel={selected.action === "cancel" ? "Назад" : "Отмена"}
           confirmDisabled={busy}
           onConfirm={resolve}
           onCancel={() => {
