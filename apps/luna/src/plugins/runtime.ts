@@ -415,6 +415,37 @@ export class PluginRuntime {
       throw new LunaConfigError(unavailable);
     }
   }
+  /** Только защищённые методы выбранной части пакета, с повторной проверкой схемы. */
+  async forAutomation(
+    owner: Agent,
+    sessionId: string,
+    signal: AbortSignal,
+    packageId: string,
+    partName: string,
+  ) {
+    const binding = this.servers.get(partName);
+    if (
+      !binding ||
+      binding.item.card.id !== packageId ||
+      (this.owner && (this.owner !== owner || this.ctx.sessionId !== sessionId))
+    )
+      throw changed();
+    this.owner = owner;
+    this.ctx.sessionId = sessionId;
+    this.check();
+    const lease = await this.pool.acquireConnection(partName, this.effective.revision, signal);
+    try {
+      signal.throwIfAborted();
+      this.check();
+      const actual = descriptors(lease.tools);
+      const expected = this.schemas.get(partName);
+      if (expected && canonicalMcp(expected) !== canonicalMcp(actual)) throw changed();
+      this.schemas.set(partName, actual);
+      return actual.map((schema) => this.wrap(binding, schema));
+    } finally {
+      lease.release();
+    }
+  }
   async close() {
     this.lifetime.abort();
     await this.pool.close();

@@ -370,3 +370,20 @@ export function pluginRoutes(app: Hono, state: ServerState) {
     });
   }
 }
+
+/** Тот же корень и доверие, что у списка плагинов. Не создаёт runtime чата. */
+export function pluginCatalogContext(state: ServerState, sessionId: string) {
+  const info = state.log.info(sessionId);
+  if (!info || state.runtimes.deleting.has(sessionId) || trustError(state.trustCheck, info.workdir))
+    return null;
+  const env = state.env;
+  const root =
+    info.workdir === personalKey(env) ? null : (slotProjectRoot(state.log, info) ?? info.workdir);
+  if (root && trustError(state.trustCheck, root)) return null;
+  const config = loadConfig({ cli: { workdir: info.workdir }, env, cwd: info.workdir });
+  return {
+    info,
+    context: { root, env, config },
+    index: env.LUNA_DISABLE_PLUGINS === "1" ? [] : installed({ root, env, sessionId }),
+  };
+}

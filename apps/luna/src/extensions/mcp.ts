@@ -230,3 +230,12 @@ export function pluginLaunch(
   }
   return { spec, fingerprint: mcpRevision({ spec, sha256: hash.digest("hex") }) };
 }
+
+/** Помимо JSON Schema фиксируем исходное имя и режим подтверждения метода. */
+export function methodRevision(tool: import("@luna/core").Tool) {
+  return mcpRevision({
+    fingerprint: toolFingerprint([tool]),
+    mutating: tool.mutating,
+    approval: !!tool.requiresApproval,
+  });
+}
