@@ -36,6 +36,7 @@ import { AutomationClock, type Wake } from "./clock.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
+import { interruptedPath } from "./interrupted.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
 import { recordChanges } from "./origin.ts";
 import { automationInbox } from "./sources.ts";
@@ -443,50 +444,43 @@ export class AutomationExecution {
     const nodes = this.state.log.automations().version(run.sessionId, run.automationId, run.version)
       ?.content.graph;
     if (!nodes) return [];
-    const stack = Array.isArray(step.state) ? step.state : [];
-    const inFork = stack.some(
-      (f) => f && typeof f === "object" && "kind" in f && f.kind === "fork",
-    );
-    const paths = new Set([step.nodeId]);
-    const next: AutomationStep[] = [];
-    for (const id of paths) {
-      const node = nodes.nodes.find((n) => n.nodeId === id);
-      if (!node) continue;
-      if (id !== step.nodeId && node.type === "join" && inFork) {
-        next.push({
+    return interruptedPath(lease, nodes, reason, (node, id) => {
+      let key = "null";
+      if (node.inputs.key) {
+        const { plan } = this.load(run);
+        const allowed = plan.available.get(id);
+        try {
+          const result = resolveInputs(
+            { key: node.inputs.key },
+            step.input,
+            { nodes: nodes.nodes.filter((n) => allowed?.has(n.nodeId)) },
+            plan.bindings.get(id),
+          );
+          key = JSON.stringify(result.key ?? null);
+        } catch {
+          // Отсутствие ключа не даёт права отправить неполную сводку.
+          key = "missing";
+        }
+      }
+      const group = this.groups.acceptMember(
+        {
+          automationId: run.automationId,
+          version: run.version,
+          scope: run.sessionId,
+          recipient: "chat",
+          key,
+          runId: run.runId,
+          policy: windowFor(node),
           nodeId: id,
-          stepId: token(step.stepId, id, reason),
-          input: step.input,
-          branch: reason,
-          state: stack,
-        });
-        continue;
-      }
-      if (id !== step.nodeId && node.type === "collect") {
-        const group = this.groups.acceptMember(
-          {
-            automationId: run.automationId,
-            version: run.version,
-            scope: run.sessionId,
-            recipient: "chat",
-            key: "null",
-            runId: run.runId,
-            policy: windowFor(node),
-            nodeId: id,
-            strict: node.config.strict === true,
-          },
-          step.input,
-          Date.now(),
-          reason === "failed" ? "failed" : "skipped",
-          step.stepId,
-        );
-        if (group.due !== null) this.waits.enqueue({ id: group.id, kind: "group", at: group.due });
-        continue;
-      }
-      for (const edge of nodes.edges)
-        if (edge.from.nodeId === id && edge.from.port !== "error") paths.add(edge.to.nodeId);
-    }
-    return next;
+          strict: node.config.strict === true,
+        },
+        step.input,
+        Date.now(),
+        reason === "failed" ? "failed" : "skipped",
+        step.stepId,
+      );
+      if (group.due !== null) this.waits.enqueue({ id: group.id, kind: "group", at: group.due });
+    });
   }
   private failure(lease: AutomationLease, code: string) {
     if (!this.runner.isCurrent(lease)) return;
@@ -785,9 +779,25 @@ export class AutomationExecution {
   }
   history(sessionId: string, id: string) {
     return this.db
-      .query(
-        "SELECT runId,automationId,version,status,startedAt,finishedAt FROM automation_runs WHERE sessionId=? AND automationId=? ORDER BY startedAt DESC,runId DESC LIMIT 50",
+      .query<
+        {
+          runId: string;
+          version: number;
+          grantId: string;
+          grantRevision: number;
+          status: string;
+          startedAt: number;
+          finishedAt: number | null;
+          automationId: string;
+        },
+        [string, string, number]
+      >(
+        "SELECT runId,automationId,version,status,startedAt,finishedAt,grantId,grantRevision FROM automation_runs WHERE sessionId=? AND automationId=? AND (finishedAt IS NULL OR finishedAt>?) ORDER BY startedAt DESC,runId DESC LIMIT 50",
       )
-      .all(sessionId, id);
+      .all(sessionId, id, Date.now() - 90 * 86400000)
+      .flatMap(({ grantId, grantRevision, ...row }) => {
+        const grant = this.state.log.automations().grant(sessionId, id, row.version);
+        return grant?.id === grantId && grant.revision === grantRevision ? [row] : [];
+      });
   }
 }

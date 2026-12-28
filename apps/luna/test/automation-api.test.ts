@@ -484,3 +484,84 @@ test("invalid calculate input fails instead of reaching delivery", async () => {
     runs: [{ status: "failed" }],
   });
 });
+test("strict keyed collection holds a partial group when a required value is missing", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      {
+        ...block("check", "if"),
+        inputs: { condition: { kind: "field", nodeId: "start", field: "pass" } },
+      },
+      {
+        ...block("batch", "collect", { strict: true }),
+        inputs: { key: { kind: "field", nodeId: "start", field: "city" } },
+      },
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "check"), edge("check", "batch", "yes"), edge("batch", "message")],
+  });
+  const res = await request(`/${id}/actions`, {
+    action: "run",
+    expectedRevision: 2,
+    requestId: "one",
+    items: Array.from({ length: 10 }, (_, n) => ({
+      id: String(n),
+      fields: n === 8 ? { city: "A" } : { pass: true, city: "A" },
+    })),
+  });
+  expect(res.status).toBe(200);
+  for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+  const get = (sql: string) => app.state.log.automationStore((db) => db.query(sql).all());
+  expect(get("SELECT count,state,failed FROM automation_groups")).toEqual([
+    { count: 9, state: "hold", failed: 1 },
+  ]);
+  expect(get("SELECT * FROM events WHERE type='luna_notice'")).toHaveLength(0);
+});
+test("preview of a filtered branch cannot leave its sibling waiting for join", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("fork", "parallel", { branches: ["a", "b"] }),
+      { ...block("a", "filter"), inputs: { condition: { kind: "literal", value: false } } },
+      block("b", "transform"),
+      block("merge", "join"),
+      content.graph.nodes[1],
+    ],
+    edges: [
+      edge("start", "fork"),
+      edge("fork", "a", "a"),
+      edge("fork", "b", "b"),
+      edge("a", "merge"),
+      edge("b", "merge"),
+      edge("merge", "message"),
+    ],
+  });
+  const response = await request(`/${id}/debug`, {
+    version: 1,
+    action: "run",
+    input: { id: "one", version: 1, fields: {} },
+  });
+  expect(await response.json()).toMatchObject({
+    steps: expect.arrayContaining([
+      expect.objectContaining({ nodeId: "message", simulated: true }),
+    ]),
+  });
+});
+test("legacy runs endpoint hides expired history and obsolete grants", async () => {
+  const id = await activate(content.graph);
+  await countNotices(id);
+  const runs = async () =>
+    ((await (await request(`/${id}/runs`)).json()) as { runs: unknown[] }).runs;
+  expect(await runs()).toHaveLength(1);
+  app.state.log.automationStore((db) =>
+    db.run("UPDATE automation_runs SET finishedAt=1 WHERE automationId=?", [id]),
+  );
+  expect(await runs()).toHaveLength(0);
+  app.state.log.automationStore((db) =>
+    db.run(
+      "UPDATE automation_runs SET finishedAt=?,grantRevision=grantRevision+1 WHERE automationId=?",
+      [Date.now(), id],
+    ),
+  );
+  expect(await runs()).toHaveLength(0);
+});

@@ -20,9 +20,9 @@ import {
   type AutomationValue,
   totalTokens,
 } from "@luna/protocol";
-
 import { AutomationControl } from "./control.ts";
 import { binding, type DebugAccess, Fixtures, requireCurrent } from "./fixtures.ts";
+import { interruptedPath } from "./interrupted.ts";
 import { infer } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
 
@@ -450,7 +450,11 @@ export class AutomationDebug {
       value: history.clean(route.value),
     });
     s.queue.shift();
-    if (req.action !== "block") s.queue.push(...route.next);
+    if (req.action !== "block") {
+      if (route.skip && !route.next.length && node.type === "filter")
+        s.queue.push(...interruptedPath(lease, ctx.content.graph, "filtered"));
+      else s.queue.push(...route.next);
+    }
   }
   control(command: RunCommand, ctx: DebugAccess) {
     if (this.stopped) conflict("stopped");
