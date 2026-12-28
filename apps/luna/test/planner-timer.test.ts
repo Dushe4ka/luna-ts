@@ -371,3 +371,44 @@ test("очередь при занятых слотах не опрашивае�
   ).toEqual(["ok", "ok", "ok", "ok"]);
   expect(jest.getTimerCount()).toBe(0);
 });
+
+test("eco будит доставку по таймеру, не просыпаясь ради занятого исполнителя", async () => {
+  const { state } = app;
+  const { planner } = state;
+  planner.configureCapacity(state, { mode: "eco" });
+  const tick = spyOn(planner, "tick");
+  await create({ rule: once(start + minute) }, "first");
+  const blocked = await create({ rule: once(start + 2 * minute) }, "second");
+  const gate = Promise.withResolvers<void>();
+  hold = gate.promise;
+  try {
+    planner.start(state);
+    jest.advanceTimersByTime(minute);
+    expect(planner.automationSlots(0)).toBe(0);
+    const notice = await create({ kind: "reminder", rule: once(start + 3 * minute) }, "second");
+    jest.advanceTimersByTime(minute);
+    expect(tick).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(minute);
+    expect(tick).toHaveBeenCalledTimes(2);
+    expect(
+      state.log
+        .planner()
+        .list()
+        .history.map((r) => r.taskId),
+    ).toContain(notice.id);
+    expect(state.log.planner().get(blocked.id)).toEqual(blocked);
+  } finally {
+    gate.resolve();
+    tick.mockRestore();
+    await planner.settled();
+  }
+  jest.advanceTimersByTime(1);
+  await planner.settled();
+  expect(
+    state.log
+      .planner()
+      .list()
+      .history.map((r) => r.status),
+  ).toEqual(["ok", "ok", "ok"]);
+  expect(jest.getTimerCount()).toBe(0);
+});

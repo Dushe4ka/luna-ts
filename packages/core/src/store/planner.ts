@@ -268,15 +268,20 @@ export class PlannerStore {
     return rows.reduce((n, row) => n + (visible(row.sessionId) ? row.n : 0), 0);
   }
 
-  /** Ближайший срок по индексу, без захвата или проверки занятости чата. */
-  earliestScheduled(): number | null {
-    return (
-      this.db
-        .query<{ nextAt: number }, []>(
-          `SELECT nextAt FROM planner_tasks WHERE ${READY} ORDER BY nextAt, id LIMIT 1`,
-        )
-        .get()?.nextAt ?? null
-    );
+  /** Один кандидат по сроку. Старые записи без kind разрешаем через resolveReminder. */
+  earliestScheduled(deliveryOnly: boolean) {
+    const filter = deliveryOnly
+      ? "AND json_extract(spec, '$.kind') IS NOT 'agent' AND json_extract(spec, '$.rule.type') != 'event'"
+      : "";
+    const row = this.db
+      .query<TaskRow & { free: number }, []>(
+        `SELECT *, ${SESSION_FREE} AS free FROM planner_tasks WHERE ${READY} ${filter}
+         ORDER BY nextAt, id LIMIT 1`,
+      )
+      .get();
+    if (!row) return null;
+    const { free, ...task } = row;
+    return { free: !!free, task: decode(task) };
   }
 
   nextDue(): number | null {
