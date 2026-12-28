@@ -61,6 +61,10 @@ export const AutomationReview = z.strictObject({
   expectedDraftRevision: revision,
 });
 export type AutomationReview = z.infer<typeof AutomationReview>;
+export const AutomationPreview = AutomationReview.extend({
+  source: AutomationId.optional(),
+});
+export type AutomationPreview = z.infer<typeof AutomationPreview>;
 export const AutomationPublish = AutomationReview.extend({
   requestId: AutomationId,
   confirmed: z.literal(true),

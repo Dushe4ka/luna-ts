@@ -267,7 +267,7 @@ export function statistics(ctx: AccessContext, automationId: string) {
 export async function preview(
   ctx: AccessContext,
   automationId: string,
-  expected?: { draftId: string; review: AutomationReview },
+  expected?: { draftId: string; review: AutomationReview; source?: string | undefined },
 ) {
   const { sessionId, state } = ctx,
     api = service(ctx);
@@ -302,7 +302,7 @@ export async function preview(
   };
   try {
     const result = await debug.preview(
-      { action: "run" },
+      { action: "run", ...(expected?.source !== undefined ? { source: expected.source } : {}) },
       {
         sessionId,
         automationId,

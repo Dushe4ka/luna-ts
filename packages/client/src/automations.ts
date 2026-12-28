@@ -7,6 +7,7 @@ import {
   AutomationGroupDecision,
   AutomationId,
   AutomationItem,
+  AutomationPreview,
   AutomationPublish,
   AutomationReview,
   AutomationRunSummary,
@@ -30,6 +31,7 @@ export type {
   AutomationCard,
   AutomationDetails,
   AutomationDraft,
+  AutomationPreview,
   AutomationPublish,
   AutomationReview,
   AutomationRunSummary,
@@ -705,7 +707,7 @@ export class AutomationsClient {
     );
   }
 
-  preview(draftId: string, input: AutomationReview, signal?: AbortSignal) {
+  preview(draftId: string, input: AutomationPreview, signal?: AbortSignal) {
     return this.review("preview", draftId, input, signal).then((data) =>
       checked(
         AutomationValidation.extend({
@@ -724,7 +726,7 @@ export class AutomationsClient {
     signal?: AbortSignal,
   ) {
     const path = `${this.root}/drafts/${segment(draftId)}/${operation}`;
-    const body = checked(AutomationReview, input);
+    const body = checked(operation === "preview" ? AutomationPreview : AutomationReview, input);
     return this.request("POST", path, { body }, signal);
   }
 

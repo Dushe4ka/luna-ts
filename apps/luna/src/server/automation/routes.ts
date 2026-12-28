@@ -3,6 +3,7 @@ import {
   AutomationActionRequest,
   AutomationGroupDecision,
   AutomationId,
+  AutomationPreview,
   AutomationPublish,
   AutomationReview,
   AutomationSave,
@@ -137,11 +138,11 @@ export function automationRoutes(app: Hono, state: ServerState) {
           if (verb === "validate")
             return c.json(api.validate(id, other, AutomationReview.parse(raw)));
           if (verb === "preview") {
-            const review = AutomationReview.parse(raw);
+            const { source, ...review } = AutomationPreview.parse(raw);
             const result = await preview(
               { state, sessionId: id, allowed: () => !c.req.raw.signal.aborted },
               review.automationId,
-              { draftId: other, review },
+              { draftId: other, review, source },
             );
             if (!result.validation.valid) throw new AutomationStoreError(422, "invalid_graph");
             return c.json({
