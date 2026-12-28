@@ -277,6 +277,35 @@ export class PlannerStore {
     return row?.nextAt ?? null;
   }
 
+  /** Общий резерв видит свободные чаты. Владелец хода может проверить свой чат отдельно. */
+  firstReminder(
+    now: number,
+    sessionId: string | null,
+    accepts: (task: ScheduledTask) => boolean,
+  ): ScheduledTask | undefined {
+    // У старых правил нет kind. Разбираем их через resolveReminder, как при обычной выдаче.
+    const scope = sessionId === null ? SESSION_FREE : "sessionId = ?4";
+    const query = this.db.query<
+      TaskRow,
+      [number, number, string] | [number, number, string, string]
+    >(
+      `SELECT * FROM planner_tasks WHERE ${READY} AND nextAt <= ?1
+       AND (nextAt, id) > (?2, ?3) AND json_extract(spec, '$.kind') IS NOT 'agent'
+       AND ${scope} ORDER BY nextAt, id LIMIT 1`,
+    );
+    // Не оставляем открытый курсор в момент захвата запуска в той же БД.
+    let at = Number.MIN_SAFE_INTEGER,
+      id = "";
+    for (;;) {
+      const row = sessionId === null ? query.get(now, at, id) : query.get(now, at, id, sessionId);
+      if (!row || row.nextAt === null) return undefined;
+      const task = decode(row);
+      if (task.kind === "reminder" && accepts(task)) return task;
+      at = row.nextAt;
+      id = row.id;
+    }
+  }
+
   due(now: number, limit: number): ScheduledTask[] {
     if (limit <= 0) return [];
     return this.db

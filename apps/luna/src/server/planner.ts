@@ -1054,18 +1054,24 @@ export class Planner implements PlannerChannels {
     // Один резерв для готового текста. Проверка события может вызвать модель.
     const reserve = slots === 0 && this.managedCapacity;
     if (!reserve && slots <= 0) return [];
-    const tasks = this.store.due(
-      now,
-      reserve ? Number.MAX_SAFE_INTEGER : slots + this.waiting.size,
-    );
-    if (!reserve && !this.waiting.size && !this.executing.size) return tasks;
     const ready: ScheduledTask[] = [];
-    for (const task of tasks) {
-      const allowed = !reserve || (task.kind === "reminder" && task.rule.type !== "event");
-      if (allowed && (!this.waiting.has(task.sessionId) || outsideTurn(task))) ready.push(task);
-      else {
-        const reminder = this.nextReminder(task.sessionId, now, reserve);
-        if (reminder) ready.push(reminder);
+    if (reserve) {
+      const reminder = this.store.firstReminder(
+        now,
+        null,
+        (task) =>
+          task.rule.type !== "event" && (!this.waiting.has(task.sessionId) || outsideTurn(task)),
+      );
+      if (reminder) ready.push(reminder);
+    } else {
+      const tasks = this.store.due(now, slots + this.waiting.size);
+      if (!this.waiting.size && !this.executing.size) return tasks;
+      for (const task of tasks) {
+        if (!this.waiting.has(task.sessionId) || outsideTurn(task)) ready.push(task);
+        else {
+          const reminder = this.nextReminder(task.sessionId, now);
+          if (reminder) ready.push(reminder);
+        }
       }
     }
     // Обычная выборка исключает занятые расписанием чаты. Только владелец
@@ -1080,22 +1086,11 @@ export class Planner implements PlannerChannels {
 
   // За занятой головой чата или тяжёлым поручением бывает независимое напоминание.
   private nextReminder(sessionId: string, now: number, deliveryOnly = false) {
-    const allowNotice =
-      deliveryOnly && !this.waiting.has(sessionId) && !this.executing.has(sessionId);
-    let first: ScheduledTask | undefined;
-    for (const task of this.store.forSession(sessionId)) {
-      if (
-        task.state === "active" &&
-        !task.running &&
-        task.nextAt !== null &&
-        task.nextAt <= now &&
-        task.nextAt < (first?.nextAt ?? Infinity) &&
-        (!deliveryOnly || task.rule.type !== "event") &&
-        (outsideTurn(task) || (allowNotice && task.kind === "reminder"))
-      )
-        first = task;
-    }
-    return first;
+    return this.store.firstReminder(
+      now,
+      sessionId,
+      (task) => (!deliveryOnly || task.rule.type !== "event") && outsideTurn(task),
+    );
   }
 
   private busy(state: ServerState, id: string): Promise<unknown> | undefined {
