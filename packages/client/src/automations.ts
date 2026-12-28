@@ -193,6 +193,14 @@ export type AutomationControlCommand = { version: number } & (
   | { action: "retry"; items: AutomationItem[]; replaceStep?: string }
 );
 
+export type AutomationResolutionCommand = {
+  action: "resolve";
+  version: number;
+  stepId: string;
+  attempt: number;
+  decision: "verified" | "abandon";
+};
+
 const count = AutomationRunSummary.shape.version;
 const text = AutomationRunSummary.shape.status;
 const flag = AutomationValidation.shape.valid;
@@ -622,10 +630,15 @@ export class AutomationsClient {
   async control(
     id: string,
     runId: string,
-    command: AutomationControlCommand,
+    command: AutomationControlCommand | AutomationResolutionCommand,
     signal?: AbortSignal,
   ) {
     checked(count.positive(), command.version);
+    if (command.action === "resolve") {
+      checked(AutomationId, command.stepId);
+      checked(count.positive(), command.attempt);
+      if (command.decision !== "verified" && command.decision !== "abandon") invalid();
+    }
     if (command.action === "retry") {
       checked(AutomationItem.array().min(1).max(500), command.items);
       if (command.replaceStep !== undefined && command.items.length !== 1) invalid();

@@ -172,7 +172,10 @@ export function automationDebugRoutes(
       if (runId) {
         if ("runId" in raw) invalid();
         const cmd = parseCommand({ ...raw, runId });
-        if (cmd.action === "retry" && version !== definition.currentVersion)
+        if (
+          (cmd.action === "retry" || cmd.action === "resolve") &&
+          version !== definition.currentVersion
+        )
           throw new AutomationStoreError(409, "changed");
         return c.json(debug.control(cmd, scope));
       }

@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import type { AutomationEffects, EffectDecision, EffectReceipt } from "@luna/core";
+import {
+  AutomationEffects,
+  type EffectDecision,
+  type EffectReceipt,
+  type EventLog,
+} from "@luna/core";
 
 export interface AutomationAction {
   sessionId: string;
@@ -65,4 +70,18 @@ export class AutomationDelivery {
   resolveUnknown(receipt: EffectReceipt, decision: EffectDecision, sessionId: string) {
     return this.store.resolve(receipt, sessionId, decision);
   }
+}
+
+/** Вызывать в одной транзакции с закрытием шага. Ключ берём только из журнала запуска. */
+export function resolveUnknownEffect(
+  log: EventLog,
+  key: string,
+  sessionId: string,
+  decision: "verified" | "abandon",
+) {
+  return log.automationStore((db) => {
+    const effects = new AutomationEffects(db);
+    const receipt = effects.read(key);
+    return !!receipt && effects.resolve(receipt, sessionId, decision);
+  });
 }

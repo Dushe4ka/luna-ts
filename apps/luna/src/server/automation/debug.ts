@@ -24,6 +24,7 @@ import type { ServerState } from "../app.ts";
 import { aiTypes } from "./ai-dispatch.ts";
 import { extensionDefinitions } from "./catalog.ts";
 import { AutomationControl } from "./control.ts";
+import { resolveUnknownEffect } from "./effects.ts";
 import { expand } from "./expand.ts";
 import {
   binding,
@@ -60,13 +61,17 @@ export interface PreviewRequest {
   read?: { ref: string; version: string };
   model?: { nodeId: string; name: string; consent: true; fields: string[] };
 }
-export interface RunCommand {
+export type RunCommand = {
   runId: string;
   version: number;
-  action: "pause" | "resume" | "cancel" | "step" | "retry";
-  items?: AutomationItem[];
-  replaceStep?: string;
-}
+} & (
+  | { action: "resolve"; stepId: string; attempt: number; decision: "verified" | "abandon" }
+  | {
+      action: "pause" | "resume" | "cancel" | "step" | "retry";
+      items?: AutomationItem[];
+      replaceStep?: string;
+    }
+);
 function strict(value: unknown, keys: string[]): asserts value is Record<string, unknown> {
   if (
     !value ||
@@ -116,7 +121,33 @@ export function parsePreview(value: unknown): PreviewRequest {
   }
   return value as unknown as PreviewRequest;
 }
+function parseResolution(value: unknown): RunCommand {
+  strict(value, ["action", "runId", "version", "stepId", "attempt", "decision"]);
+  const { version, attempt, decision } = value;
+  if (
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    version < 1 ||
+    typeof attempt !== "number" ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 1 ||
+    (decision !== "verified" && decision !== "abandon")
+  )
+    invalid();
+  return {
+    action: "resolve",
+    runId: AutomationId.parse(value.runId),
+    stepId: AutomationId.parse(value.stepId),
+    version,
+    attempt,
+    decision,
+  };
+}
+
 export function parseCommand(value: unknown): RunCommand {
+  const resolving =
+    value && typeof value === "object" && "action" in value && value.action === "resolve";
+  if (resolving) return parseResolution(value);
   strict(value, ["action", "runId", "version", "items", "replaceStep"]);
   if (value.replaceStep !== undefined) {
     AutomationId.parse(value.replaceStep);
@@ -525,7 +556,24 @@ export class AutomationDebug {
       conflict();
     let runId = cmd.runId;
     log.transaction(() => {
-      if (cmd.action === "retry") {
+      if (cmd.action === "resolve") {
+        const step = runs.step(runId, cmd.stepId);
+        if (
+          !ctx.active() ||
+          step?.status !== "uncertain" ||
+          step.attempt !== cmd.attempt ||
+          !step.effectKey
+        )
+          conflict();
+        if (
+          !resolveUnknownEffect(log, step.effectKey, ctx.sessionId, cmd.decision) ||
+          !runner.resolveUncertain(step, step.effectKey, {
+            status: cmd.decision === "verified" ? "succeeded" : "skipped",
+            result: { decision: cmd.decision, attempt: cmd.attempt },
+          })
+        )
+          conflict();
+      } else if (cmd.action === "retry") {
         if (!cmd.items || !["failed", "partial"].includes(original.status)) invalid("not_failed");
         const items = cmd.items;
         if (new Set(items.map((i) => i.id)).size !== items.length) invalid();
