@@ -343,7 +343,14 @@ test("offline local file is read, bound and written once, even across a duplicat
   const req = { requestId: "one", expectedRevision: 2, action: "run" };
   expect((await request(path, req)).status).toBe(200);
   expect((await request(path, req)).status).toBe(200);
-  for (let t = 0; t < 100 && !existsSync(`${tmp}/output.txt`); t++) await Bun.sleep(5);
+  // Переименование файла опережает фиксацию квитанции и завершение запуска.
+  const api = client.automations(session);
+  for (let t = 0; t < 200; t++) {
+    const [run] = await api.runs(id);
+    if (run?.finishedAt != null) break;
+    await Bun.sleep(5);
+  }
+  expect(existsSync(`${tmp}/output.txt`)).toBe(true);
   expect(readFileSync(`${tmp}/output.txt`, "utf8")).toBe("Привет от Луны");
   expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
 });
