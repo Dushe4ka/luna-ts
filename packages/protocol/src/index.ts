@@ -1,4 +1,6 @@
 export * from "./activity.ts";
+export * from "./automation.ts";
+export * from "./automation-values.ts";
 export * from "./canvas.ts";
 export * from "./channels.ts";
 export * from "./commands.ts";
