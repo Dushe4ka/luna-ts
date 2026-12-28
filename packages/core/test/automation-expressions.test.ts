@@ -4,9 +4,34 @@ import {
   bind,
   type Expr,
   evaluate,
+  remapExpression,
   resolveInputs,
   type Scope,
 } from "../src/automation/expressions.ts";
+
+test("a reusable block maps aliases and direct ids by port, leaving quoted strings unchanged", () => {
+  const binding = remapExpression(
+    {
+      kind: "expression",
+      text: 'Текст {{upper(report.city)}} {{["call"]["price"] + 1}} {{"report.city"}} {{other.name}}',
+      refs: [
+        { name: "report", nodeId: "call" },
+        { name: "other", nodeId: "notReplaced" },
+      ],
+    },
+    (id, port) =>
+      id !== "call"
+        ? undefined
+        : {
+            nodeId: port === "price" ? "cost" : "address",
+            port: port === "price" ? "value" : "name",
+          },
+  );
+  expect(binding.text).toBe(
+    'Текст {{upper(["address"]["name"])}} {{["cost"]["value"] + 1}} {{"report.city"}} {{other.name}}',
+  );
+  expect(binding.refs).toEqual([{ name: "other", nodeId: "notReplaced" }]);
+});
 
 const source = { nodeId: "step-7", label: "analysis" };
 const scope: Scope = { nodes: [source] };

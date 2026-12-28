@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { AutomationVersion } from "@luna/protocol";
-import { BlockDraft, BlockRef } from "../../../protocol/src/automation-library.ts";
+import { AutomationVersion, BlockDraft, BlockRef } from "@luna/protocol";
 import { AutomationStore, type Draft } from "./automation.ts";
 
 type Scope = { ownerId: string; projectId: string; sessionId: string };

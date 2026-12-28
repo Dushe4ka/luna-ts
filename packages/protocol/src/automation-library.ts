@@ -48,6 +48,11 @@ export const BlockDraft = BlockMetadata.extend({
     edges.every((e) => ids.has(e.from.nodeId) && ids.has(e.to.nodeId)) &&
     [...d.inputs, ...d.outputs].every((p) => ids.has(p.nodeId)) &&
     nodes.every((n) => {
+      if (n.type.startsWith("block.")) {
+        return d.dependencies.some(
+          (r) => n.type === `block.${r.blockId}.${r.digest}` && r.version === n.version,
+        );
+      }
       if (n.type !== "block") return true;
       return d.dependencies.some(
         (r) =>

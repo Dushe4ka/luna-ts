@@ -4,6 +4,7 @@ export * from "./automation/compile.ts";
 export {
   bind as bindAutomation,
   evaluate as evaluateAutomation,
+  remapExpression,
   resolveInputs,
 } from "./automation/expressions.ts";
 export * from "./automation/flow.ts";

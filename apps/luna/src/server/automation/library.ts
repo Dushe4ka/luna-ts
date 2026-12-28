@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
-import { type AutomationCard, AutomationGraph } from "@luna/protocol";
+import { AutomationBlocks, blockDigest as digest } from "@luna/core";
 import {
-  AutomationBlocks,
-  blockDigest as digest,
-} from "../../../../../packages/core/src/store/automation-blocks.ts";
-import {
+  type AutomationCard,
+  AutomationGraph,
   BlockDraft,
   type BlockMetadata,
   BlockRef,
   LocalBlockManifest,
-} from "../../../../../packages/protocol/src/automation-library.ts";
+} from "@luna/protocol";
 import { blockManifestBytes } from "../../plugins/archive.ts";
 import type { ServerState } from "../app.ts";
 import { automationSession } from "./service.ts";
@@ -49,6 +47,11 @@ export function pack({ graph, selection, ...metadata }: Selection): BlockDraft {
   }
   const deps = new Map<string, BlockRef>();
   for (const n of nodes) {
+    if (n.type.startsWith("block.")) {
+      const [, blockId, digest] = n.type.split(".");
+      const ref = BlockRef.parse({ blockId, digest, version: n.version });
+      deps.set(ref.blockId, ref);
+    }
     if (n.type === "block") {
       const { blockId, version, digest } = n.config;
       const ref = BlockRef.parse({ blockId, version, digest });

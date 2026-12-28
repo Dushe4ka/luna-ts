@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AutomationStoreError } from "@luna/core";
+import { AutomationStoreError, remapExpression } from "@luna/core";
 import {
   AutomationGraph,
   type AutomationNode,
@@ -25,7 +25,7 @@ export function referenceOf(node: AutomationNode) {
   return BlockRef.parse({ blockId, digest, version: node.version });
 }
 export function pinBlocks(content: AutomationVersion) {
-  const dependencies = new Map(content.dependencies.map((d) => [d.blockId, d]));
+  const dependencies = new Map<string, BlockRef>();
   for (const node of content.graph.nodes) {
     const ref = referenceOf(node);
     if (!ref) continue;
@@ -82,15 +82,19 @@ export function expand(
       return { nodeId: rename(fallback[0].nodeId), port };
     }
     for (const node of graph.nodes)
-      for (const input of Object.values(node.inputs)) {
+      for (const [name, input] of Object.entries(node.inputs)) {
         if (input.kind === "field" && input.nodeId === call.nodeId)
           Object.assign(input, {
             nodeId: mapPort("from", input.field).nodeId,
             field: mapPort("from", input.field).port,
           });
         if (input.kind === "expression")
-          for (const r of input.refs ?? [])
-            if (r.nodeId === call.nodeId) r.nodeId = mapPort("from", "out").nodeId;
+          node.inputs[name] = remapExpression(input, (id, port) => {
+            if (id !== call.nodeId) return;
+            if (port !== undefined) return mapPort("from", port);
+            if (exit.length !== 1 || !exit[0]) invalid();
+            return { nodeId: rename(exit[0].nodeId) };
+          });
       }
     for (const edge of graph.edges)
       for (const dir of ["from", "to"] as const)
@@ -118,10 +122,10 @@ export function expand(
         invalid();
       n.nodeId = rename(n.nodeId);
       depth.set(n.nodeId, level + 1);
-      for (const input of Object.values(n.inputs)) {
+      for (const [name, input] of Object.entries(n.inputs)) {
         if (input.kind === "field") input.nodeId = rename(input.nodeId);
         if (input.kind === "expression")
-          for (const r of input.refs ?? []) r.nodeId = rename(r.nodeId);
+          n.inputs[name] = remapExpression(input, (id, port) => ({ nodeId: rename(id), port }));
       }
     }
     for (const [name, value] of Object.entries(call.inputs)) {

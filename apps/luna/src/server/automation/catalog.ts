@@ -37,7 +37,7 @@ export type ActionSource = {
 export type ToolBinding = { source: string; name: string; schema: string; generation: string };
 export type BlockDescriptor = AutomationCard & {
   binding?: ToolBinding;
-  parameters?: Tool["spec"]["parameters"];
+  parameters?: Tool["spec"]["parameters"] | undefined;
 };
 export type AccessContext = { sources: readonly ActionSource[] };
 type Method = { name: string; schema: string; parameters: Tool["spec"]["parameters"] };

@@ -98,15 +98,28 @@ function parse(text: string, scope: Scope, refs: readonly AutomationExpressionRe
   });
 }
 
-function parseText(text: string, resolve: (name: string, byId: boolean) => Source): Expr {
+function parseText(
+  text: string,
+  resolve: (name: string, byId: boolean) => Source,
+  visit?: (
+    start: number,
+    end: number,
+    id: string,
+    byId: boolean,
+    source: Source,
+    path: readonly string[],
+  ) => void,
+): Expr {
   stringValue(text);
   // Лексер останавливается на }} вне строк. Внешний текст не проходит через лексер.
   const tokens =
     /\s*(\}\}|\?\?|\|\||&&|==|!=|<=|>=|[()[\].,!<>+*/%-]|"(?:[^"\\\r\n]|\\.)*"|(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|[\p{L}_][\p{L}\p{M}\d_]*)/uy;
   let token = "";
+  let lastEnd = 0;
   let budget = MAX_OPERATIONS;
   function next(): string {
     const previous = token;
+    lastEnd = tokens.lastIndex;
     const match = tokens.exec(text);
     token = match?.[1] ?? fail("syntax");
     return previous;
@@ -129,7 +142,7 @@ function parseText(text: string, resolve: (name: string, byId: boolean) => Sourc
     if (!/^[\p{L}_]/u.test(token)) fail("syntax");
     return next();
   }
-  function field(id: string, byId: boolean): Expr {
+  function field(id: string, byId: boolean, start: number): Expr {
     const path: string[] = [];
     while (token === "." || token === "[") {
       if (path.length >= MAX_DEPTH || --budget < 0) fail("limit");
@@ -145,6 +158,7 @@ function parseText(text: string, resolve: (name: string, byId: boolean) => Sourc
     }
     checkKey(id);
     const source = resolve(id, byId);
+    visit?.(start, lastEnd, id, byId, source, path);
     const port = output(source, path[0]);
     const ref: Field = { kind: "field", nodeId: source.nodeId, path };
     if (port) ref.port = { ...port };
@@ -166,13 +180,14 @@ function parseText(text: string, resolve: (name: string, byId: boolean) => Sourc
     if (take("true")) return { kind: "literal", value: true };
     if (take("false")) return { kind: "literal", value: false };
     if (take("null")) return { kind: "literal", value: null };
+    const start = tokens.lastIndex - token.length;
     if (take("[")) {
       const id = quoted();
       if (!take("]")) fail("syntax");
-      return field(id, true);
+      return field(id, true, start);
     }
     const id = name();
-    if (!take("(")) return field(id, false);
+    if (!take("(")) return field(id, false, start);
     if (!Object.hasOwn(ARITY, id)) fail("syntax");
     const fn = id as Builtin;
     const args = [read(depth + 1)];
@@ -294,6 +309,44 @@ export function stabilizeExpression(binding: ExpressionBinding, scope: Scope): E
   const updated: ExpressionBinding = { kind: "expression", text: binding.text };
   if (used.size) updated.refs = Array.from(used, ([name, nodeId]) => ({ name, nodeId }));
   return updated;
+}
+
+/** Меняем только разобранные ссылки в выражении. Строки и текст шаблона остаются как есть. */
+export function remapExpression(
+  binding: ExpressionBinding,
+  map: (
+    id: string,
+    port: string | undefined,
+  ) => { nodeId: string; port?: string | undefined } | undefined,
+): ExpressionBinding {
+  const pinned = new Map(binding.refs?.map(({ name, nodeId }) => [name, nodeId]));
+  const used = new Set<string>();
+  let cursor = 0;
+  let text = "";
+  parseText(
+    binding.text,
+    (name, byId) => ({ nodeId: byId ? name : (pinned.get(name) ?? name) }),
+    (start, end, id, byId, source, path) => {
+      const redirect = map(source.nodeId, path[0]);
+      if (!redirect) {
+        if (!byId) used.add(id);
+        return;
+      }
+      const parts = [redirect.nodeId];
+      if (redirect.port !== undefined) parts.push(redirect.port);
+      parts.push(...path.slice(1));
+      text +=
+        binding.text.slice(cursor, start) + parts.map((s) => `[${JSON.stringify(s)}]`).join("");
+      cursor = end;
+    },
+  );
+  if (!cursor) return binding;
+  const refs = binding.refs?.filter((r) => used.has(r.name));
+  return {
+    kind: "expression",
+    text: text + binding.text.slice(cursor),
+    ...(refs?.length ? { refs } : {}),
+  };
 }
 
 function binary(op: Operator, a: Value, b: Value): Value {
