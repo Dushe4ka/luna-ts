@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-
 import { discover, loadBody, type Tool } from "@luna/core";
 import type { AutomationCard } from "@luna/protocol";
 import { builtinSkills } from "../../extensions/builtin-skills.ts";
@@ -13,6 +12,7 @@ import type { ServerState } from "../app.ts";
 import { pluginCatalogContext } from "../plugins.ts";
 import { isChatSession } from "../runtime.ts";
 import { sessionThread } from "../session-threads.ts";
+import { blockLibrary, libraryCards } from "./library.ts";
 
 export type ActionSource = {
   id: string;
@@ -193,7 +193,17 @@ export function actionSources(state: ServerState, sessionId: string): ActionSour
   return sources;
 }
 export function dynamicCards(state: ServerState, sessionId: string): AutomationCard[] {
-  return catalog({ sources: actionSources(state, sessionId) }).map(
+  const info = state.log.info(sessionId);
+  if (
+    !info ||
+    !isChatSession(info) ||
+    info.meta.forkStatePending ||
+    sessionThread(info)?.deletedAt !== undefined ||
+    state.runtimes.deleting.has(sessionId)
+  )
+    return [];
+  const cards = catalog({ sources: actionSources(state, sessionId) }).map(
     ({ binding: _binding, parameters: _parameters, ...card }) => card,
   );
+  return [...cards, ...libraryCards(blockLibrary(state, sessionId))];
 }

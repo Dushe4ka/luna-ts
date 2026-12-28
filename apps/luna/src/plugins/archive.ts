@@ -483,3 +483,14 @@ async function unpack(bytes: Uint8Array, signal: AbortSignal): Promise<ReadonlyP
   signal.throwIfAborted();
   return snapshot.finish(true);
 }
+
+/** Переносимый блок — единственный JSON-файл, без распаковки и запуска. */
+export function blockManifestBytes(input: { path: string; bytes: Uint8Array }) {
+  check(
+    packagePath(input.path) === "block.json" &&
+      input.bytes instanceof Uint8Array &&
+      input.bytes.byteLength > 0 &&
+      input.bytes.byteLength <= MIB,
+  );
+  return new TextDecoder("utf-8", { fatal: true }).decode(input.bytes);
+}
