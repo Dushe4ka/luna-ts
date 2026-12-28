@@ -27,9 +27,18 @@ export interface PolicyContext {
   /** Только штатный пакет рядом с бинарником (в тестах — локальная фикстура). */
   pack?: typeof piPack;
 }
+
+// Тот же объект окружения передаётся сборщику агента, проверке модели и каналам.
+// Ограничение действует до конца жизни сервера, в том числе после правки файла политики.
+const localOnlyHosts = new WeakSet<PolicyContext["env"]>();
+export function restrictToLocalOnly(env: PolicyContext["env"]): void {
+  localOnlyHosts.add(env);
+}
+
 /** Без административных правил доверяем только явно введённым в настройках подключениям. */
 export function allowsConfiguredServers(env: PolicyContext["env"], root = piPack?.root) {
   return (
+    !localOnlyHosts.has(env) &&
     env.LUNA_PLUGIN_POLICY_FILE === undefined &&
     env.LUNA_PLUGIN_MODE === undefined &&
     piEdition(root) === "closed"
@@ -52,7 +61,7 @@ export function configuredServiceSpec(
 /** Потолок поставки и абсолютный путь к политике задаёт доверенный запускатель. */
 export function resolvePluginPolicy({ env, offline, pack = piPack }: PolicyContext): PluginPolicy {
   const closed = closedEdition(pack?.root);
-  const policy = resolveLimits(env, offline, closed);
+  const policy = resolveLimits(env, offline || localOnlyHosts.has(env), closed);
   if (pack) {
     policy.builtin = (source, spec) => {
       const name = piOrigin(source);
@@ -141,6 +150,7 @@ function resolveLimits(env: PolicyContext["env"], offline: boolean, closed: bool
 /** Обычный пользовательский offline исторически не запрещает сохранённую внутреннюю модель. */
 export function hasModelPolicy(env: PolicyContext["env"]): boolean {
   return (
+    localOnlyHosts.has(env) ||
     env.LUNA_PLUGIN_POLICY_FILE !== undefined ||
     (env.LUNA_PLUGIN_MODE !== undefined && env.LUNA_PLUGIN_MODE !== "online") ||
     closedEdition(piPack?.root)

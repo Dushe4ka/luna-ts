@@ -7,11 +7,10 @@ import {
   type ScheduledTask,
 } from "@luna/protocol";
 import type { ChannelContext } from "../channels/context.ts";
-import { userOffline } from "../config/config.ts";
 import type { ScheduleTask } from "../extensions/schedule.ts";
 import type { ScheduleManagement } from "../extensions/schedule-management.ts";
-import { resolvePluginPolicy } from "../plugins/policy.ts";
 import type { ServerState } from "./app.ts";
+import type { AutomationChannel } from "./automation/access.ts";
 
 /** Непрозрачная привязка владельца. Без токена, chat_id или имени пользователя. */
 export interface PlannerBinding {
@@ -136,8 +135,7 @@ export function resolveBinding(
 ): ScheduleBinding | null {
   if (!adapter) return null;
   try {
-    const { env } = state;
-    if (resolvePluginPolicy({ env, offline: userOffline(env) }).mode !== "online") return null;
+    if (!state.environment.telegram) return null;
     if (canonicalPath(info.workdir) !== info.workdir) return null;
     const remote = remoteSession(info);
     if ((shared && remote) || (adapter.origin && adapter.origin(info.id) !== remote)) return null;
@@ -186,16 +184,8 @@ export function needsBinding(task: ScheduledTask) {
 
 export type ChannelPlannerContext = Pick<
   ChannelContext,
-  | "state"
-  | "binding"
-  | "sessionId"
-  | "scope"
-  | "threadId"
-  | "control"
-  | "allowed"
-  | "scopeFor"
-  | "routes"
->;
+  "state" | "binding" | "sessionId" | "scope" | "threadId" | "control" | "allowed" | "scopeFor"
+> & { routes: Pick<ChannelContext["routes"], "control" | "grants"> };
 
 /** Текущая привязка проверяется отдельно от прав на конкретный чат в общем списке. */
 export function channelGrant(
@@ -252,7 +242,20 @@ export function channelGrant(
   const editable = scope.project
     ? scope.access === "edit" && !scope.noFiles
     : task?.kind === "reminder" || !task;
+  // В общем чате address.version относится к истории. Для фонового решения
+  // отдельно фиксируем версию проекта и точную тему исходного сообщения.
+  const channel: AutomationChannel = {
+    ...project,
+    historyVersion: grant.chatVersion,
+    threadId,
+    shared: !!scope.shared,
+    access: scope.access,
+    noFiles: !!scope.noFiles,
+    control: ctx.control,
+  };
   return {
+    origin: "telegram" as const,
+    channel,
     address,
     editable,
     historyVersion: grant.chatVersion,
@@ -264,6 +267,8 @@ export function channelGrant(
       scope.access,
       scope.noFiles,
       ctx.control,
+      scope.shared,
+      threadId,
     ]),
   };
 }

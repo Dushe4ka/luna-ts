@@ -22,8 +22,10 @@ import { type ChannelOptions, Gateway } from "../channels/gateway.ts";
 import { loadConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { bypassProxyFor } from "../noproxy.ts";
+import { restrictToLocalOnly } from "../plugins/policy.ts";
 import * as reviewGit from "../review/git.ts";
 import { dbPath } from "../store.ts";
+import { type AutomationEnvironment, resolveEnvironment } from "./automation/environment.ts";
 import { canvasRoutes } from "./canvas.ts";
 import { commandRoutes } from "./commands.ts";
 import { credentialRoutes } from "./credentials.ts";
@@ -63,6 +65,7 @@ type Env = Record<string, string | undefined>;
 /** Общее состояние приложения (Python `app.state`). */
 export interface ServerState {
   readonly env: Env;
+  readonly environment: AutomationEnvironment;
   readonly log: EventLog;
   readonly reviewing: Map<string, string>;
   reviewGit: Pick<typeof reviewGit, "readReview" | "performReview" | "createTaskTree">;
@@ -102,6 +105,8 @@ export type LunaApp = Hono & { readonly state: ServerState };
 
 export interface CreateAppOptions {
   channels?: ChannelOptions;
+  /** Снимок доверенного запуска serve. При встраивании вычисляется из env. */
+  environment?: AutomationEnvironment;
   /** Bearer-токен, без которого сервер отвечает `401`. */
   token: string;
   /** Собирает бандл агента сессии (см. `makeSessionBuild`). */
@@ -148,6 +153,8 @@ const digest = (text: string) => createHash("sha256").update(text, "utf8").diges
 
 /** Собрать приложение Hono поверх `luna-core`. */
 export function createApp(opts: CreateAppOptions): LunaApp {
+  const environment = opts.environment ?? resolveEnvironment({ env: opts.env });
+  if (environment.localOnly) restrictToLocalOnly(opts.env);
   // свои серверы модели в локальной сети — мимо прокси, как и их проверка (см. `noproxy.ts`)
   try {
     const user = loadConfig({ env: opts.env, cwd: userConfigDir(opts.env) });
@@ -194,6 +201,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     reviewing: new Map(),
     reviewGit,
     planner,
+    environment,
     env: opts.env,
     log,
     materials,
@@ -230,7 +238,7 @@ export function createApp(opts: CreateAppOptions): LunaApp {
     state.finishing.add(notification);
   };
   // анализ никогда не мешает старту сервера: ошибки — предупреждение в фоне
-  if (opts.weekly) startBackground("weekly distill", opts.weekly);
+  if (opts.weekly && !environment.localOnly) startBackground("weekly distill", opts.weekly);
 
   const app = new Hono();
   const expected = digest(`Bearer ${opts.token}`);
