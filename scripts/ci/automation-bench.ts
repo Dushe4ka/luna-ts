@@ -80,7 +80,21 @@ state.log.create(toAbsPath(canonicalPath(root.tmp)),{id});
 jest.useFakeTimers({now});
 try{
 for(let i=0;i<100;i++){
-if(process.env.WAITS==="1"){state.log.automationStore(db=>new AutomationWaits(db).enqueue({id:"w"+i,kind:"delivery",at:due}));continue;}
+if(process.env.WAITS==="1"){
+  const graph={nodes:[
+    {nodeId:"start",type:"delay",config:{seconds:3600},version:1,inputs:{}},
+    {nodeId:"result",type:"notify",config:{text:"готово",target:"chat"},version:1,inputs:{}}
+  ],edges:[{from:{nodeId:"start",port:"out"},to:{nodeId:"result",port:"in"}}]};
+  const draft=state.automations.save(id,{
+    requestId:"create"+i,title:"Проверка "+i,baseVersion:0,expectedRevision:0,expectedDraftRevision:0,
+    content:{schemaVersion:1,settings:{},permissions:[],dependencies:[],graph}
+  });
+  state.automations.publish(id,draft.draftId,{
+    automationId:draft.automationId,expectedDraftRevision:draft.revision,
+    expectedRevision:draft.definitionRevision,baseVersion:0,confirmed:true,requestId:"publish"+i
+  });
+  continue;
+}
 state.log.planner().create({id:"t"+i,sessionId:id,title:"Замер",text:"тест",kind:"reminder",delivery:"local",notify:false,access:"read",profile:"default",project:"test",rule:{type:"once",...scheduleLocal(due,"UTC",true),atMs:due},zone:"UTC",miss:"once",state:"active",revision:1,nextAt:due,running:false});
 }
 state.planner.start(state);
@@ -98,7 +112,20 @@ expect(timers).toBe(1);
 const t2=Bun.nanoseconds();
 state.planner.tick(state,due);
 const wakeMs=(Bun.nanoseconds()-t2)/1e6;
-console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
+let deliveryMs, delivered;
+if(process.env.WAITS==="1"){
+  const queued=()=>state.log.automationStore(db=>db.query("SELECT count(*) AS n FROM automation_wakes WHERE at<=?").get(due).n);
+  for(let i=0;i<5 && queued()>0;i++) state.planner.tick(state,due);
+  for(let i=0;i<100;i++){
+    await new Promise(done=>setImmediate(done));
+    delivered=state.log.automationStore(db=>db.query("SELECT count(*) AS n FROM events WHERE type='luna_notice'").get().n);
+    if(delivered>=100)break;
+  }
+  deliveryMs=(Bun.nanoseconds()-t2)/1e6;
+  expect(delivered).toBe(100);
+  expect(built).toEqual([]);
+}
+console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,deliveryMs,delivered,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
 }finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);}
 });
 `;
@@ -107,10 +134,7 @@ try {
     const dir = join(temp, which);
     prepare(dir, which === "base");
     const test = join(dir, "apps/luna/test/measure.test.ts");
-    writeFileSync(
-      test,
-      (which === "base" ? "" : 'import {AutomationWaits} from "@luna/core";\n') + fixture,
-    );
+    writeFileSync(test, fixture);
     for (const waits of which === "base" ? ["0"] : ["0", "1"]) {
       const out = execFileSync(process.execPath, ["test", test], {
         cwd: dir,
@@ -122,7 +146,7 @@ try {
           CANDIDATE: which === "base" ? "0" : "1",
         },
       });
-      console.log(which, waits === "1" ? "100 workflow wakes" : "100 reminders", out.trim());
+      console.log(which, waits === "1" ? "100 local workflows" : "100 reminders", out.trim());
     }
   }
 } finally {

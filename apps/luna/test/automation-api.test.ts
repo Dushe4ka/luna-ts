@@ -501,6 +501,20 @@ test("invalid calculate input fails instead of reaching delivery", async () => {
     runs: [{ status: "failed" }],
   });
 });
+test("successful collection continues only through its normal output", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("batch", "collect"),
+      content.graph.nodes[1],
+      block("failure", "notify", { target: "chat", text: "error path" }),
+    ],
+    edges: [edge("start", "batch"), edge("batch", "message"), edge("batch", "failure", "error")],
+  });
+  const notices = await countNotices(id);
+  expect(notices).toHaveLength(1);
+  expect(JSON.stringify(notices)).not.toContain("error path");
+});
 test("an absent grouping key keeps all strict batches of that node on hold", async () => {
   const id = await activate({
     nodes: [
@@ -561,6 +575,18 @@ test("strict keyed collection holds a partial group when a required value is mis
     { count: 9, state: "hold", failed: 1 },
   ]);
   expect(get("SELECT * FROM events WHERE type='luna_notice'")).toHaveLength(0);
+  const group = ((await (await request(`/${id}/groups`)).json()) as { items: { id: string }[] })
+    .items[0];
+  if (!group) throw Error("missing held group");
+  const resolve = `/${id}/groups/${group.id}`;
+  const release = { action: "partial", version: 1, confirmed: true };
+  expect((await request(resolve, { ...release, confirmed: false })).status).toBe(422);
+  expect((await request(resolve, { ...release, version: 2 })).status).toBe(409);
+  expect((await request(resolve, release, await client.createSession(tmp))).status).toBe(404);
+  expect((await request(resolve, release)).status).toBe(200);
+  expect((await request(resolve, release)).status).toBe(409);
+  for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+  expect(get("SELECT * FROM events WHERE type='luna_notice'")).toHaveLength(1);
 });
 test("preview of a filtered branch cannot leave its sibling waiting for join", async () => {
   const id = await activate({
@@ -693,4 +719,46 @@ test("service blocks are registered but an unbound connection cannot publish or 
   expect((await request("/catalog/refresh", { type: "missing", confirmed: true })).status).toBe(
     422,
   );
+});
+
+test("library expressions resolve an inner label before assigning private node ids", async () => {
+  const draft = {
+    name: "Два шага",
+    icon: "note",
+    description: "steps",
+    category: "Мои",
+    scope: "project",
+    favorite: false,
+    dependencies: [],
+    inputs: [{ name: "in", nodeId: "first", port: "in" }],
+    outputs: [{ name: "out", nodeId: "second", port: "out" }],
+    source: {
+      kind: "graph",
+      graph: {
+        nodes: [
+          { ...block("first", "template", { text: "hello" }), label: "Earlier" },
+          {
+            ...block("second", "template"),
+            inputs: { text: { kind: "expression", text: "{{Earlier.text}}" } },
+          },
+        ],
+        edges: [edge("first", "second")],
+      },
+    },
+  };
+  const saved = await request("/library/publish", { draft, confirmed: true });
+  expect(saved.status).toBe(200);
+  const ref = (await saved.json()) as { blockId: string; digest: string };
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("call", `block.${ref.blockId}.${ref.digest}`),
+      {
+        ...block("finish", "notify", { target: "chat" }),
+        inputs: { text: { kind: "field", nodeId: "call", field: "text" } },
+      },
+    ],
+    edges: [edge("start", "call"), edge("call", "finish")],
+  });
+  expect(JSON.stringify(await countNotices(id))).toContain("hello");
 });

@@ -4,6 +4,22 @@ import { AutomationId, AutomationItem } from "./automation-values.ts";
 import { ScheduleRule } from "./planner.ts";
 
 const revision = z.int().nonnegative();
+export const HeldAutomationGroup = z.strictObject({
+  id: AutomationId,
+  nodeId: AutomationId,
+  version: revision.positive(),
+  count: revision,
+  failed: revision,
+  skipped: revision,
+  missingKey: z.boolean(),
+});
+export type HeldAutomationGroup = z.infer<typeof HeldAutomationGroup>;
+export const AutomationGroupDecision = z.strictObject({
+  version: revision.positive(),
+  action: z.enum(["partial", "cancel"]),
+  confirmed: z.literal(true),
+});
+export type AutomationGroupDecision = z.infer<typeof AutomationGroupDecision>;
 export const AutomationSummary = z.strictObject({
   automationId: AutomationId,
   sessionId: AutomationId,

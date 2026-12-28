@@ -1,6 +1,7 @@
 import { AutomationStoreError } from "@luna/core";
 import {
   AutomationActionRequest,
+  AutomationGroupDecision,
   AutomationId,
   AutomationPublish,
   AutomationReview,
@@ -52,6 +53,10 @@ export function automationRoutes(app: Hono, state: ServerState) {
           );
         }
         if (!other) return c.json(api.get(id, key));
+        if (other === "groups") {
+          const { definition } = api.get(id, key);
+          return c.json({ items: api.execution.held(id, key, definition.currentVersion) });
+        }
         if (other === "versions") return c.json({ versions: api.versions(id, key) });
         if (other === "runs" && !verb) {
           api.get(id, key);
@@ -120,6 +125,16 @@ export function automationRoutes(app: Hono, state: ServerState) {
             return c.json(api.publish(id, other, AutomationPublish.parse(raw)));
           if (verb === "validate" || verb === "preview")
             return c.json(api.validate(id, other, AutomationReview.parse(raw), verb === "preview"));
+        }
+        if (key && other === "groups" && verb && post) {
+          api.get(id, key);
+          api.execution.resolveGroup(
+            id,
+            key,
+            AutomationId.parse(verb),
+            AutomationGroupDecision.parse(raw),
+          );
+          return c.json({ ok: true });
         }
         if (key && other === "actions" && post && !verb) {
           const result = api.action(id, key, AutomationActionRequest.parse(raw));

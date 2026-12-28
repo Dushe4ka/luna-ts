@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AutomationStoreError, remapExpression } from "@luna/core";
+import { AutomationStoreError, remapExpression, stabilizeGraph } from "@luna/core";
 import {
   AutomationGraph,
   type AutomationNode,
@@ -55,7 +55,7 @@ export function expand(
     if (!ref || level >= 8) invalid();
     const draft = lib.read(ref);
     if (draft.source.kind !== "graph") invalid();
-    const inner = draft.source.graph;
+    const inner = stabilizeGraph(draft.source.graph);
     if (
       inner.nodes.length + graph.nodes.length > 257 ||
       inner.edges.length + graph.edges.length > 512

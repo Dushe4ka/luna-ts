@@ -97,3 +97,23 @@ test("no delivery on filtered-only groups or after explicit cancellation", () =>
   s.finish(g2.id, "cancel");
   expect(s.closeDue(13)).toEqual([]);
 });
+for (const policy of [
+  { kind: "batch" },
+  { kind: "count", n: 1 },
+  { kind: "interval", ms: 10, anchor: 0 },
+  { kind: "quiet", ms: 10 },
+  { kind: "calendar", zone: "UTC", rule: { type: "cron", cron: "* * * * *" } },
+] as const)
+  test(`a lost key blocks strict ${policy.kind} windows until explicit resolution`, () => {
+    const store = open();
+    const start = Date.parse("2026-12-28T12:00Z");
+    const config = { ...ref, policy, strict: true };
+    const missing = store.acceptMember({ ...config, key: "missing" }, result(0), start, "failed");
+    const held = store.acceptMember(config, result(1), start + 1);
+    const safe = store.acceptMember({ ...config, version: 2 }, result(2), start + 1);
+    store.sealRun(ref.runId);
+    expect(store.closeDue(start + 60000).map((c) => c.id)).toEqual([safe.id]);
+    store.finish(missing.id, "cancel");
+    store.finish(held.id, "partial");
+    expect(store.closeDue(start + 60001).map((c) => c.id)).toEqual([held.id]);
+  });

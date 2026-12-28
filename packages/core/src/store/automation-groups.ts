@@ -48,6 +48,8 @@ export class AutomationGroups {
     db.run(
       "CREATE INDEX IF NOT EXISTS automation_open_by_run ON automation_groups(json_extract(spec,'$.runId')) WHERE state='open'",
     );
+    db.run(`CREATE INDEX IF NOT EXISTS automation_missing_key ON automation_groups(automationId,version)
+      WHERE state IN ('open','hold') AND failed>0 AND json_extract(spec,'$.key')='missing'`);
     db.run(
       "CREATE INDEX IF NOT EXISTS automation_group_members ON automation_members(groupId,accepted,identity)",
     );
@@ -59,10 +61,30 @@ export class AutomationGroups {
   }
   private end(row: Row, action?: "partial" | "cancel") {
     const ref: AutomationGroupRef = JSON.parse(row.spec);
+    // Неизвестный ключ может принадлежать любой из ещё открытых групп
+    // этого источника. Уже закрытые окна остаются неизменными.
+    const missing =
+      ref.strict &&
+      !action &&
+      this.db
+        .query(`SELECT 1 FROM automation_groups
+      WHERE automationId=? AND version=? AND state IN ('open','hold') AND failed>0
+      AND json_extract(spec,'$.key')='missing' AND json_extract(spec,'$.nodeId')=?
+      AND json_extract(spec,'$.scope')=? AND json_extract(spec,'$.recipient')=?
+      AND (? IS NULL OR json_extract(spec,'$.runId')=?) LIMIT 1`)
+        .get(
+          ref.automationId,
+          ref.version,
+          ref.nodeId,
+          ref.scope,
+          ref.recipient,
+          ref.policy.kind === "batch" ? ref.runId : null,
+          ref.runId,
+        );
     const state =
       action === "cancel" || row.count + row.failed === 0
         ? "cancelled"
-        : ref.strict && row.failed && action !== "partial"
+        : ref.strict && (row.failed || missing) && action !== "partial"
           ? "hold"
           : "pending";
     this.db.run("UPDATE automation_groups SET state=? WHERE id=? AND state IN ('open','hold')", [
@@ -142,17 +164,6 @@ export class AutomationGroups {
   }
   /** A batch ends only when all branches (including filtered ones) have settled. */
   sealRun(runId: string) {
-    // Без ключа нельзя установить, какая часть строгой сводки неполна.
-    // Ограничиваем задержку одним запуском, узлом и окном сбора.
-    this.db
-      .query(`UPDATE automation_groups SET state='hold',due=NULL,expected=total
-      WHERE state='open' AND json_extract(spec,'$.runId')=?1
-      AND json_extract(spec,'$.strict')=1 AND json_extract(spec,'$.policy.kind')='batch'
-      AND json_extract(spec,'$.nodeId') IN (
-        SELECT json_extract(spec,'$.nodeId') FROM automation_groups
-        WHERE state='open' AND failed>0 AND json_extract(spec,'$.runId')=?1
-        AND json_extract(spec,'$.key')='missing' AND json_extract(spec,'$.policy.kind')='batch')`)
-      .run(runId);
     this.db
       .query(`UPDATE automation_groups SET expected=total, due=0
       WHERE state='open' AND json_extract(spec,'$.runId')=?
@@ -198,6 +209,26 @@ export class AutomationGroups {
         }));
       })
       .immediate();
+  }
+  held(automationId: string, version: number, scope: string, id?: string) {
+    return this.db
+      .query<Row, [string, number, string, string | null]>(`SELECT * FROM automation_groups WHERE
+      state='hold' AND automationId=?1 AND version=?2 AND json_extract(spec,'$.scope')=?3
+      AND (?4 IS NULL OR id=?4) ORDER BY rowid LIMIT 50`)
+      .all(automationId, version, scope, id ?? null)
+      .map((row) => {
+        const { nodeId, key, runId }: AutomationGroupRef = JSON.parse(row.spec);
+        return {
+          id: row.id,
+          version,
+          nodeId,
+          count: row.count,
+          failed: row.failed,
+          skipped: row.skipped,
+          runId,
+          missingKey: key === "missing",
+        };
+      });
   }
   pending(limit = 50) {
     return this.db

@@ -19,6 +19,7 @@ import {
 } from "@luna/core";
 import {
   type AutomationActionRequest,
+  type AutomationGroupDecision,
   AutomationGroupWindow,
   type AutomationItem,
   type AutomationNode,
@@ -44,7 +45,12 @@ import { classifyFailure, type Failure } from "./failures.ts";
 import { interruptedPath } from "./interrupted.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
 import { recordChanges } from "./origin.ts";
-import { ServiceDispatch, ServiceUncertain, serviceTypes } from "./service-dispatch.ts";
+import {
+  ServiceDispatch,
+  ServiceReadFailure,
+  ServiceUncertain,
+  serviceTypes,
+} from "./service-dispatch.ts";
 import { automationInbox } from "./sources.ts";
 import { AutomationWorkspace, fileActions, fileChanges, filePermissions } from "./workspace.ts";
 
@@ -672,17 +678,47 @@ export class AutomationExecution {
     this.groups.sealRun(lease.runId);
     this.collectDue();
   }
+  held(session: string, id: string, version: number) {
+    return this.groups.held(id, version, session).flatMap(({ runId, ...item }) => {
+      const run = this.runs.run(runId);
+      return run && this.allowed(run) ? [item] : [];
+    });
+  }
+  resolveGroup(session: string, id: string, group: string, decision: AutomationGroupDecision) {
+    this.state.log.transaction(() => {
+      const def = this.state.log.automations().get(session, id);
+      const held = this.groups.held(id, decision.version, session, group)[0];
+      const origin = held && this.runs.run(held.runId);
+      if (
+        !def ||
+        !held ||
+        !origin ||
+        def.state !== "active" ||
+        def.currentVersion !== decision.version ||
+        !this.allowed(origin) ||
+        origin.status === "cancelled" ||
+        (decision.action === "partial" && held.count === 0)
+      )
+        throw new AutomationStoreError(409, "group_changed");
+      this.groups.finish(group, decision.action);
+      this.collectDue();
+      this.events.append(session, id, "run");
+    });
+    this.kick();
+  }
   private collectDue() {
     for (const group of this.groups.closeDue(Date.now())) {
       const { ref, id, count, skipped, failed } = group;
       const origin = this.runs.run(ref.runId);
       if (!origin || origin.status === "cancelled" || !this.allowed(origin)) continue;
       const plan = this.load(origin).plan;
-      const continuation = (plan.next.get(ref.nodeId) ?? []).map((edge) => ({
-        nodeId: edge.to.nodeId,
-        stepId: token(id, edge),
-        input: { id, fields: { [ref.nodeId]: { count, skipped, failed, groupId: id } } },
-      }));
+      const continuation = (plan.next.get(ref.nodeId) ?? [])
+        .filter((e) => e.from.port !== "error")
+        .map((edge) => ({
+          nodeId: edge.to.nodeId,
+          stepId: token(id, edge),
+          input: { id, fields: { [ref.nodeId]: { count, skipped, failed, groupId: id } } },
+        }));
       if (
         !continuation.length ||
         this.runner.start({ ...origin, runId: token("group", id) }, continuation)
@@ -830,7 +866,8 @@ export class AutomationExecution {
             (error instanceof AutomationStoreError && error.code === "extension_uncertain")
           ) {
             this.runner.commitStep(lease, { status: "uncertain" });
-          } else
+          } else if (error instanceof ServiceReadFailure) this.failure(lease, error.failure);
+          else
             this.failure(
               lease,
               aiTypes.has(prepared.node.type) ? "ai_unavailable" : "service_unavailable",
