@@ -7,7 +7,6 @@ import {
   AutomationRunner,
   type AutomationRunSpec,
   AutomationRuns,
-  type AutomationStep,
   AutomationStoreError,
   AutomationWaits,
   type AutomationWindow,
@@ -30,6 +29,7 @@ import {
 import type { ServerState } from "../app.ts";
 import { LUNA_NOTICE } from "../turns.ts";
 import { AutomationClock, type Wake } from "./clock.ts";
+import { AutomationControl } from "./control.ts";
 import type { AutomationEvents } from "./events.ts";
 import { automationInbox } from "./sources.ts";
 
@@ -38,6 +38,12 @@ function windowFor(node: AutomationNode): AutomationWindow {
 }
 const supported = new Set([
   "collect",
+  "parallel",
+  "join",
+  "switch",
+  "loop",
+  "break",
+  "continue",
   "signal",
   "manual",
   "delay",
@@ -73,6 +79,7 @@ export class AutomationExecution {
   readonly runs: AutomationRuns;
   readonly runner: AutomationRunner;
   private readonly waits: AutomationWaits;
+  private readonly control: AutomationControl;
   private readonly groups: AutomationGroups;
   private readonly clock: AutomationClock;
   private plans = new Map<string, { content: AutomationVersion; plan: CompiledAutomation }>();
@@ -88,6 +95,7 @@ export class AutomationExecution {
   ) {
     this.runs = new AutomationRuns(db);
     this.groups = new AutomationGroups(db);
+    this.control = new AutomationControl(db);
     this.runner = new AutomationRunner(this.runs, {
       now: Date.now,
       authorize: (run) => this.allowed(run),
@@ -161,7 +169,7 @@ export class AutomationExecution {
           (!n.inputs.text && typeof n.config.text !== "string"))
       )
         issues.push({ nodeId: n.nodeId, code: "invalid_notification" });
-      if ((n.type === "if" || n.type === "filter") && !n.inputs.condition)
+      if ((n.type === "if" || n.type === "filter") && !n.inputs.condition && !n.config.condition)
         issues.push({ nodeId: n.nodeId, code: "invalid_condition" });
       try {
         if (["delay", "interval", "wait"].includes(n.type)) seconds(n);
@@ -421,13 +429,7 @@ export class AutomationExecution {
       return;
     }
     let value: AutomationValue = inputs;
-    let port = "out";
     if (run.trigger.nodeId === node.nodeId) value = step.input.fields;
-    if (node.type === "if" || node.type === "filter") {
-      if (typeof inputs.condition !== "boolean") throw new Error("invalid_condition");
-      port =
-        node.type === "if" ? (inputs.condition ? "yes" : "no") : inputs.condition ? "out" : "skip";
-    }
     if (node.type === "wait" && !step.continuation) {
       const wakeAt = Date.now() + seconds(node) * 1000;
       this.runner.commitStep(lease, {
@@ -439,36 +441,34 @@ export class AutomationExecution {
       this.arm();
       return;
     }
-    const next: AutomationStep[] = [];
-    for (const edge of plan.next.get(step.nodeId) ?? []) {
-      if (edge.from.port !== port) continue;
-      const nodeId = edge.to.nodeId;
-      next.push({
-        nodeId,
-        stepId: token(step.stepId, port, nodeId, edge.to.port),
-        input: { ...step.input, fields: { ...step.input.fields, [node.nodeId]: value } },
-      });
-    }
+    const route = this.control.route(lease, node, plan, inputs, value, "out");
     const text = inputs.text ?? node.config.text;
     const notify = node.type === "notify";
     if (notify && (typeof text !== "string" || !text.trim() || text.length > 16384))
       throw new Error("invalid_notification");
+    if (route.next.length + (this.runs.run(run.runId)?.total ?? 0) > 10_000)
+      throw Error("step_limit");
     const notice = { level: "info", text: typeof text === "string" ? text : "" };
     const committed = this.state.log.transaction(() => {
       if (
         !this.runner.commitStep(lease, {
-          status: port === "skip" ? "skipped" : "succeeded",
-          result: value,
-          next,
+          status: route.skip ? "skipped" : "succeeded",
+          result: route.value,
+          next: route.joinPending ? () => [] : route.next,
         })
       )
-        return false;
+        throw new Error("expired_lease");
       if (notify) this.state.log.append(run.sessionId, LUNA_NOTICE, notice);
       return true;
     });
-    if (committed && notify)
-      return () =>
-        this.state.runtimes.peek(run.sessionId)?.session.notify({ event: "notice", ...notice });
+    if (committed)
+      return () => {
+        for (const sibling of route.abort ?? [])
+          this.runs.signals.release({ runId: run.runId, ...sibling })?.abort();
+        if (route.abort?.length) this.arm();
+        if (notify)
+          this.state.runtimes.peek(run.sessionId)?.session.notify({ event: "notice", ...notice });
+      };
   }
   history(sessionId: string, id: string) {
     return this.db

@@ -225,3 +225,85 @@ test("planner emits the same local signal twice, only one run executes", async (
   for (let i = 0; i < 3; i++) await new Promise<void>((done) => setImmediate(done));
   expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
 });
+const block = (nodeId: string, type: string, config: unknown = {}) => ({
+  nodeId,
+  type,
+  config,
+  inputs: {},
+  version: 1,
+});
+async function countNotices(id: string) {
+  const res = await request(`/${id}/actions`, {
+    requestId: "run",
+    expectedRevision: 2,
+    action: "run",
+  });
+  expect(res.status).toBe(200);
+  for (let t = 0; t < 10; t++) await new Promise<void>((done) => setImmediate(done));
+  return app.state.log.automationStore((db) =>
+    db.query("SELECT payload FROM events WHERE type='luna_notice'").all(session),
+  );
+}
+for (const [mode, count] of [
+  ["all", 1],
+  ["first", 1],
+  ["each", 2],
+] as const)
+  test(`parallel joins send the expected total: ${mode}`, async () => {
+    const id = await activate({
+      nodes: [
+        content.graph.nodes[0],
+        block("fork", "parallel", { branches: ["a", "b"] }),
+        block("a", "transform"),
+        block("b", "transform"),
+        block("merge", "join", { mode }),
+        content.graph.nodes[1],
+      ],
+      edges: [
+        edge("start", "fork"),
+        edge("fork", "a", "a"),
+        edge("fork", "b", "b"),
+        edge("a", "merge"),
+        edge("b", "merge"),
+        edge("merge", "message"),
+      ],
+    });
+    expect(await countNotices(id)).toHaveLength(count);
+  });
+test("repeat invokes the body three times and exit once", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("loop", "loop", { kind: "repeat", count: 3 }),
+      block("body", "notify", { text: "Body" }),
+      content.graph.nodes[1],
+    ],
+    edges: [edge("start", "loop"), edge("loop", "body", "body"), edge("loop", "message", "done")],
+  });
+  expect(await countNotices(id)).toHaveLength(4);
+});
+test("first successful branch cancels a sleeping sibling without waiting", async () => {
+  const id = await activate({
+    nodes: [
+      content.graph.nodes[0],
+      block("fork", "parallel", { branches: ["a", "b"] }),
+      block("a", "wait", { seconds: 30 }),
+      block("b", "transform"),
+      block("merge", "join", { mode: "first" }),
+      content.graph.nodes[1],
+    ],
+    edges: [
+      edge("start", "fork"),
+      edge("fork", "a", "a"),
+      edge("fork", "b", "b"),
+      edge("a", "merge"),
+      edge("b", "merge"),
+      edge("merge", "message"),
+    ],
+  });
+  expect(await countNotices(id)).toHaveLength(1);
+  expect(await (await request(`/${id}/runs`)).json()).toMatchObject({ runs: [{ status: "ok" }] });
+  expect(
+    app.state.log.automationStore((db) => db.query("SELECT * FROM automation_waits").all()),
+  ).toHaveLength(0);
+});
