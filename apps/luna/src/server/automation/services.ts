@@ -17,7 +17,9 @@ interface RunContext extends ResourceContext {
 async function readBody(response: Response, signal: AbortSignal) {
   const reader = response.body?.getReader();
   if (!reader) return "";
-  const text = new TextDecoder();
+  const text = new TextDecoder("utf-8", { fatal: true });
+  const cancel = () => void reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
   let size = 0,
     content = "";
   try {
@@ -29,9 +31,11 @@ async function readBody(response: Response, signal: AbortSignal) {
       if (size > MAX_PAGE_BYTES) throw Error("limit");
       content += text.decode(value, { stream: true });
     }
+    signal.throwIfAborted();
     return content + text.decode();
   } finally {
-    await reader.cancel().catch(() => {});
+    signal.removeEventListener("abort", cancel);
+    cancel();
   }
 }
 /** A redirect must match the original reviewed route. Calendar and mail use a bound local adapter. */
@@ -60,13 +64,14 @@ export async function invokeService(step: Step, ctx: RunContext) {
       credentials: "omit",
       signal,
     });
-    if (!current() || !response.ok) {
+    if (signal.aborted || !current() || response.redirected || response.status !== 200) {
       await response.body?.cancel();
       return !current() || (response.status >= 300 && response.status < 400) ? denied : unavailable;
     }
     const body = await readBody(response, signal);
-    if (!current() || sensitiveEventText(body)) return denied;
+    if (signal.aborted || !current() || sensitiveEventText(body)) return denied;
     const value = step.kind === "request" ? AutomationValue.parse(JSON.parse(body)) : body;
+    if (sensitiveEventText(JSON.stringify(value))) return denied;
     return { status: "succeeded", value } as const;
   } catch {
     return unavailable;
