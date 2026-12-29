@@ -707,3 +707,17 @@ describe("ритм ленты", () => {
     expect(frame.trim()).toBe("");
   });
 });
+
+test("ask_user · история различает ответ и пропуск, не выводит управляющие коды", async () => {
+  const item = tool("ask_user", "Как сохранить?", "ok");
+  const { frame } = await frameOf(
+    <>
+      <ToolRow item={{ ...item, answers: ["CSV", "\x1b[31mJSON"] }} />
+      <ToolRow item={{ ...item, answers: [] }} />
+    </>,
+  );
+  expect(frame).toContain("Вопрос");
+  expect(frame).toContain("Ответ — CSV, JSON");
+  expect(frame).toContain("Вопрос пропущен");
+  expect(frame).not.toContain("ask_user");
+});

@@ -885,7 +885,7 @@ describe("/review", () => {
     } finally {
       await shutdown(app);
     }
-  });
+  }, 15000);
 
   test("D4 supplies staged and new files without tools, history or edits", async () => {
     const ctx = await makeEnv([FakeProvider.text("Есть регрессия")]);

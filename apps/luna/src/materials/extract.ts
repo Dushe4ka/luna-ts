@@ -1,4 +1,6 @@
-import { open } from "node:fs/promises";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DOCUMENT_LIMIT, IMAGE_LIMIT, type MaterialSegment } from "@luna/core";
 import {
   invalidMaterial,
@@ -9,6 +11,7 @@ import {
   MaterialParserError,
   parseMaterial,
 } from "./process.ts";
+import { parseTextOrImage } from "./text.ts";
 
 const MAX_TEXT = 2_000_000;
 const mediaFormats = new Map<string, MaterialFormat>([
@@ -66,6 +69,40 @@ export async function extractMaterial(
     const next = waiting.values().next().value;
     if (next === undefined) active--;
     else next();
+  }
+}
+
+/** Изолированный парсер получает только снимок уже проверенного источника. */
+export async function extractSnapshot(
+  bytes: Buffer,
+  format: MaterialFormat,
+  signal: AbortSignal,
+): Promise<MaterialSegment[]> {
+  signal.throwIfAborted();
+  if (bytes.length > DOCUMENT_LIMIT) throw new MaterialParserError("limit");
+  if (format === "txt" || format === "md" || format === "csv") {
+    const segments: MaterialSegment[] = [];
+    try {
+      parseTextOrImage(bytes, format, (locator, text) => {
+        if (!text.trim()) throw new MaterialParserError("no_text");
+        if (text.length > MAX_TEXT) throw new MaterialParserError("limit");
+        segments.push({ locator, text });
+      });
+    } catch (error) {
+      if (error instanceof MaterialParserError) throw error;
+      invalidMaterial();
+    }
+    return segments;
+  }
+  const media = [...mediaFormats].find(([, value]) => value === format);
+  if (!media) invalidMaterial();
+  const dir = await mkdtemp(join(tmpdir(), "luna-material-"));
+  try {
+    const path = join(dir, "input");
+    await writeFile(path, bytes, { flag: "wx", mode: 0o600, signal });
+    return await extractMaterial(path, media[0], signal);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 }
 

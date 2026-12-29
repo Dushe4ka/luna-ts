@@ -12,6 +12,8 @@ import { confirmCommand } from "./commands.ts";
 import type { ChannelContext } from "./context.ts";
 import { safeReply } from "./files.ts";
 import { type Button, shortTitle } from "./menu.ts";
+import { ChannelQuestions } from "./questions.ts";
+import { canManageQueue } from "./queue.ts";
 import { label as projectLabel } from "./routes.ts";
 
 const MAX_BUTTONS = 192;
@@ -152,9 +154,13 @@ export class ChannelWork {
   private readonly guidance = new Map<string, Watch & { session: Session; text: string }>();
   private unsubscribe?: (() => void) | undefined;
 
-  constructor(private readonly state: ServerState) {}
+  constructor(
+    private readonly state: ServerState,
+    private readonly questions = new ChannelQuestions(),
+  ) {}
 
   revoke(binding: string): void {
+    this.questions.clear(binding);
     clearCommandTickets(this.state, binding);
     for (const [id, item] of this.guidance) if (item.context.binding === binding) this.withdraw(id);
     for (const [key, watch] of this.watches)
@@ -164,6 +170,7 @@ export class ChannelWork {
   }
 
   stop(): void {
+    this.questions.clear();
     clearCommandTickets(this.state);
     this.unsubscribe?.();
     this.unsubscribe = undefined;
@@ -305,12 +312,19 @@ export class ChannelWork {
 
   private pending({ target: { id }, run, outside }: Local) {
     const waiting = new Set(this.state.runtimes.peek(id)?.session.pendingApprovals());
-    const calls = new Map<string, { request: number | TurnEvent; description: string }>();
+    const calls = new Map<
+      string,
+      { request: number | TurnEvent; description: string; question?: Record<string, unknown> }
+    >();
     if (waiting.size) {
       const add = (event: TurnEvent, key: number | TurnEvent) => {
         if (event.event !== "approval_needed") return;
         for (const request of event.value.action_requests) {
           if (!waiting.has(request.call_id)) continue;
+          if (request.name === "ask_user") {
+            calls.set(request.call_id, { request: key, description: "", question: request.args });
+            continue;
+          }
           const description = decisionText(request);
           if (
             ((!request.description.trim() || request.description.endsWith("…")) &&
@@ -475,10 +489,49 @@ export class ChannelWork {
     const buttons: Button[] = [];
     if (!ctx.threadId && target.id !== ctx.sessionId)
       buttons.push({ label: "Перейти в чат", data: `/open ${this.ticket(ctx, target, "/open")}` });
-    if ((run?.status === "waiting" || outside.length) && editable(scope)) {
+    if ((run?.status === "waiting" || outside.length) && canManageQueue(scope)) {
       const calls = this.pending(current);
+      for (const [id, item] of calls) {
+        // Из /tasks другого чата сначала переходим в него. Персональный чат
+        // принимает ответы, но никогда не получает права на операции проекта.
+        if (item.question ? target.id !== ctx.sessionId : !editable(scope)) calls.delete(id);
+      }
       let n = 0;
-      for (const [call, { request, description }] of [...calls].slice(0, 3)) {
+      for (const [call, { request, description, question }] of [...calls].slice(0, 3)) {
+        if (question) {
+          const runtime = this.state.runtimes.peek(target.id);
+          if (!runtime) return;
+          const card = this.questions.open(
+            {
+              binding: ctx.binding,
+              threadId: ctx.threadId,
+              sessionId: ctx.sessionId,
+              title: this.title(target.id),
+              live: () => {
+                const now = this.target(ctx, target.id, target);
+                if (
+                  !now ||
+                  !canManageQueue(now.scope) ||
+                  this.state.runtimes.peek(target.id) !== runtime
+                )
+                  return false;
+                const pending = this.pending(now).get(call);
+                return pending?.request === request && !!pending.question;
+              },
+              finish: (answer) => {
+                decideFromChannel(runtime.session, call, answer);
+                runtime.answered(call);
+              },
+            },
+            question,
+          );
+          if (card) {
+            ctx.reply(card.text, card.buttons, target.id, card.permitted);
+            return;
+          }
+          lines.push("Ответьте на вопрос в Luna на компьютере.");
+          continue;
+        }
         n++;
         lines.push(`№${n} · ${description}`);
         const pair = this.decision(
@@ -617,7 +670,8 @@ export class ChannelWork {
       runtime.session.queue(text);
       return "Уточнение поставлено в очередь на следующий шаг этого запуска.";
     }
-    if (this.pending(current).get(action.call)?.request !== action.request) return stale;
+    const pending = this.pending(current).get(action.call);
+    if (!pending || pending.question || pending.request !== action.request) return stale;
     try {
       decideFromChannel(runtime.session, action.call, {
         type: ctx.command === "/approve" ? "approve" : "reject",

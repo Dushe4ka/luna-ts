@@ -1,0 +1,178 @@
+.ae-pane fieldset.ae-conditions {
+  margin-inline: 0;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.ae-condition-rule,
+.ae-condition-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+.ae-condition-method,
+.ae-condition-source,
+.ae-condition-comparison,
+.ae-condition-preview,
+.ae-condition-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: end;
+}
+.ae-condition-method:has(> :nth-child(2)) {
+  grid-template-columns: minmax(0, 1.8fr) minmax(94px, 1fr);
+}
+.ae-compact .ae-condition-source,
+.ae-compact .ae-condition-comparison:has(> :nth-child(2)) {
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  column-gap: 10px;
+}
+/* Быстрая карточка готового сравнения. В боковой панели остаются все поля. */
+.ae-compact fieldset.ae-conditions[data-threshold] {
+  border-top: none;
+  padding-block: 0;
+}
+.ae-compact .ae-conditions[data-threshold] > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.ae-compact .ae-conditions[data-threshold] .ae-condition-preview > label {
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  column-gap: 10px;
+  align-items: center;
+}
+.ae-compact .ae-conditions[data-threshold] .ae-condition-method {
+  display: none;
+}
+.ae-compact .ae-condition-rule,
+.ae-compact fieldset.ae-conditions {
+  gap: var(--space-2);
+}
+.ae-condition-add {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.ae-condition-actions {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+.ae .ae-condition-actions button {
+  flex: auto;
+  padding-inline: var(--space-2);
+}
+.ae .ae-conditions :is(input, select, textarea, button) {
+  min-width: 0;
+  min-height: 44px;
+}
+.ae-conditions small {
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.ae-conditions input[inputmode="decimal"],
+.ae-condition-route strong {
+  font-variant-numeric: tabular-nums;
+  font-weight: 620;
+}
+.ae .ae-conditions input.ae-condition-rail {
+  appearance: none;
+  background: transparent;
+  border: none;
+  height: 44px;
+  margin: calc(-1 * var(--space-2)) 0;
+  padding: 0;
+  cursor: pointer;
+  outline-offset: 1px;
+}
+.ae-condition-rail::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    to right,
+    var(--accent) var(--ae-fill),
+    var(--ae-line) var(--ae-fill)
+  );
+}
+.ae-condition-rail::-webkit-slider-thumb {
+  appearance: none;
+  background: var(--accent);
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  margin-top: -6px;
+  box-shadow:
+    0 0 0 3px var(--ae-paper),
+    0 2px 6px var(--ae-line);
+}
+.ae .ae-conditions :is(.ae-condition-rail, .ae-condition-next button):focus-visible {
+  outline: 2px solid var(--accent);
+}
+.ae-condition-preview {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-3);
+}
+.ae-compact .ae-condition-preview {
+  border-top: 0;
+  padding-top: 0;
+}
+.ae .ae-compact .ae-condition-caption {
+  display: none;
+}
+.ae-condition-route,
+.ae-condition-next,
+.ae-condition-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 44px;
+  max-width: 100%;
+  color: var(--text);
+  font-size: var(--fs-13);
+}
+.ae-condition-route {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.ae-condition-route > svg,
+.ae-condition-next > svg {
+  color: var(--text-2);
+  flex: none;
+}
+.ae-condition-route strong {
+  max-width: 100%;
+  font-size: var(--fs-14);
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.ae-condition-port {
+  font-weight: 600;
+  color: var(--success);
+}
+.ae-condition-port[data-no="true"] {
+  color: var(--ai);
+}
+.ae .ae-condition-next button {
+  border-color: transparent;
+  font-size: inherit;
+  min-width: 44px;
+  padding-inline: var(--space-1);
+  gap: 6px;
+  text-align: start;
+}
+.ae-condition-next .ae-symbol {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.ae-condition-next button:hover,
+.ae .ae-condition-rule button:enabled {
+  color: var(--accent);
+}

@@ -4,6 +4,10 @@ import { dirname, resolve } from "node:path";
 import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
+import { AutomationStore } from "./automation.ts";
+import { guardLegacyPublication } from "./automation-cutover.ts";
+import { AutomationHistory } from "./automation-history.ts";
+import { initAutomationSchema } from "./automation-schema.ts";
 import { CanvasStore, initCanvasSchema } from "./canvas.ts";
 import { ChannelStore } from "./channel.ts";
 import { initMaterialSchema, MaterialStore } from "./materials.ts";
@@ -11,6 +15,8 @@ import { OcrStore } from "./ocr.ts";
 import { initPlannerSchema, PlannerStore } from "./planner.ts";
 import { makeTitle } from "./sessions.ts";
 import { openSqlite } from "./sqlite.ts";
+
+export { initAutomationReviewSchema } from "./automation-schema.ts";
 
 export const EVENT_SCHEMA_VERSION = 1;
 
@@ -139,6 +145,7 @@ export class EventLog {
   private readonly path: string;
   private readonly canvases: CanvasStore;
   private readonly schedules: PlannerStore;
+  private automationDefinitions?: AutomationStore;
   private materials: MaterialStore | null = null;
   private ocr?: OcrStore;
   private readonly forkListeners = new Set<(id: string) => void>();
@@ -146,6 +153,7 @@ export class EventLog {
   constructor(path: string) {
     this.path = path === ":memory:" ? path : resolve(path);
     if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
+    let existingAutomations = false;
     // открытие повторяется на SQLITE_BUSY: см. `openSqlite`
     this.db = openSqlite(this.path, {
       wal: true,
@@ -154,6 +162,15 @@ export class EventLog {
         initMaterialSchema(db);
         initCanvasSchema(db);
         initPlannerSchema(db);
+        // Migrate existing profiles before serving. A fresh profile pays for the
+        // graph schema only when it first uses the workflow API.
+        existingAutomations = !!db
+          .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='automation_definitions'")
+          .get();
+        if (existingAutomations) {
+          initAutomationSchema(db);
+          guardLegacyPublication(db);
+        }
       },
       after: (db) => {
         migrate(db);
@@ -164,6 +181,7 @@ export class EventLog {
     });
     this.canvases = new CanvasStore(this.db);
     this.schedules = new PlannerStore(this.db);
+    if (existingAutomations) this.automationDefinitions = new AutomationStore(this.db);
   }
 
   pluginOperation(sessionId: string, fingerprint: string) {
@@ -209,6 +227,53 @@ export class EventLog {
 
   planner(): PlannerStore {
     return this.schedules;
+  }
+
+  private readonly lifetime = new AbortController();
+  get closed(): AbortSignal {
+    return this.lifetime.signal;
+  }
+  private history?: AutomationHistory;
+
+  automationHistory(): AutomationHistory {
+    if (this.history) return this.history;
+    this.automations();
+    const history = new AutomationHistory(this.db);
+    if (!this.db.inTransaction) this.history = history;
+    return history;
+  }
+
+  hasPublishedAutomations() {
+    return this.automationDefinitions?.hasPublished() ?? false;
+  }
+
+  automations(): AutomationStore {
+    if (this.automationDefinitions) return this.automationDefinitions;
+    this.transaction(() => {
+      initAutomationSchema(this.db);
+      guardLegacyPublication(this.db);
+    });
+    const store = new AutomationStore(this.db);
+    if (!this.db.inTransaction) this.automationDefinitions = store;
+    return store;
+  }
+
+  /** Схемы исполнителя и истории создаются в одной транзакции при первом обращении. */
+  initializeAutomation<T>(factory: (db: Database) => T) {
+    this.automations();
+    const { runtime, history } = this.transaction(() => {
+      const runtime = factory(this.db);
+      return { runtime, history: this.history ?? new AutomationHistory(this.db) };
+    });
+    const committed = !this.db.inTransaction;
+    if (committed) this.history = history;
+    return { runtime, committed };
+  }
+
+  /** Хранилища автоматизаций участвуют в общей транзакции и не закрывают соединение. */
+  automationStore<T>(factory: (db: Database) => T): T {
+    this.automationHistory();
+    return factory(this.db);
   }
 
   /** Материалы и журнал используют одно соединение для атомарной записи хода. */
@@ -419,13 +484,16 @@ export class EventLog {
     return row ? toInfo(row) : null;
   }
 
-  /** Сессии, недавно обновлённые первыми (все каталоги, если `workdir` не задан). */
+  /** Служебные области автоматизаций не входят в выдачу сессий и обычный prune. */
   list(workdir?: AbsPath, limit = 100): SessionInfo[] {
-    const where = workdir === undefined ? "" : "WHERE workdir = ? ";
+    const where = workdir === undefined ? "" : "workdir = ? AND ";
     const args: (string | number)[] = workdir === undefined ? [limit] : [workdir, limit];
     return this.db
       .query<SessionRow, (string | number)[]>(
-        `SELECT * FROM sessions ${where}ORDER BY updated DESC, created DESC LIMIT ?`,
+        `SELECT * FROM sessions WHERE ${where}
+         CASE WHEN id GLOB 'auto_*' AND json_valid(meta)
+              THEN json_extract(meta, '$.kind') IS NOT 'automation' ELSE 1 END
+         ORDER BY updated DESC, created DESC LIMIT ?`,
       )
       .all(...args)
       .map(toInfo);
@@ -707,6 +775,7 @@ export class EventLog {
   }
 
   close(): void {
+    this.lifetime.abort();
     if (this.path === ":memory:") this.materials?.closeMemory();
     this.db.close();
   }

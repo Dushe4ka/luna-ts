@@ -268,7 +268,8 @@ function AppShell(
   const [sidebarChoice, setSidebarChoice] = useState<boolean | null>(null);
   const [focus, setFocus] = useState<"input" | "sidebar">("input");
   const [modals, setModals] = useState<ReadonlyArray<{ key: string; node: ReactNode }>>([]);
-  const [deciding, setDeciding] = useState<string | null>(null);
+  const deciding = useRef<SessionView["approvals"][number] | null>(null);
+  const [sending, setSending] = useState<SessionView["approvals"][number] | null>(null);
   const [lines, setLines] = useState(0);
   const [status, setStatus] = useState<StatusFields>({
     sessionId,
@@ -515,7 +516,9 @@ function AppShell(
     }
   });
 
-  const approval = view.approvals.find((a) => a.call_id !== deciding);
+  const approval = view.approvals[0];
+  // Повторный call_id возможен даже внутри одного хода. Черновик живёт ровно один запрос.
+  const approvalKey = useMemo(() => approval && crypto.randomUUID(), [approval]);
   const showWorking =
     queueView.running &&
     !view.busy &&
@@ -530,11 +533,23 @@ function AppShell(
   if (approval !== undefined) {
     layer.push(
       <ApprovalModal
-        key={`approval-${approval.call_id}`}
+        key={approvalKey}
         request={approval}
+        sending={sending === approval}
         onDecide={(decision) => {
-          setDeciding(approval.call_id);
-          void store.decide(approval.call_id, decision).finally(() => setDeciding(null));
+          if (
+            live.current.store !== store ||
+            deciding.current === approval ||
+            !store.getSnapshot().approvals.includes(approval)
+          )
+            return;
+          deciding.current = approval;
+          setSending(approval);
+          void store.decide(approval.call_id, decision).finally(() => {
+            if (deciding.current !== approval) return;
+            deciding.current = null;
+            setSending(null);
+          });
         }}
       />,
     );

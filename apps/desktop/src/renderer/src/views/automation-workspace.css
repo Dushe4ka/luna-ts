@@ -1,0 +1,123 @@
+.automation-workspace .planner-bar {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.automation-workspace .planner-recipient {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.automation-workspace :is(.planner-button, .planner-recipient, .btn, .planner-search),
+.automation-history > .planner-button {
+  min-height: 44px;
+}
+.automation-workspace .planner-desk {
+  max-width: 1000px;
+  padding: clamp(28px, 5cqw, 64px) clamp(16px, 4cqw, 38px);
+}
+.automation-workspace .planner-head {
+  margin-bottom: clamp(20px, 4cqw, 34px);
+}
+.automation-workspace .planner-actions {
+  justify-content: space-between;
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.automation-workspace fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-13);
+}
+.automation-workspace [aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--text);
+}
+.automation-workspace .planner-search {
+  margin: 0;
+  width: min(269px, 100%);
+}
+.automation-workspace .planner-open {
+  min-height: 78px;
+}
+.automation-workspace .planner-mark {
+  width: 44px;
+  height: 44px;
+  color: var(--accent);
+}
+.automation-workspace small {
+  color: var(--text-2);
+}
+.automation-history {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+}
+.automation-history > .planner-button {
+  justify-self: start;
+  margin-inline: var(--space-4);
+}
+.automation-workspace :focus-visible,
+.automation-history > .planner-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+@container agenda (max-width: 560px) {
+  .automation-workspace .planner-search {
+    width: 100%;
+  }
+  .automation-workspace .planner-recipient {
+    flex: 1 1 140px;
+  }
+  .automation-workspace .planner-open {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    row-gap: var(--space-1);
+  }
+  .automation-workspace .planner-mark {
+    grid-row: span 2;
+  }
+}
+
+.automation-import {
+  margin-block-end: var(--space-3);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+.automation-import summary {
+  width: fit-content;
+  min-height: 44px;
+  line-height: 44px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.automation-import p {
+  margin: 0 0 var(--space-3);
+  max-width: 72ch;
+  line-height: 1.5;
+}
+.automation-import label {
+  display: inline-grid;
+  vertical-align: bottom;
+  gap: var(--space-1);
+  width: min(100%, 300px);
+  padding-inline-end: var(--space-2);
+  margin-block-end: var(--space-3);
+}
+.automation-workspace .automation-import .planner-button {
+  margin-block-end: var(--space-3);
+  color: var(--accent);
+  max-width: 100%;
+  white-space: normal;
+}
+@container agenda (max-width: 660px) {
+  .automation-import label {
+    display: grid;
+    width: 100%;
+    padding-inline-end: 0;
+  }
+}

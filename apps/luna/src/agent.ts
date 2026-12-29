@@ -12,6 +12,7 @@ import {
   type Approver,
   type AssemblyLog,
   appendRule,
+  askUser,
   BackgroundTasks,
   buildSystemPrompt,
   builtinTools,
@@ -98,7 +99,7 @@ import { PluginRuntime, selectRuntimeParts } from "./plugins/runtime.ts";
 import { assignments } from "./profiles/assignments.ts";
 import { allowsComponent, filterMcpTools, filterTools, isMain } from "./profiles/capabilities.ts";
 import type { ResolvedProfile } from "./profiles/resolve.ts";
-import { LUNA_SYSTEM_PROMPT, SOURCE_PROMPT } from "./prompts.ts";
+import { LUNA_SYSTEM_PROMPT, QUESTION_PROMPT, SOURCE_PROMPT } from "./prompts.ts";
 import { VERSION } from "./version.ts";
 
 type Env = Record<string, string | undefined>;
@@ -511,6 +512,7 @@ export async function buildAgent(
       : regularSkill;
   const tools: Tool[] = [
     ...builtinTools(),
+    askUser,
     parentRemember,
     skill,
     onSuccess(
@@ -880,6 +882,7 @@ export async function buildAgent(
       provider,
       model,
       tools: hostTools,
+      questionPrompt: QUESTION_PROMPT,
       system: () =>
         buildSystemPrompt(`${prompt}${extraLine(opts.extraSystem)}`, {
           root: workdir,
@@ -1072,4 +1075,22 @@ function liveExtensions(deps: LiveDeps): LiveExtensions {
       agent.invalidateSystem();
     },
   };
+}
+
+/** A workflow never inherits a chat bundle, its hooks, shell, roles or active extensions. */
+export function buildWorkflowAgent(
+  opts: Pick<
+    ConstructorParameters<typeof Agent>[0],
+    "workspace" | "provider" | "model" | "maxTokens" | "maxSteps" | "system" | "tools" | "policy"
+  >,
+) {
+  return new Agent({
+    ...opts,
+    sandbox: {
+      async run() {
+        throw new Error("workflow_shell_disabled");
+      },
+      async close() {},
+    },
+  });
 }

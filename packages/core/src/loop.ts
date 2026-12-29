@@ -25,7 +25,13 @@ import {
 } from "@luna/protocol";
 import type { BackgroundTasks } from "./background.ts";
 import { sourceDetails } from "./citations.ts";
-import { type CompactionHost, Compactor, fitToolResults, knownWindow } from "./compaction.ts";
+import {
+  type CompactionHost,
+  Compactor,
+  estimateTokens,
+  fitToolResults,
+  knownWindow,
+} from "./compaction.ts";
 import { LunaError, ProviderError, ToolError } from "./errors.ts";
 import { Hooks } from "./hooks.ts";
 import { type CatalogEntries, cost, lookup } from "./models/catalog.ts";
@@ -48,6 +54,7 @@ import { LocalSandbox, type Sandbox } from "./sandbox.ts";
 import type { Session } from "./session.ts";
 import { SourceLedger } from "./sources.ts";
 import { cancelledResult } from "./store/context.ts";
+import { askUser } from "./tools/ask-user.ts";
 import {
   argsPreview,
   fail,
@@ -90,6 +97,8 @@ export interface AgentOptions {
    * для отдельных запросов вне хода.
    */
   system: string | ((session: Session) => string);
+  /** Только в запросах, где доступен интерактивный ask_user. */
+  questionPrompt?: string;
   tools: Tool[];
   /** Несовместимые с окружением инструменты. Даже вызов из старой истории останавливает ход. */
   blockedTools?: ReadonlyMap<string, string>;
@@ -134,11 +143,17 @@ export interface AgentOptions {
 }
 
 export interface TurnInput {
+  /** false для клиентов без ввода, true для явного диалога в процессе. */
+  interactive?: boolean;
   /** Представление возможностей только этого хода. Живые инструменты берём после подготовки плагинов. */
   scope?: {
     tools: (base: ReadonlyMap<string, Tool>) => ReadonlyMap<string, Tool>;
     appendSystem: string;
     allowed: () => boolean;
+    /** A durable host owns receipts and decisions. Null suspends after checkpoint. */
+    dispatch?: (calls: ToolCallBlock[], usage: Usage) => Promise<ToolResultBlock[] | null>;
+    restored?: readonly Message[];
+    suspend?: (error: unknown) => boolean;
   };
   /** Явный запуск через /background, независимо от последующего отключения клиента. */
   background?: boolean;
@@ -161,6 +176,12 @@ export interface TurnInput {
   };
 }
 
+/** Параметры хода, определяющие доступные инструменты и инструкции. */
+export type TurnCapabilities = Pick<
+  TurnInput,
+  "interactive" | "scheduled" | "background" | "scope"
+>;
+
 /** Ответ на побочный вопрос `/btw` (Python `SideAnswer`). */
 export interface SideAnswer {
   text: string;
@@ -175,6 +196,8 @@ const TOOL_STATE = "tool_state";
 
 const DEFAULT_MAX_STEPS = 50;
 const DEFAULT_TOOL_OUTPUT_BUDGET = 30_000;
+const ANSWER_TOO_LARGE =
+  "Ответ не помещается в контекст модели. Сократите ответ или начните новый чат.";
 /** Python `output[:20_000]` в payload `post_tool`. */
 const POST_TOOL_OUTPUT = 20_000;
 /** Каталог полных выводов относительно корня проекта, по компонентам. */
@@ -192,6 +215,7 @@ interface Pending {
 
 interface TurnState {
   turnId?: string;
+  suspended?: boolean;
   terminated: boolean;
   /** `endTurn` журнала /undo уже вызван (или журнала нет). */
   journalEnded: boolean;
@@ -216,6 +240,13 @@ const STOP = Symbol("stop");
 
 const collect = (p: Pending): ToolResultBlock[] =>
   p.calls.map((c) => p.results.get(c.id) ?? cancelledResult(c));
+
+const hasUserAnswer = (messages: readonly Message[]) =>
+  messages.some(
+    (m) =>
+      m.role === "tool" &&
+      m.content.some((b) => b.type === "tool_result" && b.name === askUser.name && !b.is_error),
+  );
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -424,7 +455,7 @@ export class Agent implements CompactionHost {
    */
   async *run(session: Session, input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnEvent> {
     // второй ход в занятой сессии — `LunaError` до любой записи
-    const cancel = session[BEGIN_TURN]();
+    const cancel = session[BEGIN_TURN](input.scope);
     const ac = new AbortController();
     const onCancel = () => ac.abort();
     const onCaller = () => ac.abort(signal?.reason);
@@ -444,7 +475,7 @@ export class Agent implements CompactionHost {
       cancel.removeEventListener("abort", onCancel);
       signal?.removeEventListener("abort", onCaller);
       try {
-        if (!st.terminated && st.turnId !== undefined) {
+        if (!st.suspended && !st.terminated && st.turnId !== undefined) {
           ac.abort();
           await this.abandon(session, st);
         }
@@ -504,14 +535,12 @@ export class Agent implements CompactionHost {
       images.length > 0 && role !== "vision" && !modelInfo.vision
         ? `${model} may not accept images; set a vision model in [roles] if it fails`
         : "";
-    const request: ModelRequest = {
-      ...this.request(session, {
-        model,
-        messages: [...this.history(session), userMessage(text, images)],
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      }),
-      tools: [],
-    };
+    const request = this.request(session, {
+      model,
+      messages: [...this.history(session), userMessage(text, images)],
+      tools: new Map(),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
     const acc = new StreamAccumulator(provider.name);
     for await (const event of provider.stream(request)) acc.feed(event);
     return {
@@ -655,12 +684,15 @@ export class Agent implements CompactionHost {
         session.append("user", { message: user });
       }
     }
+    for (const message of scope?.restored ?? []) {
+      if (message.role === "assistant")
+        session.append("assistant", { message, usage: emptyUsage() });
+      else session.append("tool_results", { message });
+    }
     // AGENTS.md, память и скилы читаются один раз за ход: шаги хода видят один промпт
     // (и кэш промпта провайдера не сбрасывается), следующий ход — уже изменения;
     // `invalidateSystem` посреди хода — пересборка перед следующим шагом
-    const prompt = () =>
-      this.systemPrompt(session) + (scope?.appendSystem ? `\n\n${scope.appendSystem}` : "");
-    let system = prompt();
+    let system = this.systemPrompt(session);
     let systemGeneration = this.systemGeneration;
 
     let total = emptyUsage();
@@ -671,9 +703,6 @@ export class Agent implements CompactionHost {
     // текущего хода. Не меняем общую политику агента и ручного /compact.
     const compactor = this.compactor;
     let automatic = compactor;
-    if (automatic && automatic.keepTurns < 1 && (sources || submission || images.length)) {
-      automatic = Object.assign(new Compactor(), automatic, { keepTurns: 1 });
-    }
     let recoveryBudget: number | undefined;
     let stopReason: StopReason | "max_steps" = "end";
     for (;;) {
@@ -694,18 +723,22 @@ export class Agent implements CompactionHost {
       }
       if (systemGeneration !== this.systemGeneration) {
         systemGeneration = this.systemGeneration;
-        system = prompt();
+        system = this.systemPrompt(session);
       }
       // контекст шага собирается один раз: его оценивает компакция и он же уходит модели
-      const tools = scope?.tools(this.tools) ?? this.tools;
+      const tools = this.turnTools(input);
       let request = this.request(session, {
         model,
         signal,
         system,
         tools,
+        turn: input,
         messages: telegram ? session.turnMessages() : session.messages({ currentTurn: true }),
       });
+      let hasAnswer = hasUserAnswer(request.messages);
       if (automatic !== undefined) {
+        if (automatic.keepTurns < 1 && (sources || submission || images.length || hasAnswer))
+          automatic = Object.assign(new Compactor(), automatic, { keepTurns: 1 });
         let compacted = false;
         for await (const event of automatic.maybeCompact(this, session, {
           window: modelInfo.contextWindow,
@@ -720,7 +753,10 @@ export class Agent implements CompactionHost {
           yield this.cancelled(session, turnId, st);
           return;
         }
-        if (compacted) request = { ...request, messages: session.messages({ currentTurn: true }) };
+        if (compacted) {
+          request = { ...request, messages: session.messages({ currentTurn: true }) };
+          hasAnswer = hasUserAnswer(request.messages);
+        }
       }
       if (steps >= this.maxSteps) {
         yield {
@@ -740,13 +776,22 @@ export class Agent implements CompactionHost {
       }
       steps++;
       const acc = new StreamAccumulator(provider.name);
-      const windowBudget =
-        sources && evidence?.calls.size
-          ? knownWindow(session, provider, model, modelInfo.contextWindow) -
-            Math.max(0, request.maxTokens ?? 0)
+      const window =
+        hasAnswer || evidence?.calls.size
+          ? knownWindow(session, provider, model, modelInfo.contextWindow)
           : Infinity;
-      const budget = Math.min(windowBudget, recoveryBudget ?? Infinity);
+      const inputBudget = (req: ModelRequest) =>
+        Math.min(window - Math.max(0, req.maxTokens ?? 0), recoveryBudget ?? Infinity);
+      const budget = inputBudget(request);
       if (Number.isFinite(budget)) request = fitToolResults(request, budget);
+      // fitToolResults может уменьшить резерв генерации, но не сам вопрос или ответ.
+      if (hasAnswer && estimateTokens(request) > inputBudget(request)) {
+        const error = { message: ANSWER_TOO_LARGE, kind: "context_length" } as const;
+        session.append("turn_error", { turn_id: turnId, ...error });
+        st.terminated = true;
+        yield { event: "error", ...error };
+        return;
+      }
       // Повторяем только запрос шага, максимум один раз за весь ход, до первого события.
       for (;;) {
         if (scope && (automatic || recoveryBudget !== undefined) && !active()) {
@@ -779,6 +824,10 @@ export class Agent implements CompactionHost {
           break;
         } catch (err) {
           st.acc = null;
+          if (!started && scope?.suspend?.(err)) {
+            st.suspended = true;
+            throw err;
+          }
           this.recordPartial(session, acc);
           const error =
             err instanceof ProviderError ? err : new ProviderError(String(err), "unknown");
@@ -800,7 +849,10 @@ export class Agent implements CompactionHost {
             yield this.cancelled(session, turnId, st);
             return;
           }
-          const message = readableError(error, provider.name);
+          const message =
+            hasAnswer && error.kind === "context_length"
+              ? ANSWER_TOO_LARGE
+              : readableError(error, provider.name);
           session.append("turn_error", { turn_id: turnId, message, kind: error.kind });
           st.terminated = true;
           yield { event: "error", message, kind: error.kind };
@@ -855,16 +907,32 @@ export class Agent implements CompactionHost {
       }
       const pending = st.pending as Pending;
       toolState ??= telegram ? newToolState() : this.stateFor(session);
-      const blocked = yield* this.runTools(
-        session,
-        turnId,
-        pending,
-        signal,
-        toolState,
-        sources,
-        tools,
-        scope ? active : undefined,
-      );
+      let blocked: string | null = null;
+      if (scope?.dispatch) {
+        if (
+          !active() ||
+          calls.some((call) => !tools.has(call.name) || this.opts.blockedTools?.has(call.name))
+        )
+          throw new LunaError("tool_denied");
+        const receipts = await scope.dispatch(calls, acc.usage);
+        if (!receipts) {
+          st.suspended = true;
+          return;
+        }
+        if (receipts.length !== calls.length || receipts.some((r, i) => r.call_id !== calls[i]?.id))
+          throw new LunaError("invalid tool receipts");
+        for (const receipt of receipts) pending.results.set(receipt.call_id, receipt);
+      } else
+        blocked = yield* this.runTools(
+          session,
+          turnId,
+          pending,
+          signal,
+          toolState,
+          sources,
+          tools,
+          scope ? active : undefined,
+        );
       const results = collect(pending);
       if (evidence) for (const r of results) evidence.calls.add(r.call_id);
       session.append("tool_results", { message: toolResultsMessage(results) });
@@ -931,6 +999,21 @@ export class Agent implements CompactionHost {
     return this.opts.telegram ? [] : session.messages({ sourceLinks: !!this.opts.sourceLinks });
   }
 
+  /** Одна фильтрация для бюджета вложений, схем модели и выполнения вызовов. */
+  private turnTools(input: TurnCapabilities): ReadonlyMap<string, Tool> {
+    const tools = input.scope?.tools(this.tools) ?? this.tools;
+    const interactive =
+      input.interactive !== false &&
+      !input.scheduled &&
+      !input.background &&
+      !input.scope?.dispatch;
+    if (!tools.has(askUser.name) || (interactive && tools.get(askUser.name) === askUser))
+      return tools;
+    const filtered = new Map(tools);
+    filtered.delete(askUser.name);
+    return filtered;
+  }
+
   /** Запрос модели по текущему контексту сессии (Python `Agent.request`). */
   request(
     session: Session,
@@ -940,14 +1023,22 @@ export class Agent implements CompactionHost {
       signal?: AbortSignal;
       system?: string;
       tools?: ReadonlyMap<string, Tool>;
+      turn?: TurnCapabilities;
     } = {},
   ): ModelRequest {
-    const { maxTokens, temperature, reasoning } = this.opts;
+    const { maxTokens, temperature, reasoning, questionPrompt } = this.opts;
+    const tools = opts.tools ?? this.turnTools(opts.turn ?? {});
+    const extra = opts.turn?.scope?.appendSystem;
+    // Предварительный расчёт вложений и реальный ход должны видеть одну инструкцию.
+    const question = tools.get(askUser.name) === askUser ? questionPrompt : undefined;
     return {
       model: opts.model || this.opts.model,
-      system: opts.system ?? this.systemPrompt(session),
+      system:
+        (opts.system ?? this.systemPrompt(session)) +
+        (extra ? `\n\n${extra}` : "") +
+        (question ?? ""),
       messages: opts.messages ?? this.history(session),
-      tools: [...(opts.tools ?? this.tools).values()].map((t) => t.spec),
+      tools: [...tools.values()].map((t) => t.spec),
       maxTokens,
       temperature,
       reasoning,
@@ -967,6 +1058,14 @@ export class Agent implements CompactionHost {
     active?: () => boolean,
   ): AsyncGenerator<TurnEvent, string | null> {
     const { calls, results } = pending;
+    // ID модели связывает tool_call и tool_result и может повторяться на каждом шаге.
+    // Для UI и Session у вопроса один собственный ID от старта до завершения.
+    const ids = new Map<ToolCallBlock, string>();
+    for (const call of calls) {
+      if (call.name === askUser.name) ids.set(call, `question:${crypto.randomUUID()}`);
+      else if (call.id.startsWith("question:")) ids.set(call, `action:${crypto.randomUUID()}`);
+    }
+    const eventId = (call: ToolCallBlock) => ids.get(call) ?? call.id;
     const refuse = (call: ToolCallBlock, text: string): TurnEvent => {
       results.set(call.id, {
         type: "tool_result",
@@ -977,7 +1076,7 @@ export class Agent implements CompactionHost {
       });
       return {
         event: "tool_finished",
-        call_id: call.id,
+        call_id: eventId(call),
         name: call.name,
         ok: false,
         detail: (splitlines(text)[0] ?? "").slice(0, 120),
@@ -993,6 +1092,11 @@ export class Agent implements CompactionHost {
         for (const item of calls) yield refuse(item, reason);
         return reason;
       }
+    }
+    // Ни второму вопросу, ни действию из той же пачки нельзя опередить ответ.
+    if (calls.length > 1 && calls.some((call) => call.name === askUser.name)) {
+      for (const call of calls) yield refuse(call, "Call ask_user alone, one question per step.");
+      return null;
     }
     // решения по всей пачке собираются до запуска любого вызова
     const approved: Array<{
@@ -1017,7 +1121,7 @@ export class Agent implements CompactionHost {
       }
       let outcome: Outcome;
       try {
-        outcome = yield* this.prepare(session, call, tool, signal, active);
+        outcome = yield* this.prepare(session, call, eventId(call), tool, signal, active);
       } catch (err) {
         const kind = err instanceof Error ? err.name : "Error";
         outcome = { kind: "refuse", text: `${call.name} failed: ${kind}: ${errorText(err)}` };
@@ -1047,12 +1151,13 @@ export class Agent implements CompactionHost {
     const tasks = approved.map(({ call, tool, args, operationRevision }) =>
       this.pathLocks.hold(this.lockKeys(tool, args), async () => {
         if (signal.aborted) return;
+        const callId = eventId(call);
         const runId =
           call.name === "task" || call.name === "delegate" ? crypto.randomUUID() : undefined;
         channel.push({
           event: "tool_started",
           ...(runId ? { run_id: runId } : {}),
-          call_id: call.id,
+          call_id: callId,
           name: call.name,
           args: args as Extract<TurnEvent, { event: "tool_started" }>["args"],
           args_preview: argsPreview(args),
@@ -1070,7 +1175,7 @@ export class Agent implements CompactionHost {
                 workspace: this.opts.workspace,
                 signal,
                 sessionId: session.id,
-                callId: call.id,
+                callId,
                 operationRevision,
                 ...(runId ? { runId } : {}),
                 state,
@@ -1100,7 +1205,7 @@ export class Agent implements CompactionHost {
           });
           channel.push({
             event: "tool_finished",
-            call_id: call.id,
+            call_id: callId,
             name: call.name,
             ok: !output.isError,
             detail: output.detail || firstLine(output),
@@ -1122,6 +1227,7 @@ export class Agent implements CompactionHost {
   private async *prepare(
     session: Session,
     call: ToolCallBlock,
+    callId: string,
     tool: Tool,
     signal: AbortSignal,
     active?: () => boolean,
@@ -1137,13 +1243,13 @@ export class Agent implements CompactionHost {
     if (review && active?.() === false) return { kind: "stop" };
     if (review && (verdict.action !== "ask" || this.opts.approver === approveAll))
       return { kind: "refuse", text: "Требуется разовое подтверждение действия плагина." };
-    if (verdict.action === "ask") {
+    if (verdict.action === "ask" && tool !== askUser) {
       if (review) verdict.request.description = review.description;
       const asked = yield* this.ask(
         session,
         call,
         args,
-        verdict.request,
+        { ...verdict.request, call_id: callId },
         signal,
         !!review || !!active,
       );
@@ -1162,7 +1268,8 @@ export class Agent implements CompactionHost {
       return { kind: "refuse", text: pre.message || `blocked by a hook (${call.name})` };
     // Метаданные не заменяют одобренный вызов. В частности, read нельзя превратить в create.
     if (review) return { kind: "run", args, operationRevision: review.revision };
-    if (call.name === "canvas" || call.name === "apply_assignment") return { kind: "run", args };
+    if (tool === askUser || call.name === "canvas" || call.name === "apply_assignment")
+      return { kind: "run", args };
     return { kind: "run", args: pre.args !== undefined ? { ...pre.args } : args };
   }
 
@@ -1171,15 +1278,14 @@ export class Agent implements CompactionHost {
     session: Session,
     call: ToolCallBlock,
     callArgs: Record<string, unknown>,
-    verdictRequest: ApprovalRequest,
+    request: ApprovalRequest,
     signal: AbortSignal,
     once = false,
   ): AsyncGenerator<TurnEvent, Outcome> {
     const { policy, approver } = this.opts;
     let args = callArgs;
-    const request: ApprovalRequest = { ...verdictRequest, call_id: call.id };
     // как Python: ожидание регистрируется до события, чтобы `decide` сразу после него нашёл вызов
-    const expected = approver === undefined ? session.expectDecision(call.id) : null;
+    const expected = approver === undefined ? session.expectDecision(request.call_id) : null;
     yield { event: "approval_needed", value: { action_requests: [request] } };
     let answer: Answer;
     try {
@@ -1188,7 +1294,7 @@ export class Agent implements CompactionHost {
         signal,
       );
     } finally {
-      if (expected !== null) session[WITHDRAW](call.id);
+      if (expected !== null) session[WITHDRAW](request.call_id);
     }
     if (answer === null) return { kind: "stop" };
     if ("failed" in answer) {
@@ -1286,7 +1392,10 @@ export class Agent implements CompactionHost {
   ): Promise<ToolOutput> {
     let out = output;
     const privateOutput =
-      call.name === "read_attachment" || call.name === "search_documents" || call.name === "canvas";
+      call.name === askUser.name ||
+      call.name === "read_attachment" ||
+      call.name === "search_documents" ||
+      call.name === "canvas";
     // В detail ошибки canvas может оказаться текст запроса, например имя неизвестного поля.
     const summary = call.name === "canvas" && out.isError ? "" : out.detail;
     // после отмены хуки ждутся не дольше `_GRACE`: закрытие генератора ждёт всех вызовов

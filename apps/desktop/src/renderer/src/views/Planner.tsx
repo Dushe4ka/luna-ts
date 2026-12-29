@@ -1,19 +1,53 @@
 /** @jsxImportSource react */
 import { type LunaClient, ServerError } from "@luna/client";
 import { type PlannerData, type ScheduledTask, scheduleLocal } from "@luna/protocol";
-import { readable } from "@luna/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { AutomationsStore, readable } from "@luna/react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Icon } from "../components/Icon.tsx";
 import { useChannel } from "../state/channel.ts";
+import {
+  AutomationWorkspace,
+  useAutomationWorkspace,
+  type WorkspaceChoice,
+} from "./AutomationWorkspace.tsx";
+import { AutomationList } from "./automation/AutomationList.tsx";
+import type { EditorProps } from "./automation/Editor.tsx";
 import { AgendaList } from "./planner/AgendaList.tsx";
 import { type Tab, webEvent } from "./planner/agenda.ts";
 import { Details, Result } from "./planner/Details.tsx";
 import { destinations, external, type Recipient, telegramAccount } from "./planner/delivery.ts";
 import { Editor } from "./planner/Editor.tsx";
 import { type RuleField, useEventWeb } from "./planner/EventView.tsx";
+import "./automation/editor.css";
 import "./planner/planner.css";
 
+// Просмотр расписания не требует загрузки редактора и панелей отладки.
+const AutomationEditor = lazy(async () => {
+  const [{ AutomationEditor: Editor }, { renderAutomationTools }] = await Promise.all([
+    import("./automation/Editor.tsx"),
+    import("./automation/Assistant.tsx"),
+  ]);
+  return {
+    default: (props: EditorProps) => (
+      <Editor {...props} renderTools={props.renderTools ?? renderAutomationTools} />
+    ),
+  };
+});
+
 type Props = {
+  automations?: WorkspaceChoice | undefined;
+  onNewWorkflow?: () => void;
+  editorGuard?: EditorProps["editorGuard"];
+  renderAutomationTools?: EditorProps["renderTools"];
   client: LunaClient;
   sessionId: string | null;
   onClose: () => void;
@@ -29,14 +63,17 @@ type Panel =
   | { kind: "edit"; task: ScheduledTask | null; event?: boolean; field?: RuleField | undefined }
   | { kind: "delete"; task: ScheduledTask };
 
+const noSubscription = () => () => {};
+const noSnapshot = () => null;
 const changed = "luna-planner-change";
 
-function usePlanner(client: LunaClient) {
+function usePlanner(client: LunaClient | null) {
   const [data, setData] = useState<PlannerData | null>(null);
   const [failed, setFailed] = useState(false);
   const [now, setNow] = useState(Date.now);
   const request = useRef(0);
   const refresh = useCallback(async () => {
+    if (!client) return;
     const id = ++request.current;
     try {
       const snapshot = await client.planner();
@@ -51,6 +88,7 @@ function usePlanner(client: LunaClient) {
   }, [client]);
 
   useEffect(() => {
+    if (!client) return;
     void refresh();
     window.addEventListener(changed, refresh);
     window.addEventListener("focus", refresh);
@@ -64,7 +102,7 @@ function usePlanner(client: LunaClient) {
       window.removeEventListener(changed, refresh);
       window.removeEventListener("focus", refresh);
     };
-  }, [refresh]);
+  }, [client, refresh]);
   function rememberCreated(task: ScheduledTask) {
     // Ответ создания доступен раньше перечитывания списка. SSE мог уже прислать новую ревизию.
     setData((snapshot) =>
@@ -77,6 +115,10 @@ function usePlanner(client: LunaClient) {
 }
 
 export function Planner({
+  automations,
+  onNewWorkflow,
+  editorGuard,
+  renderAutomationTools,
   client,
   sessionId,
   onClose,
@@ -85,8 +127,9 @@ export function Planner({
   initialTaskId,
   initialField,
 }: Props) {
-  const { data, now, failed, refresh, rememberCreated } = usePlanner(client);
-  const channel = useChannel(client);
+  const agendaClient = automations ? null : client;
+  const { data, now, failed, refresh, rememberCreated } = usePlanner(agendaClient);
+  const channel = useChannel(agendaClient);
   const [filter, setFilter] = useState<Recipient>("all");
   const recipient = !channel.visible && filter !== "all" && external(filter) ? "all" : filter;
   const [query, setQuery] = useState("");
@@ -102,13 +145,60 @@ export function Planner({
 
   const selected = panel && ("id" in panel ? panel.id : panel.task?.id);
   const task = data?.tasks.find((item) => item.id === selected);
+  const requested = initialTaskId?.startsWith("automation:")
+    ? initialTaskId.slice("automation:".length)
+    : null;
+  const workspace = useAutomationWorkspace(client, automations);
+  const scope = automations ? workspace.sessionId : (task?.sessionId ?? sessionId);
+  // Сервер D9.4 сообщает о доступности самим списком (404 при выключенном флаге).
+  const store = useMemo(
+    () =>
+      scope && typeof client.automations === "function"
+        ? new AutomationsStore({ client, sessionId: scope, initialId: requested })
+        : null,
+    [client, scope, requested],
+  );
+  const view = useSyncExternalStore(
+    store?.subscribe ?? noSubscription,
+    store?.getSnapshot ?? noSnapshot,
+  );
+  const [opened, setOpened] = useState<{ store: AutomationsStore; draftId: string | null } | null>(
+    null,
+  );
+  const workflows = view?.enabled
+    ? view.snapshot?.items.filter((a) => a.state !== "archived")
+    : undefined;
+  const linkedWorkflow = workflows?.find((a) => a.automationId === task?.id);
+  const [lastWorkflow, setLastWorkflow] = useState<string | null>();
+  const [guided, setGuided] = useState(false);
+  function openWorkflow(item?: NonNullable<typeof linkedWorkflow>, withAssistant = false) {
+    if (!store) return;
+    setGuided(withAssistant);
+    if (automations) setLastWorkflow(item?.automationId ?? null);
+    void store.select(item?.automationId ?? null);
+    setOpened({ store, draftId: item?.draftId ?? null });
+  }
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!automations?.create || handled.current || !store || !view?.enabled) return;
+    handled.current = "new";
+    setLastWorkflow(null);
+    setOpened({ store, draftId: null });
+  }, [automations?.create, store, view?.enabled]);
+  useEffect(() => {
+    if (!requested || handled.current === requested || !store || !view?.enabled) return;
+    handled.current = requested;
+    if (store.getSnapshot().selectedId !== requested) void store.select(requested);
+    setOpened({ store, draftId: null });
+  }, [requested, store, view?.enabled]);
+  const inEditor = !!opened && opened.store === store && (view?.enabled || view?.reconnecting);
   const run =
     panel?.kind === "run" ? data?.history.find((item) => item.id === panel.id) : undefined;
   const linked = run && data?.tasks.find((item) => item.id === run.taskId);
   const status = channel.failed ? undefined : channel.status;
   const webTask =
     task && webEvent(task.rule) ? task : data?.tasks.find((row) => webEvent(row.rule));
-  const webAccess = useEventWeb(client, webTask?.sessionId, status, channel.checking);
+  const webAccess = useEventWeb(agendaClient, webTask?.sessionId, status, channel.checking);
   const retryAccount = telegramAccount(linked, status);
   const editing = panel?.kind === "edit";
   const panelTitle = editing
@@ -129,13 +219,13 @@ export function Planner({
     setError("");
   }, []);
   useEffect(() => {
-    if (initialTaskId) {
+    if (initialTaskId && !requested) {
       setFilter("all");
       setTab("all");
       setQuery("");
       show({ kind: "task", id: initialTaskId, field: initialField });
     }
-  }, [initialTaskId, initialField, show]);
+  }, [initialTaskId, initialField, show, requested]);
 
   // Из чата приходит только адрес поля. Редактируем актуальную ревизию из планировщика.
   useEffect(() => {
@@ -165,6 +255,7 @@ export function Planner({
     search.current?.focus();
   }, []);
   useEffect(() => {
+    if (inEditor) return;
     function keydown(event: KeyboardEvent) {
       if (
         event.defaultPrevented ||
@@ -197,7 +288,7 @@ export function Planner({
     }
     document.addEventListener("keydown", keydown, true);
     return () => document.removeEventListener("keydown", keydown, true);
-  }, [panel, back, clear]);
+  }, [panel, back, clear, inEditor]);
 
   async function mutate(operation: () => Promise<void>) {
     if (busy) return;
@@ -230,6 +321,79 @@ export function Planner({
         setLaunch({ taskId: row.id, previous: new Set(data?.history.map((item) => item.id)) });
       }
     });
+  }
+
+  if (inEditor && opened && store)
+    return (
+      <section className="planner" aria-label={automations ? "Автоматизации" : "Планировщик"}>
+        <Suspense fallback={<p role="status">Открываю схему…</p>}>
+          <AutomationEditor
+            backLabel={
+              automations && requested
+                ? "В чат"
+                : automations
+                  ? "К автоматизациям"
+                  : "К планировщику"
+            }
+            editorGuard={editorGuard}
+            store={store}
+            draftId={opened.draftId}
+            startWithAssistant={guided}
+            renderTools={renderAutomationTools}
+            onClose={() => {
+              if (automations && requested) return onClose();
+              setOpened(null);
+              void store.select(null);
+            }}
+          />
+        </Suspense>
+      </section>
+    );
+
+  if (automations) {
+    const list = {
+      restore: lastWorkflow,
+      query,
+      onQuery: setQuery,
+      search,
+      items: workflows,
+      error: view?.error ?? null,
+      onRetry: () => (store ? void store.sync() : workspace.retry()),
+      onOpen: openWorkflow,
+      onClose,
+    };
+    if (workspace.chat)
+      return (
+        <div className="automation-history">
+          <button
+            type="button"
+            className="planner-button"
+            onClick={() => {
+              setQuery("");
+              workspace.chooseChat(null);
+            }}
+          >
+            <Icon name="back" /> К автоматизациям области
+          </button>
+          <AutomationList
+            {...list}
+            key={scope}
+            chat={workspace.chat.title}
+            hasChats
+            creating={false}
+            onCreateChat={onClose}
+          />
+        </div>
+      );
+    return (
+      <AutomationWorkspace
+        {...list}
+        choice={automations}
+        workspace={workspace}
+        onBuildWithLuna={() => openWorkflow(undefined, true)}
+        restoreAssistant={guided}
+      />
+    );
   }
 
   const loadError = failed && (
@@ -325,6 +489,37 @@ export function Planner({
                 <span>Новая задача</span>
               </button>
             </div>
+            {workflows && !editing && (
+              <section className="planner-actions ae-launch" aria-label="Автоматизации">
+                <button
+                  type="button"
+                  className="planner-button"
+                  disabled={busy}
+                  onClick={() => (onNewWorkflow ? onNewWorkflow() : openWorkflow())}
+                >
+                  <Icon name="plus" />
+                  Новый сценарий
+                </button>
+                {workflows
+                  .filter(
+                    (w) =>
+                      !data?.tasks.some(
+                        (t) => t.id === w.automationId && t.sessionId === w.sessionId,
+                      ) && w.title.toLowerCase().includes(query.trim().toLowerCase()),
+                  )
+                  .map((w) => (
+                    <button
+                      type="button"
+                      className="planner-button"
+                      disabled={busy}
+                      key={w.automationId}
+                      onClick={() => openWorkflow(w)}
+                    >
+                      {w.title} · {w.draftId ? "Черновик" : "Схема"}
+                    </button>
+                  ))}
+              </section>
+            )}
             {!panel && (
               <>
                 {loadError}
@@ -470,6 +665,7 @@ export function Planner({
             />
           ) : task ? (
             <Details
+              openWorkflow={linkedWorkflow ? () => openWorkflow(linkedWorkflow) : undefined}
               key={task.id}
               client={client}
               task={task}

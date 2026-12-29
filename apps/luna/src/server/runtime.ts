@@ -18,6 +18,7 @@ import {
   BackgroundTasks,
   type EventLog,
   gcUndo,
+  isConversation,
   isFile,
   LunaError,
   type MaterialStore,
@@ -57,6 +58,7 @@ import { ProfileStore } from "../profiles/store.ts";
 import { type SessionState, SessionStateStore } from "../session-state.ts";
 import { makeHooks, relevel } from "../turn/engine.ts";
 import { ActivityTracker } from "./activity.ts";
+import { isAutomationScopeId } from "./automation/scope.ts";
 import { materialsName, personalKey } from "./personal.ts";
 import { taskTree, treeForPath } from "./review.ts";
 import { sessionThread } from "./session-threads.ts";
@@ -995,6 +997,10 @@ export class SessionRuntime {
     );
   }
 
+  get automationBusy(): boolean {
+    return this.session.busy || this.hasPendingModelCost || this.accountingSemanticCost;
+  }
+
   get accountingSemanticCost(): boolean {
     return !!this.semanticCost;
   }
@@ -1341,7 +1347,7 @@ export class RuntimeRegistry {
 
 /** Внешний клиент может открыть самостоятельный разговор или /fork, но не сессию исполнителя. */
 export function isChatSession(info: SessionInfo): boolean {
-  return info.meta.kind !== "subagent" && (info.parentId === null || info.meta.kind === "fork");
+  return info.meta.kind !== "subagent" && isConversation(info);
 }
 
 /** Runtime запроса или ответ-ошибка. Неизвестный id по-прежнему может создать новый чат. */
@@ -1351,6 +1357,8 @@ export async function runtimeFor(
   workdir: string,
 ): Promise<SessionRuntime | Response> {
   try {
+    if (isAutomationScopeId(sessionId))
+      return Response.json({ error: "not_found" }, { status: 404 });
     const info = registry.log.info(sessionId);
     if (info && !isChatSession(info)) return Response.json({ error: "not_found" }, { status: 404 });
     return await registry.get(sessionId, workdir);

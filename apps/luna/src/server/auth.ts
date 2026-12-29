@@ -18,6 +18,9 @@ export interface TokenFile {
   pid: number;
   /** Отпечаток кода сервера на момент запуска (см. `ensureRunning`); нет — не записан. */
   fingerprint?: number;
+  /** Снимок доверенного запуска. Сервер старого формата нельзя переиспользовать. */
+  profileFingerprint?: string;
+  policyFingerprint?: string;
   /**
    * Отпечатки ключей провайдеров в окружении сервера: имя переменной → {@link keyFingerprint}.
    * Самих ключей в файле нет. Нет поля — сервер старый, сверять не с чем.
@@ -72,15 +75,7 @@ export function tokenPath(env: Env): string {
  * кода запущенного сервера, по которому более новая сборка поймёт, что сервер устарел.
  */
 export function writeTokenFile(
-  data: {
-    port: number;
-    token: string;
-    pid: number;
-    fingerprint?: number | null;
-    keys?: Record<string, string>;
-    dbPath?: string;
-    stateDir?: string;
-  },
+  data: Omit<TokenFile, "fingerprint"> & { fingerprint?: number | null },
   env: Env,
 ): void {
   const out: TokenFile = { port: data.port, token: data.token, pid: data.pid };
@@ -88,6 +83,8 @@ export function writeTokenFile(
     out.fingerprint = data.fingerprint;
   }
   if (data.keys !== undefined) out.keys = data.keys;
+  if (data.policyFingerprint !== undefined) out.policyFingerprint = data.policyFingerprint;
+  if (data.profileFingerprint !== undefined) out.profileFingerprint = data.profileFingerprint;
   if (data.dbPath !== undefined) out.dbPath = data.dbPath;
   if (data.stateDir !== undefined) out.stateDir = data.stateDir;
   writePrivate(tokenPath(env), JSON.stringify(out));

@@ -351,3 +351,37 @@ test("sendDocument принимает ровно 50 МиБ, увеличивае
     timeout.mockRestore();
   }
 });
+
+test("ask_user · сверяет кнопки, автора и тему исходного сообщения", () => {
+  const skip = `/pick ${key}.0.skip`;
+  expect(button(skip)?.callback?.keyboard).toBe("menu");
+  for (const fake of ["/stop", "/yes x", "/no x", "новая задача", `/pick ${key}.1.skip`])
+    expect(button(fake, {}, skip)).toBeNull();
+  expect(button(skip, {}, "/menu")).toBeNull();
+  const source = {
+    ...message,
+    message_thread_id: 7,
+    from: { id: bot.id, is_bot: true },
+    reply_markup: { inline_keyboard: [[{ callback_data: skip }]] },
+  };
+  const reply = (fields: object) =>
+    privateMessage(
+      {
+        message: {
+          ...message,
+          text: "/stop",
+          message_thread_id: 7,
+          reply_to_message: { ...source, ...fields },
+        },
+      },
+      bot,
+    );
+  expect(reply({})).toMatchObject({ questionReply: skip, threadId: 7, text: "/stop" });
+  for (const fields of [
+    { message_thread_id: 8 },
+    { from: { id: 777 } },
+    { chat: { id: 23 } },
+    { forward_origin: {} },
+  ])
+    expect(reply(fields)).toBeNull();
+});

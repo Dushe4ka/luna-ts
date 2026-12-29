@@ -24,6 +24,7 @@ export type TelegramEvent = {
   text: string;
   at: number;
   singleButton?: boolean;
+  questionReply?: string;
   threadId?: number;
   /** Текстом служит подпись. Скачивание выполняет только авторизованный обработчик. */
   attachment?: TelegramAttachment;
@@ -445,7 +446,10 @@ export class Telegram {
             // Последний неверный код тоже обработан, даже если он завершит опрос.
             next = id + 1;
             this.claim(item, bot);
-          } else if (item.from === bot.owner.id && !/^\s*\/start(?:@\w+)?\s/i.test(item.text)) {
+          } else if (
+            item.from === bot.owner.id &&
+            (item.questionReply || !/^\s*\/start(?:@\w+)?\s/i.test(item.text))
+          ) {
             await this.handling;
             if (signal.aborted || !this.allowed()) return;
             const event = {
@@ -456,6 +460,7 @@ export class Telegram {
               ...(item.attachment && { attachment: item.attachment }),
               ...(item.threadId && { threadId: item.threadId }),
               ...(item.photo && { photo: true }),
+              ...(item.questionReply && { questionReply: item.questionReply }),
               ...(item.callback && { callback: true }),
               ...(item.callback?.keyboard === "decision" && { decision: true }),
               ...(item.callback?.keyboard === "confirm" && { singleButton: true }),
@@ -467,7 +472,10 @@ export class Telegram {
             const keyboard = item.callback?.keyboard;
             if (
               decision?.clear &&
-              (keyboard === "confirm" || keyboard === "decision") &&
+              (keyboard === "confirm" ||
+                keyboard === "decision" ||
+                (keyboard === "menu" && item.text.startsWith("/pick ")) ||
+                item.questionMessage) &&
               !signal.aborted
             ) {
               // Сбой косметической правки не должен повторно запускать принятое решение.
@@ -477,7 +485,7 @@ export class Telegram {
                   "editMessageReplyMarkup",
                   {
                     chat_id: item.from,
-                    message_id: item.messageId,
+                    message_id: item.questionMessage ?? item.messageId,
                     reply_markup: { inline_keyboard: [] },
                   },
                   signal,

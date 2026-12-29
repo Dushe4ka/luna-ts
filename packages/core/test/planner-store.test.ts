@@ -397,3 +397,36 @@ test("history is bounded and sorted by scheduled time, newest first", () => {
   expect(history[0]?.at).toBe(at + 29);
   expect(history.at(-1)?.at).toBe(at + 5);
 });
+
+test("резерв находит ближайшее напоминание за поручениями и не забирает чужую сессию", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  const other = log.create(wd);
+  const agent = { ...task(sid, "agent"), kind: "agent" as const };
+  store.create(agent);
+  store.create({ ...task(sid, "old"), text: "Напомни про обед", nextAt: at + 2 });
+  const later = { ...task(other, "later"), kind: "reminder" as const, nextAt: at + 3 };
+  store.create(later);
+  const any = () => true;
+  expect(store.firstReminder(at, null, any)).toBeUndefined();
+  expect(store.firstReminder(at + 3, null, any)?.id).toBe("old");
+  expect(store.firstReminder(at + 3, null, (t) => t.sessionId !== sid)).toEqual(later);
+  expect(store.claim(agent, null, at)).not.toBeNull();
+  expect(store.firstReminder(at + 3, null, any)).toEqual(later);
+  expect(store.firstReminder(at + 3, sid, any)?.id).toBe("old");
+});
+
+test("поиск напоминания заканчивается на первом подходящем сроке", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  for (let i = 0; i < 100; i++)
+    store.create({ ...task(sid, String(i)), kind: "reminder", nextAt: at + Math.floor(i / 2) });
+  for (const scope of [null, sid]) {
+    const seen: string[] = [];
+    const next = store.firstReminder(at + 100, scope, (item) => seen.push(item.id) === 2);
+    expect(next?.id).toBe("1");
+    expect(seen).toEqual(["0", "1"]);
+  }
+});

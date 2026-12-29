@@ -15,6 +15,7 @@ import {
   type Agent,
   type AgentManager,
   argsPreview,
+  askUser,
   cleanProviderCitations,
   decisionFromWire,
   EVENT_BUFFER,
@@ -38,6 +39,7 @@ import {
 } from "@luna/core";
 import {
   AnswerSources,
+  AutomationSuggestion,
   assistantMessage,
   emptyUsage,
   ImageBlock,
@@ -54,12 +56,18 @@ import {
   text as textBlock,
   toolCalls,
   UserHistoryMessage,
+  UserQuestion,
   userMessage,
 } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { type SSEStreamingApi, streamSSE } from "hono/streaming";
 import { ATTACHMENT_TEXT_LIMIT } from "../agent.ts";
 import { LunaConfigError } from "../config/credentials.ts";
+import {
+  AUTOMATION_PROMPT,
+  automationChatGuide,
+  automationTools,
+} from "../extensions/automations.ts";
 import { deliverNotices, openJournal } from "../extensions/autoprofiles.ts";
 import { ScheduleDeliveryError, scheduleTool } from "../extensions/schedule.ts";
 import { scheduleManagementTools } from "../extensions/schedule-management.ts";
@@ -67,7 +75,8 @@ import { attachmentBudget } from "../materials/passages.ts";
 import { discardStaleSearchCursor } from "../materials/search.ts";
 import { beforeTurn, FINAL, prepareTurn } from "../turn/engine.ts";
 import type { ServerState } from "./app.ts";
-import { approvalCall, approvalEvent } from "./channel-decisions.ts";
+import { channelAccess } from "./automation/suggestions.ts";
+import { approvalCall, sessionEventSender } from "./channel-decisions.ts";
 import { ocrContext } from "./ocr-input.ts";
 import { personalKey, restorePersonal } from "./personal.ts";
 import {
@@ -342,9 +351,22 @@ function channelScope(channel: ChannelLaunch, agent: Agent): NonNullable<TurnInp
       if (!(err instanceof ScheduleDeliveryError)) throw err;
     }
   }
+  const ctx = channel.plannerContext;
+  const grant = ctx && main && extra.has("schedule_task") ? channelAccess(ctx) : null;
+  if (ctx && grant?.editable) {
+    for (const tool of automationTools(
+      { state, sessionId: runtime.id, allowed: channel.allowed, channel: ctx, grantKey: grant.key },
+      runtime.session,
+    ))
+      extra.set(tool.name, tool);
+  }
   return {
     allowed: channel.allowed,
-    appendSystem: channel.appendSystem,
+    appendSystem:
+      channel.appendSystem +
+      (extra.has("inspect_automation")
+        ? `${AUTOMATION_PROMPT} Use /automations for activation or manual run in Telegram.`
+        : ""),
     tools(base) {
       const tools = new Map<string, Tool>();
       for (const [name, tool] of base) {
@@ -360,6 +382,8 @@ function channelScope(channel: ChannelLaunch, agent: Agent): NonNullable<TurnInp
       for (const [name, tool] of extra) {
         if (!base.has(name) || scheduleNames.has(name)) tools.set(name, tool);
       }
+      // Уточнение доступно и ведущим без файловых прав. Интерактивность проверяет ядро.
+      tools.set(askUser.name, askUser);
       return tools;
     },
   };
@@ -761,6 +785,36 @@ async function launch(
     if (channel) {
       if (!channel.allowed()) throw new LunaError("access_changed");
       scope = channelScope(channel, bundle.agent);
+    } else if (
+      state.automations &&
+      origin === "message" &&
+      !scheduled &&
+      !runtime.state.plan &&
+      bundle.agent.tool("schedule_task")
+    ) {
+      const info = state.log.info(sessionId);
+      const profile = runtime.binding()?.record.ref;
+      if (
+        info &&
+        !remoteSession(info) &&
+        (!profile || (profile.scope === "builtin" && profile.id === "main"))
+      ) {
+        const allowed = () =>
+          !state.runtimes.deleting.has(sessionId) && !trustError(state.trustCheck, runtime.workdir);
+        const cards = typeof body.automation_suggestions === "boolean" && !body.literal_summary;
+        const extra = automationTools({ state, sessionId, allowed }, runtime.session, cards);
+        scope = {
+          allowed,
+          appendSystem:
+            AUTOMATION_PROMPT +
+            (cards ? automationChatGuide(body.automation_suggestions === true) : ""),
+          tools(base) {
+            const tools = new Map(base);
+            for (const tool of extra) if (!tools.has(tool.name)) tools.set(tool.name, tool);
+            return tools;
+          },
+        };
+      }
     }
     let content = body.content;
     // Не раскрывать @путь, закреплённые файлы и диагностику в ходе без доступа к диску.
@@ -844,6 +898,12 @@ async function launch(
                     (item): ImageBlock => ({ type: "image", media_type: item.mediaType, data: "" }),
                   ),
               ]),
+              {
+                interactive: body.interactive !== false,
+                background: origin === "background",
+                scheduled: !!scheduled,
+                ...(scope && { scope }),
+              },
             )
           : undefined;
       const budget = Math.min(limit ?? ATTACHMENT_TEXT_LIMIT, ATTACHMENT_TEXT_LIMIT);
@@ -915,7 +975,13 @@ async function launch(
     );
     const submitted =
       submission === null
-        ? agent
+        ? scope
+          ? ({
+              run(session, input, signal) {
+                return agent.run(session, { ...input, scope }, signal);
+              },
+            } satisfies RunnableAgent)
+          : agent
         : ({
             run(session, input, signal) {
               if (channel && !channel.allowed()) throw new LunaError("access_changed");
@@ -969,6 +1035,7 @@ async function launch(
         }
       : submitted;
     const info = state.manager.start(runnable, runtime.session, prepared.text, {
+      interactive: body.interactive !== false,
       images: [...prepared.images, ...images],
       label,
       origin,
@@ -1327,6 +1394,8 @@ export type HistoryEntry =
       name: string;
       call_id?: string;
       run_id?: string;
+      question?: string;
+      suggestion?: AutomationSuggestion;
       document_path?: string;
       args_preview: string;
       ok: boolean;
@@ -1432,6 +1501,14 @@ export function historyEntries(
       if (result.type !== "tool_result") continue;
       const call = calls.get(result.call_id) ?? {};
       const name = result.name || call.name || "";
+      const question =
+        name === "ask_user" ? UserQuestion.safeParse(call.args).data?.question : undefined;
+      // Ответ — полный JSON первого блока. Контекст post_tool из следующих блоков в UI не идёт.
+      const answer = question && !result.is_error ? result.content[0] : undefined;
+      const suggestion =
+        !result.is_error && name === "suggest_automation"
+          ? AutomationSuggestion.safeParse(call.args).data
+          : undefined;
       const path = result.is_error ? undefined : outputDocumentPath(name, call.args ?? {});
       const text =
         name === "search_documents"
@@ -1458,10 +1535,12 @@ export function historyEntries(
               ...(result.run_id !== undefined ? { run_id: result.run_id } : {}),
             }
           : {}),
+        ...(suggestion ? { suggestion, call_id: result.call_id } : {}),
+        ...(question ? { question } : {}),
         ...(path ? { document_path: path } : {}),
         args_preview: argsPreview(call.args ?? {}),
         ok: !result.is_error,
-        detail: text ? pySlice(splitlines(text)[0] ?? "", 0, 120) : "",
+        detail: answer?.type === "text" ? answer.text : pySlice(splitlines(text)[0] ?? "", 0, 120),
       });
       scheduledStart = false;
     }
@@ -1487,6 +1566,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     const sessionId = c.req.param("id");
     const body = await jsonObject(c.req.raw);
     if (body === null) return c.json({ error: "bad_request" }, 400);
+    if (c.req.header("X-Luna-Interactive") === "false") body.interactive = false;
     // подписка до начала запуска: ни одно событие не теряется
     const follower = new Follower(state, sessionId);
     const gone = () => follower.close();
@@ -1538,10 +1618,11 @@ export function turnRoutes(app: Hono, state: ServerState): void {
         // журнал /undo выключен: клиент узнаёт об этом в начале первого хода сессии
         const undoOff = started.runtime.takeUndoNotice();
         if (undoOff !== null) await send({ event: "notice", level: "warn", text: undoOff });
+        const sendEvent = sessionEventSender(send, started.runtime.session, started.info.runId);
         for (;;) {
           const item = await follower.next();
           if (item === null) return;
-          await send(approvalEvent(started.runtime.session, relevel(item.event)));
+          await sendEvent(relevel(item.event));
           if (item.run && FINAL.has(item.event.event)) return;
         }
       },
@@ -1576,7 +1657,8 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     const runtime = state.runtimes.peek(sessionId);
     if (runtime !== null) follower.attach(runtime);
     // один синхронный снимок: буфер и был ли запуск жив *тогда*
-    const backlog: IndexedEvent[] = manager.events(sessionId, after);
+    const backlog: IndexedEvent[] = manager.events(sessionId);
+    const prefix = backlog.splice(0, backlog.findLastIndex((event) => event.index <= after) + 1);
     const gap = manager.dropped(sessionId, after);
     const info = manager.get(sessionId);
     const live = info !== null && LIVE.has(info.status);
@@ -1584,6 +1666,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
     if (live) follower.follow(info);
     if (c.req.raw.signal.aborted) follower.close();
     return sse(c, state.turnDeps.pingMs, follower, async (send) => {
+      const sendEvent = sessionEventSender(send, runtime?.session ?? null, info?.runId, prefix);
       let last = after;
       if (gap !== null) {
         // часть запуска вытеснена из буфера: клиент узнаёт о пропуске, а не теряет его молча
@@ -1591,10 +1674,10 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       }
       for (const event of backlog) {
         last = event.index;
-        await send(approvalEvent(runtime?.session ?? null, relevel(event)));
+        await sendEvent(relevel(event));
         if (FINAL.has(event.event)) return;
       }
-      for (const event of pending) await send(approvalEvent(runtime?.session ?? null, event));
+      for (const event of pending) await sendEvent(event);
       if (info === null) return;
       if (!live) {
         const closing = backlog.length > 0 ? closingEvent(info, backlog) : null;
@@ -1610,7 +1693,7 @@ export function turnRoutes(app: Hono, state: ServerState): void {
           if (event.index <= last) continue;
           last = event.index;
         }
-        await send(approvalEvent(runtime?.session ?? null, relevel(event)));
+        await sendEvent(relevel(event));
         if (run && FINAL.has(event.event)) return;
       }
     });
@@ -1729,4 +1812,9 @@ export function turnRoutes(app: Hono, state: ServerState): void {
       tasks: state.runtimes.all().flatMap((r) => r.background.list().map(taskInfoWire)),
     }),
   );
+}
+
+/** Check at dispatch and again after waiting for capacity. No chat turn is created. */
+export function automationBusy(runtime: SessionRuntime, sessionId: string) {
+  return runtime.id !== sessionId || runtime.automationBusy;
 }

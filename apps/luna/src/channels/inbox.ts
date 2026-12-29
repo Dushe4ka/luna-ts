@@ -19,7 +19,14 @@ import {
 import { MAX_MESSAGE_FILES } from "@luna/protocol";
 import { MaterialParserError } from "../materials/process.ts";
 import type { ServerState } from "../server/app.ts";
+import type { ChannelPlannerContext } from "../server/planner-delivery.ts";
 import type { ChatScope } from "./agent.ts";
+import {
+  acceptChannelInput,
+  remainingRecipients,
+  type Subscriptions,
+  subscriptions,
+} from "./automations.ts";
 import { safeName, TelegramPolicy } from "./files.ts";
 import type { Telegram, TelegramEvent } from "./telegram.ts";
 import { INCOMING_LIMIT, type TelegramAttachment, TelegramError } from "./telegram-api.ts";
@@ -69,6 +76,7 @@ function metadata(file: TelegramAttachment, index: number) {
 }
 
 export interface InboxTarget {
+  channel?: ChannelPlannerContext;
   sessionId: string;
   scope: ChatScope;
   allowed: () => boolean;
@@ -78,6 +86,7 @@ export interface InboxTarget {
 }
 
 type Batch = {
+  durable?: string;
   key: string;
   binding: string;
   target: InboxTarget;
@@ -109,6 +118,112 @@ export class Inbox {
     private readonly bot: Pick<Telegram, "download" | "verifiedBinding">,
   ) {}
 
+  suspend() {
+    for (const batch of this.pending.values()) this.drop(batch);
+    for (const batch of this.active.keys()) batch.controller.abort();
+  }
+
+  recover(binding: string, resolve: (event: TelegramEvent, id: string) => InboxTarget | undefined) {
+    const store = this.state.log.channels();
+    for (const row of store.pendingBatches(binding)) {
+      const first = store.batchParts(row.batch)[0];
+      if (!first) continue;
+      const event: TelegramEvent = JSON.parse(first.payload);
+      const target = resolve(event, row.session);
+      if (!target?.channel || target.sessionId !== row.session) {
+        store.finishBatch(row.batch);
+        continue;
+      }
+      this.scheduleGroup(row.batch, binding, target);
+    }
+  }
+
+  private scheduleGroup(batchId: string, binding: string, target: InboxTarget) {
+    const store = this.state.log.channels();
+    const row = store.pendingBatches(binding).find((r) => r.batch === batchId);
+    if (!row || !target.channel) return;
+    const channel = target.channel;
+    const expected: Subscriptions = JSON.parse(row.targets);
+    if (channel.sessionId !== row.session || target.sessionId !== row.session) {
+      store.finishBatch(batchId);
+      return;
+    }
+    const parts = store
+      .batchParts(batchId)
+      .map(({ payload }): TelegramEvent => JSON.parse(payload));
+    const first = parts[0];
+    if (!first) return;
+    const key = JSON.stringify([binding, target.sessionId, first.threadId, batchId]);
+    const old = this.pending.get(key);
+    if (old) this.drop(old);
+    if (parts.length > MAX_MESSAGE_FILES || this.pending.size + this.active.size >= 16) {
+      store.finishBatch(batchId);
+      target.reply("Слишком много вложений. Отправьте группу заново.");
+      return;
+    }
+    const text =
+      parts
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join("\n") || "Вложения Telegram";
+    const files: Batch["files"] = [];
+    try {
+      for (const p of parts) if (p.attachment) files.push(metadata(p.attachment, files.length + 1));
+      if (text.length > 4096) throw new TelegramError("Слишком длинная подпись.");
+    } catch (error) {
+      store.finishBatch(batchId);
+      target.reply(problem(error));
+      return;
+    }
+    const prompt = {
+      binding,
+      id: first.id,
+      text,
+      at: first.at,
+      ...(first.threadId && { threadId: first.threadId }),
+    };
+    const current = () =>
+      target.allowed() &&
+      store.pendingBatches(binding).some((b) => b.batch === batchId) &&
+      !!remainingRecipients(channel, expected);
+    const batch: Batch = {
+      key,
+      binding,
+      files,
+      prompt,
+      album: batchId,
+      started: first.at,
+      controller: new AbortController(),
+      durable: batchId,
+      target: {
+        ...target,
+        allowed: current,
+        submit: (event, ids) => this.commit(channel, expected, target, event, ids, batchId),
+      },
+    };
+    this.pending.set(key, batch);
+    batch.timer = setTimeout(() => this.launch(batch), Math.max(0, row.due - Date.now()));
+  }
+
+  private commit(
+    channel: ChannelPlannerContext,
+    expected: Subscriptions,
+    target: InboxTarget,
+    event: TelegramEvent,
+    ids: string[],
+    batchId?: string,
+  ) {
+    return this.state.log.transaction(() => {
+      if (batchId && !this.state.log.channels().batchParts(batchId).length)
+        throw Error("stale_batch");
+      const chat = acceptChannelInput(channel, expected, event, ids);
+      if (chat && target.submit(event, ids) !== true)
+        throw new TelegramError("Не удалось принять задание чата.");
+      if (batchId) this.state.log.channels().finishBatch(batchId);
+      return true;
+    });
+  }
+
   hasPending() {
     return this.pending.size > 0 || this.active.size > 0;
   }
@@ -117,7 +232,16 @@ export class Inbox {
     const key = JSON.stringify([binding, sessionId, threadId]);
     let stopped = false;
     for (const batch of [...this.pending.values(), ...this.active.keys()]) {
-      if (batch.key === key && !batch.controller.signal.aborted) {
+      if (
+        (batch.key === key ||
+          (batch.durable &&
+            batch.binding === binding &&
+            batch.target.sessionId === sessionId &&
+            batch.prompt?.threadId === threadId)) &&
+        !batch.controller.signal.aborted
+      ) {
+        if (batch.durable && !batch.controller.signal.aborted)
+          this.state.log.channels().finishBatch(batch.durable);
         this.drop(batch);
         stopped = true;
       }
@@ -154,8 +278,11 @@ export class Inbox {
       if (
         (!binding || batch.binding === binding) &&
         (!sessionId || batch.target.sessionId === sessionId)
-      )
+      ) {
+        if (batch.durable && !batch.controller.signal.aborted)
+          this.state.log.channels().finishBatch(batch.durable);
         this.drop(batch);
+      }
     }
   }
 
@@ -171,6 +298,39 @@ export class Inbox {
     const { binding, threadId, attachment, at, id } = event;
     const text = event.text.trim();
     if (event.callback || (!attachment && (!text || text.startsWith("/")))) return false;
+    if (
+      target.channel &&
+      this.allowed(binding, target) &&
+      !text.startsWith("/") &&
+      Number.isFinite(at) &&
+      Math.abs(Date.now() - at) <= 15 * 60_000 &&
+      text.length <= 4096
+    ) {
+      const store = this.state.log.channels();
+      if (store.receivedPart(binding, id)) return true;
+      const expected = subscriptions(target.channel);
+      if (expected && (expected.targets.length || attachment?.albumId)) {
+        const groupKey = JSON.stringify([
+          id.split(":")[0],
+          expected.owner,
+          attachment?.albumId ?? id,
+        ]);
+        const batchId = store.receivePart(
+          binding,
+          id,
+          target.sessionId,
+          groupKey,
+          expected.targets.length ? JSON.stringify(expected) : undefined,
+          JSON.stringify(event),
+          Date.now(),
+          attachment?.albumId ? ALBUM_MS : 0,
+        );
+        if (batchId) {
+          this.scheduleGroup(batchId, binding, target);
+          return true;
+        }
+      }
+    }
     const receipt = JSON.stringify([binding, id]);
     if (this.seen.has(receipt)) return true;
     const key = JSON.stringify([binding, target.sessionId, threadId]);
@@ -343,6 +503,8 @@ export class Inbox {
     } catch (error) {
       if (!controller.signal.aborted && this.allowed(binding, target)) target.reply(problem(error));
     } finally {
+      if (batch.durable && !accepted && !controller.signal.aborted)
+        this.state.log.channels().finishBatch(batch.durable);
       release?.();
       if (!accepted)
         for (const id of ids) {

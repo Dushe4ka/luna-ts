@@ -10,6 +10,7 @@ import type { LunaConfig } from "./config/config.ts";
 import { mergeProviders, PROVIDERS } from "./config/providers.ts";
 import { roleAssignments } from "./config/roles.ts";
 import { isLocalUrl } from "./config/url.ts";
+import { type AutomationEnvironment, resolveEnvironment } from "./server/automation/environment.ts";
 
 /** Префикс сообщений об отказе в режиме «Без интернета». */
 export const OFFLINE_REFUSAL = "Luna is in offline mode ([network] offline = true): ";
@@ -69,4 +70,21 @@ export function offlineWarnings(cfg: LunaConfig, mcpCommands: string[]): string[
     if (warning) out.push(warning);
   }
   return out;
+}
+
+/** Окружение запуска доверенное. Ни проект, ни запись провайдера не задают режим. */
+export interface LocalContext {
+  env: Record<string, string | undefined>;
+  localOnly?: boolean;
+}
+
+export interface PlannerAccess {
+  env: LocalContext["env"];
+  environment: AutomationEnvironment;
+}
+
+export function openPlannerWithoutModel(ctx: LocalContext): PlannerAccess {
+  // ensureRunning и дочерний сервер должны независимо вычислить один отпечаток.
+  const env = ctx.localOnly ? { ...ctx.env, LUNA_PLUGIN_MODE: "local" } : ctx.env;
+  return { env, environment: resolveEnvironment({ env }) };
 }

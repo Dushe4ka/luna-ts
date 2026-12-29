@@ -1,0 +1,430 @@
+/* Общая сцена. Панели располагаются поверх неё и не меняют размеры графа. */
+.ae-work {
+  --ae-width: clamp(338px, 27cqw, 398px);
+  --ae-lane: 0px;
+  --ae-ease: cubic-bezier(0.18, 0.78, 0.18, 1);
+  --ae-line: color-mix(in srgb, var(--text-2) 24%, var(--ae-paper));
+  --ae-halo: color-mix(in srgb, var(--accent) 7%, transparent);
+  overflow: hidden;
+}
+.ae-work[data-panel="side"] {
+  --ae-lane: var(--ae-width);
+}
+.ae-work .ae-stage {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(
+      circle,
+      color-mix(in srgb, var(--text-2) 18%, transparent) 0.85px,
+      transparent 1.1px
+    ),
+    radial-gradient(ellipse 58% 62% at 46% 48%, var(--ae-halo), transparent),
+    radial-gradient(
+      ellipse 59% 60% at 22% 105%,
+      color-mix(in srgb, var(--ai) 6%, transparent),
+      transparent
+    );
+  background-size:
+    24px 24px,
+    100% 100%,
+    100% 100%;
+}
+.ae-stage:has(.ae-canvas, .ae-empty)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--star),
+    transparent 39%,
+    transparent 62%,
+    var(--star)
+  );
+  mask: url("./constellations.svg") center / cover no-repeat;
+  opacity: 0.52;
+}
+.ae-work .ae-toolbar {
+  justify-content: flex-start;
+  gap: 12px;
+  margin: 18px calc(20px + var(--ae-lane)) 4px 20px;
+}
+.ae-work .ae-switch,
+.ae-work .ae-zoom {
+  padding: 2px;
+  gap: 2px;
+}
+.ae-work fieldset.ae-placement {
+  margin: 0;
+  min-inline-size: 0;
+  flex-wrap: nowrap;
+}
+.ae-work .ae-switch button {
+  gap: 6px;
+  min-height: 40px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ae-work .ae-switch button[aria-pressed="true"] {
+  background: var(--ae-select);
+}
+.ae-work .ae-control {
+  box-shadow: var(--automation-toolbar-shadow);
+}
+.ae-work button.ae-help {
+  right: calc(var(--ae-lane) + 20px);
+  background: color-mix(in srgb, var(--ai) 6%, var(--ae-paper));
+  border-color: color-mix(in srgb, var(--ai) 28%, var(--ae-paper));
+}
+.ae-work button.ae-new {
+  min-width: 46px;
+  min-height: 46px;
+}
+.ae-work .ae-list.ae-steps {
+  margin-right: var(--ae-lane);
+}
+.ae-work .ae-board .ae-link > span {
+  background: var(--ae-paper);
+}
+.ae-work .ae-board .ae-link:is([aria-expanded="true"], :hover, :focus-visible) > span {
+  background: var(--accent);
+}
+.ae-cell .ae-tile {
+  --tone: var(--accent);
+  background: linear-gradient(
+    148deg,
+    color-mix(in srgb, var(--tone) 12%, var(--ae-card)),
+    color-mix(in srgb, var(--tone) 7%, var(--ae-card)) 54%,
+    color-mix(in srgb, var(--tone) 3%, var(--ae-paper))
+  );
+  border: 1px solid color-mix(in srgb, var(--tone) 30%, var(--ae-line));
+  border-radius: 22px;
+  box-shadow: var(--ae-card-shadow);
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+.ae-cell .ae-tile:has(.ae-planet, .ae-symbol[data-color="ai"]) {
+  --tone: var(--ai);
+}
+.ae-cell .ae-tile:has(.ae-symbol[data-color="success"]) {
+  --tone: var(--success);
+}
+.ae-cell .ae-tile:has(.ae-symbol[data-color="warning"]) {
+  --tone: var(--warning);
+}
+.ae-cell .ae-symbol[data-symbol="tg"] {
+  border-radius: 50%;
+  background: var(--telegram-badge);
+  width: 44px;
+  height: 44px;
+}
+.ae-cell .ae-symbol[data-symbol="tg"] svg {
+  width: 26px;
+  height: 26px;
+  color: white;
+}
+.ae-work > :is(.ae-inspector, .ae-pane) {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 2;
+  width: var(--ae-width);
+  box-shadow: var(--automation-panel-shadow);
+}
+.ae-work.ae-compact > :is(.ae-inspector, .ae-catalog) {
+  inset: var(--panel-top, 74px) auto auto var(--panel-left, 12px);
+  width: min(342px, calc(100% - 24px));
+  height: auto;
+  max-height: calc(100% - 84px);
+  border-radius: 20px;
+  border: 1px solid var(--ae-line);
+  box-shadow: var(--shadow-2);
+  background: var(--ae-paper);
+  overflow: hidden;
+  transform-origin: left var(--panel-origin, center);
+}
+.ae-work.ae-compact > .ae-catalog {
+  height: min(455px, calc(100% - 84px));
+}
+.ae-work.ae-compact > [data-anchor="left"] {
+  transform-origin: right var(--panel-origin, center);
+}
+.ae-work .ae-settings {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  max-height: inherit;
+}
+.ae-compact .ae-settings {
+  border: 0;
+  max-height: none;
+}
+.ae-step-head,
+.ae-step-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 14px 16px;
+}
+.ae-step-head {
+  border-bottom: 1px solid var(--border);
+  padding-inline: 20px 10px;
+}
+.ae-step-icon {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  background: var(--ae-hover);
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+}
+.ae-step-head input[aria-label] {
+  background: transparent;
+  border: 1px solid transparent;
+  min-width: 0;
+  flex: 1;
+  letter-spacing: -0.02em;
+  font-size: var(--fs-16);
+  font-weight: 610;
+  padding-inline: 6px;
+  text-overflow: ellipsis;
+}
+.ae-step-head input[aria-label]::placeholder {
+  color: var(--text);
+}
+.ae-step-head input[aria-label]:hover {
+  background: var(--ae-hover);
+}
+.ae-step-head input[aria-label]:focus {
+  background: var(--bg);
+  border-color: var(--accent);
+}
+.ae-settings > .ae-step-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 16px 18px 22px 21px;
+}
+.ae-step-content > * {
+  flex: none;
+  min-width: 0;
+}
+.ae-settings .ae-parent {
+  justify-content: flex-start;
+  padding: 0 4px;
+  font-size: var(--fs-13);
+  gap: 8px;
+  color: var(--text-2);
+  margin-block: -4px;
+}
+.ae-parent bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.ae-step-content :is(.ae-extras, .ae-routing) > summary {
+  padding-inline: 0;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.ae-step-content .ae-extras {
+  border-top: 1px solid var(--border);
+  margin-top: -11px;
+}
+.ae-step-content .ae-remove {
+  color: var(--danger);
+}
+.ae-settings .ae-replace {
+  color: var(--accent);
+  background: var(--ae-select);
+}
+.ae-step-foot {
+  border-top: 1px solid var(--border);
+  padding: 12px 16px;
+}
+.ae-step-foot:empty {
+  display: none;
+}
+.ae-settings .ae-step-foot button {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  justify-content: flex-start;
+  font-size: var(--fs-13);
+  background: var(--ae-card);
+  border: 1px solid var(--ae-line);
+}
+.ae-step-foot button > :where(span) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ae-settings .ae-step-foot button:where(:enabled:hover) {
+  border-color: var(--accent);
+}
+.ae-compact .ae-step-head {
+  padding: 9px 10px 9px 16px;
+}
+.ae-compact .ae-step-icon {
+  width: 34px;
+  height: 34px;
+}
+.ae-compact .ae-step-content {
+  gap: 10px;
+  padding: 13px 16px 6px;
+}
+.ae-compact .ae-step-content > details:not([open]),
+.ae-compact .ae-parent {
+  display: none;
+}
+.ae-compact .ae-step-foot {
+  padding: 8px 16px 13px;
+  border-top: none;
+}
+.ae-compact .ae-step-foot button {
+  background: var(--ae-select);
+  color: var(--accent);
+  justify-content: center;
+  border-color: transparent;
+}
+.ae-compact .ae-step-foot button:enabled:hover {
+  border-color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .ae-work > :is(.ae-inspector, .ae-pane) {
+    animation: ae-slide-in 0.21s var(--ae-ease);
+  }
+  :root:not([data-motion="reduce"]) .ae-work.ae-compact > :is(.ae-inspector, .ae-catalog) {
+    animation: ae-card-in 0.17s var(--ae-ease);
+  }
+  :root:not([data-motion="reduce"]) .ae-work .ae-step-content {
+    animation: ae-appear 0.15s ease-out;
+  }
+  :root:not([data-motion="reduce"]) .ae-work .ae-control button,
+  :root:not([data-motion="reduce"]) .ae-work .ae-step-foot button {
+    transition:
+      color 0.12s,
+      background-color 0.14s,
+      border-color 0.16s;
+  }
+}
+@keyframes ae-slide-in {
+  from {
+    opacity: 0.2;
+    transform: translateX(14px);
+  }
+}
+@keyframes ae-card-in {
+  from {
+    opacity: 0;
+    transform: scale(0.976);
+  }
+}
+@keyframes ae-appear {
+  from {
+    opacity: 0.55;
+  }
+}
+@container editor (max-width: 1090px) {
+  .ae-work .ae-toolbar {
+    gap: 8px;
+    margin-inline: 12px calc(12px + var(--ae-lane));
+  }
+  .ae-work .ae-new span {
+    display: none;
+  }
+  .ae-work button.ae-new {
+    padding-inline: 6px;
+  }
+}
+@container editor (max-width: 945px) {
+  .ae-work .ae-switch button span {
+    display: none;
+  }
+  .ae-work .ae-placement svg {
+    display: none;
+  }
+  .ae-work .ae-switch button {
+    padding-inline: 6px;
+  }
+}
+@container editor (max-width: 849px) {
+  .ae-work[data-panel="side"] .ae-placement button {
+    font-size: 0;
+    gap: 0;
+    padding: 0;
+  }
+  .ae-work[data-panel="side"] .ae-placement svg {
+    display: inline;
+  }
+  .ae-work .ae-toolbar {
+    gap: 4px;
+  }
+}
+@container editor (max-width: 719px) {
+  .ae-work[data-panel] {
+    --ae-lane: 0px;
+  }
+  .ae-work > .ae-shade {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    background: var(--automation-overlay);
+    border: 0;
+    border-radius: 0;
+  }
+  .ae-work > :is(.ae-inspector, .ae-pane) {
+    inset: auto 0 0;
+    width: 100%;
+    height: min(88%, 730px);
+    max-height: 92%;
+    border-radius: 20px 20px 0 0;
+    box-shadow: var(--shadow-2);
+    overflow: hidden;
+  }
+  .ae-work .ae-settings {
+    border-radius: inherit;
+    max-height: none;
+  }
+  .ae-work .ae-toolbar {
+    margin: 8px;
+    gap: 3px;
+  }
+  .ae-work .ae-switch button span {
+    display: inline;
+  }
+  .ae-work .ae-step-head {
+    padding-block: 8px;
+  }
+  .ae-work .ae-step-head input {
+    font-size: var(--fs-16);
+  }
+  .ae-work .ae-step-foot {
+    padding-block: 10px;
+  }
+}
+@container editor (max-width: 485px) {
+  .ae-work .ae-switch button span {
+    display: none;
+  }
+  .ae-work .ae-switch button svg {
+    display: block;
+  }
+  .ae-work button.ae-help {
+    right: 8px;
+  }
+}
+@media (hover: none) {
+  .ae-work .ae-switch button {
+    min-height: 44px;
+  }
+}

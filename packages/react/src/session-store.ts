@@ -1,4 +1,4 @@
-import { AnswerSources } from "@luna/protocol";
+import { AnswerSources, AutomationSuggestion } from "@luna/protocol";
 /**
  * Состояние ленты одной сессии, не зависящее от рендерера: перенос `_LiveReply`,
  * `render_history` и обработки событий `ChatPane` из Python TUI (`luna/tui/chat.py`).
@@ -28,6 +28,7 @@ import {
   type TurnEvent,
   type Usage,
   UserHistoryMessage,
+  UserQuestion,
 } from "@luna/protocol";
 import { readable } from "./errors.ts";
 import { frameScheduler, type Scheduler } from "./scheduler.ts";
@@ -52,6 +53,9 @@ export type Item =
       runId?: string;
       name: string;
       preview: string;
+      /** Принятый ответ ask_user. Пустой массив означает явный пропуск. */
+      answers?: readonly string[];
+      suggestion?: AutomationSuggestion;
       documentPath?: string;
       status: "running" | "ok" | "failed";
       detail: string;
@@ -126,6 +130,7 @@ export interface SendTurnOptions extends MaterialSendOptions {
   /** Перечитать конфигурацию агента после хода (эффект `reload_after_turn`, `/init`). */
   reloadAfter?: boolean;
   /** Отправить сводку дословно, без раскрытия упоминаний. */
+  automationSuggestions?: boolean;
   literalSummary?: boolean;
   /** Ожидаемый reviewId или null для сессии без привязки. */
   expectedProfile?: string | null;
@@ -200,6 +205,31 @@ function errorText(err: unknown): string {
 const isNoticeLevel = (value: unknown): value is NoticeLevel =>
   typeof value === "string" && (NOTICE_LEVELS as readonly string[]).includes(value);
 
+function questionAnswers(value: unknown): string[] | undefined {
+  if (typeof value !== "object" || value === null) return;
+  if ("skipped" in value && value.skipped === true) return [];
+  if (
+    "answers" in value &&
+    Array.isArray(value.answers) &&
+    value.answers.length &&
+    value.answers.every((v) => typeof v === "string")
+  ) {
+    return [...value.answers];
+  }
+}
+
+/** Старые серверы передают только первую строку JSON результата, иногда обрезанную. */
+function historyAnswers(message: Record<string, unknown>): string[] | undefined {
+  const answers = questionAnswers(message);
+  if (answers) return answers;
+  if (typeof message.detail !== "string" || !message.detail.startsWith("{")) return;
+  try {
+    return questionAnswers(JSON.parse(message.detail));
+  } catch {
+    return;
+  }
+}
+
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
 /** Значки статуса задачи в строке списка дел (Python `_apply_event`, `todos`). */
@@ -265,6 +295,9 @@ export class SessionStore {
   private watchUntil = 0;
   /** Подтверждения, пришедшие вне хода: финал хода их не снимает, и наоборот. */
   private readonly watchApprovals = new Set<string>();
+  /** Запуск, которому принадлежат карточки. У фоновых запросов без index его нет. */
+  private readonly approvalRuns = new WeakMap<ApprovalRequest, string>();
+  private currentRunId: string | undefined;
   private disposed = false;
   private directRunId: string | undefined;
 
@@ -319,12 +352,14 @@ export class SessionStore {
     } catch (err) {
       if (stale()) return;
       this.resetFeed();
+      this.restoreQuestionTools();
       this.push({ kind: "system", id: this.id(), text: `⚠ ${errorText(err)}` });
       return;
     }
     if (stale()) return;
     this.resetFeed();
     for (const m of messages) this.items.push(this.historyItem(m));
+    this.restoreQuestionTools();
     this.changed();
   }
 
@@ -425,6 +460,9 @@ export class SessionStore {
         signal: abort.signal,
         ...(opts.images ? { images: opts.images } : {}),
         ...(opts.reloadAfter ? { reloadAfter: true } : {}),
+        ...(opts.automationSuggestions === undefined
+          ? {}
+          : { automationSuggestions: opts.automationSuggestions }),
         ...(opts.literalSummary === undefined ? {} : { literalSummary: opts.literalSummary }),
         ...(opts.expectedProfile === undefined ? {} : { expectedProfile: opts.expectedProfile }),
         ...(opts.materialIds === undefined ? {} : { materialIds }),
@@ -470,6 +508,11 @@ export class SessionStore {
         err.code === "session_busy";
       if (!started && busyConflict) {
         result = { status: "rejected", error: err };
+      } else if (
+        this.approvals.some((a) => a.name === "ask_user" && !this.watchApprovals.has(a.call_id))
+      ) {
+        // Ход уже принят. Предлагать повторную отправку сообщения опасно.
+        this.notice("warn", "Связь прервалась. Вопрос сохранён, повторять запрос не нужно.");
       } else if (!replay) {
         this.fail(errorText(err));
         if (
@@ -540,20 +583,48 @@ export class SessionStore {
   /** Ответить на подтверждение; решённый запрос уходит из `approvals`. После `dispose` — no-op. */
   async decide(callId: string, decision: WireDecision): Promise<void> {
     if (this.disposed) return;
+    const request = this.approvals.find((a) => a.call_id === callId);
+    const question = request?.name === "ask_user";
+    const at = question ? this.running.get(callId) : undefined;
+    const id = at === undefined ? undefined : this.items[at]?.id;
+    if (question && (decision.type === "approve" || (decision.type === "edit" && decision.always)))
+      return;
     try {
       await this.client.decide(this.sessionId, callId, decision);
     } catch (err) {
       if (this.disposed) return;
+      if (err instanceof ServerError && err.status === 404 && request) {
+        // Ответ мог прийти после смены хода. Не удаляем новую карточку с тем же ID.
+        if (this.approvals.includes(request)) this.expireApproval(request);
+        return;
+      }
       // не доставлено: запрос остаётся, его можно решить снова
       this.push({
         kind: "notice",
         id: this.id(),
         level: "warn",
-        text: `Решение не принято: ${errorText(err)}`,
+        text: question
+          ? `Не удалось отправить ответ. ${errorText(err)}`
+          : `Решение не принято: ${errorText(err)}`,
       });
       return;
     }
-    this.dropApproval(callId);
+    if (this.disposed) return;
+    // tool_finished может обогнать HTTP-ответ, а следующий ход повторно использовать call_id.
+    if (at !== undefined) {
+      const item = this.items[at];
+      const answers =
+        decision.type === "reject"
+          ? []
+          : decision.type === "edit"
+            ? questionAnswers(decision.args)
+            : undefined;
+      if (answers && item?.kind === "tool" && item.id === id && item.name === "ask_user") {
+        this.items[at] = { ...item, answers };
+        this.changed();
+      }
+    }
+    if (request && this.approvals.includes(request)) this.dropApproval(callId);
   }
 
   /**
@@ -624,6 +695,7 @@ export class SessionStore {
   apply(event: TurnEvent): void {
     switch (event.event) {
       case "turn_started":
+        this.reconcileRun(event.run_id);
         this.closeAssistant();
         this.turnStart = this.items.length;
         this.turnAuthor = event.author;
@@ -640,6 +712,10 @@ export class SessionStore {
         this.addThought(event.text);
         break;
       case "tool_started": {
+        const suggestion =
+          event.name === "suggest_automation"
+            ? AutomationSuggestion.safeParse(event.args).data
+            : undefined;
         const path = outputDocumentPath(event.name, event.args);
         this.dropThought();
         this.closeAssistant();
@@ -652,8 +728,12 @@ export class SessionStore {
           ...(this.turnAuthor ? { author: this.turnAuthor } : {}),
           ...(event.run_id ? { runId: event.run_id } : {}),
           name: event.name,
+          ...(suggestion ? { suggestion } : {}),
           ...(path ? { documentPath: path } : {}),
-          preview: event.args_preview,
+          preview:
+            event.name === "ask_user"
+              ? (UserQuestion.safeParse(event.args).data?.question ?? event.args_preview)
+              : event.args_preview,
           status: "running",
           detail: "",
           startedAt: this.now(),
@@ -665,7 +745,8 @@ export class SessionStore {
         this.finishTool(event.call_id, event.ok, event.detail);
         break;
       case "approval_needed":
-        this.addApprovals(event.value.action_requests);
+        if (typeof event.run_id === "string") this.reconcileRun(event.run_id);
+        this.addApprovals(event);
         break;
       case "todos":
         this.todos = event.todos;
@@ -753,6 +834,9 @@ export class SessionStore {
   /** Событие вне хода: только подтверждения и фоновые задачи (Python `_watch`). */
   private applyOutOfTurn(event: TurnEvent): void {
     switch (event.event) {
+      case "turn_started":
+        this.reconcileRun(event.run_id);
+        return;
       case "approval_needed":
       case "background_done":
         this.origin = "watch";
@@ -764,15 +848,21 @@ export class SessionStore {
         return;
       case "tool_started":
       case "tool_finished":
+        if (event.event === "tool_finished" && event.name === "ask_user") {
+          this.apply(event);
+          return;
+        }
         // уже решённое подтверждение в повторе не спрашивается
         if (this.dropApproval(event.call_id)) this.changed();
         return;
       case "turn_done":
       case "error":
-      case "cancelled":
+      case "cancelled": {
         // конец чужого запуска снимает только его подтверждения, не подтверждения нашего хода
-        if (this.clearApprovals("watch")) this.changed();
+        const cleared = this.clearApprovals("watch");
+        if (this.finishWithoutResult("questions") || cleared) this.changed();
         return;
+      }
       default:
         return;
     }
@@ -837,6 +927,11 @@ export class SessionStore {
         };
       }
       case "tool": {
+        const answers = m.name === "ask_user" && m.ok ? historyAnswers(m) : undefined;
+        const suggestion =
+          m.ok === true && m.name === "suggest_automation"
+            ? AutomationSuggestion.safeParse(m.suggestion).data
+            : undefined;
         const author = m.author ? TurnAuthor.safeParse(m.author).data : undefined;
         return {
           kind: "tool",
@@ -846,8 +941,10 @@ export class SessionStore {
           callId: str(m.call_id),
           ...(typeof m.run_id === "string" ? { runId: m.run_id } : {}),
           name: str(m.name),
+          ...(suggestion ? { suggestion } : {}),
           ...(typeof m.document_path === "string" ? { documentPath: m.document_path } : {}),
-          preview: str(m.args_preview),
+          preview: (m.name === "ask_user" && str(m.question)) || str(m.args_preview),
+          ...(answers ? { answers } : {}),
           status: m.ok === true ? "ok" : "failed",
           detail: str(m.detail),
         };
@@ -926,16 +1023,78 @@ export class SessionStore {
     }
   }
 
+  /** При потере tool_finished успешный decide уже подтверждает ответ или явный пропуск. */
+  private finishWithoutResult(scope: "questions" | "all"): boolean {
+    let changed = false;
+    for (const [callId, at] of this.running) {
+      const item = this.items[at];
+      if (item?.kind !== "tool") continue;
+      const question = item.name === "ask_user";
+      if (scope === "questions" && !question) continue;
+      if (question && this.approvals.some((a) => a.call_id === callId)) continue;
+      if (question && item.answers !== undefined) {
+        this.finishTool(callId, true, item.answers.length ? "Ответ получен" : "Вопрос пропущен");
+      } else {
+        this.finishTool(callId, false, INTERRUPTED);
+      }
+      changed = true;
+    }
+    return changed;
+  }
+
   private notice(level: NoticeLevel, text: string): void {
     this.closeAssistant();
     this.items.push({ kind: "notice", id: this.id(), level, text });
   }
 
-  private addApprovals(requests: readonly ApprovalRequest[]): void {
+  /** При смене буфера /events предыдущий запуск уже не пришлёт tool_finished. */
+  private reconcileRun(runId: string | undefined): void {
+    const previous = this.currentRunId;
+    this.currentRunId = runId;
+    if (!runId) return;
+    for (const request of this.approvals) {
+      const owner = this.approvalRuns.get(request);
+      if (owner && owner !== runId) this.expireApproval(request);
+    }
+    if (previous && previous !== runId && this.finishWithoutResult("questions")) this.changed();
+  }
+
+  private expireApproval(request: ApprovalRequest): void {
+    if (request.name === "ask_user") this.finishTool(request.call_id, false, INTERRUPTED);
+    this.dropApproval(request.call_id);
+  }
+
+  private addApprovals(event: Extract<TurnEvent, { event: "approval_needed" }>): void {
+    const requests = event.value.action_requests;
+    const inRun = typeof event.index === "number" || typeof event.run_id === "string";
     const known = new Set(this.approvals.map((a) => a.call_id));
     const fresh = requests.filter((r) => !known.has(r.call_id));
-    if (this.origin === "watch") for (const r of fresh) this.watchApprovals.add(r.call_id);
-    if (fresh.length > 0) this.approvals = [...this.approvals, ...fresh];
+    for (const request of fresh) {
+      if (this.origin === "watch") this.watchApprovals.add(request.call_id);
+      if (this.currentRunId && (inRun || request.name === "ask_user"))
+        this.approvalRuns.set(request, this.currentRunId);
+    }
+    if (fresh.length > 0) {
+      this.approvals = [...this.approvals, ...fresh];
+      this.restoreQuestionTools();
+    }
+  }
+
+  /** В истории ещё нет результата, а наблюдатель не повторяет tool_started в ленту. */
+  private restoreQuestionTools(): void {
+    for (const request of this.approvals) {
+      if (request.name !== "ask_user" || this.running.has(request.call_id)) continue;
+      this.running.set(request.call_id, this.items.length);
+      this.items.push({
+        kind: "tool",
+        id: this.id(),
+        callId: request.call_id,
+        name: request.name,
+        preview: UserQuestion.safeParse(request.args).data?.question ?? request.description,
+        status: "running",
+        detail: "",
+      });
+    }
   }
 
   /** Убрать подтверждение по `call_id`; true, если оно было. */
@@ -967,17 +1126,26 @@ export class SessionStore {
 
   /**
    * Конец потока хода (Python `_LiveReply.stop`): мысли и открытый блок закрываются, а
-   * инструменты без `tool_finished` становятся `failed` с деталью «прервано». Подтверждения
-   * хода снимаются и без финального события (решать их уже некому); пришедшие вне хода
-   * остаются.
+   * незавершённые инструменты закрываются с учётом принятого ответа. Открытый ask_user
+   * остаётся у наблюдателя: сервер ждёт, а attach начнёт уже после approval_needed.
    */
   private finishTurn(rejectedEchoId?: string): void {
     this.dropThought();
     this.closeAssistant();
+    for (const request of this.approvals) {
+      if (request.name === "ask_user") this.watchApprovals.add(request.call_id);
+    }
     this.clearApprovals("turn");
-    for (const callId of [...this.running.keys()]) this.finishTool(callId, false, INTERRUPTED);
-    if (rejectedEchoId !== undefined)
-      this.items = this.items.filter((i) => i.id !== rejectedEchoId);
+    this.finishWithoutResult("all");
+    if (rejectedEchoId !== undefined) {
+      const removed = this.items.findIndex((item) => item.id === rejectedEchoId);
+      if (removed >= 0) {
+        this.items.splice(removed, 1);
+        for (const [callId, at] of this.running) {
+          if (at > removed) this.running.set(callId, at - 1);
+        }
+      }
+    }
     this.turnAbort = null;
     this.busy = false;
     this.changed();

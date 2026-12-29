@@ -1,14 +1,24 @@
 import { createHash } from "node:crypto";
-import { type EventLog, MaterialStoreError } from "@luna/core";
+import { DOCUMENT_LIMIT, type EventLog, IMAGE_LIMIT, MaterialStoreError } from "@luna/core";
 import { OcrResult, OcrSelection, OcrSettings, OcrSource, type OcrStatus } from "@luna/protocol";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { ServerState } from "./app.ts";
 import { uploadBytes } from "./materials.ts";
 import { checkSource, countPages, type Evidence } from "./ocr-input.ts";
-import { busy, invalid, LocalPack, limit, OcrFailure, type OcrPolicy } from "./ocr-pack.ts";
+import {
+  busy,
+  invalid,
+  LocalPack,
+  limit,
+  OcrFailure,
+  type OcrPolicy as PackPolicy,
+} from "./ocr-pack.ts";
 
-export type { OcrPolicy };
+export interface OcrPolicy extends PackPolicy {
+  /** Доверенный локальный растеризатор хоста. Без него PDF недоступен для OCR автоматизаций. */
+  readonly renderPdf?: (bytes: Buffer, page: number, signal: AbortSignal) => Promise<Uint8Array>;
+}
 
 interface Ticket {
   sessionId: string;
@@ -35,6 +45,7 @@ async function pngBytes(request: Request, signal: AbortSignal, max: number) {
 
 export class OcrService {
   private readonly pack: LocalPack;
+  private readonly renderPdf: OcrPolicy["renderPdf"];
   private readonly canSave: boolean;
   private readonly tickets = new Map<string, Ticket>();
   private readonly counts = new Map<string, number>();
@@ -50,6 +61,7 @@ export class OcrService {
     policy: OcrPolicy = {},
   ) {
     this.pack = new LocalPack(env, policy);
+    this.renderPdf = policy.renderPdf;
     this.canSave = policy.canSave !== false;
   }
   private get store() {
@@ -87,7 +99,11 @@ export class OcrService {
     for (const job of this.jobs.values()) job.controller.abort();
     await Promise.allSettled([...this.jobs.values()].map((job) => job.done));
   }
-  private job<T>(id: string, request: Request, work: (signal: AbortSignal) => Promise<T>) {
+  private job<T>(
+    id: string,
+    request: Pick<Request, "signal">,
+    work: (signal: AbortSignal) => Promise<T>,
+  ) {
     if (this.stopping || this.changing || this.jobs.has(id) || (id && this.jobs.size >= 3))
       throw busy();
     const controller = new AbortController();
@@ -130,6 +146,55 @@ export class OcrService {
     const key = (revision: string, page: number) =>
       ocrCacheKey(revision, page, settings.languages, sha256);
     return { ...settings, sha256, key };
+  }
+
+  /** Только локальные байты из Workspace. Пробный запуск не заполняет кеш чата.
+   * Для PDF растеризацию предоставляет доверенный хост, как при выборе страницы. */
+  automation(id: string, renderPdf = this.renderPdf, checkAccess?: () => void) {
+    return (bytes: Buffer, format: "pdf" | "png" | "jpeg", page: number, signal: AbortSignal) =>
+      this.job(id, { signal }, async (activeSignal) => {
+        activeSignal.throwIfAborted();
+        checkAccess?.();
+        if (bytes.byteLength > (format === "pdf" ? DOCUMENT_LIMIT : IMAGE_LIMIT)) throw limit();
+        const { languages, sha256 } = await this.active().catch((error) => {
+          if (error instanceof OcrFailure && packErrors.has(error.code))
+            throw new OcrFailure("ocr_unavailable", "Локальный комплект OCR недоступен.");
+          throw error;
+        });
+        activeSignal.throwIfAborted();
+        const type = format === "pdf" ? "application/pdf" : `image/${format}`;
+        if (
+          !Number.isSafeInteger(page) ||
+          page < 1 ||
+          page > (await countPages([bytes], type, activeSignal))
+        )
+          throw invalid();
+        const { createOcrProvider, OCR_MAX_PIXELS } = await import("../materials/ocr/provider.ts");
+        activeSignal.throwIfAborted();
+        checkAccess?.();
+        let png: Uint8Array;
+        if (format === "pdf") {
+          if (!renderPdf)
+            throw new OcrFailure("ocr_unavailable", "Нет локального обработчика страниц PDF.");
+          png = await renderPdf(bytes, page, activeSignal);
+        } else {
+          png = await new Bun.Image(bytes, { maxPixels: OCR_MAX_PIXELS }).png().bytes();
+        }
+        activeSignal.throwIfAborted();
+        checkAccess?.();
+        const provider = createOcrProvider({
+          enabled: true,
+          packPath: this.pack.path,
+          trustedSha256: [sha256],
+        });
+        const { text, lowConfidence } = await provider.recognize(
+          { page, png },
+          languages,
+          activeSignal,
+        );
+        activeSignal.throwIfAborted();
+        return { text, lowConfidence };
+      });
   }
   pages(state: ServerState, id: string, source: OcrSource, request: Request) {
     return this.job(id, request, async (signal) => {

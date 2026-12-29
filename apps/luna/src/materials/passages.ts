@@ -9,6 +9,7 @@ import {
   pySlice,
   type Session,
   type SourceLedger,
+  type TurnCapabilities,
 } from "@luna/core";
 import {
   csvRecords,
@@ -42,9 +43,14 @@ export function acceptedReading(
 }
 
 /** Та же оценка, что у компактора. Запрос только собирается локально. */
-export function attachmentBudget(agent: Agent, session: Session, pending?: Message): number {
+export function attachmentBudget(
+  agent: Agent,
+  session: Session,
+  pending?: Message,
+  turn: TurnCapabilities = {},
+): number {
   const { provider, model, modelOverrides } = agent;
-  const request = agent.request(session);
+  const request = agent.request(session, { turn });
   const known = session.state.get(`context_window:${JSON.stringify([provider.name, model])}`);
   const catalog = lookup(model, modelOverrides, null, provider.name).contextWindow;
   const window = typeof known === "number" ? Math.min(known, catalog) : catalog;

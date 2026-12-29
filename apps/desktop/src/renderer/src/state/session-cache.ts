@@ -16,8 +16,16 @@ export const MAX_STORES = 12;
 export const sessionKey = (sessionId: string, workdir: string): string =>
   `${sessionId}\n${workdir}`;
 
+export interface QuestionDraft {
+  callId: string;
+  text: string;
+  selected: string[];
+}
+
 interface Entry {
   store: SessionStore;
+  /** Один открытый ask_user на сессию. Удаляется вместе с записью кэша. */
+  questionDraft?: QuestionDraft;
   /** Когда задачу последний раз открывали (счётчик, не время). */
   viewed: number;
   /** История загружена хотя бы раз. */
@@ -67,6 +75,16 @@ export class SessionCache {
   /** Хранилище задачи без открытия (снимок прежнего клиента и т. п.). */
   peek(key: string): SessionStore | null {
     return this.entries.get(key)?.store ?? null;
+  }
+
+  questionDraft(key: string, callId: string): QuestionDraft | undefined {
+    const draft = this.entries.get(key)?.questionDraft;
+    return draft?.callId === callId ? draft : undefined;
+  }
+
+  saveQuestionDraft(key: string, draft: QuestionDraft): void {
+    const entry = this.entries.get(key);
+    if (entry && !this.disposedFlag) entry.questionDraft = draft;
   }
 
   // Быстрый фоновый запуск может целиком пройти между двумя кадрами /stream.
@@ -156,6 +174,7 @@ export class SessionCache {
     this.disposedFlag = true;
     this.current = null;
     for (const entry of this.entries.values()) {
+      delete entry.questionDraft;
       entry.unsubscribe();
       entry.store.dispose();
     }
@@ -168,6 +187,13 @@ export class SessionCache {
    * вызывается уже после уведомления.
    */
   private onChange(key: string): void {
+    const current = this.entries.get(key);
+    if (current?.questionDraft) {
+      const { callId } = current.questionDraft;
+      const { approvals } = current.store.getSnapshot();
+      if (!approvals.some((a) => a.name === "ask_user" && a.call_id === callId))
+        delete current.questionDraft;
+    }
     queueMicrotask(() => {
       const entry = this.entries.get(key);
       if (entry === undefined || this.disposedFlag || this.current === key) return;

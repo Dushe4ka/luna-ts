@@ -2,14 +2,17 @@
 // Мастер первого запуска (спека «Мастер первого запуска»): модель → «Работать без интернета?»
 // → «Открыть папку» или «Начать в Личном». Показывается вместо «Мастерской», пока модель не
 // настроена; сам Esc его не закрывает.
-import type { LunaClient } from "@luna/client";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type LunaClient, ServerError } from "@luna/client";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LunaBridge } from "../../../shared/bridge.ts";
 import { needsWizard, type StartTarget } from "../state/firstRun.ts";
 import { errorText, useSettings } from "../state/settings.ts";
+import { Planner } from "./Planner.tsx";
 import { type Outcome, OutcomeLine } from "./settings/controls.tsx";
 import { OFFLINE_EFFECTS } from "./settings/Offline.tsx";
 import { ProviderForm } from "./settings/ProviderForm.tsx";
+
+const PERSONAL_DIR_CHANGED = "Личная папка изменилась. Откройте планировщик ещё раз.";
 
 const STEPS = [
   {
@@ -37,11 +40,33 @@ interface WizardProps {
   onDone: (target: StartTarget) => void;
 }
 
+// Чат с черновиками без реплик отсутствует в общем списке сессий.
+async function openPersonalPlanner(client: LunaClient, dir: string) {
+  const key = `luna.planner.session:${dir}`;
+  const id = window.localStorage.getItem(key);
+  if (id && /^[a-zA-Z0-9_-]+$/.test(id)) {
+    try {
+      await client.sessionSchedules(id);
+      return id;
+    } catch (error) {
+      if (!(error instanceof ServerError && error.status === 404)) throw error;
+    }
+  }
+  const created = await client.createPersonalSession({ expectedPersonalDir: dir });
+  window.localStorage.setItem(key, created.id);
+  return created.id;
+}
+
 export function Wizard({ client, bridge, onDone }: WizardProps) {
   const { settings, error, patch } = useSettings(client);
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const [outcome, setOutcome] = useState<Outcome>(null);
 
+  const [plannerSession, setPlannerSession] = useState<string | null>(null);
+  const [configureModel, setConfigureModel] = useState(false);
+  const plannerRoot = useRef<HTMLDivElement>(null);
+  const plannerButton = useRef<HTMLButtonElement>(null);
+  const lastSession = useRef<{ dir: string | null; id: string } | null>(null);
   const [busy, setBusy] = useState(false);
   // «Сохранить и продолжить» нажато: шаг сменится, как только модель окажется настроенной
   // (ключ сохраняется отдельно, и настройки перечитываются уже после ответа на сохранение)
@@ -50,11 +75,15 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
   const title = useRef<HTMLHeadingElement>(null);
 
   // смена шага уводит фокус на заголовок: читалка экрана называет новый шаг
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `step` — повод перенести фокус
   useLayoutEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0;
-    title.current?.focus({ preventScroll: true });
-  }, [step]);
+    if (plannerSession !== null) {
+      plannerRoot.current?.querySelector<HTMLInputElement>('input[type="search"]')?.focus();
+      return;
+    }
+    if (lastSession.current && step === 0) plannerButton.current?.focus();
+    else title.current?.focus({ preventScroll: true });
+  }, [step, plannerSession]);
 
   const go = (next: typeof step) => {
     setOutcome(null);
@@ -104,6 +133,51 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
       return { kind: "task", id: made.id, workdir: made.workdir };
     });
 
+  async function openPlanner() {
+    if (!client || busy) return;
+    setBusy(true);
+    setOutcome(null);
+    try {
+      // Папка могла смениться в другом окне, в том числе после отказа при создании.
+      const dir = (await client.getSettings()).personal_dir ?? null;
+      const id = dir
+        ? await openPersonalPlanner(client, dir)
+        : lastSession.current?.dir === dir
+          ? lastSession.current.id
+          : (await client.createPersonalSession()).id;
+      // Пока проверяли сохранённый ID или ждали ответ о создании, папка могла смениться.
+      const currentDir = (await client.getSettings()).personal_dir ?? null;
+      if (currentDir !== dir) {
+        setOutcome({ kind: "error", text: PERSONAL_DIR_CHANGED });
+        return;
+      }
+      setConfigureModel(false);
+      lastSession.current = { dir, id };
+      setPlannerSession(id);
+    } catch (error) {
+      setOutcome({
+        kind: "error",
+        text:
+          error instanceof ServerError && error.code === "personal_dir_changed"
+            ? PERSONAL_DIR_CHANGED
+            : "Не удалось открыть планировщик. Проверьте локальный сервер Luna.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  // Не опрашивать сохранённый сервер до первого изменения формы. Сам клиент
+  // общий с другими окнами, его методы и транспорт не изменяем.
+  const formClient = useMemo(() => {
+    if (!client || configureModel) return client;
+    return new Proxy(client, {
+      get(target, key) {
+        if (key === "providerModels") return async () => null;
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }, [client, configureModel]);
   const configured = settings !== null && !needsWizard(settings);
 
   useEffect(() => {
@@ -113,6 +187,34 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
     setStep(1);
   }, [advance, configured, step]);
 
+  if (plannerSession !== null) {
+    const close = () => setPlannerSession(null);
+    const setupChat = () => {
+      setOutcome({ kind: "error", text: "Для работы в чате сначала настройте модель." });
+      close();
+    };
+    return (
+      <div ref={plannerRoot} className="wizard" data-platform={bridge.platform}>
+        <div className="wizard-drag" aria-hidden="true" />
+        {client ? (
+          <Planner
+            client={client}
+            sessionId={plannerSession}
+            onClose={close}
+            onAsk={setupChat}
+            onOpenChat={setupChat}
+          />
+        ) : (
+          <div className="wizard__viewport">
+            <p role="status">Связь с Luna прервана.</p>
+            <button type="button" className="btn" onClick={close}>
+              К настройке
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="wizard" data-platform={bridge.platform}>
       <div className="wizard-drag" aria-hidden="true" />
@@ -153,13 +255,26 @@ export function Wizard({ client, bridge, onDone }: WizardProps) {
           {step === 0 && (
             <>
               <div className="st-fields">
-                <ProviderForm
-                  client={client}
-                  settings={settings}
-                  patch={patch}
-                  saveLabel="Сохранить и продолжить"
-                  onSaved={() => setAdvance(true)}
-                />
+                <button
+                  type="button"
+                  className="btn"
+                  ref={plannerButton}
+                  style={{ minHeight: 44, height: "auto", whiteSpace: "normal" }}
+                  disabled={busy || client === null || advance}
+                  onClick={() => void openPlanner()}
+                >
+                  Открыть планировщик без модели
+                </button>
+                <OutcomeLine outcome={outcome} />
+                <div className="st-fields" onChangeCapture={() => setConfigureModel(true)}>
+                  <ProviderForm
+                    client={busy ? null : formClient}
+                    settings={settings}
+                    patch={patch}
+                    saveLabel="Сохранить и продолжить"
+                    onSaved={() => setAdvance(true)}
+                  />
+                </div>
                 {advance && !configured && (
                   <p className="st-hint" role="status">
                     Чтобы продолжить, сохраните ключ API — без него облачная модель не ответит.

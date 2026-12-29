@@ -174,12 +174,15 @@ async function body(response: Response, signal: AbortSignal, xml: boolean) {
   }
 }
 
-async function request(
+/** Общая проверка DNS и привязка соединения к проверенному IP для чтения страниц и API. */
+export async function fetchPublic(
   url: URL,
-  cache: Validators,
+  headers: Headers,
   signal: AbortSignal,
   allowUrl: ScanOptions["allowUrl"],
+  write?: { method: "POST" | "PUT" | "PATCH" | "DELETE"; body?: string; submit: () => boolean },
 ) {
+  url = sourceUrl(url.href);
   signal.throwIfAborted();
   if (!allowed(url, allowUrl)) throw new EventProblem(FORBIDDEN);
   const host = hostname(url);
@@ -196,22 +199,35 @@ async function request(
     if (!allowed(url, allowUrl)) throw new EventProblem(FORBIDDEN);
   }
 
-  const headers = new Headers({
-    host: url.host,
-    accept:
-      "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/xml, text/xml, text/plain",
-  });
-  if (cache.etag) headers.set("If-None-Match", cache.etag);
-  if (cache.modified) headers.set("If-Modified-Since", cache.modified);
   signal.throwIfAborted();
-  const response = await directFetch(fetch, target.href, {
-    method: "GET",
+  headers.set("host", url.host);
+  // Фиксируем отправку только после проверки DNS, непосредственно перед fetch.
+  if (write && !write.submit()) throw new EventProblem(FORBIDDEN);
+  return directFetch(fetch, target.href, {
+    method: write?.method ?? "GET",
+    ...(write?.body === undefined ? {} : { body: write.body }),
     headers,
     credentials: "omit",
     keepalive: false,
     signal,
     ...(isIP(host) ? {} : { tls: { serverName: host } }),
   });
+}
+
+async function request(
+  url: URL,
+  cache: Validators,
+  signal: AbortSignal,
+  allowUrl: ScanOptions["allowUrl"],
+) {
+  const headers = new Headers({
+    accept:
+      "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/xml, text/xml, text/plain",
+  });
+  if (cache.etag) headers.set("If-None-Match", cache.etag);
+  if (cache.modified) headers.set("If-Modified-Since", cache.modified);
+  signal.throwIfAborted();
+  const response = await fetchPublic(url, headers, signal, allowUrl);
   try {
     signal.throwIfAborted();
     const next = validators(response.headers.get("etag"), response.headers.get("last-modified"));

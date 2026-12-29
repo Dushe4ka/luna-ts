@@ -11,8 +11,11 @@ import { useCanvas } from "../canvas/context.ts";
 import { useChatSchedules } from "../components/ChatSchedules.tsx";
 import type { DocumentActions } from "../components/Documents.tsx";
 import { Feed } from "../components/Feed.tsx";
+import { Icon } from "../components/Icon.tsx";
 import { MessageActionsContext } from "../components/MessageActions.tsx";
+import { QuestionDock } from "../components/QuestionCard.tsx";
 import { ThreadContext } from "../components/TurnTrail.tsx";
+import { useChatAutomations } from "../components/useChatAutomations.tsx";
 import { useMessageActions } from "../components/useMessageActions.ts";
 import { isCustomServerDown } from "../lib/model-error.ts";
 import { format as previewFormat } from "../preview/sources.ts";
@@ -80,6 +83,8 @@ function useCanvasRefresh(sessionId: string, { live, view: { items, busy } }: Se
 }
 
 export function Chat({
+  onQuestion,
+  openAutomation,
   threadNav,
   showAllSteps,
   orbSource,
@@ -108,6 +113,46 @@ export function Chat({
   });
   useCanvasRefresh(sessionId, session);
   const { view, decide } = session;
+  const question = view.approvals.find((request) => request.name === "ask_user");
+  const asking = !readOnly && question !== undefined;
+  const [stopError, setStopError] = useState<typeof question>();
+  const [stopping, setStopping] = useState<typeof question>();
+
+  async function stopQuestion() {
+    if (!client || !session.live || !question || stopping === question) return;
+    setStopError(undefined);
+    if (view.busy) return session.cancel();
+    setStopping(question);
+    try {
+      if ((await client.cancel(sessionId)) === false) setStopError(question);
+    } catch {
+      setStopError(question);
+    } finally {
+      setStopping((current) => (current === question ? undefined : current));
+    }
+  }
+
+  useEffect(() => {
+    if (!asking || !onQuestion) return;
+    onQuestion(sessionId);
+    return () => onQuestion(null);
+  }, [asking, onQuestion, sessionId]);
+  const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  const composerHost = useRef<HTMLDivElement>(null);
+  const wasAsking = useRef(false);
+  useEffect(() => {
+    if (wasAsking.current && !asking && document.activeElement === document.body) {
+      composerHost.current?.querySelector<HTMLTextAreaElement>(".composer__input")?.focus();
+    }
+    wasAsking.current = asking;
+  }, [asking]);
+  const automationCards = useChatAutomations(
+    view.items,
+    readOnly ? null : client,
+    sessionId,
+    hasChangesTab ? workdir : null,
+    openAutomation,
+  );
   const scheduleCards = useChatSchedules(
     client,
     sessionId,
@@ -270,31 +315,67 @@ export function Chat({
     <section ref={section} className="chat" aria-label="Задача">
       <ThreadContext.Provider value={threadNav ?? null}>
         <MessageActionsContext.Provider value={actions}>
-          <Feed
-            scheduleCards={scheduleCards}
-            busy={working}
-            showAllSteps={showAllSteps ?? false}
-            sessionId={sessionId}
-            documents={documentActions}
-            items={view.items}
-            approvals={view.approvals}
-            thinking={thinking}
-            activeAuthor={view.activeAuthor}
-            offline={client === null}
-            locked={!session.live}
-            readOnly={readOnly}
-            pending={pending}
-            onDecide={onDecide}
-            onLink={onLink}
-            status={note ?? progress}
-            errorHint={errorHint}
-            fileExists={checkFile}
-          />
+          <QuestionDock.Provider value={{ host: dock, cache, sessionKey: key }}>
+            <Feed
+              scheduleCards={
+                automationCards
+                  ? (id) => (
+                      <>
+                        {scheduleCards?.(id)}
+                        {automationCards(id)}
+                      </>
+                    )
+                  : scheduleCards
+              }
+              busy={working}
+              showAllSteps={showAllSteps ?? false}
+              sessionId={sessionId}
+              documents={documentActions}
+              items={view.items}
+              approvals={view.approvals}
+              thinking={thinking}
+              activeAuthor={view.activeAuthor}
+              offline={client === null}
+              locked={!session.live}
+              readOnly={readOnly}
+              pending={pending}
+              onDecide={onDecide}
+              onLink={onLink}
+              status={note ?? progress}
+              errorHint={errorHint}
+              fileExists={checkFile}
+            />
+          </QuestionDock.Provider>
         </MessageActionsContext.Provider>
       </ThreadContext.Provider>
       <div className="chat__bottom">
         {feedback}
-        {composer?.(session)}
+        {asking && stopError === question && (
+          <p role="alert" className="message-error">
+            Не удалось остановить задачу. Попробуйте ещё раз.
+          </p>
+        )}
+        {asking && (
+          <div className="question__dock">
+            <div ref={setDock} className="question__host" />
+            <button
+              type="button"
+              className="composer__btn composer__btn--stop"
+              aria-label="Стоп"
+              title="Стоп"
+              disabled={!client || !session.live || stopping === question}
+              onClick={() => void stopQuestion()}
+            >
+              <Icon name="stop" />
+            </button>
+          </div>
+        )}
+        {/* Не размонтируем черновик и вложения, пока ответ идёт через decide. */}
+        {composer && (
+          <div ref={composerHost} hidden={asking}>
+            {composer(session)}
+          </div>
+        )}
       </div>
     </section>
   );

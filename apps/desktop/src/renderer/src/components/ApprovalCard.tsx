@@ -7,6 +7,7 @@ import { memo, type ReactNode, useEffect, useId, useRef, useState } from "react"
 import type { DecisionKind } from "../state/session.ts";
 import { DiffView, diffLines } from "./DiffView.tsx";
 import { Icon } from "./Icon.tsx";
+import { QuestionCard } from "./QuestionCard.tsx";
 
 const str = (value: unknown): string =>
   typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value);
@@ -143,7 +144,14 @@ export interface ApprovalCardProps {
   onDecide: (callId: string, kind: DecisionKind) => void;
 }
 
-export const ApprovalCard = memo(function ApprovalCard({
+export const ApprovalCard = memo(function ApprovalCard(props: ApprovalCardProps): ReactNode {
+  if (props.request.name === "ask_user") {
+    return <QuestionCard key={props.request.call_id} {...props} />;
+  }
+  return <ActionCard {...props} />;
+});
+
+function ActionCard({
   request,
   disabled,
   readOnly,
@@ -247,4 +255,4 @@ export const ApprovalCard = memo(function ApprovalCard({
       )}
     </fieldset>
   );
-});
+}

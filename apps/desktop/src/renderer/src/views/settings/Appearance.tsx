@@ -1,11 +1,13 @@
 /** @jsxImportSource react */
 // Оформление окна хранится в localStorage, фоновый режим и автозапуск — в main.
+
 import { useId, useState } from "react";
 import type { LunaBridge } from "../../../../shared/bridge.ts";
 import { ConstellationBackground } from "../../components/ConstellationBackground.tsx";
 import type { Density } from "../../lib/constellation.ts";
 import { OrbSettings, type OrbView } from "../../orb/OrbSettings.tsx";
 import type { AppearanceApi } from "../../state/appearance.ts";
+import { setSuggestAutomations, suggestAutomations } from "../../state/automationSuggestions.ts";
 import type { ThemeMode } from "../../state/theme.ts";
 import { BackgroundControls } from "./BackgroundControls.tsx";
 import { SectionHead, Switch } from "./controls.tsx";
@@ -40,6 +42,7 @@ export function Appearance({
 }: AppearanceProps) {
   const ids = useId();
   const [view, show] = useState<OrbView | "window">("window");
+  const [offers, setOffers] = useState(suggestAutomations);
   const panel = view !== "window" && view !== "icon";
   return (
     <section className="st-panel" aria-labelledby={`${ids}-title`}>
@@ -104,6 +107,15 @@ export function Appearance({
                 hint="Без анимаций; фон — один неподвижный кадр."
                 checked={appearance.reduceMotion}
                 onChange={(reduceMotion) => setAppearance({ reduceMotion })}
+              />
+              <Switch
+                label="Предлагать автоматизации в чате"
+                hint="Если выключить, Луна предложит схему только по вашей просьбе."
+                checked={offers}
+                onChange={(value) => {
+                  setOffers(value);
+                  setSuggestAutomations(value);
+                }}
               />
               {bridge?.backgroundGet && bridge.backgroundSet && bridge.platform !== "linux" && (
                 <BackgroundControls

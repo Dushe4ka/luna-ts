@@ -6,6 +6,7 @@ import {
   type Message,
   messageText,
   resultText,
+  type ToolResultBlock,
   type TurnEvent,
   toolCalls,
   userMessage,
@@ -67,8 +68,13 @@ export function estimateTokens(request: ModelRequest): number {
   return Math.floor(chars / 4) + images * IMAGE_TOKENS;
 }
 
-function render(messages: readonly Message[], previous: string | null): string {
+function render(
+  messages: readonly Message[],
+  previous: string | null,
+  maxTokens: number,
+): string | undefined {
   const lines = previous ? [`<previous summary>\n${previous}\n</previous summary>`] : [];
+  let firstAnswer: number | undefined;
   for (const m of messages) {
     if (m.role === "user") lines.push(`USER: ${messageText(m)}`);
     else if (m.role === "assistant") {
@@ -81,18 +87,20 @@ function render(messages: readonly Message[], previous: string | null): string {
       for (const r of m.content) {
         if (r.type !== "tool_result") continue;
         const flag = r.is_error ? " (error)" : "";
-        lines.push(`TOOL RESULT ${r.name}${flag}: ${pySlice(resultText(r), 0, 2000)}`);
+        const body = resultText(r);
+        const answer = r.name === "ask_user";
+        if (answer) firstAnswer ??= lines.length;
+        lines.push(`TOOL RESULT ${r.name}${flag}: ${answer ? body : pySlice(body, 0, 2000)}`);
       }
     }
   }
-  return lines.join("\n\n");
-}
-
-/** Последняя часть `transcript` в пределах `maxTokens` (символы ÷ 4). */
-function trimTranscript(transcript: string, maxTokens: number): string {
+  const transcript = lines.join("\n\n");
   const limitChars = maxTokens * 4;
-  if (pyLen(transcript) <= limitChars) return transcript;
+  const length = pyLen(transcript);
+  if (length <= limitChars) return transcript;
   const budget = Math.max(limitChars - pyLen(OMITTED_MARKER), 0);
+  // Не фиксируем сводку, если из её входа исчезнет хотя бы часть ответа.
+  if (firstAnswer !== undefined && pyLen(lines.slice(firstAnswer).join("\n\n")) > budget) return;
   if (budget === 0) return pySlice(OMITTED_MARKER, 0, limitChars);
   return OMITTED_MARKER + pySlice(transcript, -budget);
 }
@@ -110,6 +118,11 @@ export function knownWindow(
   return typeof reported === "number" ? Math.min(catalog, reported) : catalog;
 }
 
+/** Ответ пользователя неделим, в том числе при повторе после отказа провайдера. */
+function canShorten(block: Message["content"][number]): block is ToolResultBlock {
+  return block.type === "tool_result" && block.name !== "ask_user";
+}
+
 /** Сокращаем только текст результатов в копии запроса. Пары вызов–результат остаются целыми. */
 export function fitToolResults(request: ModelRequest, budget: number): ModelRequest {
   const excess = estimateTokens(request) - budget;
@@ -121,7 +134,7 @@ export function fitToolResults(request: ModelRequest, budget: number): ModelRequ
   let removable = 0;
   for (const message of request.messages) {
     for (const block of message.content) {
-      if (block.type !== "tool_result") continue;
+      if (!canShorten(block)) continue;
       for (const part of block.content) {
         if (part.type === "text") removable += Math.max(0, pyLen(part.text) - minimum);
       }
@@ -152,10 +165,7 @@ export function fitToolResults(request: ModelRequest, budget: number): ModelRequ
     if (changed || (request.maxTokens ?? 0) > 256) {
       const lean = { ...request, messages };
       const newest =
-        latest?.content.reduce(
-          (n, b) => (b.type === "tool_result" ? n + pyLen(resultText(b)) : n),
-          0,
-        ) ?? 0;
+        latest?.content.reduce((n, b) => (canShorten(b) ? n + pyLen(resultText(b)) : n), 0) ?? 0;
       const needed = Math.max(
         0,
         estimateTokens(lean) - Math.floor(Math.max(0, newest - 720) / 4) - budget,
@@ -173,7 +183,7 @@ export function fitToolResults(request: ModelRequest, budget: number): ModelRequ
   const messages = request.messages.map((message) => ({
     ...message,
     content: message.content.map((block) => {
-      if (block.type !== "tool_result") return block;
+      if (!canShorten(block)) return block;
       const content = block.content.map((part) => {
         if (part.type !== "text") return part;
         const available = pyLen(part.text) - minimum;
@@ -383,13 +393,16 @@ export class Compactor {
       yield notice("warn", "compaction failed: no room for the transcript");
       return;
     }
-    const transcript = trimTranscript(
-      render(
-        old.map((e) => e.message),
-        previous,
-      ),
+    const transcript = render(
+      old.map((e) => e.message),
+      previous,
       limit,
     );
+    if (transcript === undefined) {
+      if (automatic) state.set("compaction_backoff", entryCount());
+      yield notice("warn", "Ответ не помещается в контекст сводки. История сохранена целиком.");
+      return;
+    }
     const request: ModelRequest = {
       model: summarizeModel,
       system: SUMMARY_PROMPT,

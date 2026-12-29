@@ -12,6 +12,7 @@ import {
 } from "@luna/protocol";
 import { ACCESS_LABELS } from "../../access.ts";
 import { eventDetails, semanticNotice } from "../../extensions/schedule-event.ts";
+import { automationMenu } from "./automations.ts";
 import { type Host, type Option, UserIssue } from "./host.ts";
 import {
   editCondition,
@@ -20,6 +21,8 @@ import {
   previewEvent,
   previewLabel,
 } from "./planner-event.ts";
+
+type PlannerHost = Host & { withoutModel?: boolean };
 
 const deliveryNames = {
   local: "В чат Luna",
@@ -174,7 +177,7 @@ async function setRoute(
 }
 
 /** Только входные поля. Правка времени не меняет адрес, notify или точный срок других задач. */
-async function edit(h: Host, task?: ScheduledTask) {
+async function edit(h: PlannerHost, task?: ScheduledTask) {
   let draft: ScheduleInput;
   if (task) {
     const { title, text, rule, zone, miss, notify, delivery, kind } = task;
@@ -182,8 +185,9 @@ async function edit(h: Host, task?: ScheduledTask) {
   } else {
     const kind = await h.pick("Создать в текущем чате", [
       ["reminder", "Напоминание"],
-      ["agent", "Задача агенту"],
+      ...(h.withoutModel ? [] : [["agent", "Задача агенту"] as const]),
     ]);
+    if (h.withoutModel && kind === "agent") return;
     if (kind !== "agent" && kind !== "reminder") return;
     const title = await h.input("Название · до 100 символов");
     if (!title) return;
@@ -211,7 +215,7 @@ async function edit(h: Host, task?: ScheduledTask) {
     ];
     const blockedWeb = event?.source.type === "web" && (h.closed || h.offline);
     if (event) {
-      if (!blockedWeb) {
+      if (!blockedWeb && !(h.withoutModel && event.condition.type === "semantic")) {
         options.push(["preview", previewLabel(event)], ["condition", "Изменить условие"]);
       }
     } else options.push(["zone", `Часовой пояс · ${draft.zone}`]);
@@ -301,7 +305,7 @@ async function openChat(h: Host, sessionId: string) {
   h.open(row.workdir, row.id);
 }
 
-async function history(h: Host, rows: ScheduleRun[]) {
+async function history(h: PlannerHost, rows: ScheduleRun[]) {
   if (!rows.length) return h.notice("В журнале пока нет запусков.");
   const id = await h.pick(
     "Журнал запусков",
@@ -319,7 +323,7 @@ async function history(h: Host, rows: ScheduleRun[]) {
   if (d?.telegram && !h.closed && !h.offline)
     lines.push(`Telegram · ${deliveryStatus[d.telegram]}`);
   const actions: Option[] = [
-    ["open", "Открыть чат"],
+    ...(h.withoutModel ? [] : [["open", "Открыть чат"] as const]),
     ["detail", "Подробнее"],
   ];
   if (
@@ -353,18 +357,19 @@ async function boundAccount(h: Host, task: ScheduledTask) {
   if (target?.binding === task.binding.id) return target.account;
 }
 
-async function manageTask(h: Host, task: ScheduledTask) {
+async function manageTask(h: PlannerHost, task: ScheduledTask) {
   const account = await boundAccount(h, task);
   const available = !external(task.delivery) || !!account;
   const recipientLabel = available ? account : "получатель недоступен";
   const actions: Option[] = [
-    ["open", "Открыть чат"],
+    ...(h.withoutModel ? [] : [["open", "Открыть чат"] as const]),
     ["view", "Показать задание и получателя"],
   ];
   if (!task.running) {
-    if (task.state !== "done") actions.push(["edit", operations.edit]);
+    if (task.state !== "done" && !(h.withoutModel && task.kind === "agent"))
+      actions.push(["edit", operations.edit]);
     if (task.state === "active") actions.push(["pause", operations.pause]);
-    if (available) {
+    if (available && !(h.withoutModel && task.kind === "agent")) {
       if (task.state === "draft") actions.push(["approve", operations.approve]);
       if (task.state === "paused") actions.push(["resume", operations.resume]);
       if (task.state === "active") actions.push(["run", operations.run]);
@@ -410,8 +415,10 @@ async function manageTask(h: Host, task: ScheduledTask) {
   }
 }
 
-export async function planner(h: Host) {
+export async function planner(h: PlannerHost) {
   const data = await h.client.planner();
+  // До явного выбора сценариев не запрашиваем их список даже с включённым флагом.
+  const enabled = h.env.LUNA_AUTOMATIONS_V1 === "1";
   let filter = "all";
   for (;;) {
     const tasks = data.tasks.filter((t) => filter === "all" || (t.delivery ?? "local") === filter);
@@ -436,8 +443,10 @@ export async function planner(h: Host) {
       ["history", "Журнал запусков"],
       ["filter", "Фильтр по получателю"],
       ...rows,
+      ...(enabled ? [["automations", "Сценарии"] as const] : []),
     ]);
     if (chosen === null) return;
+    if (enabled && chosen === "automations") return automationMenu(h, h.sessionId);
     if (chosen === "history") return history(h, data.history);
     if (chosen === "new") return edit(h);
     if (chosen === "filter") {

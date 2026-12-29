@@ -13,6 +13,7 @@ import { Bubble, type ErrorHint } from "./Bubble.tsx";
 import { type DocumentActions, useDocuments } from "./Documents.tsx";
 import { authorGroups, FeedTurn, groupItems, ReplyFrame, type Row, WorkLine } from "./FeedTurn.tsx";
 import { prepareReply } from "./Markdown.tsx";
+import { QuestionHistory } from "./QuestionCard.tsx";
 import type { SourceLinks } from "./SourceLink.tsx";
 import { ToolSummary } from "./ToolSummary.tsx";
 import { TurnTrail } from "./TurnTrail.tsx";
@@ -86,6 +87,16 @@ export function Feed({
     thinking ||
     (last?.kind === "assistant" && !last.done) ||
     (last?.kind === "tool" && last.status === "running");
+  const question = approvals.find((request) => request.name === "ask_user");
+  const asking =
+    question &&
+    items.findLast(
+      (item) =>
+        item.kind === "tool" &&
+        item.name === "ask_user" &&
+        item.status === "running" &&
+        item.callId === question.call_id,
+    );
   const active = busy || working || approvals.length > 0;
   const replies = useDocuments(items, documents, prepare, working);
   const rows = groupItems(items);
@@ -121,7 +132,33 @@ export function Feed({
     if (scroller.current) stick.current = !moving && atBottom(scroller.current);
   }, []);
 
+  const questionCard = question && (
+    <ApprovalCard
+      key={`${sessionId ?? ""}:${question.call_id}`}
+      request={question}
+      readOnly={readOnly}
+      disabled={offline || locked || pending.has(question.call_id)}
+      autoFocus
+      hint={
+        offline
+          ? "Нет связи с Luna. Ответить можно после переподключения."
+          : locked
+            ? "Восстанавливаю связь…"
+            : pending.has(question.call_id)
+              ? "Отправляю…"
+              : null
+      }
+      onDecide={onDecide}
+    />
+  );
+
   function renderRow(row: Row, step: number | "folded" | undefined, answerId?: string) {
+    const tool = row.kind === "tools" ? row.items[0] : undefined;
+    if (tool?.name === "ask_user") {
+      if (tool === asking) return questionCard;
+      if (tool.status === "running" && !tool.answers) return null;
+      return <QuestionHistory key={tool.id} item={tool} />;
+    }
     const folded = step === "folded";
     if (folded && row.kind === "item" && !replies.has(row.key)) return null;
     return row.kind === "tools" ? (
@@ -168,7 +205,12 @@ export function Feed({
         stick.current = atBottom(event.currentTarget);
       }}
     >
-      <div className="feed__thread" role="log" aria-label="Лента задачи" aria-busy={working}>
+      <div
+        className="feed__thread"
+        role="log"
+        aria-label="Лента задачи"
+        aria-busy={working && !question}
+      >
         {groups.map((group) => {
           const tail = group === groups.at(-1);
           return (
@@ -177,7 +219,7 @@ export function Feed({
                 group={group}
                 live={tail && active}
                 thinking={tail && thinking && last?.kind !== "user"}
-                awaitingApproval={tail && approvals.length > 0}
+                awaitingApproval={tail && (question ? "question" : approvals.length > 0)}
                 showAllSteps={showAllSteps}
                 renderRow={renderRow}
                 onToggle={afterToggle}
@@ -192,19 +234,23 @@ export function Feed({
             <WorkLine activity="Обдумываю запрос" />
           </ReplyFrame>
         )}
-        {approvals.map((request, index) => (
-          <div key={request.call_id} className="feed__row feed__row--wide">
-            <ApprovalCard
-              request={request}
-              readOnly={readOnly}
-              disabled={offline || locked || pending.has(request.call_id)}
-              autoFocus={index === 0}
-              hint={offline ? "Нет связи с Luna — решить можно после переподключения." : null}
-              fileExists={fileExists}
-              onDecide={onDecide}
-            />
-          </div>
-        ))}
+        {question && !asking && <ReplyFrame author={activeAuthor}>{questionCard}</ReplyFrame>}
+        {approvals.map(
+          (request, index) =>
+            request.name !== "ask_user" && (
+              <div key={request.call_id} className="feed__row feed__row--wide">
+                <ApprovalCard
+                  request={request}
+                  readOnly={readOnly}
+                  disabled={offline || locked || pending.has(request.call_id)}
+                  autoFocus={!question && index === 0}
+                  hint={offline ? "Нет связи с Luna — решить можно после переподключения." : null}
+                  fileExists={fileExists}
+                  onDecide={onDecide}
+                />
+              </div>
+            ),
+        )}
       </div>
       {status !== null && (
         <p className="feed__status" role="status">

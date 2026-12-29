@@ -1,6 +1,7 @@
 /** @jsxImportSource react */
 import type { Item } from "@luna/react";
 import { createContext, type Ref, useEffect, useState } from "react";
+import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { Icon } from "./Icon.tsx";
 import "./message-actions.css";
 
@@ -11,6 +12,7 @@ export interface MessageActions {
   edit: (item: UserItem, text: string) => Promise<void>;
   fork: (item: UserItem) => Promise<void>;
   versions: (item: UserItem) => {
+    automation?: { file: boolean; create: () => Promise<void> };
     index: number;
     total: number;
     select: (index: number) => void;
@@ -73,6 +75,10 @@ export function MessageControls({
   onEdit: () => void;
   onFork?: (() => void) | undefined;
 }) {
+  const [review, setReview] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const automation = versions?.automation;
   if (!text && !onFork) return null;
   return (
     <div className="message-controls">
@@ -103,6 +109,60 @@ export function MessageControls({
       )}
       <div className="message-tools">
         {text && <CopyMessage text={text} />}
+        {automation && (
+          <button
+            type="button"
+            aria-label="Создать автоматизацию"
+            title="Создать автоматизацию"
+            disabled={disabled || saving}
+            onClick={() => {
+              setFailed(false);
+              setReview(true);
+            }}
+          >
+            <Icon name="calendar" size={17} />
+          </button>
+        )}
+        {automation && review && (
+          <ConfirmDialog
+            title="Создать автоматизацию?"
+            confirmLabel="Создать черновик"
+            confirmDisabled={disabled || saving || failed}
+            onCancel={() => {
+              if (!saving) setReview(false);
+            }}
+            onConfirm={async () => {
+              if (saving || failed || disabled) return;
+              setSaving(true);
+              try {
+                await automation.create();
+                setReview(false);
+              } catch {
+                setFailed(true);
+              } finally {
+                setSaving(false);
+              }
+            }}
+            message={
+              <>
+                <strong>
+                  {automation.file ? "Обработка файла" : "Повторить поручение"} · Вручную
+                </strong>
+                <p>
+                  В черновике будут два шага — ручной запуск и заготовка поручения. Уточните{" "}
+                  {automation.file ? "файл" : "входные данные"}, дату, действия и получателя на
+                  схеме.
+                </p>
+                <p>Текст чата и разрешения не переносятся. Модель не запускается.</p>
+                {failed && (
+                  <p role="alert">
+                    Не удалось подтвердить создание. Проверьте черновики в планировщике.
+                  </p>
+                )}
+              </>
+            }
+          />
+        )}
         {onFork && (
           <>
             <button

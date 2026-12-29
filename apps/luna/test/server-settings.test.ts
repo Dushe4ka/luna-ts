@@ -429,3 +429,16 @@ test("result проверяет адрес по политике даже при
   env.LUNA_PLUGIN_MODE = "local";
   expect(await check(url)).toEqual({ allowed: false });
 });
+
+test("нагрузка автоматизаций сохраняется отдельно от лимита модели", async () => {
+  const before = await get();
+  expect(before.automation_capacity).toEqual({ mode: "balanced" });
+  expect((await patch({ automation_capacity: { mode: "custom", limit: 0 } })).ok).toBe(false);
+  expect((await patch({ automation_capacity: { mode: "custom", limit: 7 } })).ok).toBe(true);
+  expect(await get()).toMatchObject({
+    automation_capacity: { mode: "custom", limit: 7 },
+    max_concurrent: before.max_concurrent,
+  });
+  expect((await patch({ automation_capacity: { mode: "eco" } })).ok).toBe(true);
+  expect((await get()).automation_capacity).toEqual({ mode: "eco" });
+});

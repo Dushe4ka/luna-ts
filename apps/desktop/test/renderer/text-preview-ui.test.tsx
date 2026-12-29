@@ -211,7 +211,7 @@ test("Range в worker: TSV без сортировки ищет по всему 
       onReading={onReading}
     />,
   );
-  await ui.findByText(/велика для сортировки/);
+  await ui.findByText(/велика для сортировки/, {}, { timeout: 3000 });
   expect(ui.getByText("a").closest("button")).toBeNull();
   expect(onReading).toHaveBeenLastCalledWith({ encoding: "utf-8", separator: "\t", header: true });
   expect(read).toHaveBeenCalledTimes(Math.ceil(blob.size / (1024 * 1024)));

@@ -226,3 +226,17 @@ export function nextSchedule(rule: ScheduleRule, zone: string, after: number): n
   }
   throw new Error("Нет подходящей даты и времени для следующего запуска. Проверьте расписание.");
 }
+
+/** Первый срок «Каждые» строго после after. Точка отсчёта может быть предыдущим плановым сроком. */
+export function nextInterval(anchor: number, seconds: number, after = anchor): number {
+  checkInstant(anchor);
+  checkInstant(after);
+  if (!Number.isSafeInteger(seconds) || seconds < 1) {
+    throw new Error("Укажите интервал в целых положительных секундах.");
+  }
+  const period = seconds * 1000;
+  const elapsed = Math.max(0, after - anchor);
+  const at = anchor + (Math.floor(elapsed / period) + 1) * period;
+  checkInstant(at);
+  return at;
+}

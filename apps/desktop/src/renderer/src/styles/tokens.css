@@ -33,6 +33,11 @@
   /* Чат: ширина ленты, пузыря и матовое стекло подложек. */
   --chat-max: 760px;
   --bubble-max: min(82%, 620px);
+  --automation-preview-backdrop: rgb(4 8 17 / 0.6);
+  --automation-overlay: #03061352;
+  --automation-toolbar-shadow: 0 3px 7px -5px #0004;
+  --automation-panel-shadow: -8px 0 24px -21px #0008;
+  --telegram-badge: linear-gradient(150deg, #49bdff, #1a90d4);
   --glass-blur: blur(14px) saturate(1.2);
 
   --control-h: 40px;
@@ -44,6 +49,7 @@
 :root,
 [data-theme='dark'] {
   color-scheme: dark;
+  --ae-card-shadow: 0 12px 26px -13px rgb(2 4 10 / 0.6), 0 3px 5px -2px rgb(0 0 0 / 0.15);
   --bg: #0b0d14;
   --bg-2: #10131e;
   --surface: rgb(22 26 38 / 0.72);
@@ -81,6 +87,7 @@
 /* Рассвет: бледно-сиреневое небо, акцент того же голубого тона, затемнённый для контраста. */
 [data-theme='light'] {
   color-scheme: light;
+  --ae-card-shadow: 0 11px 22px -12px rgb(49 58 125 / 0.24), 0 2px 4px -2px rgb(49 58 125 / 0.1);
   --bg: #f6f3fb;
   --bg-2: #ece7f6;
   --surface: rgb(255 255 255 / 0.72);

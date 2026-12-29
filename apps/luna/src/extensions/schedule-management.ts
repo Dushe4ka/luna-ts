@@ -38,7 +38,7 @@ schedules. For an event edit use flat fields like condition_text, interval_secon
 or pattern. Set condition=always to remove a filter. When changing source, give
 the new source and its fields. Do not delete and recreate. If stale, list again.
 Respect rejection. Preserve delivery when editing. Never add Telegram without an explicit request.
-There is no chat tool to run a task immediately. Refer to the planner button.
+For an immediate run of a legacy schedule use the planner button. Never use change_schedule for a run.
 `;
 
 export interface ScheduleReview {

@@ -8,9 +8,10 @@ import {
 } from "../extensions/schedule-event.ts";
 import type { ServerState } from "../server/app.ts";
 import type { ChannelScheduleAction } from "../server/planner.ts";
+import { handleAutomation } from "./automations.ts";
 import type { ChannelContext } from "./context.ts";
 import { safeReply } from "./files.ts";
-import { type Button, shortTitle } from "./menu.ts";
+import { automationsButton, type Button, shortTitle } from "./menu.ts";
 
 const PAGE_TEXT_LIMIT = 3300;
 const TTL = 15 * 60_000;
@@ -219,6 +220,7 @@ function list(ctx: ChannelContext, page: number, filter: ScheduledTask["state"] 
   }
   if (!rows.length) lines.push("Нет доступных расписаний.");
   buttons.push(...schedulePaging(ctx.command, page, pages.length));
+  if (!filter && state.automations && state.environment.telegram) buttons.push(automationsButton);
   if (filter) buttons.push(back);
   if (ctx.allowed()) ctx.reply(lines.join("\n\n"), buttons);
 }
@@ -296,7 +298,18 @@ async function open(ctx: ChannelContext, item: Callback) {
     ctx.reply(results[action], [back], task.sessionId);
 }
 
-export async function plannerCommand(ctx: ChannelContext): Promise<boolean> {
+export async function plannerCommand(
+  ctx: ChannelContext,
+  sendMap?: (image: Uint8Array, allowed: () => boolean) => void,
+): Promise<boolean> {
+  if (ctx.command === "/automations" && ctx.state.automations && ctx.state.environment.telegram) {
+    const result = await handleAutomation(ctx, { arg: ctx.arg });
+    if (result.allowed()) {
+      if (result.image) sendMap?.(result.image, result.allowed);
+      ctx.reply(safeReply(result.text), result.buttons, ctx.sessionId);
+    }
+    return true;
+  }
   if (
     (ctx.control !== "ask" && ctx.control !== "full" && ctx.control !== "session") ||
     !Object.hasOwn(filters, ctx.command)

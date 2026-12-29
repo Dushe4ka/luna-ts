@@ -44,6 +44,11 @@ function waitOrAbort(wait: Promise<void>, signal?: AbortSignal): Promise<void> {
  * gate, которому передаётся `penalize`).
  */
 export class RateGate {
+  /** Optional server connection quota. Undefined preserves the legacy retry path. */
+  chatProvider?:
+    | ((base: Provider, request: ModelRequest, pacedOnce?: boolean) => Provider | undefined)
+    | undefined;
+
   private targetRpm: number;
   private rate: number;
   private stamp: number;
@@ -193,6 +198,11 @@ export class GatedProvider implements Provider {
   }
 
   async *stream(request: ModelRequest): AsyncGenerator<ModelEvent> {
+    const metered = this.gate.chatProvider?.(this.inner, request);
+    if (metered) {
+      yield* metered.stream(request);
+      return;
+    }
     for (let attempt = 1; ; attempt++) {
       await this.gate.acquire(request.signal);
       let started = false;
@@ -213,3 +223,10 @@ export class GatedProvider implements Provider {
 
 export const gated = (provider: Provider, gate: RateGate): Provider =>
   provider instanceof GatedProvider ? provider : new GatedProvider(provider, gate);
+
+export {
+  AutomationBudgets,
+  type Delay,
+  type Reservation,
+  type SpendRequest,
+} from "../store/automation-budgets.ts";

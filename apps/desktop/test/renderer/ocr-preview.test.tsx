@@ -121,7 +121,7 @@ for (const status of [
   test(`packAbsent · нет действий и обхода страниц ${JSON.stringify(status)}`, async () => {
     const { ui, client, readText } = preview(undefined, status);
     await ui.findByLabelText("Номер страницы");
-    expect(client.ocrStatus).toHaveBeenCalled();
+    await waitFor(() => expect(client.ocrStatus).toHaveBeenCalled());
     expect(ui.queryByText("Распознать текст")).toBeNull();
     expect(client.ocrPages).not.toHaveBeenCalled();
     expect(readText).not.toHaveBeenCalled();

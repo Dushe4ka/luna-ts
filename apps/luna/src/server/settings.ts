@@ -31,6 +31,7 @@ import { mergeProviders, PROVIDERS, resolveApiKey } from "../config/providers.ts
 import { bypassProxyFor } from "../noproxy.ts";
 import { resolvePluginPolicy } from "../plugins/policy.ts";
 import type { ServerState } from "./app.ts";
+import { readLimits } from "./automation/capacity.ts";
 import { personalDirWithSource } from "./personal.ts";
 import { absolute } from "./trust.ts";
 
@@ -68,6 +69,7 @@ function view(cfg: LunaConfig, env: Env): Settings {
     providers,
     offline: cfg.offline,
     access: cfg.access,
+    automation_capacity: readLimits(env),
     max_concurrent: cfg.maxConcurrent,
     max_concurrent_effective: defaultConcurrency(cfg),
     max_cost: cfg.maxCost,
@@ -225,6 +227,11 @@ export function settingsRoutes(app: Hono, state: ServerState): void {
       if (Object.keys(updates).length > 0 || unset.length > 0) {
         setConfigValues(updates, env, unset);
         wrote = true;
+      }
+      if (patch.automation_capacity) {
+        writeConfigTable(["automations", "capacity"], { ...patch.automation_capacity }, env);
+        wrote = true;
+        state.planner.configureCapacity(state, patch.automation_capacity);
       }
       if (custom) {
         if ("remove" in custom) {

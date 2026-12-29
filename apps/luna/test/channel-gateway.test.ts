@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { LunaClient } from "@luna/client";
 import { canonicalPath, FakeProvider, type FetchLike, type ScriptItem } from "@luna/core";
 import { assistantMessage, ChannelStatus, text as textBlock, userMessage } from "@luna/protocol";
+import { SessionStore } from "@luna/react";
 import { safeReply } from "../src/channels/files.ts";
+import { ChannelQuestions, type QuestionAnswer } from "../src/channels/questions.ts";
 import { ChannelRoutes } from "../src/channels/routes.ts";
 import { projectAccessOf, setProjectAccess } from "../src/config/config.ts";
 import { createApp, shutdown } from "../src/server/app.ts";
@@ -73,6 +75,8 @@ function setup(script: ScriptItem[] = [], closed = false, local?: FakeProvider, 
     commands: [] as string[],
     topics: false,
     failures: 0,
+    editFailures: [] as ("reject" | "offline" | "lost")[],
+    editResponse: undefined as Promise<void> | undefined,
     id: 123,
     drop: () => poll?.(new Response(null, { status: 502 })),
   };
@@ -162,9 +166,14 @@ function setup(script: ScriptItem[] = [], closed = false, local?: FakeProvider, 
       }
       case "editMessageCaption":
       case "editMessageText": {
+        const failure = network.editFailures.shift();
+        if (failure === "reject") return Response.json({ ok: false }, { status: 400 });
+        if (failure === "offline") throw Error("Edit not delivered");
         const msg = JSON.parse(String(init.body));
         const index = msg.message_id - 3;
         sent[index] = { ...sent[index], ...msg, text: msg.caption ?? msg.text };
+        if (network.editResponse) await network.editResponse;
+        if (failure === "lost") throw Error("Edit response lost");
         return ok({ message_id: msg.message_id });
       }
       case "sendMessage":
@@ -224,7 +233,13 @@ function setup(script: ScriptItem[] = [], closed = false, local?: FakeProvider, 
     cleanup(tmp);
   });
   let counter = 0;
-  async function send(text: string, button?: number, threadId?: number, date?: number) {
+  async function send(
+    text: string,
+    button?: number,
+    threadId?: number,
+    date?: number,
+    replyTo?: number,
+  ) {
     const source = button ? sent[button - 3] : undefined;
     const topic = threadId ?? source?.message_thread_id;
     const thread = topic ? { message_thread_id: topic, is_topic_message: true } : {};
@@ -257,6 +272,16 @@ function setup(script: ScriptItem[] = [], closed = false, local?: FakeProvider, 
                 message: {
                   ...thread,
                   message_id: id,
+                  ...(replyTo && {
+                    reply_to_message: {
+                      ...thread,
+                      message_id: replyTo,
+                      from: { id: 123, is_bot: true },
+                      chat: { id: 777, type: "private" },
+                      text: sent[replyTo - 3]?.text,
+                      reply_markup: sent[replyTo - 3]?.reply_markup,
+                    },
+                  }),
                   date: date ?? Math.floor(Date.now() / 1000),
                   text,
                   from: { id: 777, is_bot: false, username: "tester" },
@@ -520,6 +545,7 @@ test("old account cannot issue grants, and read-only sessions cannot use local c
   await send("read", "прочитай данные");
   await waitFor(() => provider.requests.length === 4);
   expect(provider.requests[0]?.tools.map((t) => t.name).sort()).toEqual([
+    "ask_user",
     "check_file",
     "list_files",
     "read_file",
@@ -2706,6 +2732,97 @@ test("D9.2 · позднее нажатие на компьютере не од�
   }
 }, 10000);
 
+test("Telegram · после смены буфера при отключённом клиенте первым доступен вопрос B", async () => {
+  const { app, chat, path, state, client, telegram, click } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Вопрос A?", options: ["Да"] }, "same"),
+    FakeProvider.text("Готово A"),
+    FakeProvider.call("ask_user", { question: "Вопрос B?" }, "same"),
+    FakeProvider.text("Готово B"),
+  ]);
+  const store = new SessionStore({ client, sessionId: chat.id, workdir: path });
+  const current = () => store.getSnapshot().approvals[0];
+  try {
+    await turn(app, chat.id, path, "Первый");
+    const disconnect = new AbortController();
+    const first = store.watchOutOfTurn(disconnect.signal);
+    await waitFor(() => current()?.args.question === "Вопрос A?");
+    const previous = current()?.call_id;
+    disconnect.abort();
+    await first;
+    await click(await telegram("/status"), "Да");
+    await state.manager.wait(chat.id);
+    await turn(app, chat.id, path, "Следующий");
+    const second = store.watchOutOfTurn(new AbortController().signal);
+    await waitFor(() => store.getSnapshot().approvals.some((a) => a.args.question === "Вопрос B?"));
+    expect(store.getSnapshot().approvals).toHaveLength(1);
+    const id = current()?.call_id;
+    if (!id) throw Error("Нет второго вопроса");
+    expect(id).not.toBe(previous);
+    await store.decide(id, { type: "reject" });
+    await second;
+    expect(store.getSnapshot().approvals).toEqual([]);
+  } finally {
+    store.dispose();
+  }
+}, 10000);
+
+test("Telegram · UUID правки общий для подтверждения, старта, финала и replay перед ask_user", async () => {
+  const { chat, path, telegram, click, client } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Начать?", options: ["Да"] }, "same"),
+    FakeProvider.call("write_file", { file_path: "reply.txt", content: "ok" }, "same"),
+    FakeProvider.call("ask_user", { question: "Продолжить?" }, "same"),
+    FakeProvider.text("Готово"),
+  ]);
+  const store = new SessionStore({ client, sessionId: chat.id, workdir: path });
+  const approvals = () => store.getSnapshot().approvals;
+  const running = store.send("Запиши файл");
+  try {
+    await waitFor(() => approvals()[0]?.name === "ask_user");
+    const first = approvals()[0]?.call_id;
+    await click(await telegram("/status"), "Да");
+    await waitFor(() => approvals()[0]?.name === "write_file");
+    const id = approvals()[0]?.call_id;
+    if (!id) throw Error("Нет ID подтверждения записи");
+    expect(id).not.toBe("same");
+    let after = -1;
+    for await (const event of client.attach(chat.id)) {
+      if (event.event !== "approval_needed") continue;
+      expect(event.value.action_requests[0]?.call_id).toBe(id);
+      expect(event.run_id).toBeDefined();
+      after = event.index ?? -1;
+      break;
+    }
+    expect(after).toBeGreaterThan(0);
+    await click(await telegram("/status"), "Разрешить один раз");
+    await waitFor(() => approvals().some((a) => a.args.question === "Продолжить?"));
+    expect(approvals().map((a) => a.name)).toEqual(["ask_user"]);
+    const next = approvals()[0]?.call_id;
+    if (!next) throw Error("Нет второго вопроса");
+    expect(next).not.toBe(first);
+    expect(store.getSnapshot().items).toContainEqual(
+      expect.objectContaining({
+        kind: "tool",
+        name: "write_file",
+        callId: id,
+        status: "ok",
+      }),
+    );
+    const ids: string[] = [];
+    for await (const event of client.attach(chat.id, { after })) {
+      if (event.event === "tool_started" || event.event === "tool_finished") {
+        if (event.name === "write_file") ids.push(event.call_id);
+      }
+      if (event.event === "approval_needed") break;
+    }
+    expect(ids).toEqual([id, id]);
+    await store.decide(next, { type: "reject" });
+    await running;
+    expect(approvals()).toEqual([]);
+  } finally {
+    store.dispose();
+  }
+}, 10000);
+
 test("D9.2 · общий агент предлагает проверенный источник и выдаёт его кнопкой", async () => {
   const { telegram, click, documents } = await trustedProject([
     FakeProvider.call("read_file", { file_path: "orders.log" }),
@@ -2811,3 +2928,452 @@ test("D9.2 · общий чат сверяет ревизию и права пр
   expect(JSON.stringify(await telegram("Есть журнал?"))).not.toContain("/download ");
   expect(documents).toHaveLength(0);
 }, 15000);
+
+test("ask_user · Telegram full ждёт выбора, защищает повторный call_id и пропуск", async () => {
+  const { chat, telegram, click, state, local, sent } = await trustedProject(
+    [
+      FakeProvider.call(
+        "ask_user",
+        { question: "Формат?", options: ["CSV", "JSON"], multiple: true },
+        "again",
+      ),
+      FakeProvider.call("ask_user", { question: "Период?" }, "again"),
+      FakeProvider.text("Готово"),
+    ],
+    "full",
+  );
+  const card = await telegram("Уточни формат");
+  const firstId = state.runtimes.peek(chat.id)?.session.pendingApprovals()[0];
+  if (!firstId) throw Error("Нет первого вопроса");
+  expect(local.requests[0]?.tools.map((t) => t.name)).toContain("ask_user");
+  expect(card.text).toContain("Формат?");
+  const items = card.reply_markup?.inline_keyboard.flat() ?? [];
+  expect(items.some((b) => b.callback_data.startsWith("/yes"))).toBe(false);
+  const old = items.find((b) => b.text.includes("CSV"))?.callback_data ?? "";
+  expect(old).toStartWith("/pick ");
+  expect((await telegram("не новая задача")).text).toContain("Выберите вариант");
+  expect((await telegram(old)).text).toContain("закрыт");
+  const one = await click(card, "CSV");
+  const two = await click(one, "JSON");
+  expect(two.text).toContain("Формат?");
+  const confirm = two.reply_markup?.inline_keyboard
+    .flat()
+    .find((b) => b.text.includes("Отправить выбранные"))?.callback_data;
+  if (!confirm) throw Error("Нет отправки");
+  await click(two, "Отправить выбранные");
+  await waitFor(() => sent.some((m) => m.text.includes("Период?")));
+  const other = sent.find((m) => m.text.includes("Период?"));
+  if (!other) throw Error("Missing second question");
+  expect(local.requests).toHaveLength(2);
+  const answer = JSON.stringify(local.requests[1]?.messages.at(-1));
+  expect(answer).toContain("answers");
+  expect(answer).toContain("CSV");
+  expect(answer).toContain("JSON");
+  expect((await telegram(confirm, two)).text).toContain("закрыт");
+  const pending = state.runtimes.peek(chat.id)?.session.pendingApprovals();
+  expect(pending).toHaveLength(1);
+  expect(pending).not.toContain(firstId);
+  await click(other, "Пропустить");
+  await state.manager.wait(chat.id);
+  expect(JSON.stringify(local.requests[2]?.messages.at(-1))).toContain("skipped");
+  expect(local.requests).toHaveLength(3);
+}, 15000);
+
+test("ask_user · отправка по видимой клавиатуре до HTTP-ответа Telegram", async () => {
+  const { pair, telegram, click, send, sent, network, provider, state } = setup([
+    FakeProvider.call(
+      "ask_user",
+      { question: "Форматы?", options: ["CSV", "PDF"], multiple: true },
+      "formats",
+    ),
+    FakeProvider.text("Готово"),
+  ]);
+  await pair({ control: "limited" });
+  const card = await telegram("Уточни форматы");
+  const edit = Promise.withResolvers<void>();
+  network.editResponse = edit.promise;
+  try {
+    const visible = await click(card, "PDF");
+    const submit = visible.reply_markup?.inline_keyboard
+      .flat()
+      .find((b) => b.text.includes("Отправить выбранные"));
+    if (!submit) throw Error("Нет кнопки отправки");
+    expect(provider.requests).toHaveLength(1);
+    await send(submit.callback_data, sent.indexOf(visible) + 3);
+    await waitFor(() => provider.requests.length > 1);
+    expect(provider.requests[1]?.messages.at(-1)?.content[0]).toMatchObject({
+      call_id: "formats",
+      is_error: false,
+      content: [{ type: "text", text: JSON.stringify({ answers: ["PDF"] }) }],
+    });
+  } finally {
+    edit.resolve();
+  }
+  await state.channels.settled();
+  expect(sent.some((m) => m.text.includes("Вопрос уже закрыт"))).toBe(false);
+  expect(provider.requests).toHaveLength(2);
+}, 10000);
+
+for (const [failure, action, expected] of [
+  ["reject", "повтор", { answers: ["CSV", "PDF"] }],
+  ["reject", "пропуск", { skipped: true }],
+  ["reject", "свой ответ", { answers: ["CSV", "JSON"] }],
+  ["offline", "отправка", { answers: ["CSV"] }],
+  ["lost", "отправка", { answers: ["CSV", "PDF"] }],
+] as const) {
+  test(`ask_user · сбой клавиатуры ${failure} · ${action} по видимой версии`, async () => {
+    const { pair, telegram, click, send, sent, network, provider, state } = setup([
+      FakeProvider.call(
+        "ask_user",
+        { question: "Форматы?", options: ["CSV", "PDF"], multiple: true },
+        "formats",
+      ),
+      FakeProvider.text("Готово"),
+    ]);
+    await pair({ control: "limited" });
+    const first = await click(await telegram("Уточни форматы"), "CSV");
+    const index = sent.indexOf(first);
+    const pdf = first.reply_markup?.inline_keyboard.flat().find((b) => b.text.includes("PDF"));
+    if (!pdf) throw Error("Нет кнопки PDF");
+    network.editFailures.push(failure);
+    await send(pdf.callback_data, index + 3);
+    await waitFor(() => !network.editFailures.length);
+    const visible = sent[index];
+    if (!visible) throw Error("Нет карточки");
+    expect(visible === first).toBe(failure !== "lost");
+    expect(provider.requests).toHaveLength(1);
+    if (action === "свой ответ") await send("JSON", undefined, undefined, undefined, index + 3);
+    else if (action === "пропуск") await click(visible, "Пропустить");
+    else {
+      const card = action === "повтор" ? await click(visible, "PDF") : visible;
+      await click(card, "Отправить выбранные");
+    }
+    await waitFor(() => provider.requests.length > 1);
+    expect(provider.requests[1]?.messages.at(-1)?.content[0]).toMatchObject({
+      call_id: "formats",
+      is_error: false,
+      content: [{ type: "text", text: JSON.stringify(expected) }],
+    });
+    await state.channels.settled();
+  }, 10000);
+}
+
+test("ask_user · /status отвечает на локальный вопрос отдельно от /approve", async () => {
+  const { app, chat, path, state, telegram, click, local } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Период?", options: ["Март", "Июнь"] }),
+    FakeProvider.text("Готово"),
+  ]);
+  await turn(app, chat.id, path, "Выбери период");
+  const card = await telegram("/status");
+  expect(card.text).toContain("Период?");
+  expect(
+    card.reply_markup?.inline_keyboard.flat().some((b) => b.callback_data.startsWith("/approve")),
+  ).toBe(false);
+  await click(card, "Июнь");
+  await state.manager.wait(chat.id);
+  expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("Июнь");
+}, 10000);
+
+test("ask_user · Telegram принимает свой ответ только к исходному вопросу, даже если он похож на команду", async () => {
+  const { chat, client, telegram, state, send, sent, local } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Какой текст?" }, "ask"),
+    FakeProvider.text("Получено"),
+  ]);
+  const card = await telegram("Уточни текст");
+  const message = sent.indexOf(card) + 3;
+  const skip = card.reply_markup?.inline_keyboard
+    .flat()
+    .find((b) => b.text === "Пропустить")?.callback_data;
+  if (!skip) throw Error("Нет пропуска");
+  const token = skip.split(" ")[1]?.split(".")[0];
+  expect((await telegram(`/yes ${token}`)).text).toContain("закрыт");
+  expect(state.runtimes.peek(chat.id)?.session.pendingApprovals()).toHaveLength(1);
+  await send("/stop", undefined, undefined, undefined, message);
+  await waitFor(() => local.requests.length === 2);
+  await state.manager.wait(chat.id);
+  expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("/stop");
+  expect(state.manager.get(chat.id)?.status).toBe("done");
+  await send("поздний ответ", undefined, undefined, undefined, message);
+  await waitFor(() => sent.some((m) => m.text.includes("Вопрос уже закрыт")));
+  expect(local.requests).toHaveLength(2);
+  expect((await client.channels()).state).toBe("connected");
+}, 12000);
+
+test("ask_user · ответ на компьютере снимает кнопки Telegram при повторном call_id", async () => {
+  const { app, chat, path, state, telegram, click, client, local } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Первый?", options: ["Раз"] }, "same"),
+    FakeProvider.call("ask_user", { question: "Второй?", options: ["Два"] }, "same"),
+    FakeProvider.text("Готово"),
+  ]);
+  const events = await turn(app, chat.id, path, "Уточни");
+  const first = await telegram("/status");
+  const waiting = events.find((event) => event.event === "approval_needed");
+  const callId = waiting?.value.action_requests[0]?.call_id;
+  if (!callId) throw Error("Нет вопроса");
+  await client.decide(chat.id, callId, { type: "reject" });
+  await waitFor(
+    () => state.manager.events(chat.id).filter((e) => e.event === "approval_needed").length === 2,
+  );
+  expect((await click(first, "Раз")).text).toContain("закрыт");
+  expect(local.requests).toHaveLength(2);
+  const second = await telegram("/status");
+  await click(second, "Два");
+  await state.manager.wait(chat.id);
+  expect(JSON.stringify(local.requests[2]?.messages.at(-1))).toContain("Два");
+}, 10000);
+
+test("ask_user · после ответа в Telegram Desktop привязывает ответ ко второму вопросу", async () => {
+  const { chat, path, telegram, click, client, local } = await trustedProject([
+    FakeProvider.call("ask_user", { question: "Имя?", options: ["Анна"] }, "call_0"),
+    FakeProvider.call("ask_user", { question: "Город?" }, "call_0"),
+    FakeProvider.text("Готово"),
+  ]);
+  const store = new SessionStore({ client, sessionId: chat.id, workdir: path });
+  const current = () => store.getSnapshot().approvals[0];
+  const running = store.send("Уточни");
+  try {
+    await waitFor(() => current()?.args.question === "Имя?");
+    const first = current()?.call_id;
+    if (!first) throw Error("Нет первого вопроса");
+    await click(await telegram("/status"), "Анна");
+    await waitFor(() => current()?.args.question === "Город?");
+    const second = current()?.call_id;
+    if (!second) throw Error("Нет второго вопроса");
+    expect(second).not.toBe(first);
+    const tools = () => store.getSnapshot().items.filter((item) => item.kind === "tool");
+    expect(tools()).toMatchObject([
+      { callId: first, status: "ok" },
+      { callId: second, status: "running" },
+    ]);
+    for await (const event of client.attach(chat.id)) {
+      if (event.event !== "approval_needed") continue;
+      expect(event.value.action_requests).toMatchObject([{ call_id: second }]);
+      break;
+    }
+    await expect(client.decide(chat.id, first, { type: "reject" })).rejects.toThrow();
+    await store.decide(second, { type: "edit", args: { answers: ["Омск"] } });
+    await running;
+    expect(tools()[1]).toMatchObject({ status: "ok", answers: ["Омск"] });
+    expect(store.getSnapshot().approvals).toEqual([]);
+    expect(JSON.stringify(local.requests[2]?.messages.at(-1))).toContain("Омск");
+  } finally {
+    store.dispose();
+  }
+}, 10000);
+
+test("ask_user · только текущая версия, владелец, чат, тема и действующий запрос", () => {
+  const questions = new ChannelQuestions();
+  const answers: QuestionAnswer[] = [];
+  let live = true;
+  const origin = {
+    binding: "owner",
+    threadId: 1,
+    sessionId: "chat",
+    title: "Тест",
+    live: () => live,
+    finish: (answer: QuestionAnswer) => answers.push(answer),
+  };
+  const args = { question: "Выберите", options: ["CSV", "PDF"], multiple: true };
+  expect(questions.open(origin, { ...args, options: ["/Users/private/file"] })).toBeUndefined();
+  const card = questions.open(origin, args);
+  const data = card?.buttons?.[0]?.data;
+  if (!data) throw Error("Нет клавиатуры");
+  const event = {
+    binding: "owner",
+    id: "1",
+    threadId: 1,
+    at: Date.now(),
+    callback: true,
+    menuMessage: 123,
+    text: data,
+  };
+  const submit = (changes = {}, session = "chat") =>
+    questions.respond({ ...event, ...changes }, session);
+  for (const wrong of [
+    { binding: "new" },
+    { threadId: 2 },
+    { callback: false },
+    { menuMessage: undefined },
+  ])
+    expect(submit(wrong).buttons).toBeUndefined();
+  expect(submit({}, "other").buttons).toBeUndefined();
+  const changed = submit();
+  expect(changed.buttons?.[0]?.label).toContain("☑");
+  expect(submit().buttons).toBeUndefined();
+  const text = changed.buttons?.find((b) => b.data.endsWith(".send"))?.data;
+  if (!text) throw Error("Нет отправки");
+  expect(submit({ text, callback: false }).answered).toBeUndefined();
+  expect(submit({ text, menuMessage: undefined }).answered).toBeUndefined();
+  expect(card?.permitted?.()).toBe(true);
+  changed.onDelivery?.("sent");
+  expect(card?.permitted?.()).toBe(false);
+  expect(submit().buttons).toBeUndefined();
+  live = false;
+  expect(submit({ text }).answered).toBeUndefined();
+  live = true;
+  setSystemTime(Date.now() + 121000);
+  expect(submit({ text }).answered).toBeUndefined();
+  expect(answers).toEqual([]);
+});
+
+test("ask_user · живой Telegram после ожидания общей очереди сохраняет интерактивность без Desktop", async () => {
+  const { state, chat, local, binding, sent, click } = await trustedProject(
+    [
+      FakeProvider.call("ask_user", { question: "Какой год?", options: ["2025", "2026"] }),
+      FakeProvider.text("Готово"),
+    ],
+    "session",
+  );
+  state.runtimes.finishing.add(chat.id);
+  try {
+    await state.channels.receive({
+      binding,
+      id: "queued-ask",
+      text: "Подготовь отчёт",
+      at: Date.now(),
+    });
+    expect(
+      state.log
+        .channels()
+        .queue(binding)
+        .some((item) => item.event === "queued-ask"),
+    ).toBe(true);
+    expect(local.requests).toHaveLength(0);
+  } finally {
+    state.runtimes.finishing.delete(chat.id);
+  }
+  state.messageQueue.wake(chat.id);
+  await waitFor(
+    () => sent.some((item) => item.text.includes("Какой год?")) || local.requests.length > 1,
+  );
+  expect(local.requests[0]?.tools.map((t) => t.name)).toContain("ask_user");
+  const card = sent.find((item) => item.text.includes("Какой год?"));
+  if (!card) throw Error("Вопрос из очереди не дошёл");
+  expect(state.manager.get(chat.id)?.status).toBe("waiting");
+  await click(card, "2026");
+  await state.manager.wait(chat.id);
+  expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("2026");
+}, 10000);
+
+for (const [control, chat] of [
+  ["session", "personal"],
+  ["full", "read"],
+  ["ask", "analyst"],
+  ["ask", "isolated"],
+  ["limited", "personal"],
+  ["limited", "read"],
+] as const) {
+  test(`ask_user · Telegram ${control} / ${chat} ждёт конкретного ответа без выдачи прав`, async () => {
+    const isolated = control === "limited" || chat === "isolated";
+    const script = [
+      FakeProvider.call("ask_user", { question: "Какой месяц?", options: ["Март", "Май"] }, "q"),
+      FakeProvider.call("write_file", { file_path: "orders.log", content: "изменено" }, "w"),
+      FakeProvider.text("Выбран май"),
+    ];
+    const local = new FakeProvider(isolated ? [] : script);
+    const { pair, telegram, click, state, provider, client, path, file } = setup(
+      isolated ? script : [],
+      false,
+      local,
+    );
+    const binding = await pair({ control, projectMode: chat === "personal" ? "all" : "selected" });
+    if (chat !== "personal") {
+      await client.channel({
+        action: "projects",
+        binding,
+        projects: [{ path, access: "read", chats: !isolated }],
+      });
+      await telegram("/project 1");
+    }
+    if (chat === "analyst") {
+      const id = await client.createSession(path);
+      const analyst = (await client.profiles(id)).cards.find((c) => c.record.ref.id === "analyst");
+      if (!analyst) throw Error("Нет профиля аналитика");
+      const { ref, revision } = analyst.record;
+      await client.applyProfile(id, { ref, revision, reviewId: analyst.reviewId }, null);
+      state.log.setTitle(id, "Заказы");
+      state.log.append(id, "user", { message: userMessage("Заказы") });
+      await click(await telegram("/chats"), "Заказы");
+    }
+    const model = isolated ? provider : local;
+    const card = await telegram("Уточни месяц");
+    const names = model.requests[0]?.tools.map((t) => t.name);
+    expect(names).toContain("ask_user");
+    expect(model.requests[0]?.system).toContain("Wait for the answer");
+    expect(card.text).toContain("Какой месяц?");
+    const [id] = state.manager.liveSessions();
+    if (!id) throw Error("Нет активного хода");
+    expect(state.manager.hasListeners(id)).toBe(true);
+    expect((await telegram("Март")).text).toContain("Выберите вариант");
+    expect(state.manager.get(id)?.status).toBe("waiting");
+    expect(model.requests).toHaveLength(1);
+    await click(card, "Май");
+    await state.channels.settled();
+    expect(state.manager.hasListeners(id)).toBe(false);
+    expect(state.manager.get(id)?.status).toBe("done");
+    expect((isolated ? local : provider).requests).toHaveLength(0);
+    expect(model.requests[1]?.messages.at(-1)?.content[0]).toMatchObject({
+      type: "tool_result",
+      call_id: "q",
+      is_error: false,
+      content: [{ type: "text", text: JSON.stringify({ answers: ["Май"] }) }],
+    });
+    expect(model.requests[2]?.messages.at(-1)?.content[0]).toMatchObject({
+      call_id: "w",
+      is_error: true,
+    });
+    for (const name of ["execute", "write_file", "edit_file", "delete", "save_attachment"])
+      expect(names).not.toContain(name);
+    if (chat === "personal") expectPersonalTools(model);
+    else expect(names).toContain("read_file");
+    expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
+  }, 10000);
+}
+
+test("ask_user · ответ в limited не подтверждает следующую правку с тем же call_id", async () => {
+  const { pair, client, telegram, click, path, file, provider, send, sent, state } = setup([
+    FakeProvider.call("read_file", { file_path: "orders.log" }),
+    FakeProvider.call("ask_user", { question: "Какой статус?" }, "same"),
+    FakeProvider.call(
+      "edit_file",
+      { file_path: "orders.log", old_string: "PAY-408", new_string: "Готово" },
+      "same",
+    ),
+    FakeProvider.text("Без изменений"),
+  ]);
+  const binding = await pair({ control: "limited", projectMode: "selected" });
+  await client.channel({ action: "projects", binding, projects: [{ path, access: "edit" }] });
+  await telegram("/project 1");
+  const card = await telegram("Обнови статус");
+  expect(card.text).toContain("Какой статус?");
+  await send("Готово", undefined, undefined, undefined, sent.indexOf(card) + 3);
+  const approval = () => sent.find((m) => m.text.includes("Изменить orders.log?"));
+  await waitFor(() => !!approval() || provider.requests.length > 3);
+  const prompt = approval();
+  if (!prompt) throw Error("Нет отдельного подтверждения правки");
+  expect(provider.requests[2]?.messages.at(-1)?.content[0]).toMatchObject({
+    call_id: "same",
+    content: [{ type: "text", text: JSON.stringify({ answers: ["Готово"] }) }],
+  });
+  expect(provider.requests).toHaveLength(3);
+  expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
+  await click(prompt, "Отклонить");
+  await state.channels.settled();
+  expect(provider.requests).toHaveLength(4);
+  expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
+}, 10000);
+
+test("ask_user · в limited шлюз слушает живой ход до первого запроса и отписывается при завершении", async () => {
+  const { state, provider, pair, telegram } = setup([FakeProvider.text("Готово")]);
+  await pair({ control: "limited" });
+  const stream = provider.stream.bind(provider);
+  let observed: string | undefined;
+  provider.stream = (request) => {
+    observed = state.manager.liveSessions().find((id) => state.manager.hasListeners(id));
+    return stream(request);
+  };
+  await telegram("Привет");
+  await state.channels.settled();
+  if (!observed) throw Error("Нет слушателя Telegram");
+  expect(state.manager.hasListeners(observed)).toBe(false);
+});

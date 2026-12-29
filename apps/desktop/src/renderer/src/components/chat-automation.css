@@ -1,0 +1,250 @@
+.suggestion-card {
+  --inset: clamp(0px, 100% - 270px, 44px);
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) 20px;
+  gap: 14px;
+  align-items: center;
+  width: min(calc(100% - var(--inset)), 368px);
+  margin: calc(-1 * var(--space-2)) 0 0 var(--inset);
+  padding: 9px 12px 9px 9px;
+  text-align: start;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease);
+}
+.suggestion-card:is(:hover, :focus-visible) {
+  border-color: var(--accent);
+}
+.suggestion-card > svg,
+.suggestion-preview :where(header) button {
+  color: var(--text-2);
+}
+.suggestion-card strong,
+.suggestion-card small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.suggestion-card strong {
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+.suggestion-card small,
+.suggestion-preview small {
+  font-size: var(--fs-13);
+  color: var(--text-2);
+}
+.suggestion-card small {
+  margin-top: 4px;
+}
+.suggestion-map {
+  display: flex;
+  min-width: 0;
+  overflow: auto;
+  max-height: min(280px, 40vh);
+  border-radius: 12px;
+  background: radial-gradient(var(--border) 1px, transparent 1px) 0 0 / 16px 16px var(--bg);
+}
+.suggestion-map[data-mini="true"] {
+  height: 62px;
+  overflow: hidden;
+  background-size: 10px 10px;
+}
+.suggestion-map__plane {
+  position: relative;
+  margin: auto;
+  flex: none;
+}
+.suggestion-map__plane svg {
+  display: block;
+}
+.suggestion-map__plane > svg path {
+  fill: none;
+  stroke: var(--text-3);
+  stroke-width: 1.3;
+}
+.suggestion-map__plane > svg text {
+  fill: var(--accent);
+  font-size: 12px;
+  stroke: var(--bg);
+  stroke-width: 6px;
+  paint-order: stroke;
+}
+.suggestion-map__step {
+  --tone: var(--success);
+  position: absolute;
+  display: grid;
+  place-content: center;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  border: 1px solid color-mix(in srgb, var(--tone) 45%, var(--bg));
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--tone) 11%, var(--bg-2));
+}
+.suggestion-map__step[data-tone="logic"] {
+  --tone: var(--warning);
+}
+.suggestion-map__step[data-tone="action"] {
+  --tone: var(--accent);
+}
+.suggestion-map[data-mini="true"] .suggestion-map__step {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+}
+.suggestion-map__step .ae-planet {
+  background: url("../views/automation/planet.svg") center / contain no-repeat;
+}
+.suggestion-map__step > span[title] {
+  position: absolute;
+  font-size: 12px;
+  max-width: 134px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  top: calc(100% + 1px);
+  left: 50%;
+  transform: translateX(-50%);
+}
+.suggestion-preview {
+  width: min(632px, calc(100vw - 24px));
+  max-height: calc(100dvh - 36px);
+  overflow: auto;
+  margin: auto;
+  padding: 18px 24px;
+  box-sizing: border-box;
+  border-radius: var(--radius-l);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.suggestion-preview::backdrop {
+  background: var(--automation-preview-backdrop);
+}
+.suggestion-preview :is(header, footer, .suggestion-target) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.suggestion-preview h2 {
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0;
+}
+.suggestion-preview p {
+  margin: 12px 0;
+}
+.suggestion-preview p[role="alert"] {
+  color: var(--danger);
+}
+.suggestion-preview button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 44px;
+  min-height: 44px;
+}
+.suggestion-preview :where(header) button {
+  flex-shrink: 0;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  cursor: pointer;
+}
+.suggestion-preview :where(header) button:where(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.suggestion-preview fieldset {
+  padding: 0;
+  margin: 16px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  min-width: 0;
+  gap: 12px;
+  border: none;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.suggestion-preview fieldset:empty {
+  display: none;
+}
+.suggestion-preview label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.suggestion-preview input {
+  display: block;
+  min-width: 0;
+  min-height: 44px;
+  font-size: var(--fs-14);
+  color: var(--text);
+  padding: 8px 12px;
+  border-radius: var(--radius-s);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.suggestion-preview .suggestion-target {
+  justify-content: start;
+  flex-wrap: wrap;
+}
+.suggestion-preview legend {
+  margin-bottom: 6px;
+}
+.suggestion-target button {
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 0 10px;
+  color: inherit;
+}
+.suggestion-target button:where(:not(:disabled)):hover {
+  border-color: var(--accent);
+}
+.suggestion-target button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.suggestion-target button[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+}
+.suggestion-preview footer {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+@media (max-width: 520px) {
+  .suggestion-preview {
+    padding: 12px;
+  }
+  .suggestion-preview footer button {
+    width: 100%;
+  }
+  .suggestion-card {
+    grid-template-columns: 74px minmax(0, 1fr) 18px;
+    gap: 8px;
+  }
+  .suggestion-card .suggestion-map__plane {
+    zoom: 0.72;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .suggestion-card {
+    transition: none;
+  }
+}

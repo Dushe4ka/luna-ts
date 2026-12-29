@@ -4,6 +4,7 @@ import type { Item } from "@luna/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SessionCache } from "../state/session-cache.ts";
 import { versionChoices } from "../state/threads.ts";
+import { openAutomation, turnRecipe } from "./ChatSchedules.tsx";
 import type { MessageActions } from "./MessageActions.tsx";
 import { jumpTo, type ThreadNav } from "./TurnTrail.tsx";
 
@@ -29,6 +30,46 @@ export function useMessageActions(
   const row = nav?.current;
   const rows = nav?.rows;
   const target = nav?.jump;
+  const completed = useMemo(() => {
+    const result = new Map<Question, boolean>();
+    let question: Question | undefined;
+    for (const item of items) {
+      if (item.kind === "user") question = item.turnId ? item : undefined;
+      else if (
+        question &&
+        item.kind === "assistant" &&
+        item.done &&
+        !item.scheduledStart &&
+        item.text.trim()
+      ) {
+        result.set(
+          question,
+          !!question.materials?.length ||
+            /файл|таблиц|\.(csv|xlsx|pdf|txt|docx)\b/iu.test(`${question.text} ${item.text}`),
+        );
+        question = undefined;
+      }
+    }
+    return result;
+  }, [items]);
+  const scope = completed.size ? row?.id : undefined;
+  const [available, setAvailable] = useState<{ cache: SessionCache; id: string } | null>(null);
+  useEffect(() => {
+    setAvailable(null);
+    if (!scope || !cache || cache.disposed || typeof cache.client.automations !== "function")
+      return;
+    const controller = new AbortController();
+    void cache.client
+      .automations(scope)
+      .available(controller.signal)
+      .then(
+        (ok) => {
+          if (ok && !controller.signal.aborted) setAvailable({ cache, id: scope });
+        },
+        () => {},
+      );
+    return () => controller.abort();
+  }, [scope, cache]);
   const alternatives = useMemo(() => {
     const indices = new Set<number>();
     const chat = row?.thread?.chatId ?? row?.id;
@@ -146,12 +187,35 @@ export function useMessageActions(
     fork: (item) => create(item),
     edit: (item, text) => create(item, text),
     versions: (item) => {
-      if (!nav || !row || !alternatives.size) return null;
+      if (!nav || !row) return null;
+      const file = completed.get(item);
+      const automation =
+        file !== undefined && cache && available?.cache === cache && available.id === row.id
+          ? {
+              file,
+              create: async () => {
+                if (disabled || lock.current || cache.disposed || !live.current)
+                  throw Error("unavailable");
+                lock.current = true;
+                try {
+                  const draft = await cache.client
+                    .automations(row.id)
+                    .createDraft(turnRecipe(file, crypto.randomUUID()));
+                  if (live.current && !cache.disposed) openAutomation(draft.automationId);
+                } finally {
+                  lock.current = false;
+                }
+              },
+            }
+          : null;
+      const single = automation ? { index: 0, total: 1, select: () => {}, automation } : null;
+      if (!alternatives.size) return single;
       const index = positions.get(item);
-      if (index === undefined) return null;
+      if (index === undefined) return single;
       const choices = alternatives.get(index);
-      if (!choices) return null;
+      if (!choices) return single;
       return {
+        ...(automation && { automation }),
         index: choices.index,
         total: choices.ids.length,
         select: (n) => {

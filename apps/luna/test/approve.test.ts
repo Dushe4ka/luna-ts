@@ -243,3 +243,41 @@ describe("bidi and invisible format controls are shown, not applied", () => {
     }
   });
 });
+
+describe("ask_user в интерактивном CLI", () => {
+  const request = { name: "ask_user", args: { question: "Цвет?", options: ["Белый", "Синий"] } };
+  test("номера, свой ответ и пропуск не дают разрешения", async () => {
+    const dialog = io(["1,2", "3", "2"]);
+    expect(await promptDecision(request, dialog.io)).toEqual({
+      type: "edit",
+      args: { answers: ["Синий"] },
+    });
+    expect(dialog.printed.join("")).toContain("1. Белый");
+    expect(dialog.prompts.join("")).not.toContain("approve");
+    for (const [line, answer] of [
+      ["always", "always"],
+      ["=2", "2"],
+      ["нет", "нет"],
+    ] as const)
+      expect(await promptDecision(request, io([line]).io)).toEqual({
+        type: "edit",
+        args: { answers: [answer] },
+      });
+    expect(await promptDecision(request, io([""]).io)).toEqual({ type: "reject" });
+    expect(await promptDecision({ ...request, args: {} }, io([]).io)).toEqual({ type: "reject" });
+    await expect(promptDecision(request, io([]).io)).rejects.toBeInstanceOf(ApprovalInterrupted);
+  });
+  test("несколько вариантов и вопрос без вариантов", async () => {
+    expect(
+      await promptDecision(
+        { ...request, args: { ...request.args, multiple: true } },
+        io(["2, 1, 2"]).io,
+      ),
+    ).toEqual({ type: "edit", args: { answers: ["Синий", "Белый"] } });
+    const dialog = io([" 42 "]);
+    expect(
+      await promptDecision({ ...request, args: { question: "\x1b[31mСколько?" } }, dialog.io),
+    ).toEqual({ type: "edit", args: { answers: ["42"] } });
+    expect(dialog.printed.join("")).not.toContain("\x1b");
+  });
+});

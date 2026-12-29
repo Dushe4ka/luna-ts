@@ -12,7 +12,7 @@ export const MANAGEMENT = {
   "/tasks": "открыть задачу или остановить выполнение",
   "/stop": "остановить выбранную задачу",
   "/approvals": "открыть чаты, ожидающие решения",
-  "/planner": "расписания, напоминания и журнал запусков",
+  "/planner": "расписания, сценарии и журнал запусков",
 } as const;
 export type ManagementName = keyof typeof MANAGEMENT;
 
@@ -26,7 +26,7 @@ const EN: Record<ManagementName, string> = {
   "/tasks": "open or stop a task",
   "/stop": "stop a selected task",
   "/approvals": "review pending approvals",
-  "/planner": "schedules, reminders and run history",
+  "/planner": "schedules, automations and run history",
 };
 
 export function isManagement(name: string): name is ManagementName {

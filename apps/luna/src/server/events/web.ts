@@ -13,6 +13,9 @@ import {
 } from "./web-http.ts";
 
 type WebSource = Extract<EventRule["source"], { type: "web" }>;
+export interface Publication extends EventItem {
+  publicationId?: string;
+}
 interface Cursor extends Validators {
   v: 1 | 2;
   scope: string;
@@ -71,6 +74,13 @@ function restore(raw: string | undefined, scope: string): Cursor | undefined {
     // Старая версия или оборванная запись. Следующая проверка задаёт новую точку отсчёта.
   }
   return;
+}
+
+export function webRemainder(cursor: string) {
+  const { scope } = JSON.parse(cursor);
+  const saved = isDigest(scope) && restore(cursor, scope);
+  if (!saved) throw new EventProblem("Неизвестный формат снимка сайта.");
+  return (saved.pending ?? []).map((id) => ({ id, state: "pending" }));
 }
 
 function parsePage(
@@ -181,11 +191,13 @@ function event(id: string, post: Post, url: URL, textLimit: number): EventItem {
 export async function scanWeb(
   source: WebSource,
   cursor: string | undefined,
-  options: ScanOptions,
+  options: ScanOptions & { capture?: "rss" | "web" },
 ): Promise<Observation> {
   const url = sourceUrl(source.url);
   const scope = digest(`${source.mode}:${url.href}`);
   const previous = restore(cursor, scope);
+  if (options.capture && cursor !== undefined && !previous)
+    throw new EventProblem("Снимок сайта не соответствует источнику.");
   const { preview, needText, semantic } = options;
   const change = source.mode === "change";
   const sample = change && semantic && needText;
@@ -194,6 +206,7 @@ export async function scanWeb(
   if (!content) return { cursor: JSON.stringify({ ...previous, ...cache }), items: [] };
 
   const page = parsePage(content.text, content.type, url, !change);
+  if (options.capture === "rss" && !page.feed) throw new EventProblem("Нужна лента RSS или Atom.");
   // HTML-заглушка с HTTP 200 не должна подменить ленту, её историю и ETag.
   if (
     !preview &&
@@ -205,6 +218,8 @@ export async function scanWeb(
   const maxSeen = page.feed ? MAX_FEED_ENTRIES : MAX_PAGE_POSTS;
   if (options.signal.aborted) throw new EventProblem("Проверка сайта отменена.");
   const candidates = new Map<string, Post>();
+  const publications = new Map<string, string>();
+  const seen = new Set(previous?.seen);
   let blocks: string[] | undefined;
   if (change) {
     if (page.text) {
@@ -220,7 +235,15 @@ export async function scanWeb(
     for (const post of page.posts) {
       if (semantic && page.feed && !post.text) continue;
       const key = post.key || post.url?.href || post.title || post.text;
-      const id = digest(key);
+      const stable = digest(key);
+      // Курсор D9.3 содержит только ID. Первое сравнение с ним не переиздаёт архив.
+      const id = options.capture
+        ? digest(JSON.stringify([stable, post.title, post.text, post.url?.href]))
+        : stable;
+      if (options.capture) {
+        publications.set(id, stable);
+        if (seen.delete(stable)) seen.add(id);
+      }
       if (!candidates.has(id)) candidates.set(id, post);
       // Неполная точка отсчёта выдаст старую запись за новую при удалении первых записей.
       if (candidates.size > maxSeen)
@@ -228,7 +251,6 @@ export async function scanWeb(
     }
   }
 
-  const seen = new Set(previous?.seen);
   // Старый заполненный курсор не различает архив за пределами 512 и новые
   // записи. Так же поступаем, если первым снимком была HTML-заглушка.
   const migrate =
@@ -243,7 +265,15 @@ export async function scanWeb(
   const current: string[] = [];
   const pending: string[] = [];
   const limit = needText ? (sample ? FRAGMENT : change ? 65_536 : 16_384) : 0;
-  const batch = semantic ? (preview ? 3 : 5) : preview ? PREVIEW_POSTS : MAX_POSTS;
+  const batch = options.capture
+    ? maxSeen
+    : semantic
+      ? preview
+        ? 3
+        : 5
+      : preview
+        ? PREVIEW_POSTS
+        : MAX_POSTS;
   let fresh = 0;
   let truncated = false;
   // В быстро пополняемой ленте новые записи не должны вытеснять остаток прошлой проверки.
@@ -260,7 +290,10 @@ export async function scanWeb(
         if (semantic && !preview) pending.push(id);
         continue;
       }
-      items.push(event(id, post, url, limit));
+      const item: Publication = event(id, post, url, limit);
+      const publicationId = publications.get(id);
+      if (publicationId) item.publicationId = publicationId;
+      items.push(item);
       if (needText && post.text.length > limit) truncated = true;
     }
     current.push(id);

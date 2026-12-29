@@ -53,6 +53,8 @@ import type { RuleField } from "./planner/EventView.tsx";
 /** Что получает лента открытой задачи. */
 export interface TaskSlot {
   threadNav?: ThreadNav;
+  onQuestion?: (id: string | null) => void;
+  openAutomation?: (id: string) => void;
   showAllSteps?: boolean;
   orbSource?: ReturnType<typeof useOrbBridge>;
   startProfileChat?: ((choice: ProfileChoice, summary?: string) => Promise<void>) | undefined;
@@ -143,12 +145,20 @@ export function Workshop({
   const opened = projects.openedTask;
   const openedId = opened?.id ?? null;
   const [planner, setPlanner] = useState<{
+    automations?: { key: string; create: boolean };
     initialTaskId?: string;
     initialField?: RuleField;
     error?: string;
   } | null>(null);
   const plannerOpen = planner !== null;
+  const automationsOpen = !!planner?.automations;
+  const editorGuard = useRef<((leave: () => void) => void) | null>(null);
+  function navigate(leave: () => void) {
+    if (editorGuard.current) editorGuard.current(leave);
+    else leave();
+  }
   const chat = useRef<HTMLElement>(null);
+  const [waitingChat, setWaitingChat] = useState<string | null>(null);
   const focusChat = useRef(false);
   const settingsOpen = renderSettings !== null;
   const returnToChat = useCallback(() => {
@@ -506,12 +516,25 @@ export function Workshop({
     if (opened && !settingsOpen && client) openStore(opened);
   }, [storeRequest, startPersonal, projects.creating, opened, settingsOpen, client, openStore]);
 
+  function showAutomations(create = false, id?: string) {
+    if (automationsOpen) return;
+    navigate(() => {
+      setPreview(null);
+      setInfoOpen(false);
+      setPlanner({
+        automations: { key: item?.key ?? PERSONAL_KEY, create },
+        ...(id ? { initialTaskId: `automation:${id}` } : {}),
+      });
+    });
+  }
   const navigation = (
     <SidebarNavigation
       client={client}
       hidden={settingsOpen}
-      plannerOpen={plannerOpen}
-      onPlanner={() => showPlanner()}
+      plannerOpen={plannerOpen && !automationsOpen}
+      automationsOpen={automationsOpen}
+      onPlanner={() => navigate(() => showPlanner())}
+      onAutomations={() => showAutomations()}
       onPlugins={
         onOpenPlugins && !projects.creating
           ? () => {
@@ -573,6 +596,11 @@ export function Workshop({
     );
   } else {
     center = renderTask?.({
+      onQuestion: setWaitingChat,
+      // Временные деревья изолированных задач не являются отдельными проектами.
+      ...(!opened.projectRoot || opened.projectRoot === opened.workdir
+        ? { openAutomation: (id: string) => showAutomations(false, id) }
+        : {}),
       threadNav,
       showAllSteps,
       orbSource,
@@ -657,6 +685,7 @@ export function Workshop({
             style={
               {
                 gridTemplateColumns: `${size.leftWidth}px minmax(0,1fr) ${rightWidth}px`,
+                "--sidebar-w": `${size.leftWidth}px`,
                 "--info-w": `${rightWidth || 324}px`,
                 "--peek-w": `${floatingWidth}px`,
               } as React.CSSProperties
@@ -697,11 +726,13 @@ export function Workshop({
                 {...(orbPrefs.enabled ? { onCollapse: collapse } : {})}
                 items={projects.rail}
                 selected={projects.selected}
-                onSelect={(key) => {
-                  setPlanner(null);
-                  select(key);
-                }}
-                onAdd={() => void pick()}
+                onSelect={(key) =>
+                  navigate(() => {
+                    setPlanner(automationsOpen ? { automations: { key, create: false } } : null);
+                    select(key);
+                  })
+                }
+                onAdd={() => navigate(() => void pick())}
                 adding={projects.adding}
                 {...(onOpenSettings !== undefined ? { onSettings: onOpenSettings } : {})}
               />
@@ -746,10 +777,12 @@ export function Workshop({
                   navigation={navigation}
                   plannerOpen={plannerOpen}
                   selectedTask={plannerOpen ? null : projects.selectedTask}
-                  onOpen={(id) => {
-                    setPlanner(null);
-                    openTask(id);
-                  }}
+                  onOpen={(id) =>
+                    navigate(() => {
+                      setPlanner(null);
+                      openTask(id);
+                    })
+                  }
                   onChangeTask={
                     client
                       ? async (id, title) => {
@@ -758,7 +791,7 @@ export function Workshop({
                         }
                       : null
                   }
-                  onNew={onNew}
+                  onNew={() => navigate(onNew)}
                   onNewIsolated={item.kind === "project" ? onNewIsolated : undefined}
                   creating={projects.creating}
                   missing={!item.exists}
@@ -829,7 +862,7 @@ export function Workshop({
             </main>
             {planner && (
               <main
-                className="workshop-main workshop-planner"
+                className={`workshop-main workshop-planner${automationsOpen && !tasksButton && !planner.error ? " workshop-automations" : ""}`}
                 onPointerDown={() => setPreview(null)}
               >
                 {(tasksButton || planner.error) && (
@@ -839,10 +872,30 @@ export function Workshop({
                   </div>
                 )}
                 {client ? (
-                  <Suspense fallback={<p role="status">Открываю планировщик…</p>}>
+                  <Suspense
+                    fallback={
+                      <p role="status">
+                        {automationsOpen ? "Открываю автоматизации…" : "Открываю планировщик…"}
+                      </p>
+                    }
+                  >
                     <Planner
+                      key={
+                        planner.automations ? `automations:${planner.automations.key}` : "planner"
+                      }
                       client={client}
-                      sessionId={openedId}
+                      sessionId={automationsOpen ? null : openedId}
+                      editorGuard={editorGuard}
+                      onNewWorkflow={() => showAutomations(true)}
+                      automations={
+                        planner.automations
+                          ? {
+                              ...planner.automations,
+                              projects: rail,
+                              select: (key) => setPlanner({ automations: { key, create: false } }),
+                            }
+                          : undefined
+                      }
                       initialTaskId={planner.initialTaskId}
                       initialField={planner.initialField}
                       onClose={returnToChat}
@@ -858,6 +911,24 @@ export function Workshop({
                   </div>
                 )}
               </main>
+            )}
+            {focus && openedId && waitingChat === openedId && (
+              <div className="focus-question" role="status">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => {
+                    canvas.setFocus(false);
+                    requestAnimationFrame(() =>
+                      chat.current
+                        ?.querySelector<HTMLTextAreaElement>(".question__field textarea")
+                        ?.focus(),
+                    );
+                  }}
+                >
+                  Ответить на вопрос Луны
+                </button>
+              </div>
             )}
             {!plannerOpen && !doc && compact && infoOpen && (
               <button

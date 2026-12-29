@@ -34,6 +34,7 @@ import {
 import { grantInventory, type ProfileContext } from "../profiles/resolve.ts";
 import { ProfileStore } from "../profiles/store.ts";
 import type { ServerState } from "./app.ts";
+import { automationScopeInfo } from "./automation/scope.ts";
 import { personalKey } from "./personal.ts";
 import { consumeCheckedSource, registerPluginSource } from "./plugin-source.ts";
 import { slotProjectRoot } from "./runtime.ts";
@@ -200,7 +201,7 @@ function checkGrant(
 function syncLinks(ctx: PluginContext, action: PluginAction, result: PluginChange) {
   if (action.action !== "enable" && action.action !== "disable") return;
   const store = new ProfileStore(ctx.env);
-  const link = "pkg:" + action.id;
+  const link = `pkg:${action.id}`;
   for (const record of store.list(ctx.root)) {
     const { ref, spec, revision } = record;
     if (ref.scope === "builtin" || !result.profiles.some((p) => sameProfile(ref, p))) continue;
@@ -229,10 +230,10 @@ export function pluginRoutes(app: Hono, state: ServerState) {
   const probe = "/sessions/:id/extensions/probe";
   for (const [op, path] of Object.entries({
     list: prefix,
-    inspect: prefix + "/inspect",
-    apply: prefix + "/apply",
-    preview: prefix + "/preview-change",
-    refresh: prefix + "/refresh",
+    inspect: `${prefix}/inspect`,
+    apply: `${prefix}/apply`,
+    preview: `${prefix}/preview-change`,
+    refresh: `${prefix}/refresh`,
     probe,
   })) {
     app.on([op === "list" ? "GET" : "POST"], path, bodyLimit({ maxSize: 96 * 1024 }), async (c) => {
@@ -369,4 +370,20 @@ export function pluginRoutes(app: Hono, state: ServerState) {
       }
     });
   }
+}
+
+/** Тот же корень и доверие, что у списка плагинов. Не создаёт runtime чата. */
+export function pluginCatalogContext(state: ServerState, sessionId: string) {
+  const info = automationScopeInfo(state, sessionId);
+  if (!info) return null;
+  const env = state.env;
+  const root =
+    info.workdir === personalKey(env) ? null : (slotProjectRoot(state.log, info) ?? info.workdir);
+  if (root && trustError(state.trustCheck, root)) return null;
+  const config = loadConfig({ cli: { workdir: info.workdir }, env, cwd: info.workdir });
+  return {
+    info,
+    context: { root, env, config },
+    index: env.LUNA_DISABLE_PLUGINS === "1" ? [] : installed({ root, env, sessionId }),
+  };
 }

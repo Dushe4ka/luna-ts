@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
   type DetachedOptions,
   defaultLspPool,
@@ -46,6 +46,7 @@ import {
   tokenPath,
   writeTokenFile,
 } from "./auth.ts";
+import { type AutomationEnvironment, resolveEnvironment } from "./automation/environment.ts";
 import { makeSessionBuild } from "./runtime.ts";
 import { makeTrustCheck } from "./trust.ts";
 
@@ -59,7 +60,7 @@ export const TOKEN_ENV = "LUNA_SERVER_TOKEN";
 
 /** Сколько ждать файла токена нового сервера (Python — 5 секунд). */
 const SPAWN_TIMEOUT_MS = 5000;
-/** Сколько `stopServer` (и перезапуск устаревшего сервера) ждёт выхода остановленного. */
+/** Сколько `stopServer` ждёт выхода остановленного сервера. */
 const STOP_TIMEOUT_MS = 5000;
 
 /**
@@ -292,12 +293,12 @@ export function defaultKill(pid: number, deps: KillDeps = KILL_DEPS): void {
 }
 
 export interface EnsureRunningOptions extends Host {
-  /** Предупреждение пользователю (перезапуск устаревшего сервера). */
+  /** Сохранено для совместимости с клиентами D9.3. */
   onWarn?: (text: string) => void;
   isAlive?: (pid: number) => boolean;
   /**
    * Подмена запуска целиком (тесты, Python `_spawn`): должна сама записать файл токена с
-   * переданным токеном.
+   * переданным токеном и отпечатками запущенного сервера.
    */
   spawn?: (token: string) => void | Promise<void>;
   /** Подмена `spawnDetached` (тесты, Python — подмена `subprocess.Popen`). */
@@ -307,10 +308,9 @@ export interface EnsureRunningOptions extends Host {
   isOurs?: (data: TokenFile) => boolean | Promise<boolean>;
   /** Сколько ждать файла токена нового сервера. */
   timeoutMs?: number;
-  /**
-   * Не перезапускать устаревший сервер, если у него идёт работа: вместо этого бросить
-   * {@link BusyOtherVersionError}. По умолчанию включено для серверов, сообщающих путь к БД.
-   */
+  /** Выделенный путь согласованного обновления локального процесса из Desktop. */
+  coordinateUpdate?: boolean;
+  /** Занятый процесс сохраняется, кроме явно подтверждённой замены. */
   refuseBusyRestart?: boolean;
   /** Подмена опроса занятости чужого сервера (тесты); по умолчанию — HTTP-запросы к нему. */
   busyCheck?: (data: TokenFile) => Promise<ServerBusy>;
@@ -444,16 +444,40 @@ export async function waitExit(pid: number, isAlive: (pid: number) => boolean, m
   if (isAlive(pid)) throw new LunaError("Сервер Luna ещё не остановился. Повторите позже.");
 }
 
-/**
- * Данные работающего сервера; нет живого — запустить. Запуск идёт под lock'ом
- * (`lockPath`): второй одновременный вызов — в этом или другом процессе — ждёт и получает
- * данные сервера, который запустил первый. Живой сервер с другим отпечатком кода
- * (`codeFingerprint`) перезапускается, а не переиспользуется, чтобы локальные правки
- * действовали. Записанный pid получает сигнал, только если `isOurs` подтвердил, что
- * записанный порт отвечает с записанным токеном: pid устаревшего файла мог достаться чужому
- * процессу. Сервер, который не отвечает как наш, не переиспользуется (в отличие от Python):
- * запускается свой, чужой pid не трогается.
- */
+/** Несовместимый процесс остаётся владельцем БД до согласованной остановки. */
+export class ServerConflictError extends ServiceError {
+  override name = "ServerConflictError";
+  readonly status = 409;
+  constructor() {
+    super(
+      "Конфликт профиля, кода или политики сервера Luna. Завершите работу прежнего сервера и перезапустите его.",
+    );
+  }
+}
+
+function verifyServer(
+  data: TokenFile,
+  env: Env,
+  fingerprint: number,
+  requested: AutomationEnvironment,
+): ServerInfo {
+  // За время проверки /health или запуска могли смениться и политика, и владелец.
+  const expected = resolveEnvironment({ env });
+  if (
+    !isDeepStrictEqual(data, readTokenFile(env)) ||
+    requested.profileFingerprint !== expected.profileFingerprint ||
+    requested.policyFingerprint !== expected.policyFingerprint ||
+    data.fingerprint !== fingerprint ||
+    data.dbPath !== dbPath(env) ||
+    data.stateDir !== userStateDir(env) ||
+    data.profileFingerprint !== expected.profileFingerprint ||
+    data.policyFingerprint !== expected.policyFingerprint
+  )
+    throw new ServerConflictError();
+  return withUrl(data);
+}
+
+/** Под блокировкой запуска проверяем владельца и его снимок до передачи клиенту. */
 export async function ensureRunning(opts: EnsureRunningOptions): Promise<ServerInfo> {
   return withServerLock(opts.env, () => ensureLocked(opts));
 }
@@ -462,47 +486,41 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const { env } = opts;
   const isAlive = opts.isAlive ?? defaultIsAlive;
   const kill = opts.kill ?? defaultKill;
-  const onWarn = opts.onWarn ?? ((text: string) => process.stderr.write(`${text}\n`));
   const service = readService(env);
+  const fingerprint = (opts.fingerprint ?? codeFingerprint)();
+  const requested = resolveEnvironment({ env });
   if (managed(service)) {
     if (service.mode === "stopped")
       throw new ServiceError("Служба остановлена. Выполните luna service start.");
-    if (!sameProfile(service, env))
-      throw new ServiceError(
-        "Служба использует другой профиль или редакцию. Проверьте luna service status.",
-      );
+    if (!sameProfile(service, env)) throw new ServerConflictError();
     // Клиент (включая Desktop --replace) никогда не подменяет службу своим процессом.
     const { currentService } = await import("../service/index.ts");
     const server = await currentService(opts);
-    if (!compatible(service, server.fingerprint)) {
-      throw new ServiceError(
-        "Код службы Luna изменился. После завершения задач выполните luna service install.",
-      );
-    }
-    if (
-      (server.dbPath !== undefined && server.dbPath !== dbPath(env)) ||
-      (server.stateDir !== undefined && server.stateDir !== userStateDir(env))
-    ) {
-      throw new ServiceError(
-        "Служба использует другую базу или каталог состояния. Проверьте luna service status.",
-      );
-    }
-    return { ...withUrl(server), managed: true };
+    if (!compatible(service, server.fingerprint)) throw new ServerConflictError();
+    return { ...verifyServer(server, env, fingerprint, requested), managed: true };
   }
-  const fingerprint = (opts.fingerprint ?? codeFingerprint)();
   const existing = readTokenFile(env);
   if (existing !== null && isAlive(existing.pid)) {
     if (await (opts.isOurs ?? defaultIsOurs)(existing)) {
-      if (existing.fingerprint === fingerprint) return withUrl(existing);
-      if (opts.refuseBusyRestart ?? existing.dbPath !== undefined) {
-        const state = await (opts.busyCheck ?? defaultBusyCheck)(existing);
-        if (state.busy) throw new BusyOtherVersionError(state.version, state.unknownWork === true);
+      if (
+        existing.fingerprint === fingerprint ||
+        !opts.coordinateUpdate ||
+        existing.fingerprint === undefined
+      )
+        return verifyServer(existing, env, fingerprint, requested);
+      // Только явный режим обновления CLI и тот же профиль/политика. Старому
+      // процессу не передаём работу. После асинхронных проверок перечитываем владельца.
+      verifyServer(existing, env, existing.fingerprint, requested);
+      if (opts.refuseBusyRestart !== false) {
+        const busy = await (opts.busyCheck ?? defaultBusyCheck)(existing);
+        if (busy.busy) throw new BusyOtherVersionError(busy.version, busy.unknownWork === true);
       }
-      onWarn("Luna server code changed since it started — restarting the background server");
+      if (!(await (opts.isOurs ?? defaultIsOurs)(existing))) throw new ServerConflictError();
+      verifyServer(existing, env, existing.fingerprint, requested);
+      opts.onWarn?.("Обновляю фоновый сервер Luna");
       kill(existing.pid);
-      // старый сервер должен отпустить базу и не мешать новому (`luna serve` не стартует
-      // рядом с живым нашим)
       await waitExit(existing.pid, isAlive, STOP_TIMEOUT_MS);
+      if (isAlive(existing.pid)) throw new ServerConflictError();
     }
     // не наш (pid достался чужому процессу) — не трогаем, запускаем свой
   }
@@ -512,7 +530,9 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   if (!release)
     throw new LunaError("Сервер Luna уже запускается или не отвечает. Повторите позже.");
   try {
-    if (existing !== null && readTokenFile(env)?.token === existing.token) {
+    const current = readTokenFile(env);
+    if (current !== null && !isDeepStrictEqual(existing, current)) throw new ServerConflictError();
+    if (current !== null) {
       // Устарел (мёртв или только что остановлен): удалить, чтобы раннее чтение ниже не вернуло
       // данные сервера, которого больше нет.
       rmSync(tokenPath(env), { force: true });
@@ -555,7 +575,8 @@ async function ensureLocked(opts: EnsureRunningOptions): Promise<ServerInfo> {
   const deadline = Date.now() + (opts.timeoutMs ?? SPAWN_TIMEOUT_MS);
   for (;;) {
     const data = readTokenFile(env);
-    if (data !== null && data.token === token) return withUrl(data);
+    if (data !== null && data.token === token)
+      return verifyServer(data, env, fingerprint, requested);
     const failed = failure as Error | null;
     if (failed !== null) {
       throw new LunaError(`Luna server failed to start: ${failed.message} (log: ${log})`);
@@ -775,6 +796,7 @@ async function serveOwned(
     return 1;
   }
 
+  const environment = resolveEnvironment({ env: deps.env });
   // один gate процесса на все сессии и на анализ автопрофилей: без бакета, общая пауза
   // после 429
   const gate = new RateGate(null);
@@ -783,6 +805,7 @@ async function serveOwned(
   const slots = new SlotGate(userConcurrency(deps.env));
   const app = createApp({
     token,
+    environment,
     env: deps.env,
     slots,
     channels: { gate },
@@ -805,7 +828,7 @@ async function serveOwned(
   try {
     stopSourceAuth = startSourceAuth(app.state, server.port ?? port);
     // Только владелец очереди восстанавливает привязки до первого пробуждения D9.
-    app.state.channels.start();
+    if (environment.telegram) app.state.channels.start();
     app.state.planner.start(app.state);
     writeTokenFile(
       {
@@ -813,6 +836,8 @@ async function serveOwned(
         token,
         pid: process.pid,
         fingerprint: codeFingerprint(),
+        profileFingerprint: environment.profileFingerprint,
+        policyFingerprint: environment.policyFingerprint,
         // клиент с другим ключом в окружении узнает, что сервер ходит с прежним
         keys: keyFingerprints(deps.env, presetKeyVars()),
         // клиент с другой базой или каталогом состояния узнает, что сервер пишет не туда

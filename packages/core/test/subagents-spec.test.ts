@@ -49,6 +49,7 @@ describe("constants", () => {
     expect([...CHILD_FORBIDDEN].sort()).toEqual(
       [
         "apply_assignment",
+        "ask_user",
         "delegate",
         "manage_mcp",
         "manage_skills",

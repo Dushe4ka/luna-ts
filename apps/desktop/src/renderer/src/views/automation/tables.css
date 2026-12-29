@@ -1,0 +1,192 @@
+.luna-tables {
+  --lt-rule: var(--ae-line, var(--border));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  font: var(--fs-14) / 1.5 var(--font);
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+
+.luna-tables :is(.lt-edit, label) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.luna-tables :is(label, small) {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.luna-tables :is(p, h3, ul) {
+  margin: 0;
+}
+
+.luna-tables h3 {
+  flex: 1;
+  font-size: var(--fs-16);
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  font-weight: 600;
+}
+
+.luna-tables :is(input, select, textarea, button.lt-action) {
+  box-sizing: border-box;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  border: 1px solid var(--lt-rule);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--ae-track, var(--bg));
+  padding: var(--space-2) var(--space-3);
+  font: var(--fs-14) / 1.4 var(--font);
+  caret-color: var(--accent);
+}
+
+.luna-tables :is(input, select, textarea) {
+  width: 100%;
+}
+
+.luna-tables input::placeholder {
+  color: var(--text-2);
+}
+
+.luna-tables textarea {
+  resize: vertical;
+  user-select: text;
+  font: var(--fs-13) / 1.55 var(--font-mono);
+}
+
+.luna-tables .lt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.luna-tables button.lt-action {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  font-weight: 525;
+  background: transparent;
+  white-space: normal;
+}
+
+.luna-tables .lt-action svg {
+  flex: none;
+}
+
+.luna-tables .lt-action.lt-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.luna-tables .lt-action.lt-back {
+  justify-self: start;
+  padding-inline: 0 var(--space-2);
+  border-color: transparent;
+  color: var(--accent);
+}
+
+.luna-tables .lt-action.lt-danger,
+.luna-tables [role="alert"] {
+  color: var(--danger);
+}
+
+.luna-tables .lt-list {
+  padding: 0;
+  list-style: none;
+  border-bottom: 1px solid var(--border);
+}
+
+.luna-tables .lt-action.lt-item {
+  justify-content: space-between;
+  text-align: start;
+  width: 100%;
+  padding-inline: var(--space-1);
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+.luna-tables .lt-item span {
+  min-width: 0;
+}
+
+.luna-tables .lt-item b {
+  display: block;
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.luna-tables .lt-item span b {
+  overflow: hidden;
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+
+.luna-tables .lt-item small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 400;
+}
+
+.luna-tables button.lt-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.luna-tables .lt-action:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.luna-tables .lt-action.lt-primary:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent) 87%, var(--text));
+}
+
+.luna-tables button.lt-action:not(:disabled):active {
+  border-color: var(--accent);
+}
+
+.luna-tables :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  scroll-margin-block: var(--space-3);
+}
+
+@container (min-width: 26rem) {
+  .luna-tables .lt-item span {
+    display: grid;
+    flex: 1;
+    grid-template-columns: 1fr 2fr;
+    gap: var(--space-3);
+    align-items: baseline;
+  }
+}
+
+@media (pointer: coarse) {
+  .luna-tables :is(label, small, textarea) {
+    font-size: var(--fs-14);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .luna-tables button.lt-action {
+    transition:
+      background-color 140ms ease-out,
+      border-color 140ms ease-out;
+  }
+}

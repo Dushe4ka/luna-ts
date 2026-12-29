@@ -119,7 +119,13 @@ export const ProviderEntry = z.looseObject({
 export type ProviderEntry = z.output<typeof ProviderEntry>;
 
 /** Ответ `GET /settings` и `PATCH /settings`: только пользовательский конфиг. */
+export const AutomationCapacity = z.union([
+  z.strictObject({ mode: z.enum(["eco", "balanced", "performance"]) }),
+  z.strictObject({ mode: z.literal("custom"), limit: z.number().int().min(1).max(32) }),
+]);
+export type AutomationCapacity = z.output<typeof AutomationCapacity>;
 export const Settings = z.looseObject({
+  automation_capacity: AutomationCapacity.optional(),
   provider: z.string(),
   model: z.string().nullable(),
   providers: z.array(ProviderEntry),
@@ -155,6 +161,7 @@ export type CustomProviderPatch = z.output<typeof CustomProviderPatch>;
  * не должна молча пропасть. `null` у `max_concurrent`/`max_cost` — вернуть значение по умолчанию.
  */
 export const SettingsPatch = z.strictObject({
+  automation_capacity: AutomationCapacity.optional(),
   provider: z.string().optional(),
   model: z.string().optional(),
   offline: z.boolean().optional(),

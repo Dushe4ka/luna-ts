@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import {
+  AutomationStoreError,
   type EventLog,
   loadPricingCache,
   lookup,
@@ -30,6 +31,14 @@ import { mergeProviders } from "../config/providers.ts";
 import { ScheduleDeliveryError, type ScheduleTask } from "../extensions/schedule.ts";
 import type { ScheduleManagement, ScheduleReview } from "../extensions/schedule-management.ts";
 import type { ServerState } from "./app.ts";
+import { CapacityGate, type Limits, readLimits } from "./automation/capacity.ts";
+import type { PlannerAutomation } from "./automation/clock.ts";
+import {
+  LegacyAutomation,
+  LegacyGrant,
+  LegacyReverse,
+  projectLegacy,
+} from "./automation/legacy.ts";
 import { eventBody } from "./events/conditions.ts";
 import { checkSource } from "./events/observe.ts";
 import { EventProblem } from "./events/types.ts";
@@ -289,11 +298,41 @@ export class Planner implements PlannerChannels {
   }
   private enabled = false;
   private missedThrough = -Infinity;
+  private readonly gate = new CapacityGate();
+  private managedCapacity = false;
+  private automation?: PlannerAutomation | undefined;
+  private automationMissedThrough = -Infinity;
   private clockOrigin = 0;
   private stopped = false;
 
   constructor(log: EventLog) {
     this.store = log.planner();
+  }
+
+  /** Служба автоматизаций подключается только на сервере, владеющем очередью. */
+  setAutomationClock(state: ServerState, automation: PlannerAutomation | undefined) {
+    this.automation = automation;
+    if (automation && !this.managedCapacity) {
+      this.managedCapacity = true;
+      this.gate.configure(readLimits(state.env));
+    }
+    this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
+    this.arm(state);
+  }
+
+  automationSlots(active: number) {
+    return this.gate.free(this.pending.size + active);
+  }
+  configureCapacity(state: ServerState, config: Limits) {
+    this.managedCapacity = true;
+    this.gate.configure(config);
+    this.arm(state);
+    if (this.automation) state.automations?.execution.wakeReady();
+  }
+  private freeSlots() {
+    return this.managedCapacity
+      ? this.automationSlots(this.automation?.active?.() ?? 0)
+      : MAX_ACTIVE - this.pending.size;
   }
 
   setDelivery(adapter: PlannerDelivery) {
@@ -589,7 +628,10 @@ export class Planner implements PlannerChannels {
     if (this.enabled || this.stopped) return;
     this.store.recoverAbandoned(processAlive);
     this.enabled = true;
+    // Отсчёт нужен и при старте без таймера, когда все слоты уже заняты.
+    this.clockOrigin = Date.now() - performance.now();
     this.missedThrough = Date.now() - GRACE_MS;
+    this.automationMissedThrough = Date.now() - CLOCK_DRIFT_MS;
     this.arm(state);
   }
 
@@ -620,24 +662,47 @@ export class Planner implements PlannerChannels {
     this.scheduleTimer(state, now, now + GRACE_MS);
   }
 
-  private arm(state: ServerState) {
+  /** Вызывать после фиксации изменений сроков или освобождения слотов. */
+  arm(state: ServerState) {
     clearTimeout(this.timer);
     this.timer = undefined;
     // Освобождение слота или чата само вызывает changed(). Опрос не нужен.
-    if (!this.enabled || this.stopped || this.pending.size >= MAX_ACTIVE) return;
-    // В ожидающем чате за поручением может стоять независимое напоминание.
-    const at =
-      this.waiting.size || this.executing.size
-        ? (this.ready(Number.MAX_SAFE_INTEGER, 1)[0]?.nextAt ?? null)
-        : this.store.nextDue();
-    if (at === null) return;
-    this.scheduleTimer(state, Date.now(), at);
+    if (!this.enabled || this.stopped) return;
+    const free = this.freeSlots();
+    const now = Date.now();
+    const legacy = this.legacyWake(now, free);
+    const wake = this.automation?.clock.nextWake(now, Math.max(0, free));
+    const at = Math.min(legacy ?? Infinity, wake ?? Infinity);
+    if (Number.isFinite(at)) this.scheduleTimer(state, now, at);
+  }
+
+  private legacyWake(now: number, free: number) {
+    if (free > 0 && !this.waiting.size && !this.executing.size) return this.store.nextDue();
+    if (this.managedCapacity) {
+      // Сначала проверяем один ближайший срок. Если чат занят, за ним
+      // может стоять независимая доставка, её ищем обычной выборкой.
+      const first = this.store.earliestScheduled(free <= 0);
+      if (!first) return null;
+      const { task } = first;
+      if (
+        task.nextAt !== null &&
+        task.nextAt > now &&
+        (free > 0 || task.kind === "reminder") &&
+        (first.free
+          ? !this.waiting.has(task.sessionId) || outsideTurn(task)
+          : this.executing.has(task.sessionId) && outsideTurn(task))
+      )
+        return task.nextAt;
+    }
+    return this.ready(Number.MAX_SAFE_INTEGER, Math.min(free, 1))[0]?.nextAt;
   }
 
   private scheduleTimer(state: ServerState, now: number, at: number) {
     // Изменение очереди могло опередить /health после скачка часов.
     const origin = now - performance.now();
     if (Math.abs(origin - this.clockOrigin) >= GRACE_MS) this.missedThrough = now - GRACE_MS;
+    if (Math.abs(origin - this.clockOrigin) >= CLOCK_DRIFT_MS)
+      this.automationMissedThrough = now - CLOCK_DRIFT_MS;
     this.clockOrigin = origin;
     const delay = Math.max(0, Math.min(at - now, MAX_DELAY_MS));
     const timer = setTimeout(() => {
@@ -895,7 +960,7 @@ export class Planner implements PlannerChannels {
     const { action, input } = change;
     if ((action === "edit") !== !!input) throw new PlanError(STALE);
     if (action === "run") {
-      if (this.stopped || this.pending.size >= MAX_ACTIVE || state.runtimes.running(task.sessionId))
+      if (this.stopped || this.freeSlots() <= 0 || state.runtimes.running(task.sessionId))
         throw new PlanError("Чат или планировщик занят. Повторите запуск позже.");
       const info = session(state, task.sessionId);
       const runtime = chat ?? (await runtimeFor(state.runtimes, info.id, info.workdir));
@@ -903,7 +968,7 @@ export class Planner implements PlannerChannels {
       if (runtime instanceof Response || !this.canStart(state, runtime, task))
         throw new PlanError(CHANGED);
       if (
-        this.pending.size >= MAX_ACTIVE ||
+        this.freeSlots() <= 0 ||
         state.runtimes.running(task.sessionId) ||
         state.channels.waitForTurn(task.sessionId)
       )
@@ -1003,42 +1068,46 @@ export class Planner implements PlannerChannels {
   }
 
   private ready(now: number, slots: number) {
-    if (slots <= 0) return [];
-    const tasks = this.store.due(now, slots + this.waiting.size);
-    if (!this.waiting.size && !this.executing.size) return tasks;
+    // Один резерв для готового текста. Проверка события может вызвать модель.
+    const reserve = slots === 0 && this.managedCapacity;
+    if (!reserve && slots <= 0) return [];
     const ready: ScheduledTask[] = [];
-    for (const task of tasks) {
-      if (!this.waiting.has(task.sessionId) || outsideTurn(task)) ready.push(task);
-      else {
-        const reminder = this.nextReminder(task.sessionId, now);
-        if (reminder) ready.push(reminder);
+    if (reserve) {
+      const reminder = this.store.firstReminder(
+        now,
+        null,
+        (task) =>
+          task.rule.type !== "event" && (!this.waiting.has(task.sessionId) || outsideTurn(task)),
+      );
+      if (reminder) ready.push(reminder);
+    } else {
+      const tasks = this.store.due(now, slots + this.waiting.size);
+      if (!this.waiting.size && !this.executing.size) return tasks;
+      for (const task of tasks) {
+        if (!this.waiting.has(task.sessionId) || outsideTurn(task)) ready.push(task);
+        else {
+          const reminder = this.nextReminder(task.sessionId, now);
+          if (reminder) ready.push(reminder);
+        }
       }
     }
     // Обычная выборка исключает занятые расписанием чаты. Только владелец
     // текущего запуска может добавить к нему доставку без нового хода.
     for (const id of this.executing.keys()) {
-      const reminder = this.nextReminder(id, now);
+      const reminder = this.nextReminder(id, now, reserve);
       if (reminder) ready.push(reminder);
     }
-    return ready.sort((a, b) => (a.nextAt ?? 0) - (b.nextAt ?? 0));
+    ready.sort((a, b) => (a.nextAt ?? 0) - (b.nextAt ?? 0));
+    return reserve ? ready.slice(0, 1) : ready;
   }
 
-  // due() возвращает только голову каждого чата. Заглядываем дальше лишь там,
-  // где уже ждём освобождения, сохраняя один таймер на весь планировщик.
-  private nextReminder(sessionId: string, now: number) {
-    let first: ScheduledTask | undefined;
-    for (const task of this.store.forSession(sessionId)) {
-      if (
-        task.state === "active" &&
-        !task.running &&
-        task.nextAt !== null &&
-        task.nextAt <= now &&
-        task.nextAt < (first?.nextAt ?? Infinity) &&
-        outsideTurn(task)
-      )
-        first = task;
-    }
-    return first;
+  // За занятой головой чата или тяжёлым поручением бывает независимое напоминание.
+  private nextReminder(sessionId: string, now: number, deliveryOnly = false) {
+    return this.store.firstReminder(
+      now,
+      sessionId,
+      (task) => (!deliveryOnly || task.rule.type !== "event") && outsideTurn(task),
+    );
   }
 
   private busy(state: ServerState, id: string): Promise<unknown> | undefined {
@@ -1067,7 +1136,8 @@ export class Planner implements PlannerChannels {
         if (this.stopped) return;
         // За время ожидания шлюз мог начать следующий ход в том же чате.
         current = this.busy(state, sessionId);
-        if (!current && this.pending.size >= MAX_ACTIVE) current = Promise.race(this.pending);
+        if (!current && !this.managedCapacity && this.pending.size >= MAX_ACTIVE)
+          current = Promise.race(this.pending);
       }
       this.waiting.delete(sessionId);
       // При ручном tick часы теста могут опережать часы процесса.
@@ -1075,6 +1145,7 @@ export class Planner implements PlannerChannels {
       try {
         const task = this.store.get(id);
         if (
+          this.freeSlots() > 0 &&
           task?.revision === revision &&
           task.state === "active" &&
           task.nextAt !== null &&
@@ -1098,14 +1169,19 @@ export class Planner implements PlannerChannels {
     // или слота само по себе не означает пропуск. При откате часов сдвигаем границу назад.
     if (expected === undefined || now - expected >= GRACE_MS) this.missedThrough = now - GRACE_MS;
     else this.missedThrough = Math.min(this.missedThrough, now - GRACE_MS);
-    const due = this.ready(now, MAX_ACTIVE - this.pending.size);
-    if (!due.length) {
-      this.arm(state);
-      return;
-    }
+    const free = this.freeSlots();
+    const due = this.ready(now, free);
     for (const task of due) {
-      if (this.pending.size >= MAX_ACTIVE) break;
+      if (free > 0 && this.freeSlots() <= 0) break;
       if (task.nextAt !== null) this.startDue(state, task, now, task.nextAt <= this.missedThrough);
+    }
+    if (this.automation) {
+      if (expected === undefined || now - expected >= CLOCK_DRIFT_MS)
+        this.automationMissedThrough = now - CLOCK_DRIFT_MS;
+      else
+        this.automationMissedThrough = Math.min(this.automationMissedThrough, now - CLOCK_DRIFT_MS);
+      const { clock, accept } = this.automation;
+      clock.dispatchDue(now, Math.max(0, this.freeSlots()), accept, this.automationMissedThrough);
     }
     if (due.every((t) => t.rule.type === "event")) this.arm(state);
     else this.changed(state);
@@ -1130,7 +1206,7 @@ export class Planner implements PlannerChannels {
     const blocker = this.busy(state, task.sessionId);
     if (blocker && !outsideTurn(task)) {
       this.defer(state, task, now, overdue, blocker);
-      const reminder = this.nextReminder(task.sessionId, now);
+      const reminder = this.nextReminder(task.sessionId, now, this.freeSlots() <= 0);
       if (reminder?.nextAt != null)
         this.startDue(state, reminder, now, reminder.nextAt <= this.missedThrough);
       return;
@@ -1237,6 +1313,7 @@ export class Planner implements PlannerChannels {
       })
       .finally(() => {
         this.pending.delete(job);
+        if (this.automation) state.automations?.execution.wakeReady();
         const viewed = this.viewedChecks.delete(task.id);
         if (quiet && !viewed && !manual) this.arm(state);
         else this.changed(state, task.sessionId);
@@ -1470,7 +1547,7 @@ export class Planner implements PlannerChannels {
     const task = saved && this.store.get(saved.taskId);
     if (
       this.stopped ||
-      this.pending.size >= MAX_ACTIVE ||
+      this.freeSlots() <= 0 ||
       !saved ||
       !task ||
       !toTelegram(task.delivery) ||
@@ -1485,6 +1562,7 @@ export class Planner implements PlannerChannels {
       await job;
     } finally {
       this.pending.delete(job);
+      if (this.automation) state.automations?.execution.wakeReady();
       this.changed(state);
     }
   }
@@ -1555,21 +1633,29 @@ export class Planner implements PlannerChannels {
 
   emitEvent(state: ServerState, id: string, event: PlannerSignal) {
     if (this.stopped) throw new PlanError(CHANGED);
-    session(state, id);
-    let accepted = 0;
-    const now = Date.now();
-    for (const task of this.store.forSession(id)) {
-      const { rule } = task;
-      if (
-        task.state === "active" &&
-        rule.type === "event" &&
-        rule.source.type === "signal" &&
-        rule.source.name === event.name &&
-        this.store.emitEvent(task.id, id, event.id, event.text, now, event.name)
-      )
-        accepted++;
+    const accepted = state.log.transaction(() => {
+      session(state, id);
+      let count = 0;
+      const now = Date.now();
+      for (const task of this.store.forSession(id)) {
+        const { rule } = task;
+        if (
+          task.state === "active" &&
+          rule.type === "event" &&
+          rule.source.type === "signal" &&
+          rule.source.name === event.name &&
+          this.store.emitEvent(task.id, id, event.id, event.text, now, event.name)
+        )
+          count++;
+      }
+      return state.automations
+        ? count + this.events.emitAutomation(state.log, id, event, now)
+        : count;
+    });
+    if (accepted) {
+      this.arm(state);
+      state.automations?.execution.wakeReady();
     }
-    if (accepted) this.arm(state);
     return accepted;
   }
 
@@ -1590,10 +1676,101 @@ function readable(state: ServerState, id: string) {
 }
 
 export function plannerRoutes(app: Hono, state: ServerState) {
+  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+    state.planner.configureCapacity(state, readLimits(state.env));
+    const root = "/sessions/:id/automations/legacy/:taskId";
+    app.get(`${root}/blockers`, (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      try {
+        const legacy = new LegacyAutomation(state.automations, c.req.param("id"));
+        return c.json(legacy.blockers(c.req.param("taskId"), Number(c.req.query("offset") ?? 0)));
+      } catch (e) {
+        if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);
+        throw e;
+      }
+    });
+    app.get(`${root}/projection`, (c) => {
+      const sid = c.req.param("id"),
+        task = state.log.planner().get(c.req.param("taskId"));
+      if (!task || task.sessionId !== sid || !state.automations || !readable(state, sid))
+        return c.json({ error: "not_found" }, 404);
+      try {
+        state.automations.require(sid);
+        const legacy = new LegacyAutomation(state.automations, sid);
+        const content = projectLegacy(task);
+        try {
+          return c.json({ content, revision: task.revision, remainder: legacy.inspect(task.id) });
+        } catch {
+          return c.json({ content, revision: task.revision, blocked: true });
+        }
+      } catch {
+        return c.json({ error: "not_found" }, 404);
+      }
+    });
+    app.post(`${root}/reverse`, async (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      const cmd = LegacyReverse.safeParse(await c.req.json().catch(() => null));
+      if (!cmd.success) return c.json({ error: "bad_request" }, 400);
+      try {
+        const legacy = new LegacyAutomation(state.automations, c.req.param("id"));
+        return c.json(legacy.reverse(c.req.param("taskId"), cmd.data));
+      } catch (error) {
+        if (error instanceof AutomationStoreError)
+          return c.json({ error: error.code }, error.status);
+        return c.json({ error: "schedule_conflict" }, 409);
+      }
+    });
+    for (const operation of ["baseline", "convert"] as const)
+      app.post(`${root}/${operation}`, async (c) => {
+        const body = await c.req.json().catch(() => null);
+        const grant = LegacyGrant.safeParse(body?.grant);
+        if (!grant.success || !Number.isSafeInteger(body?.revision))
+          return c.json({ error: "bad_request" }, 400);
+        const api = state.automations;
+        if (!api) return c.json({ error: "not_found" }, 404);
+        try {
+          const legacy = new LegacyAutomation(api, c.req.param("id"));
+          const id = c.req.param("taskId");
+          if (operation === "baseline")
+            return c.json({ baseline: await legacy.baseline(id, body.revision, grant.data) });
+          return c.json(await legacy.confirm(id, body.revision, grant.data));
+        } catch (error) {
+          if (error instanceof AutomationStoreError)
+            return c.json({ error: error.code }, error.status);
+          return c.json({ error: "schedule_conflict" }, 409);
+        }
+      });
+    app.post(`${root}/resolve`, async (c) => {
+      if (!state.automations) return c.json({ error: "not_found" }, 404);
+      const body = await c.req.json().catch(() => null);
+      if (
+        !Number.isSafeInteger(body?.revision) ||
+        !Number.isSafeInteger(body?.attempt) ||
+        body.attempt < 1 ||
+        typeof body.runId !== "string" ||
+        !["verified", "abandon"].includes(body.decision)
+      )
+        return c.json({ error: "bad_request" }, 400);
+      try {
+        new LegacyAutomation(state.automations, c.req.param("id")).resolve(
+          c.req.param("taskId"),
+          body.revision,
+          body.runId,
+          body.attempt,
+          body.decision,
+        );
+        return c.json({ ok: true });
+      } catch (e) {
+        if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);
+        throw e;
+      }
+    });
+  }
   state.planner.suggestions.register(app, state, session);
   app.get("/planner/count", (c) =>
     c.json({
       count: state.log.planner().count((id) => readable(state, id), c.req.query("active") === "1"),
+      ...(c.req.query("features") === "1" && { automationsV1: !!state.automations }),
     }),
   );
   app.post("/planner/wake", (c) => {

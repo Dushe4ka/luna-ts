@@ -17,6 +17,7 @@ import type { Hono } from "hono";
 import { captureReviewBase, type TaskTree } from "../review/git.ts";
 import { dbPath } from "../store.ts";
 import type { ServerState } from "./app.ts";
+import { isAutomationScopeId } from "./automation/scope.ts";
 import {
   ensurePersonal,
   insideReal,
@@ -126,6 +127,12 @@ function materialsFields(path: string | undefined): {
 
 /** `GET/POST /sessions`, `PATCH/DELETE /sessions/{id}`. */
 export function sessionRoutes(app: Hono, state: ServerState): void {
+  // Защищаем также PATCH/DELETE и неизвестные id, для которых runtime создал бы чат.
+  app.use("/sessions/:id/*", async (c, next) => {
+    if (isAutomationScopeId(c.req.param("id")) && c.req.path.split("/")[3] !== "automations")
+      return c.json({ error: "not_found" }, 404);
+    await next();
+  });
   const active = new Map<string, number>();
   app.use("/stream", async (_c, next) => {
     await purgeBranches(state, active);

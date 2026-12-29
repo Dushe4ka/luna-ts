@@ -60,6 +60,7 @@ test("D9 · согласование из чата, планировщик и п
       await expandSchedule(page, "Утренний отчёт", "По понедельникам в 10:15");
       await box.fill("Черновик");
       await button("Планировщик").click();
+      await expect(button("Автоматизации")).toHaveCount(0);
       const search = page.getByPlaceholder("Поиск задач");
       await search.fill("неизвестно");
       const toggle = button("Приостановить · Утренний отчёт");

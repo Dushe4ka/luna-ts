@@ -1,0 +1,129 @@
+.question {
+  container-type: inline-size;
+  display: grid;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  font-size: var(--fs-14);
+  line-height: 1.62;
+  overflow-wrap: anywhere;
+}
+
+.question p {
+  margin: 0;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.question__options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.question__options button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: var(--space-2) var(--space-4);
+  font: inherit;
+  font-size: var(--fs-13);
+  line-height: 1.4;
+  color: var(--accent);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--space-5) + 2px);
+  cursor: pointer;
+  scroll-margin-block: var(--space-8);
+  transition:
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+.question__options svg {
+  flex: none;
+}
+
+.question__options .question__skip {
+  color: var(--text-2);
+  background: transparent;
+  border-color: transparent;
+}
+
+.question__options button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.question__options button:enabled:hover,
+.question__options button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+}
+
+.question__options button:enabled:active {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+}
+
+.question__hint {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+
+.question__answer {
+  justify-self: end;
+  max-width: var(--bubble-max);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l) var(--radius-l) var(--radius-s) var(--radius-l);
+  background: var(--bubble-user);
+}
+
+.question__dock {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.question__host {
+  min-width: 0;
+  flex: 1;
+}
+
+.question__field .composer__input {
+  padding-inline-start: var(--space-2);
+}
+
+/* На узкой ленте используем место под аватаром для двух быстрых ответов. */
+.feed__reply:has(.question__options) {
+  container: question-reply / inline-size;
+}
+
+@container question-reply (max-width: 500px) {
+  .feed__margin::after {
+    display: none;
+  }
+  .feed__messages > .question .question__options {
+    margin-inline-start: calc(-40px - var(--space-2));
+  }
+}
+
+@container (max-width: 460px) {
+  .question__options {
+    align-items: stretch;
+    gap: var(--space-1) var(--space-2);
+  }
+  .question__options button {
+    flex: 1 0 44%;
+    padding-inline: var(--space-2);
+    font-size: var(--fs-12);
+  }
+}

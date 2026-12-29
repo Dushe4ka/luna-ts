@@ -21,6 +21,8 @@ export interface RunOptions {
    */
   env: Record<string, string | undefined>;
   maxOutput?: number | undefined;
+  /** Жёсткий суммарный предел stdout и stderr в байтах. При превышении остановить дерево. */
+  maxBytes?: number;
   /**
    * `"merge"` (по умолчанию) — stderr вперемешку со stdout; `"discard"` — stderr отброшен;
    * `"separate"` — stderr отдельно, в `RunResult.stderrText`.
@@ -82,8 +84,22 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
     // пишет гигабайты (`yes`), не раздувает память сервера; читать продолжаем до конца
     const out = new CappedText(limit);
     const err = separate ? new CappedText(limit) : out;
-    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
+    let remaining = opts.maxBytes;
+    let exceeded = false;
+    const receive = (target: CappedText, chunk: Buffer) => {
+      if (exceeded || settled) return;
+      if (remaining !== undefined) {
+        if (chunk.byteLength > remaining) {
+          exceeded = true;
+          kill();
+          return;
+        }
+        remaining -= chunk.byteLength;
+      }
+      target.push(chunk);
+    };
+    child.stdout?.on("data", (chunk: Buffer) => receive(out, chunk));
+    child.stderr?.on("data", (chunk: Buffer) => receive(err, chunk));
 
     let timedOut = false;
     let aborted = false;
@@ -120,7 +136,8 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
           timedOut,
           aborted,
           truncated:
-            override === undefined ? out.truncated || err.truncated : override.length > limit,
+            exceeded ||
+            (override === undefined ? out.truncated || err.truncated : override.length > limit),
           stderrText: override === undefined ? errText : capOutput(errText, limit),
           ...(signal ? { signal } : {}),
           ...started,
@@ -133,7 +150,7 @@ export function runArgv(argv: readonly string[], opts: RunOptions): Promise<RunR
         output: text,
         timedOut,
         aborted,
-        truncated: override === undefined ? out.truncated : override.length > limit,
+        truncated: exceeded || (override === undefined ? out.truncated : override.length > limit),
         ...(signal ? { signal } : {}),
         ...started,
       });

@@ -172,6 +172,18 @@ describe("CORS ответов сервера для окна", () => {
     expect(responseHeaders["access-control-expose-headers"]).toBeUndefined();
     expect(responseHeaders["Access-Control-Allow-Origin"]).toEqual([APP_ORIGIN]);
   });
+  test("окно видит подтверждение доступа к черновику в ответе POST", () => {
+    const { responseHeaders } = corsFor(
+      "POST",
+      { "x-luna-draft-access": ["full"], "access-control-expose-headers": ["*"] },
+      APP_ORIGIN,
+    );
+    expect(responseHeaders["x-luna-draft-access"]).toEqual(["full"]);
+    expect(responseHeaders["Access-Control-Expose-Headers"]).toEqual([
+      "Content-Range, X-Luna-Draft-Access",
+    ]);
+    expect(responseHeaders["access-control-expose-headers"]).toBeUndefined();
+  });
   test("preflight OPTIONS (сервер ответил 401 без токена) — 204", () => {
     const r = corsFor("OPTIONS", { "Content-Type": ["application/json"] }, "app://bundle");
     expect(r.statusLine).toBe("HTTP/1.1 204 No Content");

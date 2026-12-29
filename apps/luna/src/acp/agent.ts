@@ -316,7 +316,7 @@ export function createAcpApp(opts: AcpAgentOptions): AgentApp {
       // уведомления автопрофилей — перед последним событием хода, как поток сервера
       const run = new WithNotices(bundle.agent, deps).run(
         runtime.session,
-        { text: prepared.text, images: [...prepared.images, ...images] },
+        { text: prepared.text, images: [...prepared.images, ...images], interactive: false },
         controller.signal,
       );
       for await (const event of run) {

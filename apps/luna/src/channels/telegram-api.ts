@@ -1,6 +1,7 @@
 import { defaultSleep, type FetchLike } from "@luna/core";
 import { readBounded } from "../config/model-discovery.ts";
 import { commandsFor, historyRequest } from "./menu.ts";
+import { pickPattern, questionHint } from "./questions.ts";
 import { TELEGRAM_DOCUMENT_LIMIT } from "./telegram-limits.ts";
 import { type Bot, validId, validName, validToken } from "./telegram-store.ts";
 
@@ -468,6 +469,8 @@ export type Incoming = {
   threadId?: number;
   attachment?: TelegramAttachment;
   photo?: true;
+  questionReply?: string;
+  questionMessage?: number;
   callback?: { id: string; keyboard: "decision" | "confirm" | "menu" | undefined };
 };
 
@@ -495,7 +498,9 @@ function callbackKeyboard(message: ObjectData, data: string, bot: Bot) {
   )
     return "menu";
   if (
+    pickPattern.test(data) ||
     navigation.test(data) ||
+    /^\/automations(?: (?:[a-f0-9-]{36}|[1-9]\d{0,5}))?$/.test(data) ||
     /^\/(?:access|queue)(?: [a-f0-9]{32})?$/.test(data) ||
     /^\/edit [cx][a-f0-9]{32}$/.test(data) ||
     data === "/agent" ||
@@ -603,9 +608,19 @@ export function privateMessage(update: ObjectData, bot: Bot): Incoming | null {
     )
       return null;
     const keyboard = callbackKeyboard(message, callback.data, bot);
+    if (Array.isArray(object(message.reply_markup).inline_keyboard)) {
+      const rows = object(message.reply_markup).inline_keyboard as unknown[];
+      if (
+        rows.flat().some((b) => String(object(b).callback_data).startsWith("/pick ")) &&
+        (!pickPattern.test(callback.data) || keyboard !== "menu")
+      )
+        return null;
+    }
     // Подменённое нажатие не должно превращаться в текстовую команду.
     if (
-      /^\s*\/(?:history|download|topic|access|queue|edit|agent)(?:@|\s|$)/i.test(callback.data) &&
+      /^\s*\/(?:pick|automations|history|download|topic|access|queue|edit|agent)(?:@|\s|$)/i.test(
+        callback.data,
+      ) &&
       keyboard !== "menu"
     )
       return null;
@@ -634,9 +649,34 @@ export function privateMessage(update: ObjectData, bot: Bot): Incoming | null {
     return null;
   const text = media ? (message.caption ?? "") : message.text;
   if (typeof text !== "string" || (!media && !text.trim()) || text.length > 8192) return null;
+  // Даже запоздалый ответ на снятую клавиатуру не должен стать новым заданием.
+  const parent = object(message.reply_to_message);
+  const rows = object(parent.reply_markup).inline_keyboard;
+  const skip =
+    Array.isArray(rows) &&
+    rows
+      .flat()
+      .map((b) => object(b).callback_data)
+      .find((data) => typeof data === "string" && pickPattern.test(data) && data.endsWith(".skip"));
+  const replying = skip || String(parent.text ?? parent.caption ?? "").endsWith(questionHint);
+  if (
+    replying &&
+    (!skip ||
+      typeof skip !== "string" ||
+      callbackKeyboard(parent, skip, bot) !== "menu" ||
+      !validId(parent.message_id) ||
+      (bot.owner && parent.message_id <= bot.owner.startMessage) ||
+      parent.message_thread_id !== threadId ||
+      object(parent.chat).id !== chat.id ||
+      parent.forward_origin ||
+      media)
+  )
+    return null;
   return {
     ...thread,
     ...(attachment && { attachment }),
+    ...(typeof skip === "string" &&
+      validId(parent.message_id) && { questionReply: skip, questionMessage: parent.message_id }),
     from: from.id,
     account,
     messageId,

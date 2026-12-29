@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 110">
+<title>Голубая планета</title>
+<defs>
+<radialGradient id="s" cx="30%" cy="20%" r="83%"><stop stop-color="#91eeff"/><stop offset=".49" stop-color="#4196ef"/><stop offset="1" stop-color="#504ace"/></radialGradient>
+<linearGradient id="shine" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#fff" stop-opacity=".7"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/><stop offset=".82" stop-color="#504ace" stop-opacity=".25"/><stop offset="1" stop-color="#b19fff"/></linearGradient>
+<clipPath id="p"><circle cx="55" cy="55" r="42"/></clipPath>
+<filter id="h"><feGaussianBlur stdDeviation="5"/></filter></defs>
+<g transform="rotate(-11 55 55)">
+
+<circle cx="55" cy="55" r="42" fill="url(#s)"/>
+<g clip-path="url(#p)">
+<path d="M-2 61 Q33 17 109 25 L99 42 Q55 35 5 76Z" fill="#ebdfff" opacity=".93" filter="url(#h)"/>
+<path d="M-2 61 Q33 17 109 25 L99 42 Q55 35 5 76Z" transform="translate(0 17)" fill="#ebdfff" opacity=".36" filter="url(#h)"/>
+<path d="M-2 61 Q33 17 109 25 L99 42 Q55 35 5 76Z" transform="translate(0 27)" fill="#ebdfff" opacity=".23"/>
+<circle cx="55" cy="55" r="42" fill="url(#shine)" stroke="white" stroke-opacity=".45" stroke-width="3"/>
+</g>
+
+</g>
+
+</svg>

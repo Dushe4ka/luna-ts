@@ -27,6 +27,7 @@ import { attachmentBudget } from "../src/materials/passages.ts";
 import { createApp, shutdown } from "../src/server/app.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
+import { makeApp } from "./support/server.ts";
 
 const measure = process.env.LUNA_D8_BENCH === "1";
 let tmp: string;
@@ -266,6 +267,148 @@ test("при сокращении [Section] внутри файла не сох�
   expect(results(requestAt(requests, 1)).join(" ")).toContain("CHECK-ORIGINAL");
   expect(results(requestAt(requests)).join(" ")).not.toContain("CHECK-ORIGINAL");
   expect(answer?.citations).toBeUndefined();
+});
+
+test("бюджет вложений учитывает ask_user с инструкцией и сохраняет резерв ответа", async () => {
+  const { agent, session, turn, requests } = await chat([FakeProvider.text("ok")], 5144);
+  const prompt = "Проверь";
+  const limit = attachmentBudget(agent, session, userMessage(prompt));
+  expect(limit).toBeGreaterThan(0);
+  await turn(prompt + "я".repeat(limit));
+  const request = requestAt(requests);
+  expect(request.tools.map((tool) => tool.name)).toContain("ask_user");
+  expect(request.system).toContain("ask_user");
+  expect(request.maxTokens).toBe(1024);
+  // После заполнения вложения остаётся место на вызов и первую порцию read_attachment.
+  expect(estimateTokens(request) + 1024 + 256).toBeLessThanOrEqual(5144);
+});
+
+test("побочный вопрос не расходует контекст на недоступный ask_user", async () => {
+  const { agent, session, requests } = await chat([FakeProvider.text("ok")], 4096);
+  expect(agent.request(session).system).toContain("ask_user");
+  await agent.sideQuestion(session, "Уточни");
+  const request = requestAt(requests);
+  expect(request.tools).toEqual([]);
+  expect(request.system).not.toContain("ask_user");
+});
+
+async function answerQuestion(question: string, answer: string) {
+  const { agent, session, requests } = await chat(
+    [
+      FakeProvider.call("ask_user", { question }, "q"),
+      FakeProvider.text("ok"),
+      FakeProvider.text("next"),
+    ],
+    4096,
+  );
+  const events: TurnEvent[] = [];
+  for await (const event of agent.run(session, { text: "Проверь" })) {
+    events.push(event);
+    if (event.event === "approval_needed") {
+      for (const request of event.value.action_requests)
+        session.decide(request.call_id, { type: "edit", args: { answers: [answer] } });
+    }
+  }
+  return { agent, events, requests, session };
+}
+
+test.each([
+  ["Ответ?", `${"а".repeat(1998)}СТОП${"б".repeat(1998)}`],
+  ["я".repeat(800), "да!"],
+])("ask_user — переполнение после уточнения останавливает ход до модели %#", async (q, a) => {
+  const { events, requests, session } = await answerQuestion(q, a);
+  expect(requests).toHaveLength(1);
+  expect(events.at(-1)).toMatchObject({
+    event: "error",
+    kind: "context_length",
+    message: expect.stringContaining("Ответ не помещается"),
+  });
+  expect(session.records().at(-1)?.type).toBe("turn_error");
+  expect(session.pendingApprovals()).toEqual([]);
+});
+
+test("ask_user — резерв можно уменьшить, сохранив весь ответ валидным JSON", async () => {
+  const answer = `${"а".repeat(990)}СТОП${"б".repeat(990)}`;
+  const { agent, session, requests, events } = await answerQuestion("Ответ?", answer);
+  expect(events.at(-1)?.event).toBe("turn_done");
+  const request = requestAt(requests, 1);
+  expect(results(request)).toEqual([JSON.stringify({ answers: [answer] })]);
+  expect(request.maxTokens).toBeGreaterThanOrEqual(256);
+  expect(estimateTokens(request) + (request.maxTokens ?? 0)).toBeLessThanOrEqual(4096);
+  const next = await Array.fromAsync(agent.run(session, { text: "Продолжай" }));
+  expect(next.at(-1)?.event).toBe("turn_done");
+  const continued = requestAt(requests, 2);
+  expect(results(continued)).toEqual(results(request));
+  expect(estimateTokens(continued) + (continued.maxTokens ?? 0)).toBeLessThanOrEqual(4096);
+});
+
+test("бюджет вложения без ввода исключает схему и инструкцию ask_user", async () => {
+  const { agent, session, requests } = await chat([FakeProvider.text("ok")], 4096);
+  const text = "Проверь";
+  const input = { interactive: false };
+  const limit = attachmentBudget(agent, session, userMessage(text), input);
+  await Array.fromAsync(agent.run(session, { text, ...input }));
+  const request = requestAt(requests);
+  expect(request.tools.some((tool) => tool.name === "ask_user")).toBe(false);
+  expect(request.system).not.toContain("ask_user");
+  expect(limit).toBeGreaterThan(0);
+  expect(limit).toBe((4096 - 1024 - 256 - estimateTokens(request)) * 4);
+});
+
+test("без ввода сервер передаёт маленькое вложение в освобождённом месте ask_user", async () => {
+  const provider = new FakeProvider([FakeProvider.text("ok")]);
+  const app = makeApp(
+    { HOME: tmp, XDG_CONFIG_HOME: tmp, XDG_STATE_HOME: tmp, LUNA_DB: join(tmp, "server.db") },
+    { wrap: () => provider },
+  );
+  const client = new LunaClient({
+    baseUrl: "http://local.test",
+    token: "t",
+    fetch: async (url, init) => {
+      const headers = new Headers(init.headers);
+      headers.set("X-Luna-Interactive", "false");
+      return app.request(url, { ...init, headers });
+    },
+  });
+  try {
+    const id = await client.createSession(root);
+    const runtime = await app.state.runtimes.get(id, root);
+    const { agent } = await runtime.bundle();
+    const text = "Проверь";
+    const base = agent.request(runtime.session, {
+      messages: [userMessage(text)],
+      turn: { interactive: false },
+    });
+    // 320 символов хватает на имя, идентификатор и фрагмент, но не на схему вопроса.
+    const window = estimateTokens(base) + (base.maxTokens ?? 0) + 256 + 80;
+    runtime.session.state.set(
+      `context_window:${JSON.stringify([agent.provider.name, agent.model])}`,
+      window,
+    );
+    const store = app.state.materials;
+    const file = await store.upload(
+      id,
+      { requestId: crypto.randomUUID(), displayName: "a.txt", mediaType: "text/plain" },
+      (async function* () {
+        yield Buffer.from("demo-unique");
+      })(),
+    );
+    store.finishExtraction(id, file.id, [{ locator: "text", text: "demo-unique" }]);
+    const events = await Array.fromAsync(
+      client.send(id, text, {
+        workdir: root,
+        clientMessageId: crypto.randomUUID(),
+        materialIds: [file.id],
+      }),
+    );
+    expect(events.at(-1)?.event).toBe("turn_done");
+    const request = requestAt(provider.requests);
+    expect(JSON.stringify(request.messages)).toContain("demo-unique");
+    expect(estimateTokens(request) + (request.maxTokens ?? 0) + 256).toBeLessThanOrEqual(window);
+  } finally {
+    await client.close();
+    await shutdown(app);
+  }
 });
 
 test("окно 5144 — крупное вложение и первая порция инструмента", async () => {
