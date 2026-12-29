@@ -1,0 +1,17 @@
+.ae-pane fieldset.ae-http {
+  gap: var(--space-3);
+  margin-inline: 0;
+}
+.ae-http details label + label {
+  margin-block: var(--space-3);
+}
+.ae-http :is(input, textarea, select) {
+  caret-color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.ae-http :is(input, textarea, select):enabled:hover {
+  border-color: var(--text-2);
+}
+.ae .ae-http [aria-invalid="true"] {
+  border-color: var(--danger);
+}

@@ -28,23 +28,38 @@ import {
   type AutomationValue,
   type AutomationVersion,
   ScheduleRule,
+  transformFor,
 } from "@luna/protocol";
 import type { ServerState } from "../app.ts";
 import { LUNA_NOTICE } from "../turns.ts";
+import { includesPermission } from "./access.ts";
 import { AIDispatch, aiTypes } from "./ai-dispatch.ts";
+import { checkApproval, StepApprovals } from "./approval.ts";
 import { BudgetDelay } from "./budgets.ts";
 import { extensionDefinitions } from "./catalog.ts";
 import { AutomationClock, type Wake } from "./clock.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationControl } from "./control.ts";
+import { automationEffectKey } from "./effects.ts";
 import type { AutomationEvents } from "./events.ts";
 import { expand } from "./expand.ts";
 import { ExtensionDispatch, isExtension } from "./extension-dispatch.ts";
 import { diagnoseFailure, failureRoute } from "./failure-routing.ts";
 import { classifyFailure, type Failure } from "./failures.ts";
+import { formFields } from "./intake.ts";
 import { interruptedPath } from "./interrupted.ts";
+import {
+  notification,
+  notificationAction,
+  sendNotification,
+  validNotification,
+} from "./notifications.ts";
 import { Observations, sourcePolicy, watched } from "./observe.ts";
 import { recordChanges } from "./origin.ts";
+import { proposalInputIssue } from "./proposal-inputs.ts";
+import { automationChatRecipient } from "./scope.ts";
+import { runScript, validateScript } from "./script.ts";
+
 import {
   ServiceDispatch,
   ServiceReadFailure,
@@ -52,7 +67,12 @@ import {
   serviceTypes,
 } from "./service-dispatch.ts";
 import { automationInbox } from "./sources.ts";
+import { executeRecords, recordsPermissions, recordsScope, validateRecords } from "./tables.ts";
+import { runTransform } from "./transforms.ts";
 import { AutomationWorkspace, fileActions, fileChanges, filePermissions } from "./workspace.ts";
+
+// Сохранённые схемы могут обрабатывать invalid_input через onError и согласовывать локально.
+export type ValidationMode = "proposal" | "stored" | "editor-preview";
 
 function windowFor(node: AutomationNode): AutomationWindow {
   return AutomationGroupWindow.parse(node.config.window ?? { kind: "batch" });
@@ -66,6 +86,8 @@ const supported = new Set([
   "break",
   "continue",
   "signal",
+  "form",
+  "webhook",
   "manual",
   "delay",
   "interval",
@@ -78,6 +100,9 @@ const supported = new Set([
   "log",
   "calculate",
   "wait",
+  "approval",
+  "records",
+  "script",
 ]);
 const token = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -106,6 +131,7 @@ function localDelivery(content: AutomationVersion) {
 export class AutomationExecution {
   readonly runs: AutomationRuns;
   readonly runner: AutomationRunner;
+  readonly approvals: StepApprovals;
   private readonly waits: AutomationWaits;
   readonly ai: AIDispatch;
   private readonly extensions: ExtensionDispatch;
@@ -139,13 +165,28 @@ export class AutomationExecution {
     this.workspace = new AutomationWorkspace(state);
     this.observations = new Observations(db, state, access);
     this.effects = new AutomationEffects(db);
+    this.effects.trackUncertainSteps();
     this.runner = new AutomationRunner(this.runs, {
       now: Date.now,
       get maxRuns() {
         return state.planner.automationSlots(0);
       },
-      authorize: (run) => this.allowed(run),
+      reconcileEffects: (runId) => this.recoverNotifications(runId),
+      authorize: (run, step) =>
+        this.allowed(run, !step || step.status === "ready" || step.status === "waiting"),
     });
+    this.approvals = new StepApprovals(
+      state,
+      db,
+      this.runs,
+      this.runner,
+      (run) => !this.stopped && this.allowed(run),
+      (session, id) => {
+        this.events.append(session, id, "run");
+        this.arm();
+        this.kick();
+      },
+    );
     this.waits = new AutomationWaits(db);
     this.clock = new AutomationClock(this.waits, {
       steps: this.runs,
@@ -166,6 +207,12 @@ export class AutomationExecution {
   start() {
     if (this.attached || this.stopped) return;
     this.attached = true;
+    // Старые БД могут содержать уже истёкшие шаги без живого таймера.
+    for (const { runId } of this.db
+      .query<{ runId: string }, []>(`
+      SELECT DISTINCT runId FROM automation_steps WHERE status='uncertain' AND effectKey IS NOT NULL`)
+      .all())
+      this.recoverNotifications(runId);
     this.state.planner.setAutomationClock(this.state, {
       clock: this.clock,
       active: () => this.active.size,
@@ -191,7 +238,7 @@ export class AutomationExecution {
     if (!this.attached) return this.start();
     this.state.planner.arm(this.state);
   }
-  private allowed(run: AutomationRunSpec) {
+  private allowed(run: AutomationRunSpec, dispatch = false) {
     const store = this.state.log.automations();
     const info = this.access(run.sessionId);
     if (!info) return false;
@@ -204,12 +251,26 @@ export class AutomationExecution {
     )
       return false;
     const grant = store.grant(run.sessionId, run.automationId, run.version);
-    return (
-      grant?.id === run.grantId &&
-      grant.revision === run.grantRevision &&
-      grant.ownerId === def.ownerId &&
-      grant.projectId === def.projectId
-    );
+    if (
+      grant?.id !== run.grantId ||
+      grant.revision !== run.grantRevision ||
+      grant.ownerId !== def.ownerId ||
+      grant.projectId !== def.projectId
+    )
+      return false;
+    if (!dispatch) return true;
+    // Проверяем и внешние входы из inbox, и возобновлённые шаги из кэша плана.
+    try {
+      for (const node of this.load(run).content.graph.nodes) {
+        if (node.type !== "notify" || node.config.target !== "telegram") continue;
+        if (def.state !== "active" || def.currentVersion !== run.version) return false;
+        const target = notification(this.state, run.sessionId, node);
+        if (!target?.binding || !includesPermission(grant, target.permission)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
   catalogFor(content: AutomationVersion, sid?: string) {
     if (!sid || !content.graph.nodes.some((n) => isExtension(n.type))) return this.catalog;
@@ -227,13 +288,25 @@ export class AutomationExecution {
       serviceTypes.has(type) ||
       aiTypes.has(type) ||
       supported.has(type) ||
+      !!transformFor(type) ||
       fileActions.has(type) ||
       watched.has(type)
     );
   }
-  check(version: AutomationVersion, info?: SessionInfo, plan?: CompiledAutomation) {
+  check(
+    version: AutomationVersion,
+    info?: SessionInfo,
+    plan?: CompiledAutomation,
+    mode: ValidationMode = "proposal",
+  ) {
     const issues: { nodeId: string; code: string }[] = [];
+    const proposal = mode !== "stored";
+    const proposalNodes = proposal
+      ? new Map(version.graph.nodes.map((node) => [node.nodeId, node]))
+      : undefined;
+    let telegram: boolean | undefined;
     for (const n of version.graph.nodes) {
+      const before = issues.length;
       if (isExtension(n.type) || serviceTypes.has(n.type)) {
         const dispatcher = this.executor(n.type);
         try {
@@ -251,8 +324,64 @@ export class AutomationExecution {
           issues.push({ nodeId: n.nodeId, code: "invalid_ai_config" });
         }
       }
+      if (
+        transformFor(n.type) &&
+        !n.inputs.value &&
+        !n.inputs.text &&
+        !n.inputs.items &&
+        n.type !== "default"
+      )
+        issues.push({ nodeId: n.nodeId, code: "missing_value" });
+      if (n.type === "script") {
+        try {
+          validateScript(n);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "invalid_script" });
+        }
+      }
+      if (n.type === "records") {
+        try {
+          validateRecords(n);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "invalid_records" });
+        }
+      }
+      if (n.type === "form") {
+        try {
+          formFields(n);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "form_fields" });
+        }
+      }
       if (n.type === "signal" && (typeof n.config.name !== "string" || !n.config.name.trim()))
         issues.push({ nodeId: n.nodeId, code: "signal_name" });
+      // Только предпросмотр в редакторе без чата. Получателя выбирает человек.
+      // Сохранённый черновик перед публикацией всегда проверяется в режиме stored.
+      const chooseLater =
+        mode === "editor-preview" &&
+        info?.meta.kind === "automation" &&
+        n.config.recipient === undefined;
+      const telegramSignal = n.type === "signal" && n.config.name === "telegram";
+      const telegramApproval = n.type === "approval" && n.config.telegram === true;
+      const editorSignal = telegramSignal && info?.meta.kind === "automation";
+      if (
+        editorSignal ||
+        (proposal &&
+          (telegramSignal ||
+            telegramApproval ||
+            (n.type === "notify" && n.config.target === "telegram")))
+      ) {
+        const env = this.state.environment;
+        telegram ??= !env.localOnly && env.publicNetwork !== false && env.telegram;
+        if (
+          !telegram ||
+          (telegramSignal &&
+            !chooseLater &&
+            info &&
+            !automationChatRecipient(this.state, info.id, n.config.recipient))
+        )
+          issues.push({ nodeId: n.nodeId, code: "invalid_telegram" });
+      }
       try {
         if (n.type === "read" && n.config.sourceId !== undefined) {
           const source = version.graph.nodes.find((node) => node.nodeId === n.config.sourceId);
@@ -268,15 +397,27 @@ export class AutomationExecution {
       } catch {
         issues.push({ nodeId: n.nodeId, code: "invalid_path" });
       }
+      if (n.type === "approval") {
+        try {
+          checkApproval(n, this.state, chooseLater ? undefined : info?.id);
+        } catch {
+          issues.push({ nodeId: n.nodeId, code: "invalid_approval" });
+        }
+      }
       if (!this.supported(n.type)) issues.push({ nodeId: n.nodeId, code: "unavailable_block" });
       if (
         n.type === "notify" &&
-        ((n.config.target ?? "chat") !== "chat" ||
-          n.config.recipient !== undefined ||
-          (!n.inputs.text && typeof n.config.text !== "string"))
+        (!validNotification(n) ||
+          (info && !chooseLater && !notification(this.state, info.id, n)) ||
+          (!info && proposal && n.config.target === "telegram"))
       )
         issues.push({ nodeId: n.nodeId, code: "invalid_notification" });
-      if ((n.type === "if" || n.type === "filter") && !n.inputs.condition && !n.config.condition)
+      if (
+        (n.type === "if" || n.type === "filter") &&
+        !n.inputs.condition &&
+        !n.config.condition &&
+        n.config.condition !== false
+      )
         issues.push({ nodeId: n.nodeId, code: "invalid_condition" });
       try {
         if (["delay", "interval", "wait"].includes(n.type)) seconds(n);
@@ -285,11 +426,16 @@ export class AutomationExecution {
       } catch {
         issues.push({ nodeId: n.nodeId, code: "invalid_schedule" });
       }
+      if (proposalNodes && issues.length === before) {
+        const code = proposalInputIssue(n, proposalNodes, plan?.bindings.get(n.nodeId));
+        if (code) issues.push({ nodeId: n.nodeId, code });
+      }
     }
     return issues;
   }
   permissions(version: AutomationVersion, info?: SessionInfo): AutomationPermission[] {
     const permissions = version.graph.nodes.flatMap(filePermissions);
+    permissions.push(...version.graph.nodes.flatMap(recordsPermissions));
     for (const node of version.graph.nodes)
       if (aiTypes.has(node.type) || isExtension(node.type) || serviceTypes.has(node.type)) {
         if (!info) throw new AutomationStoreError(422, "missing_ai_session");
@@ -297,8 +443,16 @@ export class AutomationExecution {
       }
     for (const node of version.graph.nodes)
       if (watched.has(node.type)) permissions.push(sourcePolicy(node, this.state).permission);
-    if (version.graph.nodes.some((n) => n.type === "notify"))
-      permissions.push({ kind: "notify", recipient: { kind: "recipient", ref: "chat" } });
+    const recipients = new Set<string>();
+    for (const node of version.graph.nodes) {
+      if (node.type !== "notify") continue;
+      const target = info && notification(this.state, info.id, node);
+      if (!target || !validNotification(node))
+        throw new AutomationStoreError(422, "invalid_notification");
+      const key = JSON.stringify(target.permission);
+      if (!recipients.has(key)) permissions.push(target.permission);
+      recipients.add(key);
+    }
     return permissions;
   }
   schedule(sessionId: string, id: string, version: number, content: AutomationVersion) {
@@ -378,9 +532,19 @@ export class AutomationExecution {
         this.observations.enqueue(wake.id, wake.at);
         continue;
       }
-      this.enqueue(sessionId, a, v, node, token(wake.id, wake.at), [
-        { id: "scheduled", fields: { at: wake.at } },
-      ]);
+      try {
+        this.enqueue(sessionId, a, v, node, token(wake.id, wake.at), [
+          { id: "scheduled", fields: { at: wake.at } },
+        ]);
+      } catch (error) {
+        // Отзыв доступа не должен откатить всю очередь планировщика.
+        if (
+          !(error instanceof AutomationStoreError) ||
+          !["run_denied", "grant_revoked"].includes(error.code)
+        )
+          throw error;
+        this.waits.pause(wake.id);
+      }
     }
     this.kick();
   }
@@ -476,24 +640,25 @@ export class AutomationExecution {
       if (!lease) return;
       try {
         const prepared = this.prepare(lease);
-        const ai =
+        const external =
+          (prepared.node.type === "notify" && prepared.node.config.target === "telegram") ||
           aiTypes.has(prepared.node.type) ||
           isExtension(prepared.node.type) ||
           serviceTypes.has(prepared.node.type);
         if (
-          ai ||
+          external ||
           fileActions.has(prepared.node.type) ||
           ["template", "calculate", "transform", "log"].includes(prepared.node.type)
         ) {
-          const job = (ai ? this.aiStep(lease, prepared) : this.fileStep(lease, prepared)).finally(
-            () => {
-              this.active.delete(job);
-              if (!this.stopped) {
-                this.arm();
-                this.kick();
-              }
-            },
-          );
+          const job = (
+            external ? this.externalStep(lease, prepared) : this.fileStep(lease, prepared)
+          ).finally(() => {
+            this.active.delete(job);
+            if (!this.stopped) {
+              this.arm();
+              this.kick();
+            }
+          });
           this.active.add(job);
           this.arm();
           continue;
@@ -504,9 +669,15 @@ export class AutomationExecution {
           return notify;
         });
         committed?.();
-      } catch {
+      } catch (error) {
         this.state.log.transaction(() => {
-          this.failure(lease, "step_failed");
+          this.failure(
+            lease,
+            error instanceof AutomationStoreError &&
+              (error.code === "invalid_input" || error.code === "limit")
+              ? error.code
+              : "step_failed",
+          );
           this.settle(lease);
         });
       }
@@ -515,7 +686,7 @@ export class AutomationExecution {
     this.kick();
   }
   /** Account for paths cut short before a join or collection without executing intervening nodes. */
-  private interrupted(lease: AutomationLease, reason: "filtered" | "failed") {
+  private interrupted(lease: Pick<AutomationLease, "run" | "step">, reason: "filtered" | "failed") {
     const { run, step } = lease;
     const nodes = this.load(run).content.graph;
     return interruptedPath(lease, nodes, reason, (node, id) => {
@@ -689,7 +860,7 @@ export class AutomationExecution {
       });
     this.active.add(job);
   }
-  private settle(lease: AutomationLease) {
+  private settle(lease: Pick<AutomationLease, "runId">) {
     const done = this.runs.run(lease.runId);
     if (done?.finishedAt == null || done.status === "cancelled") return;
     this.groups.sealRun(lease.runId);
@@ -753,7 +924,7 @@ export class AutomationExecution {
     if (!original) throw Error("missing_version");
     const content = expand(this.state, run.sessionId, original);
     const plan = compileAutomation(content.graph, this.catalogFor(content, run.sessionId));
-    if (Array.isArray(plan) || this.check(content, undefined, plan).length)
+    if (Array.isArray(plan) || this.check(content, undefined, plan, "stored").length)
       throw new Error("invalid_graph");
     if (this.plans.size >= 32) this.plans.delete(this.plans.keys().next().value ?? "");
     this.plans.set(key, { content, plan });
@@ -828,7 +999,72 @@ export class AutomationExecution {
     this.kick();
     return { ok: true, runId };
   }
-  private async aiStep(
+  /** Ранние версии фиксировали метку, квитанцию и шаг тремя транзакциями.
+   * Сверяем только Telegram по неизменяемому снимку. Адаптер здесь не вызываем. */
+  private recoverNotifications(runId: string) {
+    const rows = this.db
+      .query<{ stepId: string }, [string]>(`
+      SELECT stepId FROM automation_steps WHERE runId=? AND status='uncertain' AND effectKey IS NOT NULL`)
+      .all(runId);
+    for (const { stepId } of rows) {
+      try {
+        this.state.log.transaction(() => {
+          const run = this.runs.run(runId);
+          const step = this.runs.step(runId, stepId);
+          if (
+            !run ||
+            run.finishedAt !== null ||
+            step?.status !== "uncertain" ||
+            !step.effectKey ||
+            !this.allowed(run)
+          )
+            return;
+          const { node, inputs, plan } = this.prepare({ run, step });
+          if (node.type !== "notify" || node.config.target !== "telegram") return;
+          const text = inputs.text ?? node.config.text;
+          if (typeof text !== "string") return;
+          const action = notificationAction({ run, step }, node, text);
+          if (automationEffectKey(action) !== step.effectKey) return;
+          const receipt = this.effects.recoverReceipt(
+            step.effectKey,
+            run.sessionId,
+            createHash("sha256").update(text).digest("hex"),
+          );
+          if (
+            !receipt ||
+            run.status === "paused" ||
+            (receipt.state !== "confirmed" && receipt.state !== "rejected")
+          )
+            return;
+          const confirmed = receipt.state === "confirmed";
+          const next = confirmed
+            ? this.control.route(
+                { runId, step, signal: this.shutdown.signal },
+                node,
+                plan,
+                inputs,
+                inputs,
+                "out",
+              ).next
+            : this.interrupted({ run, step }, "failed");
+          if (
+            !this.runner.resolveUncertain(step, step.effectKey, {
+              status: confirmed ? "succeeded" : "failed",
+              result: confirmed ? inputs : { code: "denied" },
+              next,
+            })
+          )
+            throw Error("stale_effect");
+          this.settle({ runId });
+          this.events.append(run.sessionId, run.automationId, "run");
+        });
+      } catch {
+        // Сбой чтения версии или откат сверки не разрешают повторить отправку.
+      }
+    }
+  }
+
+  private async externalStep(
     lease: AutomationLease,
     prepared: ReturnType<AutomationExecution["prepare"]>,
   ) {
@@ -845,6 +1081,39 @@ export class AutomationExecution {
       }
     }, 10000);
     try {
+      if (prepared.node.type === "notify") {
+        const finish = await sendNotification(
+          this.state,
+          this.runner,
+          this.effects,
+          lease,
+          prepared.node,
+          prepared.inputs.text ?? prepared.node.config.text,
+          signal,
+        );
+        const committed = this.state.log.transaction(() => {
+          const status = finish?.().state ?? "rejected";
+          if (status === "confirmed") {
+            if (signal.aborted || !current()) throw Error("expired_lease");
+            const done = this.execute(lease, prepared);
+            this.settle(lease);
+            return done;
+          }
+          if (status === "rejected") {
+            const key = this.runs.step(run.runId, lease.stepId)?.effectKey;
+            if (key && !this.runner.checkpoint(lease, { data: null }, key))
+              throw Error("expired_lease");
+            this.failure(lease, "denied");
+            if (this.runs.step(run.runId, lease.stepId)?.status === "running")
+              throw Error("expired_lease");
+            this.settle(lease);
+            return;
+          }
+          this.runner.commitStep(lease, { status: "uncertain" });
+        });
+        committed?.();
+        return;
+      }
       const out = await this.executor(prepared.node.type).run(
         lease,
         prepared.node,
@@ -970,7 +1239,7 @@ export class AutomationExecution {
     }
     this.events.append(run.sessionId, run.automationId, "run");
   }
-  private prepare(lease: AutomationLease) {
+  private prepare(lease: Pick<AutomationLease, "run" | "step">) {
     const { step, run } = lease,
       { content, plan } = this.load(run);
     const node = content.graph.nodes.find((n) => n.nodeId === step.nodeId);
@@ -1031,13 +1300,44 @@ export class AutomationExecution {
       this.arm();
       return;
     }
-    const route = this.control.route(lease, node, plan, inputs, value, "out");
+    if (transformFor(node.type)) value = runTransform(node, inputs);
+    if (node.type === "script") value = { value: runScript(node, inputs) };
+    if (node.type === "records") {
+      if (!this.runner.isCurrent(lease)) throw Error("expired_lease");
+      value = executeRecords(this.db, recordsScope(this.state, lease, node), node, inputs, false);
+    }
+    let port = "out";
+    if (node.type === "approval") {
+      const answer = this.approvals.execute(lease, node, inputs);
+      if (!answer) {
+        this.arm();
+        return;
+      }
+      value = answer;
+      port = answer.decision;
+    }
+    const route = this.control.route(lease, node, plan, inputs, value, port);
     if (route.skip && !route.next.length && node.type === "filter")
       (route.next as AutomationStep[]).push(...this.interrupted(lease, "filtered"));
     const text = inputs.text ?? node.config.text;
-    const notify = node.type === "notify";
-    if (notify && (typeof text !== "string" || !text.trim() || text.length > 16384))
-      throw new Error("invalid_notification");
+    let destination: string | undefined;
+    if (node.type === "notify" && node.config.target !== "telegram") {
+      const target = notification(this.state, run.sessionId, node);
+      const grant = this.state.log
+        .automations()
+        .grant(run.sessionId, run.automationId, run.version);
+      if (
+        !target ||
+        grant?.id !== run.grantId ||
+        grant.revision !== run.grantRevision ||
+        !includesPermission(grant, target.permission) ||
+        typeof text !== "string" ||
+        !text.trim() ||
+        text.length > 16384
+      )
+        throw new Error("invalid_notification");
+      destination = target.chat.id;
+    }
     if (route.next.length + (this.runs.run(run.runId)?.total ?? 0) > 10_000)
       throw Error("step_limit");
     const notice = { level: "info", text: typeof text === "string" ? text : "" };
@@ -1050,7 +1350,7 @@ export class AutomationExecution {
         })
       )
         throw new Error("expired_lease");
-      if (notify) this.state.log.append(run.sessionId, LUNA_NOTICE, notice);
+      if (destination) this.state.log.append(destination, LUNA_NOTICE, notice);
       return true;
     });
     if (committed)
@@ -1058,9 +1358,9 @@ export class AutomationExecution {
         for (const sibling of route.abort ?? [])
           this.runs.signals.release({ runId: run.runId, ...sibling })?.abort();
         if (route.abort?.length) this.arm();
-        if (notify) {
-          this.state.runtimes.peek(run.sessionId)?.session.notify({ event: "notice", ...notice });
-          this.state.status.publish({ event: "planner_changed", finished: run.sessionId });
+        if (destination) {
+          this.state.runtimes.peek(destination)?.session.notify({ event: "notice", ...notice });
+          this.state.status.publish({ event: "planner_changed", finished: destination });
         }
       };
   }

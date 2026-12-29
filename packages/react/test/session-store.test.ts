@@ -47,6 +47,7 @@ interface FakeOptions {
   history?: Record<string, unknown>[];
   submission?: Submission;
   attach?: IndexedTurnEvent[];
+  holdAttach?: Promise<void>;
 }
 
 /** Клиент без HTTP: те же методы, что у `LunaClient`, записывают вызовы. */
@@ -83,6 +84,7 @@ function fakeClient(opts: FakeOptions = {}) {
     async *attach(sessionId, options) {
       calls.attach.push({ sessionId, after: options?.after });
       for (const event of opts.attach ?? []) yield event;
+      if (opts.holdAttach) await opts.holdAttach;
     },
     async runCommand() {
       return { text: "", notices: [] } as never;
@@ -862,6 +864,274 @@ describe("SessionStore: правки ревью", () => {
     expect(calls.send).toEqual([]);
     expect(calls.attach).toEqual([]);
     expect(store.getSnapshot().items).toEqual([]);
+  });
+});
+
+describe("SessionStore: восстановление ask_user", () => {
+  const request = {
+    name: "ask_user",
+    call_id: "question:one",
+    args: { question: "Куда?" },
+    description: "",
+    suggested_rule: "",
+  };
+  const events: IndexedTurnEvent[] = [
+    { event: "tool_started", ...request, args_preview: "Куда?", index: 11 },
+    { event: "approval_needed", value: { action_requests: [request] }, index: 12 },
+  ];
+  const finished = {
+    event: "tool_finished" as const,
+    name: request.name,
+    call_id: request.call_id,
+    ok: true,
+    detail: "Ответ получен",
+    duration: 1,
+    index: 13,
+  };
+
+  for (const broken of [true, false]) {
+    test(`${broken ? "ошибка SSE" : "EOF"} после approval_needed: можно ответить без повтора события`, async () => {
+      const { store, calls } = makeStore({
+        events,
+        ...(broken ? { throwAfter: new ServerError("connection dropped") } : {}),
+      });
+      try {
+        await store.send("Уточни");
+        expect(calls.attach).toEqual([{ sessionId: "s1", after: 12 }]);
+        expect(store.getSnapshot().approvals).toEqual([request]);
+        expect(store.getSnapshot().items[1]).toMatchObject({ status: "running" });
+        const decision = { type: "edit" as const, args: { answers: ["В чат"] } };
+        await store.decide(request.call_id, decision);
+        expect(calls.decide).toEqual([{ sessionId: "s1", callId: request.call_id, decision }]);
+        expect(store.getSnapshot().approvals).toEqual([]);
+        expect(store.getSnapshot().items[1]).toMatchObject({ answers: ["В чат"] });
+        expect(calls.send).toHaveLength(1);
+      } finally {
+        store.dispose();
+      }
+    });
+  }
+
+  test("неизвестный статус отправки D2: удаление эха не смещает ответ на вопрос", async () => {
+    const { store } = makeStore({ events });
+    try {
+      const result = await store.send("Уточни", { clientMessageId: "test" });
+      expect(result.status).toBe("unknown");
+      await store.decide(request.call_id, { type: "edit", args: { answers: ["В чат"] } });
+      expect(store.getSnapshot().items[0]).toMatchObject({
+        callId: request.call_id,
+        answers: ["В чат"],
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("после обрыва ответ другого клиента закрывает вопрос по ID", async () => {
+    const attach: IndexedTurnEvent[] = [];
+    const { store } = makeStore({ events, attach });
+    try {
+      await store.send("Уточни");
+      store.stopWatching();
+      expect(store.getSnapshot().approvals).toEqual([request]);
+      const next = { ...request, call_id: "question:two" };
+      attach.push(finished, { event: "approval_needed", value: { action_requests: [next] } });
+      await store.watchOutOfTurn(new AbortController().signal);
+      expect(store.getSnapshot().approvals).toEqual([next]);
+      expect(store.getSnapshot().items[1]).toMatchObject({ status: "ok" });
+      await store.decide(next.call_id, { type: "edit", args: { answers: ["На почту"] } });
+      expect(store.getSnapshot().items.at(-1)).toMatchObject({
+        callId: next.call_id,
+        answers: ["На почту"],
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  for (const source of ["send", "attach"] as const) {
+    test(`${source}: после принятого ответа A обрыв до tool_finished и финал B не теряют ответ`, async () => {
+      const disconnect = gate();
+      const runA: IndexedTurnEvent[] = [
+        { event: "turn_started", turn_id: "a", run_id: "A", index: 10 },
+        ...events,
+      ];
+      const attach = source === "attach" ? [...runA] : [];
+      const { store } = makeStore({
+        events: runA,
+        hold: disconnect.wait,
+        attach,
+        holdAttach: disconnect.wait,
+      });
+      try {
+        const reconnect = () => store.watchOutOfTurn(new AbortController().signal);
+        const sending = source === "send" ? store.send("Уточни") : reconnect();
+        await settle();
+        expect(store.getSnapshot().approvals).toEqual([request]);
+        await store.decide(request.call_id, { type: "edit", args: { answers: ["В чат"] } });
+        expect(store.getSnapshot().approvals).toEqual([]);
+        disconnect.open();
+        await sending;
+        store.stopWatching();
+        attach.length = 0;
+        attach.push({ event: "turn_started", turn_id: "b", run_id: "B", index: 20 });
+        await reconnect();
+        const answered = () => store.getSnapshot().items.find((item) => item.kind === "tool");
+        const expected = { status: "ok", detail: "Ответ получен", answers: ["В чат"] };
+        expect(answered()).toMatchObject(expected);
+        attach.length = 0;
+        attach.push({
+          event: "turn_done",
+          usage: usage(1, 1),
+          cost: null,
+          stop_reason: "end_turn",
+          index: 21,
+        });
+        await reconnect();
+        expect(answered()).toMatchObject(expected);
+      } finally {
+        disconnect.open();
+        store.dispose();
+      }
+    });
+  }
+
+  test("явная ошибка tool_finished имеет приоритет над успешной доставкой ответа", async () => {
+    const attach: IndexedTurnEvent[] = [...events];
+    const { store } = makeStore({ attach });
+    try {
+      await store.watchOutOfTurn(new AbortController().signal);
+      await store.decide(request.call_id, { type: "edit", args: { answers: ["В чат"] } });
+      attach.length = 0;
+      attach.push({ ...finished, ok: false, detail: "Ошибка обработки" }, { event: "cancelled" });
+      await store.watchOutOfTurn(new AbortController().signal);
+      expect(store.getSnapshot().items[0]).toMatchObject({
+        status: "failed",
+        detail: "Ошибка обработки",
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("принятый пропуск остаётся пропуском при потере tool_finished", async () => {
+    const attach: IndexedTurnEvent[] = [...events];
+    const { store } = makeStore({ attach });
+    try {
+      await store.watchOutOfTurn(new AbortController().signal);
+      await store.decide(request.call_id, { type: "reject" });
+      attach.length = 0;
+      attach.push({ event: "cancelled", index: 13 });
+      await store.watchOutOfTurn(new AbortController().signal);
+      expect(store.getSnapshot().items[0]).toMatchObject({
+        status: "ok",
+        detail: "Вопрос пропущен",
+        answers: [],
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("смена буфера A → B удаляет старый вопрос до показа нового, сохраняя фон", async () => {
+    const next = { ...request, call_id: "question:two" };
+    const outside = { ...request, name: "execute", call_id: "child:x" };
+    const attach: IndexedTurnEvent[] = [];
+    const { store, calls } = makeStore({
+      events: [{ event: "turn_started", turn_id: "a", run_id: "A" }, ...events],
+      attach,
+    });
+    try {
+      await store.send("Уточни");
+      store.stopWatching();
+      const reconnect = () => store.watchOutOfTurn(new AbortController().signal);
+      attach.push({ event: "turn_started", turn_id: "a", run_id: "A" });
+      await reconnect();
+      expect(store.getSnapshot().approvals).toEqual([request]);
+      attach.length = 0;
+      attach.push(
+        { event: "approval_needed", value: { action_requests: [outside] } },
+        { event: "turn_started", turn_id: "b", run_id: "B", index: 21 },
+        { event: "approval_needed", value: { action_requests: [next] }, index: 23 },
+      );
+      await reconnect();
+      expect(calls.attach.at(-1)?.after).toBe(12);
+      expect(store.getSnapshot().approvals).toEqual([outside, next]);
+      expect(store.getSnapshot().items[1]).not.toMatchObject({ status: "running" });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("при вытесненном turn_started run_id запроса тоже сверяется", async () => {
+    const next = { ...request, call_id: "question:two" };
+    const { store } = makeStore({
+      events: [{ event: "turn_started", turn_id: "a", run_id: "A" }, ...events],
+      attach: [
+        { event: "approval_needed", run_id: "B", value: { action_requests: [next] }, index: 55 },
+      ],
+    });
+    try {
+      await store.send("Уточни");
+      await settle();
+      expect(store.getSnapshot().approvals).toEqual([next]);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("404 снимает устаревший вопрос, временная ошибка оставляет его доступным", async () => {
+    const { client } = fakeClient({ events });
+    const store = new SessionStore({ client, sessionId: "s", workdir: "/fake" });
+    try {
+      await store.send("Уточни");
+      for (const status of [503, 404]) {
+        client.decide = async () => {
+          throw new ServerError("expired", { status });
+        };
+        await store.decide(request.call_id, { type: "reject" });
+        expect(store.getSnapshot().approvals).toEqual(status === 404 ? [] : [request]);
+      }
+      expect(store.getSnapshot().items[1]).not.toMatchObject({ status: "running" });
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("поздний 404 старого решения не снимает новую карточку с тем же call_id", async () => {
+    const { client } = fakeClient();
+    const store = new SessionStore({ client, sessionId: "s", workdir: "/fake" });
+    const previous = { ...request, name: "write_file", call_id: "same" };
+    const next = { ...previous, description: "Другая запись" };
+    const reply = gate();
+    client.decide = async () => {
+      await reply.wait;
+      throw new ServerError("expired", { status: 404 });
+    };
+    try {
+      store.apply({ event: "turn_started", turn_id: "a", run_id: "A" });
+      store.apply({ event: "approval_needed", index: 1, value: { action_requests: [previous] } });
+      const pending = store.decide(previous.call_id, { type: "reject" });
+      store.apply({ event: "turn_started", turn_id: "b", run_id: "B" });
+      store.apply({ event: "approval_needed", index: 3, value: { action_requests: [next] } });
+      reply.open();
+      await pending;
+      expect(store.getSnapshot().approvals).toEqual([next]);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  test("финал без tool_finished снимает восстановленный вопрос", async () => {
+    const { store } = makeStore({ events, attach: [{ event: "cancelled", index: 13 }] });
+    try {
+      await store.send("Уточни");
+      await settle();
+      expect(store.getSnapshot().approvals).toEqual([]);
+      expect(store.getSnapshot().items[1]).toMatchObject({ status: "failed" });
+    } finally {
+      store.dispose();
+    }
   });
 });
 

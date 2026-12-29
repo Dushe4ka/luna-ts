@@ -1,0 +1,368 @@
+.ae-assist-footer {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 100%;
+  max-height: 56%;
+  margin-inline: auto;
+  padding-block: 8px max(17px, env(safe-area-inset-bottom));
+  padding-inline: calc(var(--assist-gutter, 18px) - 3px);
+  gap: 8px;
+}
+
+.ae-assist.is-expanded .ae-assist-footer {
+  max-width: var(--assist-max, 790px);
+}
+
+.ae-assist-footer svg {
+  flex: none;
+}
+
+.ae-assist-footer button:where(:enabled):active {
+  opacity: 0.8;
+}
+
+.ae-assist-footer:has(.ae-assist-menu) .ae-assist-replies {
+  opacity: 0.48;
+  pointer-events: none;
+}
+
+/* Длинный вопрос прокручивается отдельно, поле и «Стоп» остаются на месте. */
+.ae fieldset.ae-assist-replies {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  position: relative;
+  min-height: 0;
+  margin: 0 -1px;
+  padding: 5px 4px;
+  border: 0;
+  gap: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.ae-assist-question {
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr);
+  gap: 9px;
+  flex: 0 0 100%;
+  padding: 7px 88px 3px 0;
+  min-height: 34px;
+  font-size: var(--fs-14);
+  font-weight: 550;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
+  user-select: text;
+}
+
+.ae-assist-question::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-top: 0.45em;
+}
+
+.ae .ae-assist-option {
+  flex: 1 1 8rem;
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--ae-line);
+  border-radius: 13px;
+  background: var(--ae-card);
+  color: var(--text);
+  font-size: var(--fs-13);
+  line-height: 1.32;
+  font-weight: 530;
+}
+
+.ae-assist-replies svg {
+  color: var(--accent);
+}
+
+.ae-assist-box {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--text-2);
+  border-radius: 5px;
+}
+
+.ae .ae-assist-option:is([aria-pressed="true"], :enabled:hover) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--ae-select);
+}
+
+.ae-assist-replies [aria-pressed="true"] .ae-assist-box {
+  border-color: currentColor;
+}
+
+.ae .ae-assist-replies .ae-assist-skip {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  padding: 0 5px;
+  outline-offset: -2px;
+  border: 0;
+  background: none;
+  font-size: var(--fs-12);
+  font-weight: 440;
+  color: var(--text-2);
+}
+
+.ae .ae-assist-skip:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.ae-assist-compose {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: flex-end;
+  flex: none;
+  gap: 3px;
+  padding: 6px;
+  border: 1px solid var(--ae-line);
+  border-radius: 20px;
+  background: var(--ae-card);
+  transition: border-color var(--dur) var(--ease);
+}
+
+.ae-assist-compose:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 64%, var(--ae-line));
+}
+
+.ae-assist-compose:has(textarea:focus-visible) {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--focus) 38%, transparent);
+}
+
+/* Возврат из скрытой панели инструментов не должен запускать импульс снова. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"])
+    .ae-assist-compose:has(textarea[data-first-focus]:focus)::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: -2px;
+    border-radius: inherit;
+    box-shadow:
+      0 0 0 1.5px var(--accent),
+      0 0 17px 1px color-mix(in srgb, var(--ai) 28%, transparent);
+    opacity: 0;
+    animation: ae-assist-pulse 940ms cubic-bezier(0.23, 0.6, 0.35, 1) 100ms 1;
+  }
+}
+
+@keyframes ae-assist-pulse {
+  32% {
+    opacity: 0.94;
+  }
+  54% {
+    opacity: 0.62;
+  }
+}
+
+.ae .ae-assist-compose textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  max-height: min(114px, 18vh);
+  field-sizing: content;
+  margin: 0;
+  padding: 11px 2px;
+  font: inherit;
+  line-height: 22px;
+  caret-color: var(--accent);
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  outline: none;
+  box-shadow: none;
+}
+
+.ae-assist-more {
+  display: flex;
+}
+
+.ae .ae-assist-more > button,
+.ae button.ae-assist-send {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  padding: 0;
+  color: var(--text-2);
+}
+
+.ae button.ae-assist-send {
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+
+.ae button.ae-assist-send:where(:enabled:hover) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+.ae button.ae-assist-send:disabled {
+  color: var(--accent);
+  background: var(--ae-select);
+  opacity: 0.73;
+}
+
+.ae-assist-send rect {
+  fill: currentColor;
+}
+
+.ae-assist-menu {
+  --menu-height: min(45vh, 320px);
+  position: absolute;
+  bottom: calc(100% + 9px);
+  left: 0;
+  width: min(100%, 280px);
+  max-height: var(--menu-height);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--ae-line);
+  border-radius: 17px;
+  padding: 6px;
+  background: var(--ae-paper);
+  box-shadow: var(--shadow-2);
+}
+
+.ae .ae-assist-menu button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 11px;
+  padding-inline: 13px;
+  font-size: var(--fs-13);
+  text-align: left;
+}
+
+.ae-assist-menu button svg {
+  color: var(--text-2);
+}
+
+.ae-assist-menu:has(.ae-assist-catalog) {
+  width: min(100%, 370px);
+}
+
+.ae-assist-catalog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--menu-height) - 14px);
+  gap: 6px;
+  padding-inline: 4px;
+  font-size: var(--fs-14);
+}
+
+.ae-assist-catalog ul {
+  list-style: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 2px 0 0;
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+  user-select: text;
+}
+
+.ae-assist-catalog li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px;
+}
+
+.ae-assist-catalog li > :first-child {
+  flex: none;
+}
+
+.ae-assist-catalog [role="status"] {
+  padding: 0 6px 8px;
+}
+
+@container editor (min-width: 720px) {
+  .ae-assist.is-expanded .ae-assist-footer {
+    padding-block: 12px max(26px, env(safe-area-inset-bottom));
+    gap: 13px;
+  }
+
+  .ae-assist.is-expanded .ae-assist-question {
+    padding-right: 0;
+    font-size: 15px;
+  }
+
+  .ae-assist.is-expanded .ae-assist-option {
+    flex: none;
+    border-radius: 22px;
+    padding-inline: 14px;
+  }
+
+  .ae-assist.is-expanded .ae-assist-replies .ae-assist-skip {
+    position: static;
+    padding-inline: 12px;
+    font-size: var(--fs-13);
+  }
+}
+
+@container editor (max-width: 719px) {
+  .ae-assist-footer {
+    padding-bottom: max(13px, env(safe-area-inset-bottom));
+  }
+
+  .ae .ae-assist-compose textarea {
+    font-size: var(--fs-16);
+  }
+
+  .ae-assist.is-expanded .ae-assist-option {
+    flex-basis: 100%;
+    justify-content: flex-start;
+    text-align: left;
+  }
+}
+
+@container editor (max-width: 420px) {
+  .ae-assist-question,
+  .ae-assist-compose textarea::placeholder {
+    font-size: var(--fs-13);
+  }
+
+  .ae-assist-compose {
+    padding: 5px;
+  }
+
+  .ae fieldset.ae-assist-replies {
+    gap: 5px;
+  }
+
+  .ae .ae-assist-option {
+    padding-inline: 7px;
+    gap: 6px;
+    font-size: var(--fs-12);
+  }
+}
+
+@media (max-height: 600px) {
+  .ae-assist-footer {
+    padding-block: 4px 10px;
+    gap: 4px;
+  }
+
+  .ae .ae-assist-compose textarea {
+    max-height: 72px;
+  }
+}
+
+@media (max-height: 400px) {
+  .ae-assist-catalog {
+    max-height: none;
+  }
+}

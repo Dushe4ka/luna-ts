@@ -28,6 +28,7 @@ import { isMaterialFormat, MaterialParserError } from "../../materials/process.t
 import { allowedName, version } from "../events/files-workspace.ts";
 import type { EventItem } from "../events/types.ts";
 import { classifyFailure, type Failure, LocalError } from "./failures.ts";
+import { readMail } from "./mail.ts";
 
 type Fields = AutomationItem["fields"];
 type Entry = Awaited<ReturnType<typeof sourceEntry>>;
@@ -341,6 +342,11 @@ async function read(step: Step, ctx: RunContext, references: AutomationFileRef[]
   if (node.type === "read" && node.config.as === "file") return result;
   const ext = extname(path).slice(1).toLowerCase();
   const format = ext === "jpg" ? "jpeg" : ext;
+  if (node.type === "read" && format === "eml") {
+    const mail = readMail(await snapshot(ctx, entry));
+    await unchanged(ctx.workspace, entry);
+    return { ...result, ...mail };
+  }
   if (!isMaterialFormat(format)) throw new LocalError("unsupported");
   const bytes = await snapshot(ctx, entry);
   let segments: MaterialSegment[] = [];
@@ -558,7 +564,7 @@ async function mutate(step: Step, ctx: RunContext, changes: LocalChange[]): Prom
   );
 }
 
-function data(step: Step, ctx: RunContext): Fields {
+export function localData(step: Step, ctx: Pick<RunContext, "preview" | "log">): Fields {
   const { inputs, node } = step;
   switch (node.type) {
     case "transform": {
@@ -608,7 +614,7 @@ export async function runLocal(step: Step, ctx: RunContext): Promise<Outcome> {
       ? await mutate(step, ctx, changes)
       : node.type === "read" || node.type === "ocr"
         ? await read(step, ctx, references)
-        : data(step, ctx);
+        : localData(step, ctx);
     if (!mutable) ctx.signal.throwIfAborted();
     return {
       status: "succeeded",

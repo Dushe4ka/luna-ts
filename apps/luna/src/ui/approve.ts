@@ -16,7 +16,7 @@ import {
   suggestRule,
   unifiedDiff,
 } from "@luna/core";
-import type { WireDecision } from "@luna/protocol";
+import { UserQuestion, type WireDecision } from "@luna/protocol";
 
 /** Запрос подтверждения в том виде, в каком его читает диалог (Python `_request_dict`). */
 export interface ApprovalAction {
@@ -157,6 +157,38 @@ async function ask(io: PromptIO, question: string): Promise<string> {
   }
 }
 
+/** Ответ человека никогда не проходит через выбор прав, даже при --yes. */
+async function promptQuestion(args: ApprovalAction["args"], io: PromptIO): Promise<PromptDecision> {
+  const parsed = UserQuestion.safeParse(args);
+  if (!parsed.success) return { type: "reject" };
+  const { question, options, multiple } = parsed.data;
+  io.print(`\n${visible(question)}\n`);
+  for (const [i, option] of options.entries())
+    io.print(`  ${i + 1}. ${visible(option).replaceAll("\n", "\\n")}\n`);
+  const hint = options.length
+    ? `${multiple ? "Номера через запятую" : "Номер"} или свой ответ (= для буквального ввода)`
+    : "Ваш ответ";
+  for (;;) {
+    const line = (await ask(io, `${hint} · Enter пропустить > `)).trim();
+    if (!line) return { type: "reject" };
+    if (options.length && /^[\d,\s]+$/.test(line)) {
+      const numbers = line.split(/[,\s]+/);
+      if (
+        (!multiple && numbers.length !== 1) ||
+        numbers.some((n) => !/^[1-6]$/.test(n) || Number(n) > options.length)
+      ) {
+        io.print("Проверьте номера вариантов. Для своего ответа начните строку с =.\n");
+        continue;
+      }
+      const answers = [...new Set(numbers)].map((n) => options[Number(n) - 1]);
+      return { type: "edit", args: { answers } };
+    }
+    const answer = options.length ? line.replace(/^=/, "").trim() : line;
+    if (answer.length > 4000) io.print("Сократите ответ до 4000 символов.\n");
+    else if (answer) return { type: "edit", args: { answers: [answer] } };
+  }
+}
+
 /**
  * Показать ожидающее действие и получить решение (Python `prompt_decision`). Ctrl+C или EOF на
  * любом вопросе — {@link ApprovalInterrupted}: такой ответ никогда не считается одобрением.
@@ -165,6 +197,7 @@ export async function promptDecision(
   request: ApprovalAction,
   io: PromptIO,
 ): Promise<PromptDecision> {
+  if (request.name === "ask_user") return promptQuestion(request.args, io);
   io.print(renderPanel(request));
   // Отличие от Python (там незнакомый ответ — одобрение): незнакомый ответ, в том числе
   // набранный в русской раскладке (`т`, `н`), — вопрос повторяется

@@ -65,7 +65,7 @@ export class AutomationEvents {
             encoder.encode(`id: ${e.seq}\nevent: automation\ndata: ${JSON.stringify(e)}\n\n`),
           );
         };
-        const flush = (checkOnly = false) => {
+        const flush = (checkOnly = false, opening = false) => {
           if (closed) return;
           let allowed = false;
           try {
@@ -91,7 +91,9 @@ export class AutomationEvents {
               "SELECT seq,automationId,kind FROM automation_events WHERE sessionId=? AND seq>? ORDER BY seq LIMIT 256",
             )
             .all(sessionId, after);
-          if (after > seq || rows.length === 256 || after === 0)
+          // Нулевой курсор требует снимка только при открытии уже непустого журнала.
+          // У живой подписки на пустой журнал первая запись — обычное изменение.
+          if (after > seq || rows.length === 256 || (opening && after === 0))
             send({ seq, automationId: "all", kind: "reset" });
           else for (const row of rows) send(row);
         };
@@ -119,7 +121,7 @@ export class AutomationEvents {
         });
         signal.addEventListener("abort", stop, { once: true });
         controller.enqueue(encoder.encode(": ready\n\n"));
-        flush();
+        flush(false, true);
       },
       cancel: () => cleanup(),
     });

@@ -226,6 +226,44 @@ export function Assistant(tools: EditorTools) {
   );
 }
 
+/** Прежние инструменты работают и без подключения модели. */
+export function LocalAssistant({
+  tools,
+  first,
+  expanded,
+}: {
+  expanded: boolean;
+  tools: EditorTools;
+  first: () => void;
+}) {
+  const { draft, path, selectedId, apply, cards = [] } = tools;
+  const graph = subgraph(draft.content.graph, path);
+  const node = graph?.nodes.find((n) => n.nodeId === selectedId);
+  return (
+    <details className="ae-assist-local" open={expanded}>
+      <summary>Локальные инструменты</summary>
+      {node && (
+        <label>
+          Название шага
+          <input
+            value={node.label ?? ""}
+            placeholder={title(node, cards)}
+            onInput={(e) =>
+              apply({ kind: "change", node: { ...node, label: e.currentTarget.value } })
+            }
+          />
+        </label>
+      )}
+      {!graph?.nodes.length && (
+        <button type="button" className="btn" onClick={first}>
+          Выбрать первое событие
+        </button>
+      )}
+      <Assistant {...tools} />
+    </details>
+  );
+}
+
 const panels = ["Помощник", "Проба", "Библиотека и доступ"] as const;
 function AutomationTools(tools: EditorTools) {
   const [panel, setPanel] = useState<(typeof panels)[number] | null>(null);

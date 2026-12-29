@@ -28,6 +28,7 @@ export interface Connection {
 export interface AutomationEnvironment {
   readonly localOnly: boolean;
   readonly telegram: boolean;
+  readonly publicNetwork?: boolean;
   readonly policyFingerprint: string;
   readonly profileFingerprint: string;
   /** Вызывается и для каждого следующего адреса, в том числе при перенаправлении. */
@@ -77,6 +78,11 @@ export function resolveEnvironment(input: Installation): AutomationEnvironment {
   const snapshot = networkPolicy(input);
   return {
     localOnly: snapshot.localOnly,
+    get publicNetwork() {
+      const enabled = (p: ReturnType<typeof networkPolicy>) =>
+        !p.localOnly && !p.offline && p.policy.mode === "online";
+      return enabled(snapshot) && enabled(networkPolicy(input));
+    },
     get telegram() {
       return snapshot.telegram && networkPolicy(input).telegram;
     },

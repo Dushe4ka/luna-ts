@@ -278,7 +278,7 @@ export async function preview(
   if (!draft && !grant) throw Error("grant_revoked");
   const validation = expected
     ? api.validate(sessionId, expected.draftId, expected.review)
-    : api.validation(content, api.require(sessionId));
+    : api.validation(content, api.require(sessionId), "stored");
   if (!validation.valid) return { effects: false, validation, steps: 0, simulatedSteps: 0 };
   const { AutomationDebug } = await import("./debug.ts");
   const debug = new AutomationDebug({

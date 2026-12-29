@@ -329,6 +329,15 @@ test("упоминание само ничего не отправляет, кн
   expect(click()).toBeNull();
 });
 
+test("ask_user · изолированное задание по расписанию не может запросить уточнение", async () => {
+  const { provider, tools } = await run([FakeProvider.call("ask_user", { question: "Месяц?" })], {
+    scheduled: true,
+  });
+  expect(tools).not.toContain("ask_user");
+  expect(provider.requests[0]?.system).not.toContain("ask_user");
+  expect(provider.requests[1]?.messages.at(-1)?.content[0]).toMatchObject({ is_error: true });
+});
+
 test("отсутствие проекта, noFiles и расписание исключают вложения и предложения", async () => {
   for (const options of [
     { scope: { project: null } },

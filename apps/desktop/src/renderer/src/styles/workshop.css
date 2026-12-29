@@ -573,6 +573,37 @@
   padding-top: var(--titlebar-h);
 }
 
+.focus-question {
+  position: absolute;
+  inset: auto 0 var(--space-4);
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+.focus-question > button {
+  min-height: 44px;
+  pointer-events: auto;
+  box-shadow: var(--shadow-2);
+}
+
+/* В автоматизациях заголовок совмещён с полосой окна. В узкой раскладке
+   системные кнопки остаются над холстом в штатной панели «Задачи». */
+.workshop-main.workshop-automations {
+  padding-top: 0;
+}
+.workshop[data-platform="darwin"]:has(> .workshop-automations) > .workshop-drag {
+  width: var(--sidebar-w);
+}
+.workshop-automations :is(.ae-header, .planner-bar) {
+  -webkit-app-region: drag;
+}
+.workshop-automations
+  :is(.ae-header, .planner-bar)
+  :is(button, select, input, label, summary, [role="menu"]) {
+  -webkit-app-region: no-drag;
+}
+
 /* Оба переключателя остаются вне области прокрутки и не закрывают текст. */
 .workshop-main:has(> .workshop-main__bar) {
   grid-template-rows: 44px minmax(0, 1fr);

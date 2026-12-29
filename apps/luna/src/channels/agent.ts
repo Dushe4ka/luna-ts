@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import {
   Agent,
+  askUser,
   gated,
   limited,
   type Provider,
@@ -21,6 +22,7 @@ import {
   scheduleManagementTools,
 } from "../extensions/schedule-management.ts";
 import { attachmentBudget } from "../materials/passages.ts";
+import { QUESTION_PROMPT } from "../prompts.ts";
 import type { ServerState } from "../server/app.ts";
 import { attachmentContext } from "../server/runtime.ts";
 import { projectTools, type SendFile, safeReply, TelegramPolicy } from "./files.ts";
@@ -151,6 +153,7 @@ export function remoteAgent(
           budget,
         )
       : [];
+  if (!scheduled) tools.push(askUser);
   if (!scheduled && materialIds.length) {
     tools.push(readAttachmentTool(state.materials, (id) => allowed() && materialIds.includes(id)));
   }
@@ -198,6 +201,7 @@ export function remoteAgent(
     providerVision: () => !modelOverride && registry[config.provider]?.vision === true,
     model,
     system,
+    questionPrompt: QUESTION_PROMPT,
     workspace,
     policy,
     tools,

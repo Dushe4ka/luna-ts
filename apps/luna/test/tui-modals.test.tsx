@@ -1344,3 +1344,94 @@ describe("критика дизайна: модалки", () => {
     );
   });
 });
+
+describe("ask_user в TUI", () => {
+  const args = { question: "Какой формат?", options: ["CSV", "JSON"] };
+  test("варианты без действий и правил", async () => {
+    await withApproval(
+      req("ask_user", args),
+      async (s, d) => {
+        expect(frame(s)).toContain(args.question);
+        expect(frame(s)).toContain("Свой ответ");
+        expect(frame(s)).not.toContain("Разрешить");
+        await tab(s);
+        await enter(s);
+        expect(d).toEqual([{ type: "edit", args: { answers: ["JSON"] } }]);
+      },
+      { width: 80, height: 24 },
+    );
+  });
+  test("отметки и свой ответ вместе, узкий терминал", async () => {
+    await withApproval(
+      req("ask_user", { ...args, multiple: true }),
+      async (s, d) => {
+        await enter(s);
+        expect(d).toHaveLength(0);
+        await type(s, " ");
+        await tab(s);
+        await type(s, " ");
+        expect(frame(s)).toContain("[x] JSON");
+        await tab(s);
+        await type(s, "XML");
+        await enter(s);
+        expect(d).toEqual([{ type: "edit", args: { answers: ["CSV", "JSON", "XML"] } }]);
+      },
+      { width: 44, height: 12 },
+    );
+  });
+  test("свободный ввод с фокусом и явный пропуск", async () => {
+    await withApproval(req("ask_user", { question: "Что добавить?" }), async (s, d) => {
+      await enter(s);
+      expect(d).toHaveLength(0);
+      await press(s, () => s.mockInput.pasteBracketedText(" /stop "));
+      await enter(s);
+      expect(d).toEqual([{ type: "edit", args: { answers: ["/stop"] } }]);
+    });
+    for (const data of [
+      {},
+      args,
+      {
+        ...args,
+        question: "Выберите ".repeat(180),
+        options: Array.from({ length: 6 }, (_, i) => String(i).repeat(190)),
+      },
+    ])
+      await withApproval(
+        req("ask_user", data),
+        async (s, d) => {
+          expect(frame(s)).toContain("Esc");
+          await esc(s);
+          expect(d).toEqual([{ type: "reject" }]);
+        },
+        { width: 42, height: 12 },
+      );
+  });
+});
+
+test("ask_user · длинный вариант и свой ввод видны в светлой теме, запрос в пути блокирует повтор", async () => {
+  const request = req("ask_user", { question: "Формат?", options: ["X".repeat(190)] });
+  await withApproval(
+    request,
+    async (s, d) => {
+      expect(frame(s)).toContain("› XXXXX");
+      expect(frame(s)).toContain("Свой ответ");
+      await tab(s);
+      await type(s, "ABC");
+      await enter(s);
+      expect(d).toEqual([{ type: "edit", args: { answers: ["ABC"] } }]);
+    },
+    { theme: themeById("daymoon"), width: 42, height: 12 },
+  );
+  const decisions: WireDecision[] = [];
+  await withRender(
+    <Frame>
+      <ApprovalModal request={request} sending onDecide={(d) => decisions.push(d)} />
+    </Frame>,
+    async (s) => {
+      expect(frame(s)).toContain("Отправляю ответ");
+      await enter(s);
+      await esc(s);
+      expect(decisions).toEqual([]);
+    },
+  );
+});

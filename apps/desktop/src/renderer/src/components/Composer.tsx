@@ -21,6 +21,7 @@ import { useCanvas } from "../canvas/context.ts";
 import { accessLabel } from "../lib/access.ts";
 import { ocrDraft } from "../preview/ocr-draft.ts";
 import { previewAccept } from "../preview/sources.ts";
+import { suggestAutomations } from "../state/automationSuggestions.ts";
 import {
   type AccessLevel,
   type AccessScope,
@@ -84,6 +85,7 @@ interface FullAsk {
 }
 
 export interface ComposerProps extends ProfileActions {
+  openAutomation?: (id: string) => void;
   /** `null` — связь потеряна: поле недоступно. */
   client: LunaClient | null;
   session: SessionApi;
@@ -301,6 +303,7 @@ const pendingSubmissions = new Map<string, SubmissionDraft>();
 
 function SessionComposer({
   client,
+  openAutomation,
   textDraft,
   session,
   sessionId,
@@ -344,8 +347,12 @@ function SessionComposer({
   const { queue } = queueView;
   const queueing = !!queueStore && (working || !!queue?.items.length || !!queue?.paused);
   const waitingForMode = queueing && (!queue || queueView.stale === true);
-  const deliver = (message: string, now: boolean, options?: SendTurnOptions) =>
-    queueStore
+  const deliver = (message: string, now: boolean, opts?: SendTurnOptions) => {
+    const options =
+      !openAutomation || opts?.literalSummary
+        ? opts
+        : { ...opts, automationSuggestions: suggestAutomations() };
+    return queueStore
       ? queueStore.send({
           source: "desktop",
           workdir,
@@ -353,10 +360,11 @@ function SessionComposer({
           busy: working,
           expectedMode: queue?.mode,
           now,
-          options: options ?? {},
+          ...(options && { options }),
           direct: send,
         })
       : send(message, options);
+  };
   // конец хода и смена статуса — повод перечитать модель, доступ и расход
   const { state, reload, profileReady } = useTaskState(
     client,

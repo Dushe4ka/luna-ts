@@ -15,7 +15,7 @@ export interface ChannelContext {
   arg: string;
   /** Only the foreground turn launched in this exact Telegram conversation. */
   channelRun?: string | undefined;
-  reply: (text: string, buttons?: Button[], session?: string) => void;
+  reply: (text: string, buttons?: Button[], session?: string, permitted?: () => boolean) => void;
   allowed: () => boolean;
   scopeFor: (id: string) => ChatScope | null;
   routes: ChannelRoutes;

@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import type { AutomationsClient } from "@luna/client";
-import { type AutomationGraph, BlockDraft, type BlockRef } from "@luna/protocol";
+import { type AutomationGraph, AutomationTrigger, BlockDraft, type BlockRef } from "@luna/protocol";
 import { useState } from "react";
 import { type EditorTools, subgraph } from "./Editor.tsx";
 
@@ -350,11 +350,21 @@ export function PersonalBlocks(tools: EditorTools) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
   const graph = subgraph(tools.draft.content.graph, tools.path);
-  const step = graph?.nodes.find((n) => n.nodeId === tools.selectedId);
-  const [selection, setSelection] = useState<string>();
+  const step = graph?.nodes.find(
+    (n) =>
+      n.nodeId === tools.selectedId &&
+      !AutomationTrigger.safeParse({ nodeId: n.nodeId, type: n.type }).success &&
+      !tools.cards?.some((c) => c.trigger && c.type === n.type && c.version === n.version),
+  );
+  const preset = tools.saveSelection ? step : undefined;
+  const [name, setName] = useState(
+    preset?.label ??
+      tools.cards?.find((c) => c.type === preset?.type && c.version === preset?.version)?.title ??
+      "",
+  );
+  const [description, setDescription] = useState("");
+  const [selection, setSelection] = useState<string | undefined>(preset?.nodeId);
   const useStep = !!step && selection === step.nodeId;
   async function load() {
     setBusy(true);
@@ -405,6 +415,7 @@ export function PersonalBlocks(tools: EditorTools) {
       setDescription("");
       setEntries(undefined);
       setMessage(`Блок сохранён в проекте · ${block.name}`);
+      tools.refreshCatalog?.();
     } catch {
       setError(
         useStep
@@ -418,7 +429,7 @@ export function PersonalBlocks(tools: EditorTools) {
   return (
     <fieldset disabled={busy}>
       <legend>Личные блоки</legend>
-      <details>
+      <details open={tools.saveSelection || undefined}>
         <summary>Создать личный блок</summary>
         {step && (
           <label className="ae-row">

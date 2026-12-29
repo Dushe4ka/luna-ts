@@ -87,7 +87,18 @@ export const AutomationPermission = z.discriminatedUnion("kind", [
     kind: z.enum(["read", "write", "network", "tool", "profile", "model", "connection"]),
     resource: z.string().min(1),
   }),
-  z.strictObject({ kind: z.literal("notify"), recipient: AutomationRecipientRef }),
+  z
+    .strictObject({
+      kind: z.literal("notify"),
+      recipient: AutomationRecipientRef,
+      // Без обоих полей старое разрешение действует только внутри Luna.
+      target: z.literal("telegram").optional(),
+      bindingRevision: z
+        .string()
+        .regex(/^[a-f0-9]{64}$/)
+        .optional(),
+    })
+    .refine((p) => (p.target === "telegram") === (p.bindingRevision !== undefined)),
 ]);
 export type AutomationPermission = z.output<typeof AutomationPermission>;
 
@@ -123,6 +134,8 @@ export const AutomationTrigger = z.strictObject({
     "file",
     "table",
     "signal",
+    "webhook",
+    "form",
     "web",
     "rss",
     "telegram",

@@ -32,7 +32,8 @@ export function formatDuration(ms: number): string {
 export const ToolRow = memo(function ToolRow(props: { item: ToolItem }): ReactNode {
   const { item } = props;
   const { color } = useTheme();
-  const name = literal(item.name);
+  const question = item.name === "ask_user";
+  const name = question ? "Вопрос" : literal(item.name);
   const preview = literal(item.preview);
   let body: ReactNode;
   if (item.status === "running") {
@@ -43,7 +44,12 @@ export const ToolRow = memo(function ToolRow(props: { item: ToolItem }): ReactNo
       item.startedAt !== undefined && item.finishedAt !== undefined
         ? formatDuration(item.finishedAt - item.startedAt)
         : "";
-    const tail = [literal(item.detail), duration].filter((part) => part !== "").join(" · ");
+    const tail =
+      question && item.answers
+        ? item.answers.length
+          ? `Ответ — ${item.answers.map(literal).join(", ")}`
+          : "Вопрос пропущен"
+        : [literal(item.detail), duration].filter((part) => part !== "").join(" · ");
     body = (
       <>
         <text fg={color.text}>

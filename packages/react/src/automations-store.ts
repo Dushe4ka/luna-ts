@@ -17,8 +17,12 @@ export interface AutomationsView {
   sessionId: string;
   enabled: boolean;
   reconnecting: boolean;
+  /** Только при потере транспорта можно оставить локальный черновик этой области на экране. */
+  connectionLost: boolean;
   snapshot: AutomationSnapshot | null;
   selectedId: string | null;
+  /** Меняется при переходе к другому сценарию. Первый серверный ID сохраняет локальные формы. */
+  selectionRevision: number;
   details: AutomationDetails | null;
   runs: readonly AutomationRunSummary[];
   loading: boolean;
@@ -31,6 +35,7 @@ export interface AutomationsStoreOptions {
   sessionId: string;
   /** Хост может отключить область. Доступность подтверждает только GET снимка. */
   automationsV1?: boolean;
+  initialId?: string | null;
   delay?: Delay;
 }
 
@@ -39,8 +44,10 @@ function empty(sessionId: string): AutomationsView {
     sessionId,
     enabled: false,
     reconnecting: false,
+    connectionLost: false,
     snapshot: null,
     selectedId: null,
+    selectionRevision: 0,
     details: null,
     runs: [],
     loading: false,
@@ -74,6 +81,17 @@ function unavailable(error: unknown): boolean {
   );
 }
 
+function conflict(error: unknown): boolean {
+  return error instanceof ServerError && (error.status === 409 || error.status === 410);
+}
+
+function transportError(error: unknown): boolean {
+  if (!(error instanceof ServerError)) return false;
+  // Сетевые ошибки и локальный таймаут LunaClient не имеют HTTP-статуса и кода ответа.
+  if (error.status === undefined) return error.code === undefined;
+  return [408, 429, 502, 503, 504].includes(error.status);
+}
+
 /** Одна область чата для всех её представлений. Без подписчиков sync работает однократно. */
 export class AutomationsStore {
   private api: AutomationsClient;
@@ -81,13 +99,19 @@ export class AutomationsStore {
   private readonly listeners = new Set<() => void>();
   private selection = new AbortController();
   private scope = new AbortController();
-  private read: { controller: AbortController; done: Promise<void> } | null = null;
-  private watching = false;
+  private read: {
+    controller: AbortController;
+    done: Promise<AutomationsView | undefined>;
+    selectedId: string | null;
+  } | null = null;
+  private watcher: AbortController | null = null;
+  private pendingSeq: Seq | undefined;
+  private attempt = 0;
   private disposed = false;
 
   constructor(private readonly options: AutomationsStoreOptions) {
     this.api = options.client.automations(options.sessionId);
-    this.view = empty(options.sessionId);
+    this.view = { ...empty(options.sessionId), selectedId: options.initialId ?? null };
   }
 
   getSnapshot = () => this.view;
@@ -130,7 +154,7 @@ export class AutomationsStore {
     } catch (error) {
       if (signal.aborted) throw new ServerError("Запрос отменён.");
       // 404 отдельного запуска бывает после очистки журнала. Проверяем доступ к самому сценарию.
-      if (error instanceof ServerError && (error.status === 404 || error.status === 409))
+      if ((error instanceof ServerError && error.status === 404) || conflict(error))
         await this.sync();
       else if (unavailable(error)) this.clear(message(error));
       throw error;
@@ -147,14 +171,49 @@ export class AutomationsStore {
     });
   }
 
-  private clear(error: string | null = null) {
+  private stopReading() {
+    this.pendingSeq = undefined;
+    this.watcher?.abort();
+    this.watcher = null;
     this.read?.controller.abort();
     this.read = null;
     this.cancelInspections();
+  }
+
+  private clear(error: string | null = null) {
+    this.stopReading();
     this.scope.abort();
     this.scope = new AbortController();
-    this.watching = false;
+    this.attempt = 0;
     this.update({ ...empty(this.api.sessionId), error });
+  }
+
+  private disconnect(temporary: boolean, error: string | null) {
+    this.stopReading();
+    const { enabled, reconnecting, selectedId } = this.view;
+    // Ошибка транспорта при обязательной проверке не возвращает право показывать черновик.
+    const connectionLost = temporary && (enabled || this.view.connectionLost);
+    if (reconnecting && this.view.connectionLost === connectionLost && this.view.error === error)
+      return;
+    this.update({
+      ...empty(this.api.sessionId),
+      reconnecting: enabled || reconnecting,
+      connectionLost,
+      selectedId,
+      selectionRevision: this.view.selectionRevision,
+      error,
+    });
+  }
+
+  private resetStream() {
+    const { signal } = this.scope;
+    this.disconnect(false, null);
+    // Подписчики могли закрыть область во время уведомления.
+    if (signal.aborted) return;
+    if (this.attempt === 0) {
+      this.attempt++;
+      void this.sync();
+    } else void this.watch();
   }
 
   setSession(sessionId: string) {
@@ -170,12 +229,29 @@ export class AutomationsStore {
     this.clear();
   }
 
-  /** Историю и текущий черновик загружаем только для открытой карточки. */
-  async select(id: string | null): Promise<void> {
+  /** adoptCreated привязывает первый серверный ID к уже открытому локальному черновику. */
+  async select(
+    id: string | null,
+    { adoptCreated = false }: { adoptCreated?: boolean } = {},
+  ): Promise<void> {
     if (this.disposed) return;
-    this.cancelInspections();
-    this.update({ selectedId: id, details: null, runs: [] });
-    await this.sync();
+    const { selectedId, connectionLost, reconnecting } = this.view;
+    const adopting = adoptCreated && selectedId === null && id !== null;
+    const same = id === selectedId || adopting;
+    // POST уже подтверждён. При обрыве привязываем ID сразу, без ожидания второго GET.
+    // Проверка без выбранного ID не должна позднее вернуть редактор к пустой карточке.
+    const deferRead = adopting && reconnecting && this.listeners.size > 0;
+    if (deferRead) this.stopReading();
+    else this.cancelInspections();
+    this.update({
+      selectedId: id,
+      selectionRevision: this.view.selectionRevision + (same ? 0 : 1),
+      details: null,
+      runs: [],
+      connectionLost: connectionLost && same,
+    });
+    if (deferRead) void this.watch();
+    else await this.sync();
   }
 
   /** after — номер полученного изменения. Курсор берём только из проверенного снимка. */
@@ -186,52 +262,87 @@ export class AutomationsStore {
       (after !== undefined && this.view.snapshot && after <= this.view.snapshot.seq)
     )
       return;
+    // Ручной повтор заменяет таймер или зависшее открытие SSE, но делит уже начатый GET.
+    if (!this.view.snapshot) {
+      if (this.read?.selectedId === this.view.selectedId) {
+        await this.read.done;
+        return;
+      }
+      this.watcher?.abort();
+      this.watcher = null;
+    }
     this.read?.controller.abort();
     const controller = new AbortController();
     const done = this.refresh(controller.signal, after);
-    this.read = { controller, done };
-    this.update({ loading: true });
-    try {
-      await done;
-    } finally {
-      if (this.read?.controller === controller) {
-        this.read = null;
-        controller.abort();
-        if (this.listeners.size && !this.watching) {
-          this.watching = true;
-          void this.watch(this.scope.signal);
-        }
+    this.read = { controller, done, selectedId: this.view.selectedId };
+    if (!this.view.reconnecting) this.update({ loading: true });
+    const next = await done;
+    if (this.read?.controller !== controller) return;
+    this.read = null;
+    controller.abort();
+    if (next && this.view.reconnecting && this.listeners.size) {
+      // Пока SSE не открыт, снимок и возможность отправлять команды остаются скрыты.
+      void this.watch(next);
+      return;
+    }
+    if (next) this.update(next);
+    if (this.read) return;
+
+    // Поток продолжает читать reset и накапливает только наибольший seq за время GET.
+    const seq = this.view.snapshot?.seq;
+    if (seq !== undefined && this.pendingSeq !== undefined) {
+      if (seq >= this.pendingSeq) this.pendingSeq = undefined;
+      else if (after !== undefined && seq < after) this.disconnect(false, this.view.error);
+      else {
+        void this.sync(this.pendingSeq);
+        return;
       }
     }
+    void this.watch();
   }
 
-  private async refresh(signal: AbortSignal, after?: Seq) {
+  private async refresh(signal: AbortSignal, after?: Seq): Promise<AutomationsView | undefined> {
     const { selectedId } = this.view;
     const api = this.api;
     try {
       const snapshot = await api.snapshot({ signal });
       if (signal.aborted) return;
       if (this.view.snapshot && snapshot.seq < (after ?? this.view.snapshot.seq)) {
-        throw new AutomationError("Снимок автоматизаций устарел. Обновите данные.");
+        this.update({ loading: false, error: "Снимок автоматизаций устарел. Обновите данные." });
+        return;
       }
       const [details, runs] =
         selectedId === null
           ? [null, []]
           : await Promise.all([api.details(selectedId, signal), api.runs(selectedId, signal)]);
       if (signal.aborted) return;
-      this.update({
+      return {
+        ...this.view,
         enabled: true,
         reconnecting: false,
+        connectionLost: false,
         snapshot,
         details,
         runs,
         loading: false,
         error: null,
-      });
+      };
     } catch (error) {
       if (signal.aborted) return;
       if (unavailable(error)) {
         this.clear(message(error));
+        return;
+      }
+      const temporary = transportError(error);
+      if (temporary && this.watcher && this.view.enabled) {
+        // reset может уже быть в потоке при любом GET, даже без события state.
+        // Даём клиенту разобрать полученные кадры до отмены подписки.
+        await wait(0, signal);
+        if (signal.aborted) return;
+      }
+      if (conflict(error) || temporary || this.view.reconnecting) {
+        this.disconnect(temporary, message(error));
+        void this.watch();
         return;
       }
       this.update({ loading: false, error: message(error) });
@@ -252,62 +363,58 @@ export class AutomationsStore {
       if (signal.aborted) throw new ServerError("Запрос отменён.");
       if (unavailable(error)) this.clear(message(error));
       else {
-        if (error instanceof ServerError && error.status === 409) await this.sync();
+        if (conflict(error)) await this.sync();
         if (!signal.aborted) this.update({ error: message(error) });
       }
       throw error;
     }
   }
 
-  private async watch(signal: AbortSignal) {
-    let attempt = 0;
-    while (!signal.aborted) {
-      let reset = false;
-      let failure = "Связь с сервером Luna прервалась.";
-      const cursor = this.view.snapshot?.seq;
-      if (cursor !== undefined) {
-        try {
-          for await (const event of this.api.events(cursor, signal)) {
-            if (signal.aborted) return;
-            if (event.kind === "reset") {
-              reset = true;
-              break;
-            }
-            await this.sync(event.seq);
-            // Команда или выбор карточки могли заменить чтение, начатое событием.
-            while (this.read && !signal.aborted) await this.read.done;
-            if (signal.aborted) return;
-            if (!this.view.snapshot || this.view.snapshot.seq < event.seq) break;
-            attempt = 0;
-          }
-        } catch (error) {
-          if (signal.aborted) return;
-          if (unavailable(error)) {
-            this.clear(message(error));
-            return;
-          }
-          reset = error instanceof ServerError && (error.status === 409 || error.status === 410);
-          failure = message(error);
-        }
+  /** На область приходится либо один SSE, либо один отменяемый таймер следующего GET. */
+  private async watch(pending?: AutomationsView) {
+    if (!this.listeners.size || this.watcher || this.read) return;
+    this.watcher = new AbortController();
+    const { signal } = this.watcher;
+    const cursor = (pending ?? this.view).snapshot?.seq;
+    if (cursor !== undefined) return this.stream(cursor, signal, pending);
+    const ms = RECONNECT_DELAYS_MS[Math.min(this.attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 5000;
+    this.attempt++;
+    await (this.options.delay ?? wait)(ms, signal);
+    if (!signal.aborted) await this.sync();
+  }
+
+  private async stream(cursor: Seq, signal: AbortSignal, pending?: AutomationsView) {
+    const onOpen = () => {
+      if (signal.aborted || !pending) return;
+      const verified = pending;
+      pending = undefined;
+      this.update(verified);
+    };
+    let temporary = true; // EOF
+    let failure = "Связь с сервером Luna прервалась.";
+    try {
+      for await (const event of this.api.events(cursor, signal, onOpen)) {
+        if (signal.aborted) return;
+        if (event.kind === "reset") return this.resetStream();
+        // Успешного GET недостаточно: SSE может сразу снова закончиться без данных.
+        this.attempt = 0;
+        if (this.view.snapshot && event.seq <= this.view.snapshot.seq) continue;
+        this.pendingSeq = Math.max(this.pendingSeq ?? 0, event.seq);
+        if (!this.read) void this.sync(this.pendingSeq);
       }
+    } catch (error) {
       if (signal.aborted) return;
-      // EOF также означает отзыв доступа. Не показываем данные до повторной проверки.
-      this.read?.controller.abort();
-      this.cancelInspections();
-      this.update({
-        ...empty(this.api.sessionId),
-        reconnecting: this.view.enabled || this.view.reconnecting,
-        selectedId: this.view.selectedId,
-        error: reset ? null : failure,
-      });
-      if (!reset || attempt > 0) {
-        const ms = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 5000;
-        await (this.options.delay ?? wait)(ms, signal);
+      if (unavailable(error)) {
+        this.clear(message(error));
+        return;
       }
-      if (signal.aborted) return;
-      attempt++;
-      await this.sync();
+      if (conflict(error)) return this.resetStream();
+      temporary = transportError(error);
+      failure = message(error);
     }
+    if (signal.aborted) return;
+    this.disconnect(temporary, failure);
+    void this.watch();
   }
 }
 

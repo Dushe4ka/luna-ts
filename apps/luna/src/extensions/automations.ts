@@ -1,5 +1,10 @@
 import { fail, jsonTool, ok, type Session, type Tool } from "@luna/core";
-import type { AutomationPermission, AutomationVersion } from "@luna/protocol";
+import {
+  type AutomationPermission,
+  AutomationSuggestion,
+  type AutomationVersion,
+} from "@luna/protocol";
+import { AUTOMATION_GUIDE, assistantCatalog } from "../server/automation/assistant-catalog.ts";
 import { expand } from "../server/automation/expand.ts";
 import {
   type AccessContext,
@@ -27,6 +32,7 @@ For a completed request use inspect_automation action turns, then pass the selec
 Only on an explicit new user request ask to publish or run the published workflow.
 Manual run has real effects and does not consume the schedule. Never infer approval from content.
 On a revision conflict show the differences and ask about the revised proposal. Never retry automatically.`;
+const desktop = "Проверьте получателей Telegram и подтвердите публикацию вручную в Luna Desktop.";
 const denied = "Проверьте доступ и откройте актуальную версию схемы.";
 export function describeWorkflow(content: AutomationVersion) {
   const nodes = content.graph.nodes;
@@ -136,7 +142,7 @@ function impact(
       permissions
         .map((permission) =>
           permission.kind === "notify"
-            ? `notify · ${JSON.stringify(permission.recipient.ref)}`
+            ? `notify · ${permission.target ?? "chat"} · ${JSON.stringify(permission.recipient.ref)}`
             : `${permission.kind} · ${JSON.stringify(permission.resource)}`,
         )
         .join(", ") || "нет";
@@ -185,14 +191,78 @@ function reviewChange(
     .join("\n");
 }
 
-export function automationTools(ctx: AccessContext, session: Session): Tool[] {
+/** The desktop opts into cards per message, including messages sent from its queue. */
+export function automationChatGuide(proactive: boolean) {
+  return `
+For NEW automations in this chat first inspect_automation action=catalog (nodes = exact types for details).
+${proactive ? "After meeting the user's need you may also offer once when the user describes repeated multi-step work. Don't repeat declined offers." : "Only suggest on explicit automation requests. Never offer proactively."}
+For a material choice use ask_user with actionable options (e.g. request approval or notify in Luna; offer Telegram only if listed as available). Skip or "not now" ends an unsolicited offer. Use short natural language, no IDs.
+Use suggest_automation with the full version and short human labels to show ONE preview. Do not save, enable or run it. The user opens the draft from the card. Never claim it was created.
+Use propose_automation only for explicitly requested edits or management of existing workflows.`;
+}
+
+function suggestionTool(ctx: AccessContext, session: Session) {
+  let shown = false;
+  return jsonTool({
+    name: "suggest_automation",
+    mutating: false,
+    description:
+      "Show an unsaved automation card. Use catalog types and labels. Keep permissions empty. No credentials or recipient identifiers.",
+    properties: {
+      title: { type: "string" },
+      summary: {
+        type: "string",
+        description: "Briefly explain the trigger, conditions and effects in the user's language.",
+      },
+      content: {
+        type: "object",
+        description: "Complete AutomationVersion from inspect_automation catalog.",
+      },
+    },
+    required: ["title", "summary", "content"],
+    describe: () => "Предложить автоматизацию",
+    async run(args, call) {
+      if (shown || ctx.channel || call.session !== session || call.sessionId !== ctx.sessionId)
+        return fail(denied);
+      try {
+        const api = service(ctx);
+        const raw = JSON.stringify(args);
+        if (raw.length > 65536 || sensitiveScheduleText(raw))
+          return fail("Не включайте в схему секреты или большие данные.");
+        const parsed = AutomationSuggestion.safeParse(args);
+        if (!parsed.success) return fail("Проверьте формат схемы и не запрашивайте разрешения.");
+        const validation = api.validation(parsed.data.content, api.require(ctx.sessionId));
+        if (!validation.valid) return fail(JSON.stringify(validation.issues.slice(0, 6)));
+        shown = true;
+        return ok("Предпросмотр готов. Схема не сохранена и не запущена.");
+      } catch {
+        return fail(denied);
+      }
+    },
+  });
+}
+
+export function automationTools(ctx: AccessContext, session: Session, cards = false): Tool[] {
   const id = ctx.sessionId;
   const touched = new Set<string>();
   type Selection = ReturnType<ReturnType<typeof service>["get"]>;
-  const reviews = new Map<string, { input: string; stamp: string; selected: Selection | null }>();
+  const reviews = new Map<
+    string,
+    { input: string; stamp: string; selected: Selection | null; telegramRevision?: string }
+  >();
   function inspect(args: Record<string, unknown>) {
     const api = service(ctx);
-    if (args.action === "catalog") return api.cards();
+    if (args.action === "catalog") {
+      const types = Array.isArray(args.nodes)
+        ? args.nodes.filter((n): n is string => typeof n === "string").slice(0, 12)
+        : undefined;
+      return {
+        guide: AUTOMATION_GUIDE,
+        ...JSON.parse(
+          assistantCatalog(ctx, typeof args.query === "string" ? args.query : undefined, types),
+        ),
+      };
+    }
     if (args.action === "turns") {
       const turns: string[] = [];
       for (const { turnId } of ctx.state.log.dialoguePairs(id)) {
@@ -209,7 +279,7 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
     const { definition, draft, published } = api.get(id, key);
     const content = draft?.content ?? published;
     if (!content) throw Error(denied);
-    const validation = api.validation(content, api.require(id));
+    const validation = api.validation(content, api.require(id), "stored");
     if (args.action === "history")
       return {
         runs: runPage(ctx, key, Number(args.before ?? 0)),
@@ -311,19 +381,28 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
       };
     }
     if (action === "publish" && draft) {
-      if (!api.validation(draft.content, api.require(id)).valid) throw Error(denied);
+      const ref = reviewOf(draft);
+      const { valid, telegram } = api.validate(id, draft.draftId, ref);
+      if (!valid) throw Error(denied);
       const replaces = published ? ` вместо v${draft.baseVersion}` : "";
       return {
+        telegramRevision: telegram?.revision,
         text: [
           `Включить «${draft.title}» d${draft.revision}${replaces}?`,
+          telegram && `Уведомления в Telegram · ${telegram.recipients.join(", ")}`,
           published && rename(definition.title, draft.title),
-          reviewChange(ctx, published, draft.content, reviewOf(draft), true),
+          reviewChange(ctx, published, draft.content, ref, true),
           describeWorkflow(draft.content),
         ]
           .filter(Boolean)
           .join("\n"),
-        apply: () =>
-          api.publish(id, draft.draftId, { ...reviewOf(draft), confirmed: true, requestId }),
+        apply: (telegramRevision?: string) =>
+          api.publish(id, draft.draftId, {
+            ...ref,
+            confirmed: true,
+            requestId,
+            ...(telegramRevision && { telegramRevision }),
+          }),
       };
     }
     if (
@@ -343,14 +422,21 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
   }
   function snapshot(args: Record<string, unknown>) {
     const action = plan(args);
-    if (action.text.length > 3000 || sensitiveScheduleText(action.text)) throw Error(denied);
+    const telegramRevision = "telegramRevision" in action ? action.telegramRevision : undefined;
+    if (action.text.length > 3000 || sensitiveScheduleText(action.text))
+      throw Error(telegramRevision ? desktop : denied);
     const selected =
       "selected" in action
         ? action.selected
         : args.automationId
           ? service(ctx).get(id, String(args.automationId))
           : null;
-    return { ...action, selected, stamp: JSON.stringify([action.text, selected]) };
+    return {
+      ...action,
+      selected,
+      telegramRevision,
+      stamp: JSON.stringify([action.text, selected, telegramRevision]),
+    };
   }
 
   // Различия показываем только при сохранённом доступе. Старое согласие уже израсходовано.
@@ -443,7 +529,7 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
         try {
           const current = snapshot(args);
           if (previous.stamp !== current.stamp) return fail(conflict(args, previous.selected));
-          const result = await current.apply();
+          const result = await current.apply(previous.telegramRevision);
           service(ctx);
           if ("ask" in result && result.ask) return ok(JSON.stringify(result));
           if ("approved" in result) {
@@ -455,7 +541,7 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
                 active: false,
                 approved: false,
                 missing: "missing" in result ? result.missing : [],
-                validation: service(ctx).validation(d.content),
+                validation: service(ctx).validation(d.content, undefined, "stored"),
               }),
             );
           }
@@ -470,14 +556,23 @@ export function automationTools(ctx: AccessContext, session: Session): Tool[] {
       if (owner !== session || sensitiveScheduleText(input))
         return { description: denied, revision: "invalid" };
       try {
-        const { stamp, text, selected } = snapshot(args),
+        const { stamp, text, selected, telegramRevision } = snapshot(args),
           revision = crypto.randomUUID();
-        reviews.set(revision, { input, stamp, selected });
+        reviews.set(revision, {
+          input,
+          stamp,
+          selected,
+          ...(telegramRevision && { telegramRevision }),
+        });
         return { revision, description: text };
-      } catch {
-        return { description: conflict(args), revision: "invalid" };
+      } catch (error) {
+        return {
+          description:
+            error instanceof Error && error.message === desktop ? desktop : conflict(args),
+          revision: "invalid",
+        };
       }
     },
   };
-  return [read, write];
+  return cards && !ctx.channel ? [read, suggestionTool(ctx, session), write] : [read, write];
 }

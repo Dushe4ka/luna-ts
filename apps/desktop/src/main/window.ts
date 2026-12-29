@@ -162,7 +162,9 @@ export function corsFor(
   }
   out["Access-Control-Allow-Origin"] = [appOrigin];
   out["Access-Control-Allow-Headers"] = ["Authorization, Content-Type"];
-  out["Access-Control-Expose-Headers"] = ["Content-Range"];
+  out["Access-Control-Expose-Headers"] = [
+    method.toUpperCase() === "POST" ? "Content-Range, X-Luna-Draft-Access" : "Content-Range",
+  ];
   out["Access-Control-Allow-Methods"] = [CORS_METHODS.join(", ")];
   out["Access-Control-Max-Age"] = ["600"];
   out.Vary = ["Origin"];

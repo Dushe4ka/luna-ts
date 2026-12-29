@@ -35,6 +35,9 @@ function body(workdir: string, content: string, o: SendTurnOptions): Record<stri
     ...(o.images?.length ? { images: [...o.images] } : {}),
     ...(o.clientMessageId === undefined ? {} : { client_message_id: o.clientMessageId }),
     ...(o.expectedProfile === undefined ? {} : { expected_profile: o.expectedProfile }),
+    ...(o.automationSuggestions === undefined
+      ? {}
+      : { automation_suggestions: o.automationSuggestions }),
     ...(o.literalSummary ? { literal_summary: true } : {}),
     ...(o.reloadAfter ? { reload_after: true } : {}),
   };

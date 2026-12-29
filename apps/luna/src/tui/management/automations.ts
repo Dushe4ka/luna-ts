@@ -786,12 +786,17 @@ async function inspect(h: UI, api: AutomationsClient, id: string) {
           expectedDraftRevision: draft.revision,
         };
         const result = await api.validate(draft.draftId, ref);
+        const telegramRevision = result.telegram?.revision;
+        const recipients = result.telegram
+          ? `Уведомления в Telegram · ${result.telegram.recipients.map(clean).join(", ")}\n`
+          : "";
         const body = diagnostics(result);
-        if (key !== "publish" || !result.valid) await h.review("Проверка", body);
+        if (key !== "publish" || !result.valid) await h.review("Проверка", recipients + body);
         else if (
           await h.review(
             "Включить сценарий?",
-            describe(d) +
+            recipients +
+              describe(d) +
               "\n" +
               body +
               "\nРасходы зависят от шагов. Незавершённые группы могут помешать публикации.",
@@ -800,6 +805,7 @@ async function inspect(h: UI, api: AutomationsClient, id: string) {
         ) {
           const version = await api.publish(draft.draftId, {
             ...ref,
+            ...(telegramRevision && { telegramRevision }),
             confirmed: true,
             requestId: crypto.randomUUID(),
           });

@@ -54,6 +54,12 @@ export const AutomationSave = z.strictObject({
   content: AutomationVersion,
 });
 export type AutomationSave = z.infer<typeof AutomationSave>;
+/** Только предварительный просмотр в чате. Нет ID записи или разрешения на запись. */
+export const AutomationSuggestion = AutomationSave.pick({ title: true, content: true })
+  .extend({ summary: z.string().trim().min(1).max(800) })
+  .refine(({ content }) => !content.permissions.length && content.graph.nodes.length > 0);
+export type AutomationSuggestion = z.output<typeof AutomationSuggestion>;
+
 export const AutomationReview = z.strictObject({
   automationId: AutomationId,
   expectedRevision: revision,
@@ -65,8 +71,10 @@ export const AutomationPreview = AutomationReview.extend({
   source: AutomationId.optional(),
 });
 export type AutomationPreview = z.infer<typeof AutomationPreview>;
+const telegramRevision = z.string().regex(/^[a-f0-9]{64}$/);
 export const AutomationPublish = AutomationReview.extend({
   requestId: AutomationId,
+  telegramRevision: telegramRevision.optional(),
   confirmed: z.literal(true),
 });
 export type AutomationPublish = z.infer<typeof AutomationPublish>;
@@ -85,6 +93,9 @@ export const AutomationIssue = z.strictObject({
 });
 export const AutomationValidation = z.strictObject({
   valid: z.boolean(),
+  telegram: z
+    .strictObject({ revision: telegramRevision, recipients: z.array(z.string().min(1)).min(1) })
+    .optional(),
   issues: z.array(AutomationIssue),
   requirements: z.array(z.string()),
   steps: z.array(z.string()),
@@ -100,6 +111,8 @@ export const AutomationCard = z.strictObject({
   requires: z.array(z.string()),
   parameters: z.record(z.string(), z.unknown()).optional(),
   unavailable: z.string().optional(),
+  setup: z.string().optional(),
+  telegramUnavailable: z.boolean().optional(),
 });
 export type AutomationCard = z.infer<typeof AutomationCard>;
 export const AutomationSnapshot = z.strictObject({

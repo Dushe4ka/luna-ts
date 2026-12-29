@@ -1,0 +1,195 @@
+/* Локальные команды не участвуют в расчёте положения связей и масштаба схемы. */
+.ae-node-tools {
+  display: flex;
+  align-items: center;
+  color: var(--text-2);
+}
+.ae-list-node .ae-node-tools {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+/* Оставляем место для кнопок даже после переноса шага к самому верху. */
+.ae-canvas .ae-board {
+  box-sizing: content-box;
+  border-top: 38px solid transparent;
+}
+.ae-cell .ae-node:focus-visible {
+  scroll-margin-top: 50px;
+}
+.ae-cell .ae-node-tools {
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  transform: translateX(-50%);
+  width: max-content;
+  padding-block-end: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) var(--ease);
+}
+.ae-cell .ae-node-tools::before {
+  content: "";
+  position: absolute;
+  inset: 2px 2px 6px;
+  border-radius: 12px;
+  background: var(--ae-card);
+  border: 1px solid var(--ae-line);
+  box-shadow: var(--shadow-1);
+  z-index: -1;
+}
+.ae-cell:is(
+  :hover,
+  :focus-within,
+  :has([aria-expanded="true"]),
+  :has(.ae-node[aria-pressed="true"])
+) {
+  z-index: 1;
+}
+.ae-cell:is(
+    :hover,
+    :focus-within,
+    :has([aria-expanded="true"]),
+    :has(.ae-node[aria-pressed="true"])
+  )
+  .ae-node-tools {
+  opacity: 1;
+  pointer-events: auto;
+}
+.ae-cell:has(.ae-node:active) .ae-node-tools {
+  visibility: hidden;
+}
+.ae-list-node {
+  position: relative;
+  container: step-row / inline-size;
+}
+.ae-steps .ae-list-node .ae-node:has(+ .ae-node-tools) {
+  padding-inline-end: 98px;
+}
+.ae-steps .ae-list-node .ae-node:has(+ .ae-node-tools .ae-check-until) {
+  padding-inline-end: 142px;
+}
+@container step-row (max-width: 310px) {
+  .ae-steps .ae-list-node .ae-node:has(+ .ae-node-tools .ae-check-until) {
+    padding-inline-end: 18px;
+  }
+  .ae-list-node .ae-node-tools:has(.ae-check-until) {
+    position: static;
+    transform: none;
+    justify-content: flex-end;
+  }
+}
+.ae-cell .ae-node[data-vacant]:enabled {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.ae-cell .ae-node[data-vacant] .ae-tile,
+.ae-steps .ae-list-node .ae-node[data-vacant] {
+  border: 1.5px dashed var(--accent);
+  color: var(--accent);
+  background: var(--ae-paper);
+}
+.ae-cell .ae-node[data-vacant]:enabled:is(:hover, :focus-visible) .ae-tile,
+.ae-steps .ae-list-node .ae-node[data-vacant]:enabled:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--accent) 10%, var(--ae-paper));
+}
+.ae .ae-node-tools button.ae-remove:enabled:is(:hover, :focus-visible) {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.ae-stage .ae-removed {
+  position: absolute;
+  bottom: 74px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 20px);
+  border: 1px solid var(--ae-line);
+  border-radius: 12px;
+  background: var(--ae-card);
+  box-shadow: var(--shadow-2);
+  z-index: 2;
+  padding-inline: 14px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  padding-block: 0;
+  font-size: var(--fs-14);
+}
+.ae-removed span,
+.ae-node-menu strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ae-removed button {
+  flex: none;
+  color: var(--accent);
+}
+.menu.ae-node-menu {
+  position: fixed;
+  bottom: auto;
+  z-index: 1000;
+  width: min(248px, calc(100vw - 16px));
+  min-width: 0;
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--bg-2);
+  border-radius: 16px;
+  backdrop-filter: none;
+  -webkit-app-region: no-drag;
+}
+[data-theme="light"] .menu.ae-node-menu {
+  background: var(--orb-core-1);
+}
+.ae-node-menu strong {
+  color: var(--text-2);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--fs-13);
+  font-weight: 550;
+}
+.ae-node-menu .menu__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font: inherit;
+  font-size: var(--fs-14);
+  font-weight: 490;
+}
+.ae-node-menu kbd {
+  margin-left: auto;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-12);
+}
+.ae-node-menu .ae-remove {
+  border-block-start: 1px solid var(--border);
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+  color: var(--danger);
+}
+.ae-node-menu .ae-remove:is(:hover, :focus-visible) {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.ae-node-menu button:focus-visible,
+.ae-node-tools button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+@media (hover: none) {
+  .ae-cell .ae-node-tools {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ae-cell .ae-node-tools,
+  .ae-node-menu button {
+    transition: none;
+  }
+}

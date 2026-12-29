@@ -19,9 +19,8 @@ import { resolveProfile } from "../../profiles/resolve.ts";
 import type { ServerState } from "../app.ts";
 import { sensitiveEventText } from "../events/sensitive.ts";
 import { pluginCatalogContext } from "../plugins.ts";
-import { isChatSession } from "../runtime.ts";
-import { sessionThread } from "../session-threads.ts";
 import { blockLibrary, libraryCards } from "./library.ts";
+import { automationScopeInfo } from "./scope.ts";
 
 export type ActionSource = {
   id: string;
@@ -182,12 +181,6 @@ export function extensionSnapshot(state: ServerState, sessionId: string) {
   const snapshot = pluginCatalogContext(state, sessionId);
   if (!snapshot) return;
   const { info, context, index } = snapshot;
-  if (
-    !isChatSession(info) ||
-    info.meta.forkStatePending ||
-    sessionThread(info)?.deletedAt !== undefined
-  )
-    return;
   const bound = readBinding(info.meta);
   const resolved = bound ? resolveProfile(bound.record, context, index) : undefined;
   if (
@@ -200,8 +193,11 @@ export function extensionSnapshot(state: ServerState, sessionId: string) {
   const plugins = resolved ? resolved.plugins : mainPlugins(context);
   return { ...snapshot, bound, resolved, plugins };
 }
-export function actionSources(state: ServerState, sessionId: string): ActionSource[] {
-  const snapshot = extensionSnapshot(state, sessionId);
+export function actionSources(
+  state: ServerState,
+  sessionId: string,
+  snapshot = extensionSnapshot(state, sessionId),
+): ActionSource[] {
   if (!snapshot) return [];
   // A saved draft can be opened before the first workflow starts a worker.
   state.log.automationStore(initMethodCache);
@@ -284,15 +280,7 @@ export function dynamicCards(
   state: ServerState,
   sessionId: string,
 ): Omit<BlockDescriptor, "binding">[] {
-  const info = state.log.info(sessionId);
-  if (
-    !info ||
-    !isChatSession(info) ||
-    info.meta.forkStatePending ||
-    sessionThread(info)?.deletedAt !== undefined ||
-    state.runtimes.deleting.has(sessionId)
-  )
-    return [];
+  if (!automationScopeInfo(state, sessionId)) return [];
   return [...actionCards(state, sessionId), ...libraryCards(blockLibrary(state, sessionId))];
 }
 

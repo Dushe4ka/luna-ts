@@ -484,13 +484,16 @@ export class EventLog {
     return row ? toInfo(row) : null;
   }
 
-  /** Сессии, недавно обновлённые первыми (все каталоги, если `workdir` не задан). */
+  /** Служебные области автоматизаций не входят в выдачу сессий и обычный prune. */
   list(workdir?: AbsPath, limit = 100): SessionInfo[] {
-    const where = workdir === undefined ? "" : "WHERE workdir = ? ";
+    const where = workdir === undefined ? "" : "workdir = ? AND ";
     const args: (string | number)[] = workdir === undefined ? [limit] : [workdir, limit];
     return this.db
       .query<SessionRow, (string | number)[]>(
-        `SELECT * FROM sessions ${where}ORDER BY updated DESC, created DESC LIMIT ?`,
+        `SELECT * FROM sessions WHERE ${where}
+         CASE WHEN id GLOB 'auto_*' AND json_valid(meta)
+              THEN json_extract(meta, '$.kind') IS NOT 'automation' ELSE 1 END
+         ORDER BY updated DESC, created DESC LIMIT ?`,
       )
       .all(...args)
       .map(toInfo);

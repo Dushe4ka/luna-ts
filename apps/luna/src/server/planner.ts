@@ -1770,6 +1770,7 @@ export function plannerRoutes(app: Hono, state: ServerState) {
   app.get("/planner/count", (c) =>
     c.json({
       count: state.log.planner().count((id) => readable(state, id), c.req.query("active") === "1"),
+      ...(c.req.query("features") === "1" && { automationsV1: !!state.automations }),
     }),
   );
   app.post("/planner/wake", (c) => {

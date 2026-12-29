@@ -6,7 +6,7 @@ const token = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 /** Пропускаем действия остановленной ветви до первой точки синхронизации. */
 export function interruptedPath(
-  { step }: AutomationLease,
+  { step }: Pick<AutomationLease, "step">,
   nodes: AutomationGraph,
   reason: "failed" | "filtered",
   collect?: (node: AutomationNode, id: string) => void,

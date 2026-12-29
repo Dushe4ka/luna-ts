@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { AutomationItem, type AutomationVersion } from "@luna/protocol";
 import { sensitiveScheduleText } from "../extensions/schedule-event.ts";
 import type { ServerState } from "../server/app.ts";
+import { automationChatRecipient } from "../server/automation/scope.ts";
 import { automationInbox, automationSource } from "../server/automation/sources.ts";
 import {
   channelAccess,
@@ -12,7 +13,18 @@ import {
   service,
   statistics,
 } from "../server/automation/suggestions.ts";
+import {
+  subscriptionOwner,
+  subscriptionScope,
+  telegramSource,
+} from "../server/automation/telegram-subscriptions.ts";
 import type { ChannelPlannerContext } from "../server/planner-delivery.ts";
+import {
+  type ApprovalChoice,
+  approvalEdit,
+  approvalEntry,
+  approvalMenu,
+} from "./automation-approval.ts";
 import { renderMap } from "./automation-map.ts";
 import type { ChannelContext } from "./context.ts";
 import { safeReply } from "./files.ts";
@@ -27,6 +39,8 @@ export type ChannelReply = {
   allowed: () => boolean;
 };
 type Action =
+  | "approval"
+  | "approvals"
   | "detail"
   | "continueRun"
   | "pauseRun"
@@ -49,6 +63,8 @@ type Action =
   | "rollback";
 type Ticket = {
   action: Action;
+  telegramRevision?: string;
+  approval?: ApprovalChoice;
   run?: { id: string; status: string };
   menu: object;
   owner: string;
@@ -68,7 +84,7 @@ function visible(text: string) {
 }
 // Не переносим локальные пути, содержимое блоков и скрытые адреса в Telegram.
 // Пока исполнитель не проверяет привязку перед файловым эффектом, такие схемы открываются только локально.
-function card(content: AutomationVersion) {
+function card(content: AutomationVersion, reviewTelegram = false) {
   if (content.dependencies.length || content.permissions.length || content.settings.profileId)
     return;
   const lines: string[] = [];
@@ -78,11 +94,11 @@ function card(content: AutomationVersion) {
     if (type === "manual") lines.push("Вручную");
     else if (
       type === "notify" &&
-      (config.target ?? "chat") === "chat" &&
+      ((config.target ?? "chat") === "chat" || (reviewTelegram && config.target === "telegram")) &&
       typeof config.text === "string" &&
       visible(config.text)
     )
-      lines.push(`В чат Luna · ${config.text}`);
+      lines.push(`${config.target === "telegram" ? "В Telegram" : "В чат Luna"} · ${config.text}`);
     else if (type === "interval" || type === "delay")
       lines.push(`${(type === "interval" ? "Каждые " : "Через ") + Number(config.seconds)} с`);
     else if (
@@ -129,6 +145,7 @@ export async function handleAutomation(
   const owner = JSON.stringify([sessionId, ctx.binding, grant.key, ctx.threadId]);
   const menu = {};
   const tickets = cache.get(state) ?? new Map<string, Ticket>();
+  for (const [token, ticket] of tickets) if (ticket.expires <= Date.now()) tickets.delete(token);
   cache.set(state, tickets);
   try {
     const api = service(access);
@@ -139,6 +156,8 @@ export async function handleAutomation(
       label: string,
       page = 0,
       run?: Ticket["run"],
+      approval?: ApprovalChoice,
+      telegramRevision?: string,
     ): Button {
       const token = crypto.randomUUID();
       const oldest = tickets.keys().next().value;
@@ -152,10 +171,15 @@ export async function handleAutomation(
         page,
         allowed,
         ...(run && { run }),
+        ...(approval && { approval }),
+        ...(telegramRevision && { telegramRevision }),
         expires: Date.now() + 120000,
       });
       return { label, data: `/automations ${token}` };
     }
+    const telegram = { ctx, key: grant.key };
+    const approvalButton = (choice: ApprovalChoice, label: string) =>
+      button(choice.automationId, choice.requestId, "approval", label, 0, undefined, choice);
     function read(id: string) {
       const current = api.get(sessionId, id);
       const { definition: d, draft } = current;
@@ -194,16 +218,49 @@ export async function handleAutomation(
       if (page > 1) buttons.push({ label: "‹ Назад", data: `/automations ${page - 1}` });
       if (items.length > page * 6)
         buttons.push({ label: "Дальше ›", data: `/automations ${page + 1}` });
+      if (grant.editable && page === 1 && api.execution.approvals.telegramQueue(telegram, 1).length)
+        buttons.unshift(button("", "", "approvals", "На согласовании"));
       return reply(
         `Автоматизации чата · ${items.length}\nЧтобы создать или изменить схему, опишите задачу в чате.`,
         [...buttons, { label: "‹ Расписания", data: "/planner" }],
       );
     }
-    const ticket = tickets.get(arg);
-    if (!ticket || ticket.owner !== owner) return reply(changed);
+    const input = approvalEdit(arg);
+    const ticket = tickets.get(input?.token ?? arg);
+    if (!ticket || ticket.owner !== owner || !!input !== (ticket.approval?.action === "fill"))
+      return reply(changed);
     for (const [token, value] of tickets) if (value.menu === ticket.menu) tickets.delete(token);
     if (!ticket.allowed() || ticket.expires <= Date.now()) return reply(changed);
     const { id, action, stamp, page } = ticket;
+    if (action === "approvals") {
+      const requests = service(access, true).execution.approvals.telegramQueue(telegram);
+      const buttons = requests
+        .slice(page, page + 6)
+        .map(({ request, title }, index) =>
+          approvalButton(
+            approvalEntry(request),
+            shortTitle(
+              `${page + index + 1}. ${title && visible(title) ? title : "Сценарий"} · ${visible(request.prompt) ? request.prompt : "Открыть на компьютере"}`,
+              "Запрос",
+            ),
+          ),
+        );
+      if (page) buttons.push(button("", "", "approvals", "‹ Назад", page - 6));
+      if (requests.length > page + 6)
+        buttons.push(button("", "", "approvals", "Дальше ›", page + 6));
+      return reply(`Запросы владельцу · ${requests.length}`, [...buttons, back]);
+    }
+    if (action === "approval" && ticket.approval) {
+      const result = approvalMenu(
+        service(access, true).execution.approvals,
+        telegram,
+        ticket.approval,
+        input?.value,
+        visible,
+        approvalButton,
+      );
+      return reply(result.text, result.buttons);
+    }
     const { definition: d, draft, published, stamp: current } = read(id);
     if (current !== stamp || d.state === "archived") return reply(changed);
     const content = draft?.content ?? published;
@@ -211,7 +268,12 @@ export async function handleAutomation(
     const add = (a: Action, label: string, p = 0) => button(id, stamp, a, label, p);
     const title = draft?.title ?? d.title;
     const heading = `${visible(title) ? title : "Схема"} · v${d.currentVersion}${draft ? ` · черновик ${draft.revision}` : ""}`;
-    const detail = card(content);
+    const validation =
+      draft && grant.editable && (action === "open" || action === "publish")
+        ? api.validate(sessionId, draft.draftId, reviewOf(draft))
+        : undefined;
+    const delivery = validation?.telegram;
+    const detail = card(content, !!delivery);
     const live = published && card(published);
     const open = add("open", "‹ К схеме");
     if (action === "map")
@@ -369,9 +431,41 @@ export async function handleAutomation(
         add("preview", "Проверить"),
         add("history", "История"),
       ];
+      const recipients = delivery?.recipients.every(visible)
+        ? `Уведомления в Telegram · ${delivery.recipients.join(", ")}`
+        : "";
+      const body = [
+        heading,
+        recipients,
+        draft && live ? `Действующая версия\n${live}` : "",
+        draft ? "Предложение" : "",
+        detail || "Подробности доступны на компьютере.",
+        published && live && telegramSource(published)
+          ? "Подписка передаёт новые сообщения и вложения из этой беседы выбранной версии. Команды исключены."
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const canPublish =
+        draft &&
+        detail &&
+        (!published || live) &&
+        validation?.valid &&
+        (delivery ? recipients && safeReply(body) === body : api.validation(content).valid);
       if (grant.editable) {
-        if (draft && detail && (!published || live) && api.validation(content).valid)
-          buttons.push(add("publish", "Включить черновик"));
+        if (canPublish)
+          buttons.push(
+            button(
+              id,
+              stamp,
+              "publish",
+              "Включить черновик",
+              0,
+              undefined,
+              undefined,
+              delivery?.revision,
+            ),
+          );
         if (published) {
           if (d.state === "active" && live && telegramSource(published)) {
             buttons.push(
@@ -388,20 +482,18 @@ export async function handleAutomation(
           buttons.push(add("archive?", "Удалить…"));
         }
       }
-      return reply(
-        [
-          heading,
-          draft && live ? `Действующая версия\n${live}` : "",
-          draft ? "Предложение" : "",
-          detail || "Подробности доступны на компьютере.",
-          published && live && telegramSource(published)
-            ? "Подписка передаёт новые сообщения и вложения из этой беседы выбранной версии. Команды исключены."
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        [...buttons, back],
-      );
+      if (
+        !canPublish &&
+        (delivery ||
+          (draft &&
+            content.graph.nodes.some((n) => n.type === "notify" && n.config.target === "telegram")))
+      ) {
+        const hint =
+          "Проверьте получателей Telegram и подтвердите публикацию вручную в Luna Desktop.";
+        const message = `${body}\n${hint}`;
+        return reply(safeReply(message) === message ? message : hint, [...buttons, back]);
+      }
+      return reply(body, [...buttons, back]);
     }
     service(access, true);
     if (action === "chat" || action === "only" || action === "off") {
@@ -425,7 +517,14 @@ export async function handleAutomation(
       ]);
     const requestId = crypto.randomUUID();
     if (action === "publish" && draft && detail && (!published || live)) {
-      api.publish(sessionId, draft.draftId, { ...reviewOf(draft), requestId, confirmed: true });
+      const { telegramRevision } = ticket;
+      if (!validation?.valid || telegramRevision !== delivery?.revision) return reply(changed);
+      api.publish(sessionId, draft.draftId, {
+        ...reviewOf(draft),
+        requestId,
+        confirmed: true,
+        ...(telegramRevision && { telegramRevision }),
+      });
       return reply("Схема включена.");
     }
     if (
@@ -457,33 +556,53 @@ export async function handleAutomation(
   return reply(changed);
 }
 
-function telegramSource(content: AutomationVersion) {
-  const triggers = content.graph.nodes.filter(
-    (n) => n.type === "signal" && n.config.name === "telegram",
-  );
-  return triggers.length === 1 ? triggers[0] : undefined;
-}
 export function subscriptions(ctx: ChannelPlannerContext) {
   const { sessionId, state } = ctx,
     grant = channelAccess(ctx);
   if (!grant?.editable || !state.automations) return;
-  const owner = JSON.stringify([sessionId, ctx.binding, grant.key, ctx.threadId]);
+  const owner = subscriptionOwner(ctx, grant.key);
   const targets = state.log
     .channels()
     .workflowSubscriptions(owner, sessionId)
     .flatMap((row) => {
       try {
-        const { definition, published } = state.automations?.get(sessionId, row.automation) ?? {};
+        const source = subscriptionScope(state, sessionId, row.automation);
+        if (!source) return [];
+        const { definition, published } = state.automations?.get(source, row.automation) ?? {};
+        const permission = state.log.automations().grant(source, row.automation, row.version);
         if (
           definition?.state !== "active" ||
           definition.currentVersion !== row.version ||
           !published ||
-          !state.log.automations().grant(sessionId, row.automation, row.version) ||
-          !card(published)
+          !permission ||
+          permission.ownerId !== "local" ||
+          permission.projectId !== grant.channel.projectKey
         )
           return [];
         const node = telegramSource(published);
-        return node ? [{ ...row, node: node.nodeId }] : [];
+        if (!node) return [];
+        if (source === sessionId) {
+          if (!card(published)) return [];
+        } else if (
+          !grant.channel.shared ||
+          !ctx.scope.project ||
+          grant.channel.noFiles ||
+          grant.channel.access !== "edit" ||
+          state.runtimes.peek(sessionId)?.state.plan ||
+          state.runtimes.peek(source)?.state.plan ||
+          automationChatRecipient(state, source, node.config.recipient)?.id !== sessionId
+        )
+          return [];
+        return [
+          {
+            ...row,
+            node: node.nodeId,
+            source,
+            definitionRevision: definition.revision,
+            grantId: permission.id,
+            grantRevision: permission.revision,
+          },
+        ];
       } catch {
         return [];
       }
@@ -503,7 +622,13 @@ export function remainingRecipients(ctx: ChannelPlannerContext, expected: Subscr
       actual?.revision === row.revision &&
       actual.version === row.version &&
       actual.node === row.node &&
-      actual.mode === row.mode
+      actual.mode === row.mode &&
+      (row.source === undefined
+        ? actual.source === ctx.sessionId
+        : actual.source === row.source &&
+          actual.definitionRevision === row.definitionRevision &&
+          actual.grantId === row.grantId &&
+          actual.grantRevision === row.grantRevision)
     );
   });
   const chat = expected.targets.some((row) => row.mode === "chat");
@@ -529,7 +654,8 @@ export function acceptChannelInput(
   const { sessionId, state } = ctx;
   const inbox = automationInbox(state.log);
   for (const row of recipients.targets) {
-    const ref = automationSource(state.log, sessionId, row.automation, row.node);
+    const source = row.source ?? sessionId;
+    const ref = automationSource(state.log, source, row.automation, row.node);
     const id = createHash("sha256")
       .update(JSON.stringify([expected.owner, row.automation, event.id]))
       .digest("hex");
@@ -554,7 +680,7 @@ export function acceptChannelInput(
       now: Date.now(),
     });
     inbox.drain(id);
-    state.automations?.events.append(sessionId, row.automation, "run");
+    state.automations?.events.append(source, row.automation, "run");
   }
   if (recipients.targets.length) state.automations?.execution.wakeReady();
   return recipients.chat;

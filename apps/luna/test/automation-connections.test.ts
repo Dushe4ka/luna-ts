@@ -12,9 +12,16 @@ import {
 import { AutomationNode, type AutomationVersion } from "@luna/protocol";
 import { type ServerState, shutdown } from "../src/server/app.ts";
 import { actionSources, sourceKey } from "../src/server/automation/catalog.ts";
+import { AutomationDebug } from "../src/server/automation/debug.ts";
 import { type Connection, resolveEnvironment } from "../src/server/automation/environment.ts";
 import { runLocal } from "../src/server/automation/local.ts";
-import { ServiceDispatch, ServiceUncertain } from "../src/server/automation/service-dispatch.ts";
+import {
+  httpConnections,
+  pendingHttpApprovals,
+  ServiceDispatch,
+  ServiceReadFailure,
+  ServiceUncertain,
+} from "../src/server/automation/service-dispatch.ts";
 import { invokeService } from "../src/server/automation/services.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
@@ -524,6 +531,391 @@ for (const mode of ["smart", "retry", "stop", "deadline"] as const) {
       await shutdown(app);
       dns.mockRestore();
       send.mockRestore();
+      cleanup(tmp);
+    }
+  });
+}
+
+const apiUrl = "https://orders.test/v1/orders";
+function requestNode(
+  config: AutomationNode["config"],
+  inputs: AutomationNode["inputs"] = {},
+): AutomationNode {
+  return { nodeId: "crm", type: "request", version: 1, config, inputs };
+}
+
+test("HTTP: настройки отклоняются до получения прав, DNS и вызова транспорта", async () => {
+  const { tmp, env } = makeEnv();
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([]);
+  const send = spyOn(globalThis, "fetch").mockRejectedValue(Error("network"));
+  try {
+    const { state } = app;
+    const service = state.log.automationStore((db) => new ServiceDispatch(state, db));
+    const configs: AutomationNode["config"][] = [
+      { method: "HEAD" },
+      { method: "post" },
+      { method: "POST" },
+      { body: {} },
+      { method: "PUT", body: "{" },
+      { method: "PATCH", body: 42 },
+      { method: "POST", body: { kind: "file", ref: "local", version: 1 } },
+      { method: "POST", body: { password: "DEMO" } },
+      { method: "POST", body: '{"nested":{"cookie":"DEMO"}}' },
+      { method: "POST", body: { data: "я".repeat(524288) } },
+      { timeoutMs: -2 },
+      { timeoutMs: 1.2 },
+      { timeoutMs: "60" },
+      { onError: "always" },
+      { ref: { id: "a", revision: "b" } },
+      { redirect: "follow" },
+      { url: "http://orders.test" },
+      { url: "https://127.0.0.1" },
+      { url: "https://[::1]" },
+      { url: "https://server.internal" },
+      { url: "https://u:p@orders.test" },
+      { url: `${apiUrl}?token=DEMO` },
+      { url: `${apiUrl}#private` },
+      { query: { token: "DEMO" } },
+      { query: { a: "Bearer DEMO" } },
+      { query: { a: { b: "c" } } },
+      { query: { a: "\n" } },
+      { url: `${apiUrl}?a=1`, query: { a: 2 } },
+      { query: { _method: "PATCH" } },
+      { headers: { Accept: "json", accept: "xml" } },
+      { headers: { Accept: 1 } },
+      { headers: { "X-Test": "first\r\nHost: other" } },
+      { headers: { "X-Test": "Bearer DEMO" } },
+      ...[
+        "Host",
+        "Authorization",
+        "Content-Length",
+        "Cookie",
+        "Transfer-Encoding",
+        "Proxy-Authorization",
+        "X-Api-Key",
+        "X-Key",
+        "X-Http-Method-Override",
+        "X-Forwarded-For",
+        "X-Original-Url",
+        "Content-Type",
+      ].map((name) => ({ headers: { [name]: "DEMO" } })),
+    ];
+    for (const config of configs)
+      expect(() => service.check(requestNode({ url: apiUrl, ...config }))).toThrow();
+    const body = { kind: "auto" as const };
+    for (const config of [{ url: apiUrl }, { url: apiUrl, method: "PATCH", body: { x: 1 } }])
+      expect(() => service.check(requestNode(config, { body }))).toThrow();
+    expect(() => service.check(requestNode({ url: apiUrl }, { url: body }))).toThrow();
+    expect(() => service.check(requestNode({ ref, query: { token: "DEMO" } }))).toThrow();
+    expect(send).not.toHaveBeenCalled();
+    expect(dns).not.toHaveBeenCalled();
+  } finally {
+    dns.mockRestore();
+    send.mockRestore();
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+  test(`HTTP ${method}: параметры, проверенный IP, заголовки, однократное подтверждение`, async () => {
+    const { tmp, env } = makeEnv();
+    const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+    const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+      { address: "93.184.216.34", family: 4, ttl: 0 },
+    ]);
+    const send = spyOn(globalThis, "fetch").mockResolvedValue(
+      method === "DELETE"
+        ? new Response(null, { status: 204 })
+        : Response.json({ order: 5 }, { status: method === "POST" ? 201 : 200 }),
+    );
+    try {
+      const { state } = app;
+      const session = Session.create(state.log, toAbsPath(tmp));
+      const hasBody = method !== "DELETE" && method !== "GET";
+      const node = requestNode({
+        url: `${apiUrl}?active=1`,
+        method,
+        query: { q: "a & b", page: 2, all: false },
+        headers: { "X-Trace": "demo" },
+        ...(hasBody ? { body: { amount: 15 } } : {}),
+      });
+      const { work, version } = scenario(state, session, node);
+      const run = (n = node, approval?: Parameters<ServiceDispatch["run"]>[6]) =>
+        state.log
+          .automationStore((db) => new ServiceDispatch(state, db))
+          .run(work, n, {}, version, signal, () => true, approval);
+      if (method !== "GET") {
+        const { ticket } = await run();
+        if (!ticket) throw Error();
+        const approval = { ticket, decision: "approve" as const, wake: () => true };
+        await expect(
+          run({ ...node, config: { ...node.config, headers: { "X-Trace": "changed" } } }, approval),
+        ).rejects.toThrow();
+        await run(node, approval);
+        await expect(run(node, approval)).rejects.toThrow();
+        expect(send).not.toHaveBeenCalled();
+        expect(dns).not.toHaveBeenCalled();
+      }
+      expect(await run()).toEqual({ value: method === "DELETE" ? null : { order: 5 } });
+      if (method !== "GET") await expect(run()).rejects.toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+      const call = send.mock.calls[0];
+      expect(call?.[0]).toBe("https://93.184.216.34/v1/orders?active=1&q=a+%26+b&page=2&all=false");
+      const init = call?.[1];
+      expect(init).toMatchObject({
+        method,
+        credentials: "omit",
+        redirect: "manual",
+        keepalive: false,
+        proxy: false,
+        tls: { serverName: "orders.test" },
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Host")).toBe("orders.test");
+      expect(headers.get("X-Trace")).toBe("demo");
+      expect(headers.get("Content-Type")).toBe(hasBody ? "application/json" : null);
+      expect(init?.body).toBe(hasBody ? '{"amount":15}' : undefined);
+    } finally {
+      dns.mockRestore();
+      send.mockRestore();
+      await shutdown(app);
+      cleanup(tmp);
+    }
+  });
+}
+
+test("HTTP: частный адрес среди ответов DNS блокирует одобренный POST до фиксации отправки", async () => {
+  const { tmp, env } = makeEnv();
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([
+    { address: "93.184.216.34", family: 4, ttl: 0 },
+    { address: "10.0.0.7", family: 4, ttl: 0 },
+  ]);
+  const send = spyOn(globalThis, "fetch").mockRejectedValue(Error("network"));
+  try {
+    const { state } = app;
+    const session = Session.create(state.log, toAbsPath(tmp));
+    const node = requestNode({ url: apiUrl, method: "POST", body: { amount: 15 } });
+    const { work, version } = scenario(state, session, node);
+    const dispatcher = state.log.automationStore((db) => new ServiceDispatch(state, db));
+    const run = (approval?: Parameters<ServiceDispatch["run"]>[6]) =>
+      dispatcher.run(work, node, {}, version, signal, () => true, approval);
+    const { ticket } = await run();
+    if (!ticket) throw Error("no ticket");
+    await run({ ticket, decision: "approve", wake: () => true });
+    expect(dns).not.toHaveBeenCalled();
+    await expect(run()).rejects.toThrow();
+    expect(dns).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(
+      state.log.automationStore((db) => db.query("SELECT state FROM automation_effects").all()),
+    ).toEqual([]);
+  } finally {
+    dns.mockRestore();
+    send.mockRestore();
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+test("HTTP: таймаут DNS прерывает GET, поздний ответ не открывает соединение", async () => {
+  const { tmp, env } = makeEnv();
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof Bun.dns.lookup>>>();
+  const dns = spyOn(Bun.dns, "lookup").mockReturnValue(pending.promise);
+  const send = spyOn(globalThis, "fetch").mockRejectedValue(Error("network"));
+  try {
+    const { state } = app;
+    const session = Session.create(state.log, toAbsPath(tmp));
+    const node = requestNode({ url: apiUrl, timeoutMs: 15 });
+    const { work, version } = scenario(state, session, node);
+    const dispatcher = state.log.automationStore((db) => new ServiceDispatch(state, db));
+    await expect(
+      dispatcher.run(work, node, {}, version, signal, () => true),
+    ).rejects.toBeInstanceOf(ServiceReadFailure);
+    pending.resolve([{ address: "93.184.216.34", family: 4, ttl: 0 }]);
+    await Bun.sleep(1);
+    expect(send).not.toHaveBeenCalled();
+  } finally {
+    dns.mockRestore();
+    send.mockRestore();
+    await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+for (const outcome of [
+  "success",
+  "disconnect",
+  "timeout",
+  "redirect",
+  "retry-after",
+  "secret",
+  "reject",
+  "revoked",
+]) {
+  test(`Закрытый контур: PATCH из поля заказа, ${outcome}, сверка без повтора`, async () => {
+    const { tmp, env } = makeEnv();
+    const path = join(tmp, "policy.json");
+    env.LUNA_PLUGIN_POLICY_FILE = path;
+    writeFileSync(path, JSON.stringify({ mode: "intranet", targets: { result: [service.url] } }));
+    const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "1" });
+    const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([]);
+    let submitted: unknown;
+    const transport = async () => {
+      submitted = app.state.log.automationStore((db) =>
+        db
+          .query(
+            "SELECT e.state FROM automation_effects e JOIN automation_steps s ON s.effectKey=e.key WHERE s.status='running'",
+          )
+          .get(),
+      );
+      if (outcome === "disconnect")
+        throw Object.assign(Error("DEMO_PRIVATE"), { code: "ECONNRESET" });
+      if (outcome === "timeout") return new Promise<Response>(() => {});
+      if (outcome === "redirect") return Response.redirect(apiUrl);
+      if (outcome === "secret") return Response.json({ data: { cookie: "DEMO_PRIVATE" } });
+      if (outcome === "retry-after")
+        return new Response(null, { status: 503, headers: { "Retry-After": "1" } });
+      return Response.json({ id: 1 });
+    };
+    const send = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(transport, { preconnect: () => {} }),
+    );
+    try {
+      const { state } = app;
+      const session = Session.create(state.log, toAbsPath(tmp));
+      const dispatcher = state.log.automationStore((db) => new ServiceDispatch(state, db));
+      const [route] = dispatcher.connections();
+      if (!route) throw Error();
+      expect(httpConnections(state)).toEqual([{ id: route.id, revision: route.revision }]);
+      expect(JSON.stringify(httpConnections(state))).not.toContain("office.test");
+      const node = requestNode(
+        {
+          ref: route,
+          method: "PATCH",
+          query: { id: 1 },
+          onError: "retry",
+          timeoutMs: outcome === "timeout" ? 50 : 2000,
+        },
+        { body: { kind: "field", nodeId: "start", field: "order" } },
+      );
+      const { work, version, api, ref } = scenario(state, session, node);
+      const { runs, runner } = api.execution;
+      const debug = new AutomationDebug({ log: state.log, runs, runner, changed: () => {} });
+      const ctx = { ...work.run, content: version, active: () => true, now: Date.now };
+      const order = { amount: 12345 };
+      const item = { id: "o1", fields: { order } };
+      const preview = await debug.preview(
+        {
+          action: "run",
+          input: { ...item, fields: { order: { ...order, token: "DEMO_PRIVATE" } } },
+        },
+        ctx,
+      );
+      expect(preview.steps.at(-1)).toMatchObject({ nodeId: "crm", simulated: true });
+      expect(JSON.stringify(preview)).not.toContain("DEMO_PRIVATE");
+      expect(
+        state.log.automationStore((db) =>
+          db.query("SELECT * FROM automation_service_reviews").all(),
+        ),
+      ).toHaveLength(0);
+      const start = () =>
+        api.execution.manual(session.id, ref.automationId, ref.version, version, {
+          action: "run",
+          requestId: "start",
+          expectedRevision: ref.revision,
+          items: [item],
+        });
+      const { runId } = start();
+      async function wait(status: "waiting" | "failed" | "uncertain" | "ok") {
+        for (let i = 0; i < 200 && runs.run(runId)?.status !== status; i++) await Bun.sleep(5);
+        expect(runs.run(runId)?.status).toBe(status);
+      }
+      await wait("waiting");
+      const pending = () => pendingHttpApprovals(state, session.id, ref.automationId);
+      const [data] = pending();
+      if (!data) throw Error("no ticket");
+      const { stepId, reviewId, revision } = data;
+      expect(data).toEqual({
+        stepId,
+        reviewId,
+        revision,
+        runId,
+        nodeId: "crm",
+        method: "PATCH",
+        host: "office.test · 1",
+        expiresAt: expect.any(Number),
+      });
+      const ticket = { reviewId, revision };
+      expect(dns).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      if (outcome === "revoked") {
+        writeFileSync(path, JSON.stringify({ mode: "local" }));
+        expect(httpConnections(state)).toEqual([]);
+        await expect(
+          api.resolveAIApproval(session.id, runId, stepId, ticket, "approve"),
+        ).rejects.toThrow();
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
+      await api.resolveAIApproval(
+        session.id,
+        runId,
+        stepId,
+        ticket,
+        outcome === "reject" ? "reject" : "approve",
+      );
+      expect(pending()).toEqual([]);
+      if (outcome === "reject") {
+        await wait("failed");
+        expect(send).not.toHaveBeenCalled();
+        return;
+      }
+      await wait(outcome === "success" ? "ok" : "uncertain");
+      expect(submitted).toEqual({ state: "submitted" });
+      expect(send.mock.calls[0]?.[0]).toBe(`${service.url}?id=1`);
+      expect(send.mock.calls[0]?.[1]).toMatchObject({
+        method: "PATCH",
+        body: JSON.stringify(order),
+        redirect: "manual",
+      });
+      expect(dns).not.toHaveBeenCalled();
+      const saved = runs.step(runId, stepId);
+      expect(saved?.attempt).toBe(1);
+      expect(runs.wait(runId, stepId)).toBeNull();
+      expect(start().runId).toBe(runId);
+      await expect(
+        api.resolveAIApproval(session.id, runId, stepId, ticket, "approve"),
+      ).rejects.toThrow();
+      if (outcome !== "success") {
+        expect(saved?.effectKey).toBeTruthy();
+        expect(saved?.status).toBe("uncertain");
+        expect(() =>
+          debug.control({ action: "retry", runId, version: 1, items: [item] }, ctx),
+        ).toThrow();
+        debug.control(
+          { action: "resolve", runId, version: 1, stepId, attempt: 1, decision: "verified" },
+          ctx,
+        );
+        await wait("ok");
+      }
+      const rows = state.log.automationStore((db) =>
+        db.query("SELECT state,decision FROM automation_effects").all(),
+      );
+      expect(rows).toEqual(
+        outcome === "success"
+          ? [{ state: "confirmed", decision: null }]
+          : [{ state: "unknown", decision: "verified" }],
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+      debug.stop();
+    } finally {
+      dns.mockRestore();
+      send.mockRestore();
+      await shutdown(app);
       cleanup(tmp);
     }
   });

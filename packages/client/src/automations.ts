@@ -1,6 +1,8 @@
-/** Автоматизации одного чата. HTTP, отменой и временем жизни потоков управляет LunaClient. */
+/** Автоматизации области или прежнего чата. HTTP, отменой и временем жизни потоков управляет LunaClient. */
 import {
   AutomationActionRequest,
+  AutomationAssistRequest,
+  AutomationAssistResult,
   AutomationCard,
   AutomationDetails,
   AutomationDraft,
@@ -9,6 +11,7 @@ import {
   AutomationItem,
   AutomationPreview,
   AutomationPublish,
+  AutomationRecipients,
   AutomationReview,
   AutomationRunSummary,
   AutomationSave,
@@ -24,10 +27,14 @@ import {
   HeldAutomationGroup,
   parseSse,
 } from "@luna/protocol";
+import { StepApprovalsClient } from "./automation-approval.ts";
+import { requestTable, type TableRequest } from "./automation-tables.ts";
 import { decode, type JsonObject, ServerError } from "./sse.ts";
 
 export type {
   AutomationActionRequest,
+  AutomationAssistRequest,
+  AutomationAssistResult,
   AutomationCard,
   AutomationDetails,
   AutomationDraft,
@@ -53,10 +60,20 @@ interface Transport {
   request(
     method: "GET" | "POST" | "PATCH",
     path: string,
-    spec: { query?: Record<string, string>; body?: JsonObject; array?: boolean },
+    spec: {
+      query?: Record<string, string>;
+      body?: JsonObject;
+      array?: boolean;
+      onResponse?: (status: number, headers: Headers) => void;
+    },
     signal?: AbortSignal,
   ): Promise<JsonObject>;
-  stream(path: string, after: Seq, signal?: AbortSignal): AsyncIterable<AutomationUpdate>;
+  stream(
+    path: string,
+    after: Seq,
+    signal?: AbortSignal,
+    onOpen?: () => void,
+  ): AsyncIterable<AutomationUpdate>;
 }
 
 /** Координаты ошибки 422 нужны редактору. Сырые ответы, detail и исключения транспорта в UI не попадают. */
@@ -78,6 +95,20 @@ export function automationError(error: unknown, text?: string): AutomationError 
   if (error instanceof AutomationError) return error;
   const { status, code } = error instanceof ServerError ? error : {};
   const options = { ...(status !== undefined ? { status } : {}), ...(code ? { code } : {}) };
+  if (code === "assist_unavailable")
+    return new AutomationError("Проверьте настройки модели и доступ к ней.", options);
+  if (code === "assist_cost")
+    return new AutomationError("Проверьте лимит расходов и цены модели.", options);
+  if (code === "assist_limit")
+    return new AutomationError("Достигнут лимит запросов к модели. Попробуйте позже.", options);
+  if (code === "assist_invalid_response")
+    return new AutomationError("Ответ модели не прошёл проверку. Уточните запрос.", options);
+  if (code === "assist_too_large")
+    return new AutomationError("Сократите запрос, историю или схему.", options);
+  if (code === "assist_private")
+    return new AutomationError("Уберите секретные данные из запроса, истории и схемы.", options);
+  if (code === "assist_timeout")
+    return new AutomationError("Модель не успела ответить. Повторите запрос.", options);
   if (status === 401 || status === 403 || status === 404)
     return new AutomationError("Нет доступа к автоматизациям этого чата.", options);
   if (status === 409)
@@ -208,6 +239,16 @@ const count = AutomationRunSummary.shape.version;
 const text = AutomationRunSummary.shape.status;
 const flag = AutomationValidation.shape.valid;
 const base = AutomationRunSummary.pick({ runId: true, version: true, status: true });
+const connection = base.pick({}).extend({ id: AutomationId, revision: AutomationId, label: text });
+const httpApproval = base.pick({ runId: true }).extend({
+  stepId: AutomationId,
+  nodeId: AutomationId,
+  reviewId: AutomationId,
+  revision: count,
+  method: text,
+  host: text.nullable(),
+  expiresAt: count,
+});
 const counts = { total: count, succeeded: count, skipped: count, failed: count };
 const entry = AutomationRunSummary.extend({ ...counts, seq: count.positive(), source: text });
 const active = base.pick({ status: true }).extend({ stepId: text, nodeId: text, attempt: count });
@@ -318,6 +359,81 @@ export class AutomationsClient {
     this.root = `/sessions/${segment(sessionId)}/automations`;
   }
 
+  /** Только для этого предложения. Старый сервер или отсутствие подтверждения требуют ручного выбора. */
+  async assist(
+    input: AutomationAssistRequest,
+    signal?: AbortSignal,
+  ): Promise<AutomationAssistResult & { readonly autoApply?: true }> {
+    const body = checked(AutomationAssistRequest, input);
+    let full = false;
+    const onResponse = (status: number, headers: Headers) => {
+      full = status === 200 && headers.get("X-Luna-Draft-Access") === "full";
+    };
+    const path = `${this.root}/assist`;
+    const { draftAccessRevision, ...data } = await this.request(
+      "POST",
+      path,
+      { body, onResponse, query: { draftAccess: "1" } },
+      signal,
+    );
+    const result = checked(AutomationAssistResult, data);
+    signal?.throwIfAborted();
+    if (
+      !full ||
+      !result.proposal ||
+      typeof draftAccessRevision !== "string" ||
+      !/^[a-f0-9]{64}$/.test(draftAccessRevision)
+    )
+      return result;
+
+    // Заголовки POST могли устареть за время чтения тела. При сбое оставляем предпросмотр.
+    let statusOk = false;
+    const onAccess = (status: number) => {
+      statusOk = status === 200;
+    };
+    const timeout = AbortSignal.timeout(2_000);
+    const current = await this.request(
+      "GET",
+      `${path}/access`,
+      { onResponse: onAccess },
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+    ).catch(() => null);
+    signal?.throwIfAborted();
+    return statusOk &&
+      !timeout.aborted &&
+      current?.sessionId === this.sessionId &&
+      current.revision === draftAccessRevision &&
+      Object.keys(current).length === 2
+      ? { ...result, autoApply: true }
+      : result;
+  }
+
+  async httpConnections(signal?: AbortSignal) {
+    return checked(
+      connection.array(),
+      (await this.request("GET", `${this.root}/http-connections`, {}, signal)).items,
+    );
+  }
+  async httpApprovals(id: string, signal?: AbortSignal) {
+    return checked(
+      httpApproval.array(),
+      (await this.request("GET", `${this.root}/${segment(id)}/http-approvals`, {}, signal)).items,
+    );
+  }
+  /** Only the current chat, without opening a project scope or enumerating other sessions. */
+  async currentRecipient(signal?: AbortSignal) {
+    return checked(
+      AutomationRecipients,
+      await this.request("GET", `${this.root}/recipients?current=1`, {}, signal),
+    ).items[0];
+  }
+  async recipients(signal?: AbortSignal) {
+    return checked(
+      AutomationRecipients,
+      await this.request("GET", `${this.root}/recipients`, {}, signal),
+    );
+  }
+
   private async request(...args: Parameters<Transport["request"]>) {
     try {
       return await this.transport.request(...args);
@@ -335,6 +451,29 @@ export class AutomationsClient {
       if (error instanceof ServerError && error.status === 404) return false;
       throw error;
     }
+  }
+
+  readonly table: TableRequest = (command, signal) =>
+    requestTable(command, (body) => this.request("POST", `${this.root}/tables`, { body }, signal));
+
+  async intake(
+    id: string,
+    nodeId: string,
+    version: number,
+    action: "rotate" | "revoke" | "status",
+  ) {
+    const data = await this.request(
+      "POST",
+      `${this.root}/${segment(id)}/intake/${segment(nodeId)}`,
+      { body: { action, version } },
+    );
+    if (typeof data.enabled !== "boolean") return invalid();
+    if (
+      data.url !== undefined &&
+      (typeof data.url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+\/in\/[\w-]{43}$/.test(data.url))
+    )
+      return invalid();
+    return { enabled: data.enabled, url: data.url as string | undefined };
   }
 
   async snapshot(
@@ -505,6 +644,13 @@ export class AutomationsClient {
   async versions(id: string, signal?: AbortSignal): Promise<AutomationVersionRef[]> {
     const data = await this.request("GET", `${this.root}/${segment(id)}/versions`, {}, signal);
     return checked(versions, data.versions).map((item) => this.scoped(item, id));
+  }
+
+  stepApprovals(id: string) {
+    const path = `${this.root}/${segment(id)}/step-approvals`;
+    return new StepApprovalsClient(this.sessionId, id, (body, signal) =>
+      body ? this.request("POST", path, { body }, signal) : this.request("GET", path, {}, signal),
+    );
   }
 
   async heldGroups(id: string, signal?: AbortSignal) {
@@ -785,10 +931,19 @@ export class AutomationsClient {
   }
 
   /** Один поток. После reset номер может уменьшиться, нужен новый снимок. */
-  async *events(after: Seq = 0, signal?: AbortSignal): AsyncGenerator<AutomationUpdate> {
+  async *events(
+    after: Seq = 0,
+    signal?: AbortSignal,
+    onOpen?: () => void,
+  ): AsyncGenerator<AutomationUpdate> {
     let cursor = checked(AutomationSnapshot.shape.seq, after);
     try {
-      for await (const update of this.transport.stream(`${this.root}/events`, cursor, signal)) {
+      for await (const update of this.transport.stream(
+        `${this.root}/events`,
+        cursor,
+        signal,
+        onOpen,
+      )) {
         if (signal?.aborted) return;
         if (update.kind !== "reset" && update.seq <= cursor) continue;
         cursor = update.seq;

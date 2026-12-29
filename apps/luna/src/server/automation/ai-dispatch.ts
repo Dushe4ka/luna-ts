@@ -271,15 +271,12 @@ function parse(node: AutomationNode) {
 }
 
 /** Resolve only trusted session settings. The graph may narrow this route but never supply an endpoint. */
-function resolve(
+export function automationModelRoute(
   state: ServerState,
   info: SessionInfo,
-  node: AutomationNode,
-  version: AutomationVersion,
   runtime?: SessionRuntime,
 ) {
   const { env, environment } = state;
-  const cfg = parse(node);
   const loaded = state.runtimes.peek(info.id) ?? runtime;
   const session = loaded?.state ?? state.runtimes.store.load(info.id, info.workdir);
   const base = loadConfig({ cli: { workdir: info.workdir }, env, cwd: info.workdir });
@@ -291,7 +288,6 @@ function resolve(
   const binding = readBinding(info.meta);
   const root =
     info.workdir === personalKey(env) ? null : (slotProjectRoot(state.log, info) ?? info.workdir);
-  if (!root && cfg.memory?.mode === "project") invalid();
   const profile = binding ? resolveProfile(binding.record, { env, config: base, root }) : undefined;
   if (
     profile &&
@@ -306,15 +302,6 @@ function resolve(
   const spec = Object.hasOwn(registry, config.provider) ? registry[config.provider] : undefined;
   if (!spec) invalid();
   const model = config.model || spec.defaultModel;
-  for (const [requested, value] of [
-    [node.config.provider, config.provider],
-    [node.config.model, model],
-    [version.settings.profileId, profileId],
-    [node.config.profileId, profileId],
-    [node.config.profile, profileId],
-  ]) {
-    if (requested !== undefined && requested !== value) invalid();
-  }
   const policy = resolvePluginPolicy({ env, offline: config.offline });
   const effective = modelPolicy(env, policy, spec) ?? policy;
   const url = checkedModelBase(effective, modelBase(spec, env), spec.api === "gigachat");
@@ -345,6 +332,63 @@ function resolve(
       }))
   )
     invalid();
+  return { config, spec, registry, profileId, profile, model, connection, policy, root, session };
+}
+
+export function automationModelProvider(
+  state: ServerState,
+  runtime: SessionRuntime,
+  resolved: Pick<
+    ReturnType<typeof automationModelRoute>,
+    "config" | "model" | "connection" | "policy" | "registry" | "spec"
+  >,
+  active: () => boolean,
+) {
+  const { config, model, connection } = resolved;
+  return (
+    runtime.modelAccess?.providerFactory?.(runtime) ??
+    buildProvider(config.provider, model, {
+      env: state.env,
+      policy: resolved.policy,
+      registry: resolved.registry,
+      fetch: async (url, init) => {
+        const target = new URL(url);
+        if (
+          !active() ||
+          (!(resolved.spec.api === "gigachat" && url === GIGACHAT_AUTH_URL) &&
+            !(
+              target.origin === new URL(connection.url).origin &&
+              target.href.startsWith(`${connection.url}/`)
+            ))
+        )
+          invalid();
+        return fetch(url, { ...init, redirect: "error" });
+      },
+    }).provider
+  );
+}
+
+function resolve(
+  state: ServerState,
+  info: SessionInfo,
+  node: AutomationNode,
+  version: AutomationVersion,
+  runtime?: SessionRuntime,
+) {
+  const { env } = state;
+  const cfg = parse(node);
+  const { config, spec, registry, profileId, profile, model, connection, policy, root, session } =
+    automationModelRoute(state, info, runtime);
+  if (!root && cfg.memory?.mode === "project") invalid();
+  for (const [requested, value] of [
+    [node.config.provider, config.provider],
+    [node.config.model, model],
+    [version.settings.profileId, profileId],
+    [node.config.profileId, profileId],
+    [node.config.profile, profileId],
+  ]) {
+    if (requested !== undefined && requested !== value) invalid();
+  }
   const account = resolveApiKey(config.provider, spec, env);
   const delegates = new Map<string, SubagentSpec>();
   if (cfg.members.length) {
@@ -629,26 +673,7 @@ export class AIDispatch {
         if (!active()) invalid();
         if (automationBusy(runtime, sessionId))
           throw new BudgetDelay({ reason: "retry", until: Date.now() + 2000 });
-        const provider =
-          access.providerFactory?.(runtime) ??
-          buildProvider(config.provider, model, {
-            env: state.env,
-            policy: resolved.policy,
-            registry: resolved.registry,
-            fetch: async (url, init) => {
-              const target = new URL(url);
-              if (
-                !active() ||
-                (!(resolved.spec.api === "gigachat" && url === GIGACHAT_AUTH_URL) &&
-                  !(
-                    target.origin === new URL(connection.url).origin &&
-                    target.href.startsWith(`${connection.url}/`)
-                  ))
-              )
-                invalid();
-              return fetch(url, { ...init, redirect: "error" });
-            },
-          }).provider;
+        const provider = automationModelProvider(state, runtime, resolved, active);
         const pricing = lookup(
           model,
           config.pricing,

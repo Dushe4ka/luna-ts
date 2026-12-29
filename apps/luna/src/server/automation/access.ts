@@ -55,10 +55,14 @@ export interface AccessContext {
   };
 }
 
-function includes(grant: AutomationGrant, permission: AutomationPermission) {
+export function includesPermission(grant: AutomationGrant, permission: AutomationPermission) {
   return grant.permissions.some((p) =>
     p.kind === "notify"
-      ? permission.kind === "notify" && p.recipient.ref === permission.recipient.ref
+      ? permission.kind === "notify" &&
+        p.recipient.ref === permission.recipient.ref &&
+        p.target === permission.target &&
+        p.bindingRevision === permission.bindingRevision &&
+        (p.target === "telegram" ? !!p.bindingRevision : p.bindingRevision === undefined)
       : p.kind === permission.kind && p.resource === permission.resource,
   );
 }
@@ -78,7 +82,7 @@ function permitsConnection(ctx: AccessContext, p: AutomationPermission | undefin
     saved.network === actual.network &&
     (p?.kind !== "connection" || p.resource === saved.id) &&
     (p?.kind !== "model" || actual.purpose === "model") &&
-    includes(ctx.grant, { kind: "connection", resource: actual.id }) &&
+    includesPermission(ctx.grant, { kind: "connection", resource: actual.id }) &&
     ctx.environment.allows(actual)
   );
 }
@@ -86,6 +90,14 @@ function permitsConnection(ctx: AccessContext, p: AutomationPermission | undefin
 function permitsChannel(ctx: AccessContext, effect: EffectRequest) {
   const { channel } = ctx.scope;
   const actual = ctx.current.channel;
+  if (
+    effect.permission?.kind === "notify" &&
+    effect.permission.target === "telegram" &&
+    (ctx.environment.localOnly ||
+      ctx.environment.publicNetwork === false ||
+      !ctx.environment.telegram)
+  )
+    return false;
   if (!channel || !actual) return !channel && !actual && ctx.scope.origin === "local";
   if (
     !ctx.environment.telegram ||
@@ -128,7 +140,7 @@ export function authorize(ctx: AccessContext, effect: EffectRequest): Decision {
     !effect.nodeId ||
     !effect.digest ||
     (permission
-      ? !includes(grant, permission)
+      ? !includesPermission(grant, permission)
       : effect.review !== "publish" && effect.review !== "change") ||
     !permitsConnection(ctx, permission) ||
     !permitsChannel(ctx, effect)

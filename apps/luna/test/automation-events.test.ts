@@ -47,6 +47,26 @@ test("отзыв в тишине отправляет reset до EOF, общий
   }
 });
 
+test("первая запись после подписки на пустую область не сбрасывает открытый редактор", async () => {
+  const { db, events } = fixture();
+  const scope = new AbortController();
+  try {
+    const reader = events.subscribe("s", 0, () => true, scope.signal).getReader();
+    await reader.read();
+    events.append("s", "a", "draft");
+    const frame = new TextDecoder().decode((await reader.read()).value);
+    expect(frame).toContain('data: {"seq":1,"automationId":"a","kind":"draft"}');
+
+    // Новый клиент без курсора, напротив, должен перечитать уже непустую область.
+    const late = events.subscribe("s", 0, () => true, scope.signal).getReader();
+    await late.read();
+    expect(new TextDecoder().decode((await late.read()).value)).toContain('"kind":"reset"');
+  } finally {
+    scope.abort();
+    db.close();
+  }
+});
+
 test("отзыв при записи не раскрывает новое событие или номер, abort снимает таймер", async () => {
   const { db, events, ticks } = fixture();
   const scope = new AbortController();

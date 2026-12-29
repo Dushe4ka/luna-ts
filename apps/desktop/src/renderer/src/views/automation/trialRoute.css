@@ -1,0 +1,211 @@
+/* Цвет подтверждённого маршрута сохраняется и при выделении шага. */
+.ae [data-route="active"],
+.ae [data-route="done"] {
+  --ae-route: var(--success);
+}
+.ae [data-route="error"] {
+  --ae-route: var(--danger);
+}
+.ae .ae-cell[data-route] .ae-node .ae-tile,
+.ae .ae-step[data-route] .ae-node {
+  border: 2px solid var(--ae-route);
+}
+.ae .ae-cell[data-route="active"] .ae-node .ae-tile,
+.ae .ae-step[data-route="active"] .ae-node {
+  outline: 4px solid color-mix(in srgb, var(--success) 22%, transparent);
+}
+/* Поля доступны сразу. Галочки на схеме появляются по мере прохода. */
+.ae-cell[data-route="error"] .ae-tested,
+.ae-board:has(.ae-cell[data-route="active"]) .ae-cell:not([data-route]) .ae-tested {
+  visibility: hidden;
+}
+.ae .ae-cell[data-tested="true"]:not([data-route]) .ae-node:not([aria-pressed="true"]) .ae-tile {
+  border-color: color-mix(in srgb, var(--tone, var(--accent)) 30%, var(--ae-line));
+}
+.ae-wires g[data-route] .ae-route-line {
+  stroke: var(--ae-route);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.ae-wires g[data-route] .ae-route-tip {
+  fill: var(--ae-route);
+}
+.ae .ae-link[data-route] > span {
+  border-color: var(--ae-route);
+}
+.ae .ae-link[data-route]:not(:hover, :focus-visible, [aria-expanded="true"]) > span {
+  color: var(--ae-route);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .ae-wires .ae-route-dot {
+    stroke: var(--ae-route);
+    stroke-width: 7;
+    stroke-linecap: round;
+    stroke-dasharray: 0.001 1.1;
+    animation: ae-follow-route 190ms ease-out both;
+  }
+  :root:not([data-motion="reduce"]) .ae-wires g[data-route="active"] .ae-route-line {
+    /* Graph нормализует длину пути через pathLength={1}. */
+    stroke-dasharray: 1;
+    animation: ae-draw-route 190ms ease-out;
+  }
+  :root:not([data-motion="reduce"]) .ae-wires g[data-route="active"] .ae-route-tip {
+    animation: ae-show-tip 190ms ease-out;
+  }
+}
+@keyframes ae-follow-route {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -0.99;
+  }
+}
+@keyframes ae-draw-route {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes ae-show-tip {
+  0%,
+  70% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.ae-trial > *,
+.ae-trial-fields > label {
+  min-width: 0;
+}
+.ae-trial-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: var(--space-3);
+}
+.ae-trial-fields:empty,
+.ae-trial-actions:empty {
+  display: none;
+}
+.ae-trial-version > button {
+  flex: none;
+}
+.ae-trial-actions > button {
+  flex: 1 1 auto;
+}
+.ae-trial-actions > button[aria-disabled="true"]:enabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.ae-trial p {
+  margin: 0;
+}
+.ae .ae-trial-info,
+.ae-trial-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  line-height: 1.45;
+}
+.ae-trial-info > svg,
+.ae-trial-status > svg {
+  margin-block-start: 2px;
+  flex: none;
+}
+.ae-trace :where(summary) > svg {
+  margin-block-start: 2px;
+}
+.ae-trial-status {
+  border-block-start: 1px solid var(--border);
+  padding-block-start: var(--space-4);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ae-trial-status > svg {
+  color: var(--success);
+}
+.ae-trial-status[data-paused="true"] > svg {
+  color: var(--accent);
+}
+.ae-trace {
+  border-block-end: 1px solid var(--border);
+  padding-block-end: var(--space-2);
+}
+.ae-trace ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ae-trace li {
+  position: relative;
+}
+.ae-trace li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  inset-block: 36px 0;
+  inset-inline-start: 16px;
+  border-inline-start: 1px solid var(--ae-line);
+  pointer-events: none;
+}
+.ae .ae-trace summary {
+  display: grid;
+  grid-template-columns: 17px minmax(0, 1fr) 16px;
+  align-items: start;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-2) var(--space-4);
+  color: var(--text-2);
+}
+.ae-trace-mark {
+  display: grid;
+  place-items: center;
+  block-size: 17px;
+  margin-block-start: 2px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  color: var(--success);
+}
+.ae-trace-mark[data-simulated="true"] {
+  color: var(--accent);
+}
+.ae-trace-text {
+  display: grid;
+  gap: var(--space-1);
+  grid-template-columns: minmax(0, 1fr);
+  font-variant-numeric: tabular-nums;
+}
+.ae-trace-text strong {
+  font-size: var(--fs-14);
+  font-weight: 600;
+  color: var(--text);
+}
+.ae .ae-trace-text small:first-of-type {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.ae-trace-text b {
+  color: var(--success);
+  font-weight: 550;
+}
+.ae .ae-trace-text small:last-child {
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+.ae-trace details[open] summary > svg {
+  transform: rotate(90deg);
+}
+.ae-trace .ae-example-value {
+  margin: 0 0 var(--space-3) var(--space-8);
+  background: var(--ae-track);
+  padding: var(--space-3);
+  border-radius: var(--radius-s);
+  font-size: var(--fs-13);
+}

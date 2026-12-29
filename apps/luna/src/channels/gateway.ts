@@ -32,6 +32,7 @@ import { ChatAccess } from "./access.ts";
 import { prepareRemoteInput, type RemoteModel, remoteAgent } from "./agent.ts";
 import { Answers, decisionText, literalAttachment, receiptOnly } from "./answers.ts";
 import { sensitiveText } from "./attachment.ts";
+import { approvalEdit } from "./automation-approval.ts";
 import {
   plannerCommand,
   scheduleDraft,
@@ -57,10 +58,12 @@ import { historyButton } from "./history-menu.ts";
 import { Inbox, type InboxTarget, saveAttachmentTool } from "./inbox.ts";
 import { type Button, cleanAnswer, shortTitle } from "./menu.ts";
 import { navigate } from "./navigation.ts";
+import { ChannelQuestions, type QuestionAnswer } from "./questions.ts";
 import { ChannelQueue, canManageQueue } from "./queue.ts";
 import { reminderReply } from "./reminder-reply.ts";
 import { ChannelRoutes, historyKey, label } from "./routes.ts";
 import { Telegram, type TelegramEvent } from "./telegram.ts";
+import type { Delivery } from "./telegram-store.ts";
 import { textFileTool } from "./text-file.ts";
 import { Typing } from "./typing.ts";
 import { ChannelWork, progress } from "./work.ts";
@@ -77,11 +80,11 @@ type Question = {
   session: Session;
   call: string;
   timer?: ReturnType<typeof setTimeout>;
-  expires: number;
-  canApprove: boolean;
-  file: boolean;
   threadId?: number;
-};
+} & (
+  | { userQuestion: true }
+  | { userQuestion?: false; expires: number; canApprove: boolean; file: boolean }
+);
 class RequeueTurn extends Error {}
 type Running = {
   sharedQueue?: boolean;
@@ -113,6 +116,7 @@ export class Gateway {
   private readonly gate: RateGate;
   private readonly downloads = new Downloads();
   private readonly answers = new Answers();
+  private readonly questions = new ChannelQuestions();
   private readonly channelQueue = new ChannelQueue((id) => this.state.messageQueue.contextKey(id));
   private readonly queuedSessions = new Map<number, string>();
   private readonly chatAccess = new ChatAccess();
@@ -137,7 +141,7 @@ export class Gateway {
       this.revision = randomUUID();
       for (const grant of revoked) this.revokeGrant(binding, grant);
     });
-    this.channelWork = new ChannelWork(state);
+    this.channelWork = new ChannelWork(state, this.questions);
     this.gate = options.gate ?? new RateGate(null);
     this.bot = new Telegram({
       closed: false,
@@ -486,8 +490,10 @@ export class Gateway {
     session?: string,
     topicLink?: number,
     permitted?: () => boolean,
+    onDelivery?: (result: Delivery) => void,
   ) {
     const revision = this.revision;
+    const question = buttons.some((button) => button.data.startsWith("/pick "));
     const history = /^\s*\/history(?:@|\s|$)/i.test(event.text);
     const home = /^\s*\/(?:start|menu)(?:@|\s|$)/i.test(event.text);
     const pin = this.topicSession(event);
@@ -501,7 +507,7 @@ export class Gateway {
           !!this.scope(event.binding, session)));
     if (event.threadId && pin) {
       const grant = this.routes.inTopic(pin).selected(event.binding)?.grant;
-      if (!grant) return;
+      if (!grant) return onDelivery?.("failed");
       buttons = home
         ? [
             { ...historyButton(event.binding, grant), row: "browse" },
@@ -517,6 +523,7 @@ export class Gateway {
     if (
       event.menuMessage &&
       !home &&
+      !question &&
       !buttons.some((b) => b.data === "/menu") &&
       buttons.length < 20
     ) {
@@ -538,20 +545,29 @@ export class Gateway {
               topicLink,
               photo: event.photo,
               cover: home && (!event.threadId || !!pin),
-              format: history
-                ? "history"
-                : /^\s*\/(?:status|answer)(?:@|\s|$)/i.test(event.text)
-                  ? true
-                  : home ||
-                      /^\s*\/(?:projects?|chats?|delivery|help|access|queue)(?:@|\s|$)/i.test(
-                        event.text,
-                      )
-                    ? "menu"
-                    : false,
+              format: question
+                ? false
+                : history
+                  ? "history"
+                  : /^\s*\/(?:status|answer)(?:@|\s|$)/i.test(event.text)
+                    ? true
+                    : home ||
+                        /^\s*\/(?:projects?|chats?|delivery|help|access|queue)(?:@|\s|$)/i.test(
+                          event.text,
+                        )
+                      ? "menu"
+                      : false,
             },
           )
-          .then(() => {}),
+          .then(
+            (result) => onDelivery?.(result),
+            (error) => {
+              onDelivery?.("unknown");
+              throw error;
+            },
+          ),
       );
+    else onDelivery?.("failed");
   }
   async receive(event: TelegramEvent) {
     const { id, binding, text, at } = event;
@@ -566,26 +582,57 @@ export class Gateway {
       this.reply(event, "Сообщение устарело или слишком длинное. Пришлите задачу заново.");
       return;
     }
-    if (event.threadId !== undefined && !this.topicSession(event)) {
+    const pinned = this.topicSession(event);
+    if (event.threadId !== undefined && !pinned) {
       this.reply(
         event,
         "Эта тема не связана с доступным чатом. В основном диалоге бота выберите чат и нажмите «Открыть в теме».",
       );
       return;
     }
-    if (!event.attachment && text.trim().startsWith("/")) {
+    const session = pinned ?? this.routes.selected(binding)?.grant.session;
+    const pick = !!event.questionReply || /^\s*\/pick(?:@|\s|$)/i.test(text);
+    const command = !event.attachment && text.trim().startsWith("/");
+    if (pick || command || this.questions.waiting(event, session)) {
       // Commands are never submitted as model work, even if interrupted.
       this.state.log.transaction(() => {
         this.store.enqueue(binding, id, "", at, "");
         this.store.mark(binding, id, "command");
       });
       try {
+        if (pick) {
+          const result = this.questions.respond(event, session);
+          // Текст ответа, включая /команды, не проходит через командный диспетчер.
+          this.reply(
+            {
+              ...event,
+              text: "/pick",
+              menuMessage: result.buttons ? event.menuMessage : undefined,
+            },
+            result.text,
+            result.buttons,
+            undefined,
+            undefined,
+            result.permitted,
+            result.onDelivery,
+          );
+          if (result.answered) return { clear: true };
+          return;
+        }
+        if (!command) {
+          this.reply(
+            event,
+            "Выберите вариант, ответьте на сообщение с вопросом или нажмите «Пропустить».",
+          );
+          return;
+        }
         return await this.command(event);
       } catch {
         this.reply(event, "Действие недоступно. Проверьте права и состояние задачи в Luna.");
       }
       return;
     }
+    if (event.callback) return;
     if (event.attachment || this.inbox.hasPending() || this.state.automations) {
       const sessionId = event.threadId ? this.topicSession(event) : this.routes.current(binding);
       const target = sessionId && this.inboxTarget(event, sessionId);
@@ -738,7 +785,7 @@ export class Gateway {
     const [raw, ...words] = text.trim().split(/\s+/);
     const command = raw?.split("@")[0]?.toLowerCase();
     const arg =
-      command && ["/steer", "/queue", "/edit", "/agent"].includes(command)
+      command && ["/steer", "/queue", "/edit", "/agent", "/automations"].includes(command)
         ? text.trim().slice(raw?.length).trim()
         : words.join(" ");
     const reply = (s: string, b?: Button[], session?: string) => this.reply(event, s, b, session);
@@ -746,6 +793,7 @@ export class Gateway {
       command === "/automations" &&
       arg &&
       !/^\d+$/.test(arg) &&
+      !(!event.callback && approvalEdit(arg)) &&
       !(event.callback && event.menuMessage)
     )
       return reply("Откройте /automations и выберите действие кнопкой.");
@@ -857,13 +905,20 @@ export class Gateway {
           allowed,
           scopeFor: (id) =>
             !allowed() || (threadId && sessionId !== id) ? null : this.scope(binding, id),
-          reply: (value, buttons, target = sessionId) => {
+          reply: (value, buttons, target = sessionId, permitted) => {
             if (!allowed() || (threadId && sessionId !== target)) return;
             // A watch can produce a later result as well as the initial acknowledgment.
             const envelope = responses++
               ? { ...event, id: randomUUID(), menuMessage: undefined, photo: false }
               : event;
-            this.reply(envelope, value, buttons, target, undefined, allowed);
+            this.reply(
+              envelope,
+              value,
+              buttons,
+              target,
+              undefined,
+              () => allowed() && (!permitted || permitted()),
+            );
           },
         };
         if (command === "/queue") {
@@ -989,6 +1044,8 @@ export class Gateway {
       const q = this.pending.get(arg);
       if (
         !q ||
+        q.userQuestion ||
+        !q.session.pendingApprovals().includes(q.call) ||
         q.binding !== binding ||
         q.threadId !== threadId ||
         (q.file && command === "/yes" && !event.decision) ||
@@ -1216,6 +1273,7 @@ export class Gateway {
     const q = this.pending.get(id);
     if (q?.timer) clearTimeout(q.timer);
     this.pending.delete(id);
+    if (q?.userQuestion) this.questions.close(id);
   }
   private resumeTyping(session: Session) {
     const run = this.active.get(session.id);
@@ -1227,6 +1285,66 @@ export class Gateway {
       this.scope(run.binding, session.id)?.version === run.version
     )
       (run.indicator ?? this.typing).begin(run.binding, run);
+  }
+  private askUser(
+    run: Running,
+    session: Session,
+    call: string,
+    args: Record<string, unknown>,
+    allowed: () => boolean,
+  ) {
+    const { binding, threadId } = run;
+    const key = randomUUID().replaceAll("-", "");
+    const live = () =>
+      this.pending.has(key) &&
+      this.active.get(session.id) === run &&
+      allowed() &&
+      session.pendingApprovals().includes(call);
+    const finish = (answer: QuestionAnswer) => {
+      this.forget(key);
+      if (session.pendingApprovals().includes(call)) decideFromChannel(session, call, answer);
+      this.resumeTyping(session);
+    };
+    const card = this.questions.open(
+      {
+        binding,
+        threadId,
+        sessionId: session.id,
+        title: label(run.project),
+        live,
+        finish,
+      },
+      args,
+      key,
+    );
+    if (!card) {
+      finish({ type: "reject" });
+      return;
+    }
+    const pending: Question = {
+      session,
+      call,
+      binding,
+      userQuestion: true,
+      ...(threadId && { threadId }),
+    };
+    this.pending.set(key, pending);
+    const skip = () => {
+      if (this.pending.get(key) === pending) finish({ type: "reject" });
+    };
+    this.launch(
+      this.bot
+        .send(binding, `question:${key}`, card.text, card.buttons, live, undefined, undefined, {
+          threadId,
+        })
+        .then((result) => {
+          if (this.pending.get(key) !== pending) return;
+          if (result === "failed") return skip();
+          this.questions.delivered(key);
+          pending.timer = setTimeout(skip, 120000);
+          pending.timer.unref();
+        }, skip),
+    );
   }
   private ask(binding: string, session: Session, call: string, description: string, tool: string) {
     const run = this.active.get(session.id);
@@ -1279,7 +1397,7 @@ export class Gateway {
         )
         .then((result) => {
           const question = this.pending.get(token);
-          if (!question) return;
+          if (!question || question.userQuestion) return;
           if (result === "failed") return reject("Запрос подтверждения не доставлен в Telegram.");
           // Отсчитываем две минуты с момента отправки кнопки, без времени в очереди.
           question.expires = Date.now() + 120000;
@@ -1560,6 +1678,7 @@ export class Gateway {
           run.historyVersion) &&
       (!!shared || (!runtime.state.plan && (scope.shared === true || !runtime.binding())));
     let answer = "";
+    let unsubscribe: (() => void) | undefined;
     const started = await runtime.lock.run(async () => {
       if (!allowed()) throw Error("Unavailable");
       // Между canStart и захватом lock другой клиент мог сменить модель или права.
@@ -1654,7 +1773,13 @@ export class Gateway {
         if (e.event === "approval_needed") {
           (run.indicator ?? gateway.typing).end(run);
           for (const r of e.value.action_requests) {
-            if (!job || !allowed() || r.description.startsWith("Правка недоступна"))
+            // Провайдер может повторить call_id, даже если другой клиент уже ответил.
+            for (const [key, q] of gateway.pending)
+              if (q.session === s && q.call === r.call_id) gateway.forget(key);
+            if (!s.pendingApprovals().includes(r.call_id)) continue;
+            if (!job || !allowed()) decideFromChannel(s, r.call_id, { type: "reject" });
+            else if (r.name === "ask_user") gateway.askUser(run, s, r.call_id, r.args, allowed);
+            else if (r.description.startsWith("Правка недоступна"))
               decideFromChannel(s, r.call_id, { type: "reject" });
             else if (
               (control === "full" || (control === "session" && runtime.turnAccess() === "full")) &&
@@ -1805,7 +1930,7 @@ export class Gateway {
               submission ? { ...prepared, submission } : prepared,
               signal,
             )) {
-              observe(e);
+              if (!job) observe(e);
               yield e;
             }
           } finally {
@@ -1820,6 +1945,9 @@ export class Gateway {
         silent: !scheduled || !localNotice(scheduled.task),
         ...(scheduled && { scheduled: "agent" as const }),
       });
+      // У изолированного чата нет SSE-клиента. Шлюз сам слушает ход, как startChannelTurn.
+      // Подписываемся до первого шага менеджера, только на живое сообщение человека.
+      if (job) unsubscribe = state.manager.subscribe(id, observe);
       run.info = result;
       if (job && !run.cancelled) (run.indicator ?? this.typing).begin(run.binding, run);
       return result;
@@ -1834,6 +1962,7 @@ export class Gateway {
       if (started.status !== "done") throw Error("Task failed");
       return answer.trim() || "Задача завершена. Подробности в Luna.";
     } finally {
+      unsubscribe?.();
       clearTimeout(timeout);
       scheduled?.signal.removeEventListener("abort", cancel);
       for (const [key, q] of this.pending) if (q.session === session) this.forget(key);
@@ -1860,7 +1989,7 @@ export class Gateway {
     },
     send: async (target) => {
       const { binding, runId, attempt } = target;
-      const check = () => this.validTarget(target);
+      const check = () => this.validTarget(target) && (!target.canSend || target.canSend());
       if (!check()) return "revoked";
       return this.bot.send(
         binding.id,
@@ -1870,7 +1999,7 @@ export class Gateway {
         check,
         undefined,
         undefined,
-        { threadId: binding.threadId, format: true },
+        { threadId: binding.threadId, format: true, signal: target.signal },
       );
     },
     run: async (target) => {

@@ -11,6 +11,7 @@ import {
 import type {
   AutomationActionRequest,
   AutomationDraft,
+  AutomationPermission,
   AutomationPublish,
   AutomationReview,
   AutomationSave,
@@ -19,25 +20,35 @@ import type {
   AutomationVersion,
 } from "@luna/protocol";
 import type { ServerState } from "../app.ts";
-import { isChatSession } from "../runtime.ts";
-import { sessionThread } from "../session-threads.ts";
-import { trustError } from "../trust.ts";
 import type { Decision, Ticket } from "./continuations.ts";
 import { AutomationEvents } from "./events.ts";
-import { AutomationExecution } from "./execution.ts";
+import { AutomationExecution, type ValidationMode } from "./execution.ts";
 import { expand, pinBlocks } from "./expand.ts";
+import { notification } from "./notifications.ts";
+import { automationScopeInfo } from "./scope.ts";
+import { publishTelegramSubscription } from "./telegram-subscriptions.ts";
+
+/** Выдаём клиенту только ссылку на чат и отпечаток подтверждаемых привязок. */
+function telegramReview(permissions: AutomationPermission[]) {
+  const bindings = new Map<string, string>();
+  for (const p of permissions) {
+    if (p.kind !== "notify" || p.target !== "telegram") continue;
+    if (
+      !p.bindingRevision ||
+      (bindings.has(p.recipient.ref) && bindings.get(p.recipient.ref) !== p.bindingRevision)
+    )
+      throw new AutomationStoreError(409, "invalid_telegram");
+    bindings.set(p.recipient.ref, p.bindingRevision);
+  }
+  if (!bindings.size) return;
+  const revision = createHash("sha256")
+    .update(JSON.stringify([...bindings]))
+    .digest("hex");
+  return { revision, recipients: [...bindings.keys()] };
+}
 
 export function automationSession(state: ServerState, id: string) {
-  const info = state.log.info(id);
-  if (
-    !info ||
-    !isChatSession(info) ||
-    info.meta.forkStatePending ||
-    sessionThread(info)?.deletedAt !== undefined ||
-    trustError(state.trustCheck, info.workdir)
-  )
-    return null;
-  return info;
+  return automationScopeInfo(state, id);
 }
 function context(info: SessionInfo) {
   return {
@@ -69,7 +80,10 @@ function visible({
     updatedAt,
   };
 }
+
+import { Intake } from "./intake.ts";
 export class AutomationService {
+  readonly intake = new Intake(this);
   private runtime?: { events: AutomationEvents; execution: AutomationExecution };
   readonly catalog = automationCatalog([
     {
@@ -87,9 +101,13 @@ export class AutomationService {
   }
   // Empty profiles need no workers. Existing versions must resume even with all clients closed.
   start() {
-    if (this.state.log.hasPublishedAutomations()) this.execution.start();
+    if (this.state.log.hasPublishedAutomations()) {
+      this.execution.start();
+      this.intake.restore();
+    }
   }
   async stop() {
+    this.intake.stop();
     await this.runtime?.execution.stop();
   }
   private initialize() {
@@ -121,18 +139,22 @@ export class AutomationService {
     return info;
   }
   cards() {
-    return [...this.catalog.values()].map(
-      ({ type, version, title, category, trigger, ports, requires }: AutomationDefinition) => ({
-        type,
-        version,
-        title,
-        category,
-        trigger: !!trigger,
-        ports: [...ports],
-        requires: [...requires],
-        ...(!this.execution.supported(type) ? { unavailable: "Требуется исполнитель блока" } : {}),
-      }),
-    );
+    return [...this.catalog.values()]
+      .filter((d) => d.type !== "model")
+      .map(
+        ({ type, version, title, category, trigger, ports, requires }: AutomationDefinition) => ({
+          type,
+          version,
+          title,
+          category,
+          trigger: !!trigger,
+          ports: [...ports],
+          requires: [...requires],
+          ...(!this.execution.supported(type)
+            ? { unavailable: "Требуется исполнитель блока" }
+            : {}),
+        }),
+      );
   }
   list(id: string, search = "", offset = 0) {
     this.require(id);
@@ -187,7 +209,11 @@ export class AutomationService {
       throw new AutomationStoreError(409, "changed");
     return d;
   }
-  validation(version: AutomationVersion, info?: SessionInfo): AutomationValidation {
+  validation(
+    version: AutomationVersion,
+    info?: SessionInfo,
+    mode: ValidationMode = "proposal",
+  ): AutomationValidation {
     if (info) {
       try {
         version = expand(this.state, info.id, version);
@@ -203,8 +229,18 @@ export class AutomationService {
     const compiled = compileAutomation(version.graph, this.execution.catalogFor(version, info?.id));
     if (Array.isArray(compiled))
       return { valid: false, issues: compiled, steps: [], requirements: [] };
-    const issues = this.execution.check(version, info, compiled);
+    const issues = this.execution.check(version, info, compiled, mode);
+    const external: AutomationPermission[] = [];
+    if (info && mode === "stored" && !issues.length) {
+      for (const node of version.graph.nodes) {
+        if (node.type !== "notify" || node.config.target !== "telegram") continue;
+        const target = notification(this.state, info.id, node);
+        if (!target?.binding) issues.push({ nodeId: node.nodeId, code: "invalid_telegram" });
+        else external.push(target.permission);
+      }
+    }
     return {
+      ...(external.length && !issues.length ? { telegram: telegramReview(external) } : {}),
       valid: !issues.length,
       issues,
       steps: compiled.order,
@@ -213,7 +249,13 @@ export class AutomationService {
   }
   validate(id: string, draftId: string, cmd: AutomationReview) {
     const draft = this.candidate(id, draftId, cmd);
-    return this.validation(draft.content, this.require(id));
+    return this.validation(draft.content, this.require(id), "stored");
+  }
+  publicationPermissions(plan: AutomationVersion, info: SessionInfo, cmd: AutomationPublish) {
+    const permissions = this.execution.permissions(plan, info);
+    if (telegramReview(permissions)?.revision !== cmd.telegramRevision)
+      throw new AutomationStoreError(409, "invalid_telegram");
+    return permissions;
   }
   publish(id: string, draftId: string, cmd: AutomationPublish) {
     const info = this.require(id),
@@ -237,12 +279,15 @@ export class AutomationService {
       const previous = this.store.published(input);
       if (previous) return previous;
       const d = this.candidate(id, draftId, cmd);
-      if (!cmd.confirmed || !this.validation(d.content, info).valid)
+      if (!cmd.confirmed) throw new AutomationStoreError(422, "invalid_graph");
+      publishTelegramSubscription(this.state, id, automationId, baseVersion + 1, d.content);
+      if (!this.validation(d.content, info, "stored").valid)
         throw new AutomationStoreError(422, "invalid_graph");
       if (baseVersion && this.execution.pending(automationId, baseVersion))
         throw new AutomationStoreError(409, "batch_pending");
       const plan = expand(this.state, id, d.content);
       const mode = parseAccess(info.meta.access);
+      const permissions = this.publicationPermissions(plan, info, cmd);
       const ref = this.store.publish(input, {
         ...ctx,
         id: crypto.randomUUID(),
@@ -250,7 +295,7 @@ export class AutomationService {
         version: baseVersion + 1,
         revision: expectedRevision + 1,
         mode: mode === "full" || mode === "auto" ? mode : "ask",
-        permissions: this.execution.permissions(plan, info),
+        permissions,
       });
       this.execution.schedule(id, automationId, ref.version, plan);
       this.events.append(id, automationId, "published");

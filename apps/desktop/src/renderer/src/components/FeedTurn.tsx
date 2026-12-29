@@ -42,6 +42,8 @@ export function groupItems(items: readonly Item[]): Row[] {
     const last = rows.at(-1);
     const first = last?.kind === "tools" ? last.items[0] : undefined;
     if (
+      item.name !== "ask_user" &&
+      first?.name !== "ask_user" &&
       !item.scheduledStart &&
       last?.kind === "tools" &&
       first &&
@@ -118,16 +120,22 @@ function workSteps(rows: Row[], live: boolean) {
   const steps = new Map<Row, number>();
   let afterAnswer = false;
   let count = 0;
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     if (row.kind === "tools") {
-      if (row.items.some((tool) => tool.status === "failed")) continue;
+      if (row.items.some((tool) => tool.status === "failed" || tool.name === "ask_user")) continue;
     } else {
       if (row === last) {
         afterAnswer = true;
         continue;
       }
       const { item } = row;
-      if (item.kind === "assistant" && item.citations?.length) continue;
+      // Вводная фраза к вопросу нужна рядом с вариантами ответа.
+      const next = rows[index + 1];
+      if (
+        item.kind === "assistant" &&
+        (item.citations?.length || (next?.kind === "tools" && next.items[0]?.name === "ask_user"))
+      )
+        continue;
       if (item.kind === "notice") {
         if (item.level === "error" || cancellationText(item)) return;
         if (item.level === "warn" || afterAnswer) continue;
@@ -305,7 +313,7 @@ export function FeedTurn({
   group: Group;
   live: boolean;
   thinking: boolean;
-  awaitingApproval: boolean;
+  awaitingApproval: boolean | "question";
   showAllSteps: boolean;
   renderRow: (row: Row, step: number | "folded" | undefined, answerId?: string) => ReactNode;
   onToggle: (moving: boolean) => void;
@@ -346,7 +354,7 @@ export function FeedTurn({
   const answer =
     group.trail && rows.findLast((row) => row.kind === "item" && row.item.kind === "assistant");
   const activity =
-    live && (thinking || work || answer)
+    live && awaitingApproval !== "question" && (thinking || work || answer)
       ? awaitingApproval
         ? "Жду подтверждения"
         : activityLabel(rows, thinking)

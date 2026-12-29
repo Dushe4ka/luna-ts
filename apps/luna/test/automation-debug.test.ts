@@ -99,6 +99,152 @@ test("проверка, до шага, один шаг, закрепление, 
     check.steps.length,
   ]).toEqual([0, 0, 0, 0, 0]);
 });
+function contractPreview() {
+  const { ctx, revoke } = setup();
+  const edge = (from: string, to: string, port = "out") => ({
+    from: { nodeId: from, port },
+    to: { nodeId: to, port: "in" },
+  });
+  const amount = { kind: "field" as const, nodeId: "step2", field: "amount" };
+  ctx.content.graph = {
+    nodes: [
+      {
+        nodeId: "step1",
+        type: "file",
+        version: 1,
+        config: { folder: ".", pattern: "*.pdf" },
+        inputs: {},
+      },
+      {
+        nodeId: "step2",
+        type: "read",
+        version: 1,
+        config: { sourceId: "step1", extract: "amount" },
+        inputs: {},
+      },
+      {
+        nodeId: "step3",
+        type: "if",
+        version: 1,
+        config: {},
+        inputs: { condition: { kind: "expression", text: "{{step2.amount > 500000}}" } },
+      },
+      {
+        nodeId: "step4",
+        type: "approval",
+        version: 1,
+        config: {
+          prompt: "Подтвердить сумму договора?",
+          fields: [{ name: "amount", type: "number", editable: false }],
+        },
+        inputs: { amount },
+      },
+      {
+        nodeId: "step5",
+        type: "records",
+        version: 1,
+        config: { table: "Договоры", operation: "upsert" },
+        inputs: { key: { kind: "field", nodeId: "step1", field: "path" }, value: amount },
+      },
+    ],
+    edges: [
+      edge("step1", "step2"),
+      edge("step2", "step3"),
+      edge("step3", "step4", "yes"),
+      edge("step3", "step5", "no"),
+    ],
+  };
+  const preview = (fields: Record<string, string | number>) =>
+    debug.preview(
+      { action: "run", source: "step1", input: { id: "example", fields } },
+      {
+        ...ctx,
+        read: async () => {
+          throw Error("Проба не должна читать файл");
+        },
+      },
+    );
+  return { preview, revoke };
+}
+
+test("Сумма договора: 720 000 ₽ в примере ведут на согласование без файла", async () => {
+  const { preview } = contractPreview();
+  const result = await preview({ amount: 720000 });
+  expect(result.status).toBe("ok");
+  expect(result.steps.map((s) => s.nodeId)).toEqual(["step1", "step2", "step3", "step4"]);
+  expect(result.steps[1]).toMatchObject({
+    simulated: true,
+    value: { amount: 720000, kopecks: 72000000, overMillion: false },
+  });
+  expect(result.steps[3]).toMatchObject({
+    simulated: true,
+    value: { decision: "approved", amount: 720000 },
+  });
+});
+
+test("Сумма договора: ровно 500 000 ₽ идут в таблицу без записи и открытия пути", async () => {
+  const { preview } = contractPreview();
+  const path = "Пример.pdf";
+  const result = await preview({ amount: 500000, path });
+  expect(result.status).toBe("ok");
+  expect(result.steps.map((s) => s.nodeId)).toEqual(["step1", "step2", "step3", "step5"]);
+  expect(result.steps[3]).toMatchObject({
+    simulated: true,
+    value: { key: path, value: 500000, saved: false },
+  });
+});
+
+test("Сумма договора: текст примера, копейки, ошибочный ввод и отзыв доступа", async () => {
+  const { preview, revoke } = contractPreview();
+  const result = await preview({ text: "Сумма: 1 000 000,01 ₽" });
+  expect(result.steps[1]?.value).toEqual({
+    amount: 1000000.01,
+    kopecks: 100000001,
+    overMillion: true,
+  });
+  await expect(preview({ path: "Пример.pdf" })).rejects.toMatchObject({
+    status: 422,
+    nodeId: "step2",
+  });
+  await expect(preview({ amount: "ошибка" })).rejects.toMatchObject({
+    status: 422,
+    nodeId: "step2",
+  });
+  revoke();
+  await expect(preview({ amount: 720000 })).rejects.toMatchObject({ status: 409 });
+});
+
+test("закрепление join.first сохраняет ответ победителя после прихода второй ветки", async () => {
+  const { ctx } = setup();
+  const graph = ctx.content.graph;
+  graph.nodes.push(
+    { nodeId: "fork", type: "parallel", version: 1, config: { branches: ["a", "b"] }, inputs: {} },
+    { nodeId: "a", type: "template", version: 1, config: { text: "Первый" }, inputs: {} },
+    { nodeId: "b", type: "template", version: 1, config: { text: "Второй" }, inputs: {} },
+    { nodeId: "join", type: "join", version: 1, config: { mode: "first" }, inputs: {} },
+  );
+  const edge = (from: string, to: string, port = "out") => ({
+    from: { nodeId: from, port },
+    to: { nodeId: to, port: "in" },
+  });
+  graph.edges = [
+    edge("start", "fork"),
+    edge("fork", "a", "a"),
+    edge("fork", "b", "b"),
+    edge("a", "join"),
+    edge("b", "join"),
+    edge("join", "send"),
+  ];
+  const trial = await debug.preview({ action: "run" }, ctx);
+  const arrivals = trial.steps.filter((s) => s.nodeId === "join");
+  expect(arrivals).toHaveLength(2);
+  expect(arrivals[0]?.value).toMatchObject({ values: [{ a: { text: "Первый" } }] });
+  expect(arrivals[1]?.value).toBeNull();
+  await debug.preview({ action: "pin", id: trial.id, target: "join" }, ctx);
+  const next = await debug.preview({ action: "step", sample: "join" }, ctx);
+  expect(next.steps[0]?.value).toEqual(arrivals[0]?.value);
+});
+
 test("живая аренда, ровно один шаг, отмена и отзыв прав", async () => {
   const { ctx, runs, runner, revoke } = setup();
   runner.start(
@@ -449,6 +595,8 @@ test("чтение только принятой версии своего фа�
   await using f = previewServer();
   f.start.type = "file";
   f.start.config = { pattern: "*.txt" };
+  f.node.type = "read";
+  f.node.config = { sourceId: "start" };
   const d = await f.save();
   await d.publish();
   const ref = automationSource(f.state.log, f.sid, d.id, "start");
@@ -480,7 +628,7 @@ test("чтение только принятой версии своего фа�
   const [first, other] = items;
   if (!first || !other) throw Error();
   expect(await (await read(first)).json()).toMatchObject({
-    steps: [{ value: { path: "hello.txt" } }, { simulated: true }],
+    steps: [{ value: { path: "hello.txt" } }, { simulated: true, value: { text: "" } }],
   });
   expect((await read(other)).ok).toBeFalse();
   expect((await read(first, "stale")).ok).toBeFalse();
@@ -639,6 +787,67 @@ test("некорректный ответ без usage оставляет рез
   ).toEqual([{ settled: 0 }]);
   expect(log.automationHistory().records({ ...filter, preview: true }).items).toHaveLength(0);
 });
+
+for (const type of ["model", "ai"]) {
+  test(`проба черновика поддерживает ${type} без вызова провайдера`, async () => {
+    await using f = previewServer();
+    f.node.type = type;
+    f.node.config = { prompt: "Проверить" };
+    const d = await f.save();
+    expect((await d.preview({ action: "check" }, true)).status).toBe(200);
+    const result = await d.preview({ action: "run", input }, true);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({
+      steps: [{ nodeId: "start" }, { nodeId: "send", simulated: true }],
+    });
+    expect(f.fake.requests).toHaveLength(0);
+  });
+}
+
+for (const [source, next, pattern] of [
+  ["file", "summarize", "*.pdf"],
+  ["file", "summarize", "*.md"],
+  ["schedule", "checklist", "Задачи.txt"],
+] as const) {
+  test(`проба ${pattern} → read → ${next} передаёт текст примера без доступа к диску`, async () => {
+    await using f = previewServer();
+    f.start.type = source;
+    f.start.config = source === "file" ? { pattern } : { rule: { type: "repeat", time: "09:00" } };
+    f.node.type = "read";
+    f.node.config = source === "file" ? { sourceId: "start" } : { path: pattern };
+    f.graph.nodes.push({
+      nodeId: "result",
+      type: next,
+      version: 1,
+      config: next === "summarize" ? { prompt: "Решения" } : { arg: "Сегодня" },
+      inputs: {
+        [next === "summarize" ? "text" : "value"]: { kind: "field", nodeId: "send", field: "text" },
+      },
+    });
+    f.graph.edges.push({
+      from: { nodeId: "send", port: "out" },
+      to: { nodeId: "result", port: "in" },
+    });
+    const d = await f.save();
+    for (const text of ["", "Проверить смету"]) {
+      const fields = text ? { text } : {};
+      const result = await d.preview({ action: "run", input: { id: "example", fields } }, true);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        status: "ok",
+        steps: [
+          { nodeId: "start" },
+          { simulated: true, value: { text } },
+          {
+            nodeId: "result",
+            value: { text: next === "summarize" ? text : `Сегодня\n- [ ] ${text}` },
+          },
+        ],
+      });
+    }
+    expect(f.fake.requests).toHaveLength(0);
+  });
+}
 
 test("нулевой бюджет блока не допускает пробный запрос", async () => {
   await using f = previewServer();

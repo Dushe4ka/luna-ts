@@ -43,7 +43,7 @@ export class AutomationControl {
     );
   }
   private arrive(
-    lease: AutomationLease,
+    lease: Pick<AutomationLease, "runId" | "step" | "signal">,
     node: AutomationNode,
     fork: Extract<Frame, { kind: "fork" }>,
   ) {
@@ -95,7 +95,7 @@ export class AutomationControl {
   }
 
   route(
-    lease: AutomationLease,
+    lease: Pick<AutomationLease, "runId" | "step" | "signal">,
     node: AutomationNode,
     plan: CompiledAutomation,
     inputs: Fields,

@@ -78,6 +78,75 @@ function setup(...replies: unknown[]) {
   return { client, api: client.automations(sessionId), requests };
 }
 
+const input = { title: draft.title, message: "Добавь шаг", content };
+const answer = { reply: "Схема", proposal: { title: draft.title, changes: ["Шаг"], content } };
+const confirmed = { "X-Luna-Draft-Access": "full" };
+const revision = "a".repeat(64);
+const proposed = { ...answer, draftAccessRevision: revision };
+
+test("после проверенного предложения с full сверяется только доступ той же области", async () => {
+  const { api, requests } = setup(Response.json(proposed, { headers: confirmed }), {
+    sessionId,
+    revision,
+  });
+  expect(await api.assist(input)).toEqual({ ...answer, autoApply: true });
+  expect(requests).toEqual([
+    { path: `${root}/assist?draftAccess=1`, method: "POST", body: input, auth: "Bearer mock" },
+    { path: `${root}/assist/access`, method: "GET", body: undefined, auth: "Bearer mock" },
+  ]);
+});
+
+test("без точного full, версии прав и валидного предложения повторного запроса нет", async () => {
+  const { api, requests } = setup(
+    Response.json(answer, { headers: confirmed }),
+    Response.json({ ...answer, draftAccessRevision: "" }, { headers: confirmed }),
+    proposed,
+    Response.json(proposed, { headers: { "X-Luna-Draft-Access": "auto" } }),
+    Response.json(proposed, { headers: { "X-Luna-Draft-Access": "full, full" } }),
+    Response.json(proposed, { headers: confirmed, status: 202 }),
+    Response.json({ reply: "Совет", draftAccessRevision: revision }, { headers: confirmed }),
+    Response.json({ ...proposed, autoApply: true }, { headers: confirmed }),
+  );
+  for (let n = 0; n < 6; n++) expect(await api.assist(input)).toEqual(answer);
+  expect(await api.assist(input)).toEqual({ reply: "Совет" });
+  await expect(api.assist(input)).rejects.toThrow(ServerError);
+  expect(requests.map((r) => r.method)).toEqual(Array(8).fill("POST"));
+});
+
+test("отзыв, смена версии, другая область или сбой проверки оставляют предпросмотр", async () => {
+  for (const check of [
+    { sessionId, revision: null },
+    { sessionId, revision: "b".repeat(64) },
+    { sessionId: "other", revision },
+    { sessionId, revision, error: "unavailable" },
+    Response.json({ sessionId, revision }, { status: 202 }),
+    new Response("not JSON"),
+    new Response(null, { status: 404 }),
+    Error("offline"),
+  ]) {
+    const { api, requests } = setup(Response.json(proposed, { headers: confirmed }), check);
+    expect(await api.assist(input)).toEqual(answer);
+    expect(requests).toHaveLength(2);
+  }
+});
+
+test("отмена проверки доступа прерывает assist даже при запоздалом подтверждении", async () => {
+  const controller = new AbortController();
+  let aborted = false;
+  const client = new LunaClient({
+    baseUrl: "http://luna.test/",
+    token: "mock",
+    async fetch(_url, init) {
+      if (init.method === "POST") return Response.json(proposed, { headers: confirmed });
+      controller.abort();
+      aborted = !!init.signal?.aborted;
+      return Response.json({ sessionId, revision });
+    },
+  });
+  await expect(client.automations(sessionId).assist(input, controller.signal)).rejects.toThrow();
+  expect(aborted).toBe(true);
+});
+
 test("потеря ответа публикации, повтор события и старый сервер", async () => {
   const frame =
     'event: automation\r\ndata: {"automationId":"a?1","kind":"published","seq":5}\r\n\r\n';
@@ -273,6 +342,46 @@ test("строгая граница перед fetch и при ответе, в�
   await expect(api.action(automationId, { ...cmd, action: "pause" })).rejects.toThrow(ServerError);
   await expect(api.action(automationId, { ...cmd, action: "run" })).rejects.toThrow(ServerError);
   await expect(api.catalog()).rejects.toThrow(ServerError);
+});
+
+test.each([401, 403, 404])(
+  "отказ %i сохраняется при обрыве тела ответа на GET и SSE",
+  async (status) => {
+    const broken = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("Connection lost"));
+          },
+        }),
+        { status },
+      );
+    const { api, client } = setup(broken(), broken());
+    try {
+      await expect(api.snapshot()).rejects.toMatchObject({ status });
+      await expect(api.events().next()).rejects.toMatchObject({ status });
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+test("подписка подтверждается без события, но только при успешном открытии потока", async () => {
+  const { api, client } = setup(
+    new Response(null, { status: 403 }),
+    new Response(null, { status: 204 }),
+    new Response(": ready\n\n"),
+  );
+  let opened = 0;
+  const subscribe = (signal?: AbortSignal) =>
+    Array.fromAsync(api.events(0, signal, () => opened++));
+  await expect(subscribe()).rejects.toThrow(ServerError);
+  await subscribe(AbortSignal.abort());
+  await subscribe();
+  expect(opened).toBe(0);
+  expect(await subscribe()).toEqual([]);
+  expect(opened).toBe(1);
+  await client.close();
 });
 
 test("SSE допускает reset меньшего номера, отвергает оборванный кадр и поддерживает отмену", async () => {

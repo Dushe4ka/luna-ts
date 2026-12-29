@@ -278,7 +278,7 @@ export class LegacyAutomation {
         version: 1,
         revision: expectedRevision + 1,
         mode: mode === "full" || mode === "auto" ? mode : "ask",
-        permissions: service.execution.permissions(content),
+        permissions: service.publicationPermissions(content, info, cmd),
       },
     );
     const key = JSON.stringify([sessionId, automationId, ref.version, nodeId]);

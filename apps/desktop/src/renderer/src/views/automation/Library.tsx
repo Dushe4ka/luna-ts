@@ -50,7 +50,7 @@ const labels = {
   notify: "Уведомление",
 };
 function describe(p: AutomationPermission) {
-  return `${labels[p.kind]} · ${p.kind === "notify" ? p.recipient.ref : p.resource}`;
+  return `${labels[p.kind]}${p.kind === "notify" && p.target === "telegram" ? " в Telegram" : ""} · ${p.kind === "notify" ? p.recipient.ref : p.resource}`;
 }
 export function differences(before: AutomationVersion, after: AutomationVersion) {
   const changes: string[] = [];

@@ -1,0 +1,124 @@
+/* Габариты и положение панели задаёт редактор. */
+.ae .ae-catalog .ae-pane-head {
+  gap: 0;
+  padding-block-end: 10px;
+  border-block-end: 1px solid var(--border);
+}
+.ae .ae-catalog h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.ae-compact .ae-catalog .ae-pane-head {
+  margin-block-start: -10px;
+}
+.ae-compact .ae-catalog .ae-catalog-context {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.ae-catalog .ae-category-filter {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  color: var(--text-2);
+  border-radius: 10px;
+}
+.ae-category-filter select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.ae-category-filter:is(:hover, :focus-within) {
+  background: var(--ae-hover);
+  color: var(--accent);
+}
+.ae-category-filter:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: -3px;
+}
+.ae-catalog .ae-find:has(button) input {
+  padding-inline-end: 44px;
+}
+.ae-catalog .ae-find input:focus {
+  outline: 1px solid var(--focus);
+  outline-offset: 0;
+  box-shadow: 0 0 0 3px var(--ae-select);
+}
+.ae-catalog .ae-find input::-webkit-search-cancel-button {
+  appearance: none;
+}
+.ae-catalog .ae-find button {
+  position: absolute;
+  inset-inline-end: 0;
+}
+.ae-catalog .ae-group > svg {
+  color: var(--text-2);
+}
+.ae-catalog .ae-find button svg {
+  position: static;
+  color: inherit;
+}
+.ae-catalog fieldset.ae-shortcuts {
+  display: grid;
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin: 2px 0 13px;
+  padding: 0;
+  border: 0;
+}
+.ae-catalog .ae-shortcuts button {
+  flex-direction: column;
+  gap: 5px;
+  min-height: 60px;
+  padding: 9px 3px;
+  color: var(--text);
+  background: var(--ae-card);
+  border: 1px solid var(--border);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+.ae-shortcuts .ae-symbol {
+  display: flex;
+}
+.ae-catalog .ae-shortcuts [data-symbol="clock"] svg {
+  color: var(--warning);
+}
+.ae-shortcuts button:enabled:is(:hover, :focus-visible) {
+  background: var(--ae-select);
+  border-color: var(--accent);
+}
+.ae-shortcuts button:enabled:active {
+  background: var(--ae-hover);
+}
+.ae-catalog .ae-results .ae-group {
+  min-height: 65px;
+  padding-inline: 0;
+}
+.ae-catalog .ae-group strong {
+  font-weight: 570;
+}
+.ae-catalog .ae-group > small {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ae-catalog .ae-option kbd {
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-12);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ae-catalog button {
+    transition: none;
+  }
+}

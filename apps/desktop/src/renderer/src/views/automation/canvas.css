@@ -1,0 +1,97 @@
+/* Координаты в пределах всей сцены, включая поля под панелями инструментов. */
+.ae-stage:has(.ae-canvas) > .ae-toolbar {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.ae-stage:has(.ae-canvas) > .ae-toolbar > * {
+  pointer-events: auto;
+}
+.ae-stage .ae-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: clip;
+  margin: 0;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+.ae-stage .ae-canvas:active {
+  cursor: grabbing;
+}
+.ae-stage .ae-canvas > .ae-board {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  border: 0;
+  transform-origin: 0 0;
+}
+.ae-board .ae-wires {
+  overflow: visible;
+  stroke-linecap: round;
+}
+.ae-wires g[data-free="true"] .ae-route-line {
+  stroke-dasharray: 4 4;
+}
+.ae-wires .ae-guide {
+  fill: none;
+  stroke: var(--ai);
+  stroke-width: 1;
+  stroke-dasharray: 5 5;
+  vector-effect: non-scaling-stroke;
+}
+.ae-canvas[data-dragging="true"] .ae-node-tools {
+  visibility: hidden;
+}
+.ae-stage button.ae-align {
+  position: absolute;
+  bottom: 20px;
+  z-index: 1;
+  transform: translateX(-50%);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+}
+.ae-stage button.ae-align[data-compact="true"] {
+  padding-inline: 0;
+}
+.ae-stage button.ae-align[data-stacked="true"] {
+  bottom: 76px;
+}
+.ae-align[data-compact="true"] span {
+  display: none;
+}
+.ae-board .ae-link.ae-lit:not([data-route]) > span {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.ae-work .ae-board .ae-link.ae-lit:is(:hover, :focus-visible, [aria-expanded="true"]) > span {
+  color: var(--accent-ink);
+}
+.ae-stage fieldset.ae-zoom {
+  margin: 0;
+  min-inline-size: 0;
+}
+.ae-stage .ae-zoom button[aria-keyshortcuts="0"] {
+  min-width: 52px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="reduce"]) .ae-board[data-animate="true"] {
+    transition: transform var(--dur) var(--ae-ease, var(--ease));
+  }
+  :root:not([data-motion="reduce"]) .ae-canvas[data-dragging="false"] {
+    .ae-cell,
+    .ae-board .ae-link {
+      transition:
+        left var(--dur) var(--ae-ease, var(--ease)),
+        top var(--dur) var(--ae-ease, var(--ease));
+    }
+    .ae-wires g > path {
+      transition:
+        d var(--dur) var(--ae-ease, var(--ease)),
+        color 140ms,
+        stroke-width 140ms;
+    }
+  }
+}

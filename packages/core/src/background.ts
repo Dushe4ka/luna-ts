@@ -443,6 +443,8 @@ export interface AgentManagerOptions {
 }
 
 export interface RunStartOptions {
+  /** Клиент может отвечать на вопросы этого хода. */
+  interactive?: boolean;
   telegram?: boolean;
   scheduled?: "agent" | "reminder";
   silent?: boolean;
@@ -603,6 +605,7 @@ export class AgentManager {
       info,
       cancel.signal,
       live.steering,
+      opts.interactive !== false,
     );
     // запуск мог закончиться синхронно (отмена до старта): конец уже сообщён
     if (info.finished === null) this.changed(info);
@@ -633,6 +636,7 @@ export class AgentManager {
     info: RunInfo,
     signal: AbortSignal,
     steering: LiveRun["steering"],
+    interactive: boolean,
   ): Promise<void> {
     try {
       // Локальная доставка не занимает слот агента и не ждёт чужих запросов к модели.
@@ -647,6 +651,7 @@ export class AgentManager {
           {
             text,
             images,
+            interactive: interactive && this.watched(session.id),
             ...(info.scheduled ? { scheduled: true } : { steering }),
             ...(info.origin === "background" ? { background: true } : {}),
           },

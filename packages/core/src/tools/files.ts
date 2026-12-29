@@ -214,9 +214,9 @@ function markLines(
 
 export const ls = defineTool({
   name: "ls",
-  description: "List a directory (directories end with /).",
+  description: "List a project-relative directory. Subdirectories end with /.",
   params: z.object({
-    path: z.string().default(".").describe("Directory relative to the project root."),
+    path: z.string().default("."),
   }),
   async run({ path }, { workspace }) {
     const target = workspace.resolve(path);
@@ -242,11 +242,12 @@ export const ls = defineTool({
 
 export const readFile = defineTool({
   name: "read_file",
-  description: "Read a text file with line numbers, or an image.",
+  description:
+    "Read numbered text or an image by relative path. Line offset starts at 0. Limit is in lines.",
   params: z.object({
-    file_path: z.string().describe("File relative to the project root."),
-    offset: z.number().int().min(0).default(0).describe("First line to read (0-based)."),
-    limit: z.number().int().min(1).default(READ_LIMIT).describe("Maximum number of lines."),
+    file_path: z.string(),
+    offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).default(READ_LIMIT),
   }),
   async run({ file_path, offset, limit }, ctx) {
     const { workspace, state, sources } = ctx;
@@ -364,10 +365,10 @@ export const readFile = defineTool({
 
 export const glob = defineTool({
   name: "glob",
-  description: "Find files by glob pattern, newest first.",
+  description: "Find files under path by glob (e.g. **/*.ts), newest first.",
   params: z.object({
-    pattern: z.string().describe('Glob such as "**/*.ts".'),
-    path: z.string().default(".").describe("Directory to search from."),
+    pattern: z.string(),
+    path: z.string().default("."),
   }),
   async run({ pattern, path }, { workspace, signal }) {
     const base = workspace.resolve(path);
@@ -395,16 +396,15 @@ export const glob = defineTool({
 
 export const grep = defineTool({
   name: "grep",
-  description: "Search file contents with a JavaScript regular expression.",
+  description:
+    "Search a file or directory by JS regex. Filter names with glob. " +
+    "Use content for path:line:text and max_count for matches per file.",
   params: z.object({
-    pattern: z.string().describe("Regular expression (JavaScript syntax)."),
-    path: z.string().default(".").describe("File or directory to search."),
-    glob: z.string().optional().describe('Only files whose name matches this glob (e.g. "*.ts").'),
-    output_mode: z
-      .enum(["files_with_matches", "content", "count"])
-      .default("files_with_matches")
-      .describe("Use content for exact matches (path:line:text)."),
-    max_count: z.number().int().positive().optional().describe("Maximum matches per file."),
+    pattern: z.string(),
+    path: z.string().default("."),
+    glob: z.string().optional(),
+    output_mode: z.enum(["files_with_matches", "content", "count"]).default("files_with_matches"),
+    max_count: z.number().int().positive().optional(),
   }),
   async run(args, ctx) {
     const { workspace, signal, sources } = ctx;

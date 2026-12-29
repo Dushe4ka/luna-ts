@@ -29,7 +29,7 @@ export function makeTitle(text: string): string {
 
 /** Верхнеуровневая сессия или ветка (ветка — отдельный разговор); не дочерний запуск. */
 export function isConversation(info: Pick<SessionInfo, "parentId" | "meta">): boolean {
-  return info.parentId === null || info.meta.kind === "fork";
+  return info.meta.kind !== "automation" && (info.parentId === null || info.meta.kind === "fork");
 }
 
 /**

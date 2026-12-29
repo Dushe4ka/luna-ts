@@ -1,4 +1,4 @@
-import type { AutomationGraph } from "@luna/protocol";
+import { type AutomationGraph, transformOptions } from "@luna/protocol";
 
 /** Trusted definitions are supplied by the server, never by the graph being checked. */
 export type AutomationFieldKind =
@@ -40,13 +40,15 @@ function add(
 ) {
   for (const [type, title] of Object.entries(entries)) {
     const ports =
-      type === "if"
-        ? ["yes", "no"]
-        : type === "loop"
-          ? ["body", "done"]
-          : type === "switch"
-            ? ["default"]
-            : ["out"];
+      type === "approval"
+        ? ["approved", "rejected", "timeout"]
+        : type === "if"
+          ? ["yes", "no"]
+          : type === "loop"
+            ? ["body", "done"]
+            : type === "switch"
+              ? ["default"]
+              : ["out"];
     list.push({ type, version: 1, title, category, trigger, ports, requires });
   }
 }
@@ -58,6 +60,8 @@ add(
     schedule: "По расписанию",
     delay: "Через",
     signal: "Сигнал программы",
+    webhook: "Входящий вебхук",
+    form: "Заполнение формы",
   },
   [],
   true,
@@ -83,9 +87,12 @@ add("Данные", {
   calculate: "Расчёт",
   template: "Шаблон текста",
   log: "Записать в журнал",
+  records: "Таблица Luna",
+  script: "JavaScript или Python",
 });
 add("Файлы", { read: "Прочитать файл", ocr: "Распознать текст" }, ["read"]);
 add("Файлы", { write: "Создать файл", move: "Переместить", csv: "Добавить строку CSV" }, ["write"]);
+add("Логика", { approval: "Согласование" });
 add("Уведомления", { notify: "Уведомить" }, ["notify"]);
 add("Сервисы", { request: "Запрос API", calendar: "Календарь", email: "Письмо" }, ["network"]);
 add(
@@ -102,6 +109,7 @@ add(
   ["model"],
 );
 add("Luna и ИИ", { agent: "Поручить агенту", team: "Команда агентов" }, ["model", "agent"]);
+for (const { type, title, category } of transformOptions) add(category, { [type]: title });
 add("Мои блоки", { code: "Код в изоляции" }, ["code"]);
 
 /** No file discovery, model access or tool startup when browsing. */

@@ -12,7 +12,11 @@ import { type TaskStatus, WORKING_STATUSES } from "./projects.ts";
 import { type SessionCache, sessionKey } from "./session-cache.ts";
 
 /** Решение по карточке подтверждения. */
-export type DecisionKind = "approve" | "reject" | "always";
+export type DecisionKind =
+  | "approve"
+  | "reject"
+  | "always"
+  | { type: "edit"; args: { answers: string[] } };
 
 export interface SessionApi {
   view: SessionView;
@@ -60,8 +64,13 @@ const noSubscribe = () => () => {};
 const emptySnapshot = () => EMPTY_VIEW;
 
 /** Решение в форме провода; `null` — «всегда» без правила (решить так нельзя). */
-export function wireDecision(kind: DecisionKind, rule: string): WireDecision | null {
+export function wireDecision(kind: DecisionKind, rule: string, name?: string): WireDecision | null {
   if (kind === "reject") return { type: "reject" };
+  if (name === "ask_user") {
+    if (typeof kind !== "object") return null;
+    return { type: "edit", args: { answers: kind.args.answers } };
+  }
+  if (typeof kind === "object") return null;
   if (kind === "approve") return { type: "approve" };
   return rule === "" ? null : { type: "approve", always: rule };
 }
@@ -143,7 +152,8 @@ export function useSession(
   // Собственный и следующий серверный ход могут смениться без промежуточного idle.
   const revision = useRef(options.queueRevision);
   const lastRun = useRef(options.noticeRunId);
-  const queued = useRef(false);
+  const reloadOnDone = useRef(false);
+  const waitingOutsideTurn = !view.busy && view.approvals.some((a) => a.name === "ask_user");
   const missed = useRef<string | undefined>(undefined);
   useEffect(() => {
     const before = wasActive.current;
@@ -156,8 +166,10 @@ export function useSession(
     }
     if (revision.current !== options.queueRevision) {
       revision.current = options.queueRevision;
-      if (before || active || view.busy) queued.current = true;
+      if (before || active || view.busy) reloadOnDone.current = true;
     }
+    // После обрыва /messages наблюдатель получает вопросы, но не текст продолжения.
+    if (active && waitingOutsideTurn) reloadOnDone.current = true;
     const store = ready ? own : null;
     if (active && !before && !(store?.getSnapshot().busy ?? false)) ownRun.current = false;
     if (active || view.busy || store === null) return;
@@ -166,14 +178,22 @@ export function useSession(
     const external = missed.current !== undefined && !store.receivedRun(missed.current);
     missed.current = undefined;
     if (
-      !queued.current &&
+      !reloadOnDone.current &&
       !external &&
       (!before || ownRun.current || store.receivedRun(lastRun.current))
     )
       return;
-    queued.current = false;
+    reloadOnDone.current = false;
     void store.loadHistory();
-  }, [active, view.busy, options.queueRevision, options.noticeRunId, ready, own]);
+  }, [
+    active,
+    view.busy,
+    waitingOutsideTurn,
+    options.queueRevision,
+    options.noticeRunId,
+    ready,
+    own,
+  ]);
 
   const [failed, setFailed] = useState<{ notice: Item; text: string } | null>(null);
   const send = useCallback(
@@ -217,7 +237,8 @@ export function useSession(
       const store = live.current;
       if (store === null) return;
       const request = approvals.find((a) => a.call_id === callId);
-      const decision = wireDecision(kind, request?.suggested_rule ?? "");
+      if (!request || !store.getSnapshot().approvals.includes(request)) return;
+      const decision = wireDecision(kind, request.suggested_rule, request.name);
       if (decision === null) return;
       await store.decide(callId, decision);
     },

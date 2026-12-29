@@ -502,7 +502,16 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   const warning = keyWarning(run, deps.env, server);
   if (warning !== null) deps.err(warning);
   for (const text of placeWarnings(deps.env, server)) deps.err(text);
-  const client = new LunaClient({ baseUrl: server.url, token: server.token });
+  const tty = isTty(deps);
+  const client = new LunaClient({
+    baseUrl: server.url,
+    token: server.token,
+    fetch(input, init) {
+      const headers = new Headers(init.headers);
+      if (!tty) headers.set("X-Luna-Interactive", "false");
+      return (deps.fetch ?? fetch)(input, { ...init, headers });
+    },
+  });
   let sessionId: string;
   try {
     // провайдер и модель — как их разрешил этот клиент (флаги, его `LUNA_*`, конфиг): строка
@@ -518,8 +527,6 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     deps.err(`luna: ${err.message}\n`);
     return 1;
   }
-  // `asking` закрывает открытый вопрос; `reading` бросает поток, если отмена не дошла
-  const asking = new AbortController();
   const reading = new AbortController();
   let caught: CancelSignal = "SIGINT";
   let signalled = false;
@@ -537,28 +544,34 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     if (signalled) return;
     signalled = true;
     caught = signal;
-    asking.abort();
+    prompts.close();
     sendCancel();
   };
-  const handlers = CANCEL_SIGNALS.map((signal) => {
-    const handler = () => cancelTurn(signal);
-    process.once(signal, handler);
-    return [signal, handler] as const;
-  });
-  const tty = isTty(deps);
   const ask = deps.ask ?? askLine;
-  const answer = async (request: ApprovalRequest): Promise<WireDecision | null> => {
+  const answer = async (
+    request: ApprovalRequest,
+    signal: AbortSignal,
+  ): Promise<WireDecision | null> => {
     if (!tty) {
       // без терминала — как раньше: отказ с подсказкой `--yes`, ход продолжается
-      return await rejectAll(request, asking.signal);
+      if (request.name === "ask_user") return { type: "reject" };
+      return await rejectAll(request, signal);
     }
     try {
       return await promptDecision(request, {
-        ask: (question) => ask(question, asking.signal),
-        print: (text) => deps.err(text),
+        ask: async (question) => {
+          signal.throwIfAborted();
+          const line = await ask(question, signal);
+          signal.throwIfAborted();
+          return line;
+        },
+        print: (text) => {
+          if (!signal.aborted) deps.err(text);
+        },
         env: deps.env,
       });
     } catch (err) {
+      if (signal.aborted) return null;
       if (!(err instanceof ApprovalInterrupted)) throw err;
       // Ctrl+C или EOF на вопросе: отвечать некому — ход отменяется
       if (!signalled) deps.err("\n");
@@ -566,6 +579,31 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
       return null;
     }
   };
+  const prompts = serverPrompts(
+    async (request, signal) => {
+      const decision = await answer(request, signal);
+      if (decision === null || signal.aborted) return;
+      try {
+        await client.decide(sessionId, request.call_id, decision);
+      } catch (err) {
+        if (!(err instanceof ServerError)) throw err;
+        // Другой клиент мог ответить между вводом и POST, ещё до tool_finished.
+        if (signal.aborted) return;
+        if (request.name === "ask_user") {
+          if (err.status === 404) return;
+          // Без ответа сервер может ждать бесконечно. Прерываем SSE и отменяем ход в finally.
+          throw new ServerError(`answer not delivered: ${err.message}`, { cause: err });
+        }
+        deps.err(`approval not delivered: ${err.message}\n`);
+      }
+    },
+    (err) => reading.abort(err),
+  );
+  const handlers = CANCEL_SIGNALS.map((signal) => {
+    const handler = () => cancelTurn(signal);
+    process.once(signal, handler);
+    return [signal, handler] as const;
+  });
   const emit = emitter(deps, run.json);
   let failed = false;
   let cancelled = false;
@@ -574,7 +612,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   let spent: number | null = null;
   let fromCache = false;
   try {
-    if (!asking.signal.aborted) {
+    if (!signalled) {
       const stream = client.send(sessionId, run.prompt, {
         workdir: config.workdir,
         signal: reading.signal,
@@ -588,19 +626,15 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
         const event = withoutIndex(raw);
         if (event.event === "approval_needed") {
           // в процессе решение принимал approver без события: вывод тот же
-          for (const request of event.value.action_requests) {
-            const decision = signalled ? null : await answer(request);
-            // ход отменён, пока спрашивали: поздний ответ не отправляется
-            if (decision === null || signalled) break;
-            try {
-              await client.decide(sessionId, request.call_id, decision);
-            } catch (err) {
-              if (!(err instanceof ServerError)) throw err;
-              deps.err(`approval not delivered: ${err.message}\n`);
-            }
-          }
+          prompts.add(event.value.action_requests);
           continue;
         }
+        // Для обычного действия старт уже подтверждает решение. Сам ask_user ждёт после старта.
+        if (
+          event.event === "tool_finished" ||
+          (event.event === "tool_started" && event.name !== "ask_user")
+        )
+          prompts.finish(event.call_id, event.name);
         if (event.event === "error") failed = true;
         if (event.event === "cancelled") cancelled = true;
         if (event.event === "usage_delta") total = addUsage(total, event.usage);
@@ -608,9 +642,13 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
           spent = addCost(spent, event.cost);
           fromCache ||= event.price_source === "cache";
         }
-        if (FINAL.has(event.event)) ended = true;
+        if (FINAL.has(event.event)) {
+          ended = true;
+          prompts.close();
+        }
         emit(event);
       }
+      if (!signalled) reading.signal.throwIfAborted();
     }
   } catch (err) {
     if (!(err instanceof ServerError)) throw err;
@@ -619,7 +657,7 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
     return signalled ? SIGNAL_EXIT[caught] : 1;
   } finally {
     for (const [signal, handler] of handlers) process.off(signal, handler);
-    asking.abort();
+    prompts.close();
     if (!ended) await abandon(client, sessionId);
     await client.close();
   }
@@ -631,6 +669,58 @@ async function runThroughServer(deps: CliDeps, run: RunSpec): Promise<number> {
   // сигнал — всегда код сигнала, даже если ход успел закончиться сам
   if (cancelled || signalled) return SIGNAL_EXIT[caught];
   return failed ? 1 : 0;
+}
+
+/** Один читатель stdin на ход. SSE продолжает поступать, пока ждём строку или ответ на POST. */
+function serverPrompts(
+  run: (request: ApprovalRequest, signal: AbortSignal) => Promise<void>,
+  fail: (error: unknown) => void,
+) {
+  const pending = new Map<string, ApprovalRequest>();
+  let active: { id: string; controller: AbortController } | undefined;
+  let closed = false;
+
+  function next() {
+    if (closed || active) return;
+    const request = pending.values().next().value;
+    if (!request) return;
+    const controller = new AbortController();
+    active = { id: request.call_id, controller };
+    run(request, controller.signal).then(
+      () => {
+        // Завершение старого ввода или POST не должно снять следующий вопрос.
+        if (controller.signal.aborted) return;
+        pending.delete(request.call_id);
+        active = undefined;
+        next();
+      },
+      (err) => {
+        if (!controller.signal.aborted) fail(err);
+      },
+    );
+  }
+
+  return {
+    add(requests: ApprovalRequest[]) {
+      if (closed) return;
+      for (const request of requests) pending.set(request.call_id, request);
+      next();
+    },
+    finish(id: string, name: string) {
+      if (pending.get(id)?.name !== name) return;
+      pending.delete(id);
+      if (active?.id !== id) return;
+      active.controller.abort();
+      active = undefined;
+      next();
+    },
+    close() {
+      closed = true;
+      pending.clear();
+      active?.controller.abort();
+      active = undefined;
+    },
+  };
 }
 
 /** Сколько ждать best-effort отмены хода, брошенного без конца потока. */
@@ -749,7 +839,7 @@ async function runInProcess(
         () => state,
         () => pipelineConfig,
       ),
-      // интерактивные подтверждения — в REPL/TUI; здесь любой `ask` отклоняется
+      // В процессе разрешения отклоняем. Вопросы приходят отдельным событием.
       approver: rejectAll,
     });
   } catch (err) {
@@ -786,9 +876,31 @@ async function runInProcess(
     });
     if (!log.info(sessionId)?.title) log.setTitle(sessionId, makeTitle(prepared.titleLine));
     await beforeTurn(state);
-    const input = { text: prepared.text, images: prepared.images };
+    const input = { text: prepared.text, images: prepared.images, interactive: isTty(deps) };
     const session = Session.open(log, sessionId, { undo: undo ?? null });
     for await (const event of bundle.agent.run(session, input, controller.signal)) {
+      if (event.event === "approval_needed") {
+        for (const request of event.value.action_requests) {
+          if (request.name !== "ask_user" || !session.pendingApprovals().includes(request.call_id))
+            continue;
+          let decision: WireDecision = { type: "reject" };
+          if (isTty(deps) && !controller.signal.aborted) {
+            try {
+              decision = await promptDecision(request, {
+                ask: (question) => (deps.ask ?? askLine)(question, controller.signal),
+                print: (text) => deps.err(text),
+                env: deps.env,
+              });
+            } catch (err) {
+              if (!(err instanceof ApprovalInterrupted)) throw err;
+              controller.abort();
+            }
+          }
+          if (!controller.signal.aborted && session.pendingApprovals().includes(request.call_id))
+            session.decide(request.call_id, decision);
+        }
+        continue;
+      }
       if (event.event === "error") failed = true;
       if (event.event === "cancelled") cancelled = true;
       if (event.event === "usage_delta") total = addUsage(total, event.usage);
@@ -966,6 +1078,7 @@ export function render(event: TurnEvent, deps: CliDeps): void {
       deps.out(event.text);
       return;
     case "tool_started":
+      if (event.name === "ask_user") return;
       deps.err(`· ${event.name} ${event.args_preview}\n`);
       return;
     case "tool_finished":

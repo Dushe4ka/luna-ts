@@ -10,6 +10,9 @@
 import {
   AgentActivity,
   AgentChat,
+  AutomationRecipients,
+  AutomationScope,
+  AutomationScopeRequest,
   CANVAS_DOC_LIMIT,
   CANVAS_HISTORY_LIMIT,
   CanvasAction,
@@ -187,6 +190,7 @@ export interface SendOptions extends MaterialSendOptions {
   /** Перечитать конфигурацию агента после хода (`reload_after`). */
   reloadAfter?: boolean;
   /** Первое сообщение со сводкой, без подстановок команд и упоминаний. */
+  automationSuggestions?: boolean;
   literalSummary?: boolean;
   /** Отмена чтения: поток тихо заканчивается, ответ закрывается. Ход на сервере не отменяет. */
   signal?: AbortSignal;
@@ -237,6 +241,15 @@ const REQUEST_TIMEOUT_MS = 30_000;
 /** Проверка провайдера ходит во внешний сервер сама и держит свой запас по времени. */
 const CHECK_TIMEOUT_MS = 60_000;
 
+/** Даже если тело ошибки оборвалось, полученный HTTP-статус уже определяет доступ. */
+async function errorText(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch {
+    return "";
+  }
+}
+
 interface Call {
   signal: AbortSignal;
   timedOut(): boolean;
@@ -246,6 +259,7 @@ interface Call {
 type RequestSpec = {
   query?: Record<string, string>;
   mapError?: (error: ServerError, text: string) => ServerError;
+  onResponse?: (status: number, headers: Headers) => void;
 } & ({ file: Blob } | { body?: JsonObject });
 
 function materialFields(options: MaterialSendOptions): JsonObject {
@@ -420,7 +434,34 @@ export class LunaClient {
     return this.json("GET", "/health");
   }
 
-  /** Изолированные команды и поток автоматизаций одного чата. */
+  /** Открыть самостоятельную область без создания чата или загрузки агента. */
+  async automationScope(
+    input: AutomationScopeRequest,
+    signal?: AbortSignal,
+  ): Promise<AutomationScope> {
+    const body = AutomationScopeRequest.parse(input);
+    const data = await this.json(
+      "POST",
+      "/automation-scopes",
+      { body },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
+    const scope = validated(AutomationScope, data, "automation scope");
+    if (scope.kind !== body.kind) throw new ServerError("malformed automation scope");
+    return scope;
+  }
+
+  async automationRecipients(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<AutomationRecipients> {
+    const path = `/sessions/${seg(sessionId)}/automations/recipients`;
+    const data = await this.json("GET", path, {}, REQUEST_TIMEOUT_MS, signal);
+    return validated(AutomationRecipients, data, "automation recipients");
+  }
+
+  /** Изолированные команды и поток самостоятельной области или прежнего чата. */
   automations(sessionId: string): AutomationsClient {
     return new AutomationsClient(sessionId, {
       request: async (method, path, { array, ...spec }, signal) => {
@@ -430,11 +471,11 @@ export class LunaClient {
         const { text } = await this.requestText(method, path, request, REQUEST_TIMEOUT_MS, signal);
         return { items: JSON.parse(text) };
       },
-      stream: (path, after, signal) =>
+      stream: (path, after, signal, onOpen) =>
         this.openStream(
           "GET",
           path,
-          { query: { after: String(after) } },
+          { query: { after: String(after) }, ...(onOpen ? { onResponse: onOpen } : {}) },
           signal,
           readAutomationEvents,
         ),
@@ -766,9 +807,14 @@ export class LunaClient {
   }
 
   async scheduleCount(): Promise<number> {
-    const data = await this.json("GET", "/planner/count");
+    return (await this.plannerSummary()).count;
+  }
+
+  /** Один запрос боковой панели. Старый сервер возвращает только счётчик. */
+  async plannerSummary(): Promise<{ count: number; automationsV1: boolean }> {
+    const data = await this.json("GET", "/planner/count", { query: { features: "1" } });
     if (typeof data.count !== "number") throw new ServerError("malformed schedule count");
-    return data.count;
+    return { count: data.count, automationsV1: data.automationsV1 === true };
   }
   async channels(): Promise<ChannelStatus> {
     return validated(
@@ -1288,6 +1334,8 @@ export class LunaClient {
     if (options.ocrIds?.length) body.ocr_ids = validated(OcrIds, options.ocrIds, "OCR IDs");
     if (options.images?.length) body.images = [...options.images];
     if (options.reloadAfter) body.reload_after = true;
+    if (options.automationSuggestions !== undefined)
+      body.automation_suggestions = options.automationSuggestions;
     if (options.literalSummary) body.literal_summary = true;
     if (options.expectedProfile !== undefined) body.expected_profile = options.expectedProfile;
     return this.openStream(
@@ -1420,7 +1468,7 @@ export class LunaClient {
       try {
         if (call.signal.aborted) throw call.signal.reason;
         response = await this.fetchImpl(this.url(path, spec.query), this.init(method, spec, call));
-        text = await response.text();
+        text = response.status >= 400 ? await errorText(response) : await response.text();
       } catch (err) {
         throw this.failure("cannot reach the Luna server", err, call);
       }
@@ -1428,6 +1476,7 @@ export class LunaClient {
         const error = httpError(response, text);
         throw spec.mapError?.(error, text) ?? error;
       }
+      spec.onResponse?.(response.status, response.headers);
       return { text, status: response.status };
     } finally {
       call.done();
@@ -1459,17 +1508,15 @@ export class LunaClient {
         throw dropped(err);
       }
       if (response.status >= 400) {
-        let text: string;
-        try {
-          text = await response.text();
-        } catch (err) {
-          if (quiet()) return;
-          throw dropped(err);
-        }
+        const text = await errorText(response);
+        if (quiet()) return;
         throw httpError(response, text);
       }
       if (response.body === null) return;
       try {
+        // У тихой подписки сразу есть ответ, но до первого изменения могут пройти часы.
+        if (response.ok && !call.signal.aborted)
+          spec.onResponse?.(response.status, response.headers);
         yield* read(response.body, response.status);
       } catch (err) {
         if (err instanceof ServerError) throw err;

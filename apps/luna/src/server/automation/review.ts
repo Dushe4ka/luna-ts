@@ -88,6 +88,8 @@ function actorKey(ctx: AccessContext, actor: Actor) {
 }
 
 function permissionKey(p: AutomationPermission) {
+  if (p.kind === "notify" && p.target === "telegram")
+    return [p.kind, p.recipient.ref, p.target, p.bindingRevision];
   return [p.kind, p.kind === "notify" ? p.recipient.ref : p.resource];
 }
 

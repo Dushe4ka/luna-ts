@@ -12,6 +12,7 @@ export type IconName =
   | "search"
   | "chat"
   | "calendar"
+  | "automation"
   | "plugin"
   | "tasks"
   | "memory"
@@ -62,6 +63,14 @@ const PATHS: Record<IconName, ReactElement> = {
     <>
       <rect x="3" y="5" width="18" height="16" rx="3" />
       <path d="M7 3v4m10-4v4M3 11h18m-13 5h3" />
+    </>
+  ),
+  automation: (
+    <>
+      <rect x="2" y="9" width="6" height="6" rx="1.5" />
+      <rect x="16" y="3" width="6" height="6" rx="1.5" />
+      <rect x="16" y="15" width="6" height="6" rx="1.5" />
+      <path d="M8 12h4m4-6h-2a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
     </>
   ),
   plugin: (

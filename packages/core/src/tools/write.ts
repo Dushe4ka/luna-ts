@@ -30,10 +30,10 @@ function matchLineIsCrlf(text: string, old: string): boolean {
 
 export const writeFile = defineTool({
   name: "write_file",
-  description: "Create a file, or overwrite one you have already read.",
+  description: "Write a whole file by relative path. Read before overwriting.",
   params: z.object({
-    file_path: z.string().describe("File relative to the project root."),
-    content: z.string().describe("Full new content."),
+    file_path: z.string(),
+    content: z.string(),
   }),
   mutating: true,
   describe: (a) => `write ${a.file_path} (${splitLines(a.content).length} lines)`,
@@ -62,12 +62,12 @@ export const writeFile = defineTool({
 
 export const editFile = defineTool({
   name: "edit_file",
-  description: "Replace exact text in a file.",
+  description: "Replace exact text by relative path. old_string must be unique unless replace_all.",
   params: z.object({
-    file_path: z.string().describe("File relative to the project root."),
-    old_string: z.string().describe("Exact text to replace; must be unique unless replace_all."),
-    new_string: z.string().describe("Replacement text."),
-    replace_all: z.boolean().default(false).describe("Replace every occurrence."),
+    file_path: z.string(),
+    old_string: z.string(),
+    new_string: z.string(),
+    replace_all: z.boolean().default(false),
   }),
   mutating: true,
   describe: (a) =>
@@ -119,8 +119,8 @@ export const editFile = defineTool({
 
 export const deleteTool = defineTool({
   name: "delete",
-  description: "Delete a file or directory.",
-  params: z.object({ file_path: z.string().describe("Path relative to the project root.") }),
+  description: "Delete a file or directory by relative path.",
+  params: z.object({ file_path: z.string() }),
   mutating: true,
   describe: (a) => `delete ${a.file_path}`,
   async run({ file_path }, { workspace, state }) {

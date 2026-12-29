@@ -7,26 +7,30 @@ import "../styles/sidebar-navigation.css";
 interface Props {
   client: LunaClient | null;
   plannerOpen: boolean;
+  automationsOpen: boolean;
   hidden: boolean;
   onPlanner: () => void;
+  onAutomations: () => void;
   onPlugins: (() => void) | null;
 }
 
 /** Считаем только действующие расписания, включая временно приостановленные. */
-function useScheduleCount(client: LunaClient | null) {
-  const [count, setCount] = useState<number | null>(null);
+function usePlannerSummary(client: LunaClient | null) {
+  const [summary, setSummary] = useState<Awaited<ReturnType<LunaClient["plannerSummary"]>> | null>(
+    null,
+  );
   useEffect(() => {
-    setCount(null);
-    if (!client?.scheduleCount) return;
+    setSummary(null);
+    if (!client?.plannerSummary) return;
     let revision = 0;
     const refresh = async () => {
       const current = ++revision;
       try {
-        const value = await client.scheduleCount();
-        if (current === revision) setCount(value);
+        const value = await client.plannerSummary();
+        if (current === revision) setSummary(value);
       } catch {
         // Ошибку загрузки показывает сам планировщик. Не выдаём её за пустой список.
-        if (current === revision) setCount(null);
+        if (current === revision) setSummary(null);
       }
     };
     void refresh();
@@ -36,11 +40,20 @@ function useScheduleCount(client: LunaClient | null) {
       window.removeEventListener("luna-planner-change", refresh);
     };
   }, [client]);
-  return count;
+  return summary;
 }
 
-export function SidebarNavigation({ client, hidden, plannerOpen, onPlanner, onPlugins }: Props) {
-  const count = useScheduleCount(client);
+export function SidebarNavigation({
+  client,
+  hidden,
+  plannerOpen,
+  automationsOpen,
+  onPlanner,
+  onAutomations,
+  onPlugins,
+}: Props) {
+  const summary = usePlannerSummary(client);
+  const count = summary?.count ?? null;
   const unavailable = !client ? "Нет связи с Luna" : undefined;
   return (
     <nav className="tasks__nav" aria-label="Разделы" aria-hidden={hidden || undefined}>
@@ -57,6 +70,18 @@ export function SidebarNavigation({ client, hidden, plannerOpen, onPlanner, onPl
         Планировщик
         {count !== null && <small>{count > 99 ? "99+" : count}</small>}
       </button>
+      {(summary?.automationsV1 || automationsOpen) && (
+        <button
+          type="button"
+          className="btn"
+          aria-current={automationsOpen ? "page" : undefined}
+          disabled={!client}
+          onClick={onAutomations}
+        >
+          <Icon name="automation" size={17} />
+          Автоматизации
+        </button>
+      )}
       <button
         type="button"
         className="btn"

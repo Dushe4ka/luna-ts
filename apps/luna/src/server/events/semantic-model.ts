@@ -37,7 +37,9 @@ const CHANGED = "Настройки чата изменились. Повтор�
 class ModelProblem extends EventProblem {}
 
 /** Сохраняем только суммы. assistant и turn_done изменили бы историю и текущий ход. */
-function account(session: Session, usage: Usage, price: number | null) {
+export function accountModelUsage(session: Session, usage: Usage, info: ModelInfo) {
+  if (!usage.input && !usage.output) return;
+  const price = cost(usage, info);
   session.log.transaction(() => {
     const saved = session.log.info(session.id)?.meta.semanticUsage;
     const previous = saved && typeof saved === "object" && "cost" in saved ? saved.cost : 0;
@@ -125,7 +127,7 @@ async function reply(provider: Provider, request: ModelRequest, session: Session
       request.signal.throwIfAborted();
     }
   } finally {
-    if (usage.input || usage.output) account(session, usage, cost(usage, info));
+    accountModelUsage(session, usage, info);
   }
   request.signal.throwIfAborted();
   if (invalid || !complete || !text.trim())

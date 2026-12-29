@@ -4,6 +4,7 @@ import { LunaClient } from "@luna/client";
 import type { AutomationDraft } from "@luna/protocol";
 import { AutomationsStore } from "@luna/react";
 import { fireEvent, render } from "@testing-library/react";
+import type { EditorTools } from "../../src/renderer/src/views/automation/Editor.tsx";
 import { Library } from "../../src/renderer/src/views/automation/Library.tsx";
 import { withDom } from "./setup.ts";
 
@@ -44,7 +45,15 @@ const draft: AutomationDraft = {
   },
 };
 const ids = Array.from({ length: 15 }, (_, i) => `a${i}`);
-async function fixture(selectedId: string | null = null) {
+async function fixture(
+  selectedId: string | null = null,
+  {
+    failPublish,
+    ...tools
+  }: Pick<EditorTools, "saveSelection" | "cards"> & {
+    failPublish?: boolean;
+  } = {},
+) {
   const calls: string[] = [];
   const writes: unknown[] = [];
   const client = new LunaClient({
@@ -114,7 +123,8 @@ async function fixture(selectedId: string | null = null) {
         return Response.json({
           items: body.automationIds.map((automationId: string) => ({ ...draft, automationId })),
         });
-      if (endpoint === "publish") return Response.json(ref(1));
+      if (endpoint === "publish")
+        return failPublish ? new Response(null, { status: 409 }) : Response.json(ref(1));
       throw Error("unexpected");
     },
   });
@@ -122,6 +132,10 @@ async function fixture(selectedId: string | null = null) {
   await store.sync();
   const ui = render(
     <Library
+      {...tools}
+      refreshCatalog={() => {
+        calls.push("refresh");
+      }}
       store={store}
       draft={draft}
       dirty
@@ -163,13 +177,47 @@ test("15 схем, выбор двух с отменой, открытый че�
     ],
   });
 });
+test("выделенное событие без каталога нельзя сохранить как личный блок", async () => {
+  const { ui, writes } = await fixture("start");
+  fireEvent.click(ui.getByText("Создать личный блок"));
+  expect(ui.queryByLabelText(/Из выделения/)).toBeNull();
+  expect(writes).toEqual([]);
+});
+test("триггер из каталога не попадает в форму даже при сохранении выделения", async () => {
+  const { ui, writes } = await fixture("end", {
+    saveSelection: true,
+    cards: [
+      {
+        type: "log",
+        version: 1,
+        trigger: true,
+        title: "Событие",
+        category: "MCP",
+        ports: ["out"],
+        requires: [],
+      },
+    ],
+  });
+  expect(ui.queryByLabelText(/Из выделения/)).toBeNull();
+  expect((ui.getByLabelText("Название блока") as HTMLInputElement).value).toBe("");
+  expect(ui.getByText("Сохранить блок в проекте").hasAttribute("disabled")).toBeTrue();
+  expect(writes).toEqual([]);
+});
+test("ошибка публикации оставляет выделение и не обновляет каталог", async () => {
+  const { ui, calls } = await fixture("end", { saveSelection: true, failPublish: true });
+  fireEvent.click(ui.getByText("Сохранить блок в проекте"));
+  await ui.findByText(/Не удалось сохранить шаг/);
+  expect(calls).toEqual(["publish"]);
+  expect((ui.getByLabelText(/Из выделения/) as HTMLInputElement).checked).toBeTrue();
+});
 test("создание по описанию сохраняет только личный блок", async () => {
-  const { ui, writes } = await fixture();
+  const { ui, writes, calls } = await fixture();
   fireEvent.click(ui.getByText("Создать личный блок"));
   fireEvent.input(ui.getByLabelText("Название блока"), { target: { value: " Сводка " } });
   fireEvent.input(ui.getByLabelText("Описание блока"), { target: { value: "Собрать итоги" } });
   fireEvent.click(ui.getByText("Сохранить блок в проекте"));
   await ui.findByText(/Блок сохранён/);
+  expect(calls).toEqual(["publish", "refresh"]);
   expect(writes).toEqual([
     {
       confirmed: true,
@@ -184,12 +232,13 @@ test("создание по описанию сохраняет только л�
 });
 test("выделение сохраняет входы и не меняет локальную схему", async () => {
   const before = structuredClone(draft);
-  const { ui, writes } = await fixture("end");
+  const { ui, writes, calls } = await fixture("end");
   fireEvent.click(ui.getByText("Создать личный блок"));
   fireEvent.click(ui.getByLabelText(/Из выделения/));
   fireEvent.input(ui.getByLabelText("Название блока"), { target: { value: "Результат" } });
   fireEvent.click(ui.getByText("Сохранить блок в проекте"));
   await ui.findByText(/Блок сохранён/);
+  expect(calls).toEqual(["publish", "refresh"]);
   expect(draft).toEqual(before);
   expect(writes[0]).toMatchObject({
     draft: {

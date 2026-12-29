@@ -120,6 +120,8 @@ export interface AutomationRunnerOptions {
   now: () => number;
   /** Синхронная проверка сохранённой версии, входа и полномочий сервера. */
   authorize: (run: RunSpec, step: StepState | null) => boolean;
+  /** Сверка уже записанных исходов без отправки, в транзакции восстановления. */
+  reconcileEffects?: (runId: string) => void;
   leaseMs?: number;
   maxRuns?: number;
 }
@@ -213,6 +215,7 @@ export class AutomationRunner {
       if (run?.status !== "paused" || !this.options.authorize(run, null)) return false;
       if (!tx.resume(runId, this.options.now(), this.options.maxRuns ?? 3)) return false;
       historyFor(this.runs)?.disarm(runId);
+      this.options.reconcileEffects?.(runId);
       return true;
     });
   }
@@ -397,13 +400,20 @@ export class AutomationRunner {
 
   recover(now: number): Recovery {
     if (!Number.isSafeInteger(now)) throw new LunaError("Некорректное время восстановления");
-    const expired = this.runs.write((tx) => {
+    const { rows, requeued, uncertain } = this.runs.write((tx) => {
       const rows = tx.expire(now);
       for (const ref of rows) historyFor(this.runs)?.disarm(ref.runId);
-      return rows;
+      const pending = rows.filter((r) => r.status === "uncertain");
+      const requeued = rows.length - pending.length;
+      if (!this.options.reconcileEffects) return { rows, requeued, uncertain: pending.length };
+      for (const runId of new Set(pending.map((r) => r.runId)))
+        this.options.reconcileEffects(runId);
+      const uncertain = pending.filter(
+        (r) => this.runs.step(r.runId, r.stepId)?.status === "uncertain",
+      ).length;
+      return { rows, requeued, uncertain };
     });
-    for (const ref of expired) this.runs.signals.release(ref)?.abort();
-    const uncertain = expired.filter((ref) => ref.status === "uncertain").length;
-    return { requeued: expired.length - uncertain, uncertain };
+    for (const ref of rows) this.runs.signals.release(ref)?.abort();
+    return { requeued, uncertain };
   }
 }

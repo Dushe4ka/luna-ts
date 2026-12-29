@@ -21,6 +21,7 @@ import { useTheme } from "../theme.ts";
 import { type DecisionButton, DecisionRow, handleButtonKey } from "./buttons.tsx";
 import { useModalKeys } from "./layer.tsx";
 import { ReviewModal } from "./management.tsx";
+import { QuestionModal } from "./question.tsx";
 
 /** Подсказка поля правки и отказ на пустую команду — дословно Python. */
 export const EDIT_HINT = "Enter — выполнить изменённую команду · Esc — назад";
@@ -82,10 +83,19 @@ function estimateRows(body: string, width: number): number {
 /** Модалка подтверждения; `onDecide` получает решение в форме провода. */
 interface ApprovalProps {
   request: ApprovalRequest;
+  sending?: boolean;
   onDecide(d: WireDecision): void;
 }
 
 export function ApprovalModal(props: ApprovalProps): ReactNode {
+  if (props.request.name === "ask_user")
+    return (
+      <QuestionModal
+        sending={!!props.sending}
+        args={props.request.args}
+        onDecide={props.onDecide}
+      />
+    );
   // Только сервер видит итоговое условие, источник и адресата частичной правки.
   if (props.request.name === "change_schedule") {
     return (

@@ -19,13 +19,16 @@ import {
   AutomationTrigger,
   type AutomationValue,
   totalTokens,
+  transformFor,
 } from "@luna/protocol";
 import type { ServerState } from "../app.ts";
 import { aiTypes } from "./ai-dispatch.ts";
+import { checkApproval, previewApproval } from "./approval.ts";
 import { extensionDefinitions } from "./catalog.ts";
 import { AutomationControl } from "./control.ts";
 import { resolveUnknownEffect } from "./effects.ts";
 import { expand } from "./expand.ts";
+import { LocalError } from "./failures.ts";
 import {
   binding,
   type DebugAccess,
@@ -34,8 +37,12 @@ import {
   requireCurrent,
 } from "./fixtures.ts";
 import { interruptedPath } from "./interrupted.ts";
+import { localData } from "./local.ts";
 import { InvalidModelResponse, type TypedOutput } from "./model.ts";
 import { fingerprint } from "./model-cache.ts";
+import { runScript, validateScript } from "./script.ts";
+import { executeRecords } from "./tables.ts";
+import { runTransform } from "./transforms.ts";
 import { retryObservedFile } from "./workspace.ts";
 
 const actions = [
@@ -342,9 +349,31 @@ export class AutomationDebug {
       state && graph.nodes.some((n) => n.type.startsWith("action."))
         ? extensionDefinitions(state, ctx.sessionId)
         : [];
-    const plan = compileAutomation(graph, automationCatalog(extra));
+    // Старые схемы хранят model@1. Подмена нужна только компилятору,
+    // исходные узлы и привязка пробы к версии остаются неизменными.
+    const compatible = graph.nodes.some((n) => n.type === "model" && n.version === 1)
+      ? {
+          ...graph,
+          nodes: graph.nodes.map((n) =>
+            n.type === "model" && n.version === 1 ? { ...n, type: "ai" } : n,
+          ),
+        }
+      : graph;
+    const plan = compileAutomation(compatible, automationCatalog(extra));
     if (Array.isArray(plan)) invalid("invalid_graph");
-    if (req.action === "check") return { id: "check", status: "checked", steps: [] };
+    if (req.action === "check") {
+      for (const node of graph.nodes) {
+        try {
+          if (node.type === "script") validateScript(node);
+          if (node.type === "approval") checkApproval(node, state, ctx.sessionId);
+        } catch {
+          if (node.type === "script")
+            throw new AutomationStoreError(422, "invalid_script", "config.code", node.nodeId);
+          throw new AutomationStoreError(422, "invalid_approval", "config", node.nodeId);
+        }
+      }
+      return { id: "check", status: "checked", steps: [] };
+    }
     if (req.id && (req.read || req.source || req.input || req.sample)) invalid();
     const nodes = new Map(graph.nodes.map((n) => [n.nodeId, n]));
     if (req.model) {
@@ -383,7 +412,9 @@ export class AutomationDebug {
     if (req.action === "pin" || req.action === "unpin") {
       const target = req.target ?? invalid();
       if (req.action === "pin") {
-        const step = s.steps.findLast((t) => t.nodeId === target);
+        // Поздняя ветка закрытого join не выдаёт нового результата.
+        const join = nodes.get(target)?.type === "join";
+        const step = s.steps.findLast((t) => t.nodeId === target && (!join || t.value !== null));
         if (!step) invalid("missing_sample");
         this.fixtures.save(ctx, target, step.value, s.id, s.origin);
       } else this.fixtures.remove(ctx, target);
@@ -522,7 +553,52 @@ export class AutomationDebug {
       simulated = false;
     }
     if (s.closed) conflict();
-    const route = s.control.route(lease, node, s.plan, inputs, value, "out");
+    // В пробе не открываем путь. Реальное наблюдение уже проверено через read().
+    if (node.type === "read" && node.config.as !== "file") {
+      const text = inputs.text ?? step.input.fields.text;
+      if (node.config.extract === "amount") {
+        // Чистое преобразование использует тот же разбор рублей и копеек, что и read.
+        const amount = inputs.amount ?? step.input.fields.amount;
+        try {
+          value = localData(
+            {
+              node: { ...node, type: "transform" },
+              input: step.input,
+              inputs: amount === undefined ? { text: text ?? "" } : { row: { Сумма: amount } },
+            },
+            { preview: true },
+          );
+        } catch (error) {
+          if (error instanceof LocalError)
+            throw new AutomationStoreError(422, error.code, "amount", node.nodeId);
+          throw error;
+        }
+      } else value = { ...inputs, text: typeof text === "string" ? text : "" };
+    }
+    if (["transform", "calculate", "template", "log"].includes(node.type)) {
+      value = localData({ node, inputs, input: step.input }, { preview: true });
+    }
+    if (node.type === "script") {
+      value = { value: runScript(node, inputs) };
+      simulated = false;
+    }
+    if (transformFor(node.type)) {
+      value = runTransform(node, inputs);
+      simulated = false;
+    }
+    if (node.type === "records")
+      value = this.opts.log.automationStore((db) =>
+        executeRecords(db, { ownerId: "preview", projectId: "preview" }, node, inputs, true),
+      );
+    const approval = node.type === "approval" ? previewApproval(node, inputs) : undefined;
+    const route = s.control.route(
+      lease,
+      node,
+      s.plan,
+      inputs,
+      approval ?? value,
+      approval?.decision ?? "out",
+    );
     s.steps.push({
       stepId: step.stepId,
       nodeId: node.nodeId,

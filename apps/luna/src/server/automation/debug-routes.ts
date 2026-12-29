@@ -197,7 +197,8 @@ export function automationDebugRoutes(
       }
       return c.json(await debug.preview(req, { ...scope, ...access }));
     } catch (e) {
-      if (e instanceof AutomationStoreError) return c.json({ error: e.code }, e.status);
+      if (e instanceof AutomationStoreError)
+        return c.json({ error: e.code, nodeId: e.nodeId, field: e.field }, e.status);
       return c.json({ error: "invalid_request" }, 422);
     }
   }

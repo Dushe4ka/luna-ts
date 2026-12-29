@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   Agent,
   type AgentOptions,
+  askUser,
   buildContext,
   type CatalogEntries,
   Compactor,
@@ -36,6 +37,7 @@ import {
   messageText,
   type TurnEvent,
   TurnEvent as TurnEventSchema,
+  toolResultsMessage,
   userMessage,
 } from "@luna/protocol";
 import { z } from "zod";
@@ -324,6 +326,32 @@ describe("Compactor", () => {
     for (let i = 0; i < 3; i++) expect(await all(c.maybeCompact(a, session))).toEqual([]);
   });
 
+  test("сводка получает ответ ask_user целиком или сохраняет исходную историю", async () => {
+    const s = Session.create(log, ws.root);
+    const body = JSON.stringify({ answers: [`${"а".repeat(3000)} СТОП`] });
+    s.append("turn_started", { turn_id: "t" });
+    s.append("assistant", { message: FakeProvider.call("ask_user", { question: "Что?" }, "q") });
+    s.append("tool_results", {
+      message: toolResultsMessage([
+        {
+          type: "tool_result",
+          name: "ask_user",
+          call_id: "q",
+          content: [{ type: "text", text: body }],
+          is_error: false,
+        },
+      ]),
+    });
+    const provider = new FakeProvider([FakeProvider.text("summary")]);
+    const compactor = new Compactor({ keepTurns: 0 });
+    const events = await all(compactor.compact(makeAgent(provider, { window: 1024 }), s));
+    expect(events.at(-1)).toMatchObject({ event: "notice", level: "warn" });
+    expect(provider.requests).toHaveLength(0);
+    expect(s.entries()).toHaveLength(2);
+    await all(compactor.compact(makeAgent(provider), s));
+    expect(sentText(provider)).toContain(body);
+  });
+
   // test_oversized_transcript_is_trimmed
   test("an oversized transcript is trimmed", async () => {
     const summarizer = new FakeProvider([FakeProvider.text("SUMMARY")]);
@@ -538,6 +566,40 @@ const overflowText =
 const overflow = () => new ProviderError(overflowText, "context_length", 400);
 
 describe("context overflow recovery", () => {
+  test.each([false, true])(
+    "ask_user без вложений сохраняет ответ при переполнении (отказ провайдера %s)",
+    async (rejected) => {
+      const s = Session.create(log, ws.root);
+      const reply = `${"я".repeat(2990)} НЕ УДАЛЯТЬ`;
+      const main = new FakeProvider([
+        FakeProvider.call("ask_user", { question: "Что сделать?" }),
+        [overflow()],
+        FakeProvider.text("unexpected"),
+      ]);
+      const agent = makeAgent(
+        main,
+        { window: rejected ? 100_000 : 1024 },
+        { tools: [askUser], maxTokens: 256, compactor: new Compactor({ keepTurns: 0 }) },
+      );
+      const events: TurnEvent[] = [];
+      for await (const event of agent.run(s, { text: "go" })) {
+        events.push(event);
+        if (event.event === "approval_needed") {
+          for (const request of event.value.action_requests)
+            s.decide(request.call_id, { type: "edit", args: { answers: [reply] } });
+        }
+      }
+      expect(events.at(-1)).toMatchObject({
+        event: "error",
+        kind: "context_length",
+        message: expect.stringContaining("Ответ не помещается"),
+      });
+      expect(main.requests).toHaveLength(rejected ? 2 : 1);
+      expect(JSON.stringify(s.messages())).toContain(reply);
+      if (rejected) expect(JSON.stringify(main.requests[1]?.messages)).toContain(reply);
+    },
+  );
+
   test("extracts only credible token counts, including LiteLLM's misspelled label", () => {
     expect(contextSizes(overflowText)).toEqual({ requested: 102010, window: 88832 });
     expect(contextSizes(overflowText.replace("88832", "0"))).toBeNull();

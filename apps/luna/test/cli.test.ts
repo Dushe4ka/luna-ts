@@ -35,10 +35,11 @@ import { PROVIDERS } from "../src/config/providers.ts";
 import { existingAction, initPrompt } from "../src/extensions/initgen.ts";
 import { createApp, type LunaApp, shutdown } from "../src/server/app.ts";
 import { keyFingerprint } from "../src/server/auth.ts";
+import { decideFromChannel } from "../src/server/channel-decisions.ts";
 import { makeSessionBuild } from "../src/server/runtime.ts";
 import { makeTrustCheck } from "../src/server/trust.ts";
 import { dbPath as appDbPath } from "../src/store.ts";
-import { type Served, serve, until } from "./support/server.ts";
+import { makeApp, type Served, serve, until } from "./support/server.ts";
 import { bunScript } from "./support/shellcmd.ts";
 
 const HAS_GIT = Bun.which("git") !== null;
@@ -1704,5 +1705,324 @@ esac
         }
       },
     );
+  }
+});
+
+test("ask_user в --no-server спрашивает только в терминале и не меняет права", async () => {
+  for (const isTty of [true, false]) {
+    const provider = new FakeProvider([
+      FakeProvider.call("ask_user", { question: "Какая ветка?", options: ["main", "dev"] }),
+      FakeProvider.text("Готово"),
+    ]);
+    const asked: string[] = [];
+    expect(
+      await main(["run", "--no-server", "Проверь"], {
+        ...deps,
+        isTty,
+        makeProvider: () => provider,
+        ask: async (prompt) => {
+          asked.push(prompt);
+          return "2";
+        },
+      }),
+    ).toBe(0);
+    expect(provider.requests[0]?.tools.some((t) => t.name === "ask_user")).toBe(isTty);
+    expect(asked.length).toBe(isTty ? 1 : 0);
+    if (isTty) expect(JSON.stringify(provider.requests[1]?.messages.at(-1))).toContain("dev");
+  }
+});
+
+test("ask_user · CLI через локальный обработчик передаёт только ответ или пропуск", async () => {
+  const provider = new FakeProvider([
+    FakeProvider.call("ask_user", { question: "Формат?", options: ["CSV"] }, "first"),
+    FakeProvider.call("ask_user", { question: "Ещё?" }, "second"),
+    FakeProvider.text("Итог"),
+  ]);
+  const env = deps.env;
+  const app = createApp({
+    token: "test",
+    env,
+    trustCheck: makeTrustCheck(env),
+    build: makeSessionBuild({ env, providerFactory: () => provider }),
+  });
+  const responses = ["always", ""];
+  try {
+    const exit = await main(["run", "Тест"], {
+      ...deps,
+      env,
+      isTty: true,
+      ask: async () => responses.shift() ?? Promise.reject(Error("лишний ввод")),
+      connect: async () => ({ url: "http://luna.invalid", token: "test" }),
+      fetch: async (url, init) => app.request(url, init),
+    });
+    expect(exit).toBe(0);
+    expect(responses).toHaveLength(0);
+    expect(stdout.join("")).toBe("Итог\n");
+    expect(stderr.join("")).toContain("Формат?");
+    expect(JSON.stringify(provider.requests[1]?.messages.at(-1))).toContain("always");
+    expect(JSON.stringify(provider.requests[2]?.messages.at(-1))).toContain("skipped");
+  } finally {
+    await shutdown(app);
+  }
+});
+
+test("ask_user · ответ из Telegram освобождает CLI для следующего вопроса с тем же ID модели", async () => {
+  const provider = new FakeProvider([
+    FakeProvider.call("ask_user", { question: "Имя?" }, "same"),
+    FakeProvider.call("ask_user", { question: "Город?" }, "same"),
+    FakeProvider.text("Готово"),
+  ]);
+  const env = { ...deps.env, HOME: dir };
+  const built: string[] = [];
+  const app = makeApp(env, { built, wrap: () => provider });
+  const calls: string[] = [];
+  const inputs: string[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const exit = await main(["run", "Анкета"], {
+      ...deps,
+      env,
+      isTty: true,
+      makeProvider: () => provider,
+      connect: async () => ({ url: "http://luna.invalid", token: "t" }),
+      fetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith("/approve") || path.endsWith("/cancel")) calls.push(path);
+        return app.request(url, init);
+      },
+      ask: async (_, signal) => {
+        if (inputs.length) {
+          inputs.push("город");
+          return "Омск";
+        }
+        inputs.push("имя");
+        const session = app.state.runtimes.peek(built[0] ?? "")?.session;
+        const id = session?.pendingApprovals()[0];
+        if (!session || !id || !signal) throw Error("Нет открытого вопроса");
+        decideFromChannel(session, id, { type: "edit", args: { answers: ["Анна"] } });
+        return new Promise<string>((resolve, reject) => {
+          timer = setTimeout(() => resolve("запоздалый ответ"), 1000);
+          signal.addEventListener(
+            "abort",
+            () => {
+              inputs.push("закрыт");
+              reject(Error("вопрос закрыт"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    expect(exit).toBe(0);
+    expect(inputs).toEqual(["имя", "закрыт", "город"]);
+    expect(calls).toEqual([`/sessions/${built[0]}/approve`]);
+    expect(stdout.join("")).toBe("Готово\n");
+    expect(JSON.stringify(provider.requests[1]?.messages.at(-1))).toContain("Анна");
+    expect(JSON.stringify(provider.requests[2]?.messages.at(-1))).toContain("Омск");
+  } finally {
+    clearTimeout(timer);
+    await shutdown(app);
+  }
+});
+
+test("ask_user · поздний HTTP-ответ не снимает следующий вопрос, EOF отменяет ход", async () => {
+  const env = { ...deps.env, HOME: dir };
+  const app = makeApp(env, {
+    default: [
+      FakeProvider.call("ask_user", { question: "Первый?" }),
+      FakeProvider.call("ask_user", { question: "Второй?" }),
+    ],
+  });
+  const delayed = Promise.withResolvers<void>();
+  let asked = 0;
+  let cancels = 0;
+  let closed = false;
+  try {
+    const exit = await main(["run", "Тест"], {
+      ...deps,
+      env,
+      isTty: true,
+      connect: async () => ({ url: "http://luna.invalid", token: "t" }),
+      fetch: async (url, init) => {
+        const response = await app.request(url, init);
+        if (url.endsWith("/approve")) {
+          await delayed.promise;
+          return Response.json({ error: "approval expired" }, { status: 404 });
+        }
+        if (url.endsWith("/cancel")) cancels++;
+        return response;
+      },
+      ask: async (_, signal) => {
+        if (++asked === 1) return "ответ";
+        signal?.addEventListener(
+          "abort",
+          () => {
+            closed = true;
+          },
+          { once: true },
+        );
+        delayed.resolve();
+        await Bun.sleep(0);
+        throw Error("EOF");
+      },
+    });
+    expect(exit).toBe(130);
+    expect(asked).toBe(2);
+    expect(closed).toBe(true);
+    expect(cancels).toBe(1);
+    expect(stderr.join("")).not.toContain("approval not delivered");
+  } finally {
+    delayed.resolve();
+    await shutdown(app);
+  }
+});
+
+describe("ask_user · жизненный цикл ввода в SSE", () => {
+  const question = (id: string) => ({
+    event: "approval_needed",
+    value: { action_requests: [{ call_id: id, name: "ask_user", args: { question: id } }] },
+  });
+  const finished = (id: string, name = "ask_user") => ({
+    event: "tool_finished",
+    call_id: id,
+    name,
+    ok: true,
+    detail: "",
+    duration: 0,
+  });
+  const done = { event: "turn_done", usage: emptyUsage(), cost: null, stop_reason: "end" };
+
+  function stream(events: object[]) {
+    const posts: string[] = [];
+    deps.isTty = true;
+    deps.env.HOME = dir;
+    deps.connect = async () => ({ url: "http://luna.invalid", token: "test" });
+    deps.fetch = async (url) => {
+      const path = new URL(url).pathname;
+      if (path === "/sessions") return Response.json({ id: "s" });
+      if (path === "/sessions/s/messages")
+        return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      posts.push(path);
+      return Response.json({ cancelled: true });
+    };
+    return posts;
+  }
+
+  for (const event of ["tool_started", "tool_finished"]) {
+    test(`решение другого клиента через ${event} освобождает ввод для ask_user`, async () => {
+      const action = {
+        call_id: "w",
+        name: "write_file",
+        args: { file_path: "test", content: "x" },
+      };
+      const posts = stream([
+        { event: "approval_needed", value: { action_requests: [action] } },
+        event === "tool_started"
+          ? { event, ...action, args_preview: "test" }
+          : { ...finished("w", action.name), ok: false },
+        question("Формат?"),
+        finished("Формат?"),
+        done,
+      ]);
+      const inputs: string[] = [];
+      deps.ask = (prompt, signal) =>
+        new Promise<string>((resolve) => {
+          inputs.push(prompt);
+          signal?.addEventListener("abort", () => resolve("поздно"), { once: true });
+        });
+      expect(await main(["run", "Тест"], deps)).toBe(0);
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toContain("Ваш ответ");
+      expect(posts).toEqual([]);
+    });
+  }
+
+  test("503 при отправке ответа завершает CLI и отменяет ожидающий ход", async () => {
+    const posts = stream([]);
+    const fallback = deps.fetch;
+    if (!fallback) throw Error("Нет подмены fetch");
+    deps.ask = async () => "CSV";
+    let aborted = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    deps.fetch = async (url, init) => {
+      if (url.endsWith("/messages")) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const data = `data: ${JSON.stringify(question("Формат?"))}\n\n`;
+              controller.enqueue(new TextEncoder().encode(data));
+              // Сервер ждёт решения. Ограничиваем ожидание при регрессии.
+              timer = setTimeout(() => controller.close(), 1000);
+              init.signal?.addEventListener("abort", () => {
+                aborted = true;
+                controller.close();
+              });
+            },
+          }),
+        );
+      }
+      if (url.endsWith("/approve")) {
+        posts.push(new URL(url).pathname);
+        return Response.json({ error: "unavailable" }, { status: 503 });
+      }
+      return fallback(url, init);
+    };
+    try {
+      expect(await main(["run", "Тест"], deps)).toBe(1);
+      expect(aborted).toBe(true);
+      expect(posts).toEqual(["/sessions/s/approve", "/sessions/s/cancel"]);
+      expect(stderr.join("")).toContain("503");
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  test("чужой tool_finished не мешает вводу, запоздалый ответ не отправляется", async () => {
+    const posts = stream([
+      question("a"),
+      question("b"),
+      finished("b"),
+      finished("a", "read_file"),
+      finished("a"),
+      done,
+    ]);
+    const inputs: AbortSignal[] = [];
+    const states: boolean[] = [];
+    deps.ask = (_, signal) =>
+      new Promise<string>((resolve) => {
+        if (!signal) throw Error("Нет сигнала");
+        inputs.push(signal);
+        signal.addEventListener("abort", () => resolve("поздно"), { once: true });
+      });
+    deps.out = (text) => {
+      if (JSON.parse(text).event === "tool_finished") states.push(inputs[0]?.aborted ?? false);
+    };
+    expect(await main(["run", "--json", "Тест"], deps)).toBe(0);
+    expect(inputs).toHaveLength(1);
+    expect(states).toEqual([false, false, true]);
+    expect(posts).toEqual([]);
+  });
+
+  for (const dropped of [false, true]) {
+    test(`закрывает ввод без tool_finished при ${dropped ? "обрыве" : "завершении"} потока`, async () => {
+      const posts = stream(dropped ? [question("q")] : [question("q"), done]);
+      let aborted = 0;
+      deps.ask = (_, signal) =>
+        new Promise<string>((_, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              aborted++;
+              reject(Error("ввод закрыт"));
+            },
+            { once: true },
+          );
+        });
+      const before = process.listenerCount("SIGINT");
+      expect(await main(["run", "Тест"], deps)).toBe(dropped ? 1 : 0);
+      expect(aborted).toBe(1);
+      expect(posts).toEqual(dropped ? ["/sessions/s/cancel"] : []);
+      expect(process.listenerCount("SIGINT")).toBe(before);
+    });
   }
 });

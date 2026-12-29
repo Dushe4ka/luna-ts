@@ -27,6 +27,7 @@ export const VALID_TOOLS: ReadonlySet<string> = new Set([
 ]);
 /** Никогда не даётся субагенту: без делегирования и правки расширений (глубина 1). */
 export const CHILD_FORBIDDEN: ReadonlySet<string> = new Set([
+  "ask_user",
   "delegate",
   "apply_assignment",
   "task",

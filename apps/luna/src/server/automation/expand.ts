@@ -117,6 +117,8 @@ export function expand(
           "web",
           "telegram",
           "signal",
+          "webhook",
+          "form",
         ].includes(n.type)
       )
         invalid();

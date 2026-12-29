@@ -83,6 +83,7 @@ export * from "./store/projects.ts";
 export * from "./store/sessions.ts";
 export * from "./store/sqlite.ts";
 export * from "./subagents/index.ts";
+export * from "./tools/ask-user.ts";
 export * from "./tools/base.ts";
 export * from "./tools/builtin.ts";
 export * from "./tools/files.ts";

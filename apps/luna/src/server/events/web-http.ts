@@ -180,6 +180,7 @@ export async function fetchPublic(
   headers: Headers,
   signal: AbortSignal,
   allowUrl: ScanOptions["allowUrl"],
+  write?: { method: "POST" | "PUT" | "PATCH" | "DELETE"; body?: string; submit: () => boolean },
 ) {
   url = sourceUrl(url.href);
   signal.throwIfAborted();
@@ -200,8 +201,11 @@ export async function fetchPublic(
 
   signal.throwIfAborted();
   headers.set("host", url.host);
+  // Фиксируем отправку только после проверки DNS, непосредственно перед fetch.
+  if (write && !write.submit()) throw new EventProblem(FORBIDDEN);
   return directFetch(fetch, target.href, {
-    method: "GET",
+    method: write?.method ?? "GET",
+    ...(write?.body === undefined ? {} : { body: write.body }),
     headers,
     credentials: "omit",
     keepalive: false,

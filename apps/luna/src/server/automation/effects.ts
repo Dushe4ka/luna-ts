@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   AutomationEffects,
+  type AutomationLease,
   type EffectDecision,
   type EffectReceipt,
   type EventLog,
@@ -48,20 +49,35 @@ export class AutomationDelivery {
     private readonly actions: DeliveryActions,
   ) {}
   async submit(action: AutomationAction): Promise<EffectReceipt> {
+    const finish = await this.dispatch(action);
+    return finish();
+  }
+  /** Для шага вызывающий фиксирует результат в транзакции завершения шага. */
+  async dispatch(action: AutomationAction, lease?: AutomationLease) {
     const key = automationEffectKey(action);
-    const { receipt, fresh } = this.store.begin(key, action.sessionId, digest(action.payload), () =>
-      this.actions.current(action),
+    const { receipt, fresh } = this.store.begin(
+      key,
+      action.sessionId,
+      digest(action.payload),
+      () => this.actions.current(action),
+      lease,
     );
-    if (!fresh) return receipt;
+    if (!fresh) return () => receipt;
     let state: "confirmed" | "rejected" | "unknown" = "unknown";
     try {
-      const status = await this.actions.send(action);
-      if (this.actions.current(action)) state = status;
+      state = await this.actions.send(action);
     } catch {
       // A transport interruption after submission is ambiguous. Do not resend on recovery.
     }
-    this.store.finish(receipt, state);
-    return this.store.read(key) ?? { ...receipt, state: "unknown" };
+    return (): EffectReceipt => {
+      try {
+        if (!this.actions.current(action)) state = "unknown";
+      } catch {
+        state = "unknown";
+      }
+      this.store.finish(receipt, state);
+      return this.store.read(key) ?? { ...receipt, state: "unknown" };
+    };
   }
   reconcile(action: AutomationAction) {
     if (!this.actions.current(action)) throw new Error("revoked");

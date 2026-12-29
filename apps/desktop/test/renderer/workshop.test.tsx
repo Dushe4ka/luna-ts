@@ -1462,7 +1462,10 @@ describe("навигация из панели чатов", () => {
     const first = Promise.withResolvers<number>();
     let reads = 0;
     let lists = 0;
-    fake.client.scheduleCount = async () => (++reads === 1 ? first.promise : 3);
+    fake.client.plannerSummary = async () => ({
+      automationsV1: ++reads === 1,
+      count: reads === 1 ? await first.promise : 3,
+    });
     fake.client.planner = async () => {
       lists++;
       return { tasks: [], history: [] };
@@ -1478,10 +1481,80 @@ describe("навигация из панели чатов", () => {
     });
     await act(async () => first.resolve(1));
     expect(button.querySelector("small")?.textContent).toBe("3");
+    expect(view.queryByRole("button", { name: "Автоматизации" })).toBeNull();
     expect(lists).toBe(0);
     view.unmount();
     window.dispatchEvent(new Event("luna-planner-change"));
     expect(reads).toBe(2);
+  });
+
+  test("Автоматизации доступны рядом с Плагинами без создания чата и чтения расписаний", async () => {
+    const fake = fakeClient([]);
+    const { bridge } = fakeBridge();
+    fake.client.plannerSummary = async () => ({ count: 0, automationsV1: true });
+    let lists = 0;
+    fake.client.planner = async () => {
+      lists++;
+      return { tasks: [], history: [] };
+    };
+    const view = render(
+      <Workshop client={fake.client} bridge={bridge} scheduler={syncScheduler} />,
+    );
+    const nav = within(view.getByRole("navigation", { name: "Разделы" }));
+    const button = await nav.findByRole("button", { name: "Автоматизации" });
+    expect(button.nextElementSibling).toBe(nav.getByRole("button", { name: "Плагины" }));
+    fireEvent.click(button);
+    await view.findByRole("heading", { name: "Автоматизации" });
+    expect(button.getAttribute("aria-current")).toBe("page");
+    expect(nav.getByRole("button", { name: "Планировщик" }).hasAttribute("aria-current")).toBe(
+      false,
+    );
+    expect(fake.calls.personal).toBe(0);
+    expect(lists).toBe(0);
+    fireEvent.click(view.getByRole("button", { name: "К чату" }));
+    expect(button.hasAttribute("aria-current")).toBe(false);
+  });
+
+  test("Автоматизации открывают только выбранную область и игнорируют поздний ответ проекта", async () => {
+    const { client, calls, stream } = fakeClient([project(SHOP, "shop")]);
+    const { bridge } = fakeBridge();
+    const pending = Promise.withResolvers<void>();
+    const reads: string[] = [];
+    client.plannerSummary = async () => ({ count: 0, automationsV1: true });
+    client.automationScope = async (input) => {
+      if (input.kind === "project") await pending.promise;
+      return {
+        kind: input.kind,
+        workdir: input.kind === "project" ? input.workdir : PERSONAL,
+        sessionId: `auto_${input.kind}`,
+        legacy: [],
+      };
+    };
+    Object.assign(client, {
+      automations: (sessionId: string) => ({
+        sessionId,
+        snapshot: async () => {
+          reads.push(sessionId);
+          return { seq: 0, items: [] };
+        },
+        events: (_: number, signal: AbortSignal) => channel().iterate(signal),
+      }),
+    });
+    const view = render(<Workshop client={client} bridge={bridge} scheduler={syncScheduler} />);
+    stream.push({ event: "snapshot", sessions: [task("a", SHOP, "idle")] });
+    await settle();
+    fireEvent.click(view.getByRole("button", { name: "Автоматизации" }));
+    const select = await view.findByRole("combobox", { name: "Область автоматизаций" });
+    expect((select as HTMLSelectElement).value).toBe(SHOP);
+    fireEvent.change(select, { target: { value: "personal" } });
+    await settle();
+    await act(async () => pending.resolve());
+    expect(reads).toEqual(["auto_personal"]);
+    expect(view.getByRole("button", { name: "Новый сценарий" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+    expect(calls.personal).toBe(0);
+    expect(calls.createSession).toEqual([]);
   });
 
   test("планировщик заменяет чат и правую панель, оба возврата сохраняют черновик и фокус", async () => {

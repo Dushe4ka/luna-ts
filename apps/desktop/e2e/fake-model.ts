@@ -316,6 +316,207 @@ function decide(body: Json): Reply {
   if (tools.includes("ping")) return { tool: "ping", args: {} };
   const user = [...messages].reverse().find((m) => m.role === "user");
   const said = textOf(user?.content);
+  if (
+    !tools.length &&
+    said.startsWith("{") &&
+    said.includes("Следи за новыми PDF в папке «Договоры»")
+  ) {
+    const { message } = JSON.parse(said);
+    if (message !== "В Luna")
+      return {
+        text: JSON.stringify({
+          reply:
+            "В закрытом контуре Telegram недоступен. Могу отправить уведомление в чат Luna или сохранить результат в журнале.",
+          question: {
+            question: "Куда сообщить о договоре?",
+            options: ["В Luna", "В журнал"],
+            multiple: false,
+          },
+        }),
+      };
+    return {
+      text: JSON.stringify({
+        reply:
+          "Для каждого нового PDF Луна проверит сумму договора. Если она **выше 500 000 ₽**, вы получите уведомление в Luna.",
+        proposal: {
+          title: "Проверка договоров",
+          changes: [
+            "Отслеживание новых PDF в папке «Договоры»",
+            "Проверка суммы и уведомление в Luna",
+          ],
+          content: {
+            schemaVersion: 1,
+            settings: {},
+            permissions: [],
+            dependencies: [],
+            graph: {
+              nodes: [
+                {
+                  nodeId: "files",
+                  type: "file",
+                  label: "Новый PDF",
+                  version: 1,
+                  config: { folder: "Договоры", pattern: "*.pdf", event: "created" },
+                  inputs: {},
+                },
+                {
+                  nodeId: "doc",
+                  type: "read",
+                  label: "Найти сумму",
+                  version: 1,
+                  config: { sourceId: "files", extract: "amount" },
+                  inputs: {},
+                },
+                {
+                  nodeId: "check",
+                  type: "if",
+                  label: "Выше порога",
+                  version: 1,
+                  config: {},
+                  inputs: { condition: { kind: "expression", text: "{{doc.amount > 500000}}" } },
+                },
+                {
+                  nodeId: "send",
+                  type: "notify",
+                  label: "Уведомить",
+                  version: 1,
+                  config: { target: "chat", text: "Сумма договора выше порога" },
+                  inputs: {},
+                },
+              ],
+              edges: [
+                { from: { nodeId: "files" }, to: { nodeId: "doc" } },
+                { from: { nodeId: "doc" }, to: { nodeId: "check" } },
+                { from: { nodeId: "check", port: "yes" }, to: { nodeId: "send" } },
+              ],
+            },
+          },
+        },
+      }),
+    };
+  }
+  if (!tools.length && said.startsWith("{") && said.includes("Выбери поля журнала D9.4")) {
+    const { message } = JSON.parse(said);
+    return {
+      text: JSON.stringify(
+        message.startsWith("Выбери поля журнала D9.4")
+          ? {
+              reply: "Можно указать несколько полей.",
+              question: {
+                question: "Что записать в журнал?",
+                options: ["Номер договора", "Сумма", "Дата подписания"],
+                multiple: true,
+              },
+            }
+          : { reply: `Поля журнала: ${message}` },
+      ),
+    };
+  }
+  if (!tools.length && said.startsWith("{") && said.includes("Подготовь схему журнала D9.4")) {
+    const data = JSON.parse(said);
+    return {
+      text: JSON.stringify(
+        data.message === "Вручную"
+          ? {
+              reply: "Проверьте шаги.",
+              proposal: {
+                title: "Мой журнал",
+                changes: ["Добавлен ручной запуск и запись в журнал"],
+                content: {
+                  schemaVersion: 1,
+                  settings: {},
+                  permissions: [],
+                  dependencies: [],
+                  graph: {
+                    nodes: [
+                      { nodeId: "start", type: "manual", version: 1, config: {}, inputs: {} },
+                      {
+                        nodeId: "journal",
+                        type: "log",
+                        version: 1,
+                        config: { text: "Проверено" },
+                        inputs: {},
+                      },
+                    ],
+                    edges: [{ from: { nodeId: "start" }, to: { nodeId: "journal" } }],
+                  },
+                },
+              },
+            }
+          : {
+              reply: "Уточните запуск",
+              question: { question: "Когда запускать запись?", options: ["Вручную", "По времени"] },
+            },
+      ),
+    };
+  }
+  if (said.includes("Автоматизируй проверку документов D9.4")) {
+    if (last?.role !== "tool" && tools.includes("ask_user"))
+      return {
+        tool: "ask_user",
+        id: "ask_folder",
+        args: { question: "Где искать новые документы?", options: ["Входящие", "Архив"] },
+      };
+    if (
+      last?.tool_call_id === "ask_folder" &&
+      tools.includes("suggest_automation") &&
+      textOf(last.content).includes("Входящие")
+    ) {
+      const node = { version: 1, inputs: {} };
+      return {
+        tool: "suggest_automation",
+        id: "suggest_files",
+        args: {
+          title: "Разбор документов",
+          summary: "Когда во входящих появится PDF, сообщить в этот чат.",
+          content: {
+            schemaVersion: 1,
+            settings: {},
+            permissions: [],
+            dependencies: [],
+            graph: {
+              nodes: [
+                {
+                  ...node,
+                  nodeId: "files",
+                  type: "file",
+                  label: "Новый PDF",
+                  config: { folder: "Входящие", pattern: "*.pdf" },
+                },
+                {
+                  ...node,
+                  nodeId: "alert",
+                  type: "notify",
+                  label: "В Luna",
+                  config: { text: "Новый документ" },
+                },
+              ],
+              edges: [{ from: { nodeId: "files" }, to: { nodeId: "alert" } }],
+            },
+          },
+        },
+      };
+    }
+    return {
+      text:
+        last?.tool_call_id === "suggest_files"
+          ? "Схему можно проверить перед запуском."
+          : "Уточнение недоступно.",
+    };
+  }
+  if (said.includes("Уточни формат D9.4")) {
+    if (last?.role !== "tool" && tools.includes("ask_user"))
+      return {
+        tool: "ask_user",
+        args: { question: "В каком формате подготовить отчёт?", options: ["PDF", "Excel"] },
+      };
+    return {
+      text: textOf(last?.content).includes("Markdown")
+        ? "Подготовлю Markdown."
+        : "Не получил ответ.",
+    };
+  }
+
   if (!tools.length && said.startsWith("{") && said.includes("По утрам в будни D9.3")) {
     if (messages.filter((m) => m.role !== "system" && m.role !== "developer").length !== 1)
       return { text: "Передана история." };
