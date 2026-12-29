@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import {
 import { toAbsPath } from "../src/platform/paths.ts";
 import { AutomationRuns } from "../src/store/automation-runs.ts";
 import { EventLog } from "../src/store/eventlog.ts";
+import { openSqlite } from "../src/store/sqlite.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "luna-recovery-"));
 const databases = new Set<Database>();
@@ -25,7 +26,7 @@ function open(
   authorize: AutomationRunnerOptions["authorize"] = () => true,
   maxRuns = 3,
 ) {
-  const db = new Database(path, { create: true });
+  const db = openSqlite(path, { wal: true });
   databases.add(db);
   const runs = new AutomationRuns(db);
   const runner = new AutomationRunner(runs, { now: () => now, leaseMs: 10, authorize, maxRuns });

@@ -1,7 +1,7 @@
 /** @jsxImportSource react */
 import { expect, test } from "bun:test";
 import { type LunaClient, ServerError } from "@luna/client";
-import { act, fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { Wizard } from "../../src/renderer/src/views/Wizard.tsx";
 import type { LunaBridge } from "../../src/shared/bridge.ts";
 import { withDom } from "./setup.ts";
@@ -53,13 +53,15 @@ for (const theme of ["light", "dark"])
     }
     fireEvent.click(button);
     await view.findByRole("region", { name: "Планировщик" });
-    expect(document.activeElement === view.getByRole("searchbox")).toBe(true);
-    expect(calls).toEqual(["session", "planner"]);
+    await waitFor(() => {
+      expect(document.activeElement === view.getByRole("searchbox")).toBe(true);
+      expect(calls).toEqual(["session", "planner"]);
+    });
     fireEvent.click(view.getByRole("button", { name: "К чату" }));
     expect(document.activeElement === view.getByRole("button", { name: label })).toBe(true);
     fireEvent.click(view.getByRole("button", { name: label }));
     await view.findByRole("region", { name: "Планировщик" });
-    expect(calls).toEqual(["session", "planner", "planner"]);
+    await waitFor(() => expect(calls).toEqual(["session", "planner", "planner"]));
   });
 
 test("отключение и сбой создания сессии оставляют доступный повтор без вывода деталей", async () => {

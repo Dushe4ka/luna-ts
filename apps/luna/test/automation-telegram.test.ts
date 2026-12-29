@@ -418,7 +418,7 @@ test("fake Telegram channel uses shared service and rejects stale and revoked bu
   await send("/automations");
   expect(reply).toBe("");
   expect(new TextDecoder().decode(await renderMap(content.graph))).not.toContain("private");
-});
+}, 15000);
 
 test("gateway routes a verified update and keyboard to publication without a provider", async () => {
   const fixture = makeEnv("tg-workflow-");

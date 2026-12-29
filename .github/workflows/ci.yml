@@ -33,7 +33,8 @@ jobs:
         if: runner.os == 'Windows' && hashFiles('apps/luna/src/cli.ts') != ''
         shell: bash
   desktop:
-    timeout-minutes: 25
+    # Сборка и два прогона e2e с D9.4 занимают около 24 минут на Windows и Intel.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
