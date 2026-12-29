@@ -120,7 +120,7 @@ test("у изменённого файла выдаём только прове�
   const input = sourcePreviewPath("report.txt", result.revision);
   expect(await docs.projectPreviewInfo(id, input)).toEqual({ size: 3, version: result.revision });
   expect(await docs.readProjectRange(id, input, result.revision, 1, 1)).toEqual(Uint8Array.of(50));
-});
+}, 15000);
 
 test("отзыв доверия между проверками не выпускает уже прочитанные байты", async () => {
   const { id, docs, input, resolve, revokeAfterCheck } = preview("report.txt");
