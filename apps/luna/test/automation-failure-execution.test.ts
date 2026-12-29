@@ -6,7 +6,7 @@ import type { AutomationNode } from "@luna/protocol";
 import { shutdown } from "../src/server/app.ts";
 import { classifyFailure } from "../src/server/automation/failures.ts";
 import { AutomationWorkspace } from "../src/server/automation/workspace.ts";
-import { cleanup, makeApp, makeEnv } from "./support/server.ts";
+import { cleanup, makeApp, makeEnv, until } from "./support/server.ts";
 
 let fake: FakeProvider;
 let tmp: string, app: ReturnType<typeof makeApp>, id: string;
@@ -103,13 +103,12 @@ function start(
     );
   }
   async function result() {
-    for (let i = 0; i < 100; i++) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
+    // The workspace may still be waiting for disk I/O after many event loop turns.
+    await until(() => {
       const status = runs.run(runId)?.status;
-      if (status !== "ready" && status !== "running")
-        return { status, steps: steps(), calls: commits.mock.calls };
-    }
-    throw Error(JSON.stringify(steps()));
+      return status !== undefined && status !== "ready" && status !== "running";
+    }, 3000);
+    return { status: runs.run(runId)?.status, steps: steps(), calls: commits.mock.calls };
   }
   return { result, execution, runId };
 }
