@@ -30,6 +30,7 @@ import {
   planRetry,
   requestAssistance,
 } from "../src/server/automation/failures.ts";
+import { observedVersion } from "../src/server/automation/file-version.ts";
 import {
   isOwnChange,
   type RunContext,
@@ -64,6 +65,23 @@ function file(path: string, data: string | Uint8Array): AutomationItem & { versi
   writeFileSync(abs, data);
   return { id: path, version: version(path, statSync(abs)), type: "file", fields: { path } };
 }
+
+test("метки наблюдателя и прежние версии указывают на один снимок, устаревшие отклоняются", async () => {
+  const old = file("отчёт.txt", "1");
+  const observed = { ...old, version: observedVersion(old.version) };
+  for (const input of [old, observed])
+    expect((await runLocal(step("read", {}, {}, input), ctx)).status).toBe("succeeded");
+  const edit = step("write", { path: old.id, expectedVersion: observed.version, text: "12" });
+  const result = await runLocal(edit, ctx);
+  if (result.status !== "succeeded") throw Error("Нет записи");
+  const stamp = observedVersion(version(old.id, statSync(join(dir, old.id))));
+  expect(isOwnChange(result.changes, { ...observed, version: stamp })).toBeTrue();
+  for (const input of [old, observed])
+    expect(await runLocal(step("read", {}, {}, input), ctx)).toMatchObject({
+      failure: { code: "version_conflict" },
+    });
+  expect(await runLocal(edit, ctx)).toMatchObject({ failure: { code: "version_conflict" } });
+});
 
 test("97 из 100, проба трёх исправленных входов не повторяет отправку", async () => {
   const db = new Database(":memory:");

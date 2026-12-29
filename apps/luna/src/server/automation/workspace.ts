@@ -28,6 +28,7 @@ import {
 import { verifyObservation } from "../events/observe.ts";
 import { authorize } from "./access.ts";
 import { LocalError } from "./failures.ts";
+import { matchesVersion } from "./file-version.ts";
 import { readPreview } from "./fixtures.ts";
 import { runLocal } from "./local.ts";
 import { fingerprint } from "./model-cache.ts";
@@ -356,7 +357,7 @@ export class AutomationWorkspace {
         const selected = await fileSelection(info.workdir, rule.source);
         if (!selected.includes(path)) throw new LocalError("denied");
         const entry = await sourceEntry(selected.workspace, path);
-        if (!entry.info.isFile() || currentVersion(path, entry.info) !== fileVersion)
+        if (!entry.info.isFile() || !matchesVersion(currentVersion(path, entry.info), fileVersion))
           throw new LocalError("denied");
         verify();
         check();

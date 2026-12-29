@@ -14,6 +14,7 @@ import type { ServerState } from "../app.ts";
 import { fileSelection, version as fileVersion } from "../events/files-workspace.ts";
 import { verifyObservation } from "../events/observe.ts";
 import type { AIDispatch } from "./ai-dispatch.ts";
+import { matchesVersion } from "./file-version.ts";
 import { fingerprint } from "./model-cache.ts";
 import { sourcePolicy, watched } from "./observe.ts";
 import { automationSource, observationRule } from "./sources.ts";
@@ -196,7 +197,8 @@ export async function readPreview(
       const selection = await fileSelection(info.workdir, rule.source);
       if (!selection.includes(path)) return deny();
       const entry = await sourceEntry(selection.workspace, path);
-      if (!entry.info.isFile() || fileVersion(path, entry.info) !== version) return deny();
+      if (!entry.info.isFile() || !matchesVersion(fileVersion(path, entry.info), version))
+        return deny();
       verify();
     }
     return item;

@@ -7,7 +7,7 @@ import * as materials from "../src/materials/extract.ts";
 import { shutdown } from "../src/server/app.ts";
 import { acceptObservation, automationSource } from "../src/server/automation/sources.ts";
 import { AutomationWorkspace, filePermissions } from "../src/server/automation/workspace.ts";
-import { version } from "../src/server/events/files-workspace.ts";
+import * as workspace from "../src/server/events/files-workspace.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 function edge(from: string, to: string, port = "out") {
@@ -239,7 +239,7 @@ test("после приёма снимка повторно проверяет �
   const items = paths.map((path) => {
     const abs = join(project, path);
     writeFileSync(abs, "Сумма: 2000000 ₽");
-    return { path, label: path, id: version(path, statSync(abs)) };
+    return { path, label: path, id: workspace.version(path, statSync(abs)) };
   });
   const [batch] = acceptObservation(state.log, ref, 0, { items, cursor: "initial" }, Date.now());
   if (!batch) throw Error("Нет пакета");
@@ -317,7 +317,7 @@ async function failedContract(f: Fixture, corrected = false) {
   const items = [path, "inbox/other.txt"].map((path) => ({
     path,
     label: path,
-    id: version(path, statSync(join(project, path))),
+    id: workspace.version(path, statSync(join(project, path))),
   }));
   const [batch] = acceptObservation(state.log, ref, 1, { items, cursor: "accepted" }, Date.now());
   if (!batch) throw Error("Нет пакета");
@@ -354,7 +354,7 @@ for (const corrected of [false, true])
     const { item, stepId, runId, abs, path } = await failedContract(f, corrected);
     if (corrected) {
       writeFileSync(abs, "Сумма: 500000 ₽");
-      item.version = version(path, statSync(abs));
+      item.version = workspace.version(path, statSync(abs));
     }
     const result = await f.retry(runId, item, corrected ? stepId : undefined);
     expect(result.status).toBe(200);
@@ -370,6 +370,27 @@ for (const corrected of [false, true])
     expect(f.rows("SELECT payload FROM events WHERE type='luna_notice'")).toHaveLength(1);
     expect(f.providers.size).toBe(0);
   });
+
+test("повтор чтения сохраняет версию файла, похожую на ключ внутри отпечатка", async () => {
+  await using f = await fixture();
+  const original = workspace.version;
+  const stamp = `${"Z".repeat(9)}sK-${"a".repeat(30)}A`;
+  const mock = spyOn(workspace, "version").mockImplementation((path, info, legacy) =>
+    path === "inbox/bad.txt" ? stamp : original(path, info, legacy),
+  );
+  try {
+    const { item, runId } = await failedContract(f);
+    expect(item.version).toMatch(/^[0-9a-f]{64}$/);
+    const response = await f.retry(runId, item);
+    expect(response.status).toBe(200);
+    const child = (await response.json()) as { runId: string };
+    await f.settle();
+    expect(f.api.execution.runs.run(child.runId)?.status).toBe("ok");
+    expect(f.providers.size).toBe(0);
+  } finally {
+    mock.mockRestore();
+  }
+});
 
 test("повтор не принимает чужой объект, иной путь, неподтверждённую версию или просроченный снимок", async () => {
   await using f = await fixture();

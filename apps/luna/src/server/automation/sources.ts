@@ -16,6 +16,7 @@ import { sensitiveEventText } from "../events/sensitive.ts";
 import { type EventItem, EventProblem, type Observation } from "../events/types.ts";
 import { type Publication, webRemainder } from "../events/web.ts";
 
+import { observedVersion } from "./file-version.ts";
 import { externalChanges } from "./origin.ts";
 
 const stores = new WeakMap<EventLog, AutomationInbox>();
@@ -150,8 +151,9 @@ function automationItem(ref: SourceRef, event: EventItem): AutomationItem {
   if (event.path) {
     const { path, change, detached, row, rowId } = event as FileItem;
     const name = path.split("/").at(-1) ?? path;
-    const version = event.id.replace(/^deleted:/, "");
-    const id = token(path.normalize("NFC"), change, version, rowId);
+    const stamp = event.id.replace(/^deleted:/, "");
+    const id = token(path.normalize("NFC"), change, stamp, rowId);
+    const version = type === "file" ? observedVersion(stamp) : stamp;
     const file = {
       kind: "file" as const,
       ref: `f_${token(ref.sessionId, ref.automationId, ref.trigger.nodeId, path, version)}`,

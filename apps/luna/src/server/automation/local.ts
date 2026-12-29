@@ -28,6 +28,7 @@ import { isMaterialFormat, MaterialParserError } from "../../materials/process.t
 import { allowedName, version } from "../events/files-workspace.ts";
 import type { EventItem } from "../events/types.ts";
 import { classifyFailure, type Failure, LocalError } from "./failures.ts";
+import { matchesVersion } from "./file-version.ts";
 import { readMail } from "./mail.ts";
 
 type Fields = AutomationItem["fields"];
@@ -78,7 +79,7 @@ export function isOwnChange(
     changes.some(
       (change) =>
         change.path === path.replaceAll("\\", "/") &&
-        change.version === id &&
+        matchesVersion(change.version, id) &&
         change.removed === (fields.removed === true),
     )
   );
@@ -189,7 +190,8 @@ async function current(workspace: Workspace, path: string, expected?: Automation
   const entry = await entryAt(workspace, path);
   if (!entry.info.isFile()) throw new LocalError("invalid_input");
   const id = version(path, entry.info);
-  if (expected !== undefined && id !== expected) throw new LocalError("version_conflict");
+  if (expected !== undefined && !matchesVersion(id, expected))
+    throw new LocalError("version_conflict");
   return { entry, id };
 }
 async function snapshot(ctx: RunContext, entry: Entry) {
@@ -532,7 +534,7 @@ async function mutate(step: Step, ctx: RunContext, changes: LocalChange[]): Prom
       });
       if (from || (!csv && expected === undefined)) {
         if (before) throw new LocalError("version_conflict");
-      } else if (expected !== undefined && before?.id !== expected)
+      } else if (expected !== undefined && (!before || !matchesVersion(before.id, expected)))
         throw new LocalError("version_conflict");
       let written: Entry["info"];
       if (from) {
