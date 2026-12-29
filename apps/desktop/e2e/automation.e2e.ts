@@ -9,6 +9,7 @@ import {
   type E2eEnv,
   launchApp,
   makeEnv,
+  makeProfileEnv,
   serverPid,
   stubFolderDialog,
 } from "./fixtures.ts";
@@ -144,6 +145,95 @@ test("D9.4 · правка общего черновика в Desktop и еди�
   } finally {
     await env.fake.close();
     cleanup(env);
+  }
+});
+
+test("D9.4 · сервер выполняет сценарий после выхода, история открывается без повтора", async () => {
+  const env = await makeProfileEnv({ useServerDefault: true });
+  env.env.LUNA_AUTOMATIONS_V1 = "1";
+  env.env.LUNA_DB = join(env.root, "background.db");
+  const switches = [
+    "--disable-background-networking",
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+    "--proxy-server=socks5://127.0.0.1:0",
+  ];
+  let firstClose: Promise<void> | undefined;
+  let desktop: Awaited<ReturnType<typeof launchApp>> | undefined;
+  let pid: number | null = null;
+  let client: LunaClient | undefined;
+  try {
+    desktop = await launchApp(env, switches);
+    await desktop.page.getByRole("button", { name: "Автоматизации", exact: true }).click();
+    await expect(desktop.page.getByRole("button", { name: "Новый сценарий" })).toBeVisible();
+    pid = serverPid(env);
+    if (!pid) throw Error("Нет сервера временного профиля");
+    const { port, token } = JSON.parse(readFileSync(join(env.config, "luna/server.json"), "utf8"));
+    client = new LunaClient({ baseUrl: `http://127.0.0.1:${port}`, token });
+    const scope = await client.automationScope({ kind: "personal" });
+    const api = client.automations(scope.sessionId);
+    const draft = await api.createDraft({
+      requestId: "create",
+      expectedRevision: 0,
+      expectedDraftRevision: 0,
+      baseVersion: 0,
+      title: "Локальная сводка",
+      content: AutomationVersion.parse({
+        schemaVersion: 1,
+        settings: {},
+        permissions: [],
+        dependencies: [],
+        graph: {
+          nodes: [
+            { type: "manual", nodeId: "start", version: 1, config: {}, inputs: {} },
+            { type: "log", nodeId: "result", version: 1, config: { text: "Готово" }, inputs: {} },
+          ],
+          edges: [{ from: { nodeId: "start" }, to: { nodeId: "result" } }],
+        },
+      }),
+    });
+    const id = draft.automationId;
+    await api.publish(draft.draftId, {
+      automationId: id,
+      baseVersion: 0,
+      expectedRevision: draft.definitionRevision,
+      expectedDraftRevision: draft.revision,
+      requestId: "publish",
+      confirmed: true,
+    });
+    const revision = (await api.details(id)).definition.revision;
+    const appPid = await desktop.app.evaluate(() => process.pid);
+    // На Windows close() может ждать завершения фонового процесса.
+    firstClose = desktop.app.close();
+    void firstClose.catch(() => {});
+    desktop = undefined;
+    await expect.poll(() => alive(appPid)).toBe(false);
+    expect(alive(pid)).toBe(true);
+    expect(await api.runs(id)).toEqual([]);
+    const run = { action: "run", expectedRevision: revision, requestId: "run" } as const;
+    const result = await api.action(id, run);
+    await expect.poll(() => api.runs(id)).toMatchObject([{ status: "ok", version: 1 }]);
+    desktop = await launchApp(env, switches);
+    const { page } = desktop;
+    await page.getByRole("button", { name: "Автоматизации", exact: true }).click();
+    expect(serverPid(env)).toBe(pid);
+    await page.getByRole("button", { name: /^Локальная сводка/ }).click();
+    await page.getByLabel("Ещё", { exact: true }).click();
+    await page.getByRole("tab", { name: "Запуски" }).click();
+    await expect(page.getByRole("button", { name: /Успешно · версия 1/ })).toBeVisible();
+    expect(await api.action(id, run)).toEqual(result);
+    expect(await api.runs(id)).toHaveLength(1);
+    expect(env.fake.requests()).toBe(0);
+    expect(env.peer.requests()).toBe(0);
+  } finally {
+    await client?.close();
+    const lastClose = desktop?.app.close();
+    const current = serverPid(env);
+    try {
+      if (current && alive(current)) process.kill(current);
+      await Promise.all([firstClose, lastClose]);
+    } finally {
+      await env.dispose();
+    }
   }
 });
 
