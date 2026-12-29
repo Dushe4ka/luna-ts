@@ -260,7 +260,7 @@ for (const saved of [true, false])
       expect(window.localStorage.getItem(newKey)).toBe("new-id");
       fireEvent.click(open);
       await view.findByRole("region", { name: "Планировщик" });
-      expect(calls).toEqual([first, "schedules:new-id", "planner"]);
+      await waitFor(() => expect(calls).toEqual([first, "schedules:new-id", "planner"]));
     } finally {
       window.localStorage.removeItem(oldKey);
       window.localStorage.removeItem(newKey);

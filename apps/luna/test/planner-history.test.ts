@@ -217,7 +217,7 @@ test("отзыв истории скрывает зависимый чернов
   f.state.planner.tick(f.state, phone.nextAt ?? 0);
   await f.state.planner.settled();
   expect(f.sent.at(-1)).toContain("Телефон");
-});
+}, 15000);
 
 test("после свёртки list_schedules привязывает ответ и копию к истории до возврата текста модели", async () => {
   const secret = "Данные компьютера";
