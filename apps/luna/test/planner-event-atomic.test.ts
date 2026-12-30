@@ -77,7 +77,9 @@ async function tick() {
   return store.list().history[0]?.status;
 }
 
-async function failWrite(target: "turn_started" | "luna_notice" | "ack") {
+async function failWrite(
+  target: "turn_started" | "assistant" | "turn_done" | "luna_notice" | "ack",
+) {
   const write =
     target === "ack"
       ? "UPDATE OF text ON planner_signals WHEN NEW.text IS NULL"
@@ -137,6 +139,86 @@ test("D9.3 · агент Telegram списывает сигнал в одной 
   } finally {
     verified.mockRestore();
     active.mockRestore();
+  }
+});
+
+test("напоминание продолжает журнал по порядку и обновляет время чата один раз", async () => {
+  const { state } = app;
+  const chat = await state.runtimes.get("chat", root.tmp);
+  state.log.setTitle(chat.id, "Мой чат");
+  const seq = chat.session.append(LUNA_NOTICE, { level: "info", text: "Ранее" });
+  const task = state.planner.create(
+    state,
+    chat,
+    { ...input, kind: "reminder", rule: { type: "cron", cron: "* * * * *" } },
+    "manual",
+  );
+  db.run(`CREATE TABLE touches(id TEXT);
+    CREATE TRIGGER count_touches AFTER UPDATE OF updated ON sessions
+    BEGIN INSERT INTO touches VALUES (NEW.id); END;`);
+  const received: string[] = [];
+  const unsubscribe = state.manager.subscribe(chat.id, (e) => {
+    if (e.event === "text_delta") received.push(e.text);
+  });
+  try {
+    expect(await tick()).toBe("ok");
+    if (task.nextAt === null) throw Error("Не назначено время напоминания");
+    state.planner.tick(state, task.nextAt);
+    await state.planner.settled();
+    await settle(app);
+    expect(received).toEqual([task.text]);
+    expect(db.query("SELECT id FROM touches").all()).toEqual([{ id: chat.id }]);
+    const rows = state.log.records(chat.id, seq);
+    expect(rows.map((row) => [row.seq, row.type])).toEqual([
+      [seq + 1, "turn_started"],
+      [seq + 2, "assistant"],
+      [seq + 3, "turn_done"],
+    ]);
+    expect(rows[0]?.payload.scheduled).toBe(true);
+    expect(rows[0]?.payload.turn_id).toBeString();
+    expect(rows[1]?.payload.message).toMatchObject({
+      content: [{ type: "text", text: task.text }],
+    });
+    expect(rows[2]?.payload.turn_id).toBe(rows[0]?.payload.turn_id);
+    expect(chat.session.title).toBe("Мой чат");
+    expect(local.requests).toHaveLength(0);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("сбой внутри напоминания откатывает заголовок, события и приём сигнала до повтора", async () => {
+  const { state } = app;
+  const chat = await state.runtimes.get("chat", root.tmp);
+  const id = schedule(chat, "reminder");
+  const store = state.log.planner();
+  const received: string[] = [];
+  const unsubscribe = state.manager.subscribe(chat.id, (e) => {
+    if (e.event === "turn_started" || e.event === "text_delta" || e.event === "turn_done")
+      received.push(e.event);
+  });
+  try {
+    for (const failure of ["assistant", "turn_done"] as const) {
+      await failWrite(failure);
+      expect(chat.session.title).toBe("");
+      expect(chat.session.records()).toEqual([]);
+      expect(store.eventSignals(id)).toEqual([{ id: event.id, text: event.text }]);
+      expect(received).toEqual([]);
+    }
+    expect(await tick()).toBe("ok");
+    expect(chat.session.title).toBe(input.title);
+    expect(store.eventSignals(id)).toEqual([]);
+    expect(state.planner.emitEvent(state, chat.id, event)).toBe(0);
+    expect(store.nextDue()).toBeNull();
+    expect(received).toEqual(["turn_started", "text_delta", "turn_done"]);
+    expect(chat.session.records().map((r) => r.type)).toEqual([
+      "turn_started",
+      "assistant",
+      "turn_done",
+    ]);
+    expect(local.requests).toHaveLength(0);
+  } finally {
+    unsubscribe();
   }
 });
 

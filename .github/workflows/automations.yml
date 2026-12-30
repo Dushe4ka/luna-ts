@@ -10,6 +10,7 @@ on:
       - "apps/luna/test/automation-scale.test.ts"
       - "apps/luna/test/automation-capacity.test.ts"
       - "apps/luna/test/planner-timer.test.ts"
+      - "apps/luna/test/planner-event-atomic.test.ts"
       - "packages/core/src/store/**"
       - "packages/core/test/store-open.test.ts"
       - "packages/core/test/planner-store.test.ts"
@@ -42,6 +43,7 @@ jobs:
         run: >-
           bun test ./packages/core/test/store-open.test.ts
           ./packages/core/test/planner-store.test.ts
+          ./apps/luna/test/planner-event-atomic.test.ts
           ./apps/luna/test/automation-capacity.test.ts
       - name: Local-only with no external network interface
         if: runner.os == 'Linux'

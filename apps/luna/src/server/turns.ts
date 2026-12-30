@@ -620,16 +620,10 @@ function deliverReminder(
       }
       const started = { turn_id: turnId, author };
       const done = { usage: emptyUsage(), cost: 0, stop_reason: "end_turn" };
-      current.log.transaction(() => {
-        accept?.();
-        if (!current.title) current.log.setTitle(current.id, label);
-        current.append("turn_started", { ...started, scheduled: true });
-        current.append("assistant", {
-          message: assistantMessage([textBlock(body)]),
-          usage: done.usage,
-        });
-        current.append("turn_done", { turn_id: turnId, ...done });
-      });
+      current.appendReminder(
+        { label, started, message: assistantMessage([textBlock(body)]), done },
+        accept,
+      );
       yield { event: "turn_started", ...started };
       yield { event: "text_delta", text: body };
       yield { event: "turn_done", ...done };
