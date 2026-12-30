@@ -704,6 +704,19 @@ export class EventLog {
     );
   }
 
+  /** Для списка чатов достаточно одного сообщения или планового хода. */
+  hasConversation(sessionId: string): boolean {
+    return (
+      this.db
+        .query(
+          `SELECT 1 FROM events WHERE session_id = ?
+       AND (type = 'user' OR (type = 'turn_started' AND json_type(payload, '$.scheduled') = 'true'))
+       LIMIT 1`,
+        )
+        .get(sessionId) !== null
+    );
+  }
+
   records(sessionId: string, afterSeq = 0): EventRecord[] {
     return this.db
       .query<EventRow, [string, number]>(

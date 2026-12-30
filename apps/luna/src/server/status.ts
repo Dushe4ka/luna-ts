@@ -195,14 +195,7 @@ export class StatusHub {
   /** Есть ли в сессии сообщение пользователя (как фильтр `conversations`). */
   private hasSpoken(sessionId: string): boolean {
     if (this.spoken.has(sessionId)) return true;
-    if (
-      !this.deps.log
-        .records(sessionId)
-        .some(
-          (r) => r.type === "user" || (r.type === "turn_started" && r.payload.scheduled === true),
-        )
-    )
-      return false;
+    if (!this.deps.log.hasConversation(sessionId)) return false;
     this.spoken.add(sessionId);
     return true;
   }
@@ -293,7 +286,10 @@ export class StatusHub {
 
   /** Пересчитать строку сессии и опубликовать её, если она изменилась (или `force`). */
   refresh(sessionId: string, force = false): void {
-    const row = this.row(sessionId);
+    this.publishRow(sessionId, this.row(sessionId), force);
+  }
+
+  private publishRow(sessionId: string, row: SessionStatusRow | null, force = false): void {
     if (row === null) return;
     const previous = this.rows.get(sessionId);
     if (!force && previous !== undefined && JSON.stringify(previous) === JSON.stringify(row)) {
@@ -306,8 +302,9 @@ export class StatusHub {
   /** Смена статуса запуска: записать начало или итог, опубликовать строку. */
   private onRun(info: RunInfo): void {
     const id = info.sessionId;
-    const workdir = this.deps.log.info(id)?.workdir;
-    if (workdir !== undefined) {
+    const session = this.deps.log.info(id);
+    if (session) {
+      const { workdir } = session;
       const store = this.deps.runtimes.store;
       if (info.finished !== null) {
         this.started.delete(id);
@@ -317,8 +314,8 @@ export class StatusHub {
         this.started.add(id);
         store.markStarted(id, workdir, info.started, runNotice(info));
       }
+      if (this.shown(session)) this.publishRow(id, this.toRow(session, store.status(id)));
     }
-    this.refresh(id);
   }
 
   /**

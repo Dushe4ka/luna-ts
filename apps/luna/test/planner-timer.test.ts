@@ -495,3 +495,31 @@ test.each([100, 1_000, 10_000])(
     }
   },
 );
+
+test("три готовых напоминания публикуют по одному старту и итогу без разбора истории", async () => {
+  const { state } = app;
+  const due = Date.now() + minute;
+  const ids = ["one", "two", "three"];
+  for (const id of ids) await create({ kind: "reminder", text: id, rule: once(due) }, id);
+  const starts: string[] = [];
+  const finishes: string[] = [];
+  const off = state.manager.onChange((run) => {
+    if (run.status === "running") starts.push(run.sessionId);
+    if (run.finished !== null) finishes.push(run.sessionId);
+  });
+  const history = spyOn(state.log, "hasConversation");
+  try {
+    state.planner.start(state);
+    jest.advanceTimersByTime(minute);
+    await state.planner.settled();
+    expect(starts.sort()).toEqual([...ids].sort());
+    expect(finishes.sort()).toEqual([...ids].sort());
+    expect(history).toHaveBeenCalledTimes(3);
+    for (const id of ids) expect(state.status.row(id)?.status).toBe("done");
+    expect(state.log.planner().list().history).toHaveLength(3);
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    history.mockRestore();
+    off();
+  }
+});

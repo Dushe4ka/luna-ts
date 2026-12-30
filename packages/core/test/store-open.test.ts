@@ -174,3 +174,21 @@ test("одновременная миграция старых сессий и �
     log.close();
   }
 }, 60_000);
+
+test("видимость чата требует сообщения пользователя или именно булевого признака расписания", () => {
+  const log = new EventLog(path);
+  try {
+    const id = log.create(toAbsPath(dir));
+    expect(log.hasConversation(id)).toBe(false);
+    for (const scheduled of [false, 1, "true", null]) log.append(id, "turn_started", { scheduled });
+    expect(log.hasConversation(id)).toBe(false);
+    log.append(id, "turn_started", { scheduled: true });
+    expect(log.hasConversation(id)).toBe(true);
+    const other = log.create(toAbsPath(dir));
+    expect(log.hasConversation(other)).toBe(false);
+    log.append(other, "user", {});
+    expect(log.hasConversation(other)).toBe(true);
+  } finally {
+    log.close();
+  }
+});
