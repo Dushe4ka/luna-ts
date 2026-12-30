@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -220,9 +221,19 @@ async function prepare(temp: string, dir: string, base: boolean) {
       src = join(root, sub, "node_modules");
     if (!existsSync(src)) continue;
     mkdirSync(join(dest, "@luna"), { recursive: true });
-    for (const name of readdirSync(src))
-      if (!name.startsWith(".") && name !== "@luna")
-        symlinkSync(join(src, name), join(dest, name), "junction");
+    // В изолированной установке Bun путь @scope/pkg уже является ссылкой.
+    // Указываем на каталог пакета напрямую, без вложенных junction на Windows.
+    for (const name of readdirSync(src)) {
+      if (name.startsWith(".") || name === "@luna") continue;
+      if (name.startsWith("@")) {
+        mkdirSync(join(dest, name), { recursive: true });
+        for (const pkg of readdirSync(join(src, name))) {
+          symlinkSync(realpathSync(join(src, name, pkg)), join(dest, name, pkg), "junction");
+        }
+      } else {
+        symlinkSync(realpathSync(join(src, name)), join(dest, name), "junction");
+      }
+    }
     for (const name of readdirSync(join(dir, "packages")))
       symlinkSync(join(dir, "packages", name), join(dest, "@luna", name), "junction");
   }
@@ -338,7 +349,9 @@ console.log("BENCH "+JSON.stringify({fetchAttempts,openMs,timers,idle100TicksMs,
 `;
 // --latency [--series] измеряет серверные вызовы без сокета и UI.
 if (import.meta.main) {
-  const temp = mkdtempSync(join(tmpdir(), "luna-automations-"));
+  // У Windows runner TEMP и рабочее дерево могут находиться на разных дисках.
+  const parent = process.platform === "win32" ? process.env.RUNNER_TEMP || tmpdir() : tmpdir();
+  const temp = mkdtempSync(join(parent, "luna-automations-"));
   const latency = process.argv.includes("--latency");
   const extended = process.argv.includes("--acceptance");
   const times = extended ? 6 : process.argv.includes("--series") ? 3 : 1;
