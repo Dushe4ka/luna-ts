@@ -71,11 +71,12 @@ function initPlannerRuns(db: Database) {
         WHERE status = 'ok' AND (attempt > 0 OR body IS NOT NULL
           OR recipient IS NOT NULL OR delivery IN ('telegram', 'both'))`);
     }
-    // DEFAULT 'local' верен для D9. У адресного запуска без снимка маршрута
-    // нельзя отличить «оба» от «только Telegram» по текущей задаче.
+    // DEFAULT 'local' верен для D9 без полей доставки. При частичной утрате
+    // схемы нельзя отличить чат от журнала или подтвердить чат в паре с Telegram.
     if (!columns.has("delivery") && missing.length < DELIVERY_COLUMNS.length) {
-      db.run(`UPDATE planner_runs SET delivery = 'telegram'
-        WHERE telegram IS NOT NULL OR recipient IS NOT NULL OR attempt > 0 OR body IS NOT NULL`);
+      db.run(`UPDATE planner_runs SET delivery = CASE
+        WHEN telegram IS NOT NULL OR recipient IS NOT NULL OR attempt > 0 OR body IS NOT NULL
+        THEN 'telegram' ELSE 'unknown' END`);
     }
   }
   // В D9 были только календарные задачи без адреса. Даже если таблица запусков
@@ -208,13 +209,15 @@ interface TaskRow {
 type DeliveryOutcome = Extract<TelegramDeliveryStatus, "sent" | "failed" | "unknown" | "revoked">;
 
 interface HistoryRow extends ScheduleRun {
-  delivery: ScheduleDelivery | null;
+  delivery: ScheduleDelivery | "unknown" | null;
   telegram: TelegramDeliveryStatus | null;
   attempt: number;
 }
 
 function history({ delivery, telegram, attempt, ...run }: HistoryRow): ScheduleRun {
-  if (!delivery) return run;
+  // Отсутствие deliveries означает старый локальный запуск, пустой объект — утрату маршрута.
+  if (delivery === null) return run;
+  if (delivery === "unknown") return { ...run, deliveries: {} };
   const status = run.status === "ok" ? "sent" : run.status === "running" ? "pending" : "skipped";
   run.deliveries = {
     ...(delivery === "local" || delivery === "both" ? { local: status } : {}),

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, initPlannerSchema, type PlannerStore, toAbsPath } from "@luna/core";
-import { ScheduledTask } from "@luna/protocol";
+import { ScheduledTask, ScheduleRun } from "@luna/protocol";
 import { AutomationCutover } from "../src/store/automation-cutover.ts";
 
 const wd = toAbsPath(tmpdir());
@@ -314,6 +314,40 @@ test.each(["body", "delivery", "planner_runs"])(
     expect(open(path).planner().eventRecord(event.id)).toEqual(saved);
   },
 );
+
+test("утрата delivery не превращает запись в журнале в квитанцию чата", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const item: ScheduledTask = { ...task(log.create(wd)), kind: "agent", delivery: "journal" };
+  store.create(item);
+  const run = store.claimNow(item, at);
+  if (!run) throw Error("missing run");
+  store.finish(run.id, "ok", "готово");
+  expect(store.list().history[0]?.deliveries).toEqual({ journal: "sent" });
+  // Текущий маршрут задачи не подтверждает доставку прошлого запуска.
+  expect(store.update({ ...read(store, item.id), delivery: "local" })).toBeTrue();
+  log.close();
+  logs.delete(log);
+
+  using db = new Database(path);
+  db.run("ALTER TABLE planner_runs DROP COLUMN delivery");
+  const restored = open(path).planner();
+  const past = restored.list().history[0];
+  expect(past).toMatchObject({ id: run.id, status: "ok", detail: "готово" });
+  expect(past?.deliveries).toStrictEqual({});
+  const route = db.query("SELECT delivery FROM planner_runs WHERE id = ?");
+  expect(route.get(run.id)).toEqual({ delivery: "unknown" });
+
+  const next = restored.claimNow(read(restored, item.id), at + 1);
+  if (!next) throw Error("missing new run");
+  restored.finish(next.id, "ok", "новый итог");
+  const history = open(path).planner().list().history;
+  expect(history[0]?.deliveries).toEqual({ local: "sent" });
+  expect(history[1]).toEqual(past);
+  expect(ScheduleRun.parse(history[1]).deliveries).toStrictEqual({});
+  expect(route.get(run.id)).toEqual({ delivery: "unknown" });
+});
 
 test.each([
   "telegram",

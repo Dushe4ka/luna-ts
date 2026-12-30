@@ -10,6 +10,7 @@ import {
 import { ChannelOffline } from "../../src/renderer/src/state/channel.ts";
 import { Planner } from "../../src/renderer/src/views/Planner.tsx";
 import { agenda } from "../../src/renderer/src/views/planner/agenda.ts";
+import { recipientLabel, runDelivery } from "../../src/renderer/src/views/planner/delivery.ts";
 import { withDom } from "./setup.ts";
 
 withDom();
@@ -53,6 +54,17 @@ const run: ScheduleRun = {
   detail: "Всё готово",
   deliveries: { local: "sent", telegram: "unknown", attempt: 2 },
 };
+test("утраченный маршрут не попадает в историю чата, старая D9 остаётся локальной", () => {
+  const { deliveries, ...legacy } = run;
+  const restored = { ...legacy, deliveries: {} };
+  const data = { tasks: [], history: [restored] };
+  expect(agenda(data, "history", "", "all").total).toBe(1);
+  for (const filter of ["local", "journal", "both", "telegram"] as const)
+    expect(agenda(data, "history", "", filter).total).toBe(0);
+  expect(recipientLabel(runDelivery(restored), false)).toBe("Получатель неизвестен");
+  expect(recipientLabel(runDelivery(legacy), false)).toBe("Чат Luna");
+});
+
 const connected: ChannelStatus = {
   state: "connected",
   bot: "DemoBot",

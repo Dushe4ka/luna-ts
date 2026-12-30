@@ -48,14 +48,15 @@ export function scheduleAccess(access: string, visible: boolean) {
   return accessLabel(access);
 }
 
-export function recipientLabel(delivery: ScheduleDelivery | undefined, visible: boolean) {
+export function recipientLabel(delivery: ScheduleDelivery | null | undefined, visible: boolean) {
+  if (delivery === null) return "Получатель неизвестен";
   if (!visible && external(delivery)) {
     return delivery === "both" ? "Чат Luna · Внешний канал недоступен" : "Внешний канал недоступен";
   }
   return destinations[delivery ?? "local"];
 }
 
-export function matchesRecipient(filter: Recipient, delivery: ScheduleDelivery = "local") {
+export function matchesRecipient(filter: Recipient, delivery: ScheduleDelivery | null = "local") {
   return (
     filter === "all" ||
     delivery === filter ||
@@ -64,9 +65,11 @@ export function matchesRecipient(filter: Recipient, delivery: ScheduleDelivery =
 }
 
 // У запуска свой снимок. Позднейшая правка или удаление задачи его не меняет.
-export function runDelivery({ deliveries }: ScheduleRun): ScheduleDelivery {
-  if (deliveries?.telegram) return deliveries.local ? "both" : "telegram";
-  return deliveries?.journal ? "journal" : "local";
+export function runDelivery({ deliveries }: ScheduleRun): ScheduleDelivery | null {
+  if (!deliveries) return "local"; // D9 до появления маршрутов
+  if (deliveries.telegram) return deliveries.local ? "both" : "telegram";
+  if (deliveries.journal) return "journal";
+  return deliveries.local ? "local" : null;
 }
 
 const results: Record<TelegramDeliveryStatus, string> = {
