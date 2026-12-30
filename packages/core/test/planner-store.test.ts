@@ -315,53 +315,65 @@ test.each(["body", "delivery", "planner_runs"])(
   },
 );
 
-test.each(["telegram", "delivery", "telegram и delivery"])(
-  "утрата %s не подменяет исход Telegram локальным успехом",
-  (missing) => {
-    const path = file();
-    const log = open(path);
-    const store = log.planner();
-    const sid = log.create(wd);
-    const binding = { id: "paired", version: 3, projectKey: "project" };
-    const item: ScheduledTask = { ...task(sid), delivery: "telegram", binding };
-    store.create(item);
-    const run = store.claimNow(item, at);
-    if (!run) throw Error("missing run");
-    store.finish(run.id, "ok", "готово", { body: "итог" });
-    store.delivered(run.id, 1, "failed");
-    expect(store.retry(run.id, 1)).toBeTrue();
-    const telegram = missing === "delivery" ? "failed" : "unknown";
-    store.delivered(run.id, 2, telegram);
-    log.close();
-    logs.delete(log);
+test.each([
+  "telegram",
+  "delivery",
+  "telegram и delivery",
+  "telegram и body",
+  "telegram и attempt",
+  "telegram и attempt и body",
+])("утрата %s не подменяет исход Telegram локальным успехом", (missing) => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const sid = log.create(wd);
+  const binding = { id: "paired", version: 3, projectKey: "project" };
+  const item: ScheduledTask = { ...task(sid), delivery: "telegram", binding };
+  store.create(item);
+  const run = store.claimNow(item, at);
+  if (!run) throw Error("missing run");
+  store.finish(run.id, "ok", "готово", { body: "итог" });
+  store.delivered(run.id, 1, "failed");
+  expect(store.retry(run.id, 1)).toBeTrue();
+  const telegram = missing === "delivery" ? "failed" : "unknown";
+  store.delivered(run.id, 2, telegram);
+  log.close();
+  logs.delete(log);
 
-    using db = new Database(path);
-    if (missing.includes("telegram")) {
-      db.run("DROP INDEX planner_sending; DROP INDEX planner_revocable_runs");
-      db.run("ALTER TABLE planner_runs DROP COLUMN telegram");
-    }
-    if (missing.includes("delivery")) db.run("ALTER TABLE planner_runs DROP COLUMN delivery");
+  using db = new Database(path);
+  if (missing.includes("telegram")) {
+    db.run("DROP INDEX planner_sending; DROP INDEX planner_revocable_runs");
+    db.run("ALTER TABLE planner_runs DROP COLUMN telegram");
+  }
+  if (missing.includes("delivery")) db.run("ALTER TABLE planner_runs DROP COLUMN delivery");
 
-    const reopened = open(path);
-    const restored = reopened.planner();
-    const cutover = reopened.automationStore((db) => new AutomationCutover(db));
-    if (telegram === "unknown") {
-      expect(() => cutover.assertIdle(item.id)).toThrow("legacy_busy");
-      expect(cutover.deliveries(item.id, 0)).toEqual([{ runId: run.id, telegram, attempt: 2 }]);
-    }
-    expect(restored.finish(run.id, "ok", "", { body: "повтор" })).toBeFalse();
-    restored.recoverAbandoned(() => false);
-    expect(restored.list().history[0]?.deliveries).toEqual({ telegram, attempt: 2 });
-    expect(restored.retryable(run.id, 2)).toEqual({ taskId: item.id, binding, text: "итог" });
-    if (telegram === "unknown") {
-      expect(restored.resolveUnknown(sid, run.id, 1, "verified", item.id)).toBeFalse();
-      expect(restored.resolveUnknown(sid, run.id, 2, "abandon", item.id)).toBeTrue();
-      expect(open(path).planner().retry(run.id, 2)).toBeFalse();
-    }
-    expect(cutover.deliveries(item.id, 0)).toEqual([]);
-    expect(() => cutover.assertIdle(item.id)).not.toThrow();
-  },
-);
+  if (missing.includes("body")) db.run("ALTER TABLE planner_runs DROP COLUMN body");
+  if (missing.includes("attempt")) db.run("ALTER TABLE planner_runs DROP COLUMN attempt");
+  const attempt = missing.includes("attempt") ? 0 : 2;
+  const reopened = open(path);
+  const restored = reopened.planner();
+  const cutover = reopened.automationStore((db) => new AutomationCutover(db));
+  if (telegram === "unknown") {
+    expect(() => cutover.assertIdle(item.id)).toThrow("legacy_busy");
+    expect(cutover.deliveries(item.id, 0)).toEqual([{ runId: run.id, telegram, attempt }]);
+  }
+  expect(restored.finish(run.id, "ok", "", { body: "повтор" })).toBeFalse();
+  restored.recoverAbandoned(() => false);
+  expect(restored.list().history[0]?.deliveries).toEqual({ telegram, attempt });
+  if (missing.includes("body") || attempt === 0) {
+    expect(restored.retryable(run.id, attempt)).toBeNull();
+    expect(restored.retry(run.id, attempt)).toBeFalse();
+  } else {
+    expect(restored.retryable(run.id, attempt)).toEqual({ taskId: item.id, binding, text: "итог" });
+  }
+  if (telegram === "unknown") {
+    expect(restored.resolveUnknown(sid, run.id, 1, "verified", item.id)).toBeFalse();
+    expect(restored.resolveUnknown(sid, run.id, attempt, "abandon", item.id)).toBeTrue();
+    expect(open(path).planner().retry(run.id, attempt)).toBeFalse();
+  }
+  expect(cutover.deliveries(item.id, 0)).toEqual([]);
+  expect(() => cutover.assertIdle(item.id)).not.toThrow();
+});
 
 test("утрата planner_runs ставит на паузу только захваченную задачу и освобождает чат", () => {
   const path = file();

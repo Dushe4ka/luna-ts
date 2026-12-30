@@ -60,11 +60,12 @@ function initPlannerRuns(db: Database) {
       db.run("DROP TRIGGER IF EXISTS finish_planner_run");
     }
     for (const { sql } of missing) db.run(`ALTER TABLE planner_runs ADD COLUMN ${sql}`);
-    // Текст остаётся и при отказе, и при потере квитанции. Без исхода
-    // требуем сверку перед переходом, не возобновляя отправку.
-    if (!columns.has("telegram") && columns.has("attempt") && columns.has("body")) {
+    // При потере квитанции достаточно одного признака адресной доставки,
+    // даже если вместе с исходом утеряны текст или номер попытки.
+    if (!columns.has("telegram") && missing.length < DELIVERY_COLUMNS.length) {
       db.run(`UPDATE planner_runs SET telegram = 'unknown'
-        WHERE status = 'ok' AND attempt > 0 AND body IS NOT NULL`);
+        WHERE status = 'ok' AND (attempt > 0 OR body IS NOT NULL
+          OR recipient IS NOT NULL OR delivery IN ('telegram', 'both'))`);
     }
     // DEFAULT 'local' верен для D9. У адресного запуска без снимка маршрута
     // нельзя отличить «оба» от «только Telegram» по текущей задаче.
@@ -733,6 +734,8 @@ export class PlannerStore {
   }
 
   retryable(runId: string, attempt: number) {
+    // Ноль после восстановления — номер утрачен. Разрешена только сверка.
+    if (attempt < 1) return null;
     const row = this.db
       .query<{ taskId: string; recipient: string; body: string }, [string, number]>(
         `SELECT taskId, recipient, body FROM planner_runs
@@ -751,6 +754,7 @@ export class PlannerStore {
   }
 
   retry(runId: string, attempt: number): boolean {
+    if (attempt < 1) return false;
     return this.db
       .transaction(() => {
         const previous = this.db

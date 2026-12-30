@@ -1747,7 +1747,8 @@ export function plannerRoutes(app: Hono, state: ServerState, initialLimits?: Lim
       if (
         !Number.isSafeInteger(body?.revision) ||
         !Number.isSafeInteger(body?.attempt) ||
-        body.attempt < 1 ||
+        // 0 — сверка восстановленной записи с потерянным номером попытки.
+        body.attempt < 0 ||
         typeof body.runId !== "string" ||
         !["verified", "abandon"].includes(body.decision)
       )

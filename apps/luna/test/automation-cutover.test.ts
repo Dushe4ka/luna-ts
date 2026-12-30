@@ -336,45 +336,55 @@ test("только подтверждённый переход по маршру
   expect((await request("/convert", { revision: 2, grant })).status).toBe(409);
 });
 
-test("повтор начался первым, закрытие прежней попытки запрещено", async () => {
-  const { log } = app.state,
-    store = log.planner();
-  const t = task({
-    delivery: "telegram",
-    binding: { id: "test", version: 1, projectKey: "test" },
-    rule: { type: "cron", cron: "0 9 * * *" },
-  });
-  store.create(t);
-  const run = store.claimNow(t, 1);
-  if (!run) throw Error("claim");
-  expect(() => legacy.convert(id, 1, save(t))).toThrow("legacy_busy");
-  store.finish(run.id, "ok", "", { body: "x" });
-  store.delivered(run.id, 1, "unknown");
-  expect(store.retry(run.id, 1)).toBe(true);
-  expect(
-    log.automationStore((db) =>
-      db
-        .query(
-          "SELECT outcome,decision FROM planner_delivery_decisions WHERE runId=? AND attempt=1",
-        )
-        .get(run.id),
-    ),
-  ).toEqual({ outcome: "unknown", decision: "retry" });
-  store.delivered(run.id, 2, "unknown");
-  const revision = store.get(id)?.revision;
-  const send = (attempt: number, rev = revision) =>
-    app.fetch(
-      new Request("http://local/sessions/chat/automations/legacy/old/resolve", {
-        method: "POST",
-        headers: { Authorization: "Bearer t", "Content-Type": "application/json" },
-        body: JSON.stringify({ decision: "verified", runId: run.id, attempt, revision: rev }),
-      }),
-    );
-  expect((await send(1)).status).toBe(409);
-  expect((await send(2, 0)).status).toBe(409);
-  expect((await send(2)).status).toBe(200);
-  expect(store.retry(run.id, 2)).toBe(false);
-});
+test.each([2, 0])(
+  "сверяем только текущую попытку %i, ноль после восстановления",
+  async (current) => {
+    const { log } = app.state,
+      store = log.planner();
+    const t = task({
+      delivery: "telegram",
+      binding: { id: "test", version: 1, projectKey: "test" },
+      rule: { type: "cron", cron: "0 9 * * *" },
+    });
+    store.create(t);
+    const run = store.claimNow(t, 1);
+    if (!run) throw Error("claim");
+    expect(() => legacy.convert(id, 1, save(t))).toThrow("legacy_busy");
+    store.finish(run.id, "ok", "", { body: "x" });
+    store.delivered(run.id, 1, "unknown");
+    expect(store.retry(run.id, 1)).toBe(true);
+    expect(
+      log.automationStore((db) =>
+        db
+          .query(
+            "SELECT outcome,decision FROM planner_delivery_decisions WHERE runId=? AND attempt=1",
+          )
+          .get(run.id),
+      ),
+    ).toEqual({ outcome: "unknown", decision: "retry" });
+    store.delivered(run.id, 2, "unknown");
+    const revision = store.get(id)?.revision;
+    const send = (attempt: number, rev = revision) =>
+      app.fetch(
+        new Request("http://local/sessions/chat/automations/legacy/old/resolve", {
+          method: "POST",
+          headers: { Authorization: "Bearer t", "Content-Type": "application/json" },
+          body: JSON.stringify({ decision: "verified", runId: run.id, attempt, revision: rev }),
+        }),
+      );
+    if (!current) {
+      log.automationStore((db) =>
+        db.query("UPDATE planner_runs SET attempt = 0 WHERE id = ?").run(run.id),
+      );
+    }
+    expect((await send(-1)).status).toBe(400);
+    expect((await send(1)).status).toBe(409);
+    expect((await send(current === 0 ? 2 : 0)).status).toBe(409);
+    expect((await send(current, 0)).status).toBe(409);
+    expect((await send(current)).status).toBe(200);
+    expect(store.retry(run.id, current)).toBe(false);
+  },
+);
 
 test("повторяющийся срок переносится без пересчёта от момента публикации", async () => {
   const { log } = app.state,
