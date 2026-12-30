@@ -9,6 +9,7 @@ on:
       - "apps/luna/src/server/planner.ts"
       - "apps/luna/test/automation-scale.test.ts"
       - "apps/luna/test/automation-capacity.test.ts"
+      - "apps/luna/test/planner-timer.test.ts"
       - "packages/core/src/store/**"
       - "packages/core/test/store-open.test.ts"
       - "packages/core/test/planner-store.test.ts"
@@ -24,7 +25,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

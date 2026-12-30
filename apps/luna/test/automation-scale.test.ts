@@ -123,6 +123,7 @@ for (const count of [100, 1_000, 10_000]) {
         const seed = process.cpuUsage();
         publish(app, count);
         const publishCpuMs = cpuMs(seed);
+        if (full) console.log("SCALE published", { count, publishCpuMs });
         state.planner.start(state);
         await new Promise<void>((resolve) => setImmediate(resolve));
         checkDelivered(app, count, 0, baseline);
@@ -173,6 +174,7 @@ for (const count of [100, 1_000, 10_000]) {
         const reopenCpuMs = cpuMs(reopen);
         expect(jest.getTimerCount() - baseline).toBe(1);
         expect(counts(app)).toEqual(accepted);
+        if (full) console.log("SCALE recovered", { count, reopenCpuMs, ...accepted });
         const wake = process.cpuUsage();
         await drain(app, count);
         const wakeCpuMs = cpuMs(wake);
@@ -217,6 +219,8 @@ for (const count of [100, 1_000, 10_000]) {
         }
       }
     },
-    count === 100 ? 30_000 : 360_000,
+    // На Windows CI даже 1 000 публикаций и доставок на диск заняли 41 с.
+    // Тайм-аут всего сценария не участвует в сравнении p95 и RSS.
+    count === 100 ? 30_000 : count === 1_000 ? 360_000 : 1_200_000,
   );
 }
