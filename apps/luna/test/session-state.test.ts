@@ -212,3 +212,24 @@ test.each([true, false])(
     }
   },
 );
+
+test("новая база сервера получает полную схему до первого чтения статусов", () => {
+  const path = dbPath(env);
+  const log = new EventLog(path);
+  const state = new SessionStateStore(env, log);
+  try {
+    const reader = new Database(path, { readonly: true });
+    try {
+      expect(
+        reader.query("SELECT thread_id, plan, access, reminder FROM luna_session_state").all(),
+      ).toEqual([]);
+    } finally {
+      reader.close();
+    }
+    expect(log.transaction(() => state.load("new", tmp).plan)).toBe(false);
+    expect(state.ok).toBe(true);
+  } finally {
+    state.close();
+    log.close();
+  }
+});

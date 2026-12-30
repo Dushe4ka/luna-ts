@@ -140,13 +140,22 @@ const CREATE_STATE = `CREATE TABLE IF NOT EXISTS luna_session_state (
   pending_diagnostics TEXT NOT NULL DEFAULT '',
   ${EXTRA_COLUMNS.map(([key, type]) => `${key} ${type}`).join(", ")})`;
 
-function initState(db: Database) {
+function stateColumns(db: Database) {
   const fields = db.query<{ name: string }, []>("PRAGMA table_info(luna_session_state)").all();
-  if (!fields.length) {
+  return new Set(fields.map((c) => c.name));
+}
+
+function stateReady(db: Database) {
+  const columns = stateColumns(db);
+  return EXTRA_COLUMNS.every(([key]) => columns.has(key));
+}
+
+function initState(db: Database) {
+  const names = stateColumns(db);
+  if (!names.size) {
     db.run(CREATE_STATE);
     return;
   }
-  const names = new Set(fields.map((c) => c.name));
   for (const [key, type] of EXTRA_COLUMNS) {
     if (!names.has(key)) db.run(`ALTER TABLE luna_session_state ADD COLUMN ${key} ${type}`);
   }
@@ -165,7 +174,10 @@ export class SessionStateStore {
     try {
       // Первый load может выполняться внутри пишущей транзакции журнала.
       // Подготовим схему заранее, чтобы при чтении не ждать вторую блокировку.
-      if (log && log.withSessionState(this.path, initState) !== null) return;
+      // Только для уже готовой базы откладываем второе соединение.
+      // Создание и миграция остаются на штатном соединении статусов, чтобы
+      // не переносить первую синхронизацию WAL на доставку напоминания.
+      if (log?.withSessionState(this.path, stateReady)) return;
       mkdirSync(dirname(this.path), { recursive: true });
       this.connection = openSqlite(this.path, { schema: initState });
     } catch {
