@@ -2,7 +2,14 @@ import { expect, test } from "bun:test";
 import { type PlannerData, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../../apps/luna/src/server/app.ts";
 import { cleanup, makeApp, makeEnv } from "../../apps/luna/test/support/server.ts";
-import { compareSeries, p95 } from "./automation-bench.ts";
+import {
+  acceptanceSamples,
+  compareSeries,
+  p95,
+  pooledStartupP95,
+  type StartupSample,
+  startupP95,
+} from "./automation-bench.ts";
 
 test("p95 берёт ближайший ранг и не меняет порядок наблюдений", () => {
   const ms = Array.from({ length: 20 }, (_, i) => 20 - i);
@@ -16,6 +23,19 @@ test("p95 не скрывает короткие серии и ошибочны�
   for (const bad of [-1, NaN, Infinity]) {
     expect(() => p95([...Array(20).fill(0), bad])).toThrow();
   }
+});
+
+test("общий p95 запуска берёт ранг 200 из 210 сырых замеров для каждой операции", () => {
+  const groups = [0, 70, 140].map((offset) =>
+    Array.from({ length: 70 }, (_, i) => {
+      const n = offset + i + 1;
+      return { makeAppMs: n, emptyMs: 231 - n, open100Ms: 2 * n };
+    }),
+  );
+  expect(groups.map((rows) => startupP95(rows).makeApp)).toEqual([67, 137, 207]);
+  expect(pooledStartupP95(groups)).toEqual({ makeApp: 200, getEmpty: 220, get100: 400 });
+  expect(() => pooledStartupP95(groups.slice(1))).toThrow();
+  expect(() => pooledStartupP95(groups.map((rows) => rows.slice(1)))).toThrow();
 });
 
 const elapsed = (start: number) => (Bun.nanoseconds() - start) / 1e6;
@@ -188,7 +208,8 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         throw Error("Network disabled");
       }, globalThis.fetch);
       const extended = process.env.LUNA_BENCH_EXTENDED === "1";
-      const samples = extended ? 70 : 20;
+      const samples = extended ? acceptanceSamples : 20;
+      const startup: StartupSample[][] = [];
       for (const [count, journal] of [
         [1, false],
         [3, false],
@@ -197,6 +218,7 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         for (let i = 0; i < (extended ? 5 : 1); i++) await sample(count, journal);
         const rows = [];
         for (let i = 0; i < samples; i++) rows.push(await sample(count, journal));
+        if (extended) startup.push(rows);
         const deliveries = rows.flatMap((r) => r.deliveries);
         expect(requests).toBe(0);
         console.log(
@@ -208,9 +230,7 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
               texts: deliveries.length,
               fetchAttempts: requests,
               p95Ms: {
-                makeApp: p95(rows.map((r) => r.makeAppMs)),
-                getEmpty: p95(rows.map((r) => r.emptyMs)),
-                get100: p95(rows.map((r) => r.open100Ms)),
+                ...startupP95(rows),
                 tickToText: p95(deliveries),
                 tickToSettled: p95(rows.map((r) => r.batchMs)),
                 ...(journal && { tickToHistory: p95(rows.map((r) => r.journalMs)) }),
@@ -218,7 +238,14 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
             }),
         );
       }
-      if (extended)
+      if (extended) {
+        const pooled = {
+          pooled: true,
+          samples: samples * startup.length,
+          p95Ms: pooledStartupP95(startup),
+          fetchAttempts: requests,
+        };
+        console.log(`BENCH ${JSON.stringify(pooled)}`);
         for (const reopenCount of [0, 100] as const) {
           const p95Ms = await reopen(reopenCount, samples);
           expect(requests).toBe(0);
@@ -226,6 +253,7 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
             `BENCH ${JSON.stringify({ reopenCount, samples, p95Ms, fetchAttempts: requests })}`,
           );
         }
+      }
     } finally {
       globalThis.fetch = original;
     }

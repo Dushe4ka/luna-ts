@@ -22,6 +22,28 @@ export function p95(ms: readonly number[]): number {
   return [...ms].sort((a, b) => a - b)[Math.ceil(ms.length * 0.95) - 1] as number;
 }
 
+export const acceptanceSamples = 70;
+export interface StartupSample {
+  makeAppMs: number;
+  emptyMs: number;
+  open100Ms: number;
+}
+
+export function startupP95(rows: readonly StartupSample[]) {
+  return {
+    makeApp: p95(rows.map((r) => r.makeAppMs)),
+    getEmpty: p95(rows.map((r) => r.emptyMs)),
+    get100: p95(rows.map((r) => r.open100Ms)),
+  };
+}
+
+/** До создания напоминаний нагрузка одинакова. Объединяем замеры внутри одной серии. */
+export function pooledStartupP95(groups: readonly (readonly StartupSample[])[]) {
+  if (groups.length !== 3 || groups.some((rows) => rows.length !== acceptanceSamples))
+    throw Error("Нужны три полных набора замеров запуска");
+  return startupP95(groups.flat());
+}
+
 /** Два независимых набора по три серии. В каждом сравниваем медианы, без округления. */
 export function compareSeries(base: number[], candidate: number[]) {
   const medians = (values: number[]) => {
@@ -111,6 +133,7 @@ async function prepare(temp: string, dir: string, base: boolean) {
   }
 }
 const fixture = `
+import {Database} from "bun:sqlite";
 import {test,jest,expect} from "bun:test";
 import {makeApp,makeEnv,cleanup} from "./support/server.ts";
 import {shutdown} from "../src/server/app.ts";
@@ -133,26 +156,39 @@ const now=Date.now();
 const due=now+3600000;
 const id="b";
 state.log.create(toAbsPath(canonicalPath(root.tmp)),{id});
+let unsubscribe;
 jest.useFakeTimers({now});
 try{
 const count=process.env.WAITS==="empty"?0:100;
-for(let i=0;i<count;i++){
-if(process.env.WAITS==="1"){
-  const graph={nodes:[
-    {nodeId:"start",type:"delay",config:{seconds:3600},version:1,inputs:{}},
-    {nodeId:"result",type:"notify",config:{text:"готово",target:"chat"},version:1,inputs:{}}
-  ],edges:[{from:{nodeId:"start",port:"out"},to:{nodeId:"result",port:"in"}}]};
-  const draft=state.automations.save(id,{
-    requestId:"create"+i,title:"Проверка "+i,baseVersion:0,expectedRevision:0,expectedDraftRevision:0,
-    content:{schemaVersion:1,settings:{},permissions:[],dependencies:[],graph}
+const expected=[], received=[];
+if(process.env.WAITS==="0"){
+  const runtime=await state.runtimes.get(id,root.tmp);
+  unsubscribe=state.manager.subscribe(id,event=>{
+    if(event.event==="text_delta") received.push(event.text);
   });
-  state.automations.publish(id,draft.draftId,{
-    automationId:draft.automationId,expectedDraftRevision:draft.revision,
-    expectedRevision:draft.definitionRevision,baseVersion:0,confirmed:true,requestId:"publish"+i
-  });
-  continue;
-}
-state.log.planner().create({id:"t"+i,sessionId:id,title:"Замер",text:"тест",kind:"reminder",delivery:"local",notify:false,access:"read",profile:"default",project:"test",rule:{type:"once",...scheduleLocal(due,"UTC",true),atMs:due},zone:"UTC",miss:"once",state:"active",revision:1,nextAt:due,running:false});
+  for(let i=0;i<count;i++){
+    const text="тест "+i;
+    expected.push(text);
+    state.planner.create(state,runtime,{
+      title:"Замер",text,kind:"reminder",delivery:"local",notify:false,
+      rule:{type:"once",...scheduleLocal(due,"UTC",true),atMs:due},zone:"UTC",miss:"once"
+    },"manual");
+  }
+}else if(process.env.WAITS==="1"){
+  for(let i=0;i<count;i++){
+    const graph={nodes:[
+      {nodeId:"start",type:"delay",config:{seconds:3600},version:1,inputs:{}},
+      {nodeId:"result",type:"notify",config:{text:"готово",target:"chat"},version:1,inputs:{}}
+    ],edges:[{from:{nodeId:"start",port:"out"},to:{nodeId:"result",port:"in"}}]};
+    const draft=state.automations.save(id,{
+      requestId:"create"+i,title:"Проверка "+i,baseVersion:0,expectedRevision:0,expectedDraftRevision:0,
+      content:{schemaVersion:1,settings:{},permissions:[],dependencies:[],graph}
+    });
+    state.automations.publish(id,draft.draftId,{
+      automationId:draft.automationId,expectedDraftRevision:draft.revision,
+      expectedRevision:draft.definitionRevision,baseVersion:0,confirmed:true,requestId:"publish"+i
+    });
+  }
 }
 state.planner.start(state);
 const timers=jest.getTimerCount();
@@ -169,7 +205,7 @@ expect(timers).toBe(count ? 1 : 0);
 const t2=Bun.nanoseconds();
 state.planner.tick(state,due);
 const wakeMs=(Bun.nanoseconds()-t2)/1e6;
-let deliveryMs, delivered;
+let deliveryMs, delivered=0;
 if(process.env.WAITS==="1"){
   const queued=()=>state.log.automationStore(db=>db.query("SELECT count(*) AS n FROM automation_wakes WHERE at<=?").get(due).n);
   for(let i=0;i<5 && queued()>0;i++) state.planner.tick(state,due);
@@ -179,11 +215,30 @@ if(process.env.WAITS==="1"){
     if(delivered>=100)break;
   }
   deliveryMs=(Bun.nanoseconds()-t2)/1e6;
-  expect(delivered).toBe(100);
-  expect(built).toEqual([]);
+}else if(process.env.WAITS==="0"){
+  // Один чат получает по одному напоминанию за tick. Первый уже запущен выше.
+  await state.planner.settled();
+  for(let i=1;i<count && received.length<count;i++){
+    state.planner.tick(state,due);
+    await state.planner.settled();
+  }
+  deliveryMs=(Bun.nanoseconds()-t2)/1e6;
+  delivered=received.length;
 }
-console.log("BENCH "+JSON.stringify({fetchAttempts,openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,deliveryMs,delivered,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
-}finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);globalThis.fetch=original;expect(fetchAttempts).toBe(0);}
+const peakRssKiB=process.resourceUsage().maxRSS;
+expect(delivered).toBe(count);
+expect(built).toEqual([]);
+if(process.env.WAITS==="0"){
+  expect(received.sort()).toEqual(expected.sort());
+  // list() возвращает только 25 последних запусков. Сверяем все 100 после замера RSS.
+  const db=new Database(root.env.LUNA_DB,{readonly:true});
+  try{
+    const runs=db.query("SELECT count(*) AS total, count(DISTINCT taskId) FILTER (WHERE status='ok') AS ok FROM planner_runs").get();
+    expect(runs).toEqual({total:count,ok:count});
+  }finally{db.close();}
+}
+console.log("BENCH "+JSON.stringify({fetchAttempts,openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,deliveryMs,delivered,peakRssKiB,diskBytes:size(root.tmp)}));
+}finally{unsubscribe?.();state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);globalThis.fetch=original;expect(fetchAttempts).toBe(0);}
 },90000);
 `;
 // --latency [--series] измеряет серверные вызовы без сокета и UI.
@@ -227,19 +282,18 @@ if (import.meta.main) {
             LUNA_BENCH_LATENCY: timing ? "1" : "0",
           });
           const lines = out.split("\n").filter((line) => line.startsWith("BENCH "));
-          if (lines.length !== (timing ? (extended ? 5 : 3) : 1))
+          if (lines.length !== (timing ? (extended ? 6 : 3) : 1))
             throw Error(`Неполная серия: ${out}`);
           for (const line of lines) {
             if (extended && waits !== "1") {
               const row = JSON.parse(line.slice(6));
               const metric = timing ? row.p95Ms : { peakRssKiB: row.peakRssKiB };
-              const scenario = timing
-                ? row.reopenCount !== undefined
-                  ? `reopen${row.reopenCount}`
-                  : `due${row.count}${row.journal ? "Journal" : ""}`
-                : waits === "empty"
-                  ? "empty"
-                  : "reminders";
+              let scenario = waits === "empty" ? "empty" : "reminders";
+              if (timing) {
+                if (row.pooled) scenario = "pooled";
+                else if (row.reopenCount !== undefined) scenario = `reopen${row.reopenCount}`;
+                else scenario = `due${row.count}${row.journal ? "Journal" : ""}`;
+              }
               for (const [key, value] of Object.entries(metric)) {
                 if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
                   throw Error(`Invalid metric ${key}`);
@@ -260,7 +314,7 @@ if (import.meta.main) {
       }
     }
     if (extended) {
-      if (results.size !== 22) throw Error(`Неполные результаты ${results.size}`);
+      if (results.size !== 25) throw Error(`Неполные результаты ${results.size}`);
       const failed = [];
       for (const [name, { base, candidate }] of results) {
         const result = compareSeries(base, candidate);
