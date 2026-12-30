@@ -246,6 +246,74 @@ test("старая БД только с задачами получает лок
   }
 });
 
+test.each(["body", "delivery", "planner_runs"])(
+  "восстановление %s сохраняет pending, адреса и работу триггеров",
+  (missing) => {
+    const path = file();
+    const log = open(path);
+    const store = log.planner();
+    const sid = log.create(wd);
+    const binding = { id: "paired", version: 3, projectKey: "project", threadId: 42 };
+    const event: ScheduledTask = {
+      ...task(sid, "event"),
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "сборка" },
+        condition: { type: "always" },
+        intervalSeconds: 60,
+      },
+    };
+    const addressed: ScheduledTask = { ...event, id: "addressed", delivery: "both", binding };
+    for (const item of [addressed, event]) {
+      store.create(item);
+      const run = store.claim(item, at, at);
+      if (!run) throw Error("missing run");
+      expect(store.checkpoint(item.id, run.id, "cursor")).toBeTrue();
+      expect(store.stageEvent(item.id, run.id, "match")).toBeTrue();
+      store.quiet(run.id);
+    }
+    const calendar = task(sid, "calendar");
+    const telegram: ScheduledTask = { ...task(sid, "telegram"), delivery: "telegram", binding };
+    store.create(calendar);
+    store.create(telegram);
+    log.close();
+    logs.delete(log);
+
+    const db = new Database(path);
+    try {
+      if (missing === "planner_runs") db.run("DROP TABLE planner_runs");
+      else {
+        db.run(`ALTER TABLE planner_runs DROP COLUMN ${missing}`);
+        db.run(`DROP TRIGGER finish_planner_run;
+          CREATE TRIGGER finish_planner_run AFTER UPDATE OF status ON planner_runs
+          BEGIN SELECT RAISE(ABORT, 'legacy trigger'); END`);
+      }
+    } finally {
+      db.close();
+    }
+
+    const restored = open(path).planner();
+    const saved = { cursor: "cursor", pending: "match" };
+    for (const item of [addressed, event]) {
+      expect(restored.eventRecord(item.id)).toEqual(saved);
+      expect(restored.get(item.id)).toEqual(item);
+    }
+    expect(restored.get(telegram.id)).toEqual(telegram);
+    expect(restored.get(calendar.id)).toEqual(
+      missing === "body" ? calendar : { ...calendar, delivery: "local", origin: "local" },
+    );
+    expect(restored.update({ ...addressed, title: "Новое имя" })).toBeTrue();
+    expect(restored.eventRecord(addressed.id)).toEqual(saved);
+    expect(restored.update({ ...read(restored, addressed.id), text: "Новое действие" })).toBeTrue();
+    expect(restored.eventRecord(addressed.id)).toEqual({ cursor: "cursor", pending: null });
+    const run = restored.claim(read(restored, event.id), null, at);
+    if (!run) throw Error("missing restored run");
+    restored.finish(run.id, "ok", "");
+    expect(restored.get(event.id)).toMatchObject({ running: false, state: "active" });
+    expect(open(path).planner().eventRecord(event.id)).toEqual(saved);
+  },
+);
+
 test.each(["delivery TEXT DEFAULT 'local'", "recipient TEXT"])(
   "незавершённая миграция planner_runs с полем %s сохраняет попытку и историю",
   (field) => {

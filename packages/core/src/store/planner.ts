@@ -61,11 +61,16 @@ function initPlannerRuns(db: Database) {
     }
     for (const { sql } of missing) db.run(`ALTER TABLE planner_runs ADD COLUMN ${sql}`);
   }
-  // У старой БД могут быть задачи без таблицы запусков. Сохраняем явно заданные
-  // адреса, notify отвечает только за локальный баннер.
-  if (missing.length && db.query("SELECT 1 FROM planner_tasks LIMIT 1").get()) {
+  // В D9 были только календарные задачи без адреса. Даже если таблица запусков
+  // утрачена целиком, не переписываем события D9.3: триггер правки сбросит pending.
+  if (!columns.has("delivery") && db.query("SELECT 1 FROM planner_tasks LIMIT 1").get()) {
     db.run(`UPDATE planner_tasks SET spec = json_insert(spec, '$.delivery', 'local', '$.origin', 'local')
-      WHERE json_valid(spec)`);
+      WHERE CASE WHEN json_valid(spec) THEN
+        json_extract(spec, '$.rule.type') IN ('once', 'repeat', 'cron')
+        AND json_type(spec, '$.delivery') IS NULL
+        AND json_type(spec, '$.origin') IS NULL
+        AND json_type(spec, '$.binding') IS NULL
+      END`);
   }
 }
 
