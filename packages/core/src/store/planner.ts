@@ -200,9 +200,18 @@ function history({ delivery, telegram, attempt, ...run }: HistoryRow): ScheduleR
   return run;
 }
 
-function decode({ spec, runId, ...row }: TaskRow): ScheduledTask {
+function decode({ spec, id, sessionId, state, nextAt, revision, runId }: TaskRow): ScheduledTask {
+  // Без промежуточной копии строки на каждую задачу. Поля БД главнее снимка spec.
   return resolveReminder(
-    ScheduledTask.parse({ ...JSON.parse(spec), ...row, running: runId !== null }),
+    ScheduledTask.parse({
+      ...JSON.parse(spec),
+      id,
+      sessionId,
+      state,
+      nextAt,
+      revision,
+      running: runId !== null,
+    }),
   );
 }
 
@@ -300,8 +309,7 @@ export class PlannerStore {
       )
       .get();
     if (!row) return null;
-    const { free, ...task } = row;
-    return { free: !!free, task: decode(task) };
+    return { free: !!row.free, task: decode(row) };
   }
 
   nextDue(): number | null {
