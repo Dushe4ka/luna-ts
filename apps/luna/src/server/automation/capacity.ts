@@ -1,6 +1,7 @@
 import { availableParallelism, freemem, loadavg, totalmem } from "node:os";
 import { AutomationCapacity } from "@luna/protocol";
 import { userSetting } from "../../config/config.ts";
+import { LunaConfigError } from "../../config/credentials.ts";
 
 export type Limits = AutomationCapacity;
 export type Load = { active?: number; cpu?: number; memory?: number; battery?: boolean };
@@ -14,7 +15,13 @@ export type Capacity = {
 export type Job = "heavy" | "lease" | "manual" | "delivery";
 export type Admission = { allowed: boolean };
 export function readLimits(env: Record<string, string | undefined>): Limits {
-  return parseLimits(userSetting("automations.capacity", env));
+  try {
+    return parseLimits(userSetting("automations.capacity", env));
+  } catch (error) {
+    if (!(error instanceof LunaConfigError)) throw error;
+    // При нечитаемом профиле userOffline уже запрещает сеть. Оставляем один слот.
+    return { mode: "eco" };
+  }
 }
 export function parseLimits(value: unknown): Limits {
   if (value == null) return { mode: "balanced" };

@@ -218,6 +218,7 @@ test("при каждом старте берём лимит из профиля
       ['[automations.capacity]\nmode="eco"', 1],
       ['[automations.capacity]\nmode="custom"\nlimit=7', 7],
       ['[automations.capacity]\nmode="custom"\nlimit=0', 3],
+      ["[broken", 1],
       ["", 3],
     ] as const) {
       writeFileSync(join(directory, "config.toml"), settings);

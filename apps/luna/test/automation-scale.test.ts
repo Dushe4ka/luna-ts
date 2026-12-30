@@ -1,6 +1,7 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { canonicalPath, McpManager, toAbsPath } from "@luna/core";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { AutomationClock } from "../src/server/automation/clock.ts";
 import { reviewOf } from "../src/server/automation/suggestions.ts";
 import { AutomationWorkspace } from "../src/server/automation/workspace.ts";
 import { LUNA_NOTICE } from "../src/server/turns.ts";
@@ -127,6 +128,8 @@ for (const count of [100, 1_000, 10_000]) {
         checkDelivered(app, count, 0, baseline);
 
         const tick = spyOn(state.planner, "tick");
+        const nextWake = spyOn(AutomationClock.prototype, "nextWake");
+        const due = spyOn(state.log.planner(), "nextDue");
         const changes = state.log.automationStore((db) => db.query("SELECT total_changes()"));
         const before = changes.get();
         const idle = process.cpuUsage();
@@ -136,8 +139,12 @@ for (const count of [100, 1_000, 10_000]) {
             state.planner.checkClock(state);
           }
           expect(tick).not.toHaveBeenCalled();
+          expect(nextWake).not.toHaveBeenCalled();
+          expect(due).not.toHaveBeenCalled();
           expect(changes.get()).toEqual(before);
         } finally {
+          due.mockRestore();
+          nextWake.mockRestore();
           tick.mockRestore();
         }
         const idleCpuMs = cpuMs(idle);
