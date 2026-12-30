@@ -335,6 +335,13 @@ export class EventLog {
       .sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  /** При старте сервера можно проверить таблицу статусов без второго открытия файла. */
+  withSessionState<T>(path: string, prepare: (db: Database) => T): T | null {
+    if (this.path === ":memory:" || resolve(path) !== this.path || this.db.inTransaction)
+      return null;
+    return this.transaction(() => prepare(this.db));
+  }
+
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn).immediate();
   }

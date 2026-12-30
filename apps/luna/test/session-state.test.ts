@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { EventLog } from "@luna/core";
 import { SessionStateStore } from "../src/session-state.ts";
 import { dbPath } from "../src/store.ts";
 
@@ -119,3 +120,95 @@ describe("SessionStateStore", () => {
     expect(store.load("t1", tmp).plan).toBe(false);
   });
 });
+
+test("статусы восстанавливаются до первого клиента, закрытие хранилища не закрывает журнал", () => {
+  const path = dbPath(env);
+  const first = open();
+  first.markStarted("interrupted", tmp, 123);
+  first.close();
+  const log = new EventLog(path);
+  const state = new SessionStateStore(env, log);
+  try {
+    expect(state.recoverInterrupted("Прервано")).toEqual(["interrupted"]);
+    expect(state.recoverInterrupted("Снова")).toEqual([]);
+    const reader = open();
+    expect(reader.status("interrupted")).toMatchObject({
+      runningSince: null,
+      outcome: "error",
+      error: "Прервано",
+    });
+    state.markStarted("next", tmp, 456);
+    expect(reader.status("next")?.runningSince).toBe(456);
+    state.close();
+    expect(state.ok).toBe(false);
+    expect(log.info("absent")).toBeNull();
+  } finally {
+    state.close();
+    log.close();
+  }
+});
+
+test("сторонний журнал не получает статусы другого профиля", () => {
+  const other = join(tmp, "other.db");
+  const log = new EventLog(other);
+  const first = open();
+  first.markStarted("local", tmp, 123);
+  const state = new SessionStateStore(env, log);
+  try {
+    expect(state.recoverInterrupted("Прервано")).toEqual(["local"]);
+    expect(first.status("local")?.outcome).toBe("error");
+    const check = new Database(other, { readonly: true });
+    try {
+      expect(
+        check.query("SELECT 1 FROM sqlite_schema WHERE name='luna_session_state'").get(),
+      ).toBeNull();
+    } finally {
+      check.close();
+    }
+  } finally {
+    state.close();
+    log.close();
+  }
+});
+
+test("неудачная инициализация статусов откатывается вместе с миграцией", () => {
+  const path = dbPath(env);
+  const log = new EventLog(path);
+  try {
+    expect(() =>
+      log.withSessionState(path, (db) => {
+        db.run("CREATE TABLE state_probe (id INTEGER PRIMARY KEY)");
+        throw Error("сбой");
+      }),
+    ).toThrow("сбой");
+    expect(
+      log.withSessionState(path, (db) => {
+        expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='state_probe'").get()).toBeNull();
+        return [];
+      }),
+    ).toEqual([]);
+  } finally {
+    log.close();
+  }
+});
+
+test.each([true, false])(
+  "первое чтение plan внутри транзакции журнала, восстановление %s",
+  (recover) => {
+    const first = open();
+    const before = first.load("plan", tmp);
+    before.plan = true;
+    first.save(before);
+    first.close();
+    const log = new EventLog(dbPath(env));
+    const state = new SessionStateStore(env, log);
+    try {
+      if (recover) expect(state.recoverInterrupted("Прервано")).toEqual([]);
+      expect(log.transaction(() => state.load("plan", tmp).plan)).toBe(true);
+      expect(state.ok).toBe(true);
+    } finally {
+      state.close();
+      log.close();
+    }
+  },
+);

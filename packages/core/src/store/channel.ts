@@ -229,17 +229,16 @@ export class ChannelStore {
 
   private init() {
     const db = this.db;
-    // Проверка и установка проходят под одной блокировкой. Новая очередь сразу
-    // получает все колонки, а существующую сверяем при каждом открытии.
-    const columns = db.query<{ name: string }, []>("PRAGMA table_info(channel_jobs)").all();
-    if (columns.length > 0) {
-      const definitions = db
-        .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name GLOB 'channel_*'")
-        .all();
+    // Полное совпадение схемы уже гарантирует состав колонок channel_jobs.
+    const definitions = db
+      .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name GLOB 'channel_*'")
+      .all();
+    if (definitions.length >= CHANNEL_DEFINITIONS.length) {
       const installed = new Set(definitions.map(({ sql }) => sql));
       if (CHANNEL_DEFINITIONS.every((sql) => installed.has(sql))) return;
     }
 
+    const columns = db.query<{ name: string }, []>("PRAGMA table_info(channel_jobs)").all();
     for (const sql of CHANNEL_BASE) db.run(sql);
     if (columns.length > 0) this.migrateJobs(columns);
     for (const sql of CHANNEL_DEPENDENTS) db.run(sql);
@@ -742,6 +741,8 @@ export class ChannelStore {
     const uncertain = "state IN ('starting','running','sending')";
     this.db
       .transaction(() => {
+        // На пустой очереди не готовим пять запросов восстановления.
+        if (!this.db.query("SELECT 1 FROM channel_jobs LIMIT 1").get()) return;
         // Telegram до running не начинает ход. Возвращаем его в общую FIFO до
         // поиска зависимых сообщений. У локального starting исход уже неизвестен.
         this.db.run(
