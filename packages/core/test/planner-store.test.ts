@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventLog, initPlannerSchema, type PlannerStore, toAbsPath } from "@luna/core";
-import type { ScheduledTask } from "@luna/protocol";
+import { ScheduledTask } from "@luna/protocol";
 import { AutomationCutover } from "../src/store/automation-cutover.ts";
 
 const wd = toAbsPath(tmpdir());
@@ -733,5 +733,142 @@ test("поиск напоминания заканчивается на перв
     const next = store.firstReminder(at + 100, scope, (item) => seen.push(item.id) === 2);
     expect(next?.id).toBe("1");
     expect(seen).toEqual(["0", "1"]);
+  }
+});
+
+test("снимки списка изолированы, изменение spec и метаданных другим процессом видно без смены ревизии", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  const first = store.list().tasks[0];
+  if (first?.rule.type !== "repeat") throw Error("Нет повтора");
+  first.rule.days.push(5);
+  first.text = "Локальное изменение";
+  expect(store.list().tasks).toEqual([item]);
+  using db = new Database(path);
+  db.run("UPDATE planner_tasks SET spec = json_set(spec, '$.text', '  Изменено  ')");
+  expect(store.list().tasks[0]?.text).toBe("Изменено");
+  expect(store.list().tasks[0]?.text).toBe("Изменено");
+  db.run("UPDATE planner_tasks SET nextAt = nextAt + 1");
+  expect(store.list().tasks[0]?.nextAt).toBe(at + 1);
+  db.run("UPDATE planner_tasks SET spec = json_set(spec, '$.rule.days', 'bad')");
+  expect(() => store.list()).toThrow();
+});
+
+test("откат создания не оставляет задачи в списке, повторное использование ID безопасно", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  expect(() =>
+    log.transaction(() => {
+      store.create(item);
+      expect(store.list().tasks).toEqual([item]);
+      throw Error("Отмена");
+    }),
+  ).toThrow("Отмена");
+  expect(store.list().tasks).toEqual([]);
+  const next = { ...item, title: "Другая задача", text: "Напомни мне проверить почту" };
+  store.create(next);
+  expect(store.list().tasks).toEqual([read(store, next.id)]);
+  expect(store.remove(next.id, next.revision)).toBe(true);
+  expect(store.list().tasks).toEqual([]);
+});
+
+test("повторное чтение проверяет только изменённые строки, текущий запуск всегда читает БД", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  const items = Array.from({ length: 100 }, (_, index) => task(sid, String(index)));
+  for (const item of items) store.create(item);
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    expect(store.list().tasks).toHaveLength(100);
+    expect(parse).not.toHaveBeenCalled();
+    const item = read(store, "1");
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(store.update({ ...item, title: "Изменено" })).toBe(true);
+    parse.mockClear();
+    expect(store.list().tasks.find((t) => t.id === "1")?.title).toBe("Изменено");
+    expect(store.list().tasks).toHaveLength(100);
+    expect(parse).toHaveBeenCalledTimes(1);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("снимок не скрывает начатый запуск и отмену", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  expect(store.list().tasks[0]?.running).toBe(false);
+  const run = store.claim(item, at + 1, at);
+  if (!run) throw Error("Нет запуска");
+  expect(store.list().tasks[0]?.running).toBe(true);
+  store.finish(run.id, "skipped", "Отменено");
+  expect(store.list().tasks).toEqual([read(store, item.id)]);
+  expect(store.list().tasks[0]?.running).toBe(false);
+});
+
+test("кэш списка ограничен 256 записями без каскадного вытеснения", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  for (let i = 0; i < 257; i++) store.create(task(sid, String(i).padStart(3, "0")));
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    expect(store.list().tasks).toHaveLength(257);
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(store.list().tasks).toHaveLength(257);
+    expect(parse).toHaveBeenCalledTimes(2);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("список запоминает 4096 символов, а при 4097 проверяет строку каждый раз", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const sid = log.create(wd);
+  const item = task(sid, "a");
+  store.create(item);
+  using db = new Database(path);
+  const spec = db.query<{ spec: string }, []>("SELECT spec FROM planner_tasks").get()?.spec;
+  if (!spec) throw Error("Нет записи");
+  const pad = 4096 - spec.length - sid.length - 1;
+  store.create({ ...item, id: "b", text: item.text + "x".repeat(pad) });
+  store.create({ ...item, id: "c", text: item.text + "x".repeat(pad + 1) });
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    store.list();
+    store.list();
+    expect(parse).toHaveBeenCalledTimes(2);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("крупные задачи в начале списка не мешают постепенному прогреву после перезапуска", () => {
+  const path = file();
+  const log = open(path);
+  const sid = log.create(wd);
+  for (let i = 0; i < 33; i++) {
+    const item = task(sid, String(i).padStart(2, "0"));
+    if (i < 16) item.text = "я".repeat(4000);
+    log.planner().create(item);
+  }
+  const reader = open(path).planner();
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    for (const count of [33, 17, 16]) {
+      parse.mockClear();
+      expect(reader.list().tasks).toHaveLength(33);
+      expect(parse).toHaveBeenCalledTimes(count);
+    }
+  } finally {
+    parse.mockRestore();
   }
 });

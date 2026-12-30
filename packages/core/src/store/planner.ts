@@ -13,6 +13,10 @@ import { initCutoverSchema } from "./automation-cutover.ts";
 import type { EffectDecision } from "./automation-effects.ts";
 
 const HISTORY_LIMIT = 25;
+const SNAPSHOT_LIMIT = 256;
+const SNAPSHOT_CHARS = 4096;
+// Ограничиваем дополнительную сериализацию при первом открытии большой базы.
+const SNAPSHOT_BATCH = 16;
 const SIGNAL_LIMIT = 256;
 const SEMANTIC_LIMIT = 128;
 const SIGNAL_SOURCE = "json_extract(spec,'$.rule.source.type') IS 'signal'";
@@ -236,7 +240,41 @@ function decode({ spec, id, sessionId, state, nextAt, revision, runId }: TaskRow
 }
 
 export class PlannerStore {
+  private readonly snapshots = new Map<string, { row: TaskRow; json: string }>();
   constructor(private readonly db: Database) {}
+
+  // Ускоряем только список. Запуск, выдача прав и доставка по-прежнему
+  // разбирают задачу из БД. Не удерживаем крупные документы и не разделяем
+  // изменяемые вложенные объекты между вызывающими.
+  private remember(row: TaskRow, task: ScheduledTask) {
+    if (
+      row.runId !== null ||
+      row.spec.length + row.id.length + row.sessionId.length > SNAPSHOT_CHARS
+    )
+      return false;
+    if (this.snapshots.size >= SNAPSHOT_LIMIT && !this.snapshots.has(row.id)) return false;
+    this.snapshots.set(row.id, { row, json: JSON.stringify(task) });
+    return true;
+  }
+
+  private snapshot(row: TaskRow): ScheduledTask | undefined {
+    const entry = this.snapshots.get(row.id);
+    const prior = entry?.row;
+    // Внешняя запись, триггер и откат транзакции могут не менять revision.
+    if (
+      entry &&
+      prior &&
+      prior.spec === row.spec &&
+      prior.sessionId === row.sessionId &&
+      prior.state === row.state &&
+      prior.nextAt === row.nextAt &&
+      prior.revision === row.revision &&
+      prior.runId === row.runId
+    )
+      return JSON.parse(entry.json);
+    if (entry) this.snapshots.delete(row.id);
+    return undefined;
+  }
 
   get(id: string): ScheduledTask | null {
     const row = this.db
@@ -256,34 +294,56 @@ export class PlannerStore {
 
   /** Расписания и история читаются из одного снимка, включая ещё выполняющиеся запуски. */
   list(): PlannerData {
-    return this.db
+    const rows = this.db
       .transaction(() => ({
         tasks: this.db
           .query<TaskRow, []>("SELECT * FROM planner_tasks ORDER BY nextAt IS NULL, nextAt, id")
-          .all()
-          .map(decode),
+          .all(),
         history: this.db
           .query<HistoryRow, [number]>(
             `SELECT id, taskId, sessionId, title, project, profile, at, status, detail,
                     delivery, telegram, attempt
              FROM planner_runs ORDER BY at DESC, rowid DESC LIMIT ?`,
           )
-          .all(HISTORY_LIMIT)
-          .map(history),
+          .all(HISTORY_LIMIT),
       }))
       .deferred();
+
+    // Не вытесняем соседнюю задачу, пока обходим строки в порядке сроков.
+    if (this.snapshots.size) {
+      const visible = new Set(rows.tasks.slice(0, SNAPSHOT_LIMIT).map((row) => row.id));
+      for (const id of this.snapshots.keys()) {
+        if (!visible.has(id)) this.snapshots.delete(id);
+      }
+    }
+    let remaining = SNAPSHOT_BATCH;
+    const tasks = rows.tasks.map((row, index) => {
+      if (index >= SNAPSHOT_LIMIT) return decode(row);
+      const cached = this.snapshot(row);
+      if (cached) return cached;
+      const task = decode(row);
+      if (remaining > 0 && this.remember(row, task)) remaining--;
+      return task;
+    });
+    return { tasks, history: rows.history.map(history) };
   }
 
   create(task: ScheduledTask): void {
-    const { id, sessionId, state, nextAt, revision, running, ...spec } = ScheduledTask.parse(task);
+    const parsed = ScheduledTask.parse(task);
+    const { id, sessionId, state, nextAt, revision, running, ...spec } = parsed;
     if (running) throw new LunaError("Cannot create a running task");
+    const encoded = JSON.stringify(spec);
     const result = this.db
       .query(
         `INSERT INTO planner_tasks(id, sessionId, spec, state, nextAt, revision)
          SELECT ?, id, ?, ?, ?, ? FROM sessions WHERE id = ?`,
       )
-      .run(id, JSON.stringify(spec), state, nextAt, revision, sessionId);
+      .run(id, encoded, state, nextAt, revision, sessionId);
     if (!result.changes) throw new LunaError("Missing planner session");
+    this.remember(
+      { id, sessionId, spec: encoded, state, nextAt, revision, runId: null },
+      resolveReminder(parsed),
+    );
   }
 
   update(task: ScheduledTask): boolean {
@@ -303,6 +363,7 @@ export class PlannerStore {
     const result = this.db
       .query("DELETE FROM planner_tasks WHERE id = ? AND revision = ? AND runId IS NULL")
       .run(id, revision);
+    if (result.changes) this.snapshots.delete(id);
     return result.changes > 0;
   }
 
