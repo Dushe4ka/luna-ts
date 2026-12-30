@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type PlannerData, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../../apps/luna/src/server/app.ts";
 import { cleanup, makeApp, makeEnv } from "../../apps/luna/test/support/server.ts";
@@ -6,10 +9,64 @@ import {
   acceptanceSamples,
   compareSeries,
   p95,
+  pairTimeoutMs,
   pooledStartupP95,
   type StartupSample,
   startupP95,
+  withPairedSamples,
 } from "./automation-bench.ts";
+
+if (process.env.LUNA_BENCH_LATENCY !== "1") {
+  test("парные точки идут по очереди, включая прогрев и последний неполный цикл", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bench-order-"));
+    const trace: string[] = [];
+    const worker = (name: string, first: boolean) =>
+      withPairedSamples(dir, first, async (next) => {
+        for (let i = 0; i < 5; i++) {
+          await next();
+          trace.push(name + i);
+          await Bun.sleep(3);
+          trace.push("/");
+        }
+      });
+    try {
+      await Promise.all([worker("A", false), worker("B", true)]);
+      expect(trace.join("")).toBe("B0/A0/A1/B1/B2/A2/A3/B3/B4/A4/");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("каждая сторона прерывает ожидание отсутствующего процесса", async () => {
+    for (const first of [true, false]) {
+      const dir = mkdtempSync(join(tmpdir(), "bench-timeout-"));
+      try {
+        await expect(withPairedSamples(dir, first, async () => {}, 5)).rejects.toThrow(
+          "Таймаут парного замера",
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("ошибка в первой точке не даёт второй версии начать замер", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bench-failure-"));
+    try {
+      const failed = withPairedSamples(dir, true, async (next) => {
+        await next();
+        throw Error("Ошибка образца");
+      });
+      const peer = withPairedSamples(dir, false, async (next) => next(), 100);
+      await Promise.all([
+        expect(failed).rejects.toThrow("Ошибка образца"),
+        expect(peer).rejects.toThrow("Таймаут парного замера: 0"),
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("p95 берёт ближайший ранг и не меняет порядок наблюдений", () => {
   const ms = Array.from({ length: 20 }, (_, i) => 20 - i);
@@ -136,7 +193,9 @@ async function measure(root: ReturnType<typeof makeEnv>, count: number, journal:
 
 // В новом процессе сервер при старте подключается к уже существующей базе.
 // Сравниваем инициализацию приложения. Импорт модулей и наполнение базы в таймер не входят.
-async function reopen(count: 0 | 100, samples: number) {
+async function reopen(count: 0 | 100, samples: number, next: () => Promise<void>) {
+  // Подготовка базы входит в очередь первого прогрева, но не в его таймер.
+  await next();
   const root = makeEnv("reopen-");
   const built: string[] = [];
   const env = {
@@ -173,6 +232,7 @@ async function reopen(count: 0 | 100, samples: number) {
     const open: number[] = [];
     const reads: number[] = [];
     for (let i = -5; i < samples; i++) {
+      if (i !== -5) await next();
       const start = Bun.nanoseconds();
       const app = makeApp(env, { built });
       const ms = elapsed(start);
@@ -199,7 +259,8 @@ async function reopen(count: 0 | 100, samples: number) {
 }
 
 if (process.env.LUNA_BENCH_LATENCY === "1") {
-  test("локальные напоминания и история планировщика", async () => {
+  const extended = process.env.LUNA_BENCH_EXTENDED === "1";
+  async function measureLatency(next?: () => Promise<void>) {
     let requests = 0;
     const original = globalThis.fetch;
     try {
@@ -207,7 +268,6 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         requests++;
         throw Error("Network disabled");
       }, globalThis.fetch);
-      const extended = process.env.LUNA_BENCH_EXTENDED === "1";
       const samples = extended ? acceptanceSamples : 20;
       const startup: StartupSample[][] = [];
       for (const [count, journal] of [
@@ -215,9 +275,12 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         [3, false],
         [3, true],
       ] as const) {
-        for (let i = 0; i < (extended ? 5 : 1); i++) await sample(count, journal);
         const rows = [];
-        for (let i = 0; i < samples; i++) rows.push(await sample(count, journal));
+        for (let i = extended ? -5 : -1; i < samples; i++) {
+          if (next) await next();
+          const row = await sample(count, journal);
+          if (i >= 0) rows.push(row);
+        }
         if (extended) startup.push(rows);
         const deliveries = rows.flatMap((r) => r.deliveries);
         expect(requests).toBe(0);
@@ -238,7 +301,7 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
             }),
         );
       }
-      if (extended) {
+      if (next) {
         const pooled = {
           pooled: true,
           samples: samples * startup.length,
@@ -247,17 +310,31 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         };
         console.log(`BENCH ${JSON.stringify(pooled)}`);
         for (const reopenCount of [0, 100] as const) {
-          const p95Ms = await reopen(reopenCount, samples);
+          const p95Ms = await reopen(reopenCount, samples, next);
           expect(requests).toBe(0);
           console.log(
             `BENCH ${JSON.stringify({ reopenCount, samples, p95Ms, fetchAttempts: requests })}`,
           );
         }
       }
+      expect(requests).toBe(0);
     } finally {
       globalThis.fetch = original;
     }
-  }, 180000);
+  }
+
+  const timeout = extended ? pairTimeoutMs : 180000;
+  test(
+    "локальные напоминания и история планировщика",
+    async () => {
+      if (!extended) return measureLatency();
+      const dir = process.env.LUNA_BENCH_PAIR;
+      const first = process.env.LUNA_BENCH_FIRST;
+      if (!dir || (first !== "0" && first !== "1")) throw Error("Нет параметров парного замера");
+      await withPairedSamples(dir, first === "1", measureLatency);
+    },
+    timeout,
+  );
 }
 
 test("барьер включения сравнивает медианы двух полных серий с порогом 15%", () => {

@@ -57,7 +57,50 @@ export function compareSeries(base: number[], candidate: number[]) {
   return { changes, blocked: changes.every(({ base, candidate }) => candidate * 100 > base * 115) };
 }
 
-async function run(cwd: string, argv: string[], home: string, env: Record<string, string> = {}) {
+// В паре каждый процесс ждёт и свои измерения, и измерения соседа, включая диск на Windows.
+export const pairTimeoutMs = 420_000;
+
+/** Порядок AB, BA, AB, BA. Маркер предыдущей точки появляется после её полной очистки. */
+export async function withPairedSamples(
+  dir: string,
+  first: boolean,
+  measure: (next: () => Promise<void>) => Promise<void>,
+  timeoutMs = 60_000,
+) {
+  const signal = (name: string | number) => mkdirSync(join(dir, String(name)));
+  const wait = async (name: string | number) => {
+    const marker = join(dir, String(name));
+    const deadline = performance.now() + timeoutMs;
+    while (!existsSync(marker)) {
+      if (performance.now() >= deadline) throw Error(`Таймаут парного замера: ${name}`);
+      await Bun.sleep(2);
+    }
+  };
+  // Импорт модулей второго процесса должен закончиться до первого прогрева.
+  signal(first ? "a" : "b");
+  await wait(first ? "b" : "a");
+  let index = 0;
+  let slot = -1;
+  await measure(async () => {
+    if (slot >= 0) signal(slot);
+    const leads = first === (index % 2 === 0);
+    slot = 2 * index + (leads ? 0 : 1);
+    index++;
+    if (slot > 0) await wait(slot - 1);
+  });
+  if (slot >= 0) {
+    signal(slot);
+    await wait(2 * index - 1);
+  }
+}
+
+async function run(
+  cwd: string,
+  argv: string[],
+  home: string,
+  env: Record<string, string> = {},
+  signal?: AbortSignal,
+) {
   const result = await runArgv(argv, {
     cwd: toAbsPath(cwd),
     env: {
@@ -79,13 +122,65 @@ async function run(cwd: string, argv: string[], home: string, env: Record<string
       LUNA_DB: join(home, "luna.db"),
       ...env,
     },
-    timeoutMs: 210000,
+    signal,
+    timeoutMs: env.LUNA_BENCH_PAIR ? pairTimeoutMs + 30_000 : 210000,
     stderr: "separate",
     maxOutput: 16 * 1024 * 1024,
   });
-  if (result.exitCode !== 0 || result.truncated || result.timedOut)
+  if (result.exitCode !== 0 || result.truncated || result.timedOut || result.aborted)
     throw Error(`${result.stderrText} ${result.output}`);
   return result.output;
+}
+
+type Version = "base" | "candidate";
+
+async function runFixture(
+  temp: string,
+  which: Version,
+  waits: string,
+  extended: boolean,
+  pair?: { dir: string; first: boolean; signal: AbortSignal },
+) {
+  const dir = join(temp, which);
+  const timing = waits === "latency";
+  const test = join(
+    dir,
+    timing ? "scripts/ci/automation-bench.test.ts" : "apps/luna/test/measure.test.ts",
+  );
+  return run(
+    dir,
+    [process.execPath, "test", test],
+    mkdtempSync(join(temp, "home-")),
+    {
+      WAITS: waits,
+      CANDIDATE: which === "base" ? "0" : "1",
+      LUNA_BENCH_EXTENDED: extended ? "1" : "0",
+      LUNA_BENCH_LATENCY: timing ? "1" : "0",
+      ...(pair && { LUNA_BENCH_PAIR: pair.dir, LUNA_BENCH_FIRST: pair.first ? "1" : "0" }),
+    },
+    pair?.signal,
+  );
+}
+
+async function pairedLatency(temp: string, order: Version[]) {
+  const dir = mkdtempSync(join(temp, "pair-"));
+  const controller = new AbortController();
+  const workers = order.map(async (which, i) => {
+    const out = await runFixture(temp, which, "latency", true, {
+      dir,
+      first: i === 0,
+      signal: controller.signal,
+    });
+    return [which, out] as const;
+  });
+  try {
+    return new Map(await Promise.all(workers));
+  } catch (error) {
+    // На Windows нельзя удалять временные профили до выхода обоих процессов.
+    controller.abort();
+    await Promise.allSettled(workers);
+    throw error;
+  }
 }
 const baseline = "desktop-v0.1.18";
 async function prepare(temp: string, dir: string, base: boolean) {
@@ -249,7 +344,7 @@ if (import.meta.main) {
   const times = extended ? 6 : process.argv.includes("--series") ? 3 : 1;
   const results = new Map<string, { base: number[]; candidate: number[] }>();
   try {
-    const versions = ["base", "candidate"];
+    const versions: Version[] = ["base", "candidate"];
     for (const which of versions) {
       const dir = join(temp, which);
       await prepare(temp, dir, which === "base");
@@ -261,8 +356,9 @@ if (import.meta.main) {
       if (!latency || extended) writeFileSync(join(dir, "apps/luna/test/measure.test.ts"), fixture);
     }
     for (let series = 1; series <= times; series++) {
-      for (const which of series % 2 ? versions : [...versions].reverse()) {
-        const dir = join(temp, which);
+      const order = series % 2 ? versions : [...versions].reverse();
+      const pair = extended ? await pairedLatency(temp, order) : undefined;
+      for (const which of order) {
         const waitsList = which === "base" ? ["empty", "0"] : ["empty", "0", "1"];
         for (const waits of extended
           ? ["latency", ...waitsList]
@@ -270,17 +366,9 @@ if (import.meta.main) {
             ? ["latency"]
             : waitsList) {
           const timing = waits === "latency";
-          const test = join(
-            dir,
-            timing ? "scripts/ci/automation-bench.test.ts" : "apps/luna/test/measure.test.ts",
-          );
-          const home = mkdtempSync(join(temp, "home-"));
-          const out = await run(dir, [process.execPath, "test", test], home, {
-            WAITS: waits,
-            CANDIDATE: which === "base" ? "0" : "1",
-            LUNA_BENCH_EXTENDED: extended ? "1" : "0",
-            LUNA_BENCH_LATENCY: timing ? "1" : "0",
-          });
+          const out =
+            timing && pair ? pair.get(which) : await runFixture(temp, which, waits, extended);
+          if (out === undefined) throw Error(`Нет парного замера: ${which}`);
           const lines = out.split("\n").filter((line) => line.startsWith("BENCH "));
           if (lines.length !== (timing ? (extended ? 6 : 3) : 1))
             throw Error(`Неполная серия: ${out}`);
@@ -299,7 +387,7 @@ if (import.meta.main) {
                   throw Error(`Invalid metric ${key}`);
                 const name = `${scenario}.${key}`;
                 const entry = results.get(name) ?? { base: [], candidate: [] };
-                entry[which === "base" ? "base" : "candidate"].push(value);
+                entry[which].push(value);
                 results.set(name, entry);
               }
             }
