@@ -290,7 +290,7 @@ test("авторизация, флаг D9.4 и доверие обязатель
   expect((await post({ kind: "project", workdir: tmp })).status).toBe(403);
   const scope = await client.automationScope(personal);
   await server.close();
-  delete env.LUNA_AUTOMATIONS_V1;
+  env.LUNA_AUTOMATIONS_V1 = "0";
   start();
   expect((await post(personal)).status).toBe(404);
   expect((await server.fetch(`/sessions/${scope.sessionId}/messages`)).status).toBe(404);

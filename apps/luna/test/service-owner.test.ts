@@ -5,6 +5,7 @@ import { type runArgv, userConfigDir } from "@luna/core";
 import { Gateway } from "../src/channels/gateway.ts";
 import { runServerCommand } from "../src/cli/server.ts";
 import { piEdition } from "../src/extensions/pi-pack.ts";
+import { shutdown } from "../src/server/app.ts";
 import { readTokenFile, writeTokenFile } from "../src/server/auth.ts";
 import { Planner } from "../src/server/planner.ts";
 import { codeFingerprint, ensureRunning, runServe, stopServer } from "../src/server/run.ts";
@@ -13,10 +14,11 @@ import {
   type Platform,
   type Registration,
   serviceEnvironment,
+  serviceLaunch,
   writeService,
 } from "../src/service/state.ts";
 import { VERSION } from "../src/version.ts";
-import { cleanup, type Env, makeEnv } from "./support/server.ts";
+import { cleanup, type Env, makeApp, makeEnv } from "./support/server.ts";
 
 let tmp: string;
 let env: Env;
@@ -39,6 +41,29 @@ function register(mode: Registration["mode"] = "enabled") {
   });
   return ["--service", userConfigDir(env)];
 }
+
+test.each([undefined, "0", "1", "invalid"])(
+  "фоновая служба восстанавливает доступность D9.4 до открытия профиля %#",
+  async (flag) => {
+    env.LUNA_AUTOMATIONS_V1 = flag;
+    register();
+    const restored: Env = {};
+    expect(serviceLaunch(restored, userConfigDir(env))).toBe(true);
+    const app = makeApp(restored);
+    try {
+      expect(restored.LUNA_PLUGIN_MODE).toBe("local");
+      const response = await app.request("/planner/count?features=1", {
+        headers: { authorization: "Bearer t" },
+      });
+      expect(await response.json()).toEqual({
+        count: 0,
+        automationsV1: flag === undefined || flag === "1",
+      });
+    } finally {
+      await shutdown(app);
+    }
+  },
+);
 
 const quiet = () => {};
 const listen = () => ({ port: 5001, stop: async () => {} });

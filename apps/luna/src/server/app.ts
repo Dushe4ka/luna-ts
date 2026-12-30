@@ -12,19 +12,22 @@ import {
   type MaterialStore,
   type RunInfo,
   type SlotGate,
-  userConfigDir,
 } from "@luna/core";
 import { ChannelChange, PROTOCOL_VERSION, type TurnEvent } from "@luna/protocol";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { SmartRouter } from "hono/router/smart-router";
+import { TrieRouter } from "hono/router/trie-router";
 import pkg from "../../package.json" with { type: "json" };
 import { type ChannelOptions, Gateway } from "../channels/gateway.ts";
-import { loadConfig } from "../config/config.ts";
+import { automationsEnabled } from "../config/automation.ts";
+import { loadServerConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { bypassProxyFor } from "../noproxy.ts";
 import { restrictToLocalOnly } from "../plugins/policy.ts";
 import * as reviewGit from "../review/git.ts";
 import { dbPath } from "../store.ts";
+import { type Limits, parseLimits } from "./automation/capacity.ts";
 import { type AutomationEnvironment, resolveEnvironment } from "./automation/environment.ts";
 import { automationRoutes } from "./automation/routes.ts";
 import type { AutomationService } from "./automation/service.ts";
@@ -158,9 +161,11 @@ const digest = (text: string) => createHash("sha256").update(text, "utf8").diges
 export function createApp(opts: CreateAppOptions): LunaApp {
   const environment = opts.environment ?? resolveEnvironment({ env: opts.env });
   if (environment.localOnly) restrictToLocalOnly(opts.env);
+  let initialLimits: Limits | undefined;
   // свои серверы модели в локальной сети — мимо прокси, как и их проверка (см. `noproxy.ts`)
   try {
-    const user = loadConfig({ env: opts.env, cwd: userConfigDir(opts.env) });
+    const user = loadServerConfig(opts.env);
+    initialLimits = parseLimits(user.capacity);
     for (const spec of Object.values(user.customProviders))
       if (spec.baseUrl) bypassProxyFor(spec.baseUrl, opts.env);
   } catch {
@@ -243,7 +248,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   // анализ никогда не мешает старту сервера: ошибки — предупреждение в фоне
   if (opts.weekly && !environment.localOnly) startBackground("weekly distill", opts.weekly);
 
-  const app = new Hono();
+  // Шаблоны /sessions с пересекающимися параметрами приводят Hono к TrieRouter.
+  // Оставляем отложенную сборку при первом запросе без пробной компиляции RegExpRouter.
+  const app = new Hono({ router: new SmartRouter({ routers: [new TrieRouter()] }) });
   const expected = digest(`Bearer ${opts.token}`);
   // Bearer-токен на каждом пути, включая несуществующие; сравнение за постоянное время.
   app.use("*", async (c, next) => {
@@ -283,8 +290,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   reviewRoutes(app, state);
   extensionRoutes(app, state);
   pluginRoutes(app, state);
-  plannerRoutes(app, state);
-  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+  const enableAutomations = automationsEnabled(state.env);
+  plannerRoutes(app, state, enableAutomations, initialLimits);
+  if (enableAutomations) {
     state.automations = automationRoutes(app, state);
     state.automations.start();
   }

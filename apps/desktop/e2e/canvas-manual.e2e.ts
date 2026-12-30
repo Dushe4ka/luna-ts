@@ -7,6 +7,13 @@ test("Холст вручную, правки, смена темы, PDF и ис�
   const env = await makeEnv();
   const { app, page } = await launchApp(env);
   try {
+    // При ширине панели до 500 px подпись сохранения скрыта. Узкий режим проверяем ниже.
+    await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (!win) throw new Error("Окно Luna не найдено");
+      if (win.isMaximized()) win.unmaximize();
+      win.setContentSize(1360, 840);
+    });
     await stubFolderDialog(app, env.site);
     await page
       .getByRole("navigation", { name: "Проекты" })

@@ -1,7 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { AgentChat, AgentRun, Material, Message, messageText, SourceRef } from "@luna/protocol";
+import {
+  AgentChat,
+  AgentRun,
+  Material,
+  Message,
+  messageText,
+  SourceRef,
+  type TurnAuthor,
+  type Usage,
+} from "@luna/protocol";
 import { LunaError } from "../errors.ts";
 import type { AbsPath } from "../platform/paths.ts";
 import { AutomationStore } from "./automation.ts";
@@ -39,6 +48,13 @@ export type RecordType =
   | "run_done"
   /** Сервер: уведомление Luna (автопрофили), выданное ходу этой сессии. */
   | "luna_notice";
+
+export interface ReminderTurn {
+  label: string;
+  started: { turn_id: string; author: TurnAuthor };
+  message: Message;
+  done: { usage: Usage; cost: number; stop_reason: string };
+}
 
 export interface SessionInfo {
   id: string;
@@ -107,26 +123,15 @@ const HAS_TASK_TREE = `CASE WHEN json_valid(meta) THEN
 /** Версия схемы БД (`PRAGMA user_version`); база фаз 1-3 имела 0. */
 export const DB_SCHEMA_VERSION = 1;
 
-/** Доводит старую базу до текущей схемы, ничего не теряя (все шаги идемпотентны). */
+/** Вызывается под общей блокировкой BEGIN IMMEDIATE при создании схемы журнала. */
 function migrate(db: Database): void {
-  const current = () =>
-    db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-  if (current() >= DB_SCHEMA_VERSION) return;
-  // под блокировкой записи: два процесса не должны оба делать ALTER
-  db.run("BEGIN IMMEDIATE");
-  try {
-    if (current() < DB_SCHEMA_VERSION) {
-      const columns = db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all();
-      if (!columns.some((c) => c.name === "meta")) {
-        db.run("ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
-      }
-      db.run(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
-    }
-    db.run("COMMIT");
-  } catch (err) {
-    db.run("ROLLBACK");
-    throw err;
+  const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
+  if ((version?.user_version ?? 0) >= DB_SCHEMA_VERSION) return;
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(sessions)").all();
+  if (!columns.some((c) => c.name === "meta")) {
+    db.run("ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'");
   }
+  db.run(`PRAGMA user_version = ${DB_SCHEMA_VERSION}`);
 }
 
 function parseMeta(raw: string | null): Record<string, unknown> {
@@ -137,8 +142,11 @@ function parseMeta(raw: string | null): Record<string, unknown> {
 export class EventLog {
   private channelStore?: ChannelStore;
   channels(): ChannelStore {
-    this.channelStore ??= new ChannelStore(this.db);
-    return this.channelStore;
+    if (this.channelStore) return this.channelStore;
+    const store = new ChannelStore(this.db);
+    // Внешняя транзакция ещё может откатить создание таблиц и триггеров.
+    if (!this.db.inTransaction) this.channelStore = store;
+    return store;
   }
 
   private readonly db: Database;
@@ -171,8 +179,6 @@ export class EventLog {
           initAutomationSchema(db);
           guardLegacyPublication(db);
         }
-      },
-      after: (db) => {
         migrate(db);
         // В старых базах столбец meta появляется только при миграции.
         db.run(`CREATE INDEX IF NOT EXISTS sessions_task_tree
@@ -327,6 +333,13 @@ export class EventLog {
         }
       })
       .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** При старте сервера можно проверить таблицу статусов без второго открытия файла. */
+  withSessionState<T>(path: string, prepare: (db: Database) => T): T | null {
+    if (this.path === ":memory:" || resolve(path) !== this.path || this.db.inTransaction)
+      return null;
+    return this.transaction(() => prepare(this.db));
   }
 
   transaction<T>(fn: () => T): T {
@@ -654,10 +667,53 @@ export class EventLog {
     return write.immediate();
   }
 
+  /** Приём сигнала, заголовок и весь готовый ход фиксируются одной транзакцией IMMEDIATE. */
+  appendReminder(sessionId: string, turn: ReminderTurn, accept?: () => void): void {
+    this.transaction(() => {
+      accept?.();
+      const session = this.info(sessionId);
+      if (!session) throw missing(sessionId);
+      if (!session.title) this.setTitle(sessionId, turn.label);
+
+      // Блокировка записи удерживается до конца тройки. Достаточно одного поиска seq.
+      const row = this.db
+        .query<{ next: number }, [string]>(
+          "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM events WHERE session_id = ?",
+        )
+        .get(sessionId);
+      let seq = row?.next ?? 1;
+      const insert = this.db.query(
+        "INSERT INTO events(session_id, seq, ts, type, payload, v) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      const write = (type: RecordType, payload: Record<string, unknown>) => {
+        const ts = now();
+        insert.run(sessionId, seq++, ts, type, JSON.stringify(payload), EVENT_SCHEMA_VERSION);
+        return ts;
+      };
+      write("turn_started", { ...turn.started, scheduled: true });
+      write("assistant", { message: turn.message, usage: turn.done.usage });
+      const updated = write("turn_done", { turn_id: turn.started.turn_id, ...turn.done });
+      this.db.query("UPDATE sessions SET updated = ? WHERE id = ?").run(updated, sessionId);
+    });
+  }
+
   /** Не десериализуем историю, когда нужно проверить только наличие записей. */
   hasEvents(sessionId: string): boolean {
     return (
       this.db.query("SELECT 1 FROM events WHERE session_id = ? LIMIT 1").get(sessionId) !== null
+    );
+  }
+
+  /** Для списка чатов достаточно одного сообщения или планового хода. */
+  hasConversation(sessionId: string): boolean {
+    return (
+      this.db
+        .query(
+          `SELECT 1 FROM events WHERE session_id = ?
+       AND (type = 'user' OR (type = 'turn_started' AND json_type(payload, '$.scheduled') = 'true'))
+       LIMIT 1`,
+        )
+        .get(sessionId) !== null
     );
   }
 

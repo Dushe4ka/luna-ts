@@ -364,17 +364,18 @@ test("после разрыва при записи явно повторяет�
   expect(writes[0]).toBe(writes[1]);
 });
 
-test("обычный /planner не читает сценарии до выбора, даже при включённом флаге", async () => {
-  for (const enabled of ["0", "1"]) {
+test("TUI берёт возможности службы одним запросом, старый сервер не показывает сценарии", async () => {
+  for (const automationsV1 of [true, false, undefined]) {
     const paths: string[] = [];
     const { host, screens } = fixture([], async (url) => {
-      paths.push(new URL(url).pathname);
-      return Response.json({ tasks: [], history: [] });
+      const request = new URL(url);
+      paths.push(request.pathname + request.search);
+      return Response.json({ tasks: [], history: [], automationsV1 });
     });
-    host.env.LUNA_AUTOMATIONS_V1 = enabled;
+    host.env.LUNA_AUTOMATIONS_V1 = automationsV1 ? "0" : "1";
     await planner(host);
-    expect(paths).toEqual(["/planner"]);
-    expect(screens.includes("Сценарии")).toBe(enabled === "1");
+    expect(paths).toEqual(["/planner?features=1"]);
+    expect(screens.includes("Сценарии")).toBe(automationsV1 === true);
   }
 });
 

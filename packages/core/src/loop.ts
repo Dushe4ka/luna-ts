@@ -150,6 +150,8 @@ export interface TurnInput {
     tools: (base: ReadonlyMap<string, Tool>) => ReadonlyMap<string, Tool>;
     appendSystem: string;
     allowed: () => boolean;
+    /** Preserve ordinary project decisions only for unchanged tools in a local turn. */
+    localToolApprovals?: true;
     /** A durable host owns receipts and decisions. Null suspends after checkpoint. */
     dispatch?: (calls: ToolCallBlock[], usage: Usage) => Promise<ToolResultBlock[] | null>;
     restored?: readonly Message[];
@@ -1245,13 +1247,15 @@ export class Agent implements CompactionHost {
       return { kind: "refuse", text: "Требуется разовое подтверждение действия плагина." };
     if (verdict.action === "ask" && tool !== askUser) {
       if (review) verdict.request.description = review.description;
+      const local = session.turnScope?.localToolApprovals && this.tools.get(call.name) === tool;
       const asked = yield* this.ask(
         session,
         call,
         args,
         { ...verdict.request, call_id: callId },
         signal,
-        !!review || !!active,
+        !!review || (!!active && !local),
+        active,
       );
       if (asked.kind !== "run") return asked;
       if (active?.() === false) return { kind: "stop" };
@@ -1280,7 +1284,8 @@ export class Agent implements CompactionHost {
     callArgs: Record<string, unknown>,
     request: ApprovalRequest,
     signal: AbortSignal,
-    once = false,
+    once: boolean,
+    active?: () => boolean,
   ): AsyncGenerator<TurnEvent, Outcome> {
     const { policy, approver } = this.opts;
     let args = callArgs;
@@ -1296,7 +1301,7 @@ export class Agent implements CompactionHost {
     } finally {
       if (expected !== null) session[WITHDRAW](request.call_id);
     }
-    if (answer === null) return { kind: "stop" };
+    if (answer === null || active?.() === false) return { kind: "stop" };
     if ("failed" in answer) {
       const message = `approval failed: ${answer.failed}`;
       session.append("approval", {

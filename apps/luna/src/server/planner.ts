@@ -288,6 +288,7 @@ export class Planner implements PlannerChannels {
   private delivery?: PlannerDelivery;
   private readonly transfers = new Map<AbortController, PlannerBinding>();
   private timer?: ReturnType<typeof setTimeout> | undefined;
+  private armQueued = false;
   private readonly pending = new Set<Promise<void>>();
   private readonly waiting = new Map<string, Promise<void>>();
   private readonly executing = new Map<string, string>();
@@ -717,12 +718,32 @@ export class Planner implements PlannerChannels {
     this.timer = timer;
   }
 
-  private changed(state: ServerState, finished?: string) {
+  private publishChanged(state: ServerState, finished?: string) {
     state.status.publish({
       event: "planner_changed",
       ...(finished && readable(state, finished) ? { finished } : {}),
     });
+  }
+
+  private changed(state: ServerState) {
+    this.publishChanged(state);
     this.arm(state);
+  }
+
+  // При одновременном завершении сохраняем каждое событие, но ближайший срок
+  // вычисляем один раз до следующего системного таймера.
+  private armAfterCompletion(state: ServerState) {
+    if (this.armQueued || !this.enabled || this.stopped) return;
+    this.armQueued = true;
+    queueMicrotask(() => {
+      this.armQueued = false;
+      if (this.stopped) return;
+      try {
+        this.arm(state);
+      } catch {
+        this.unavailable(state, Date.now());
+      }
+    });
   }
 
   create(
@@ -1076,8 +1097,8 @@ export class Planner implements PlannerChannels {
       const reminder = this.store.firstReminder(
         now,
         null,
-        (task) =>
-          task.rule.type !== "event" && (!this.waiting.has(task.sessionId) || outsideTurn(task)),
+        (task) => !this.waiting.has(task.sessionId) || outsideTurn(task),
+        "deliveryOnly",
       );
       if (reminder) ready.push(reminder);
     } else {
@@ -1106,7 +1127,8 @@ export class Planner implements PlannerChannels {
     return this.store.firstReminder(
       now,
       sessionId,
-      (task) => (!deliveryOnly || task.rule.type !== "event") && outsideTurn(task),
+      outsideTurn,
+      deliveryOnly ? "deliveryOnly" : "all",
     );
   }
 
@@ -1315,8 +1337,8 @@ export class Planner implements PlannerChannels {
         this.pending.delete(job);
         if (this.automation) state.automations?.execution.wakeReady();
         const viewed = this.viewedChecks.delete(task.id);
-        if (quiet && !viewed && !manual) this.arm(state);
-        else this.changed(state, task.sessionId);
+        if (!quiet || viewed || manual) this.publishChanged(state, task.sessionId);
+        this.armAfterCompletion(state);
       });
     this.pending.add(job);
   }
@@ -1675,9 +1697,14 @@ function readable(state: ServerState, id: string) {
   }
 }
 
-export function plannerRoutes(app: Hono, state: ServerState) {
-  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
-    state.planner.configureCapacity(state, readLimits(state.env));
+export function plannerRoutes(
+  app: Hono,
+  state: ServerState,
+  automationsEnabled: boolean,
+  initialLimits?: Limits,
+) {
+  if (automationsEnabled) {
+    state.planner.configureCapacity(state, initialLimits ?? readLimits(state.env));
     const root = "/sessions/:id/automations/legacy/:taskId";
     app.get(`${root}/blockers`, (c) => {
       if (!state.automations) return c.json({ error: "not_found" }, 404);
@@ -1746,7 +1773,8 @@ export function plannerRoutes(app: Hono, state: ServerState) {
       if (
         !Number.isSafeInteger(body?.revision) ||
         !Number.isSafeInteger(body?.attempt) ||
-        body.attempt < 1 ||
+        // 0 — сверка восстановленной записи с потерянным номером попытки.
+        body.attempt < 0 ||
         typeof body.runId !== "string" ||
         !["verified", "abandon"].includes(body.decision)
       )
@@ -1791,6 +1819,7 @@ export function plannerRoutes(app: Hono, state: ServerState) {
       return visible.get(sessionId);
     }
     return c.json({
+      ...(c.req.query("features") === "1" && { automationsV1: !!state.automations }),
       tasks: snapshot.tasks.filter(
         (task) =>
           (!channel ||

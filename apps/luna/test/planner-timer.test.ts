@@ -1,7 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { FakeProvider } from "@luna/core";
-import { type ScheduleInput, scheduleLocal } from "@luna/protocol";
+import { ScheduledTask, type ScheduleInput, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { CapacityGate } from "../src/server/automation/capacity.ts";
+import { LUNA_NOTICE } from "../src/server/turns.ts";
+import { dbPath } from "../src/store.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 const minute = 60_000;
@@ -290,6 +294,9 @@ test("занятый чат не зацикливает таймер и оста
     runtime.session,
     "Desktop",
   );
+  // Виртуальные минуты не должны превращать нагрузку машины в дефицит слотов.
+  using load = spyOn(CapacityGate.prototype, "sampleLoad");
+  load.mockReturnValue({ cpu: 0.2, memory: 0.5 });
   try {
     state.planner.start(state);
     jest.advanceTimersByTime(minute);
@@ -298,6 +305,7 @@ test("занятый чат не зацикливает таймер и оста
     for (const id of ["a", "b", "c"]) await create({ rule: once(start + 2 * minute) }, id);
     jest.advanceTimersByTime(3 * minute);
     expect(tick).toHaveBeenCalledTimes(2);
+    expect(tick.mock.calls.map(([, now]) => now)).toEqual([start + minute, start + 2 * minute]);
     await wake();
     expect(
       store
@@ -317,6 +325,38 @@ test("занятый чат не зацикливает таймер и оста
     status: "ok",
   });
   expect(providers.get(blocked.sessionId)?.requests).toHaveLength(1);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("при устойчивой нехватке памяти третья задача ждёт освобождения слота без опроса", async () => {
+  const { state } = app;
+  const { planner } = state;
+  const store = state.log.planner();
+  planner.configureCapacity(state, { mode: "balanced" });
+  const tick = spyOn(planner, "tick");
+  using load = spyOn(CapacityGate.prototype, "sampleLoad");
+  load.mockReturnValue({ memory: 0.96 });
+  const gate = Promise.withResolvers<void>();
+  hold = gate.promise;
+  try {
+    // Три замера при старте, постановке задач и наступлении срока.
+    planner.start(state);
+    jest.advanceTimersByTime(minute);
+    for (const id of ["a", "b", "c"]) await create({ rule: once(start + 2 * minute) }, id);
+    expect(planner.automationSlots(0)).toBe(3);
+    jest.advanceTimersByTime(minute);
+    expect(store.list().history).toHaveLength(2);
+    expect(planner.automationSlots(0)).toBe(0);
+    jest.advanceTimersByTime(3 * minute);
+    expect(tick).toHaveBeenCalledTimes(1);
+  } finally {
+    gate.resolve();
+    await planner.settled();
+  }
+  jest.advanceTimersByTime(1);
+  await planner.settled();
+  expect(tick).toHaveBeenCalledTimes(2);
+  expect(store.list().history.map((run) => run.status)).toEqual(["ok", "ok", "ok"]);
   expect(jest.getTimerCount()).toBe(0);
 });
 
@@ -411,4 +451,122 @@ test("eco будит доставку по таймеру, не просыпая
       .history.map((r) => r.status),
   ).toEqual(["ok", "ok", "ok"]);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+test.each([100, 1_000, 10_000])(
+  "резерв eco пропускает %i событий в каждом чате без разбора и доставляет ближайшее напоминание",
+  async (count) => {
+    const { state } = app;
+    const { planner, log } = state;
+    const store = log.planner();
+    planner.configureCapacity(state, { mode: "eco" });
+    await create({ rule: once(start + minute) }, "busy");
+    const notice = await create(
+      { kind: "reminder", text: "Обед", rule: once(start + 3 * minute) },
+      "busy",
+    );
+    const later = await create(
+      { kind: "reminder", text: "Встреча", rule: once(start + 4 * minute) },
+      "free",
+    );
+    const rule: ScheduledTask["rule"] = {
+      type: "event",
+      source: { type: "file", folder: ".", pattern: "*", recursive: false, event: "written" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    };
+    const nextAt = start + 2 * minute;
+    // Хранилище проверяет и сериализует один образец для каждого чата.
+    log.transaction(() => {
+      for (const target of [notice, later]) {
+        store.create({ ...target, id: `${target.sessionId}-0`, rule, nextAt });
+      }
+    });
+    {
+      using db = new Database(dbPath(root.env));
+      db.query(
+        `WITH RECURSIVE seq(i) AS (
+           VALUES(1) UNION ALL SELECT i + 1 FROM seq WHERE i + 1 < ?1
+         )
+         INSERT INTO planner_tasks(id, sessionId, spec, state, nextAt, revision)
+         SELECT sessionId || '-' || i, sessionId, spec, state, nextAt, revision
+         FROM planner_tasks CROSS JOIN seq WHERE id IN ('busy-0', 'free-0')`,
+      ).run(count);
+      const events = db
+        .query(
+          `SELECT sessionId, count(*) AS n FROM planner_tasks
+           WHERE nextAt = ? AND state = 'active' AND runId IS NULL
+             AND json_extract(spec, '$.rule.type') = 'event'
+           GROUP BY sessionId ORDER BY sessionId`,
+        )
+        .all(nextAt);
+      expect(events).toEqual([
+        { sessionId: "busy", n: count },
+        { sessionId: "free", n: count },
+      ]);
+    }
+
+    const gate = Promise.withResolvers<void>();
+    hold = gate.promise;
+    try {
+      planner.tick(state, start + minute);
+      expect(planner.automationSlots(0)).toBe(0);
+      const parse = spyOn(ScheduledTask, "parse");
+      try {
+        planner.tick(state, start + 4 * minute);
+        // По кандидату из общего поиска и занятого чата, затем проверка при захвате.
+        expect(parse).toHaveBeenCalledTimes(3);
+        expect(parse).toHaveBeenCalledWith(expect.objectContaining({ id: later.id }));
+      } finally {
+        parse.mockRestore();
+      }
+      expect(log.records("busy").filter((r) => r.type === LUNA_NOTICE)).toMatchObject([
+        { payload: { text: notice.text } },
+      ]);
+      expect(log.records("free").filter((r) => r.type === LUNA_NOTICE)).toEqual([]);
+      expect(store.get(notice.id)?.state).toBe("done");
+      expect(store.get(later.id)).toEqual(later);
+    } finally {
+      gate.resolve();
+      await planner.settled();
+    }
+  },
+);
+
+test("три готовых напоминания публикуют по одному старту и итогу без разбора истории", async () => {
+  const { state } = app;
+  const due = Date.now() + minute;
+  const ids = ["one", "two", "three"];
+  for (const id of ids) await create({ kind: "reminder", text: id, rule: once(due) }, id);
+  const starts: string[] = [];
+  const finishes: string[] = [];
+  const off = state.manager.onChange((run) => {
+    if (run.status === "running") starts.push(run.sessionId);
+    if (run.finished !== null) finishes.push(run.sessionId);
+  });
+  const history = spyOn(state.log, "hasConversation");
+  const published: string[] = [];
+  const unsubscribe = state.status.subscribe((event) => {
+    if (event.event === "planner_changed" && event.finished) published.push(event.finished);
+  });
+  state.planner.start(state);
+  const rearm = spyOn(state.planner, "arm");
+  try {
+    jest.advanceTimersByTime(minute);
+    await state.planner.settled();
+    expect(starts.sort()).toEqual([...ids].sort());
+    expect(finishes.sort()).toEqual([...ids].sort());
+    expect(published.sort()).toEqual([...ids].sort());
+    expect(history).toHaveBeenCalledTimes(3);
+    // После захвата и после завершения всей пачки.
+    expect(rearm).toHaveBeenCalledTimes(2);
+    for (const id of ids) expect(state.status.row(id)?.status).toBe("done");
+    expect(state.log.planner().list().history).toHaveLength(3);
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    rearm.mockRestore();
+    unsubscribe();
+    history.mockRestore();
+    off();
+  }
 });

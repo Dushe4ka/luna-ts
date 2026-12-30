@@ -8,8 +8,8 @@
  */
 import type { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import { type AccessLevel, openSqlite, PinnedFiles, parseAccess } from "@luna/core";
+import { dirname, resolve } from "node:path";
+import { type AccessLevel, type EventLog, openSqlite, PinnedFiles, parseAccess } from "@luna/core";
 import type { SessionStatusRow } from "@luna/protocol";
 import { dbPath } from "./store.ts";
 import type { PipelineState } from "./turn/engine.ts";
@@ -54,15 +54,6 @@ interface Row {
   pinned: string | null;
   pending_diagnostics: string | null;
 }
-
-// Имена колонок как в Python (`thread_id`): каждая инструкция называет свои колонки, поэтому
-// лишняя колонка `usage` старой таблицы не мешает.
-const DDL =
-  "CREATE TABLE IF NOT EXISTS luna_session_state (" +
-  "thread_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT, " +
-  "model TEXT, plan INTEGER NOT NULL DEFAULT 0, " +
-  "pinned TEXT NOT NULL DEFAULT '[]', " +
-  "pending_diagnostics TEXT NOT NULL DEFAULT '')";
 
 /** Чем кончился последний запуск сессии. */
 export type RunOutcome = "done" | "error";
@@ -136,45 +127,73 @@ const STATUS_SELECT =
   "notice_run_id, notice_finished_at, silent, scheduled_title, reminder " +
   "FROM luna_session_state";
 
+// Имена колонок как в Python (`thread_id`): каждая инструкция называет свои колонки, поэтому
+// лишняя колонка `usage` старой таблицы не мешает.
+const EXTRA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["access", "TEXT"],
+  ["materials", "TEXT"],
+  ...STATUS_COLUMNS,
+];
+const CREATE_STATE = `CREATE TABLE IF NOT EXISTS luna_session_state (
+  thread_id TEXT PRIMARY KEY, workdir TEXT NOT NULL, provider TEXT,
+  model TEXT, plan INTEGER NOT NULL DEFAULT 0, pinned TEXT NOT NULL DEFAULT '[]',
+  pending_diagnostics TEXT NOT NULL DEFAULT '',
+  ${EXTRA_COLUMNS.map(([key, type]) => `${key} ${type}`).join(", ")})`;
+
+function stateColumns(db: Database) {
+  const fields = db.query<{ name: string }, []>("PRAGMA table_info(luna_session_state)").all();
+  return new Set(fields.map((c) => c.name));
+}
+
+function stateReady(db: Database) {
+  const columns = stateColumns(db);
+  return EXTRA_COLUMNS.every(([key]) => columns.has(key));
+}
+
+function initState(db: Database) {
+  const names = stateColumns(db);
+  if (!names.size) {
+    db.run(CREATE_STATE);
+    return;
+  }
+  for (const [key, type] of EXTRA_COLUMNS) {
+    if (!names.has(key)) db.run(`ALTER TABLE luna_session_state ADD COLUMN ${key} ${type}`);
+  }
+}
+
 /** Таблица `luna_session_state` в `luna.db` (best effort). */
 export class SessionStateStore {
-  private readonly db: Database | null;
-
-  /** Открыть базу и создать таблицу; при сбое — ничего не делающее хранилище. */
-  constructor(env: Env) {
-    let db: Database | null = null;
+  private connection: Database | null | undefined;
+  private readonly path: string;
+  constructor(
+    env: Env,
+    private readonly log?: EventLog,
+  ) {
+    const path = dbPath(env);
+    this.path = path === ":memory:" ? path : resolve(path);
     try {
-      const path = dbPath(env);
-      mkdirSync(dirname(path), { recursive: true });
-      // открытие повторяется на SQLITE_BUSY (общая `luna.db`): см. `openSqlite`
-      db = openSqlite(path, {
-        schema: (d) => {
-          d.run(DDL);
-          // таблица старой версии: колонки `access` нет (ошибку блокировки не глушим —
-          // `openSqlite` повторит открытие)
-          const columns = d
-            .query<{ name: string }, []>("PRAGMA table_info(luna_session_state)")
-            .all()
-            .map((c) => c.name);
-          if (!columns.includes("access")) {
-            d.run("ALTER TABLE luna_session_state ADD COLUMN access TEXT");
-          }
-          // папка материалов личной беседы («Личное»)
-          if (!columns.includes("materials")) {
-            d.run("ALTER TABLE luna_session_state ADD COLUMN materials TEXT");
-          }
-          for (const [name, type] of STATUS_COLUMNS) {
-            if (!columns.includes(name)) {
-              d.run(`ALTER TABLE luna_session_state ADD COLUMN ${name} ${type}`);
-            }
-          }
-        },
-      });
+      // Первый load может выполняться внутри пишущей транзакции журнала.
+      // Подготовим схему заранее, чтобы при чтении не ждать вторую блокировку.
+      // Только для уже готовой базы откладываем второе соединение.
+      // Создание и миграция остаются на штатном соединении статусов, чтобы
+      // не переносить первую синхронизацию WAL на доставку напоминания.
+      if (log?.withSessionState(this.path, stateReady)) return;
+      mkdirSync(dirname(this.path), { recursive: true });
+      this.connection = openSqlite(this.path, { schema: initState });
     } catch {
-      db?.close();
-      db = null;
+      this.connection = null;
     }
-    this.db = db;
+  }
+
+  private get db(): Database | null {
+    if (this.connection === undefined) {
+      try {
+        this.connection = openSqlite(this.path);
+      } catch {
+        this.connection = null;
+      }
+    }
+    return this.connection;
   }
 
   /** Таблица доступна. */
@@ -406,29 +425,36 @@ export class SessionStateStore {
    * непросмотренные, `running_since = NULL`. Возвращает их id.
    */
   recoverInterrupted(error: string): string[] {
-    if (this.db === null) return [];
-    try {
-      const ids = this.db
+    // Восстановление нужно даже без клиентов. Рабочее соединение для настроек
+    // по-прежнему независимо от журнала и открывается при первом обращении.
+    const recover = (db: Database) => {
+      const ids = db
         .query<{ thread_id: string }, []>(
           "SELECT thread_id FROM luna_session_state WHERE running_since IS NOT NULL",
         )
         .all()
         .map((r) => r.thread_id);
       if (ids.length > 0) {
-        this.db
-          .query(
-            "UPDATE luna_session_state SET outcome = 'error', unread = 1, error = ?, " +
-              "running_since = NULL WHERE running_since IS NOT NULL",
-          )
-          .run(error);
+        db.query(
+          "UPDATE luna_session_state SET outcome = 'error', unread = 1, error = ?, " +
+            "running_since = NULL WHERE running_since IS NOT NULL",
+        ).run(error);
       }
       return ids;
+    };
+    try {
+      if (this.connection === undefined && this.log) {
+        const interrupted = this.log.withSessionState(this.path, recover);
+        if (interrupted) return interrupted;
+      }
+      return this.db ? recover(this.db) : [];
     } catch {
       return [];
     }
   }
 
   close(): void {
-    this.db?.close();
+    this.connection?.close();
+    this.connection = null;
   }
 }

@@ -1,6 +1,7 @@
 import { availableParallelism, freemem, loadavg, totalmem } from "node:os";
 import { AutomationCapacity } from "@luna/protocol";
 import { userSetting } from "../../config/config.ts";
+import { LunaConfigError } from "../../config/credentials.ts";
 
 export type Limits = AutomationCapacity;
 export type Load = { active?: number; cpu?: number; memory?: number; battery?: boolean };
@@ -14,7 +15,17 @@ export type Capacity = {
 export type Job = "heavy" | "lease" | "manual" | "delivery";
 export type Admission = { allowed: boolean };
 export function readLimits(env: Record<string, string | undefined>): Limits {
-  const parsed = AutomationCapacity.safeParse(userSetting("automations.capacity", env));
+  try {
+    return parseLimits(userSetting("automations.capacity", env));
+  } catch (error) {
+    if (!(error instanceof LunaConfigError)) throw error;
+    // При нечитаемом профиле userOffline уже запрещает сеть. Оставляем один слот.
+    return { mode: "eco" };
+  }
+}
+export function parseLimits(value: unknown): Limits {
+  if (value == null) return { mode: "balanced" };
+  const parsed = AutomationCapacity.safeParse(value);
   return parsed.success ? parsed.data : { mode: "balanced" };
 }
 export function capacity(config: Limits, sample: Load): Capacity {
@@ -49,18 +60,20 @@ export class CapacityGate {
     this.state = capacity(config, {});
     this.next = 0;
   }
+  sampleLoad(): Omit<Load, "active"> {
+    const bytes = totalmem();
+    return {
+      ...(bytes > 0 ? { memory: 1 - freemem() / bytes } : {}),
+      ...(process.platform === "win32"
+        ? {}
+        : { cpu: (loadavg()[0] ?? 0) / availableParallelism() }),
+    };
+  }
   free(active: number) {
     const now = performance.now();
     if (now >= this.next) {
       this.next = now + 5000;
-      const bytes = totalmem();
-      this.state = adjust(this.state, {
-        active,
-        ...(bytes > 0 ? { memory: 1 - freemem() / bytes } : {}),
-        ...(process.platform === "win32"
-          ? {}
-          : { cpu: (loadavg()[0] ?? 0) / availableParallelism() }),
-      });
+      this.state = adjust(this.state, { ...this.sampleLoad(), active });
     }
     return Math.max(0, this.state.limit - active);
   }

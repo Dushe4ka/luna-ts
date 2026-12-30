@@ -1002,6 +1002,7 @@ export class SubagentRunner {
           ? {
               scope: {
                 allowed: scope.allowed,
+                ...(scope.localToolApprovals && { localToolApprovals: true as const }),
                 appendSystem: scope.appendSystem,
                 ...(scope.dispatch ? { dispatch: scope.dispatch } : {}),
                 ...(scope.suspend ? { suspend: scope.suspend } : {}),

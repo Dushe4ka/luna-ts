@@ -416,9 +416,9 @@ async function manageTask(h: PlannerHost, task: ScheduledTask) {
 }
 
 export async function planner(h: PlannerHost) {
-  const data = await h.client.planner();
-  // До явного выбора сценариев не запрашиваем их список даже с включённым флагом.
-  const enabled = h.env.LUNA_AUTOMATIONS_V1 === "1";
+  // Доступность определяет запущенная служба. Список сценариев пока не нужен.
+  const data = await h.client.planner({ features: true });
+  const enabled = data.automationsV1 === true;
   let filter = "all";
   for (;;) {
     const tasks = data.tasks.filter((t) => filter === "all" || (t.delivery ?? "local") === filter);

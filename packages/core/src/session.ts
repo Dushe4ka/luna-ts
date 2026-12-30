@@ -19,7 +19,7 @@ import type { AbsPath } from "./platform/paths.ts";
 import { type ApprovalDecision, decisionFromWire } from "./policy/policy.ts";
 import { pyJsonDumps, pyRepr, pySlice, splitlines, strip } from "./policy/pystr.ts";
 import { buildContext, type ContextEntry, contextEntries, scanRecords } from "./store/context.ts";
-import type { EventLog, EventRecord, RecordType } from "./store/eventlog.ts";
+import type { EventLog, EventRecord, RecordType, ReminderTurn } from "./store/eventlog.ts";
 import type { UndoJournal, UndoResult } from "./undo.ts";
 import { BEGIN_TURN, END_TURN, WITHDRAW } from "./util/turnctl.ts";
 
@@ -123,6 +123,13 @@ export class Session {
       if (lines.length > 0) this.log.setTitle(this.id, pySlice(lines[0] as string, 0, TITLE_CHARS));
     }
     return seq;
+  }
+
+  /** Готовый ход напоминания меняет состояние сессии только после записи turn_done. */
+  appendReminder(turn: ReminderTurn, accept?: () => void): void {
+    this.log.appendReminder(this.id, turn, accept);
+    this.turnStart = undefined;
+    this.turnSubmission = undefined;
   }
 
   /** Временный контекст модели привязываем к записи только после успешной транзакции. */

@@ -235,50 +235,56 @@ test("явное обновление одного MCP возвращает фо
   }
 });
 
-test("пакетный MCP доступен после выдачи прав и исчезает при отзыве", async () => {
-  const { tmp, env } = makeEnv();
-  const app = makeApp(env);
-  const { state } = app;
-  try {
-    const { id } = Session.create(state.log, toAbsPath(tmp));
-    const ctx = { root: tmp, env, sessionId: id };
-    env.PATH = dirname(process.execPath);
-    await seed(
-      ctx,
-      [],
-      [
-        notes,
-        {
-          kind: "mcp",
-          name: "pack",
-          server: { type: "stdio", command: basename(process.execPath), args: [echoFile] },
-        },
-      ],
-    );
-    const card = () => dynamicCards(state, id).find((c) => c.title.endsWith(" · pack"));
-    const signal = new AbortController().signal;
-    expect(card()?.unavailable).toContain("права");
-    await expect(refreshActions(state, id, card()?.type ?? "", signal)).rejects.toThrow();
-    const action = {
-      action: "enable",
-      id: "package0",
-      profile: mainRef,
-      expectedRevision: "1",
-    } as const;
-    previewChange(ctx, action);
-    await changePlugin(ctx, action);
-    const cards = await refreshActions(state, id, card()?.type ?? "", signal);
-    expect(cards.some((c) => c.title.endsWith(" · pack_echo") && c.parameters)).toBeTrue();
-    const echo = cards.find((c) => c.title.endsWith(" · pack_echo"));
-    if (!echo) throw Error();
-    await approvedEcho(state, id, echo.type);
-    await revoke(ctx);
-    expect(extensionDefinitions(state, id)).toEqual([]);
-  } finally {
-    await shutdown(app);
-    cleanup(tmp);
-  }
-});
+// На Windows создание снимков пакета и запуск дочерних MCP могут занять больше 5 с.
+const packageTimeout = process.platform === "win32" ? 15_000 : 5_000;
+test(
+  "пакетный MCP доступен после выдачи прав и исчезает при отзыве",
+  async () => {
+    const { tmp, env } = makeEnv();
+    const app = makeApp(env);
+    const { state } = app;
+    try {
+      const { id } = Session.create(state.log, toAbsPath(tmp));
+      const ctx = { root: tmp, env, sessionId: id };
+      env.PATH = dirname(process.execPath);
+      await seed(
+        ctx,
+        [],
+        [
+          notes,
+          {
+            kind: "mcp",
+            name: "pack",
+            server: { type: "stdio", command: basename(process.execPath), args: [echoFile] },
+          },
+        ],
+      );
+      const card = () => dynamicCards(state, id).find((c) => c.title.endsWith(" · pack"));
+      const signal = new AbortController().signal;
+      expect(card()?.unavailable).toContain("права");
+      await expect(refreshActions(state, id, card()?.type ?? "", signal)).rejects.toThrow();
+      const action = {
+        action: "enable",
+        id: "package0",
+        profile: mainRef,
+        expectedRevision: "1",
+      } as const;
+      previewChange(ctx, action);
+      await changePlugin(ctx, action);
+      const cards = await refreshActions(state, id, card()?.type ?? "", signal);
+      expect(cards.some((c) => c.title.endsWith(" · pack_echo") && c.parameters)).toBeTrue();
+      const echo = cards.find((c) => c.title.endsWith(" · pack_echo"));
+      if (!echo) throw Error();
+      await approvedEcho(state, id, echo.type);
+      await revoke(ctx);
+      expect(extensionDefinitions(state, id)).toEqual([]);
+    } finally {
+      await shutdown(app);
+      cleanup(tmp);
+    }
+  },
+  packageTimeout,
+);
 
 function published(
   state: ServerState,

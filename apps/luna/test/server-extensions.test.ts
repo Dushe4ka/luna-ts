@@ -179,7 +179,8 @@ test("MCP diagnostics expose only live status and never process errors", async (
 
 test("structured argv and refs stay private, replacements are scoped and conditional", async () => {
   const path = join(project, ".luna", "mcp.json");
-  const stored = async () => (await Bun.file(path).json()).mcpServers.demo;
+  // Закрываем файл до следующей атомарной замены на Windows.
+  const stored = () => JSON.parse(readFileSync(path, "utf8")).mcpServers.demo;
   const input = {
     ...connect,
     value: "private tool's path",
@@ -190,7 +191,7 @@ test("structured argv and refs stay private, replacements are scoped and conditi
   const replaceRevision = created.items[0]?.revision;
   expect(replaceRevision).toMatch(/^[a-f0-9]{64}$/);
   expect((await list()).items[0]?.revision).toBe(replaceRevision);
-  expect(await stored()).toEqual({
+  expect(stored()).toEqual({
     command: input.value,
     args: [],
     env: { ACCESS: `\${PRIVATE_NAME}` },
@@ -205,8 +206,9 @@ test("structured argv and refs stay private, replacements are scoped and conditi
     expect((await request({ ...next, ...patch })).status).toBe(409);
   }
   const changed = await list(next);
-  expect(await stored()).toMatchObject({ command: input.value, args: next.args });
+  expect(stored()).toMatchObject({ command: input.value, args: next.args });
   const latest = changed.items.find((i) => i.scope === "project" && i.name === "demo")?.revision;
+  expect(latest).toMatch(/^[a-f0-9]{64}$/);
   expect(latest).not.toBe(replaceRevision);
   const stale = await request(next);
   expect(stale.status).toBe(409);
@@ -219,7 +221,7 @@ test("structured argv and refs stay private, replacements are scoped and conditi
     replaceRevision: latest,
   };
   const result = await list(url);
-  expect(await stored()).toEqual({
+  expect(stored()).toEqual({
     type: "http",
     url: url.value,
     headers: { "X-Key": `\${PRIVATE_NAME}` },

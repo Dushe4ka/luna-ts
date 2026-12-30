@@ -421,6 +421,27 @@ describe("turns (PY tests/test_server_turns.py)", () => {
 });
 
 describe("approvals (PY tests/test_server_approvals.py)", () => {
+  test("отзыв доверия во время подтверждения отменяет и правку, и сохранение правила", async () => {
+    let trusted = true;
+    env.LUNA_AUTOMATIONS_V1 = "1";
+    writeFileSync(join(project, "a.py"), "original\n");
+    const { app, s } = start({
+      default: [edit("original", "changed"), FakeProvider.text("done")],
+      trustCheck: () => trusted,
+    });
+    const { events } = await send(s, "t1", project, "edit it");
+    const paused = events.at(-1) as Record<string, unknown>;
+    expect(paused.event).toBe("approval_needed");
+    const call = (paused.value as { action_requests: { call_id: string }[] }).action_requests[0];
+    const runtime = await app.state.runtimes.get("t1", project);
+    expect(runtime.session.turnScope?.localToolApprovals).toBe(true);
+    trusted = false;
+    runtime.session.decide(call?.call_id ?? "", { type: "approve", always: "edit_file:a.py" });
+    await app.state.manager.wait("t1");
+    expect(readA()).toBe("original\n");
+    expect(Rules.load([join(project, ".luna", "permissions.toml")]).allow).toEqual([]);
+  });
+
   test("approve with always persists a project rule", async () => {
     writeFileSync(join(project, "a.py"), "original\n");
     const { s } = start({ default: [edit("original", "changed"), FakeProvider.text("done")] });

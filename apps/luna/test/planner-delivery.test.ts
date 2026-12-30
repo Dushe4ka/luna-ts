@@ -149,6 +149,23 @@ async function planner(filter = "") {
   return PlannerData.parse(await response.json());
 }
 
+test("восстановленный запуск без маршрута виден только без фильтра получателя", async () => {
+  await chat();
+  await tick(await create());
+  const data = store().list();
+  const run = data.history[0];
+  if (!run) throw Error("missing run");
+  run.deliveries = {};
+  const list = spyOn(store(), "list").mockReturnValue(data);
+  try {
+    expect((await planner()).history).toEqual([run]);
+    for (const channel of ["local", "journal", "both", "telegram"])
+      expect((await planner(`?delivery=${channel}`)).history).toHaveLength(0);
+  } finally {
+    list.mockRestore();
+  }
+});
+
 test("локальный маршрут по умолчанию, оба канала, тихий журнал и фильтр получателя", async () => {
   const rt = await chat();
   const local = await create();

@@ -3074,30 +3074,38 @@ test("ask_user · /status отвечает на локальный вопрос 
   expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("Июнь");
 }, 10000);
 
-test("ask_user · Telegram принимает свой ответ только к исходному вопросу, даже если он похож на команду", async () => {
-  const { chat, client, telegram, state, send, sent, local } = await trustedProject([
-    FakeProvider.call("ask_user", { question: "Какой текст?" }, "ask"),
-    FakeProvider.text("Получено"),
-  ]);
-  const card = await telegram("Уточни текст");
-  const message = sent.indexOf(card) + 3;
-  const skip = card.reply_markup?.inline_keyboard
-    .flat()
-    .find((b) => b.text === "Пропустить")?.callback_data;
-  if (!skip) throw Error("Нет пропуска");
-  const token = skip.split(" ")[1]?.split(".")[0];
-  expect((await telegram(`/yes ${token}`)).text).toContain("закрыт");
-  expect(state.runtimes.peek(chat.id)?.session.pendingApprovals()).toHaveLength(1);
-  await send("/stop", undefined, undefined, undefined, message);
-  await waitFor(() => local.requests.length === 2);
-  await state.manager.wait(chat.id);
-  expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("/stop");
-  expect(state.manager.get(chat.id)?.status).toBe("done");
-  await send("поздний ответ", undefined, undefined, undefined, message);
-  await waitFor(() => sent.some((m) => m.text.includes("Вопрос уже закрыт")));
-  expect(local.requests).toHaveLength(2);
-  expect((await client.channels()).state).toBe("connected");
-}, 12000);
+// На Windows эти сценарии затрагивают системное хранилище. Сроки ожидания событий прежние.
+const winTimeout = process.platform === "win32" ? 20_000 : 10_000;
+const winReplyTimeout = process.platform === "win32" ? 20_000 : 12_000;
+
+test(
+  "ask_user · Telegram принимает свой ответ только к исходному вопросу, даже если он похож на команду",
+  async () => {
+    const { chat, client, telegram, state, send, sent, local } = await trustedProject([
+      FakeProvider.call("ask_user", { question: "Какой текст?" }, "ask"),
+      FakeProvider.text("Получено"),
+    ]);
+    const card = await telegram("Уточни текст");
+    const message = sent.indexOf(card) + 3;
+    const skip = card.reply_markup?.inline_keyboard
+      .flat()
+      .find((b) => b.text === "Пропустить")?.callback_data;
+    if (!skip) throw Error("Нет пропуска");
+    const token = skip.split(" ")[1]?.split(".")[0];
+    expect((await telegram(`/yes ${token}`)).text).toContain("закрыт");
+    expect(state.runtimes.peek(chat.id)?.session.pendingApprovals()).toHaveLength(1);
+    await send("/stop", undefined, undefined, undefined, message);
+    await waitFor(() => local.requests.length === 2);
+    await state.manager.wait(chat.id);
+    expect(JSON.stringify(local.requests[1]?.messages.at(-1))).toContain("/stop");
+    expect(state.manager.get(chat.id)?.status).toBe("done");
+    await send("поздний ответ", undefined, undefined, undefined, message);
+    await waitFor(() => sent.some((m) => m.text.includes("Вопрос уже закрыт")));
+    expect(local.requests).toHaveLength(2);
+    expect((await client.channels()).state).toBe("connected");
+  },
+  winReplyTimeout,
+);
 
 test("ask_user · ответ на компьютере снимает кнопки Telegram при повторном call_id", async () => {
   const { app, chat, path, state, telegram, click, client, local } = await trustedProject([
@@ -3330,38 +3338,42 @@ for (const [control, chat] of [
   }, 10000);
 }
 
-test("ask_user · ответ в limited не подтверждает следующую правку с тем же call_id", async () => {
-  const { pair, client, telegram, click, path, file, provider, send, sent, state } = setup([
-    FakeProvider.call("read_file", { file_path: "orders.log" }),
-    FakeProvider.call("ask_user", { question: "Какой статус?" }, "same"),
-    FakeProvider.call(
-      "edit_file",
-      { file_path: "orders.log", old_string: "PAY-408", new_string: "Готово" },
-      "same",
-    ),
-    FakeProvider.text("Без изменений"),
-  ]);
-  const binding = await pair({ control: "limited", projectMode: "selected" });
-  await client.channel({ action: "projects", binding, projects: [{ path, access: "edit" }] });
-  await telegram("/project 1");
-  const card = await telegram("Обнови статус");
-  expect(card.text).toContain("Какой статус?");
-  await send("Готово", undefined, undefined, undefined, sent.indexOf(card) + 3);
-  const approval = () => sent.find((m) => m.text.includes("Изменить orders.log?"));
-  await waitFor(() => !!approval() || provider.requests.length > 3);
-  const prompt = approval();
-  if (!prompt) throw Error("Нет отдельного подтверждения правки");
-  expect(provider.requests[2]?.messages.at(-1)?.content[0]).toMatchObject({
-    call_id: "same",
-    content: [{ type: "text", text: JSON.stringify({ answers: ["Готово"] }) }],
-  });
-  expect(provider.requests).toHaveLength(3);
-  expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
-  await click(prompt, "Отклонить");
-  await state.channels.settled();
-  expect(provider.requests).toHaveLength(4);
-  expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
-}, 10000);
+test(
+  "ask_user · ответ в limited не подтверждает следующую правку с тем же call_id",
+  async () => {
+    const { pair, client, telegram, click, path, file, provider, send, sent, state } = setup([
+      FakeProvider.call("read_file", { file_path: "orders.log" }),
+      FakeProvider.call("ask_user", { question: "Какой статус?" }, "same"),
+      FakeProvider.call(
+        "edit_file",
+        { file_path: "orders.log", old_string: "PAY-408", new_string: "Готово" },
+        "same",
+      ),
+      FakeProvider.text("Без изменений"),
+    ]);
+    const binding = await pair({ control: "limited", projectMode: "selected" });
+    await client.channel({ action: "projects", binding, projects: [{ path, access: "edit" }] });
+    await telegram("/project 1");
+    const card = await telegram("Обнови статус");
+    expect(card.text).toContain("Какой статус?");
+    await send("Готово", undefined, undefined, undefined, sent.indexOf(card) + 3);
+    const approval = () => sent.find((m) => m.text.includes("Изменить orders.log?"));
+    await waitFor(() => !!approval() || provider.requests.length > 3);
+    const prompt = approval();
+    if (!prompt) throw Error("Нет отдельного подтверждения правки");
+    expect(provider.requests[2]?.messages.at(-1)?.content[0]).toMatchObject({
+      call_id: "same",
+      content: [{ type: "text", text: JSON.stringify({ answers: ["Готово"] }) }],
+    });
+    expect(provider.requests).toHaveLength(3);
+    expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
+    await click(prompt, "Отклонить");
+    await state.channels.settled();
+    expect(provider.requests).toHaveLength(4);
+    expect(readFileSync(file, "utf8")).toBe("142 PAY-408");
+  },
+  winTimeout,
+);
 
 test("ask_user · в limited шлюз слушает живой ход до первого запроса и отписывается при завершении", async () => {
   const { state, provider, pair, telegram } = setup([FakeProvider.text("Готово")]);

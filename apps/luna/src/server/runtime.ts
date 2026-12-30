@@ -1109,7 +1109,7 @@ export class RuntimeRegistry {
     this.manager = opts.manager;
     this.env = opts.env;
     this.capacity = opts.capacity ?? 8;
-    this.store = new SessionStateStore(opts.env);
+    this.store = new SessionStateStore(opts.env, this.log);
   }
 
   /**

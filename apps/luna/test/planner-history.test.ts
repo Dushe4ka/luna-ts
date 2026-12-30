@@ -38,6 +38,8 @@ async function setup(script: ScriptItem[], personal = false) {
   const path = toAbsPath(folder);
   const provider = new FakeProvider(script);
   const sent: string[] = [];
+  // Имитируем секунду между отправками без реального ожидания Telegram.
+  let sendAdvance = 0;
   let ready = Promise.withResolvers<void>();
   const fetch: FetchLike = async (url, init) => {
     const method = new URL(url).pathname.split("/").at(-1);
@@ -51,6 +53,7 @@ async function setup(script: ScriptItem[], personal = false) {
       });
     }
     if (method === "sendMessage") {
+      sendAdvance += 1_000;
       sent.push(JSON.parse(String(init.body)).text);
       return ok({ message_id: sent.length + 1 });
     }
@@ -80,7 +83,11 @@ async function setup(script: ScriptItem[], personal = false) {
           throw Error("Local agent forbidden");
         },
       }),
-      channels: { fetch, model: { provider, model: "fake" } },
+      channels: {
+        fetch,
+        sendClock: () => performance.now() + sendAdvance,
+        model: { provider, model: "fake" },
+      },
     });
   let app = open();
   close.push(async () => {

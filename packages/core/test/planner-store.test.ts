@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EventLog, type PlannerStore, toAbsPath } from "@luna/core";
-import type { ScheduledTask } from "@luna/protocol";
+import { EventLog, initPlannerSchema, type PlannerStore, toAbsPath } from "@luna/core";
+import { ScheduledTask, ScheduleRun } from "@luna/protocol";
+import { AutomationCutover } from "../src/store/automation-cutover.ts";
 
 const wd = toAbsPath(tmpdir());
 const at = 1_800_000_000_123;
@@ -187,6 +188,312 @@ test("recovery checks the recorded owner even when the wall clock moves backward
   expect(store.nextDue()).toBe(at + 1);
   expect(store.due(at, 1)).toEqual([]);
 });
+
+test("новая БД сразу получает все поля доставки без ALTER и миграции задач", () => {
+  const db = new Database(":memory:");
+  try {
+    db.run("CREATE TABLE sessions(id TEXT PRIMARY KEY)");
+    const run = spyOn(db, "run");
+    try {
+      db.transaction(() => initPlannerSchema(db)).immediate();
+      const migrations = run.mock.calls.filter(([sql]) =>
+        /^\s*(ALTER TABLE planner_runs|UPDATE planner_tasks SET spec)/i.test(sql),
+      );
+      expect(migrations).toEqual([]);
+    } finally {
+      run.mockRestore();
+    }
+    db.run(`INSERT INTO planner_runs(id,taskId,sessionId,title,project,profile,at,startedAt,status,detail)
+      VALUES ('r','t','chat','Итог','demo','default',1,1,'ok','')`);
+    expect(
+      db.query("SELECT delivery,recipient,telegram,attempt,body FROM planner_runs").get(),
+    ).toEqual({
+      delivery: "local",
+      recipient: null,
+      telegram: null,
+      attempt: 0,
+      body: null,
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("старая БД только с задачами получает локальную доставку без перезаписи адресата", () => {
+  const path = file();
+  const db = new Database(path, { create: true });
+  try {
+    db.run(`CREATE TABLE planner_tasks(
+      id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, spec TEXT NOT NULL,
+      state TEXT NOT NULL, nextAt INTEGER, revision INTEGER NOT NULL, runId TEXT)`);
+    const add = db.query("INSERT INTO planner_tasks VALUES (?, 'chat', ?, 'active', 10, 5, NULL)");
+    const { title, text, rule, zone, miss, notify, project, profile, access } = task("chat");
+    const spec = { title, text, rule, zone, miss, notify, project, profile, access };
+    add.run("old", JSON.stringify(spec));
+    add.run("other", JSON.stringify({ ...spec, delivery: "telegram", origin: "telegram" }));
+    add.run("broken", "{");
+  } finally {
+    db.close();
+  }
+  for (const store of [open(path).planner(), open(path).planner()]) {
+    expect(store.get("old")).toMatchObject({
+      delivery: "local",
+      origin: "local",
+      nextAt: 10,
+      revision: 5,
+      notify: false,
+    });
+    expect(store.get("other")).toMatchObject({ delivery: "telegram", origin: "telegram" });
+  }
+});
+
+test.each(["body", "delivery", "planner_runs"])(
+  "восстановление %s сохраняет pending, адреса и работу триггеров",
+  (missing) => {
+    const path = file();
+    const log = open(path);
+    const store = log.planner();
+    const sid = log.create(wd);
+    const binding = { id: "paired", version: 3, projectKey: "project", threadId: 42 };
+    const event: ScheduledTask = {
+      ...task(sid, "event"),
+      rule: {
+        type: "event",
+        source: { type: "signal", name: "сборка" },
+        condition: { type: "always" },
+        intervalSeconds: 60,
+      },
+    };
+    const addressed: ScheduledTask = { ...event, id: "addressed", delivery: "both", binding };
+    for (const item of [addressed, event]) {
+      store.create(item);
+      const run = store.claim(item, at, at);
+      if (!run) throw Error("missing run");
+      expect(store.checkpoint(item.id, run.id, "cursor")).toBeTrue();
+      expect(store.stageEvent(item.id, run.id, "match")).toBeTrue();
+      store.quiet(run.id);
+    }
+    const calendar = task(sid, "calendar");
+    const telegram: ScheduledTask = { ...task(sid, "telegram"), delivery: "telegram", binding };
+    store.create(calendar);
+    store.create(telegram);
+    log.close();
+    logs.delete(log);
+
+    const db = new Database(path);
+    try {
+      if (missing === "planner_runs") db.run("DROP TABLE planner_runs");
+      else {
+        db.run(`ALTER TABLE planner_runs DROP COLUMN ${missing}`);
+        db.run(`DROP TRIGGER finish_planner_run;
+          CREATE TRIGGER finish_planner_run AFTER UPDATE OF status ON planner_runs
+          BEGIN SELECT RAISE(ABORT, 'legacy trigger'); END`);
+      }
+    } finally {
+      db.close();
+    }
+
+    const restored = open(path).planner();
+    const saved = { cursor: "cursor", pending: "match" };
+    for (const item of [addressed, event]) {
+      expect(restored.eventRecord(item.id)).toEqual(saved);
+      expect(restored.get(item.id)).toEqual(item);
+    }
+    expect(restored.get(telegram.id)).toEqual(telegram);
+    expect(restored.get(calendar.id)).toEqual(
+      missing === "body" ? calendar : { ...calendar, delivery: "local", origin: "local" },
+    );
+    expect(restored.update({ ...addressed, title: "Новое имя" })).toBeTrue();
+    expect(restored.eventRecord(addressed.id)).toEqual(saved);
+    expect(restored.update({ ...read(restored, addressed.id), text: "Новое действие" })).toBeTrue();
+    expect(restored.eventRecord(addressed.id)).toEqual({ cursor: "cursor", pending: null });
+    const run = restored.claim(read(restored, event.id), null, at);
+    if (!run) throw Error("missing restored run");
+    restored.finish(run.id, "ok", "");
+    expect(restored.get(event.id)).toMatchObject({ running: false, state: "active" });
+    expect(open(path).planner().eventRecord(event.id)).toEqual(saved);
+  },
+);
+
+test("утрата delivery не превращает запись в журнале в квитанцию чата", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const item: ScheduledTask = { ...task(log.create(wd)), kind: "agent", delivery: "journal" };
+  store.create(item);
+  const run = store.claimNow(item, at);
+  if (!run) throw Error("missing run");
+  store.finish(run.id, "ok", "готово");
+  expect(store.list().history[0]?.deliveries).toEqual({ journal: "sent" });
+  // Текущий маршрут задачи не подтверждает доставку прошлого запуска.
+  expect(store.update({ ...read(store, item.id), delivery: "local" })).toBeTrue();
+  log.close();
+  logs.delete(log);
+
+  using db = new Database(path);
+  db.run("ALTER TABLE planner_runs DROP COLUMN delivery");
+  const restored = open(path).planner();
+  const past = restored.list().history[0];
+  expect(past).toMatchObject({ id: run.id, status: "ok", detail: "готово" });
+  expect(past?.deliveries).toStrictEqual({});
+  const route = db.query("SELECT delivery FROM planner_runs WHERE id = ?");
+  expect(route.get(run.id)).toEqual({ delivery: "unknown" });
+
+  const next = restored.claimNow(read(restored, item.id), at + 1);
+  if (!next) throw Error("missing new run");
+  restored.finish(next.id, "ok", "новый итог");
+  const history = open(path).planner().list().history;
+  expect(history[0]?.deliveries).toEqual({ local: "sent" });
+  expect(history[1]).toEqual(past);
+  expect(ScheduleRun.parse(history[1]).deliveries).toStrictEqual({});
+  expect(route.get(run.id)).toEqual({ delivery: "unknown" });
+});
+
+test.each([
+  "telegram",
+  "delivery",
+  "telegram и delivery",
+  "telegram и body",
+  "telegram и attempt",
+  "telegram и attempt и body",
+])("утрата %s не подменяет исход Telegram локальным успехом", (missing) => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const sid = log.create(wd);
+  const binding = { id: "paired", version: 3, projectKey: "project" };
+  const item: ScheduledTask = { ...task(sid), delivery: "telegram", binding };
+  store.create(item);
+  const run = store.claimNow(item, at);
+  if (!run) throw Error("missing run");
+  store.finish(run.id, "ok", "готово", { body: "итог" });
+  store.delivered(run.id, 1, "failed");
+  expect(store.retry(run.id, 1)).toBeTrue();
+  const telegram = missing === "delivery" ? "failed" : "unknown";
+  store.delivered(run.id, 2, telegram);
+  log.close();
+  logs.delete(log);
+
+  using db = new Database(path);
+  if (missing.includes("telegram")) {
+    db.run("DROP INDEX planner_sending; DROP INDEX planner_revocable_runs");
+    db.run("ALTER TABLE planner_runs DROP COLUMN telegram");
+  }
+  if (missing.includes("delivery")) db.run("ALTER TABLE planner_runs DROP COLUMN delivery");
+
+  if (missing.includes("body")) db.run("ALTER TABLE planner_runs DROP COLUMN body");
+  if (missing.includes("attempt")) db.run("ALTER TABLE planner_runs DROP COLUMN attempt");
+  const attempt = missing.includes("attempt") ? 0 : 2;
+  const reopened = open(path);
+  const restored = reopened.planner();
+  const cutover = reopened.automationStore((db) => new AutomationCutover(db));
+  if (telegram === "unknown") {
+    expect(() => cutover.assertIdle(item.id)).toThrow("legacy_busy");
+    expect(cutover.deliveries(item.id, 0)).toEqual([{ runId: run.id, telegram, attempt }]);
+  }
+  expect(restored.finish(run.id, "ok", "", { body: "повтор" })).toBeFalse();
+  restored.recoverAbandoned(() => false);
+  expect(restored.list().history[0]?.deliveries).toEqual({ telegram, attempt });
+  if (missing.includes("body") || attempt === 0) {
+    expect(restored.retryable(run.id, attempt)).toBeNull();
+    expect(restored.retry(run.id, attempt)).toBeFalse();
+  } else {
+    expect(restored.retryable(run.id, attempt)).toEqual({ taskId: item.id, binding, text: "итог" });
+  }
+  if (telegram === "unknown") {
+    expect(restored.resolveUnknown(sid, run.id, 1, "verified", item.id)).toBeFalse();
+    expect(restored.resolveUnknown(sid, run.id, attempt, "abandon", item.id)).toBeTrue();
+    expect(open(path).planner().retry(run.id, attempt)).toBeFalse();
+  }
+  expect(cutover.deliveries(item.id, 0)).toEqual([]);
+  expect(() => cutover.assertIdle(item.id)).not.toThrow();
+});
+
+test("утрата planner_runs ставит на паузу только захваченную задачу и освобождает чат", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const sid = log.create(wd);
+  const item = task(sid);
+  const sibling = { ...task(sid, "sibling"), nextAt: at + 2, delivery: "local" as const };
+  store.create(item);
+  store.create(sibling);
+  const lost = store.claim(item, at + 1, at);
+  if (!lost) throw Error("missing run");
+  const stale = { ...read(store, item.id), running: false };
+  const signal: ScheduledTask = {
+    ...task(log.create(wd), "signal"),
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "сборка" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    },
+  };
+  store.create(signal);
+  expect(store.emitEvent(signal.id, signal.sessionId, "1", "готово", at, "сборка")).toBeTrue();
+  const check = store.claim(signal, null, at);
+  if (!check) throw Error("missing signal run");
+  log.close();
+  logs.delete(log);
+  using db = new Database(path);
+  db.run("DROP TABLE planner_runs");
+
+  const restored = open(path).planner();
+  const paused = read(restored, item.id);
+  expect(paused).toMatchObject({
+    state: "paused",
+    nextAt: null,
+    running: false,
+    revision: stale.revision + 1,
+  });
+  expect(restored.claim(stale, null, at + 1)).toBeNull();
+  expect(restored.claimNow(stale, at + 1)).toBeNull();
+  expect(restored.update(stale)).toBeFalse();
+  expect(restored.get(signal.id)).toMatchObject({ state: "paused", running: false, nextAt: null });
+  expect(restored.ackSignals(signal.id, check.id, ["1"], at)).toBeFalse();
+  expect(restored.eventSignals(signal.id)).toEqual([{ id: "1", text: "готово" }]);
+  expect(restored.due(at + 2, 10)).toEqual([sibling]);
+  const next = restored.claim(sibling, null, at + 2);
+  if (!next) throw Error("missing sibling run");
+  const peer = open(path).planner();
+  expect(peer.finish(lost.id, "ok", "", { body: "поздний ответ" })).toBeFalse();
+  expect(peer.get(sibling.id)?.running).toBeTrue();
+  peer.finish(next.id, "ok", "");
+  expect(peer.get(item.id)).toEqual(paused);
+  expect(peer.nextDue()).toBeNull();
+  expect(peer.list().history.map((r) => r.id)).toEqual([next.id]);
+});
+
+test.each(["delivery TEXT DEFAULT 'local'", "recipient TEXT"])(
+  "незавершённая миграция planner_runs с полем %s сохраняет попытку и историю",
+  (field) => {
+    const path = file();
+    const db = new Database(path, { create: true });
+    try {
+      db.run(`CREATE TABLE planner_runs(
+        id TEXT PRIMARY KEY, taskId TEXT, sessionId TEXT, title TEXT, project TEXT,
+        profile TEXT, at INTEGER, startedAt INTEGER, status TEXT, detail TEXT,
+        ${field}, telegram TEXT, attempt INTEGER NOT NULL DEFAULT 0)`);
+      db.run(`INSERT INTO planner_runs(id,taskId,sessionId,title,project,profile,at,startedAt,
+        status,detail,telegram,attempt) VALUES ('old','t','chat','Итог','demo','default',1,1,
+        'ok','готово','failed',3)`);
+    } finally {
+      db.close();
+    }
+    const log = open(path);
+    const store = log.planner();
+    const item = task(log.create(wd));
+    store.create(item);
+    const run = store.claim(item, null, at);
+    if (!run) throw Error("missing run");
+    store.finish(run.id, "ok", "");
+    expect(open(path).planner().list().history).toMatchObject([
+      { id: run.id, status: "ok" },
+      { id: "old", detail: "готово", deliveries: { telegram: "failed", attempt: 3 } },
+    ]);
+  },
+);
 
 test("legacy runs without an owner survive migration and the old finish trigger is replaced", () => {
   const path = file();
@@ -417,6 +724,38 @@ test("резерв находит ближайшее напоминание за
   expect(store.firstReminder(at + 3, sid, any)?.id).toBe("old");
 });
 
+test("только резерв исключает события, сохраняя старые напоминания без kind", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  const event: ScheduledTask = {
+    ...task(sid, "event"),
+    kind: "reminder",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "сборка" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    },
+  };
+  store.create(event);
+  store.create({ ...task(sid, "old-agent"), nextAt: at + 1 });
+  store.create({ ...task(sid, "old-reminder"), text: "Напомни про обед", nextAt: at + 2 });
+  const any = () => true;
+  for (const scope of [null, sid]) {
+    expect(store.firstReminder(at + 2, scope, any)).toEqual(event);
+    expect(store.firstReminder(at + 1, scope, any, "deliveryOnly")).toBeUndefined();
+    expect(store.firstReminder(at + 2, scope, any, "deliveryOnly")).toMatchObject({
+      id: "old-reminder",
+      kind: "reminder",
+      text: "Напоминание: про обед",
+    });
+  }
+  expect(store.claim(event, null, at)).not.toBeNull();
+  expect(store.firstReminder(at + 2, null, any, "deliveryOnly")).toBeUndefined();
+  expect(store.firstReminder(at + 2, sid, any, "deliveryOnly")?.id).toBe("old-reminder");
+});
+
 test("поиск напоминания заканчивается на первом подходящем сроке", () => {
   const log = open();
   const store = log.planner();
@@ -428,5 +767,142 @@ test("поиск напоминания заканчивается на перв
     const next = store.firstReminder(at + 100, scope, (item) => seen.push(item.id) === 2);
     expect(next?.id).toBe("1");
     expect(seen).toEqual(["0", "1"]);
+  }
+});
+
+test("снимки списка изолированы, изменение spec и метаданных другим процессом видно без смены ревизии", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  const first = store.list().tasks[0];
+  if (first?.rule.type !== "repeat") throw Error("Нет повтора");
+  first.rule.days.push(5);
+  first.text = "Локальное изменение";
+  expect(store.list().tasks).toEqual([item]);
+  using db = new Database(path);
+  db.run("UPDATE planner_tasks SET spec = json_set(spec, '$.text', '  Изменено  ')");
+  expect(store.list().tasks[0]?.text).toBe("Изменено");
+  expect(store.list().tasks[0]?.text).toBe("Изменено");
+  db.run("UPDATE planner_tasks SET nextAt = nextAt + 1");
+  expect(store.list().tasks[0]?.nextAt).toBe(at + 1);
+  db.run("UPDATE planner_tasks SET spec = json_set(spec, '$.rule.days', 'bad')");
+  expect(() => store.list()).toThrow();
+});
+
+test("откат создания не оставляет задачи в списке, повторное использование ID безопасно", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  expect(() =>
+    log.transaction(() => {
+      store.create(item);
+      expect(store.list().tasks).toEqual([item]);
+      throw Error("Отмена");
+    }),
+  ).toThrow("Отмена");
+  expect(store.list().tasks).toEqual([]);
+  const next = { ...item, title: "Другая задача", text: "Напомни мне проверить почту" };
+  store.create(next);
+  expect(store.list().tasks).toEqual([read(store, next.id)]);
+  expect(store.remove(next.id, next.revision)).toBe(true);
+  expect(store.list().tasks).toEqual([]);
+});
+
+test("повторное чтение проверяет только изменённые строки, текущий запуск всегда читает БД", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  const items = Array.from({ length: 100 }, (_, index) => task(sid, String(index)));
+  for (const item of items) store.create(item);
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    expect(store.list().tasks).toHaveLength(100);
+    expect(parse).not.toHaveBeenCalled();
+    const item = read(store, "1");
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(store.update({ ...item, title: "Изменено" })).toBe(true);
+    parse.mockClear();
+    expect(store.list().tasks.find((t) => t.id === "1")?.title).toBe("Изменено");
+    expect(store.list().tasks).toHaveLength(100);
+    expect(parse).toHaveBeenCalledTimes(1);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("снимок не скрывает начатый запуск и отмену", () => {
+  const log = open();
+  const store = log.planner();
+  const item = task(log.create(wd));
+  store.create(item);
+  expect(store.list().tasks[0]?.running).toBe(false);
+  const run = store.claim(item, at + 1, at);
+  if (!run) throw Error("Нет запуска");
+  expect(store.list().tasks[0]?.running).toBe(true);
+  store.finish(run.id, "skipped", "Отменено");
+  expect(store.list().tasks).toEqual([read(store, item.id)]);
+  expect(store.list().tasks[0]?.running).toBe(false);
+});
+
+test("кэш списка ограничен 256 записями без каскадного вытеснения", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  for (let i = 0; i < 257; i++) store.create(task(sid, String(i).padStart(3, "0")));
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    expect(store.list().tasks).toHaveLength(257);
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(store.list().tasks).toHaveLength(257);
+    expect(parse).toHaveBeenCalledTimes(2);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("список запоминает 4096 символов, а при 4097 проверяет строку каждый раз", () => {
+  const path = file();
+  const log = open(path);
+  const store = log.planner();
+  const sid = log.create(wd);
+  const item = task(sid, "a");
+  store.create(item);
+  using db = new Database(path);
+  const spec = db.query<{ spec: string }, []>("SELECT spec FROM planner_tasks").get()?.spec;
+  if (!spec) throw Error("Нет записи");
+  const pad = 4096 - spec.length - sid.length - 1;
+  store.create({ ...item, id: "b", text: item.text + "x".repeat(pad) });
+  store.create({ ...item, id: "c", text: item.text + "x".repeat(pad + 1) });
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    store.list();
+    store.list();
+    expect(parse).toHaveBeenCalledTimes(2);
+  } finally {
+    parse.mockRestore();
+  }
+});
+
+test("крупные задачи в начале списка не мешают постепенному прогреву после перезапуска", () => {
+  const path = file();
+  const log = open(path);
+  const sid = log.create(wd);
+  for (let i = 0; i < 33; i++) {
+    const item = task(sid, String(i).padStart(2, "0"));
+    if (i < 16) item.text = "я".repeat(4000);
+    log.planner().create(item);
+  }
+  const reader = open(path).planner();
+  const parse = spyOn(ScheduledTask, "parse");
+  try {
+    for (const count of [33, 17, 16]) {
+      parse.mockClear();
+      expect(reader.list().tasks).toHaveLength(33);
+      expect(parse).toHaveBeenCalledTimes(count);
+    }
+  } finally {
+    parse.mockRestore();
   }
 });

@@ -254,40 +254,47 @@ test("Telegram · /queue доступна вручную, подмена callbac
   expect(f.local.requests).toHaveLength(0);
 });
 
-test("Telegram · очередь с Desktop, правка сохраняет место, пауза переживает 15 минут, без повторных уведомлений", async () => {
-  const f = await setup();
-  await f.click(await f.say("/queue"), "Пауза");
-  await f.desktop("Первое");
-  await f.defer(() => f.receive("Второе"));
-  expect(JSON.stringify(f.sent)).not.toMatch(/Сообщение в очереди|Отправить сейчас/);
-  const queue = f.snapshot();
-  expect(queue.items.map((item) => item.source)).toEqual(["desktop", "telegram"]);
-  const list = await f.say("/queue");
-  expect(list.text).toContain("Первое");
-  const next = await f.click(list, "Дальше");
-  expect(next.text).toContain("Второе");
-  const edit = await f.click(next, "Изменить");
-  const command = `/queue edit ${queue.items[1]?.id}`;
-  expect(edit.text).toContain(command);
-  const content = "Новый  текст\nвторая строка";
-  await f.say(`${command} ${content}`);
-  expect(f.snapshot().items.map((i) => i.content)).toEqual(["Первое", content]);
-  expect((await f.click(next, "Сейчас")).text).toContain("изменились");
-  const now = Date.now();
-  setSystemTime(now + 16 * 60_000);
-  await f.desktop("Третье");
-  expect(f.snapshot().items).toHaveLength(3);
-  await f.state.channels.receive({ binding, id: "stale", text: "Устарело", at: now });
-  await f.state.channels.settled();
-  expect(f.sent.at(-1)?.text).toContain("устарело");
-  expect(f.snapshot().items).toHaveLength(3);
-  await f.click(await f.say("/queue"), "Возобновить");
-  await f.settle();
-  setSystemTime();
-  await f.idle(3);
-  expect(f.inputs()).toEqual(["Первое", content, "Третье"]);
-  expect(f.snapshot().items).toEqual([]);
-}, 10000);
+// На Windows эти сценарии затрагивают системное хранилище. Сроки ожидания событий прежние.
+const winTimeout = process.platform === "win32" ? 20_000 : 10_000;
+
+test(
+  "Telegram · очередь с Desktop, правка сохраняет место, пауза переживает 15 минут, без повторных уведомлений",
+  async () => {
+    const f = await setup();
+    await f.click(await f.say("/queue"), "Пауза");
+    await f.desktop("Первое");
+    await f.defer(() => f.receive("Второе"));
+    expect(JSON.stringify(f.sent)).not.toMatch(/Сообщение в очереди|Отправить сейчас/);
+    const queue = f.snapshot();
+    expect(queue.items.map((item) => item.source)).toEqual(["desktop", "telegram"]);
+    const list = await f.say("/queue");
+    expect(list.text).toContain("Первое");
+    const next = await f.click(list, "Дальше");
+    expect(next.text).toContain("Второе");
+    const edit = await f.click(next, "Изменить");
+    const command = `/queue edit ${queue.items[1]?.id}`;
+    expect(edit.text).toContain(command);
+    const content = "Новый  текст\nвторая строка";
+    await f.say(`${command} ${content}`);
+    expect(f.snapshot().items.map((i) => i.content)).toEqual(["Первое", content]);
+    expect((await f.click(next, "Сейчас")).text).toContain("изменились");
+    const now = Date.now();
+    setSystemTime(now + 16 * 60_000);
+    await f.desktop("Третье");
+    expect(f.snapshot().items).toHaveLength(3);
+    await f.state.channels.receive({ binding, id: "stale", text: "Устарело", at: now });
+    await f.state.channels.settled();
+    expect(f.sent.at(-1)?.text).toContain("устарело");
+    expect(f.snapshot().items).toHaveLength(3);
+    await f.click(await f.say("/queue"), "Возобновить");
+    await f.settle();
+    setSystemTime();
+    await f.idle(3);
+    expect(f.inputs()).toEqual(["Первое", content, "Третье"]);
+    expect(f.snapshot().items).toEqual([]);
+  },
+  winTimeout,
+);
 
 for (const mode of ["queue", "interrupt"] as const) {
   test(`Telegram · при ${mode} сообщение обходит паузу один раз без карточки и смены режима`, async () => {

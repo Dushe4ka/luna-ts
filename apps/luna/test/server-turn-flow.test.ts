@@ -299,6 +299,7 @@ describe("turn flow (PY tests/test_server_turn_flow.py)", () => {
   test("reload_requested from the run rebuilds after the turn", async () => {
     const built: string[] = [];
     const agent = {
+      tool: () => undefined,
       async *run(session: Session): AsyncGenerator<TurnEvent> {
         void session;
         yield { event: "turn_started", turn_id: "x" };

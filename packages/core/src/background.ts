@@ -607,8 +607,8 @@ export class AgentManager {
       live.steering,
       opts.interactive !== false,
     );
-    // запуск мог закончиться синхронно (отмена до старта): конец уже сообщён
-    if (info.finished === null) this.changed(info);
+    // Если ход обошёл семафор, run уже сообщил о старте либо завершении.
+    if (info.status === "queued" && info.finished === null) this.changed(info);
     return info;
   }
 

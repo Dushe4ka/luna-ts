@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  type AutomationCatalog,
   type AutomationDefinition,
   AutomationStoreError,
   automationCatalog,
@@ -85,17 +86,21 @@ import { Intake } from "./intake.ts";
 export class AutomationService {
   readonly intake = new Intake(this);
   private runtime?: { events: AutomationEvents; execution: AutomationExecution };
-  readonly catalog = automationCatalog([
-    {
-      type: "model",
-      version: 1,
-      title: "Запрос к модели",
-      category: "Luna и ИИ",
-      ports: ["out"],
-      requires: ["model"],
-    },
-  ]);
+  private cachedCatalog?: AutomationCatalog;
   constructor(readonly state: ServerState) {}
+  get catalog() {
+    this.cachedCatalog ??= automationCatalog([
+      {
+        type: "model",
+        version: 1,
+        title: "Запрос к модели",
+        category: "Luna и ИИ",
+        ports: ["out"],
+        requires: ["model"],
+      },
+    ]);
+    return this.cachedCatalog;
+  }
   private get store() {
     return this.state.log.automations();
   }

@@ -1,0 +1,82 @@
+name: D9.4
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/automations.yml"
+      - "apps/luna/src/config/automation.ts"
+      - "apps/luna/src/config/config.ts"
+      - "apps/luna/src/server/automation/**"
+      - "apps/luna/src/server/app.ts"
+      - "apps/luna/src/server/planner.ts"
+      - "apps/luna/src/server/turns.ts"
+      - "apps/luna/test/automation-scale.test.ts"
+      - "apps/luna/test/automation-capacity.test.ts"
+      - "apps/luna/test/automation-lazy-catalog.test.ts"
+      - "apps/luna/test/planner-timer.test.ts"
+      - "apps/luna/test/planner-event-atomic.test.ts"
+      - "packages/core/src/session.ts"
+      - "packages/core/src/store/**"
+      - "packages/core/test/store-open.test.ts"
+      - "packages/core/test/planner-store.test.ts"
+      - "scripts/ci/automation-bench*.ts"
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Для локального сравнения с desktop-v0.1.18 нужны оба дерева.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun install --frozen-lockfile
+      - name: Offline automation and recovery
+        run: bun test ./apps/luna/test/automation-offline.test.ts ./apps/luna/test/automation-e2e.test.ts ./apps/luna/test/automation-lazy-catalog.test.ts ./apps/luna/test/planner-timer.test.ts
+      - name: Store opening, planner and automation capacity
+        run: >-
+          bun test ./packages/core/test/store-open.test.ts
+          ./packages/core/test/planner-store.test.ts
+          ./apps/luna/test/planner-event-atomic.test.ts
+          ./apps/luna/test/automation-capacity.test.ts
+      - name: Local-only with no external network interface
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- "$2" test ./apps/luna/test/automation-offline.test.ts ./apps/luna/test/automation-e2e.test.ts ./apps/luna/test/automation-lazy-catalog.test.ts
+          ' bash "$(id -un)" "$(command -v bun)"
+      - name: Sleeping tasks and restart (100, 1000, 10000)
+        env:
+          LUNA_AUTOMATION_SCALE: "1"
+        run: bun test ./apps/luna/test/automation-scale.test.ts
+      # Подмена globalThis.fetch в тесте не перехватывает сокеты и дочерние процессы.
+      - name: Compare with desktop-v0.1.18 in a loopback-only network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          profile="$(mktemp -d "$RUNNER_TEMP/luna-acceptance.XXXXXXXX")"
+          trap 'rm -r -- "$profile"' EXIT
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i HOME="$2" TMPDIR="$2" PATH="$3" \
+              "$4" scripts/ci/automation-bench.ts --acceptance
+          ' bash "$(id -un)" "$profile" "$PATH" "$(command -v bun)"
+      - name: Compare two sets of three series with desktop-v0.1.18
+        if: runner.os != 'Linux'
+        run: bun scripts/ci/automation-bench.ts --acceptance

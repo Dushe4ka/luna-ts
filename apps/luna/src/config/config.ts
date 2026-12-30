@@ -366,15 +366,27 @@ export function userOffline(env: Env): boolean {
 const listOfNames = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
-function configLayers(env: Env, cwd: string, includeProject: boolean): Table {
+function configLayers(
+  env: Env,
+  cwd: string,
+  includeProject: boolean,
+  user = loadToml(configPath(env)),
+): Table {
   const merged: Table = {};
-  applyToml(loadToml(configPath(env)), merged);
+  applyToml(user, merged);
   if (includeProject) applyToml(loadToml(join(cwd, ".luna.toml")), merged, true);
   // уровень для этой папки из `[access.projects]` пользователя главнее проектного файла
   const forFolder = asTable(merged.project_access)[toAbsPath(resolve(cwd))];
   if (parseAccess(forFolder) !== null) merged.access = forFolder;
   applyEnv(env, merged);
   return merged;
+}
+
+/** Снимок для запуска сервера. Параметры нагрузки берём только из пользовательского файла. */
+export function loadServerConfig(env: Env) {
+  const user = loadToml(configPath(env));
+  const { customProviders } = resolveMerged(configLayers(env, userConfigDir(env), true, user));
+  return { customProviders, capacity: asTable(user.automations).capacity };
 }
 
 /** Только для списка задач. Чтение старых проектов может ждать разрешения macOS. */
