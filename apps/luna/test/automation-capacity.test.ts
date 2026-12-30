@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, jest, spyOn, test } from "bun:test";
-import { AutomationWaits } from "@luna/core";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { AutomationWaits, userConfigDir } from "@luna/core";
 import { shutdown } from "../src/server/app.ts";
 import { adjust, admit, capacity, readLimits } from "../src/server/automation/capacity.ts";
 import { AutomationClock } from "../src/server/automation/clock.ts";
@@ -202,6 +204,33 @@ test("после остановки исполнителя часы D9.4 отс�
   } finally {
     tick.mockRestore();
     await shutdown(app);
+    cleanup(tmp);
+  }
+});
+
+test("при каждом старте берём лимит из профиля, игнорируя его подмену в проекте", async () => {
+  const { tmp, env } = makeEnv("capacity-start-");
+  const directory = userConfigDir(env);
+  try {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, ".luna.toml"), '[automations.capacity]\nmode="performance"');
+    for (const [settings, expected] of [
+      ['[automations.capacity]\nmode="eco"', 1],
+      ['[automations.capacity]\nmode="custom"\nlimit=7', 7],
+      ['[automations.capacity]\nmode="custom"\nlimit=0', 3],
+      ["", 3],
+    ] as const) {
+      writeFileSync(join(directory, "config.toml"), settings);
+      const app = makeApp({ ...env, LUNA_PLUGIN_MODE: "local", LUNA_AUTOMATIONS_V1: "1" });
+      try {
+        expect(app.state.planner.automationSlots(0)).toBe(expected);
+        expect(app.state.environment.publicNetwork).toBe(false);
+        expect(app.state.environment.telegram).toBe(false);
+      } finally {
+        await shutdown(app);
+      }
+    }
+  } finally {
     cleanup(tmp);
   }
 });

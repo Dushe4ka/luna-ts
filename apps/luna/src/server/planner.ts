@@ -1076,8 +1076,8 @@ export class Planner implements PlannerChannels {
       const reminder = this.store.firstReminder(
         now,
         null,
-        (task) =>
-          task.rule.type !== "event" && (!this.waiting.has(task.sessionId) || outsideTurn(task)),
+        (task) => !this.waiting.has(task.sessionId) || outsideTurn(task),
+        "deliveryOnly",
       );
       if (reminder) ready.push(reminder);
     } else {
@@ -1106,7 +1106,8 @@ export class Planner implements PlannerChannels {
     return this.store.firstReminder(
       now,
       sessionId,
-      (task) => (!deliveryOnly || task.rule.type !== "event") && outsideTurn(task),
+      outsideTurn,
+      deliveryOnly ? "deliveryOnly" : "all",
     );
   }
 
@@ -1675,9 +1676,9 @@ function readable(state: ServerState, id: string) {
   }
 }
 
-export function plannerRoutes(app: Hono, state: ServerState) {
+export function plannerRoutes(app: Hono, state: ServerState, initialLimits?: Limits) {
   if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
-    state.planner.configureCapacity(state, readLimits(state.env));
+    state.planner.configureCapacity(state, initialLimits ?? readLimits(state.env));
     const root = "/sessions/:id/automations/legacy/:taskId";
     app.get(`${root}/blockers`, (c) => {
       if (!state.automations) return c.json({ error: "not_found" }, 404);

@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EventLog, type PlannerStore, toAbsPath } from "@luna/core";
+import { EventLog, initPlannerSchema, type PlannerStore, toAbsPath } from "@luna/core";
 import type { ScheduledTask } from "@luna/protocol";
 
 const wd = toAbsPath(tmpdir());
@@ -187,6 +187,94 @@ test("recovery checks the recorded owner even when the wall clock moves backward
   expect(store.nextDue()).toBe(at + 1);
   expect(store.due(at, 1)).toEqual([]);
 });
+
+test("новая БД сразу получает все поля доставки без ALTER и миграции задач", () => {
+  const db = new Database(":memory:");
+  try {
+    db.run("CREATE TABLE sessions(id TEXT PRIMARY KEY)");
+    const run = spyOn(db, "run");
+    try {
+      db.transaction(() => initPlannerSchema(db)).immediate();
+      const migrations = run.mock.calls.filter(([sql]) =>
+        /^\s*(ALTER TABLE planner_runs|UPDATE planner_tasks SET spec)/i.test(sql),
+      );
+      expect(migrations).toEqual([]);
+    } finally {
+      run.mockRestore();
+    }
+    db.run(`INSERT INTO planner_runs(id,taskId,sessionId,title,project,profile,at,startedAt,status,detail)
+      VALUES ('r','t','chat','Итог','demo','default',1,1,'ok','')`);
+    expect(
+      db.query("SELECT delivery,recipient,telegram,attempt,body FROM planner_runs").get(),
+    ).toEqual({
+      delivery: "local",
+      recipient: null,
+      telegram: null,
+      attempt: 0,
+      body: null,
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("старая БД только с задачами получает локальную доставку без перезаписи адресата", () => {
+  const path = file();
+  const db = new Database(path, { create: true });
+  try {
+    db.run(`CREATE TABLE planner_tasks(
+      id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, spec TEXT NOT NULL,
+      state TEXT NOT NULL, nextAt INTEGER, revision INTEGER NOT NULL, runId TEXT)`);
+    const add = db.query("INSERT INTO planner_tasks VALUES (?, 'chat', ?, 'active', 10, 5, NULL)");
+    const { title, text, rule, zone, miss, notify, project, profile, access } = task("chat");
+    const spec = { title, text, rule, zone, miss, notify, project, profile, access };
+    add.run("old", JSON.stringify(spec));
+    add.run("other", JSON.stringify({ ...spec, delivery: "telegram", origin: "telegram" }));
+    add.run("broken", "{");
+  } finally {
+    db.close();
+  }
+  for (const store of [open(path).planner(), open(path).planner()]) {
+    expect(store.get("old")).toMatchObject({
+      delivery: "local",
+      origin: "local",
+      nextAt: 10,
+      revision: 5,
+      notify: false,
+    });
+    expect(store.get("other")).toMatchObject({ delivery: "telegram", origin: "telegram" });
+  }
+});
+
+test.each(["delivery TEXT DEFAULT 'local'", "recipient TEXT"])(
+  "незавершённая миграция planner_runs с полем %s сохраняет попытку и историю",
+  (field) => {
+    const path = file();
+    const db = new Database(path, { create: true });
+    try {
+      db.run(`CREATE TABLE planner_runs(
+        id TEXT PRIMARY KEY, taskId TEXT, sessionId TEXT, title TEXT, project TEXT,
+        profile TEXT, at INTEGER, startedAt INTEGER, status TEXT, detail TEXT,
+        ${field}, telegram TEXT, attempt INTEGER NOT NULL DEFAULT 0)`);
+      db.run(`INSERT INTO planner_runs(id,taskId,sessionId,title,project,profile,at,startedAt,
+        status,detail,telegram,attempt) VALUES ('old','t','chat','Итог','demo','default',1,1,
+        'ok','готово','failed',3)`);
+    } finally {
+      db.close();
+    }
+    const log = open(path);
+    const store = log.planner();
+    const item = task(log.create(wd));
+    store.create(item);
+    const run = store.claim(item, null, at);
+    if (!run) throw Error("missing run");
+    store.finish(run.id, "ok", "");
+    expect(open(path).planner().list().history).toMatchObject([
+      { id: run.id, status: "ok" },
+      { id: "old", detail: "готово", deliveries: { telegram: "failed", attempt: 3 } },
+    ]);
+  },
+);
 
 test("legacy runs without an owner survive migration and the old finish trigger is replaced", () => {
   const path = file();
@@ -415,6 +503,38 @@ test("резерв находит ближайшее напоминание за
   expect(store.claim(agent, null, at)).not.toBeNull();
   expect(store.firstReminder(at + 3, null, any)).toEqual(later);
   expect(store.firstReminder(at + 3, sid, any)?.id).toBe("old");
+});
+
+test("только резерв исключает события, сохраняя старые напоминания без kind", () => {
+  const log = open();
+  const store = log.planner();
+  const sid = log.create(wd);
+  const event: ScheduledTask = {
+    ...task(sid, "event"),
+    kind: "reminder",
+    rule: {
+      type: "event",
+      source: { type: "signal", name: "сборка" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    },
+  };
+  store.create(event);
+  store.create({ ...task(sid, "old-agent"), nextAt: at + 1 });
+  store.create({ ...task(sid, "old-reminder"), text: "Напомни про обед", nextAt: at + 2 });
+  const any = () => true;
+  for (const scope of [null, sid]) {
+    expect(store.firstReminder(at + 2, scope, any)).toEqual(event);
+    expect(store.firstReminder(at + 1, scope, any, "deliveryOnly")).toBeUndefined();
+    expect(store.firstReminder(at + 2, scope, any, "deliveryOnly")).toMatchObject({
+      id: "old-reminder",
+      kind: "reminder",
+      text: "Напоминание: про обед",
+    });
+  }
+  expect(store.claim(event, null, at)).not.toBeNull();
+  expect(store.firstReminder(at + 2, null, any, "deliveryOnly")).toBeUndefined();
+  expect(store.firstReminder(at + 2, sid, any, "deliveryOnly")?.id).toBe("old-reminder");
 });
 
 test("поиск напоминания заканчивается на первом подходящем сроке", () => {

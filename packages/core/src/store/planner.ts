@@ -21,11 +21,53 @@ const EVENT_OWNER = `runId = ?1 AND id = (SELECT taskId FROM planner_runs
   WHERE id = ?1 AND pid = ?2 AND status = 'running') AND json_extract(spec,'$.rule.type') = 'event'`;
 const REVOCABLE = "telegram IN ('pending','sending','unknown','failed')";
 const READY = "state = 'active' AND runId IS NULL AND nextAt IS NOT NULL";
+// IS NOT сохраняет задачи без kind для resolveReminder.
+const REMINDER_CANDIDATE = "json_extract(spec, '$.kind') IS NOT 'agent'";
+const DELIVERY_ONLY = `${REMINDER_CANDIDATE} AND json_extract(spec, '$.rule.type') != 'event'`;
 const SESSION_FREE = `NOT EXISTS (
   SELECT 1 FROM planner_tasks AS busy
   WHERE busy.sessionId = planner_tasks.sessionId AND busy.runId IS NOT NULL
 )`;
 const INTERRUPTED = "Этот запуск прерван и не будет повторён.";
+
+const DELIVERY_COLUMNS = Object.entries({
+  delivery: "TEXT DEFAULT 'local'",
+  recipient: "TEXT",
+  telegram: "TEXT",
+  attempt: "INTEGER NOT NULL DEFAULT 0",
+  body: "TEXT",
+}).map(([name, type]) => ({ name, sql: `${name} ${type}` }));
+
+/** Снимок запуска не зависит от последующих правок или удаления расписания. */
+function initPlannerRuns(db: Database) {
+  // Под BEGIN IMMEDIATE проверяем прежнюю схему до создания таблицы.
+  const fields = db.query<{ name: string }, []>("PRAGMA table_info(planner_runs)").all();
+  const columns = new Set(fields.map(({ name }) => name.toLowerCase()));
+  const missing = DELIVERY_COLUMNS.filter(({ name }) => !columns.has(name));
+  if (!columns.size) {
+    db.run(`CREATE TABLE planner_runs(
+      id TEXT PRIMARY KEY, taskId TEXT NOT NULL, sessionId TEXT NOT NULL,
+      title TEXT NOT NULL, project TEXT NOT NULL, profile TEXT NOT NULL,
+      at INTEGER NOT NULL, startedAt INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL,
+      pid INTEGER, keepSchedule INTEGER NOT NULL DEFAULT 0,
+      ${DELIVERY_COLUMNS.map(({ sql }) => sql).join(", ")})`);
+  } else {
+    if (!columns.has("pid")) db.run("ALTER TABLE planner_runs ADD COLUMN pid INTEGER");
+    if (!columns.has("keepschedule")) {
+      db.run("ALTER TABLE planner_runs ADD COLUMN keepSchedule INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.has("keepschedule") || missing.length) {
+      db.run("DROP TRIGGER IF EXISTS finish_planner_run");
+    }
+    for (const { sql } of missing) db.run(`ALTER TABLE planner_runs ADD COLUMN ${sql}`);
+  }
+  // У старой БД могут быть задачи без таблицы запусков. Сохраняем явно заданные
+  // адреса, notify отвечает только за локальный баннер.
+  if (missing.length && db.query("SELECT 1 FROM planner_tasks LIMIT 1").get()) {
+    db.run(`UPDATE planner_tasks SET spec = json_insert(spec, '$.delivery', 'local', '$.origin', 'local')
+      WHERE json_valid(spec)`);
+  }
+}
 
 export function initPlannerSchema(db: Database): void {
   db.run(`CREATE TABLE IF NOT EXISTS planner_tasks(
@@ -39,32 +81,7 @@ export function initPlannerSchema(db: Database): void {
     ON planner_tasks(sessionId) WHERE runId IS NOT NULL`);
 
   initCutoverSchema(db);
-  // Снимок не зависит от последующих правок или удаления расписания.
-  db.run(`CREATE TABLE IF NOT EXISTS planner_runs(
-    id TEXT PRIMARY KEY, taskId TEXT NOT NULL, sessionId TEXT NOT NULL,
-    title TEXT NOT NULL, project TEXT NOT NULL, profile TEXT NOT NULL,
-    at INTEGER NOT NULL, startedAt INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL,
-    pid INTEGER, keepSchedule INTEGER NOT NULL DEFAULT 0)`);
-  const columns = db.query<{ name: string }, []>("PRAGMA table_info(planner_runs)").all();
-  if (!columns.some((column) => column.name === "pid")) {
-    db.run("ALTER TABLE planner_runs ADD COLUMN pid INTEGER");
-  }
-  if (!columns.some((column) => column.name === "keepSchedule")) {
-    db.run("ALTER TABLE planner_runs ADD COLUMN keepSchedule INTEGER NOT NULL DEFAULT 0");
-    db.run("DROP TRIGGER IF EXISTS finish_planner_run");
-  }
-  // initPlannerSchema выполняется под BEGIN IMMEDIATE. Адрес старых задач не зависит
-  // от подключения бота. notify остаётся отдельным выбором локального баннера.
-  if (!columns.some((column) => column.name === "delivery")) {
-    db.run("DROP TRIGGER IF EXISTS finish_planner_run");
-    db.run("ALTER TABLE planner_runs ADD COLUMN delivery TEXT DEFAULT 'local'");
-    db.run("ALTER TABLE planner_runs ADD COLUMN recipient TEXT");
-    db.run("ALTER TABLE planner_runs ADD COLUMN telegram TEXT");
-    db.run("ALTER TABLE planner_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0");
-    db.run("ALTER TABLE planner_runs ADD COLUMN body TEXT");
-    db.run(`UPDATE planner_tasks SET spec = json_insert(spec, '$.delivery', 'local', '$.origin', 'local')
-      WHERE json_valid(spec)`);
-  }
+  initPlannerRuns(db);
   db.run(`CREATE INDEX IF NOT EXISTS planner_sending ON planner_runs(pid)
     WHERE telegram = 'sending'`);
   db.run("DROP INDEX IF EXISTS planner_revocable");
@@ -270,9 +287,7 @@ export class PlannerStore {
 
   /** Один кандидат по сроку. Старые записи без kind разрешаем через resolveReminder. */
   earliestScheduled(deliveryOnly: boolean) {
-    const filter = deliveryOnly
-      ? "AND json_extract(spec, '$.kind') IS NOT 'agent' AND json_extract(spec, '$.rule.type') != 'event'"
-      : "";
+    const filter = deliveryOnly ? `AND ${DELIVERY_ONLY}` : "";
     const row = this.db
       .query<TaskRow & { free: number }, []>(
         `SELECT *, ${SESSION_FREE} AS free FROM planner_tasks WHERE ${READY} ${filter}
@@ -298,15 +313,16 @@ export class PlannerStore {
     now: number,
     sessionId: string | null,
     accepts: (task: ScheduledTask) => boolean,
+    mode: "all" | "deliveryOnly" = "all",
   ): ScheduledTask | undefined {
-    // У старых правил нет kind. Разбираем их через resolveReminder, как при обычной выдаче.
+    const filter = mode === "deliveryOnly" ? DELIVERY_ONLY : REMINDER_CANDIDATE;
     const scope = sessionId === null ? SESSION_FREE : "sessionId = ?4";
     const query = this.db.query<
       TaskRow,
       [number, number, string] | [number, number, string, string]
     >(
       `SELECT * FROM planner_tasks WHERE ${READY} AND nextAt <= ?1
-       AND (nextAt, id) > (?2, ?3) AND json_extract(spec, '$.kind') IS NOT 'agent'
+       AND (nextAt, id) > (?2, ?3) AND ${filter}
        AND ${scope} ORDER BY nextAt, id LIMIT 1`,
     );
     // Не оставляем открытый курсор в момент захвата запуска в той же БД.

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { FakeProvider } from "@luna/core";
-import { type ScheduleInput, scheduleLocal } from "@luna/protocol";
+import { ScheduledTask, type ScheduleInput, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { LUNA_NOTICE } from "../src/server/turns.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 const minute = 60_000;
@@ -412,3 +413,65 @@ test("eco будит доставку по таймеру, не просыпая
   ).toEqual(["ok", "ok", "ok"]);
   expect(jest.getTimerCount()).toBe(0);
 });
+
+test.each([100, 1_000, 10_000])(
+  "резерв eco пропускает %i событий в каждом чате без разбора и доставляет ближайшее напоминание",
+  async (count) => {
+    const { state } = app;
+    const { planner, log } = state;
+    const store = log.planner();
+    planner.configureCapacity(state, { mode: "eco" });
+    await create({ rule: once(start + minute) }, "busy");
+    const notice = await create(
+      { kind: "reminder", text: "Обед", rule: once(start + 3 * minute) },
+      "busy",
+    );
+    const later = await create(
+      { kind: "reminder", text: "Встреча", rule: once(start + 4 * minute) },
+      "free",
+    );
+    const rule: ScheduledTask["rule"] = {
+      type: "event",
+      source: { type: "file", folder: ".", pattern: "*", recursive: false, event: "written" },
+      condition: { type: "always" },
+      intervalSeconds: 60,
+    };
+    log.transaction(() => {
+      for (const target of [notice, later]) {
+        for (let i = 0; i < count; i++) {
+          store.create({
+            ...target,
+            id: `${target.sessionId}-${i}`,
+            rule,
+            nextAt: start + 2 * minute,
+          });
+        }
+      }
+    });
+
+    const gate = Promise.withResolvers<void>();
+    hold = gate.promise;
+    try {
+      planner.tick(state, start + minute);
+      expect(planner.automationSlots(0)).toBe(0);
+      const parse = spyOn(ScheduledTask, "parse");
+      try {
+        planner.tick(state, start + 4 * minute);
+        // По кандидату из общего поиска и занятого чата, затем проверка при захвате.
+        expect(parse).toHaveBeenCalledTimes(3);
+        expect(parse).toHaveBeenCalledWith(expect.objectContaining({ id: later.id }));
+      } finally {
+        parse.mockRestore();
+      }
+      expect(log.records("busy").filter((r) => r.type === LUNA_NOTICE)).toMatchObject([
+        { payload: { text: notice.text } },
+      ]);
+      expect(log.records("free").filter((r) => r.type === LUNA_NOTICE)).toEqual([]);
+      expect(store.get(notice.id)?.state).toBe("done");
+      expect(store.get(later.id)).toEqual(later);
+    } finally {
+      gate.resolve();
+      await planner.settled();
+    }
+  },
+);

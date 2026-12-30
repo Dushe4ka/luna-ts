@@ -14,7 +14,11 @@ export type Capacity = {
 export type Job = "heavy" | "lease" | "manual" | "delivery";
 export type Admission = { allowed: boolean };
 export function readLimits(env: Record<string, string | undefined>): Limits {
-  const parsed = AutomationCapacity.safeParse(userSetting("automations.capacity", env));
+  return parseLimits(userSetting("automations.capacity", env));
+}
+export function parseLimits(value: unknown): Limits {
+  if (value == null) return { mode: "balanced" };
+  const parsed = AutomationCapacity.safeParse(value);
   return parsed.success ? parsed.data : { mode: "balanced" };
 }
 export function capacity(config: Limits, sample: Load): Capacity {
