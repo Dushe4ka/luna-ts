@@ -288,6 +288,7 @@ export class Planner implements PlannerChannels {
   private delivery?: PlannerDelivery;
   private readonly transfers = new Map<AbortController, PlannerBinding>();
   private timer?: ReturnType<typeof setTimeout> | undefined;
+  private armQueued = false;
   private readonly pending = new Set<Promise<void>>();
   private readonly waiting = new Map<string, Promise<void>>();
   private readonly executing = new Map<string, string>();
@@ -717,12 +718,32 @@ export class Planner implements PlannerChannels {
     this.timer = timer;
   }
 
-  private changed(state: ServerState, finished?: string) {
+  private publishChanged(state: ServerState, finished?: string) {
     state.status.publish({
       event: "planner_changed",
       ...(finished && readable(state, finished) ? { finished } : {}),
     });
+  }
+
+  private changed(state: ServerState) {
+    this.publishChanged(state);
     this.arm(state);
+  }
+
+  // При одновременном завершении сохраняем каждое событие, но ближайший срок
+  // вычисляем один раз до следующего системного таймера.
+  private armAfterCompletion(state: ServerState) {
+    if (this.armQueued || !this.enabled || this.stopped) return;
+    this.armQueued = true;
+    queueMicrotask(() => {
+      this.armQueued = false;
+      if (this.stopped) return;
+      try {
+        this.arm(state);
+      } catch {
+        this.unavailable(state, Date.now());
+      }
+    });
   }
 
   create(
@@ -1316,8 +1337,8 @@ export class Planner implements PlannerChannels {
         this.pending.delete(job);
         if (this.automation) state.automations?.execution.wakeReady();
         const viewed = this.viewedChecks.delete(task.id);
-        if (quiet && !viewed && !manual) this.arm(state);
-        else this.changed(state, task.sessionId);
+        if (!quiet || viewed || manual) this.publishChanged(state, task.sessionId);
+        this.armAfterCompletion(state);
       });
     this.pending.add(job);
   }

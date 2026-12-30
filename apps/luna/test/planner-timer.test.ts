@@ -545,17 +545,27 @@ test("три готовых напоминания публикуют по од�
     if (run.finished !== null) finishes.push(run.sessionId);
   });
   const history = spyOn(state.log, "hasConversation");
+  const published: string[] = [];
+  const unsubscribe = state.status.subscribe((event) => {
+    if (event.event === "planner_changed" && event.finished) published.push(event.finished);
+  });
+  state.planner.start(state);
+  const rearm = spyOn(state.planner, "arm");
   try {
-    state.planner.start(state);
     jest.advanceTimersByTime(minute);
     await state.planner.settled();
     expect(starts.sort()).toEqual([...ids].sort());
     expect(finishes.sort()).toEqual([...ids].sort());
+    expect(published.sort()).toEqual([...ids].sort());
     expect(history).toHaveBeenCalledTimes(3);
+    // После захвата и после завершения всей пачки.
+    expect(rearm).toHaveBeenCalledTimes(2);
     for (const id of ids) expect(state.status.row(id)?.status).toBe("done");
     expect(state.log.planner().list().history).toHaveLength(3);
     expect(jest.getTimerCount()).toBe(0);
   } finally {
+    rearm.mockRestore();
+    unsubscribe();
     history.mockRestore();
     off();
   }
