@@ -208,6 +208,7 @@ test("structured argv and refs stay private, replacements are scoped and conditi
   const changed = await list(next);
   expect(stored()).toMatchObject({ command: input.value, args: next.args });
   const latest = changed.items.find((i) => i.scope === "project" && i.name === "demo")?.revision;
+  expect(latest).toMatch(/^[a-f0-9]{64}$/);
   expect(latest).not.toBe(replaceRevision);
   const stale = await request(next);
   expect(stale.status).toBe(409);
