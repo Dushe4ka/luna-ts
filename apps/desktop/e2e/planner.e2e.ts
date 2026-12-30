@@ -18,8 +18,9 @@ async function expandSchedule(page: Page, title: string, name: string | RegExp) 
   return card;
 }
 
-test("D9 · согласование из чата, планировщик и плагины без внешней сети", async ({}, testInfo) => {
+test("D9 · согласование из чата, планировщик и плагины без D9.4 и внешней сети", async ({}, testInfo) => {
   const env = await makeProfileEnv();
+  env.env.LUNA_AUTOMATIONS_V1 = "0";
   try {
     const { app, page } = await launchApp(env, [
       "--disable-background-networking",

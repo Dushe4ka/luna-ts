@@ -45,8 +45,13 @@ const success = `[ "$2 $3 $4" = "stdout -l rus+eng" ] && [ -f "$1" ] && [ "$OMP_
 printf '%s' '${tsv}'`;
 const exe = process.platform === "win32" ? "tesseract.exe" : "tesseract";
 function fixture(body = success, target = `${process.platform}-${process.arch}`, name = exe) {
+  // Публикуем PID и каталог вместе. При прямой записи тест мог прочитать пустой файл.
   const script = Buffer.from(
-    `#!/bin/sh\nprintf '%s\\n%s' "$$" "$PWD" > '${marker.replaceAll("'", "'\\''")}'\n${body}\n`,
+    `#!/bin/sh
+marker='${marker.replaceAll("'", "'\\''")}'
+printf '%s\\n%s' "$$" "$PWD" > "$marker.tmp" && /bin/mv "$marker.tmp" "$marker" || exit 1
+${body}
+`,
   );
   const files = [
     [name, script.length],
