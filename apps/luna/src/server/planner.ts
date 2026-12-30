@@ -1676,8 +1676,13 @@ function readable(state: ServerState, id: string) {
   }
 }
 
-export function plannerRoutes(app: Hono, state: ServerState, initialLimits?: Limits) {
-  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+export function plannerRoutes(
+  app: Hono,
+  state: ServerState,
+  automationsEnabled: boolean,
+  initialLimits?: Limits,
+) {
+  if (automationsEnabled) {
     state.planner.configureCapacity(state, initialLimits ?? readLimits(state.env));
     const root = "/sessions/:id/automations/legacy/:taskId";
     app.get(`${root}/blockers`, (c) => {
@@ -1793,6 +1798,7 @@ export function plannerRoutes(app: Hono, state: ServerState, initialLimits?: Lim
       return visible.get(sessionId);
     }
     return c.json({
+      ...(c.req.query("features") === "1" && { automationsV1: !!state.automations }),
       tasks: snapshot.tasks.filter(
         (task) =>
           (!channel ||

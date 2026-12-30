@@ -16,7 +16,7 @@ import {
 
 test("D9.4 · правка общего черновика в Desktop и единственная локальная доставка", async () => {
   const env = await makeEnv();
-  env.env.LUNA_AUTOMATIONS_V1 = "1";
+  delete env.env.LUNA_AUTOMATIONS_V1;
   env.env.LUNA_DB = join(env.root, "acceptance.db");
   try {
     const { app, page } = await launchApp(env, [

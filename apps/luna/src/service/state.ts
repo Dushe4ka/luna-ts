@@ -2,6 +2,7 @@
 import { lstatSync, rmSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { LunaError, readTextBounded, userConfigDir, userStateDir } from "@luna/core";
+import { automationsEnabled } from "../config/automation.ts";
 import { writePrivate } from "../config/files.ts";
 import { piEdition } from "../extensions/pi-pack.ts";
 import { dbPath } from "../store.ts";
@@ -60,6 +61,8 @@ export function serviceEnvironment(env: Env, platform: Platform, executable: str
     throw new ServiceError("Проверьте ограничение LUNA_PLUGIN_MODE.");
   }
   fields.LUNA_PLUGIN_MODE = mode;
+  // Сохраняем только ограничение. Не копируем произвольную строку из окружения.
+  fields.LUNA_AUTOMATIONS_V1 = automationsEnabled(env) ? undefined : "0";
   const defaults = platform === "win32" ? [] : ["/usr/local/bin", "/usr/bin", "/bin"];
   const paths = (env.PATH ?? env.Path ?? "").split(delimiter).filter(localPath);
   fields.PATH = [...new Set([dirname(executable), ...paths, ...defaults])].join(delimiter);
@@ -108,6 +111,8 @@ export function managed(state: ServiceState): state is Registration {
 export function sameProfile(entry: Registration, env: Env): boolean {
   return (
     entry.edition === piEdition() &&
+    (env.LUNA_AUTOMATIONS_V1 === undefined ||
+      automationsEnabled(env) === automationsEnabled(entry.env)) &&
     entry.env.LUNA_DB === dbPath(env) &&
     (!env.LUNA_PERSONAL_DIR || entry.env.LUNA_PERSONAL_DIR === env.LUNA_PERSONAL_DIR) &&
     userStateDir(entry.env) === userStateDir(env) &&
@@ -128,6 +133,7 @@ export function serviceLaunch(env: Env, directory: string): boolean {
     entry.platform !== process.platform ||
     entry.executable !== process.execPath ||
     entry.edition !== piEdition() ||
+    (!automationsEnabled(env) && automationsEnabled(entry.env)) ||
     policyKeys.some((key) => env[key] && env[key] !== entry.env[key])
   ) {
     throw new ServiceError(

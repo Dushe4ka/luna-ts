@@ -242,6 +242,47 @@ for (const platform of ["linux", "darwin"] as const) {
 
 for (const platform of ["linux", "darwin", "win32"] as const) {
   describe(platform, () => {
+    test("режим D9.4 переживает автозапуск, меняется через явную установку", async () => {
+      const { command, os } = host(platform);
+      const policy = join(tmp, "policy.json");
+      writeFileSync(policy, JSON.stringify({ mode: "local" }));
+      env.LUNA_PLUGIN_POLICY_FILE = policy;
+      expect(await command("install")).toMatchObject({ exit: 0, running: true });
+      delete env.LUNA_PLUGIN_MODE;
+      delete env.LUNA_PLUGIN_POLICY_FILE;
+      env.LUNA_AUTOMATIONS_V1 = "0";
+      expect(await command("install")).toMatchObject({ exit: 0, running: true });
+      expect(os.starts).toBe(2);
+      expect(readService(env)).toMatchObject({
+        env: {
+          LUNA_AUTOMATIONS_V1: "0",
+          LUNA_PLUGIN_MODE: "local",
+          LUNA_PLUGIN_POLICY_FILE: policy,
+        },
+      });
+      delete env.LUNA_AUTOMATIONS_V1;
+      expect(await command("install", "--auto")).toMatchObject({ exit: 0, running: true });
+      expect(readService(env)).toMatchObject({
+        env: {
+          LUNA_AUTOMATIONS_V1: "0",
+          LUNA_PLUGIN_MODE: "local",
+          LUNA_PLUGIN_POLICY_FILE: policy,
+        },
+      });
+      expect(os.starts).toBe(2);
+      expect(await command("install")).toMatchObject({ exit: 0, running: true });
+      expect(os.starts).toBe(3);
+      const current = readService(env);
+      if (!managed(current)) throw Error("Нет службы");
+      expect(current.env.LUNA_AUTOMATIONS_V1).toBeUndefined();
+      expect(current.env.LUNA_PLUGIN_MODE).toBe("local");
+      expect(current.env.LUNA_PLUGIN_POLICY_FILE).toBe(policy);
+      expect(resolveEnvironment({ env: current.env })).toMatchObject({
+        localOnly: true,
+        publicNetwork: false,
+      });
+    });
+
     test("установка, повтор, клиент, остановка, запуск и удаление", async () => {
       const { os, calls, command, opts, manager, killed } = host(platform);
       expect(await command("install", "--auto")).toMatchObject({

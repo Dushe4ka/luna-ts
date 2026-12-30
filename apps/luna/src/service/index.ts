@@ -197,10 +197,16 @@ async function install(
       throw new ServiceError(STOPPED);
     }
     if (start || auto) entry.env = previous.env;
+    else {
+      // Смена режима D9.4 из другой оболочки не снимает ограничения установки.
+      entry.env.LUNA_PLUGIN_MODE ??= previous.env.LUNA_PLUGIN_MODE;
+      entry.env.LUNA_PLUGIN_POLICY_FILE ??= previous.env.LUNA_PLUGIN_POLICY_FILE;
+    }
     if (
       current &&
       status.enabled &&
       !moved &&
+      previous.env.LUNA_AUTOMATIONS_V1 === entry.env.LUNA_AUTOMATIONS_V1 &&
       sameProfile(previous, opts.env) &&
       compatible(entry, current.fingerprint) &&
       compatible(previous, current.fingerprint)

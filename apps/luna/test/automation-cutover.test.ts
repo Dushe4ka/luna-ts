@@ -462,7 +462,7 @@ test("неизменный файловый источник наследует 
   });
 });
 
-test("без флага не открываются маршруты перехода", async () => {
+test("при явном отключении не открываются маршруты перехода", async () => {
   const local = makeEnv("cutover-off-");
   const disabled = makeApp({ ...local.env, LUNA_AUTOMATIONS_V1: "0" });
   try {

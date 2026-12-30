@@ -136,6 +136,7 @@ export const ScheduleRun = z.strictObject({
 });
 export type ScheduleRun = z.output<typeof ScheduleRun>;
 export const PlannerData = z.strictObject({
+  automationsV1: z.boolean().optional(),
   tasks: z.array(ScheduledTask),
   history: z.array(ScheduleRun),
 });

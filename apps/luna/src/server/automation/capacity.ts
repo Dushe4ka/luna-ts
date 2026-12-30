@@ -60,18 +60,20 @@ export class CapacityGate {
     this.state = capacity(config, {});
     this.next = 0;
   }
+  sampleLoad(): Omit<Load, "active"> {
+    const bytes = totalmem();
+    return {
+      ...(bytes > 0 ? { memory: 1 - freemem() / bytes } : {}),
+      ...(process.platform === "win32"
+        ? {}
+        : { cpu: (loadavg()[0] ?? 0) / availableParallelism() }),
+    };
+  }
   free(active: number) {
     const now = performance.now();
     if (now >= this.next) {
       this.next = now + 5000;
-      const bytes = totalmem();
-      this.state = adjust(this.state, {
-        active,
-        ...(bytes > 0 ? { memory: 1 - freemem() / bytes } : {}),
-        ...(process.platform === "win32"
-          ? {}
-          : { cpu: (loadavg()[0] ?? 0) / availableParallelism() }),
-      });
+      this.state = adjust(this.state, { ...this.sampleLoad(), active });
     }
     return Math.max(0, this.state.limit - active);
   }

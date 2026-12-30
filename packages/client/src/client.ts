@@ -837,8 +837,9 @@ export class LunaClient {
     await this.json("POST", `/planner/runs/${seg(runId)}/retry`, { body: { attempt } }, 30000);
   }
 
-  async planner(): Promise<PlannerData> {
-    return validated(PlannerData, await this.json("GET", "/planner"), "planner");
+  async planner(options?: { features: boolean }): Promise<PlannerData> {
+    const params = options?.features ? { query: { features: "1" } } : {};
+    return validated(PlannerData, await this.json("GET", "/planner", params), "planner");
   }
 
   async sessionSchedules(id: string): Promise<ScheduledTask[]> {

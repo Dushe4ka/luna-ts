@@ -21,7 +21,6 @@ let calls: ReturnType<typeof observe>;
 
 beforeEach(() => {
   ({ tmp, env } = makeEnv("lazy-catalog-"));
-  env.LUNA_AUTOMATIONS_V1 = "1";
   env.LUNA_PLUGIN_MODE = "local";
   built.length = 0;
   calls = observe();
@@ -51,7 +50,10 @@ test("пустой профиль и обычный планировщик не 
   state.planner.start(state);
   const count = await app.request("/planner/count?features=1", { headers });
   expect(await count.json()).toEqual({ count: 0, automationsV1: true });
-  expect((await app.request("/planner", { headers })).status).toBe(200);
+  const legacy = await app.request("/planner", { headers });
+  expect(await legacy.json()).toEqual({ tasks: [], history: [] });
+  const modern = await app.request("/planner?features=1", { headers });
+  expect(await modern.json()).toEqual({ tasks: [], history: [], automationsV1: true });
   state.planner.tick(state, Date.now());
   await service().stop();
   expect(calls.catalog).not.toHaveBeenCalled();
@@ -155,3 +157,17 @@ test("после рестарта опубликованная схема зап
   expect(service().catalog).not.toBe(first);
   expect(calls.catalog).toHaveBeenCalledTimes(2);
 });
+
+test.each(["0", "", "invalid"])(
+  "при явном отключении или неверном флаге планировщик работает без D9.4 %#",
+  async (flag) => {
+    await shutdown(app);
+    app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: flag }, { built });
+    expect(app.state.automations).toBeUndefined();
+    const count = await app.request("/planner/count?features=1", { headers });
+    expect(await count.json()).toEqual({ count: 0, automationsV1: false });
+    const list = await app.request("/planner?features=1", { headers });
+    expect(await list.json()).toEqual({ tasks: [], history: [], automationsV1: false });
+    expect(calls.catalog).not.toHaveBeenCalled();
+  },
+);

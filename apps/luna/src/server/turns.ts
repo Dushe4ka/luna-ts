@@ -799,6 +799,7 @@ async function launch(
         const extra = automationTools({ state, sessionId, allowed }, runtime.session, cards);
         scope = {
           allowed,
+          localToolApprovals: true,
           appendSystem:
             AUTOMATION_PROMPT +
             (cards ? automationChatGuide(body.automation_suggestions === true) : ""),

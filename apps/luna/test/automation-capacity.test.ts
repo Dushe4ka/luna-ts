@@ -72,7 +72,7 @@ test("Устойчивое давление снижает только новы
 
 test("отказ поздней миграции отменяет все изменения службы за одно открытие", async () => {
   const { tmp, env } = makeEnv("automation-init-");
-  const app = makeApp(env);
+  const app = makeApp({ ...env, LUNA_AUTOMATIONS_V1: "0" });
   if (!env.LUNA_DB) throw Error("missing test profile");
   const db = new Database(env.LUNA_DB);
   try {

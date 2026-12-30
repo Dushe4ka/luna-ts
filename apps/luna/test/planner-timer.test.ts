@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { FakeProvider } from "@luna/core";
 import { ScheduledTask, type ScheduleInput, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
+import { CapacityGate } from "../src/server/automation/capacity.ts";
 import { LUNA_NOTICE } from "../src/server/turns.ts";
 import { dbPath } from "../src/store.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
@@ -293,6 +294,9 @@ test("занятый чат не зацикливает таймер и оста
     runtime.session,
     "Desktop",
   );
+  // Виртуальные минуты не должны превращать нагрузку машины в дефицит слотов.
+  using load = spyOn(CapacityGate.prototype, "sampleLoad");
+  load.mockReturnValue({ cpu: 0.2, memory: 0.5 });
   try {
     state.planner.start(state);
     jest.advanceTimersByTime(minute);
@@ -301,6 +305,7 @@ test("занятый чат не зацикливает таймер и оста
     for (const id of ["a", "b", "c"]) await create({ rule: once(start + 2 * minute) }, id);
     jest.advanceTimersByTime(3 * minute);
     expect(tick).toHaveBeenCalledTimes(2);
+    expect(tick.mock.calls.map(([, now]) => now)).toEqual([start + minute, start + 2 * minute]);
     await wake();
     expect(
       store
@@ -320,6 +325,38 @@ test("занятый чат не зацикливает таймер и оста
     status: "ok",
   });
   expect(providers.get(blocked.sessionId)?.requests).toHaveLength(1);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("при устойчивой нехватке памяти третья задача ждёт освобождения слота без опроса", async () => {
+  const { state } = app;
+  const { planner } = state;
+  const store = state.log.planner();
+  planner.configureCapacity(state, { mode: "balanced" });
+  const tick = spyOn(planner, "tick");
+  using load = spyOn(CapacityGate.prototype, "sampleLoad");
+  load.mockReturnValue({ memory: 0.96 });
+  const gate = Promise.withResolvers<void>();
+  hold = gate.promise;
+  try {
+    // Три замера при старте, постановке задач и наступлении срока.
+    planner.start(state);
+    jest.advanceTimersByTime(minute);
+    for (const id of ["a", "b", "c"]) await create({ rule: once(start + 2 * minute) }, id);
+    expect(planner.automationSlots(0)).toBe(3);
+    jest.advanceTimersByTime(minute);
+    expect(store.list().history).toHaveLength(2);
+    expect(planner.automationSlots(0)).toBe(0);
+    jest.advanceTimersByTime(3 * minute);
+    expect(tick).toHaveBeenCalledTimes(1);
+  } finally {
+    gate.resolve();
+    await planner.settled();
+  }
+  jest.advanceTimersByTime(1);
+  await planner.settled();
+  expect(tick).toHaveBeenCalledTimes(2);
+  expect(store.list().history.map((run) => run.status)).toEqual(["ok", "ok", "ok"]);
   expect(jest.getTimerCount()).toBe(0);
 });
 

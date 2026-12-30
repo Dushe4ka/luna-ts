@@ -355,61 +355,72 @@ test("бюджет вложения без ввода исключает схе�
   expect(limit).toBe((4096 - 1024 - 256 - estimateTokens(request)) * 4);
 });
 
-test("без ввода сервер передаёт маленькое вложение в освобождённом месте ask_user", async () => {
-  const provider = new FakeProvider([FakeProvider.text("ok")]);
-  const app = makeApp(
-    { HOME: tmp, XDG_CONFIG_HOME: tmp, XDG_STATE_HOME: tmp, LUNA_DB: join(tmp, "server.db") },
-    { wrap: () => provider },
-  );
-  const client = new LunaClient({
-    baseUrl: "http://local.test",
-    token: "t",
-    fetch: async (url, init) => {
-      const headers = new Headers(init.headers);
-      headers.set("X-Luna-Interactive", "false");
-      return app.request(url, { ...init, headers });
-    },
-  });
-  try {
-    const id = await client.createSession(root);
-    const runtime = await app.state.runtimes.get(id, root);
-    const { agent } = await runtime.bundle();
-    const text = "Проверь";
-    const base = agent.request(runtime.session, {
-      messages: [userMessage(text)],
-      turn: { interactive: false },
+test.each([undefined, "0"])(
+  "без ввода сервер передаёт маленькое вложение в освобождённом месте ask_user %#",
+  async (flag) => {
+    const provider = new FakeProvider([FakeProvider.text("ok"), FakeProvider.text("ok")]);
+    const app = makeApp(
+      {
+        LUNA_AUTOMATIONS_V1: flag,
+        HOME: tmp,
+        XDG_CONFIG_HOME: tmp,
+        XDG_STATE_HOME: tmp,
+        LUNA_DB: join(tmp, "server.db"),
+      },
+      { wrap: () => provider },
+    );
+    const client = new LunaClient({
+      baseUrl: "http://local.test",
+      token: "t",
+      fetch: async (url, init) => {
+        const headers = new Headers(init.headers);
+        headers.set("X-Luna-Interactive", "false");
+        return app.request(url, { ...init, headers });
+      },
     });
-    // 320 символов хватает на имя, идентификатор и фрагмент, но не на схему вопроса.
-    const window = estimateTokens(base) + (base.maxTokens ?? 0) + 256 + 80;
-    runtime.session.state.set(
-      `context_window:${JSON.stringify([agent.provider.name, agent.model])}`,
-      window,
-    );
-    const store = app.state.materials;
-    const file = await store.upload(
-      id,
-      { requestId: crypto.randomUUID(), displayName: "a.txt", mediaType: "text/plain" },
-      (async function* () {
-        yield Buffer.from("demo-unique");
-      })(),
-    );
-    store.finishExtraction(id, file.id, [{ locator: "text", text: "demo-unique" }]);
-    const events = await Array.fromAsync(
-      client.send(id, text, {
-        workdir: root,
-        clientMessageId: crypto.randomUUID(),
-        materialIds: [file.id],
-      }),
-    );
-    expect(events.at(-1)?.event).toBe("turn_done");
-    const request = requestAt(provider.requests);
-    expect(JSON.stringify(request.messages)).toContain("demo-unique");
-    expect(estimateTokens(request) + (request.maxTokens ?? 0) + 256).toBeLessThanOrEqual(window);
-  } finally {
-    await client.close();
-    await shutdown(app);
-  }
-});
+    try {
+      const id = await client.createSession(root);
+      const runtime = await app.state.runtimes.get(id, root);
+      const { agent } = await runtime.bundle();
+      const text = "Проверь";
+      // Измеряем запрос без файла в отдельном чате с теми же серверными инструментами.
+      const reference = await client.createSession(root);
+      await Array.fromAsync(client.send(reference, text, { workdir: root }));
+      const base = requestAt(provider.requests);
+      expect(base.tools.some((t) => t.name === "ask_user")).toBe(false);
+      expect(base.tools.some((t) => t.name === "inspect_automation")).toBe(flag !== "0");
+      // 320 символов хватает на имя, идентификатор и фрагмент, но не на схему вопроса.
+      const window = estimateTokens(base) + (base.maxTokens ?? 0) + 256 + 80;
+      runtime.session.state.set(
+        `context_window:${JSON.stringify([agent.provider.name, agent.model])}`,
+        window,
+      );
+      const store = app.state.materials;
+      const file = await store.upload(
+        id,
+        { requestId: crypto.randomUUID(), displayName: "a.txt", mediaType: "text/plain" },
+        (async function* () {
+          yield Buffer.from("demo-unique");
+        })(),
+      );
+      store.finishExtraction(id, file.id, [{ locator: "text", text: "demo-unique" }]);
+      const events = await Array.fromAsync(
+        client.send(id, text, {
+          workdir: root,
+          clientMessageId: crypto.randomUUID(),
+          materialIds: [file.id],
+        }),
+      );
+      expect(events.at(-1)?.event).toBe("turn_done");
+      const request = requestAt(provider.requests);
+      expect(JSON.stringify(request.messages)).toContain("demo-unique");
+      expect(estimateTokens(request) + (request.maxTokens ?? 0) + 256).toBeLessThanOrEqual(window);
+    } finally {
+      await client.close();
+      await shutdown(app);
+    }
+  },
+);
 
 test("окно 5144 — крупное вложение и первая порция инструмента", async () => {
   writeFileSync(join(root, "wide.log"), "y".repeat(6000));

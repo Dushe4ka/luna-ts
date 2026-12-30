@@ -20,6 +20,7 @@ import { SmartRouter } from "hono/router/smart-router";
 import { TrieRouter } from "hono/router/trie-router";
 import pkg from "../../package.json" with { type: "json" };
 import { type ChannelOptions, Gateway } from "../channels/gateway.ts";
+import { automationsEnabled } from "../config/automation.ts";
 import { loadServerConfig } from "../config/config.ts";
 import { closeJournals, startBackground, stopBackground } from "../extensions/autoprofiles.ts";
 import { bypassProxyFor } from "../noproxy.ts";
@@ -289,8 +290,9 @@ export function createApp(opts: CreateAppOptions): LunaApp {
   reviewRoutes(app, state);
   extensionRoutes(app, state);
   pluginRoutes(app, state);
-  plannerRoutes(app, state, initialLimits);
-  if (state.env.LUNA_AUTOMATIONS_V1 === "1") {
+  const enableAutomations = automationsEnabled(state.env);
+  plannerRoutes(app, state, enableAutomations, initialLimits);
+  if (enableAutomations) {
     state.automations = automationRoutes(app, state);
     state.automations.start();
   }

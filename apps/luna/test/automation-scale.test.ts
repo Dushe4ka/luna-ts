@@ -104,8 +104,7 @@ for (const count of [100, 1_000, 10_000]) {
     async () => {
       const { tmp, env } = makeEnv("automation-scale-");
       const built: string[] = [];
-      const open = () =>
-        makeApp({ ...env, LUNA_PLUGIN_MODE: "local", LUNA_AUTOMATIONS_V1: "1" }, { built });
+      const open = () => makeApp({ ...env, LUNA_PLUGIN_MODE: "local" }, { built });
       const network = spyOn(globalThis, "fetch").mockRejectedValue(Error("Сеть запрещена"));
       const mcp = spyOn(McpManager.prototype, "start").mockResolvedValue([]);
       const files = spyOn(AutomationWorkspace.prototype, "apply").mockRejectedValue(

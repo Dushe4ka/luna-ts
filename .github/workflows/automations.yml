@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/automations.yml"
+      - "apps/luna/src/config/automation.ts"
       - "apps/luna/src/config/config.ts"
       - "apps/luna/src/server/automation/**"
       - "apps/luna/src/server/app.ts"
