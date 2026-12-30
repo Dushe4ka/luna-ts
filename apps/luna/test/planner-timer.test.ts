@@ -1,8 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import { FakeProvider } from "@luna/core";
 import { ScheduledTask, type ScheduleInput, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../src/server/app.ts";
 import { LUNA_NOTICE } from "../src/server/turns.ts";
+import { dbPath } from "../src/store.ts";
 import { cleanup, makeApp, makeEnv } from "./support/server.ts";
 
 const minute = 60_000;
@@ -436,18 +438,36 @@ test.each([100, 1_000, 10_000])(
       condition: { type: "always" },
       intervalSeconds: 60,
     };
+    const nextAt = start + 2 * minute;
+    // Хранилище проверяет и сериализует один образец для каждого чата.
     log.transaction(() => {
       for (const target of [notice, later]) {
-        for (let i = 0; i < count; i++) {
-          store.create({
-            ...target,
-            id: `${target.sessionId}-${i}`,
-            rule,
-            nextAt: start + 2 * minute,
-          });
-        }
+        store.create({ ...target, id: `${target.sessionId}-0`, rule, nextAt });
       }
     });
+    {
+      using db = new Database(dbPath(root.env));
+      db.query(
+        `WITH RECURSIVE seq(i) AS (
+           VALUES(1) UNION ALL SELECT i + 1 FROM seq WHERE i + 1 < ?1
+         )
+         INSERT INTO planner_tasks(id, sessionId, spec, state, nextAt, revision)
+         SELECT sessionId || '-' || i, sessionId, spec, state, nextAt, revision
+         FROM planner_tasks CROSS JOIN seq WHERE id IN ('busy-0', 'free-0')`,
+      ).run(count);
+      const events = db
+        .query(
+          `SELECT sessionId, count(*) AS n FROM planner_tasks
+           WHERE nextAt = ? AND state = 'active' AND runId IS NULL
+             AND json_extract(spec, '$.rule.type') = 'event'
+           GROUP BY sessionId ORDER BY sessionId`,
+        )
+        .all(nextAt);
+      expect(events).toEqual([
+        { sessionId: "busy", n: count },
+        { sessionId: "free", n: count },
+      ]);
+    }
 
     const gate = Promise.withResolvers<void>();
     hold = gate.promise;
