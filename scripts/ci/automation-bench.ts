@@ -22,18 +22,42 @@ export function p95(ms: readonly number[]): number {
   return [...ms].sort((a, b) => a - b)[Math.ceil(ms.length * 0.95) - 1] as number;
 }
 
+/** Два независимых набора по три серии. В каждом сравниваем медианы, без округления. */
+export function compareSeries(base: number[], candidate: number[]) {
+  const medians = (values: number[]) => {
+    if (values.length !== 6 || values.some((n) => !Number.isFinite(n) || n <= 0))
+      throw Error("Нужны шесть валидных измерений");
+    return [0, 3].map((i) => values.slice(i, i + 3).sort((a, b) => a - b)[1] as number);
+  };
+  const previous = medians(base),
+    current = medians(candidate);
+  const changes = previous.map((n, i) => ({ base: n, candidate: current[i] as number }));
+  return { changes, blocked: changes.every(({ base, candidate }) => candidate * 100 > base * 115) };
+}
+
 async function run(cwd: string, argv: string[], home: string, env: Record<string, string> = {}) {
   const result = await runArgv(argv, {
     cwd: toAbsPath(cwd),
     env: {
       PATH: process.env.PATH,
       HOME: home,
+      ...(process.platform === "win32"
+        ? {
+            USERPROFILE: home,
+            APPDATA: home,
+            LOCALAPPDATA: home,
+            SystemRoot: process.env.SystemRoot,
+            TEMP: home,
+            TMP: home,
+            PATHEXT: process.env.PATHEXT,
+          }
+        : {}),
       XDG_CONFIG_HOME: join(home, "config"),
       XDG_STATE_HOME: join(home, "state"),
       LUNA_DB: join(home, "luna.db"),
       ...env,
     },
-    timeoutMs: 120000,
+    timeoutMs: 210000,
     stderr: "separate",
     maxOutput: 16 * 1024 * 1024,
   });
@@ -46,9 +70,13 @@ async function prepare(temp: string, dir: string, base: boolean) {
   mkdirSync(dir, { recursive: true });
   const paths = ["apps/luna", "packages", "package.json", "tsconfig.json"];
   if (base) {
-    const archive = join(temp, "base.tar");
-    await run(root, ["git", "archive", "--format=tar", "-o", archive, baseline, ...paths], temp);
-    await run(root, ["tar", "-xf", archive, "-C", dir], temp);
+    const archive = "base.tar";
+    await run(
+      root,
+      ["git", "archive", "--format=tar", "-o", join(temp, archive), baseline, ...paths],
+      temp,
+    );
+    await run(temp, ["tar", "-xf", archive, "-C", "base"], temp);
   } else {
     const files = (
       await run(
@@ -94,6 +122,9 @@ function size(dir){return readdirSync(dir,{withFileTypes:true}).reduce((sum,f)=>
 test("bench",async()=>{
 const root=makeEnv("automation-bench-");
 const built=[];
+const original=globalThis.fetch;
+let fetchAttempts=0;
+globalThis.fetch=Object.assign(async()=>{fetchAttempts++;throw Error("Network disabled")},original);
 const start=performance.now();
 const app=makeApp({...root.env,LUNA_PLUGIN_MODE:"local",LUNA_AUTOMATIONS_V1:process.env.CANDIDATE},{built});
 const openMs=performance.now()-start;
@@ -151,55 +182,92 @@ if(process.env.WAITS==="1"){
   expect(delivered).toBe(100);
   expect(built).toEqual([]);
 }
-console.log("BENCH "+JSON.stringify({openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,deliveryMs,delivered,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
-}finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);}
-});
+console.log("BENCH "+JSON.stringify({fetchAttempts,openMs,timers,idle100TicksMs,passiveCpuUs,wakeMs,deliveryMs,delivered,peakRssKiB:process.resourceUsage().maxRSS,diskBytes:size(root.tmp)}));
+}finally{state.planner.stop();jest.useRealTimers();await shutdown(app);cleanup(root.tmp);globalThis.fetch=original;expect(fetchAttempts).toBe(0);}
+},90000);
 `;
 // --latency [--series] измеряет серверные вызовы без сокета и UI.
 if (import.meta.main) {
   const temp = mkdtempSync(join(tmpdir(), "luna-automations-"));
   const latency = process.argv.includes("--latency");
-  const times = process.argv.includes("--series") ? 3 : 1;
+  const extended = process.argv.includes("--acceptance");
+  const times = extended ? 6 : process.argv.includes("--series") ? 3 : 1;
+  const results = new Map<string, { base: number[]; candidate: number[] }>();
   try {
     const versions = ["base", "candidate"];
     for (const which of versions) {
       const dir = join(temp, which);
       await prepare(temp, dir, which === "base");
-      if (latency) {
+      if (latency || extended) {
         mkdirSync(join(dir, "scripts/ci"), { recursive: true });
         for (const name of ["automation-bench.ts", "automation-bench.test.ts"])
           copyFileSync(join(import.meta.dir, name), join(dir, "scripts/ci", name));
-      } else writeFileSync(join(dir, "apps/luna/test/measure.test.ts"), fixture);
+      }
+      if (!latency || extended) writeFileSync(join(dir, "apps/luna/test/measure.test.ts"), fixture);
     }
     for (let series = 1; series <= times; series++) {
       for (const which of series % 2 ? versions : [...versions].reverse()) {
         const dir = join(temp, which);
-        const test = join(
-          dir,
-          latency ? "scripts/ci/automation-bench.test.ts" : "apps/luna/test/measure.test.ts",
-        );
-        for (const waits of latency
-          ? ["latency"]
-          : which === "base"
-            ? ["empty", "0"]
-            : ["empty", "0", "1"]) {
+        const waitsList = which === "base" ? ["empty", "0"] : ["empty", "0", "1"];
+        for (const waits of extended
+          ? ["latency", ...waitsList]
+          : latency
+            ? ["latency"]
+            : waitsList) {
+          const timing = waits === "latency";
+          const test = join(
+            dir,
+            timing ? "scripts/ci/automation-bench.test.ts" : "apps/luna/test/measure.test.ts",
+          );
           const home = mkdtempSync(join(temp, "home-"));
           const out = await run(dir, [process.execPath, "test", test], home, {
             WAITS: waits,
             CANDIDATE: which === "base" ? "0" : "1",
-            LUNA_BENCH_LATENCY: latency ? "1" : "0",
+            LUNA_BENCH_EXTENDED: extended ? "1" : "0",
+            LUNA_BENCH_LATENCY: timing ? "1" : "0",
           });
           const lines = out.split("\n").filter((line) => line.startsWith("BENCH "));
-          if (lines.length !== (latency ? 3 : 1)) throw Error(`Неполная серия: ${out}`);
-          for (const line of lines)
+          if (lines.length !== (timing ? (extended ? 5 : 3) : 1))
+            throw Error(`Неполная серия: ${out}`);
+          for (const line of lines) {
+            if (extended && waits !== "1") {
+              const row = JSON.parse(line.slice(6));
+              const metric = timing ? row.p95Ms : { peakRssKiB: row.peakRssKiB };
+              const scenario = timing
+                ? row.reopenCount !== undefined
+                  ? `reopen${row.reopenCount}`
+                  : `due${row.count}${row.journal ? "Journal" : ""}`
+                : waits === "empty"
+                  ? "empty"
+                  : "reminders";
+              for (const [key, value] of Object.entries(metric)) {
+                if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+                  throw Error(`Invalid metric ${key}`);
+                const name = `${scenario}.${key}`;
+                const entry = results.get(name) ?? { base: [], candidate: [] };
+                entry[which === "base" ? "base" : "candidate"].push(value);
+                results.set(name, entry);
+              }
+            }
             console.log(
               which,
               waits === "0" ? "reminders" : waits === "1" ? "workflows" : waits,
               series,
               line,
             );
+          }
         }
       }
+    }
+    if (extended) {
+      if (results.size !== 22) throw Error(`Неполные результаты ${results.size}`);
+      const failed = [];
+      for (const [name, { base, candidate }] of results) {
+        const result = compareSeries(base, candidate);
+        console.log("D9.4", name, JSON.stringify(result));
+        if (result.blocked) failed.push(name);
+      }
+      if (failed.length) throw Error(`D9.4 — порог 15% превышен повторно: ${failed.join(", ")}`);
     }
   } finally {
     rmSync(temp, { recursive: true, force: true });

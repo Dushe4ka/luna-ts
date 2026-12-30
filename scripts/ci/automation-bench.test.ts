@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { type PlannerData, scheduleLocal } from "@luna/protocol";
 import { type LunaApp, shutdown } from "../../apps/luna/src/server/app.ts";
 import { cleanup, makeApp, makeEnv } from "../../apps/luna/test/support/server.ts";
-import { p95 } from "./automation-bench.ts";
+import { compareSeries, p95 } from "./automation-bench.ts";
 
 test("p95 берёт ближайший ранг и не меняет порядок наблюдений", () => {
   const ms = Array.from({ length: 20 }, (_, i) => 20 - i);
@@ -114,6 +114,70 @@ async function measure(root: ReturnType<typeof makeEnv>, count: number, journal:
   }
 }
 
+// В новом процессе сервер при старте подключается к уже существующей базе.
+// Сравниваем инициализацию приложения. Импорт модулей и наполнение базы в таймер не входят.
+async function reopen(count: 0 | 100, samples: number) {
+  const root = makeEnv("reopen-");
+  const built: string[] = [];
+  const env = {
+    ...root.env,
+    LUNA_PLUGIN_MODE: "local",
+    LUNA_AUTOMATIONS_V1: process.env.CANDIDATE,
+  };
+  try {
+    const seed = makeApp(env, { built });
+    try {
+      if (count) {
+        const due = Date.now() + 3600000;
+        const rt = await seed.state.runtimes.get("chat", root.tmp);
+        const task = seed.state.planner.create(
+          seed.state,
+          rt,
+          {
+            title: "Тест",
+            text: "Проверка",
+            kind: "reminder",
+            delivery: "local",
+            notify: false,
+            rule: { type: "once", ...scheduleLocal(due, "UTC", true), atMs: due },
+            zone: "UTC",
+            miss: "once",
+          },
+          "manual",
+        );
+        for (let i = 1; i < count; i++) seed.state.log.planner().create({ ...task, id: `r${i}` });
+      }
+    } finally {
+      await shutdown(seed);
+    }
+    const open: number[] = [];
+    const reads: number[] = [];
+    for (let i = -5; i < samples; i++) {
+      const start = Bun.nanoseconds();
+      const app = makeApp(env, { built });
+      const ms = elapsed(start);
+      try {
+        app.state.planner.start(app.state);
+        const health = await app.request("/health", { headers: { authorization: "Bearer t" } });
+        expect(health.ok).toBe(true);
+        const { data, ms: read } = await readPlanner(app);
+        expect(data.tasks.length).toBe(count);
+        if (i >= 0) {
+          open.push(ms);
+          reads.push(read);
+        }
+      } finally {
+        app.state.planner.stop();
+        await shutdown(app);
+      }
+    }
+    expect(built).toEqual([]);
+    return { makeApp: p95(open), readPlanner: p95(reads) };
+  } finally {
+    cleanup(root.tmp);
+  }
+}
+
 if (process.env.LUNA_BENCH_LATENCY === "1") {
   test("локальные напоминания и история планировщика", async () => {
     let requests = 0;
@@ -123,14 +187,16 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
         requests++;
         throw Error("Network disabled");
       }, globalThis.fetch);
+      const extended = process.env.LUNA_BENCH_EXTENDED === "1";
+      const samples = extended ? 70 : 20;
       for (const [count, journal] of [
         [1, false],
         [3, false],
         [3, true],
       ] as const) {
-        await sample(count, journal); // прогрев
+        for (let i = 0; i < (extended ? 5 : 1); i++) await sample(count, journal);
         const rows = [];
-        for (let i = 0; i < 20; i++) rows.push(await sample(count, journal));
+        for (let i = 0; i < samples; i++) rows.push(await sample(count, journal));
         const deliveries = rows.flatMap((r) => r.deliveries);
         expect(requests).toBe(0);
         console.log(
@@ -152,8 +218,25 @@ if (process.env.LUNA_BENCH_LATENCY === "1") {
             }),
         );
       }
+      if (extended)
+        for (const reopenCount of [0, 100] as const) {
+          const p95Ms = await reopen(reopenCount, samples);
+          expect(requests).toBe(0);
+          console.log(
+            `BENCH ${JSON.stringify({ reopenCount, samples, p95Ms, fetchAttempts: requests })}`,
+          );
+        }
     } finally {
       globalThis.fetch = original;
     }
-  }, 90000);
+  }, 180000);
 }
+
+test("барьер включения сравнивает медианы двух полных серий с порогом 15%", () => {
+  const a = [100, 120, 100, 200, 200, 150];
+  expect(compareSeries(a, [115, 115, 180, 235, 240, 250]).blocked).toBe(false);
+  expect(compareSeries(a, [116, 116, 10, 235, 240, 250]).blocked).toBe(true);
+  expect(compareSeries(a, [140, 135, 100, 210, 210, 500]).blocked).toBe(false);
+  expect(() => compareSeries(a, [1, 2, 3])).toThrow();
+  expect(() => compareSeries([...a.slice(0, 5), NaN], a)).toThrow();
+});
