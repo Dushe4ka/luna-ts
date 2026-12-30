@@ -4,13 +4,17 @@ on:
   pull_request:
     paths:
       - ".github/workflows/automations.yml"
+      - "apps/luna/src/config/config.ts"
       - "apps/luna/src/server/automation/**"
       - "apps/luna/src/server/app.ts"
       - "apps/luna/src/server/planner.ts"
+      - "apps/luna/src/server/turns.ts"
       - "apps/luna/test/automation-scale.test.ts"
       - "apps/luna/test/automation-capacity.test.ts"
+      - "apps/luna/test/automation-lazy-catalog.test.ts"
       - "apps/luna/test/planner-timer.test.ts"
       - "apps/luna/test/planner-event-atomic.test.ts"
+      - "packages/core/src/session.ts"
       - "packages/core/src/store/**"
       - "packages/core/test/store-open.test.ts"
       - "packages/core/test/planner-store.test.ts"

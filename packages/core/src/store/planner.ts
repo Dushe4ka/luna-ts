@@ -60,10 +60,29 @@ function initPlannerRuns(db: Database) {
       db.run("DROP TRIGGER IF EXISTS finish_planner_run");
     }
     for (const { sql } of missing) db.run(`ALTER TABLE planner_runs ADD COLUMN ${sql}`);
+    // Текст остаётся и при отказе, и при потере квитанции. Без исхода
+    // требуем сверку перед переходом, не возобновляя отправку.
+    if (!columns.has("telegram") && columns.has("attempt") && columns.has("body")) {
+      db.run(`UPDATE planner_runs SET telegram = 'unknown'
+        WHERE status = 'ok' AND attempt > 0 AND body IS NOT NULL`);
+    }
+    // DEFAULT 'local' верен для D9. У адресного запуска без снимка маршрута
+    // нельзя отличить «оба» от «только Telegram» по текущей задаче.
+    if (!columns.has("delivery") && missing.length < DELIVERY_COLUMNS.length) {
+      db.run(`UPDATE planner_runs SET delivery = 'telegram'
+        WHERE telegram IS NOT NULL OR recipient IS NOT NULL OR attempt > 0 OR body IS NOT NULL`);
+    }
   }
   // В D9 были только календарные задачи без адреса. Даже если таблица запусков
   // утрачена целиком, не переписываем события D9.3: триггер правки сбросит pending.
   if (!columns.has("delivery") && db.query("SELECT 1 FROM planner_tasks LIMIT 1").get()) {
+    if (!columns.size) {
+      // Таблицы запусков не было. У всех оставшихся runId потерян владелец.
+      // Пауза в той же записи не даёт триггеру разбудить очередь сигналов.
+      db.run(`UPDATE planner_tasks SET runId = NULL, nextAt = NULL, revision = revision + 1,
+        state = CASE WHEN state = 'active' THEN 'paused' ELSE state END
+        WHERE runId IS NOT NULL`);
+    }
     db.run(`UPDATE planner_tasks SET spec = json_insert(spec, '$.delivery', 'local', '$.origin', 'local')
       WHERE CASE WHEN json_valid(spec) THEN
         json_extract(spec, '$.rule.type') IN ('once', 'repeat', 'cron')
