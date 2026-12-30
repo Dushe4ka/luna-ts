@@ -158,6 +158,7 @@ test("D9.4 · сервер выполняет сценарий после вых
     "--proxy-server=socks5://127.0.0.1:0",
   ];
   let firstClose: Promise<void> | undefined;
+  let secondPid: number | undefined;
   let desktop: Awaited<ReturnType<typeof launchApp>> | undefined;
   let pid: number | null = null;
   let client: LunaClient | undefined;
@@ -213,6 +214,7 @@ test("D9.4 · сервер выполняет сценарий после вых
     const result = await api.action(id, run);
     await expect.poll(() => api.runs(id)).toMatchObject([{ status: "ok", version: 1 }]);
     desktop = await launchApp(env, switches);
+    secondPid = await desktop.app.evaluate(() => process.pid);
     const { page } = desktop;
     await page.getByRole("button", { name: "Автоматизации", exact: true }).click();
     expect(serverPid(env)).toBe(pid);
@@ -225,14 +227,22 @@ test("D9.4 · сервер выполняет сценарий после вых
     expect(env.fake.requests()).toBe(0);
     expect(env.peer.requests()).toBe(0);
   } finally {
-    await client?.close();
     const lastClose = desktop?.app.close();
-    const current = serverPid(env);
+    void lastClose?.catch(() => {});
     try {
-      if (current && alive(current)) process.kill(current);
-      await Promise.all([firstClose, lastClose]);
+      await client?.close();
+      // Не даём второму окну перезапустить сервер при разрыве связи.
+      // На Windows само обещание close может ждать остановки сервера.
+      const closing = secondPid;
+      if (closing) await expect.poll(() => alive(closing)).toBe(false);
     } finally {
-      await env.dispose();
+      try {
+        const current = serverPid(env);
+        if (current && (!pid || current === pid) && alive(current)) process.kill(current);
+        await Promise.all([firstClose, lastClose]);
+      } finally {
+        await env.dispose();
+      }
     }
   }
 });
