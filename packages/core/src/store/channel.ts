@@ -33,6 +33,84 @@ const chatProject = `CASE WHEN json_valid(meta) THEN
   CASE WHEN json_extract(meta,'$.taskTree.workdir')=workdir AND json_type(meta,'$.taskTree.projectRoot')='text'
   THEN json_extract(meta,'$.taskTree.projectRoot') ELSE workdir END END`;
 
+const CHANNEL_BASE = [
+  `CREATE TABLE IF NOT EXISTS channel_subscriptions(owner TEXT,session TEXT,automation TEXT,version INTEGER,mode TEXT,revision TEXT,PRIMARY KEY(owner,session,automation))`,
+  `CREATE TABLE IF NOT EXISTS channel_batches(batch TEXT PRIMARY KEY,binding TEXT,session TEXT,groupKey TEXT,targets TEXT,due INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS channel_batch_key ON channel_batches(groupKey,due)`,
+  `CREATE TABLE IF NOT EXISTS channel_parts(binding TEXT,event TEXT,batch TEXT,received INTEGER,payload TEXT,PRIMARY KEY(binding,event))`,
+  `CREATE INDEX IF NOT EXISTS channel_batch_parts ON channel_parts(batch)`,
+  `CREATE TABLE IF NOT EXISTS channel_routes (
+      binding TEXT PRIMARY KEY, config TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS channel_jobs (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, binding TEXT NOT NULL, event TEXT NOT NULL,
+      session TEXT NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL,
+      state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', grant_version TEXT,
+      thread_id INTEGER, history_version TEXT, material_ids TEXT, control TEXT,
+      context_key TEXT, extra_attachments INTEGER NOT NULL DEFAULT 0, now INTEGER NOT NULL DEFAULT 0, UNIQUE(binding,event))`,
+];
+
+const CHANNEL_DEPENDENTS = [
+  // One private Telegram topic per conversation and owner. Never store the bot token here.
+  `CREATE TABLE IF NOT EXISTS channel_topics (
+      binding TEXT NOT NULL, thread INTEGER NOT NULL, session TEXT NOT NULL, version TEXT NOT NULL,
+      PRIMARY KEY(binding, thread), UNIQUE(binding, session)) WITHOUT ROWID`,
+  `CREATE TRIGGER IF NOT EXISTS channel_topic_deleted AFTER DELETE ON sessions
+      BEGIN DELETE FROM channel_topics WHERE session=OLD.id; END`,
+  `CREATE TABLE IF NOT EXISTS channel_updates (
+      binding TEXT NOT NULL, event TEXT NOT NULL, accepted INTEGER NOT NULL,
+      PRIMARY KEY(binding,event)) WITHOUT ROWID`,
+  "CREATE INDEX IF NOT EXISTS channel_expiry ON channel_updates(accepted)",
+  "CREATE INDEX IF NOT EXISTS channel_recent ON channel_jobs(binding,seq)",
+  "CREATE INDEX IF NOT EXISTS channel_queue ON channel_jobs(binding,state,now DESC,seq)",
+  `CREATE INDEX IF NOT EXISTS channel_by_session
+      ON channel_jobs(session,state,now DESC,seq)`,
+  `CREATE TABLE IF NOT EXISTS channel_queue_settings (
+      id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL CHECK(mode IN ('queue','interrupt')))`,
+  `CREATE TABLE IF NOT EXISTS channel_queue_pauses (
+      session TEXT PRIMARY KEY, reason TEXT NOT NULL) WITHOUT ROWID`,
+  `CREATE TRIGGER IF NOT EXISTS channel_pause_deleted AFTER DELETE ON sessions
+      BEGIN DELETE FROM channel_queue_pauses WHERE session=OLD.id; END`,
+  `CREATE INDEX IF NOT EXISTS channel_project ON sessions((${chatProject}), updated DESC, id DESC)`,
+  // Пока задание в кэше, решает его текущее состояние. При вытеснении
+  // сохраняем только происхождение завершённой реплики, в той же транзакции.
+  `CREATE TABLE IF NOT EXISTS channel_standalone (
+      session TEXT NOT NULL, event TEXT NOT NULL, binding TEXT NOT NULL, version TEXT NOT NULL,
+      PRIMARY KEY(session,event)) WITHOUT ROWID`,
+  "CREATE INDEX IF NOT EXISTS channel_standalone_grant ON channel_standalone(binding,version)",
+  `CREATE TRIGGER IF NOT EXISTS channel_archive_turn AFTER DELETE ON channel_jobs
+      WHEN OLD.state IN ('sent','unknown','failed') AND OLD.session!='' AND OLD.history_version IS NULL
+      BEGIN
+        INSERT OR IGNORE INTO channel_standalone(session,event,binding,version)
+        SELECT id, OLD.event, OLD.binding, json_extract(meta,'$.telegram.version')
+        FROM sessions WHERE id=OLD.session AND json_valid(meta)
+          AND json_extract(meta,'$.telegram.binding')=OLD.binding
+          AND json_type(meta,'$.telegram.version')='text'
+          AND (OLD.grant_version IS NULL OR OLD.grant_version=json_extract(meta,'$.telegram.version'));
+      END`,
+  // Повторное использование id после истечения квитанции не наследует разрешение.
+  `CREATE TRIGGER IF NOT EXISTS channel_replace_turn AFTER INSERT ON channel_jobs
+      WHEN NEW.session!=''
+      BEGIN DELETE FROM channel_standalone
+        WHERE session=NEW.session AND event=NEW.event AND binding=NEW.binding; END`,
+  // Keep the idempotency receipts only. This also runs for CLI deletes and cascades.
+  `CREATE TRIGGER IF NOT EXISTS channel_workflow_deleted AFTER DELETE ON sessions
+      BEGIN
+        UPDATE channel_parts SET payload=NULL,batch=NULL WHERE batch IN (SELECT batch FROM channel_batches WHERE session=OLD.id);
+        DELETE FROM channel_batches WHERE session=OLD.id;
+        DELETE FROM channel_subscriptions WHERE session=OLD.id;
+      END`,
+  `CREATE TRIGGER IF NOT EXISTS channel_session_deleted AFTER DELETE ON sessions
+      BEGIN DELETE FROM channel_jobs WHERE session=OLD.id; END`,
+  `CREATE TRIGGER IF NOT EXISTS channel_standalone_deleted AFTER DELETE ON sessions
+      BEGIN DELETE FROM channel_standalone WHERE session=OLD.id; END`,
+];
+
+// SQLite сохраняет CREATE без IF NOT EXISTS. Сверяем все определения, включая
+// триггеры. Даже разница в пробелах после ALTER отправляет нас на обычный путь миграции.
+const CHANNEL_DEFINITIONS = [...CHANNEL_BASE, ...CHANNEL_DEPENDENTS].map((sql) =>
+  sql.replace(" IF NOT EXISTS", ""),
+);
+
 /** Same SQLite transaction as sessions and turn_started. No second worker or polling timer. */
 export class ChannelStore {
   constructor(private db: Database) {
@@ -151,20 +229,24 @@ export class ChannelStore {
 
   private init() {
     const db = this.db;
-    db.run(`CREATE TABLE IF NOT EXISTS channel_subscriptions(owner TEXT,session TEXT,automation TEXT,version INTEGER,mode TEXT,revision TEXT,PRIMARY KEY(owner,session,automation));
-    CREATE TABLE IF NOT EXISTS channel_batches(batch TEXT PRIMARY KEY,binding TEXT,session TEXT,groupKey TEXT,targets TEXT,due INTEGER);
-    CREATE INDEX IF NOT EXISTS channel_batch_key ON channel_batches(groupKey,due);
-    CREATE TABLE IF NOT EXISTS channel_parts(binding TEXT,event TEXT,batch TEXT,received INTEGER,payload TEXT,PRIMARY KEY(binding,event));
-    CREATE INDEX IF NOT EXISTS channel_batch_parts ON channel_parts(batch);`);
-    db.run(`CREATE TABLE IF NOT EXISTS channel_routes (
-      binding TEXT PRIMARY KEY, config TEXT NOT NULL)`);
-    db.run(`CREATE TABLE IF NOT EXISTS channel_jobs (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT, binding TEXT NOT NULL, event TEXT NOT NULL,
-      session TEXT NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL,
-      state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', grant_version TEXT,
-      thread_id INTEGER, history_version TEXT, material_ids TEXT, control TEXT,
-      context_key TEXT, extra_attachments INTEGER NOT NULL DEFAULT 0, now INTEGER NOT NULL DEFAULT 0, UNIQUE(binding,event))`);
+    // Проверка и установка проходят под одной блокировкой. Новая очередь сразу
+    // получает все колонки, а существующую сверяем при каждом открытии.
     const columns = db.query<{ name: string }, []>("PRAGMA table_info(channel_jobs)").all();
+    if (columns.length > 0) {
+      const definitions = db
+        .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name GLOB 'channel_*'")
+        .all();
+      const installed = new Set(definitions.map(({ sql }) => sql));
+      if (CHANNEL_DEFINITIONS.every((sql) => installed.has(sql))) return;
+    }
+
+    for (const sql of CHANNEL_BASE) db.run(sql);
+    if (columns.length > 0) this.migrateJobs(columns);
+    for (const sql of CHANNEL_DEPENDENTS) db.run(sql);
+  }
+
+  private migrateJobs(columns: { name: string }[]) {
+    const db = this.db;
     if (!columns.some((column) => column.name === "context_key"))
       db.run("ALTER TABLE channel_jobs ADD COLUMN context_key TEXT");
     if (!columns.some((column) => column.name === "extra_attachments"))
@@ -194,63 +276,6 @@ export class ChannelStore {
           AND j.grant_version!=json_extract(s.meta,'$.telegram.version')`);
       db.run("DROP TRIGGER IF EXISTS channel_archive_turn");
     }
-    // One private Telegram topic per conversation and owner. Never store the bot token here.
-    db.run(`CREATE TABLE IF NOT EXISTS channel_topics (
-      binding TEXT NOT NULL, thread INTEGER NOT NULL, session TEXT NOT NULL, version TEXT NOT NULL,
-      PRIMARY KEY(binding, thread), UNIQUE(binding, session)) WITHOUT ROWID`);
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_topic_deleted AFTER DELETE ON sessions
-      BEGIN DELETE FROM channel_topics WHERE session=OLD.id; END`);
-    db.run(`CREATE TABLE IF NOT EXISTS channel_updates (
-      binding TEXT NOT NULL, event TEXT NOT NULL, accepted INTEGER NOT NULL,
-      PRIMARY KEY(binding,event)) WITHOUT ROWID`);
-    db.run("CREATE INDEX IF NOT EXISTS channel_expiry ON channel_updates(accepted)");
-    db.run("CREATE INDEX IF NOT EXISTS channel_recent ON channel_jobs(binding,seq)");
-    db.run("CREATE INDEX IF NOT EXISTS channel_queue ON channel_jobs(binding,state,now DESC,seq)");
-    db.run(`CREATE INDEX IF NOT EXISTS channel_by_session
-      ON channel_jobs(session,state,now DESC,seq)`);
-    db.run(`CREATE TABLE IF NOT EXISTS channel_queue_settings (
-      id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL CHECK(mode IN ('queue','interrupt')))`);
-    db.run(`CREATE TABLE IF NOT EXISTS channel_queue_pauses (
-      session TEXT PRIMARY KEY, reason TEXT NOT NULL) WITHOUT ROWID`);
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_pause_deleted AFTER DELETE ON sessions
-      BEGIN DELETE FROM channel_queue_pauses WHERE session=OLD.id; END`);
-    db.run(
-      `CREATE INDEX IF NOT EXISTS channel_project ON sessions((${chatProject}), updated DESC, id DESC)`,
-    );
-    // Пока задание в кэше, решает его текущее состояние. При вытеснении
-    // сохраняем только происхождение завершённой реплики, в той же транзакции.
-    db.run(`CREATE TABLE IF NOT EXISTS channel_standalone (
-      session TEXT NOT NULL, event TEXT NOT NULL, binding TEXT NOT NULL, version TEXT NOT NULL,
-      PRIMARY KEY(session,event)) WITHOUT ROWID`);
-    db.run(
-      "CREATE INDEX IF NOT EXISTS channel_standalone_grant ON channel_standalone(binding,version)",
-    );
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_archive_turn AFTER DELETE ON channel_jobs
-      WHEN OLD.state IN ('sent','unknown','failed') AND OLD.session!='' AND OLD.history_version IS NULL
-      BEGIN
-        INSERT OR IGNORE INTO channel_standalone(session,event,binding,version)
-        SELECT id, OLD.event, OLD.binding, json_extract(meta,'$.telegram.version')
-        FROM sessions WHERE id=OLD.session AND json_valid(meta)
-          AND json_extract(meta,'$.telegram.binding')=OLD.binding
-          AND json_type(meta,'$.telegram.version')='text'
-          AND (OLD.grant_version IS NULL OR OLD.grant_version=json_extract(meta,'$.telegram.version'));
-      END`);
-    // Повторное использование id после истечения квитанции не наследует разрешение.
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_replace_turn AFTER INSERT ON channel_jobs
-      WHEN NEW.session!=''
-      BEGIN DELETE FROM channel_standalone
-        WHERE session=NEW.session AND event=NEW.event AND binding=NEW.binding; END`);
-    // Keep the idempotency receipts only. This also runs for CLI deletes and cascades.
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_workflow_deleted AFTER DELETE ON sessions
-      BEGIN
-        UPDATE channel_parts SET payload=NULL,batch=NULL WHERE batch IN (SELECT batch FROM channel_batches WHERE session=OLD.id);
-        DELETE FROM channel_batches WHERE session=OLD.id;
-        DELETE FROM channel_subscriptions WHERE session=OLD.id;
-      END`);
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_session_deleted AFTER DELETE ON sessions
-      BEGIN DELETE FROM channel_jobs WHERE session=OLD.id; END`);
-    db.run(`CREATE TRIGGER IF NOT EXISTS channel_standalone_deleted AFTER DELETE ON sessions
-      BEGIN DELETE FROM channel_standalone WHERE session=OLD.id; END`);
   }
 
   /** Only when the same owner's grant remains active across a change of access. */
